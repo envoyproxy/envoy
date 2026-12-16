@@ -1,7 +1,6 @@
 #pragma once
 
 #include <memory>
-#include <optional>
 #include <string>
 
 #include "envoy/common/callback.h"
@@ -16,6 +15,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/config/config_provider_impl.h"
+#include "source/common/config/on_demand_waiters.h"
 #include "source/common/config/resource_type_helper.h"
 #include "source/common/init/manager_impl.h"
 #include "source/common/router/rds_impl.h"
@@ -25,14 +25,6 @@
 
 namespace Envoy {
 namespace Router {
-
-// Identifies the stream waiting for an on-demand scope update, so that a request that stopped
-// waiting (the stream ended, or gave up after its on-demand timeout) does not stay queued.
-using OnDemandRequester = std::optional<std::weak_ptr<Http::RouteConfigUpdatedCallback>>;
-
-// The queue of requests waiting for a scope's route configuration is scanned for expired ones when
-// it reaches this size, then each time it doubles.
-constexpr size_t MinOnDemandPruneThreshold = 64;
 
 // Scoped routing configuration utilities.
 namespace ScopedRoutesConfigProviderUtil {
@@ -132,18 +124,17 @@ public:
       RouteConfigProviderManager& route_config_provider_manager,
       ScopedRoutesConfigProviderManager& config_provider_manager);
 
-  ~ScopedRdsConfigSubscription() override = default;
+  ~ScopedRdsConfigSubscription() override;
 
   const std::string& name() const { return name_; }
 
   const ScopedRouteMap& scopedRouteMap() const { return scoped_route_map_; }
 
-  void
+  // Called on a worker thread. The request waits on that thread, so destroying the returned handle
+  // (the stream ended, or gave up on its timeout) removes it without involving the main thread.
+  Common::CallbackHandlePtr
   onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
-                    Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
-                    std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription,
-                    OnDemandRequester requester = std::nullopt);
+                    Http::RouteConfigUpdatedCallback route_config_updated_cb);
 
 private:
   // A helper class that takes care of the life cycle management of a RDS route provider and the
@@ -168,25 +159,29 @@ private:
       // removed, or replaced by one with an inline route configuration) resumes
       // them: they re-resolve the scope and either route with the new
       // configuration or get the response for a missing scope.
-      runOnDemandUpdateCallback();
+      onRouteConfigReceived();
     }
     ConfigConstSharedPtr routeConfig() { return route_provider_->configCast(); }
 
-    // If `requester` is set, the callback is dropped without running once it expires, e.g. because
-    // the stream that asked for it is gone or gave up waiting, instead of staying queued until the
-    // route configuration arrives, which may be never.
-    void addOnDemandUpdateCallback(std::function<void()> callback,
-                                   OnDemandRequester requester = std::nullopt);
+    // The key the requests for this scope wait under, the hash of the scope key. Set once the
+    // scope's key is known.
+    void setOnDemandKey(uint64_t scope_key_hash) {
+      on_demand_key_ = std::to_string(scope_key_hash);
+    }
 
-    // Runs all the callback from worker thread to continue filter chain.
-    void runOnDemandUpdateCallback();
+    // Runs on the main thread when a worker has requests for the scope: resumes them right away if
+    // the route configuration is there, otherwise starts fetching it and resumes them when it
+    // arrives.
+    void requestOnDemand();
 
-    // Hands the callbacks still waiting for a route configuration over to the
-    // helper that replaces this one for the same scope, so that a scope update
-    // while a request is paused on it does not strand the request. The
-    // callbacks run right away if the new helper already has a route
-    // configuration, otherwise when its RDS update arrives.
-    void transferOnDemandUpdateCallbacksTo(RdsRouteConfigProviderHelper& successor);
+    // Resumes the requests waiting for the scope, on every worker thread, if there are any.
+    void onRouteConfigReceived();
+
+    // Keeps the requests still waiting for a route configuration for the helper that replaces this
+    // one for the same scope, so that a scope update while a request is paused on it does not
+    // strand the request: the successor fetches its route configuration if it has none yet. If the
+    // scope key changed, the requests are resumed instead, since the key they wait under is gone.
+    void transferOnDemandRequestsTo(RdsRouteConfigProviderHelper& successor);
 
     // If route provider has not been initialized, initialize it.
     void maybeInitRdsConfigProvider();
@@ -211,17 +206,9 @@ private:
     // destructs, the handle is deleted as well.
     Common::CallbackHandlePtr rds_update_callback_handle_;
     Common::CallbackHandlePtr rds_removal_callback_handle_;
-    struct PendingOnDemandUpdate {
-      std::function<void()> callback_;
-      OnDemandRequester requester_;
-      bool expired() const { return requester_.has_value() && requester_->expired(); }
-    };
-    // Drops the expired entries. Only does the scan when the queue has doubled since the last one,
-    // so queueing stays amortized O(1).
-    void pruneExpiredOnDemandUpdates();
-
-    std::vector<PendingOnDemandUpdate> on_demand_update_callbacks_;
-    size_t on_demand_prune_threshold_{MinOnDemandPruneThreshold};
+    std::string on_demand_key_;
+    // Requests for the scope are waiting for its route configuration to arrive.
+    bool on_demand_pending_{false};
   };
 
   using RdsRouteConfigProviderHelperPtr = std::unique_ptr<RdsRouteConfigProviderHelper>;
@@ -284,6 +271,12 @@ private:
   const std::string stat_prefix_;
   RouteConfigProviderManager& route_config_provider_manager_;
 
+  // The requests waiting for a scope, by the hash of the scope key. Declared before the helpers,
+  // which resume requests when they go away.
+  Envoy::Config::OnDemandWaiterRegistry<bool> on_demand_waiters_;
+  // Runs on the main thread when a worker has its first request for a scope key.
+  void onOnDemandRequest(const std::string& scope_key_hash);
+
   // RdsRouteConfigProvider by scope name.
   absl::flat_hash_map<std::string, RdsRouteConfigProviderHelperPtr> route_provider_by_scope_;
   // A map of (hash, scope-name), used to detect the key conflict between scopes.
@@ -301,14 +294,11 @@ public:
   ScopedRdsConfigSubscription& subscription() const {
     return *static_cast<ScopedRdsConfigSubscription*>(subscription_.get());
   }
-  void onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
-                         Event::Dispatcher& thread_local_dispatcher,
-                         Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
-                         OnDemandRequester requester = std::nullopt) const {
-    subscription().onDemandRdsUpdate(
-        std::move(scope_key), thread_local_dispatcher, std::move(route_config_updated_cb),
-        std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase>(subscription_),
-        std::move(requester));
+  Common::CallbackHandlePtr
+  onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
+                    Http::RouteConfigUpdatedCallback route_config_updated_cb) const {
+    return subscription().onDemandRdsUpdate(std::move(scope_key),
+                                            std::move(route_config_updated_cb));
   }
 };
 

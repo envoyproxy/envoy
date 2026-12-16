@@ -119,7 +119,8 @@ protected:
 
   Event::SimulatedTimeSystem time_system_;
 
-  NiceMock<Event::MockDispatcher> event_dispatcher_;
+  // The on-demand requests made by the test, which stay waiting until their handle goes away.
+  std::vector<Common::CallbackHandlePtr> handles_;
 };
 
 using InlineScopedRoutesTest = ScopedRoutesTestBase;
@@ -2273,12 +2274,13 @@ key:
 
   ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}});
-  EXPECT_CALL(event_dispatcher_, post(_));
-  std::function<void(bool)> route_config_updated_cb = [](bool) {};
-  getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
-                                            std::move(route_config_updated_cb));
+  bool resumed = false;
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), [&resumed](bool scope_exist) { resumed = scope_exist; }));
+  EXPECT_FALSE(resumed);
   // After on demand request, push rds update, both scopes should find the route configuration.
   pushRdsConfig({"foo_routes"}, "111");
+  EXPECT_TRUE(resumed);
   EXPECT_EQ(getScopedRdsProvider()
                 ->config<ScopedConfigImpl>()
                 ->getRouteConfig(scope_key_builder_->computeScopeKey(
@@ -2351,10 +2353,11 @@ key:
   ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}});
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_));
-  EXPECT_CALL(event_dispatcher_, post(_));
-  std::function<void(bool)> route_config_updated_cb = [](bool) {};
-  getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
-                                            std::move(route_config_updated_cb));
+  bool resumed = false;
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), [&resumed](bool scope_exist) { resumed = scope_exist; }));
+  // The route table is already there, so the request resumes right away.
+  EXPECT_TRUE(resumed);
   EXPECT_EQ(getScopedRdsProvider()
                 ->config<ScopedConfigImpl>()
                 ->getRouteConfig(scope_key_builder_->computeScopeKey(
@@ -2483,24 +2486,24 @@ key:
   EXPECT_EQ(0UL, active_scopes_.value());
   EXPECT_EQ(1UL, on_demand_scopes_.value());
   // All the on demand updated callbacks will be executed when the route table comes.
+  int resumed = 0;
   for (int i = 0; i < 5; i++) {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-    std::function<void(bool)> route_config_updated_cb = [](bool) {};
-    getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
-                                              std::move(route_config_updated_cb));
+    handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+        std::move(scope_key), [&resumed](bool scope_exist) { resumed += scope_exist ? 1 : 0; }));
   }
+  EXPECT_EQ(0, resumed);
   // After on demand request, push rds update, the callbacks will be executed.
-  EXPECT_CALL(event_dispatcher_, post(_)).Times(5);
   pushRdsConfig({"foo_routes"}, "111");
+  EXPECT_EQ(5, resumed);
   // Route table have been fetched, callbacks will be executed immediately.
   for (int i = 0; i < 5; i++) {
-    EXPECT_CALL(event_dispatcher_, post(_));
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-    std::function<void(bool)> route_config_updated_cb = [](bool) {};
-    getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
-                                              std::move(route_config_updated_cb));
+    handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+        std::move(scope_key), [&resumed](bool scope_exist) { resumed += scope_exist ? 1 : 0; }));
+    EXPECT_EQ(5 + i + 1, resumed);
   }
   // Activating the same on_demand scope multiple times, active_scopes is still 1.
   EXPECT_EQ(getScopedRdsProvider()
@@ -2513,47 +2516,10 @@ key:
   EXPECT_EQ(1UL, on_demand_scopes_.value());
 }
 
-// Requests that stopped waiting (their stream ended, or the on_demand filter gave up after its
-// timeout) are not kept for a route table that may never come, and are not resumed when it does.
-TEST_F(ScopedRdsTest, OnDemandUpdateExpiredRequestersAreDropped) {
-  setup();
-  init_watcher_.expectReady();
-  context_init_manager_.initialize(init_watcher_);
-  const std::string lazy_resource = R"EOF(
-name: foo_scope
-route_configuration_name: foo_routes
-on_demand: true
-key:
-  fragments:
-    - string_key: x-foo-key
-)EOF";
-  srdsUpdateWithYaml({lazy_resource}, "1");
-
-  // More requests than the prune threshold, so the queue is scanned while it fills up. Every
-  // third one is still waiting when the route table comes.
-  std::vector<Http::RouteConfigUpdatedCallbackSharedPtr> waiting;
-  const int total = static_cast<int>(MinOnDemandPruneThreshold) * 3;
-  for (int i = 0; i < total; i++) {
-    ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
-        TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-    auto requester = std::make_shared<Http::RouteConfigUpdatedCallback>([](bool) {});
-    getScopedRdsProvider()->onDemandRdsUpdate(
-        std::move(scope_key), event_dispatcher_, [](bool) {},
-        std::weak_ptr<Http::RouteConfigUpdatedCallback>(requester));
-    if (i % 3 == 0) {
-      waiting.push_back(std::move(requester));
-    }
-  }
-  EXPECT_EQ(static_cast<size_t>(total / 3), waiting.size());
-
-  // Only the requests that are still waiting are resumed.
-  EXPECT_CALL(event_dispatcher_, post(_)).Times(waiting.size());
-  pushRdsConfig({"foo_routes"}, "111");
-}
-
-// A request that expires while it waits is not resumed when the route table comes, while one
-// without a requester (not tracked) and one that is still waiting are.
-TEST_F(ScopedRdsTest, OnDemandUpdateExpiredRequesterIsNotResumed) {
+// A request that stopped waiting (its stream ended, or the on_demand filter gave up on its timeout)
+// removes itself by destroying its handle: it is not resumed when the route table comes, and
+// nothing of it is left behind on the main thread.
+TEST_F(ScopedRdsTest, OnDemandUpdateRequestThatGaveUpIsNotResumed) {
   setup();
   init_watcher_.expectReady();
   context_init_manager_.initialize(init_watcher_);
@@ -2571,22 +2537,53 @@ key:
     return scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
   };
-  // Not tracked.
-  getScopedRdsProvider()->onDemandRdsUpdate(key(), event_dispatcher_, [](bool) {});
-  // Still waiting.
-  auto waiting = std::make_shared<Http::RouteConfigUpdatedCallback>([](bool) {});
-  getScopedRdsProvider()->onDemandRdsUpdate(
-      key(), event_dispatcher_, [](bool) {},
-      std::weak_ptr<Http::RouteConfigUpdatedCallback>(waiting));
-  // Gave up.
-  auto gave_up = std::make_shared<Http::RouteConfigUpdatedCallback>([](bool) {});
-  getScopedRdsProvider()->onDemandRdsUpdate(
-      key(), event_dispatcher_, [](bool) {},
-      std::weak_ptr<Http::RouteConfigUpdatedCallback>(gave_up));
-  gave_up.reset();
+  int waiting_resumed = 0;
+  int gave_up_resumed = 0;
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+      key(), [&waiting_resumed](bool) { waiting_resumed++; }));
+  auto gives_up = getScopedRdsProvider()->onDemandRdsUpdate(
+      key(), [&gave_up_resumed](bool) { gave_up_resumed++; });
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+      key(), [&waiting_resumed](bool) { waiting_resumed++; }));
+  gives_up.reset();
 
-  EXPECT_CALL(event_dispatcher_, post(_)).Times(2);
   pushRdsConfig({"foo_routes"}, "111");
+  EXPECT_EQ(2, waiting_resumed);
+  EXPECT_EQ(0, gave_up_resumed);
+
+  // Destroying the handle of a request that was resumed is harmless.
+  handles_.clear();
+}
+
+// When every request of a scope gave up while its route table is still being fetched, the next
+// request does not wait for the previous ones: it asks again, and is resumed when the table comes.
+TEST_F(ScopedRdsTest, OnDemandUpdateRequestAfterEveryRequestGaveUp) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  auto key = [this]() {
+    return scope_key_builder_->computeScopeKey(
+        TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+  };
+  auto first = getScopedRdsProvider()->onDemandRdsUpdate(key(), [](bool) { FAIL(); });
+  first.reset();
+  bool resumed = false;
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+      key(), [&resumed](bool scope_exist) { resumed = scope_exist; }));
+  EXPECT_FALSE(resumed);
+
+  pushRdsConfig({"foo_routes"}, "111");
+  EXPECT_TRUE(resumed);
 }
 
 // A delta RDS removal of a route table fetched on demand unloads it: the scope
@@ -2620,9 +2617,9 @@ key:
   {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}});
-    getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_, [](bool) {});
+    handles_.push_back(
+        getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), [](bool) {}));
   }
-  EXPECT_CALL(event_dispatcher_, post(_));
   pushRdsConfig({"foo_routes", "bar_routes"}, "111");
   EXPECT_EQ(2UL, active_scopes_.value());
   EXPECT_EQ(getScopedRdsProvider()
@@ -2666,12 +2663,10 @@ key:
   {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}});
-    getScopedRdsProvider()->onDemandRdsUpdate(
-        std::move(scope_key), event_dispatcher_,
-        [&resumed](bool scope_exist) { resumed = scope_exist; });
+    handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+        std::move(scope_key), [&resumed](bool scope_exist) { resumed = scope_exist; }));
   }
   EXPECT_FALSE(resumed);
-  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
   pushRdsConfig({"bar_routes"}, "114");
   EXPECT_TRUE(resumed);
   EXPECT_EQ(2UL, active_scopes_.value());
@@ -2704,9 +2699,8 @@ key:
   {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-    getScopedRdsProvider()->onDemandRdsUpdate(
-        std::move(scope_key), event_dispatcher_,
-        [&resumed](bool scope_exist) { resumed = scope_exist; });
+    handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+        std::move(scope_key), [&resumed](bool scope_exist) { resumed = scope_exist; }));
   }
   EXPECT_EQ(1UL, active_scopes_.value());
   EXPECT_FALSE(resumed);
@@ -2714,7 +2708,6 @@ key:
   Protobuf::RepeatedPtrField<std::string> removed;
   *removed.Add() = "foo_routes";
   ASSERT_TRUE(rds_subscription_by_name_.contains("foo_routes"));
-  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
   EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
   server_factory_context_.dispatcher_.clearDeferredDeleteList();
   EXPECT_TRUE(resumed);
@@ -2744,9 +2737,8 @@ key:
   bool resumed = false;
   ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-  getScopedRdsProvider()->onDemandRdsUpdate(
-      std::move(scope_key), event_dispatcher_,
-      [&resumed](bool scope_exist) { resumed = scope_exist; });
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), [&resumed](bool scope_exist) { resumed = scope_exist; }));
   EXPECT_FALSE(resumed);
 
   // The scope is updated before the route table arrives (here: a metadata-free
@@ -2767,7 +2759,6 @@ key:
   EXPECT_FALSE(resumed);
 
   // The route table arrives: the paused request resumes.
-  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
   pushRdsConfig({"foo_routes"}, "111");
   EXPECT_TRUE(resumed);
 }
@@ -2791,9 +2782,8 @@ key:
   bool resumed = false;
   ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-  getScopedRdsProvider()->onDemandRdsUpdate(
-      std::move(scope_key), event_dispatcher_,
-      [&resumed](bool scope_exist) { resumed = scope_exist; });
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), [&resumed](bool scope_exist) { resumed = scope_exist; }));
 
   const std::string eager_resource = R"EOF(
 name: foo_scope
@@ -2806,7 +2796,6 @@ key:
   EXPECT_EQ(0UL, on_demand_scopes_.value());
   EXPECT_FALSE(resumed);
 
-  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
   pushRdsConfig({"foo_routes"}, "111");
   EXPECT_TRUE(resumed);
 }
@@ -2830,14 +2819,12 @@ key:
   bool resumed = false;
   ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-  getScopedRdsProvider()->onDemandRdsUpdate(
-      std::move(scope_key), event_dispatcher_,
-      [&resumed](bool scope_exist) { resumed = scope_exist; });
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), [&resumed](bool scope_exist) { resumed = scope_exist; }));
   EXPECT_FALSE(resumed);
 
   // Removing the scope destroys its helper, which resumes the request instead
   // of dropping it.
-  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
   EXPECT_OK(srds_subscription_->onConfigUpdate({}, "2"));
   EXPECT_EQ(0UL, all_scopes_.value());
   EXPECT_TRUE(resumed);
@@ -2845,18 +2832,26 @@ key:
 
 TEST_F(ScopedRdsTest, DanglingSubscriptionOnDemandUpdate) {
   setup();
-  std::function<void(bool)> route_config_updated_cb = [](bool) {};
+  bool resumed_with = true;
+  bool resumed = false;
+  std::function<void(bool)> route_config_updated_cb = [&](bool scope_exist) {
+    resumed = true;
+    resumed_with = scope_exist;
+  };
   Event::PostCb temp_post_cb;
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
       .WillOnce([&temp_post_cb](Event::PostCb cb) { temp_post_cb = std::move(cb); });
   std::shared_ptr<ScopeKey> scope_key = scope_key_builder_->computeScopeKey(
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-  getScopedRdsProvider()->onDemandRdsUpdate(scope_key, event_dispatcher_,
-                                            std::move(route_config_updated_cb));
-  // Destroy the scoped_rds subscription by destroying its only config provider.
+  handles_.push_back(
+      getScopedRdsProvider()->onDemandRdsUpdate(scope_key, std::move(route_config_updated_cb)));
+  // Destroy the scoped_rds subscription by destroying its only config provider. The request that
+  // is still waiting is resumed, as the answer it waits for can not come anymore.
   provider_.reset();
-  EXPECT_CALL(event_dispatcher_, post(_));
-  temp_post_cb();
+  EXPECT_TRUE(resumed);
+  EXPECT_FALSE(resumed_with);
+  // The request that was posted to the main thread finds the subscription gone and does nothing.
+  EXPECT_NO_THROW(temp_post_cb());
 }
 
 // Delete the on demand scope before on demand update in main thread.
@@ -2884,11 +2879,10 @@ key:
     std::function<void(bool)> route_config_updated_cb = [](bool scope_exist) {
       EXPECT_TRUE(scope_exist);
     };
-    getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
-                                              std::move(route_config_updated_cb));
+    handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
+        std::move(scope_key), std::move(route_config_updated_cb)));
   }
   // After on demand request, push rds update, the callbacks will be executed.
-  EXPECT_CALL(event_dispatcher_, post(_));
   pushRdsConfig({"foo_routes"}, "111");
 
   ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
@@ -2896,13 +2890,12 @@ key:
   // Delete the scope route.
   EXPECT_OK(srds_subscription_->onConfigUpdate({}, "2"));
   EXPECT_EQ(0UL, all_scopes_.value());
-  EXPECT_CALL(event_dispatcher_, post(_));
   // Scope no longer exists after srds update.
   std::function<void(bool)> route_config_updated_cb = [](bool scope_exist) {
     EXPECT_FALSE(scope_exist);
   };
-  getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
-                                            std::move(route_config_updated_cb));
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key),
+                                                               std::move(route_config_updated_cb)));
 }
 
 TEST_F(ScopedRdsTest, OnScopeKeyBuilderUpdate) {
@@ -3011,11 +3004,10 @@ key:
     callback_value = result;
   };
 
-  getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
-                                            std::move(route_config_updated_cb));
+  handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key),
+                                                               std::move(route_config_updated_cb)));
 
-  // Execute the posted callback on the main thread (simulates dispatcher).
-  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) { cb(); });
+  // Execute the posted request on the main thread (simulates dispatcher).
   main_thread_post_cb();
 
   // The callback should have been invoked with false (no RDS provider for inline scope).

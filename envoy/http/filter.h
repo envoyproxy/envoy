@@ -8,6 +8,7 @@
 
 #include "envoy/access_log/access_log.h"
 #include "envoy/buffer/buffer.h"
+#include "envoy/common/callback.h"
 #include "envoy/common/scope_tracker.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/grpc/status.h"
@@ -308,18 +309,12 @@ public:
 /**
  * RouteConfigUpdatedCallback is used to notify an OnDemandRouteUpdate filter about completion of a
  * RouteConfig update. The filter (and the associated ActiveStream) where the original on-demand
- * request was originated can be destroyed before a response to an on-demand update request is
- * received and updates are propagated. To handle this:
- *
- * OnDemandRouteUpdate filter instance holds a RouteConfigUpdatedCallbackSharedPtr to a callback.
- * Envoy::Router::RdsRouteConfigProviderImpl holds a weak pointer to the RouteConfigUpdatedCallback
- * above in an Envoy::Router::UpdateOnDemandCallback struct
- *
- * In RdsRouteConfigProviderImpl::onConfigUpdate(), before invoking the callback, a check is made to
- * verify if the callback is still available.
+ * request was originated can be destroyed, or stop waiting, before a response to an on-demand
+ * update request is received and updates are propagated. To handle this, the request returns a
+ * handle: the callback is stored on the worker thread of the request, and destroying the handle
+ * removes it, so a callback that can no longer be called is never left behind.
  */
 using RouteConfigUpdatedCallback = std::function<void(bool)>;
-using RouteConfigUpdatedCallbackSharedPtr = std::shared_ptr<RouteConfigUpdatedCallback>;
 
 // This class allows entities caching a route (e.g.) ActiveStream to delegate route clearing to xDS
 // components.
@@ -337,18 +332,20 @@ class RouteConfigUpdateRequester {
 public:
   virtual ~RouteConfigUpdateRequester() = default;
 
-  virtual void
+  // The returned handle cancels the request when destroyed, after which the callback is not called.
+  // It is null if the callback was already called, or no update could be requested.
+  virtual Common::CallbackHandlePtr
   requestRouteConfigUpdate(RouteCache& route_cache,
-                           Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                           Http::RouteConfigUpdatedCallback route_config_updated_cb,
                            std::optional<Router::ConfigConstSharedPtr> route_config,
                            Event::Dispatcher& dispatcher, RequestHeaderMap& request_headers) PURE;
-  virtual void
+  virtual Common::CallbackHandlePtr
   requestVhdsUpdate(const std::string& host_header, Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) PURE;
-  virtual void
+                    Http::RouteConfigUpdatedCallback route_config_updated_cb) PURE;
+  virtual Common::CallbackHandlePtr
   requestSrdsUpdate(RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
                     Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) PURE;
+                    Http::RouteConfigUpdatedCallback route_config_updated_cb) PURE;
 };
 
 class RouteConfigUpdateRequesterFactory : public Config::UntypedFactory {
@@ -447,9 +444,11 @@ public:
    * Schedules a request for a RouteConfiguration update from the management server.
    * @param route_config_updated_cb callback to be called when the configuration update has been
    * propagated to the worker thread.
+   * @return a handle that cancels the request when destroyed, after which the callback is not
+   * called, or null if the callback was already called.
    */
-  virtual void
-  requestRouteConfigUpdate(RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) PURE;
+  virtual Common::CallbackHandlePtr
+  requestRouteConfigUpdate(RouteConfigUpdatedCallback route_config_updated_cb) PURE;
 
   /**
    * Enables independent half close for the current stream: the stream is not reset when the

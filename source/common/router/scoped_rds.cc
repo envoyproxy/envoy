@@ -30,6 +30,7 @@
 #include "source/common/stats/prefix_utility.h"
 
 #include "absl/status/status.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 
@@ -169,7 +170,9 @@ ScopedRdsConfigSubscription::ScopedRdsConfigSubscription(
       resource_type_helper_(factory_context.messageValidationContext().dynamicValidationVisitor(),
                             "name"),
       rds_config_source_(std::move(rds_config_source)), stat_prefix_(stat_prefix),
-      route_config_provider_manager_(route_config_provider_manager) {
+      route_config_provider_manager_(route_config_provider_manager),
+      on_demand_waiters_(factory_context.threadLocal(), factory_context.mainThreadDispatcher(),
+                         [this](const std::string& key) { onOnDemandRequest(key); }) {
   const auto resource_name = resource_type_helper_.getResourceName();
   if (scoped_rds.srds_resources_locator().empty()) {
     subscription_ = THROW_OR_RETURN_VALUE(
@@ -194,6 +197,13 @@ ScopedRdsConfigSubscription::ScopedRdsConfigSubscription(
   });
 }
 
+ScopedRdsConfigSubscription::~ScopedRdsConfigSubscription() {
+  // The helpers resume the requests of their scopes. What is left (a key that matches no scope)
+  // would wait for an answer that can not come anymore.
+  route_provider_by_scope_.clear();
+  on_demand_waiters_.resolveAll(false);
+}
+
 // Constructor for RdsRouteConfigProviderHelper when scope is eager loading.
 // Initialize RdsRouteConfigProvider by default.
 ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProviderHelper(
@@ -212,68 +222,47 @@ ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProvide
   parent_.stats_.on_demand_scopes_.inc();
 }
 
-// When on demand callback is received from main thread, there are 4 cases.
-// 1. Scope is not found, post a scope not found callback back to worker thread.
-// 2. Scope is found but route provider has not been initialized, create route provider.
-// 3. After route provider has been initialized, if RouteConfiguration has been fetched,
-// post scope found callback to worker thread.
-// 4. After route provider has been initialized, if RouteConfiguration is null,
-// cache the callback and wait for RouteConfiguration to come.
-void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdateCallback(
-    std::function<void()> callback, OnDemandRequester requester) {
-  // If RouteConfiguration has been initialized, run the callback to continue in filter chain,
-  // otherwise cache it and wait for the route table to be initialized. If RouteConfiguration hasn't
-  // been initialized, routeConfig() return a shared_ptr to NullConfigImpl. The name of
-  // NullConfigImpl is an empty string.
+// When a worker has requests for a scope, on the main thread, there are 3 cases (the case of a
+// scope that is not found is handled before, in onOnDemandRequest()).
+// 1. Scope is found but route provider has not been initialized, create route provider.
+// 2. After route provider has been initialized, if RouteConfiguration has been fetched, resume the
+// requests.
+// 3. After route provider has been initialized, if RouteConfiguration is null, wait for it to come.
+void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::requestOnDemand() {
+  // If RouteConfiguration has been initialized, resume the requests to continue in filter chain,
+  // otherwise wait for the route table to be initialized. If RouteConfiguration hasn't been
+  // initialized, routeConfig() return a shared_ptr to NullConfigImpl. The name of NullConfigImpl is
+  // an empty string.
   if (route_provider_ != nullptr && !routeConfig()->name().empty()) {
-    callback();
+    parent_.on_demand_waiters_.resolve(on_demand_key_, true);
     return;
   }
-  if (on_demand_update_callbacks_.size() >= on_demand_prune_threshold_) {
-    pruneExpiredOnDemandUpdates();
-  }
-  on_demand_update_callbacks_.push_back({std::move(callback), std::move(requester)});
-  // Initialize the rds provider if it has not been initialized. There is potential race here
-  // because other worker threads may also post callback to on demand update the RouteConfiguration
-  // associated with this scope. If rds provider has been initialized, just wait for
-  // RouteConfiguration to be updated.
+  on_demand_pending_ = true;
+  // Initialize the rds provider if it has not been initialized. If rds provider has been
+  // initialized, just wait for RouteConfiguration to be updated.
   maybeInitRdsConfigProvider();
 }
 
-void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::pruneExpiredOnDemandUpdates() {
-  std::erase_if(on_demand_update_callbacks_,
-                [](const PendingOnDemandUpdate& pending) { return pending.expired(); });
-  // Scan again once the queue has doubled, not on every addition while all the entries are alive.
-  on_demand_prune_threshold_ =
-      std::max(MinOnDemandPruneThreshold, 2 * on_demand_update_callbacks_.size());
-}
-
-void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::runOnDemandUpdateCallback() {
-  for (auto& pending : on_demand_update_callbacks_) {
-    // Nobody is waiting for an expired one; running it would only post a no-op to the worker.
-    if (!pending.expired()) {
-      pending.callback_();
-    }
-  }
-  on_demand_update_callbacks_.clear();
-  on_demand_prune_threshold_ = MinOnDemandPruneThreshold;
-}
-
-void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::transferOnDemandUpdateCallbacksTo(
-    RdsRouteConfigProviderHelper& successor) {
-  if (on_demand_update_callbacks_.empty()) {
+void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigReceived() {
+  if (!on_demand_pending_) {
     return;
   }
-  ENVOY_LOG(debug, "Scope {} replaced with {} on demand update(s) pending", scope_name_,
-            on_demand_update_callbacks_.size());
-  for (auto& pending : on_demand_update_callbacks_) {
-    if (!pending.expired()) {
-      successor.addOnDemandUpdateCallback(std::move(pending.callback_),
-                                          std::move(pending.requester_));
-    }
+  on_demand_pending_ = false;
+  parent_.on_demand_waiters_.resolve(on_demand_key_, true);
+}
+
+void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::transferOnDemandRequestsTo(
+    RdsRouteConfigProviderHelper& successor) {
+  if (!on_demand_pending_) {
+    return;
   }
-  on_demand_update_callbacks_.clear();
-  on_demand_prune_threshold_ = MinOnDemandPruneThreshold;
+  ENVOY_LOG(debug, "Scope {} replaced with on demand update(s) pending", scope_name_);
+  on_demand_pending_ = false;
+  if (successor.on_demand_key_ == on_demand_key_) {
+    successor.requestOnDemand();
+  } else {
+    parent_.on_demand_waiters_.resolve(on_demand_key_, true);
+  }
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::initRdsConfigProvider(
@@ -305,9 +294,7 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigRem
   ENVOY_LOG(debug, "Scope {}: on-demand route configuration removed, unloading", scope_name_);
   // Requests paused on the scope are not stranded: they resume, re-resolve the
   // scope and start a new on-demand fetch.
-  std::vector<PendingOnDemandUpdate> pending;
-  pending.swap(on_demand_update_callbacks_);
-  on_demand_prune_threshold_ = MinOnDemandPruneThreshold;
+  const bool was_pending = std::exchange(on_demand_pending_, false);
   // Drop the callback handles before the provider: they are owned by the
   // provider's subscription.
   rds_update_callback_handle_.reset();
@@ -323,10 +310,8 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigRem
   route_provider_.reset();
   parent_.stats_.active_scopes_.dec();
   parent_.onRdsConfigUpdate(scope_name_, nullptr);
-  for (auto& entry : pending) {
-    if (!entry.expired()) {
-      entry.callback_();
-    }
+  if (was_pending) {
+    parent_.on_demand_waiters_.resolve(on_demand_key_, true);
   }
 }
 
@@ -465,12 +450,13 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
         scoped_route_info =
             std::make_shared<ScopedRouteInfo>(std::move(scoped_route_config), nullptr);
       }
+      rds_config_provider_helper->setOnDemandKey(scoped_route_info->scopeKey().hash());
       // A scope updated while requests are paused on it (waiting for its route
       // configuration) keeps those requests: the old helper would otherwise be
       // destroyed with them.
       auto old_helper_iter = route_provider_by_scope_.find(scoped_route_info->scopeName());
       if (old_helper_iter != route_provider_by_scope_.end() && old_helper_iter->second != nullptr) {
-        old_helper_iter->second->transferOnDemandUpdateCallbacksTo(*rds_config_provider_helper);
+        old_helper_iter->second->transferOnDemandRequestsTo(*rds_config_provider_helper);
       }
       route_provider_by_scope_[scoped_route_info->scopeName()] =
           std::move(rds_config_provider_helper);
@@ -636,7 +622,7 @@ void ScopedRdsConfigSubscription::onRdsConfigUpdate(const std::string& scope_nam
   // The data plane may wait for the route configuration to come back.
   auto provider_iter = route_provider_by_scope_.find(scope_name);
   ASSERT(provider_iter != route_provider_by_scope_.end());
-  provider_iter->second->runOnDemandUpdateCallback();
+  provider_iter->second->onRouteConfigReceived();
 }
 
 // TODO(stevenzzzz): see issue #7508, consider generalizing this function as it overlaps with
@@ -708,48 +694,42 @@ ScopedRdsConfigSubscription::detectUpdateConflictAndCleanupRemoved(
   return clean_removed_resources;
 }
 
-void ScopedRdsConfigSubscription::onDemandRdsUpdate(
-    std::shared_ptr<Router::ScopeKey> scope_key, Event::Dispatcher& thread_local_dispatcher,
-    Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
-    std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription,
-    OnDemandRequester requester) {
-  factory_context_.mainThreadDispatcher().post([this, &thread_local_dispatcher, scope_key,
-                                                route_config_updated_cb, weak_subscription,
-                                                requester = std::move(requester)]() {
-    // If the subscription has been destroyed, return immediately.
-    if (!weak_subscription.lock()) {
-      thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
-      return;
-    }
+Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
+    std::shared_ptr<Router::ScopeKey> scope_key,
+    Http::RouteConfigUpdatedCallback route_config_updated_cb) {
+  return on_demand_waiters_.add(std::to_string(scope_key->hash()),
+                                std::move(route_config_updated_cb));
+}
 
-    auto iter = scope_name_by_hash_.find(scope_key->hash());
-    // Return to filter chain if we can't find the scope.
-    // The scope may have been destroyed when callback reach the main thread.
-    if (iter == scope_name_by_hash_.end()) {
-      thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
-      return;
-    }
-    // Wrap the thread local dispatcher inside the callback.
-    std::function<void()> thread_local_updated_callback = [route_config_updated_cb,
-                                                           &thread_local_dispatcher]() {
-      thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(true); });
-    };
-    const std::string& scope_name = iter->second;
-    // Guard against scopes with inline route_configuration (e.g. default_routes)
-    // which have an entry in scope_name_by_hash_ but not in route_provider_by_scope_.
-    // Using find() instead of operator[] to avoid inserting a null unique_ptr.
-    auto provider_iter = route_provider_by_scope_.find(scope_name);
-    if (provider_iter == route_provider_by_scope_.end() || provider_iter->second == nullptr) {
-      ENVOY_LOG(debug,
-                "srds: scope '{}' has no RDS provider (inline config), "
-                "returning false to on-demand callback",
-                scope_name);
-      thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
-      return;
-    }
-    // On demand initialization inside main thread.
-    provider_iter->second->addOnDemandUpdateCallback(thread_local_updated_callback, requester);
-  });
+void ScopedRdsConfigSubscription::onOnDemandRequest(const std::string& scope_key_hash) {
+  uint64_t hash = 0;
+  if (!absl::SimpleAtoi(scope_key_hash, &hash)) {
+    IS_ENVOY_BUG("on-demand scope key is not a hash");
+    on_demand_waiters_.resolve(scope_key_hash, false);
+    return;
+  }
+  auto iter = scope_name_by_hash_.find(hash);
+  // Return to filter chain if we can't find the scope.
+  // The scope may have been destroyed when the request reached the main thread.
+  if (iter == scope_name_by_hash_.end()) {
+    on_demand_waiters_.resolve(scope_key_hash, false);
+    return;
+  }
+  const std::string& scope_name = iter->second;
+  // Guard against scopes with inline route_configuration (e.g. default_routes)
+  // which have an entry in scope_name_by_hash_ but not in route_provider_by_scope_.
+  // Using find() instead of operator[] to avoid inserting a null unique_ptr.
+  auto provider_iter = route_provider_by_scope_.find(scope_name);
+  if (provider_iter == route_provider_by_scope_.end() || provider_iter->second == nullptr) {
+    ENVOY_LOG(debug,
+              "srds: scope '{}' has no RDS provider (inline config), "
+              "returning false to on-demand callback",
+              scope_name);
+    on_demand_waiters_.resolve(scope_key_hash, false);
+    return;
+  }
+  // On demand initialization inside main thread.
+  provider_iter->second->requestOnDemand();
 }
 
 ScopedRdsConfigProvider::ScopedRdsConfigProvider(

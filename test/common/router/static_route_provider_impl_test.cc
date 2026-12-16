@@ -85,13 +85,14 @@ virtual_hosts:
 
   // Test requestVirtualHostsUpdate without VHDS should return immediately with false.
   bool called = false;
-  auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>([&called](bool exists) {
+  Http::RouteConfigUpdatedCallback cb = [&called](bool exists) {
     called = true;
     EXPECT_FALSE(exists);
-  });
+  };
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
       .WillOnce([](absl::AnyInvocable<void()> callback) { callback(); });
-  provider.requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_, cb);
+  auto handle1 =
+      provider.requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_, cb);
   EXPECT_TRUE(called);
 }
 
@@ -145,17 +146,18 @@ vhds:
 
   // Test requestVirtualHostsUpdate.
   bool cb_called = false;
-  auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>([&cb_called](bool exists) {
+  Http::RouteConfigUpdatedCallback cb = [&cb_called](bool exists) {
     cb_called = true;
     EXPECT_TRUE(exists);
-  });
+  };
 
   EXPECT_CALL(*subscription_ptr, requestOnDemandUpdate(_));
-  // First post to main thread.
+  // The request is posted to the main thread; the answer is delivered to the waiting request by
+  // the thread-local waiters, not by a post.
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
-      .Times(2)
-      .WillRepeatedly([](absl::AnyInvocable<void()> callback) { callback(); });
-  provider.requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_, cb);
+      .WillOnce([](absl::AnyInvocable<void()> callback) { callback(); });
+  auto handle2 =
+      provider.requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_, cb);
 
   // Simulate a VHDS response.
   envoy::config::route::v3::VirtualHost vhost;
@@ -175,8 +177,8 @@ vhds:
   auto decoded_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(resources, "name");
 
-  // VhdsSubscription::onConfigUpdate will call provider.onConfigUpdate() which will post to worker
-  // thread (Second post).
+  // VhdsSubscription::onConfigUpdate will call provider.onConfigUpdate() which wakes the waiting
+  // request on the worker threads.
   EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "1"));
 
   EXPECT_TRUE(cb_called);
@@ -304,29 +306,31 @@ vhds:
 
   // Request for example1.com.
   bool cb1_called = false;
-  auto cb1 = std::make_shared<Http::RouteConfigUpdatedCallback>([&cb1_called](bool exists) {
+  Http::RouteConfigUpdatedCallback cb1 = [&cb1_called](bool exists) {
     cb1_called = true;
     EXPECT_TRUE(exists);
-  });
+  };
 
   EXPECT_CALL(*subscription_ptr,
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo/example1.com"}));
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
       .WillOnce([](absl::AnyInvocable<void()> callback) { callback(); });
-  provider.requestVirtualHostsUpdate("example1.com", server_factory_context_.dispatcher_, cb1);
+  auto handle3 =
+      provider.requestVirtualHostsUpdate("example1.com", server_factory_context_.dispatcher_, cb1);
 
   // Request for example2.com.
   bool cb2_called = false;
-  auto cb2 = std::make_shared<Http::RouteConfigUpdatedCallback>([&cb2_called](bool exists) {
+  Http::RouteConfigUpdatedCallback cb2 = [&cb2_called](bool exists) {
     cb2_called = true;
     EXPECT_TRUE(exists);
-  });
+  };
 
   EXPECT_CALL(*subscription_ptr,
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo/example2.com"}));
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
       .WillOnce([](absl::AnyInvocable<void()> callback) { callback(); });
-  provider.requestVirtualHostsUpdate("example2.com", server_factory_context_.dispatcher_, cb2);
+  auto handle4 =
+      provider.requestVirtualHostsUpdate("example2.com", server_factory_context_.dispatcher_, cb2);
 
   // Simulate VHDS response for both example1.com and example2.com.
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
@@ -355,10 +359,7 @@ vhds:
   auto decoded_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(resources, "name");
 
-  // onConfigUpdate will post to worker thread for both callbacks.
-  EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
-      .Times(2)
-      .WillRepeatedly([](absl::AnyInvocable<void()> callback) { callback(); });
+  // onConfigUpdate wakes both waiting requests on the worker threads.
   EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "1"));
 
   EXPECT_TRUE(cb1_called);
@@ -438,8 +439,8 @@ vhds:
   Envoy::Config::SubscriptionCallbacks* vhds_callbacks_{};
   std::unique_ptr<StaticRouteConfigProviderImpl> provider_;
   testing::MockFunction<void(bool)> mock_callback_;
-  std::shared_ptr<Http::RouteConfigUpdatedCallback> callback_holder_{
-      std::make_shared<Http::RouteConfigUpdatedCallback>(mock_callback_.AsStdFunction())};
+  // The requests made by the test, which stay waiting until their handle goes away.
+  std::vector<Common::CallbackHandlePtr> handles_;
 };
 
 // A repeated on-demand request for a domain the server has already answered is answered from the
@@ -452,8 +453,8 @@ TEST_F(StaticVhdsOnDemandTest, OnDemandRequestForAnsweredAliasIsAnsweredLocally)
   EXPECT_CALL(*subscription_,
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo/example.com"}));
   EXPECT_CALL(mock_callback_, Call(_)).Times(0);
-  provider_->requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_,
-                                       callback_holder_);
+  handles_.push_back(provider_->requestVirtualHostsUpdate(
+      "example.com", server_factory_context_.dispatcher_, mock_callback_.AsStdFunction()));
   ::testing::Mock::VerifyAndClearExpectations(&mock_callback_);
 
   // The server resolves the alias, which publishes the route configuration and answers the
@@ -468,8 +469,8 @@ TEST_F(StaticVhdsOnDemandTest, OnDemandRequestForAnsweredAliasIsAnsweredLocally)
   // the existence of the virtual host in the published configuration.
   EXPECT_CALL(*subscription_, requestOnDemandUpdate(_)).Times(0);
   EXPECT_CALL(mock_callback_, Call(true));
-  provider_->requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_,
-                                       callback_holder_);
+  handles_.push_back(provider_->requestVirtualHostsUpdate(
+      "example.com", server_factory_context_.dispatcher_, mock_callback_.AsStdFunction()));
 }
 
 TEST_F(StaticVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPublish) {
@@ -480,8 +481,8 @@ TEST_F(StaticVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPubli
   // The first request for 'example.com' goes to the server, which answers it.
   EXPECT_CALL(*subscription_,
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo/example.com"}));
-  provider_->requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_,
-                                       callback_holder_);
+  handles_.push_back(provider_->requestVirtualHostsUpdate(
+      "example.com", server_factory_context_.dispatcher_, mock_callback_.AsStdFunction()));
   EXPECT_CALL(mock_callback_, Call(true));
   const auto answer = TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
       vhdsResource("example_vhost", "example.com"), "name");
@@ -494,8 +495,8 @@ TEST_F(StaticVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPubli
   scoped_runtime.mergeValues({{"envoy.reloadable_features.vhds_answered_alias_cache", "false"}});
   EXPECT_CALL(*subscription_,
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo/example.com"}));
-  provider_->requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_,
-                                       callback_holder_);
+  handles_.push_back(provider_->requestVirtualHostsUpdate(
+      "example.com", server_factory_context_.dispatcher_, mock_callback_.AsStdFunction()));
 
   // With the cache still disabled, a removal-only publish carries no resource ids, so the queued
   // callback stays queued.

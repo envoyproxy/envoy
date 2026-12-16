@@ -28,11 +28,9 @@ protected:
   }
 
   void requestUpdate(RequestHeaderMap& headers, bool& updated) {
-    auto callback =
-        std::make_shared<RouteConfigUpdatedCallback>([&updated](bool value) { updated = value; });
     requester_.requestRouteConfigUpdate(
-        route_cache_, callback, std::make_optional<Router::ConfigConstSharedPtr>(route_config_),
-        dispatcher_, headers);
+        route_cache_, [&updated](bool value) { updated = value; },
+        std::make_optional<Router::ConfigConstSharedPtr>(route_config_), dispatcher_, headers);
   }
 
   NiceMock<Router::MockRouteConfigProvider> provider_;

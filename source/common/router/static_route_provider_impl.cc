@@ -53,21 +53,37 @@ ConfigConstSharedPtr StaticRouteConfigProviderImpl::configCast() const {
   return std::static_pointer_cast<const Config>(StaticRouteConfigProviderImpl::config());
 }
 
-void StaticRouteConfigProviderImpl::requestVirtualHostsUpdate(
+namespace {
+
+// Cancels a callback that was posted to a dispatcher and has not run yet.
+class CancelPostedCallbackHandle : public Common::CallbackHandle {
+public:
+  explicit CancelPostedCallbackHandle(std::shared_ptr<bool> pending)
+      : pending_(std::move(pending)) {}
+  ~CancelPostedCallbackHandle() override { *pending_ = false; }
+
+private:
+  std::shared_ptr<bool> pending_;
+};
+
+} // namespace
+
+Common::CallbackHandlePtr StaticRouteConfigProviderImpl::requestVirtualHostsUpdate(
     const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-    std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) {
+    Http::RouteConfigUpdatedCallback route_config_updated_cb) {
   if (vhds_context_) {
-    vhds_context_->config_update_info_->requestVirtualHostsUpdate(
-        for_domain, thread_local_dispatcher, route_config_updated_cb);
-    return;
+    return vhds_context_->config_update_info_->requestVirtualHostsUpdate(
+        for_domain, std::move(route_config_updated_cb));
   }
   // If no VHDS is configured, immediately notify the callback asynchronously that the
   // virtual host doesn't exist, shielding the filter chain stack from recursive reentrant calls.
-  thread_local_dispatcher.post([current_cb = route_config_updated_cb] {
-    if (auto cb = current_cb.lock()) {
-      (*cb)(false);
+  auto pending = std::make_shared<bool>(true);
+  thread_local_dispatcher.post([pending, cb = std::move(route_config_updated_cb)] {
+    if (*pending) {
+      cb(false);
     }
   });
+  return std::make_unique<CancelPostedCallbackHandle>(std::move(pending));
 }
 
 // TODO(wbpcode): for inline route configuration with VHDS, we assume the route configuration self

@@ -1,8 +1,9 @@
 #pragma once
 
-#include <list>
+#include <memory>
 #include <string>
 
+#include "envoy/common/callback.h"
 #include "envoy/config/route/v3/route.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/rds/config_traits.h"
@@ -12,6 +13,7 @@
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
 #include "source/common/common/logger.h"
+#include "source/common/config/on_demand_waiters.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/rds/route_config_update_receiver_impl.h"
 #include "source/common/router/config_impl.h"
@@ -36,15 +38,6 @@ private:
   ProtobufMessage::ValidationVisitor& validator_;
 };
 
-// The size at which the queue of on-demand requests is first scanned for expired ones.
-constexpr size_t MinOnDemandCallbacksPruneThreshold = 64;
-
-struct UpdateOnDemandCallback {
-  const std::string alias_;
-  Event::Dispatcher& thread_local_dispatcher_;
-  std::weak_ptr<Http::RouteConfigUpdatedCallback> cb_;
-};
-
 class RouteConfigUpdateReceiverImpl : public RouteConfigUpdateReceiver,
                                       public VhdsConfigUpdateReceiver {
 public:
@@ -58,6 +51,10 @@ public:
     base_.warmer_.setObserver({});
     base_.warmer_.abortWarming();
     vhds_subscription_.reset();
+    // The requests that are still waiting would never get an answer.
+    if (on_demand_waiters_ != nullptr) {
+      on_demand_waiters_->resolveAll(false);
+    }
   }
 
   using VirtualHostMap = std::map<std::string, envoy::config::route::v3::VirtualHost>;
@@ -106,15 +103,14 @@ public:
     const auto it = requested_vhds_resource_ids_.find(resource_id);
     return it != requested_vhds_resource_ids_.end() ? it->second : false;
   }
-  void requestVirtualHostsUpdate(
-      const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-      std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) override;
+  Common::CallbackHandlePtr
+  requestVirtualHostsUpdate(const std::string& for_domain,
+                            Http::RouteConfigUpdatedCallback route_config_updated_cb) override;
   void onVhdsConfigPublished() override;
 
 private:
-  static void notifyCallback(const ConfigImpl& config, const std::string& alias,
-                             Event::Dispatcher& thread_local_dispatcher,
-                             std::weak_ptr<Http::RouteConfigUpdatedCallback> cb);
+  // Runs on the main thread when a worker has its first request for the domain.
+  void onVhdsRequest(const std::string& for_domain);
 
   const Protobuf::Any& latestRouteConfigurationAny() const {
     return base_.warming_state_.route_config_any_.has_value()
@@ -149,15 +145,14 @@ private:
   // The resource IDs explicitly requested on demand from the current subscription, and whether
   // the server has answered each of them in a published update.
   absl::flat_hash_map<std::string, bool> requested_vhds_resource_ids_;
-  std::list<UpdateOnDemandCallback> config_update_callbacks_;
-  // Requests whose stream is gone, or that gave up after the on_demand filter's timeout, stay in
-  // the list until their alias is answered, which may be never. They are dropped when the list
-  // reaches this size, which then doubles, so queueing stays amortized O(1).
-  void pruneExpiredOnDemandCallbacks();
-  size_t config_update_callbacks_prune_threshold_{MinOnDemandCallbacksPruneThreshold};
-  // A flag used to determine if this instance of RouteConfigUpdateReceiverImpl hasn't been
-  // deallocated. Please also see a comment in requestVirtualHostsUpdate() method implementation.
-  std::shared_ptr<bool> still_alive_{std::make_shared<bool>(true)};
+  // The requests wait on the worker threads they come from, so one that gives up (its stream ended,
+  // or the on_demand filter's timeout expired) removes itself there and nothing stays here. Only
+  // created, on the main thread, once the route configuration uses VHDS, which is before a request
+  // can reach it.
+  std::unique_ptr<Config::OnDemandWaiterRegistry<bool>> on_demand_waiters_;
+  // The aliases that are being discovered, with the domain the requests wait for. One entry per
+  // alias, not per request: it goes away when the alias is answered.
+  absl::flat_hash_map<std::string, std::string> pending_aliases_;
 };
 
 } // namespace Router

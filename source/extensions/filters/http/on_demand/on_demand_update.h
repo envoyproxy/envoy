@@ -267,7 +267,9 @@ private:
 
   OnDemandFilterConfigSharedPtr config_;
   Http::StreamDecoderFilterCallbacks* callbacks_{};
-  Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_callback_;
+  // The request for the route configuration. It is stored on this worker thread, and destroying the
+  // handle removes it, so nothing is left behind when the stream ends or gives up waiting.
+  Common::CallbackHandlePtr route_discovery_handle_;
   // Only armed while a route discovery is in flight and the filter has a route discovery timeout.
   Event::TimerPtr route_discovery_timer_;
   Upstream::ClusterDiscoveryCallbackHandlePtr cluster_discovery_handle_;
