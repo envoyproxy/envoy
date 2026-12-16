@@ -2017,16 +2017,19 @@ TEST_F(RouterConnectionResetTest, ProtocolErrorCountsEveryStream) {
                       "upstream_reset_before_response_started{protocol_error}");
 }
 
-// Only a connection termination marks the connection or skips a report, so a stream reset for
-// another reason counts whether it comes before or after the counted termination.
+// Only a connection termination marks the connection or goes uncounted once it is marked, so a
+// refused stream before the counted termination, as an HTTP/2 upstream refuses the streams a
+// GOAWAY leaves out, and a protocol error after it each count.
 TEST_F(RouterConnectionResetTest, OtherResetReasonsCountAroundConnectionTermination) {
   countConnectionTerminationOnce();
   expectOutlierResults(3, 3);
   newUpstreamConnection();
-  sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
-                      "upstream_reset_before_response_started{protocol_error}");
+  sendAndResetRequest(Http::StreamResetReason::RemoteRefusedStreamReset,
+                      Http::Code::ServiceUnavailable,
+                      "upstream_reset_before_response_started{remote_refused_stream_reset}");
   sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
                       Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  EXPECT_TRUE(connectionMarkedCounted());
   sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
                       "upstream_reset_before_response_started{protocol_error}");
 }
