@@ -615,7 +615,7 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
   //    and no priority has reached healthy_panic_threshold yet. All healthy retained hosts remain
   //    kept across priorities until a priority reaches healthy_panic_threshold or cluster-wide
   //    warming ends. Keeping them without trimming on each intermediate health-check pass avoids
-  //    repeated host-removal and load-balancer rebuild churn during warmup while preserving
+  //    repeated host-removal and load-balancer rebuild churn during warm-up while preserving
   //    single-priority behavior.
   //
   // 2. Cross-priority retention inactive (!cluster_has_warming_host ||
