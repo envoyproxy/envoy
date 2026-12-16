@@ -744,8 +744,10 @@ TEST_P(HttpTimeoutIntegrationTest, HedgedPerTryTimeoutSkippedWhenRetriableReques
   codec_client_->sendData(*request_encoder_, "payload", true);
   ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
 
-  // Advance past per_try_timeout + backoff window; no hedged retry should be issued for POST.
-  timeSystem().advanceTimeWait(std::chrono::milliseconds(500));
+  // Trigger the 400ms per-try timeout, then advance past the 25ms retry backoff window; no hedged
+  // retry should be issued for POST.
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(400));
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(26));
 
   upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
   ASSERT_TRUE(response->waitForEndStream());
