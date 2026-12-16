@@ -17,6 +17,7 @@
 #include "test/common/quic/test_utils.h"
 #include "test/common/upstream/cluster_manager_impl_test_common.h"
 #include "test/common/upstream/test_cluster_manager.h"
+#include "test/common/upstream/utility.h"
 #include "test/config/v2_link_hacks.h"
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/http/conn_pool.h"
@@ -25,6 +26,8 @@
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/instance.h"
 #include "test/mocks/upstream/cluster_priority_set.h"
+#include "test/mocks/upstream/cluster_update_callbacks.h"
+#include "test/mocks/upstream/cluster_update_callbacks_handle.h"
 #include "test/mocks/upstream/load_balancer_context.h"
 #include "test/mocks/upstream/thread_aware_load_balancer.h"
 #include "test/test_common/status_utility.h"
@@ -3634,6 +3637,343 @@ dynamic_active_clusters:
       nanos: 234000000
 dynamic_warming_clusters:
 )EOF");
+}
+
+namespace {
+
+envoy::config::cluster::v3::Cluster
+makeStaticCluster(absl::string_view name, uint32_t port = 11001,
+                  absl::string_view connect_timeout = "0.250s") {
+  return parseClusterFromV3Yaml(fmt::format(R"EOF(
+    name: {}
+    connect_timeout: {}
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: {}
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: {}
+  )EOF",
+                                            name, connect_timeout, name, port));
+}
+
+} // namespace
+
+// Verifies that dynamic cluster additions within an RAII batch successfully defer
+// and apply thread-local cluster creation upon batch destruction.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesBasic) {
+  createWithBasicStaticCluster();
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("cluster_1"));
+
+  {
+    auto batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, batch);
+    EXPECT_TRUE(
+        *cluster_manager_->addOrUpdateCluster(makeStaticCluster("added_via_api"), "v1", true));
+    EXPECT_TRUE(cluster_manager_->hasCluster("added_via_api"));
+  }
+
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("added_via_api"));
+}
+
+// Verifies that nested RAII batches properly increment and decrement the active batch
+// counter, ensuring that pending thread-local actions are only flushed when the outermost
+// batch exits its scope.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesNested) {
+  createWithBasicStaticCluster();
+
+  {
+    auto outer_batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, outer_batch);
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+        makeStaticCluster("nested_outer_cluster", 11015), "v1", true));
+
+    {
+      auto inner_batch = cluster_manager_->createSourceBatch();
+      EXPECT_NE(nullptr, inner_batch);
+      EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+          makeStaticCluster("nested_inner_cluster", 11016), "v1", true));
+    }
+    EXPECT_TRUE(cluster_manager_->hasCluster("nested_outer_cluster"));
+    EXPECT_TRUE(cluster_manager_->hasCluster("nested_inner_cluster"));
+  }
+
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("nested_outer_cluster"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("nested_inner_cluster"));
+}
+
+// Verifies that when the batching runtime feature flag is disabled, createSourceBatch()
+// returns nullptr and cluster additions/removals fall back to immediate unbatched thread-local
+// dispatch.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesDisabledByRuntime) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.batch_cluster_updates", "false"}});
+
+  createWithBasicStaticCluster();
+  EXPECT_EQ(nullptr, cluster_manager_->createSourceBatch());
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(makeStaticCluster("immediate_cluster", 11002),
+                                                    "v1", true));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("immediate_cluster"));
+
+  EXPECT_TRUE(cluster_manager_->removeCluster("immediate_cluster", true));
+  EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("immediate_cluster"));
+}
+
+// Verifies that creating and destroying an RAII batch without any cluster modifications
+// is a safe no-op and does not disrupt existing thread-local clusters.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesEmptyBatch) {
+  createWithBasicStaticCluster();
+
+  {
+    auto batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, batch);
+  }
+
+  EXPECT_TRUE(cluster_manager_->hasCluster("cluster_1"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("cluster_1"));
+}
+
+// Verifies that cluster removals performed within an active RAII batch defer thread-local
+// cluster destruction and update callback notifications until batch destruction.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesRemoval) {
+  createWithBasicStaticCluster();
+  EXPECT_TRUE(
+      *cluster_manager_->addOrUpdateCluster(makeStaticCluster("added_via_api"), "v1", true));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("added_via_api"));
+
+  {
+    auto batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, batch);
+    EXPECT_TRUE(cluster_manager_->removeCluster("added_via_api", true));
+    EXPECT_FALSE(cluster_manager_->hasCluster("added_via_api"));
+  }
+
+  EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("added_via_api"));
+}
+
+// Verifies that adding and removing the same cluster within a single batch correctly
+// processes both actions in order without stale worker thread state.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesInterleavedAddAndRemoveSameCluster) {
+  createWithBasicStaticCluster();
+
+  {
+    auto batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, batch);
+
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(makeStaticCluster("ephemeral_cluster", 11003),
+                                                      "v1", true));
+    EXPECT_TRUE(cluster_manager_->hasCluster("ephemeral_cluster"));
+
+    EXPECT_TRUE(cluster_manager_->removeCluster("ephemeral_cluster", true));
+    EXPECT_FALSE(cluster_manager_->hasCluster("ephemeral_cluster"));
+  }
+
+  EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("ephemeral_cluster"));
+}
+
+// Verifies that removing and subsequently re-adding a cluster in the same batch
+// leaves the cluster active and healthy on thread-local instances.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesRemoveAndReAddSameCluster) {
+  createWithBasicStaticCluster();
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+      makeStaticCluster("readd_cluster", 11000, "0.250s"), "v1", true));
+  EXPECT_TRUE(cluster_manager_->hasCluster("readd_cluster"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("readd_cluster"));
+
+  {
+    auto batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, batch);
+
+    EXPECT_TRUE(cluster_manager_->removeCluster("readd_cluster", true));
+    EXPECT_FALSE(cluster_manager_->hasCluster("readd_cluster"));
+
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+        makeStaticCluster("readd_cluster", 11004, "0.500s"), "v2", true));
+    EXPECT_TRUE(cluster_manager_->hasCluster("readd_cluster"));
+  }
+
+  EXPECT_TRUE(cluster_manager_->hasCluster("readd_cluster"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("readd_cluster"));
+}
+
+// Verifies that multiple sequential RAII batch update scopes execute correctly on the same
+// cluster manager instance and that pending actions are cleared after each batch flush.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesSequentialBatches) {
+  createWithBasicStaticCluster();
+
+  // First batch adds seq_cluster_1
+  {
+    auto b1 = cluster_manager_->createSourceBatch();
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(makeStaticCluster("seq_cluster_1", 11013),
+                                                      "v1", true));
+  }
+  EXPECT_TRUE(cluster_manager_->hasCluster("seq_cluster_1"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("seq_cluster_1"));
+
+  // Second batch adds seq_cluster_2 and removes seq_cluster_1
+  {
+    auto b2 = cluster_manager_->createSourceBatch();
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(makeStaticCluster("seq_cluster_2", 11014),
+                                                      "v1", true));
+    EXPECT_TRUE(cluster_manager_->removeCluster("seq_cluster_1", true));
+  }
+  EXPECT_FALSE(cluster_manager_->hasCluster("seq_cluster_1"));
+  EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("seq_cluster_1"));
+  EXPECT_TRUE(cluster_manager_->hasCluster("seq_cluster_2"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("seq_cluster_2"));
+}
+
+// Verifies that accumulating clusters in a batch triggers an intermediate flush when reaching
+// DefaultMaxClusterUpdateBatchSize (32), making the first 32 clusters visible in thread-local
+// storage before the batch scope even exits.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesDefaultCapacityFlush) {
+  createWithBasicStaticCluster();
+
+  {
+    auto batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, batch);
+
+    // Queue 31 clusters; since batch size is 32, no intermediate flush has happened yet.
+    for (int i = 0; i < 31; ++i) {
+      EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+          makeStaticCluster(fmt::format("cap_cluster_{}", i), 11100 + i), "v1", true));
+    }
+    // Verify none of the 31 clusters have been dispatched to TLS yet.
+    for (int i = 0; i < 31; ++i) {
+      EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster(fmt::format("cap_cluster_{}", i)));
+    }
+
+    // Adding the 32nd cluster hits DefaultMaxClusterUpdateBatchSize (32) and triggers an
+    // intermediate flush.
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(makeStaticCluster("cap_cluster_31", 11131),
+                                                      "v1", true));
+
+    // All 32 clusters should now be available in TLS while the batch scope is still active.
+    for (int i = 0; i < 32; ++i) {
+      EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster(fmt::format("cap_cluster_{}", i)));
+    }
+
+    // Adding a 33rd cluster queues into the next batch window and is not immediately visible.
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(makeStaticCluster("cap_cluster_32", 11132),
+                                                      "v1", true));
+    EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("cap_cluster_32"));
+  }
+
+  // Once the batch scope exits, the remaining queued cluster (cluster 32) is flushed.
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("cap_cluster_32"));
+}
+
+// Verifies that disabling the batch cluster updates runtime feature flag mid-batch maintains
+// consistent state: queued batch actions flush cleanly upon batch destruction, and subsequent
+// operations fallback to unbatched execution.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesMidBatchRuntimeDisable) {
+  TestScopedRuntime scoped_runtime;
+  createWithBasicStaticCluster();
+
+  {
+    auto batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, batch);
+
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(makeStaticCluster("mid_batch_c1", 11030),
+                                                      "v1", true));
+
+    // Disable the runtime flag mid-batch while batch is still active.
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.batch_cluster_updates", "false"}});
+
+    EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(makeStaticCluster("mid_batch_c2", 11031),
+                                                      "v1", true));
+    // Since batch is active, actions were queued and are not yet in TLS.
+    EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("mid_batch_c1"));
+    EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("mid_batch_c2"));
+  }
+
+  // Batch destruction flushed all pending actions regardless of mid-batch runtime flag flip.
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("mid_batch_c1"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("mid_batch_c2"));
+
+  // New batch creation now returns nullptr due to runtime flag being disabled.
+  EXPECT_EQ(nullptr, cluster_manager_->createSourceBatch());
+
+  // Subsequent updates are applied immediately unbatched.
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+      makeStaticCluster("immediate_after_disable", 11032), "v1", true));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("immediate_after_disable"));
+}
+// Verifies that ADS mux startup is deferred when creating a batch prior to initialize(), and
+// starts upon outermost batch destruction.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesDeferredAdsMuxStartupInActiveBatch) {
+  std::shared_ptr<NiceMock<Config::MockGrpcMux>> ads_mux =
+      std::make_shared<NiceMock<Config::MockGrpcMux>>();
+  ON_CALL(factory_.server_context_.xds_manager_, adsMux()).WillByDefault(Return(ads_mux));
+
+  const std::string yaml = R"EOF(
+  dynamic_resources:
+    ads_config:
+      api_type: GRPC
+      transport_api_version: V3
+      grpc_services:
+      - envoy_grpc:
+          cluster_name: ads_cluster
+  static_resources:
+    clusters:
+    - name: cluster_0
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: cluster_0
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11000
+    - name: ads_cluster
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: ads_cluster
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+  )EOF";
+
+  const auto bootstrap = parseBootstrapFromV3Yaml(yaml);
+  cluster_manager_ = TestClusterManagerImpl::createTestClusterManager(bootstrap, factory_,
+                                                                      factory_.server_context_);
+  ON_CALL(factory_.server_context_, clusterManager()).WillByDefault(ReturnRef(*cluster_manager_));
+
+  EXPECT_CALL(*ads_mux, start()).Times(0);
+
+  {
+    auto batch = cluster_manager_->createSourceBatch();
+    EXPECT_NE(nullptr, batch);
+    THROW_IF_NOT_OK(cluster_manager_->initialize(bootstrap));
+    cluster_manager_->setPrimaryClustersInitializedCb([this, &bootstrap]() {
+      THROW_IF_NOT_OK(cluster_manager_->initializeSecondaryClusters(bootstrap));
+    });
+
+    Mock::VerifyAndClearExpectations(ads_mux.get());
+    EXPECT_CALL(*ads_mux, start());
+  }
+
+  EXPECT_TRUE(cluster_manager_->hasCluster("cluster_0"));
+  EXPECT_TRUE(cluster_manager_->hasCluster("ads_cluster"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("cluster_0"));
+  EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("ads_cluster"));
 }
 
 } // namespace

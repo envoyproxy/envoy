@@ -320,6 +320,7 @@ ClusterManagerImpl::ClusterManagerImpl(const envoy::config::bootstrap::v3::Boots
       stats_(context.serverScope().store()), tls_(context.threadLocal()),
       xds_manager_(context.xdsManager()), random_(context.api().randomGenerator()),
       deferred_cluster_creation_(bootstrap.cluster_manager().enable_deferred_cluster_creation()),
+      max_cluster_update_batch_size_(DefaultMaxClusterUpdateBatchSize),
       bind_config_(bootstrap.cluster_manager().has_upstream_bind_config()
                        ? std::make_optional(bootstrap.cluster_manager().upstream_bind_config())
                        : std::nullopt),
@@ -378,6 +379,60 @@ ClusterManagerImpl::ClusterManagerImpl(const envoy::config::bootstrap::v3::Boots
 
   // Now that the async-client manager is set, the xDS-Manager can be initialized.
   SET_AND_RETURN_IF_NOT_OK(xds_manager_.initialize(bootstrap, this), creation_status);
+}
+
+ClusterUpdateBatchPtr ClusterManagerImpl::createSourceBatch() {
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.batch_cluster_updates")) {
+    return std::make_unique<ClusterUpdateBatchImpl>(*this);
+  }
+  return nullptr;
+}
+
+void ClusterManagerImpl::postOrQueue(TlsUpdateCb&& cb) {
+  if (active_batches_ == 0) {
+    tls_.runOnAllThreads(std::move(cb));
+    return;
+  }
+  pending_tls_callbacks_.push_back(std::move(cb));
+  if (pending_tls_callbacks_.size() >= max_cluster_update_batch_size_) {
+    flushPendingTlsCallbacks();
+  }
+}
+
+void ClusterManagerImpl::startBatch() { active_batches_++; }
+
+void ClusterManagerImpl::endBatch() {
+  ASSERT(active_batches_ > 0); // LCOV_EXCL_LINE
+  active_batches_--;
+  // When all nested batches have completed, drain and dispatch all accumulated
+  // pending thread-local callbacks to worker threads.
+  if (active_batches_ == 0) {
+    flushPendingTlsCallbacks();
+  }
+}
+
+void ClusterManagerImpl::flushPendingTlsCallbacks() {
+  if (!pending_tls_callbacks_.empty()) {
+    // Move all queued callbacks into a shared vector so that a single tls_.runOnAllThreads(...)
+    // call broadcasts all updates/removals to all worker threads together, reducing cross-thread
+    // post overhead from O(K * M) to O(M).
+    auto cbs = std::make_shared<std::vector<TlsUpdateCb>>(std::move(pending_tls_callbacks_));
+    pending_tls_callbacks_.clear();
+    tls_.runOnAllThreads([cbs](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
+      for (auto& cb : *cbs) {
+        cb(cluster_manager);
+      }
+    });
+  }
+
+  // If ADS mux startup was deferred because an RAII batch update was active when the ADS
+  // cluster finished initializing, start it now that all accumulated thread-local cluster
+  // updates have been broadcast to main thread and worker thread-local cluster managers.
+  if (pending_start_ads_mux_ && !ads_mux_initialized_) {
+    xds_manager_.adsMux()->start();
+    ads_mux_initialized_ = true;
+    pending_start_ads_mux_ = false;
+  }
 }
 
 absl::Status
@@ -966,8 +1021,8 @@ bool ClusterManagerImpl::removeCluster(absl::string_view cluster_name, const boo
     active_clusters_.erase(existing_active_cluster);
 
     ENVOY_LOG(debug, "removing cluster {}", cluster_name);
-    tls_.runOnAllThreads([cluster_name = std::string(cluster_name)](
-                             OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
+    postOrQueue([cluster_name = std::string(cluster_name)](
+                    OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
       ASSERT(cluster_manager->thread_local_clusters_.contains(cluster_name) ||
              cluster_manager->thread_local_deferred_clusters_.contains(cluster_name));
       ENVOY_LOG(debug, "removing TLS cluster {}", cluster_name);
@@ -1378,13 +1433,12 @@ void ClusterManagerImpl::postThreadLocalClusterUpdate(ClusterManagerCluster& cm_
           params, cm_cluster.cluster().info(), load_balancer_factory,
           hostSetFactoryOf(cm_cluster.cluster()), host_map, drop_overload, drop_category);
 
-  tls_.runOnAllThreads([info = cm_cluster.cluster().info(), params = std::move(params),
-                        add_or_update_cluster, load_balancer_factory, host_set_factory,
-                        map = std::move(host_map),
-                        cluster_initialization_object = std::move(cluster_initialization_object),
-                        drop_overload, drop_category = std::move(drop_category),
-                        enable_batch_aware_update](
-                           OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
+  postOrQueue([info = cm_cluster.cluster().info(), params = std::move(params),
+               add_or_update_cluster, load_balancer_factory, host_set_factory,
+               map = std::move(host_map),
+               cluster_initialization_object = std::move(cluster_initialization_object),
+               drop_overload, drop_category = std::move(drop_category),
+               enable_batch_aware_update](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
     ASSERT(cluster_manager.has_value(),
            "Expected the ThreadLocalClusterManager to be set during ClusterManagerImpl creation.");
 
@@ -1483,8 +1537,12 @@ void ClusterManagerImpl::postThreadLocalClusterUpdate(ClusterManagerCluster& cm_
   // By this time, the main thread has received the cluster initialization update, so we can start
   // the ADS mux if the ADS mux is dependent on this cluster's initialization.
   if (cm_cluster.requiredForAds() && !ads_mux_initialized_) {
-    xds_manager_.adsMux()->start();
-    ads_mux_initialized_ = true;
+    if (active_batches_ > 0) {
+      pending_start_ads_mux_ = true;
+    } else {
+      xds_manager_.adsMux()->start();
+      ads_mux_initialized_ = true;
+    }
   }
 }
 
