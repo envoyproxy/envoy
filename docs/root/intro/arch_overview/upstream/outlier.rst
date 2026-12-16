@@ -65,10 +65,13 @@ failure percentage detectors count them as successes, and the connect success of
 to the host resets the consecutive count, so
 :ref:`outlier_detection.consecutive_local_origin_failure<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_local_origin_failure>`
 reaches a threshold above 1 from lost connections only when several connections to the host close
-before another request gets an upstream stream. A close that Envoy makes after it detects a
-protocol error still reports one error per request, which on HTTP/3 is only a close with
-``QUIC_HTTP_FRAME_ERROR``. On HTTP/2 the requests that the upstream refuses after a GOAWAY are
-reset as refused streams and still report one error each.
+before another request gets an upstream stream.
+
+With the runtime guard enabled, only a close that resets its requests as a connection termination
+counts once. A close that resets them for another reason still reports one error per request, such
+as an HTTP/2 close after Envoy rejects the upstream's data, an HTTP/3 close that Envoy makes with
+``QUIC_HTTP_FRAME_ERROR`` or that fails the handshake, and the requests that an HTTP/2 upstream
+refuses after a GOAWAY, which are reset as refused streams.
 
 It is important to understand that a cluster may be shared among several filter chains. If one filter chain
 ejects a host based on its outlier detection type, other filter chains will be also affected even though their
