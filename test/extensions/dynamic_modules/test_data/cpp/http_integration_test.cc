@@ -193,11 +193,17 @@ public:
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowOnNewConfigFactory, "throw_on_filter_new");
 
 // Throws from the hook that the configuration names, so the tests can check how the SDK ends the
-// stream. Every hook that runs after the throw logs it, which the tests check never happens.
-class ThrowInHookFilter : public HttpFilter {
+// stream. Each hook that runs after the throw increments throw_in_hook_after_throw_total, and each
+// onDestroy increments throw_in_hook_destroyed_total, which the tests read once the stream is gone.
+struct ThrowInHookMetrics {
+  MetricID after_throw = 0;
+  MetricID destroyed = 0;
+};
+
+class ThrowInHookFilter : public HttpFilter, public HttpCalloutCallback, public HttpStreamCallback {
 public:
-  ThrowInHookFilter(HttpFilterHandle& handle, std::string hook)
-      : handle_(handle), hook_(std::move(hook)) {}
+  ThrowInHookFilter(HttpFilterHandle& handle, std::string hook, ThrowInHookMetrics metrics)
+      : handle_(handle), hook_(std::move(hook)), metrics_(metrics) {}
 
   HeadersStatus onRequestHeaders(HeaderMap&, bool) override {
     reached("request_headers");
@@ -205,7 +211,20 @@ public:
       handle_.getScheduler()->schedule([this]() { reached("scheduled"); });
       return HeadersStatus::Stop;
     }
-    if (hook_ == "request_headers_after_local_reply") {
+    if (hook_ == "http_callout_done") {
+      const HeaderView headers[] = {
+          {":method", "GET"}, {":path", "/callout"}, {":authority", "callout"}};
+      handle_.httpCallout("cluster_0", headers, "", 5000, *this);
+      return HeadersStatus::Stop;
+    }
+    if (hook_ == "http_stream_reset") {
+      // The route answers with a direct response, whose local reply hook resets this stream.
+      const HeaderView headers[] = {
+          {":method", "POST"}, {":path", "/stream"}, {":authority", "callout"}};
+      stream_id_ = handle_.startHttpStream("cluster_0", headers, "", false, 5000, *this).second;
+      return HeadersStatus::Continue;
+    }
+    if (hook_ == "request_headers_after_local_reply" || hook_ == "local_reply") {
       handle_.sendLocalResponse(403, {}, "denied", "throw_in_hook_denied");
       reached("request_headers_after_local_reply");
     }
@@ -231,13 +250,32 @@ public:
     reached("response_trailers");
     return TrailersStatus::Continue;
   }
+  LocalReplyStatus onLocalReply(uint32_t, std::string_view, bool) override {
+    reached("local_reply");
+    if (hook_ == "http_stream_reset" && stream_id_ != 0) {
+      handle_.resetHttpStream(stream_id_);
+    }
+    return LocalReplyStatus::Continue;
+  }
+  void onHttpCalloutDone(HttpCalloutResult, std::span<const HeaderView>,
+                         std::span<const BufferView>) override {
+    reached("http_callout_done");
+  }
+  void onHttpStreamHeaders(uint64_t, std::span<const HeaderView>, bool) override {}
+  void onHttpStreamData(uint64_t, std::span<const BufferView>, bool) override {}
+  void onHttpStreamTrailers(uint64_t, std::span<const HeaderView>) override {}
+  void onHttpStreamComplete(uint64_t) override {}
+  void onHttpStreamReset(uint64_t, HttpStreamResetReason) override {
+    stream_id_ = 0;
+    reached("http_stream_reset");
+  }
   void onStreamComplete() override { reached("stream_complete"); }
-  void onDestroy() override {}
+  void onDestroy() override { handle_.incrementCounterValue(metrics_.destroyed, 1); }
 
 private:
   void reached(std::string_view hook) {
     if (threw_) {
-      DYM_LOG(handle_, LogLevel::Error, "throw_in_hook: {} ran after the filter threw", hook);
+      handle_.incrementCounterValue(metrics_.after_throw, 1);
     }
     if (hook == hook_) {
       threw_ = true;
@@ -247,25 +285,36 @@ private:
 
   HttpFilterHandle& handle_;
   const std::string hook_;
+  const ThrowInHookMetrics metrics_;
   bool threw_ = false;
+  uint64_t stream_id_ = 0;
 };
 
 class ThrowInHookFilterFactory : public HttpFilterFactory {
 public:
-  explicit ThrowInHookFilterFactory(std::string hook) : hook_(std::move(hook)) {}
+  ThrowInHookFilterFactory(std::string hook, ThrowInHookMetrics metrics)
+      : hook_(std::move(hook)), metrics_(metrics) {}
   std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
-    return std::make_unique<ThrowInHookFilter>(handle, hook_);
+    return std::make_unique<ThrowInHookFilter>(handle, hook_, metrics_);
   }
 
 private:
   const std::string hook_;
+  const ThrowInHookMetrics metrics_;
 };
 
 class ThrowInHookConfigFactory : public HttpFilterConfigFactory {
 public:
-  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle&,
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle& handle,
                                             std::string_view config) override {
-    return std::make_unique<ThrowInHookFilterFactory>(std::string(config));
+    ThrowInHookMetrics metrics;
+    auto res = handle.defineCounter("throw_in_hook_after_throw_total");
+    assertEq((uint32_t)res.second, (uint32_t)MetricsResult::Success, "after_throw");
+    metrics.after_throw = res.first;
+    res = handle.defineCounter("throw_in_hook_destroyed_total");
+    assertEq((uint32_t)res.second, (uint32_t)MetricsResult::Success, "destroyed");
+    metrics.destroyed = res.first;
+    return std::make_unique<ThrowInHookFilterFactory>(std::string(config), metrics);
   }
 };
 

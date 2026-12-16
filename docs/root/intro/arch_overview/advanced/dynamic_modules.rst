@@ -187,11 +187,16 @@ The C++ SDK catches every exception that a callback throws at the ABI boundary a
 exception never unwinds into Envoy. An HTTP filter fails closed as the Rust SDK guard does. After a
 request-path, response-path or asynchronous callback throws, the SDK does not call the filter again
 and returns the stop status of each later callback that has one, and it ends the stream once. A
-request-path callback sends a 500 response, unless a local reply was already sent for the stream,
-and a response-path or asynchronous callback resets the stream. The filter's stream complete and
-callout callbacks are not called again, though ``onDestroy`` and the filter's destructor still run.
-An exception in a notification callback, such as a watermark or the local reply callback, is only
-logged, and the filter keeps running.
+request-path callback sends a 500 response with the response code details
+``dynamic_module_filter_exception``, unless a local reply was already sent for the stream, and a
+response-path or asynchronous callback resets the stream. A filter that sent its own local reply
+keeps that reply. The filter's stream complete and callout callbacks are not called again, though
+``onDestroy`` and the filter's destructor still run. An exception in a notification callback, such
+as a watermark or the local reply callback, is only logged, and the filter keeps running. When a
+callout callback that runs inside a notification callback throws, the SDK cannot reset the stream
+from there. Inside a watermark callback it resets the stream from a scheduled event, and inside the
+local reply callback of a reply that another filter sent it resets the stream instead of sending
+that reply.
 
 Disabling HTTP filter hooks
 ---------------------------

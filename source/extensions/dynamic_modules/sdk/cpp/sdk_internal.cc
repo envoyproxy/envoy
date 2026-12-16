@@ -353,7 +353,6 @@ std::unique_ptr<ChildSpan> SpanImpl::spawnChild(std::string_view operation) {
   return std::make_unique<ChildSpanImpl>(host_plugin_ptr_, child);
 }
 
-// HttpFilterHandle implementation
 // What the SDK does to the stream the first time a hook of an HTTP filter throws, on top of
 // returning the hook's fail-closed status, as the Rust SDK does.
 enum class HttpHookFailure {
@@ -368,6 +367,16 @@ enum class HttpHookFailure {
   LogOnly,
 };
 
+// Logs a fixed message at error level, which allocates nothing, so a failure path can log while
+// allocations are refused.
+inline void logFixedError(std::string_view message) noexcept {
+  envoy_dynamic_module_callback_log_v2(
+      envoy_dynamic_module_type_log_level_Error,
+      envoy_dynamic_module_type_module_buffer{message.data(), message.size()},
+      envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
+}
+
+// HttpFilterHandle implementation
 class HttpFilterHandleImpl : public HttpFilterHandle {
 public:
   HttpFilterHandleImpl(void* host_plugin_ptr)
@@ -1112,17 +1121,45 @@ public:
     }
     failed_ = true;
     if (failure == HttpHookFailure::ResetStream) {
-      resetStream(HttpFilterStreamResetReason::LocalReset, "filter exception");
-    } else if (!local_reply_seen_) {
+      logFixedError("an HTTP filter hook threw, so the SDK resets the stream");
+      if (watermark_hook_depth_ > 0) {
+        // A watermark hook runs inside Envoy's walk over the stream's watermark callbacks, which a
+        // reset from here would free, so the reset waits for a scheduled event. The event uses a
+        // scheduler of its own and the id 0, which the filter's scheduler never hands out, so
+        // this allocates nothing in the module.
+        if (reset_scheduler_ == nullptr) {
+          reset_scheduler_ =
+              envoy_dynamic_module_callback_http_filter_scheduler_new(host_plugin_ptr_);
+        }
+        if (reset_scheduler_ != nullptr) {
+          reset_scheduled_ = true;
+          envoy_dynamic_module_callback_http_filter_scheduler_commit(reset_scheduler_, 0);
+        }
+      } else {
+        resetStream(HttpFilterStreamResetReason::LocalReset, "filter exception");
+      }
+    } else if (!local_reply_seen_ && !local_reply_sent_) {
+      logFixedError("an HTTP filter hook threw, so the SDK fails the stream with a 500");
       const HeaderView headers[] = {{"content-type", "text/plain"}};
       sendLocalResponse(500, headers, "Internal Server Error: filter exception",
                         "dynamic_module_filter_exception");
     }
   }
 
+  ~HttpFilterHandleImpl() override {
+    if (reset_scheduler_ != nullptr) {
+      envoy_dynamic_module_callback_http_filter_scheduler_delete(reset_scheduler_);
+    }
+  }
+
   std::unique_ptr<HttpFilter> plugin_;
   bool stream_complete_ = false;
   bool local_reply_sent_ = false;
+  // How many watermark hooks of the filter are on the stack, during which a reset waits for the
+  // event that reset_scheduler_ delivers, and whether that event is due.
+  uint32_t watermark_hook_depth_ = 0;
+  bool reset_scheduled_ = false;
+  void* reset_scheduler_ = nullptr;
   // Set once a hook of the filter threw. The filter may be inconsistent after that, so no later
   // hook calls it, and each hook that returns a status returns its fail-closed one. Otherwise a
   // later body hook that returns Continue would release the headers that the hook that threw had
@@ -1130,7 +1167,8 @@ public:
   bool failed_ = false;
   // Set once Envoy reports a local reply on the stream, by any filter. Envoy answers a local reply
   // made after the response headers were encoded by resetting the stream, which would cut off the
-  // reply that came first, so a request hook that throws after one sends no 500 of its own.
+  // reply that came first, so a request hook that throws after one, or after the filter's own
+  // local reply, which Envoy does not report to a filter of the upstream chain, sends no 500.
   bool local_reply_seen_ = false;
 };
 
@@ -1380,7 +1418,8 @@ template <class T> void* wrapPointer(const T* ptr) {
 
 // Runs a hook of the filter behind HANDLE through the exception barrier. A hook that throws ends
 // the stream as FAILURE says, and a failed filter is never called again, so its hooks return
-// FAIL_CLOSED at once.
+// FAIL_CLOSED at once. A hook that returns after a nested hook of the same filter failed it
+// returns FAIL_CLOSED too, since the stream is ending.
 template <class Status, class Body>
 Status runHttpFilterHook(const char* function_name, HttpFilterHandleImpl& handle,
                          HttpHookFailure failure, Status fail_closed, Body&& body) noexcept {
@@ -1396,7 +1435,7 @@ Status runHttpFilterHook(const char* function_name, HttpFilterHandleImpl& handle
   if (!returned) {
     handle.fail(failure);
   }
-  return status;
+  return handle.failed_ ? fail_closed : status;
 }
 
 // The void returning counterpart of runHttpFilterHook.
@@ -1669,7 +1708,18 @@ void envoy_dynamic_module_on_http_filter_scheduled(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, uint64_t event_id) {
   auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-  if (!plugin_handle || !plugin_handle->scheduler_ || plugin_handle->stream_complete_) {
+  if (!plugin_handle || plugin_handle->stream_complete_) {
+    return;
+  }
+  if (event_id == 0) {
+    // The reset that a hook which threw inside a watermark hook left for this event.
+    if (plugin_handle->reset_scheduled_) {
+      plugin_handle->reset_scheduled_ = false;
+      plugin_handle->resetStream(HttpFilterStreamResetReason::LocalReset, "filter exception");
+    }
+    return;
+  }
+  if (!plugin_handle->scheduler_) {
     return;
   }
   runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_scheduled", *plugin_handle,
@@ -1807,10 +1857,12 @@ void envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_wate
       !plugin_handle->downstream_watermark_callbacks_) {
     return;
   }
+  ++plugin_handle->watermark_hook_depth_;
   runHttpFilterHookVoid(
       "envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark",
       *plugin_handle, HttpHookFailure::LogOnly,
       [&]() { plugin_handle->downstream_watermark_callbacks_->onAboveWriteBufferHighWatermark(); });
+  --plugin_handle->watermark_hook_depth_;
 }
 
 void envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark(
@@ -1821,10 +1873,12 @@ void envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_water
       !plugin_handle->downstream_watermark_callbacks_) {
     return;
   }
+  ++plugin_handle->watermark_hook_depth_;
   runHttpFilterHookVoid(
       "envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark",
       *plugin_handle, HttpHookFailure::LogOnly,
       [&]() { plugin_handle->downstream_watermark_callbacks_->onBelowWriteBufferLowWatermark(); });
+  --plugin_handle->watermark_hook_depth_;
 }
 
 envoy_dynamic_module_type_on_http_filter_local_reply_status
@@ -1839,7 +1893,8 @@ envoy_dynamic_module_on_http_filter_local_reply(
   // Recorded for every local reply, also on a failed filter, since it decides whether a request
   // hook that throws may still send a 500.
   plugin_handle->local_reply_seen_ = true;
-  return runHttpFilterHook(
+  const bool failed_before = plugin_handle->failed_;
+  const auto status = runHttpFilterHook(
       "envoy_dynamic_module_on_http_filter_local_reply", *plugin_handle, HttpHookFailure::LogOnly,
       envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue, [&]() {
         return static_cast<envoy_dynamic_module_type_on_http_filter_local_reply_status>(
@@ -1848,6 +1903,14 @@ envoy_dynamic_module_on_http_filter_local_reply(
                 std::string_view(details.ptr == nullptr ? "" : details.ptr, details.length),
                 reset_imminent));
       });
+  // A nested hook that failed the filter during this hook could not end the stream, since Envoy
+  // drops a reset or a reply made from inside a local reply hook. The failed filter's response
+  // hooks would then hold a reply that another filter sent, so the stream is reset instead. The
+  // filter's own reply skips those hooks and goes out.
+  if (!failed_before && plugin_handle->failed_ && !plugin_handle->local_reply_sent_) {
+    return envoy_dynamic_module_type_on_http_filter_local_reply_status_ContinueAndResetStream;
+  }
+  return status;
 }
 
 void envoy_dynamic_module_on_http_filter_config_http_callout_done(
