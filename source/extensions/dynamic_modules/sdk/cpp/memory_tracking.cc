@@ -39,22 +39,23 @@
 // rejects a stricter limit while one such module is loaded globally, since the modules loaded after
 // it bind its operators and template instantiations and so allocate against its limit, and the
 // library cannot tell which module the global scope holds beyond the first. A module that does not
-// export envoy_dynamic_module_cpp_memory_tracking, which a version script can hide, rejects every
-// stricter limit too, since the global scope would not show it. The checks see only the calls of
-// the module itself, so they cannot tell when a C++ library that the module uses is shared, and the
-// count then misses or miscounts that library's allocations without an error. The library works
+// export envoy_dynamic_module_cpp_memory_tracking, which a version script can hide, tracks nothing
+// and rejects every limit, since the global scope would not show it. The checks see only the calls
+// of the module itself, so they cannot tell when a C++ library that the module uses is shared, and
+// the count then misses or miscounts that library's allocations without an error. The library works
 // only on Linux, and it keeps the module loaded as if do_not_close were set, since exiting threads
 // run its code, which also keeps one pthread key of the process for each module.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
 // read-modify-write in the common case. A batch is 1/8192 of the limit, between 1 KiB and 64 KiB. A
-// slot holds at most two batches of credit, which keeps the credit idle in the slots small when
-// memory is freed by another thread than the one that allocated it. Credit is only reserved within
-// the limit, so the bytes allocated never exceed it, but the credit that other threads hold can
-// make an allocation be refused before the limit, by up to two batches per slot. A thread that
-// exits hands its slot over to the next thread, and a thread that finds every slot taken counts
-// every allocation in the pool.
+// slot holds at most two batches of credit once its thread frees memory under the current batch
+// size, which keeps the credit idle in the slots small when memory is freed by another thread than
+// the one that allocated it. Credit is only reserved within the limit, so the bytes allocated never
+// exceed it, but the credit that other threads hold can make an allocation be refused before the
+// limit, by up to two batches per slot. A thread that exits returns its credit to the pool and
+// hands its slot over to the next thread, and a thread that finds every slot taken counts every
+// allocation in the pool.
 //
 // The get hook reports as reserved_bytes the usable size of the live allocations made through
 // operator new plus the idle credit of the slots, which is the number that the limit is checked
@@ -73,7 +74,7 @@
 // threads of the module allocate, and while it holds a process-wide lock that loading and unloading
 // any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
 // is accepted, and 0 removes the limit. A stricter limit is rejected when the module reserves more
-// than it once the idle credit of the calling thread and of exited threads returns to the pool, and
+// than it once the idle credit of the calling thread and of free slots returns to the pool, and
 // the module then keeps its previous limit and Envoy fails the load. While a stricter limit lands,
 // a reservation made under the previous limit can hold the reserved bytes above it for a moment,
 // which can refuse an allocation that fits.
@@ -92,7 +93,7 @@
 // holds for the module are not counted.
 
 // Marks a module that links this library, so that a lookup in the global scope tells whether such a
-// module is there. A module that does not export it rejects every limit.
+// module is there. A module that does not export it tracks nothing.
 extern "C" void envoy_dynamic_module_cpp_memory_tracking();
 
 namespace Envoy {
@@ -146,11 +147,15 @@ pthread_key_t slot_releaser_key;
 bool slot_releaser_key_created = false;
 constinit pthread_once_t slot_releaser_key_once = PTHREAD_ONCE_INIT;
 
-// The slot keeps its credit, which the next owner keeps using, so the total stays exact.
+// The credit of the slot goes back to the pool, so that an exited thread holds none against the
+// limit. Only the owner writes the credit of its slot, and the slot stays in use until it is free,
+// so nothing else touches it meanwhile. Later frees on the exiting thread count in the pool.
 void releaseThreadSlot(void* slot_plus_one) {
   thread_slot = NoSlot;
-  slot_in_use[reinterpret_cast<uintptr_t>(slot_plus_one) - 1].store(false,
-                                                                    std::memory_order_release);
+  const size_t slot = reinterpret_cast<uintptr_t>(slot_plus_one) - 1;
+  reserved.value.fetch_sub(credits[slot].value.exchange(0, std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  slot_in_use[slot].store(false, std::memory_order_release);
 }
 
 [[gnu::cold, gnu::noinline]] size_t acquireThreadSlot() {
@@ -293,6 +298,21 @@ const char* missingLinkFlag(const Dl_info& own) {
     logTrackingOff(message, static_cast<size_t>(std::clamp<int>(length, 0, sizeof(message) - 1)));
     return;
   }
+  // A version script can hide the marker, which the probe of a stricter limit then could not see
+  // in the global scope. `dladdr` reports only exported symbols, so the marker is exported when the
+  // nearest one starts at its address. An executable, which this library is not meant for, is not
+  // checked.
+  Dl_info marker;
+  if (inSharedObject(own) &&
+      (dladdr(reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking), &marker) == 0 ||
+       marker.dli_saddr != reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking))) {
+    static constexpr char Message[] =
+        "dynamic module memory tracking is off: the module does not export "
+        "envoy_dynamic_module_cpp_memory_tracking, so it reports no memory usage and rejects every "
+        "memory limit. Export the symbol from the module's version script.";
+    logTrackingOff(Message, sizeof(Message) - 1);
+    return;
+  }
   linkage_is_sound = true;
 }
 
@@ -334,37 +354,18 @@ void acceptLimit(int64_t new_limit) {
   limit_reached.store(false, std::memory_order_relaxed);
 }
 
-constexpr char Marker[] = "envoy_dynamic_module_cpp_memory_tracking";
-
 // Whether a new limit could hold the allocations of other modules: the global scope holds a module
 // that links this library, this one or another, whose operators and template instantiations the
-// modules loaded after it bind, or this shared object does not export its marker, which the lookup
-// in the global scope would then miss. The library keeps every module that links it loaded, so such
-// a module stays in the global scope for as long as the process runs. The global scope takes a
-// module in only after its constructors ran, so this is checked when a limit is set rather than at
-// load.
+// modules loaded after it bind. Every shared object that tracks its memory exports the marker, as
+// checkLinkage requires. The library keeps every module that links it loaded, so such a module
+// stays in the global scope for as long as the process runs. The global scope takes a module in
+// only after its constructors ran, so this is checked when a limit is set rather than at load.
 bool limitCouldHoldOtherModules() {
-  Dl_info own;
-  if (dladdr(reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking), &own) == 0) {
-    return true;
-  }
-  if (inSharedObject(own)) {
-    void* self = dlopen(own.dli_fname, RTLD_NOW | RTLD_NOLOAD);
-    const bool exported =
-        self != nullptr &&
-        dlsym(self, Marker) == reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking);
-    if (self != nullptr) {
-      dlclose(self);
-    }
-    if (!exported) {
-      return true;
-    }
-  }
   void* program = dlopen(nullptr, RTLD_NOW | RTLD_NOLOAD);
   if (program == nullptr) {
     return true;
   }
-  const bool global = dlsym(program, Marker) != nullptr;
+  const bool global = dlsym(program, "envoy_dynamic_module_cpp_memory_tracking") != nullptr;
   dlclose(program);
   return global;
 }
@@ -374,20 +375,26 @@ bool setLimit(uint64_t limit_bytes) {
   if (limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
     return false;
   }
+  const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);
   // A stricter limit than the current one is rejected when it could hold the allocations of other
-  // modules. A looser limit or a removal holds less, and Envoy never moves a module it loaded
-  // locally into the global scope, so a limit that was safe stays safe once loosened. The probe
+  // modules. A looser limit or a removal holds less, and Envoy's own loading never moves a module
+  // it loaded locally into the global scope, so a limit that was safe stays safe once loosened.
+  // A module loaded globally that depends on this one would move it there, which this library
+  // cannot see. The probe
   // takes the loader lock, so it runs before limit_update_mutex, which a thread that loads another
-  // module can wait on while it holds the loader lock. Envoy calls the hook under a lock of its
-  // own, so the limit read here does not change before the lock below.
-  if (limit_bytes != 0 &&
-      static_cast<int64_t>(limit_bytes) < limit.load(std::memory_order_seq_cst) &&
-      limitCouldHoldOtherModules()) {
+  // module can wait on while it holds the loader lock.
+  const bool probed = new_limit < limit.load(std::memory_order_seq_cst);
+  if (probed && limitCouldHoldOtherModules()) {
     return false;
   }
-  const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);
   std::lock_guard<std::mutex> lock(limit_update_mutex.value);
   if (!linkage_is_sound) {
+    return false;
+  }
+  // Envoy calls the hook under a lock of its own, so the limit does not change between the read
+  // above and this lock. A limit that became stricter than the current one meanwhile skipped the
+  // probe, so it is rejected.
+  if (!probed && new_limit < limit.load(std::memory_order_relaxed)) {
     return false;
   }
   reclaimIdleCredit();

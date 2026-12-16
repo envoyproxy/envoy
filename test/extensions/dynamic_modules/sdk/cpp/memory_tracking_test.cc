@@ -589,6 +589,26 @@ TEST_F(MemoryTrackingTest, CountsMemoryLeftByExitedThreads) {
   }
 }
 
+// A thread that allocated and freed holds credit in its slot, which goes back to the pool when the
+// thread exits, so exited threads hold nothing against the limit before the next limit is set.
+TEST_F(MemoryTrackingTest, ReturnsTheCreditOfExitedThreads) {
+  const uint64_t before = reservedBytes();
+  // The threads run together, so each takes a slot of its own rather than the slot of the last.
+  std::latch allocated(64);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 64; ++i) {
+    threads.emplace_back([&allocated] {
+      ::operator delete(::operator new(1024));
+      allocated.arrive_and_wait();
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  // Each of those threads held a batch of 64 KiB, which would add 4 MiB if it stayed in the slots.
+  EXPECT_LT(reservedBytes(), before + (1 << 20));
+}
+
 pthread_key_t delete_at_exit_key;
 
 TEST_F(MemoryTrackingTest, ReleasesSlotsFirstUsedAtThreadExit) {

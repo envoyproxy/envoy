@@ -159,6 +159,7 @@ cc_test(
     srcs = ["memory_tracking_interposed_test.cc"],
     data = [
         ":libmemory_tracking_churn.so",
+        ":libmemory_tracking_hidden_marker.so",
         ":libmemory_tracking_interposed.so",
         ":libmemory_tracking_shared_runtime.so",
         ":libmemory_tracking_symbolic.so",
@@ -167,6 +168,7 @@ cc_test(
     ],
     env = {
         "MEMORY_TRACKING_CHURN_MODULE": "$(rootpath :libmemory_tracking_churn.so)",
+        "MEMORY_TRACKING_HIDDEN_MARKER_MODULE": "$(rootpath :libmemory_tracking_hidden_marker.so)",
         "MEMORY_TRACKING_INTERPOSED_MODULE": "$(rootpath :libmemory_tracking_interposed.so)",
         "MEMORY_TRACKING_SHARED_RUNTIME_MODULE": "$(rootpath :libmemory_tracking_shared_runtime.so)",
         "MEMORY_TRACKING_SYMBOLIC_FUNCTIONS_MODULE": "$(rootpath :libmemory_tracking_symbolic_functions.so)",
@@ -222,7 +224,7 @@ cc_binary(
 )
 
 # A module that links the memory tracking library and whose version script exports its hooks and
-# operators and hides the library's marker, for the test that it rejects a limit.
+# operators and hides the library's marker, for the test that it tracks nothing.
 cc_binary(
     name = "libmemory_tracking_hidden_marker.so",
     testonly = True,
@@ -261,7 +263,6 @@ cc_test(
     data = [
         ":libmemory_tracking_all_operators.so",
         ":libmemory_tracking_global.so",
-        ":libmemory_tracking_hidden_marker.so",
         ":libmemory_tracking_hook_only.so",
         ":libmemory_tracking_new_only.so",
         ":libmemory_tracking_second_global.so",
@@ -270,7 +271,6 @@ cc_test(
     env = {
         "MEMORY_TRACKING_ALL_OPERATORS_MODULE": "$(rootpath :libmemory_tracking_all_operators.so)",
         "MEMORY_TRACKING_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_global.so)",
-        "MEMORY_TRACKING_HIDDEN_MARKER_MODULE": "$(rootpath :libmemory_tracking_hidden_marker.so)",
         "MEMORY_TRACKING_HOOK_ONLY_MODULE": "$(rootpath :libmemory_tracking_hook_only.so)",
         "MEMORY_TRACKING_NEW_ONLY_MODULE": "$(rootpath :libmemory_tracking_new_only.so)",
         "MEMORY_TRACKING_SECOND_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_second_global.so)",

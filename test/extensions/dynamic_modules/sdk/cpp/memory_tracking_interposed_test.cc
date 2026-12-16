@@ -149,6 +149,16 @@ TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleLacksBsymbolic) {
   }
 }
 
+// A module whose version script hides the library's marker would not show in the global scope, so
+// it tracks nothing.
+TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleHidesTheMarker) {
+  void* handle = expectTrackingOff("MEMORY_TRACKING_HIDDEN_MARKER_MODULE",
+                                   "does not export envoy_dynamic_module_cpp_memory_tracking");
+  if (handle != nullptr) {
+    dlclose(handle);
+  }
+}
+
 // A module that can be unloaded could leave an exiting thread to run the library after it is gone,
 // so it tracks nothing. Its handle stays open, so that it is never unloaded here.
 TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleLacksNodelete) {

@@ -42,23 +42,6 @@ TEST(MemoryTrackingGlobalTest, TakesLimitWhenLoadedLocally) {
   EXPECT_TRUE(set_memory_limit(0));
 }
 
-// A module whose version script hides the library's marker rejects every limit, even loaded
-// locally, since a lookup in the global scope would miss it, and still takes the removal of one. A
-// module loaded locally that exports the marker still takes a limit, and keeps it for the next
-// test. The tests run in this order, since a module stays loaded.
-TEST(MemoryTrackingGlobalTest, RejectsLimitWhenItHidesTheMarker) {
-  SetMemoryLimit set_memory_limit =
-      loadSetMemoryLimit("MEMORY_TRACKING_HIDDEN_MARKER_MODULE", RTLD_LOCAL);
-  ASSERT_NE(nullptr, set_memory_limit);
-  EXPECT_FALSE(set_memory_limit(uint64_t{1} << 30));
-  EXPECT_TRUE(set_memory_limit(0));
-
-  SetMemoryLimit local_set_memory_limit =
-      loadSetMemoryLimit("MEMORY_TRACKING_LOCAL_MODULE", RTLD_LOCAL);
-  ASSERT_NE(nullptr, local_set_memory_limit);
-  EXPECT_TRUE(local_set_memory_limit(uint64_t{1} << 30));
-}
-
 // Once a module that links the library is loaded globally, the modules loaded after it bind its
 // operators and template instantiations, so every module that links the library rejects a stricter
 // limit: the one loaded globally, a second one loaded globally after it, and one loaded locally.
@@ -67,6 +50,12 @@ TEST(MemoryTrackingGlobalTest, RejectsLimitWhenItHidesTheMarker) {
 // new, as a module linked with a static libstdc++ does, or every form, as a module that does not
 // link the library does, do not change that.
 TEST(MemoryTrackingGlobalTest, RejectsLimitWhenLoadedGlobally) {
+  // The local module takes a limit before any module is loaded globally.
+  SetMemoryLimit local_set_memory_limit =
+      loadSetMemoryLimit("MEMORY_TRACKING_LOCAL_MODULE", RTLD_LOCAL);
+  ASSERT_NE(nullptr, local_set_memory_limit);
+  ASSERT_TRUE(local_set_memory_limit(uint64_t{1} << 30));
+
   ASSERT_NE(nullptr, loadSetMemoryLimit("MEMORY_TRACKING_HOOK_ONLY_MODULE", RTLD_GLOBAL));
   ASSERT_NE(nullptr, load("MEMORY_TRACKING_NEW_ONLY_MODULE", RTLD_GLOBAL));
   ASSERT_NE(nullptr, load("MEMORY_TRACKING_ALL_OPERATORS_MODULE", RTLD_GLOBAL));
@@ -82,10 +71,6 @@ TEST(MemoryTrackingGlobalTest, RejectsLimitWhenLoadedGlobally) {
   EXPECT_FALSE(second_set_memory_limit(uint64_t{1} << 30));
   EXPECT_TRUE(second_set_memory_limit(0));
 
-  // The local module holds the limit of the previous test.
-  SetMemoryLimit local_set_memory_limit =
-      loadSetMemoryLimit("MEMORY_TRACKING_LOCAL_MODULE", RTLD_LOCAL);
-  ASSERT_NE(nullptr, local_set_memory_limit);
   EXPECT_FALSE(local_set_memory_limit(uint64_t{1} << 29));
   EXPECT_TRUE(local_set_memory_limit(uint64_t{1} << 31));
   EXPECT_TRUE(local_set_memory_limit(0));

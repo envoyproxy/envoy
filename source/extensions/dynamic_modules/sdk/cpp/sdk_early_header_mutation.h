@@ -92,6 +92,11 @@ public:
    * chain so no later extension runs. Mutations already applied are kept either way. When this is
    * the last or only extension in the chain, the return value has no effect.
    *
+   * An exception, such as the std::bad_alloc of an allocation that a memory limit refuses, ends the
+   * call, and the request goes on with the mutations already applied. Removing a header allocates
+   * nothing in the module, so a mutation that replaces headers that later filters trust removes
+   * them first and then builds and sets their replacements.
+   *
    * `headers` is the same object as `handle.requestHeaders()`, passed separately for convenience.
    * Neither may be retained beyond this call.
    */

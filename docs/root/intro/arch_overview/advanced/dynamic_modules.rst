@@ -298,53 +298,55 @@ A module built with the C++ SDK reports these statistics and enforces the limit 
 ``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
 ``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
 that does not link it implements neither. The module must reach that ``operator new`` and its own
-vtables even when Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic``
-and ``-Wl,-z,nodelete``, along with ``-ldl`` and ``-pthread``, which a module built outside Bazel
-passes itself. A module that lacks either of the first two, or that reaches another
-``operator new`` or a C++ standard library outside itself such as a shared one, reports no memory
-and rejects every limit, since nothing would enforce it, and logs an error saying so when it loads.
-The module must therefore be a shared object that links the C++ standard library and every C++
-library that it uses statically. While a module that links the library is :ref:`loaded globally
+vtables even when Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic`` and
+``-Wl,-z,nodelete``, along with ``-ldl`` and ``-pthread``, which a module built outside Bazel passes
+itself. A module that lacks either of the first two, or that reaches another ``operator new`` or a
+C++ standard library outside itself such as a shared one, reports no memory and rejects every limit,
+since nothing would enforce it, and logs an error saying so when it loads. The module must therefore
+be a shared object that links the C++ standard library and every C++ library that it uses
+statically. While a module that links the library is :ref:`loaded globally
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`, every module
 that links it rejects a stricter limit, since the modules loaded after it bind its ``operator new``,
 ``operator delete`` and template instantiations and so allocate against its limit, and it still
-takes a looser limit and the removal of one. A module that does not export the symbol
-``envoy_dynamic_module_cpp_memory_tracking``, which a version script can hide, rejects a stricter
-limit too, since the library could not see it in the global scope. The library cannot tell when a
-C++ library that the module uses is shared, and then miscounts that library's allocations without
-an error. The library works only on Linux, and keeps the module loaded as if
-:ref:`do_not_close <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>`
-were set, since exiting threads run its code, so a new file at the same path loads only after a
-restart, and each such module keeps one of the process's thread-specific data keys.
+takes a looser limit and the removal of one. A module loaded globally that depends on a module
+loaded locally moves that one into the global scope too, which the library cannot see, so such a
+dependency is not supported. A module that does not export the symbol
+``envoy_dynamic_module_cpp_memory_tracking``, which a version script can hide, tracks nothing and
+rejects every limit, since the library could not see it in the global scope, and logs why when it
+loads. The library cannot tell when a C++ library that the module uses is shared, and then miscounts
+that library's allocations without an error. The library works only on Linux, and keeps the module
+loaded as if :ref:`do_not_close
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` were set, since
+exiting threads run its code, so a new file at the same path loads only after a restart, and each
+such module keeps one of the process's thread-specific data keys.
 
 The library counts the usable size of every allocation made through ``operator new``, and
-``reserved_bytes`` also counts the credit that the threads of the module hold in reserve, at most two
-batches of up to 64 KiB per thread slot, including the slots of exited threads until a limit is
-next set, since the limit is checked against that sum. A batch is 1/8192 of the limit, between
-1 KiB and 64 KiB, and the library keeps 256 thread slots, so once each thread has freed memory under
-a limit, the idle credit is at most 32 MiB and at most a sixteenth of a limit of 8 MiB or more. Set
-the limit that much above what the module uses. Before a limit is set, each live thread can hold up
-to two batches of 64 KiB, so a first limit set on a module that already runs needs up to 128 KiB
-more per live thread. It does not count memory that C libraries allocate
-with ``malloc``, memory that the module maps with ``mmap``, or memory that Envoy holds for the
-module. Apart from the rules above for modules loaded globally, a module accepts a limit at or
-above the current one, the removal of the limit, and a stricter limit when the reserved bytes fit
-under it. While a stricter limit takes
+``reserved_bytes`` also counts the credit that the threads of the module hold in reserve, at most
+two batches of up to 64 KiB per thread slot, since the limit is checked against that sum, and a
+thread that exits returns its credit. A batch is 1/8192 of the limit, between 1 KiB and 64 KiB, and
+the library keeps 256 thread slots, so once each thread has freed memory under a limit, the idle
+credit is at most 32 MiB and at most a sixteenth of a limit of 8 MiB or more. Set the limit that
+much above what the module uses. Before a limit is set, each live thread can hold up to two batches
+of 64 KiB, so a first limit set on a module that already runs needs up to 128 KiB more per live
+thread. It does not count memory that C libraries allocate with ``malloc``, memory that the module
+maps with ``mmap``, or memory that Envoy holds for the module. Apart from the rules above for
+modules loaded globally, a module accepts a limit at or above the current one, the removal of the
+limit, and a stricter limit when the reserved bytes fit under it. While a stricter limit takes
 effect, an allocation made under the previous one can hold the reserved bytes above it for a moment,
 which can refuse an allocation that fits.
 
 A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
 event hook that does not catch the exception fails as it does on any other exception, and the SDK
-logs the first, second, fourth and each later power of two ``std::bad_alloc`` that its hooks catch. Unlike the Rust SDK, the C++ SDK sends no reply when an HTTP hook fails, so a module that
-must answer catches the exception and answers. A refused allocation in a destructor, in a
-``noexcept`` function or on a thread that the module owns terminates the process, so such code does
-not allocate, or allocates only with a ``std::nothrow`` form and checks for null, which the standard
-containers do not do. An early header mutation that a refused allocation interrupts keeps the
-headers it already changed, and the request goes on without its remaining changes. Removing a header
-allocates nothing in the module, so a mutation that replaces headers that later filters trust
-removes them first and then allocates and sets their replacements. The library logs the
-first refusal under each limit, and counts an allocation that the new handler satisfies as no
-refusal.
+logs the first, second, fourth and each later power of two ``std::bad_alloc`` that its hooks catch.
+Unlike the Rust SDK, the C++ SDK sends no reply when an HTTP hook fails, so a module that must
+answer catches the exception and answers. A refused allocation in a destructor, in a ``noexcept``
+function or on a thread that the module owns terminates the process, so such code does not allocate,
+or allocates only with a ``std::nothrow`` form and checks for null, which the standard containers do
+not do. An early header mutation that a refused allocation interrupts keeps the headers it already
+changed, and the request goes on without its remaining changes. Removing a header allocates nothing
+in the module, so a mutation that replaces headers that later filters trust removes them first and
+then allocates and sets their replacements. The library logs the first refusal under each limit, and
+counts an allocation that the new handler satisfies as no refusal.
 
 Logging
 ---------------------------
