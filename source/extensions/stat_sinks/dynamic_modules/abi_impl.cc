@@ -319,8 +319,11 @@ void envoy_dynamic_module_callback_stat_sink_snapshot_release(
   }
   // The snapshot may hold the last references to some of its stats, which must be destroyed on the
   // main thread, so a release on any other thread hands the snapshot to the main thread to delete.
-  Envoy::Event::Dispatcher& dispatcher = owner->context().main_thread_dispatcher_;
-  if (!dispatcher.isThreadSafe()) {
+  // This checks the thread itself rather than the dispatcher's isThreadSafe(), which accepts every
+  // thread until the dispatcher first runs, as when Envoy flushes stats while shutting down without
+  // having entered its event loop.
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    Envoy::Event::Dispatcher& dispatcher = owner->context().main_thread_dispatcher_;
     dispatcher.post([owner = std::move(owner)]() mutable { owner.reset(); });
   }
 }

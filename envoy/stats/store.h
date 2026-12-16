@@ -72,6 +72,10 @@ public:
    */
   virtual void deliverHistogramToSinks(const Histogram& histogram, uint64_t value) PURE;
 
+  // The lists returned by counters(), gauges(), textReadouts(), and histograms() hold references
+  // to their stats, possibly the last ones to stats of deleted scopes. Once a store has initialized
+  // threading, its stats must be destroyed on the main thread, so release the lists there.
+
   /**
    * @return a list of all known counters.
    */

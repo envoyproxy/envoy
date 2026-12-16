@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <thread>
 #include <vector>
 
 #include "envoy/event/dispatcher.h"
@@ -120,9 +121,10 @@ public:
   void markTextReadoutForDeletion(const TextReadoutSharedPtr& text_readout);
 
   /**
-   * Starts deferring the deletion of evictable stats released off the main thread to
-   * `main_thread_dispatcher`; see `deferEvictableDeletion()`. `ThreadLocalStoreImpl` calls this on
-   * the main thread when it initializes stats threading.
+   * Starts deferring the deletion of evictable stats released on other threads to
+   * `main_thread_dispatcher`; see `deferEvictableDeletion()`. Must be called on the thread that
+   * runs `main_thread_dispatcher`. `ThreadLocalStoreImpl` calls this on the main thread when it
+   * initializes stats threading.
    */
   void initializeThreading(Event::Dispatcher& main_thread_dispatcher);
 
@@ -136,9 +138,10 @@ public:
   /**
    * Called with an evictable stat whose last reference was just released. Once eviction, or the
    * deletion of its evictable scope, drops the scope's reference, code outside the scopes can hold
-   * the last reference and release it on any thread. Off the main thread, while deferral is
-   * active, this queues the stat for deletion on the main thread. The stat may be deleted before
-   * this returns, so the caller must not touch it once this returns true.
+   * the last reference and release it on any thread. On any thread other than the one that called
+   * `initializeThreading()`, while deferral is active, this queues the stat for deletion on the
+   * main thread. The stat may be deleted before this returns, so the caller must not touch it once
+   * this returns true.
    * @param metric the stat to delete, which may wrap the stat whose reference was released.
    * @return true if `metric` will be deleted on the main thread, or false if the caller must
    *         delete it.
@@ -203,6 +206,15 @@ private:
   std::atomic<bool> require_main_thread_deletion_{false};
 #endif
 
+  // The thread that called initializeThreading(), which runs the main thread dispatcher.
+  std::atomic<std::thread::id> main_thread_id_{std::thread::id()};
+
+  // Deletes on the main thread the evictable stats released on other threads; see
+  // deferEvictableDeletion(). Declared after the members that the destructors of the stats it
+  // deletes use, and before the retained stats below, whose release while the allocator is
+  // destroyed calls deferEvictableDeletion().
+  DeferredMetricDeleter deferred_deleter_;
+
   // Retain storage for deleted stats; these are no longer in maps because
   // the matcher-pattern was established after they were created. Since the
   // stats are held by reference in code that expects them to be there, we
@@ -214,11 +226,6 @@ private:
   std::vector<CounterSharedPtr> deleted_counters_ ABSL_GUARDED_BY(mutex_);
   std::vector<GaugeSharedPtr> deleted_gauges_ ABSL_GUARDED_BY(mutex_);
   std::vector<TextReadoutSharedPtr> deleted_text_readouts_ ABSL_GUARDED_BY(mutex_);
-
-  // Deletes on the main thread the evictable stats released off it; see deferEvictableDeletion().
-  // Declared last so that its destructor deletes any stats still queued before the other members
-  // are destroyed.
-  DeferredMetricDeleter deferred_deleter_;
 };
 
 } // namespace Stats

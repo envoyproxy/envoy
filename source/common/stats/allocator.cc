@@ -559,14 +559,20 @@ void Allocator::markTextReadoutForDeletion(const TextReadoutSharedPtr& text_read
 }
 
 void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
+  // Record the thread before deferral becomes active, so that deferEvictableDeletion() reads it
+  // only after seeing deferral active.
+  main_thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
   deferred_deleter_.initialize(main_thread_dispatcher);
 }
 
 void Allocator::shutdownThreading() { deferred_deleter_.shutdown(); }
 
 bool Allocator::deferEvictableDeletion(Metric& metric) {
-  // Check whether deferral is active before identifying the thread, which takes a lock.
-  return deferred_deleter_.active() && !Thread::MainThread::isMainOrTestThread() &&
+  // Compare with the thread that initialized threading rather than calling
+  // Thread::MainThread::isMainOrTestThread(), which takes a lock and also accepts the process's
+  // first thread when the main thread is another one, as in Envoy Mobile.
+  return deferred_deleter_.active() &&
+         std::this_thread::get_id() != main_thread_id_.load(std::memory_order_relaxed) &&
          deferred_deleter_.enqueue(&metric);
 }
 

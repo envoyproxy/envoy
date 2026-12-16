@@ -1332,6 +1332,28 @@ TEST_F(DynamicModuleStatsSinkRetainStoreTest, ReleaseOnAnotherThreadDestroysStat
   EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
 }
 
+// Likewise when the main thread dispatcher has not run yet, as when Envoy flushes stats while
+// shutting down without having entered its event loop. Until it first runs, a dispatcher reports
+// that every thread may use it.
+TEST_F(DynamicModuleStatsSinkRetainStoreTest, ReleaseOnAnotherThreadBeforeDispatcherRuns) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_thread_dispatcher = api->allocateDispatcher("main_thread");
+  DynamicModuleStatsSinkFlushContext context(snapshot_, fixed_tags_, *main_thread_dispatcher);
+  Stats::ScopeSharedPtr scope = store_->createScope("scope.");
+  snapshot_.counters_.push_back({/*delta=*/1, scope->counterFromString("c")});
+  auto* retained = envoy_dynamic_module_callback_stat_sink_snapshot_retain(&context);
+  snapshot_.counters_.clear();
+  scope.reset();
+
+  Thread::ThreadPtr thread = Thread::threadFactoryForTest().createThread(
+      [retained]() { envoy_dynamic_module_callback_stat_sink_snapshot_release(retained); });
+  thread->join();
+  EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
+
+  main_thread_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
+}
+
 // =============================================================================
 // Config gauge and scheduler callbacks
 // =============================================================================
