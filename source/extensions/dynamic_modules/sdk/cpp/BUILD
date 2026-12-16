@@ -77,8 +77,8 @@ MEMORY_TRACKING_LINKOPTS = [
 # enforce the memory limit that Envoy sets, and exports
 # envoy_dynamic_module_on_program_get_memory_usage and
 # envoy_dynamic_module_on_program_set_memory_limit. Link it only into a module that is loaded as a
-# shared object and not globally, with the C++ standard library linked statically, so that exactly
-# the allocations of the module go through it.
+# shared object and not globally, with the C++ standard library and every C++ library it uses linked
+# statically, so that exactly the allocations of the module go through it.
 cc_library(
     name = "memory_tracking",
     srcs = ["memory_tracking.cc"],

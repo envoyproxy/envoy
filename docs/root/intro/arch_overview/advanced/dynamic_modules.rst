@@ -301,7 +301,8 @@ that does not link it implements neither. The module must reach that ``operator 
 Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic-functions``. A module
 that reaches another ``operator new``, or a C++ standard library outside itself such as a shared
 one, reports no memory and rejects every limit, since nothing would enforce it, and logs an error
-saying so when it loads. The module must therefore link the C++ standard library statically, and it
+saying so when it loads. The module must therefore link the C++ standard library statically, and
+every C++ library that it uses too, since the check sees only the calls of the module itself, and it
 must not be :ref:`loaded globally
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`. The library
 works only on Linux, and keeps the module loaded as if :ref:`do_not_close
@@ -313,10 +314,10 @@ The library counts the usable size of every allocation made through ``operator n
 batches of up to 64 KiB per thread slot, including the slots of exited threads until a limit is
 next set, since the limit is checked against that sum. It does not count memory that C libraries
 allocate with ``malloc``, memory that the module maps with ``mmap``, or memory that Envoy holds for
-the module. It always accepts a limit at or above the current one and the removal of the limit, and
-it accepts a stricter limit when the reserved bytes fit under it. While a stricter limit takes
-effect, an allocation made under the previous one
-can hold the reserved bytes above it for a moment, which can refuse an allocation that fits.
+the module. It accepts a limit at or above the current one, the removal of the limit, and a stricter
+limit when the reserved bytes fit under it. While a stricter limit takes effect, an allocation made
+under the previous one can hold the reserved bytes above it for a moment, which can refuse an
+allocation that fits.
 
 A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
 event hook that does not catch the exception fails as it does on any other exception, and the SDK

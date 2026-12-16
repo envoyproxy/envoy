@@ -95,7 +95,11 @@ TEST(MemoryTrackingInterposedTest, ModuleStaysLoadedAfterClose) {
   void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   ASSERT_NE(nullptr, handle) << dlerror();
   ASSERT_EQ(0, dlclose(handle));
-  EXPECT_NE(nullptr, dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD));
+  void* still_loaded = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+  EXPECT_NE(nullptr, still_loaded);
+  if (still_loaded != nullptr) {
+    dlclose(still_loaded);
+  }
 }
 
 } // namespace

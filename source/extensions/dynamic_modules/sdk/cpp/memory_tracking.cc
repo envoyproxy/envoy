@@ -32,8 +32,9 @@
 // The module must reach this operator new, and Envoy may export its own. The library therefore
 // links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new or the
 // C++ standard library elsewhere reports no memory and rejects every limit, since nothing would
-// enforce it. The module must therefore link the C++ standard library statically, and it must not
-// be loaded globally, so that exactly its own allocations go through this operator new. The library
+// enforce it. The module must therefore link the C++ standard library and every C++ library it uses
+// statically, since the check sees only the calls of the module itself, and it must not be loaded
+// globally, so that exactly its own allocations go through this operator new. The library
 // works only on Linux, and it keeps the module loaded as if do_not_close were set, since exiting
 // threads run its code.
 //
@@ -63,7 +64,7 @@
 // hook from the thread that loads or releases a configuration, which can be any thread, while the
 // threads of the module allocate, and while it holds a process-wide lock that loading and unloading
 // any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
-// is always accepted, and 0 removes the limit and returns true. A stricter limit is rejected when
+// is accepted, and 0 removes the limit and returns true. A stricter limit is rejected when
 // the module reserves more than it once the idle credit of the calling thread and of exited threads
 // returns to the pool, and the module then keeps its previous limit and Envoy fails the load. While
 // a stricter limit lands, a reservation made under the previous limit can hold the reserved bytes
@@ -182,7 +183,7 @@ bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage);
 
 // Whether the module reaches the operator new of this library and its own C++ standard library.
 // Written once while the module loads, before Envoy calls any hook.
-bool operator_new_is_own = false;
+bool linkage_is_sound = false;
 
 // Logs at load why the module tracks nothing.
 void logTrackingOff(const char* message, size_t length) {
@@ -191,7 +192,7 @@ void logTrackingOff(const char* message, size_t length) {
                                        envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
 }
 
-[[gnu::constructor]] void findOperatorNew() {
+[[gnu::constructor]] void checkLinkage() {
   Dl_info own;
   if (dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) == 0) {
     return;
@@ -208,8 +209,9 @@ void logTrackingOff(const char* message, size_t length) {
     logTrackingOff(Message, sizeof(Message) - 1);
     return;
   }
-  // A C++ standard library outside the module, such as a shared one, allocates through the operator
-  // new of whichever module it binds to first and frees through its own, so no count would hold.
+  // Code inside a C++ standard library outside the module, such as a shared one, allocates and
+  // frees through another operator new than the code of the module, so memory that one allocates
+  // and the other frees would make the count drift.
   if (!in_module(reinterpret_cast<void*>(&std::get_new_handler))) {
     static constexpr char Message[] =
         "dynamic module memory tracking is off: the module reaches a C++ standard library outside "
@@ -218,11 +220,11 @@ void logTrackingOff(const char* message, size_t length) {
     logTrackingOff(Message, sizeof(Message) - 1);
     return;
   }
-  operator_new_is_own = true;
+  linkage_is_sound = true;
 }
 
 bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage) {
-  if (!operator_new_is_own || !counted_allocation.load(std::memory_order_relaxed)) {
+  if (!linkage_is_sound || !counted_allocation.load(std::memory_order_relaxed)) {
     return false;
   }
   usage.reserved_bytes =
@@ -266,7 +268,7 @@ bool setLimit(uint64_t limit_bytes) {
   }
   const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);
   std::lock_guard<std::mutex> lock(limit_update_mutex.value);
-  if (!operator_new_is_own) {
+  if (!linkage_is_sound) {
     return false;
   }
   reclaimIdleCredit();

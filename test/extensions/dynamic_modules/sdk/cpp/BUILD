@@ -139,7 +139,8 @@ cc_test(
         "MEMORY_TRACKING_SHARED_RUNTIME_MODULE": "$(rootpath :libmemory_tracking_shared_runtime.so)",
         "MEMORY_TRACKING_SYMBOLIC_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
     },
-    # Exports the operator new of the test, which the module then reaches.
+    # Exports the operator new and the C++ standard library of the test, which the modules then
+    # reach.
     linkopts = [
         "-rdynamic",
         "-ldl",
