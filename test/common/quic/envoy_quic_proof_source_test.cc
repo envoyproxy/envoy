@@ -206,19 +206,11 @@ public:
   // socket factory. Does NOT set proof-source-level expectations (ioHandle,
   // findFilterChain, transportSocketFactory) — callers add those as needed.
   void loadCertsIntoFactory(const std::string& cert, bool with_private_key) {
-    auto factory = Extensions::TransportSockets::Tls::TlsCertificateSelectorConfigFactoryImpl::
-        getDefaultTlsCertificateSelectorConfigFactory();
-    ASSERT_TRUE(factory);
-    const Extensions::TransportSockets::Tls::DefaultTlsCertificateSelectorConfig selector_config;
-
-    Server::Configuration::MockGenericFactoryContext ctx;
-    ON_CALL(ctx, serverFactoryContext()).WillByDefault(ReturnRef(factory_context_));
-    // The default selector's config is validated.
-    EXPECT_CALL(ctx, messageValidationVisitor()).Times(testing::AnyNumber());
-    auto tls_certificate_selector_factory_cb = factory->createTlsCertificateSelectorFactory(
-        selector_config, ctx, *mock_context_config_, true);
+    // The default selector with its default configuration, as without a configured selector.
+    Extensions::TransportSockets::Tls::DefaultTlsCertificateSelectorFactory
+        tls_certificate_selector_factory(*mock_context_config_);
     EXPECT_CALL(*mock_context_config_, tlsCertificateSelectorFactory())
-        .WillRepeatedly(ReturnRef(*tls_certificate_selector_factory_cb.value()));
+        .WillRepeatedly(ReturnRef(tls_certificate_selector_factory));
 
     EXPECT_CALL(*mock_context_config_, isReady()).WillRepeatedly(Return(true));
     std::vector<std::reference_wrapper<const Envoy::Ssl::TlsCertificateConfig>> tls_cert_configs{

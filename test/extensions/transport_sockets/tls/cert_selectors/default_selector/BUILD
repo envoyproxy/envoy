@@ -18,7 +18,6 @@ envoy_extension_cc_test(
     deps = [
         "//envoy/registry",
         "//envoy/ssl:handshaker_interface",
-        "//source/common/tls:server_context_lib",
         "//source/extensions/transport_sockets/tls/cert_selectors/default_selector:config",
     ],
 )

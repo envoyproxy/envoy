@@ -3,7 +3,7 @@
 #include "envoy/registry/registry.h"
 #include "envoy/ssl/handshaker.h"
 
-#include "source/common/tls/default_tls_certificate_selector.h"
+#include "source/extensions/transport_sockets/tls/cert_selectors/default_selector/config.h"
 
 #include "gtest/gtest.h"
 

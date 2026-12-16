@@ -127,24 +127,6 @@ private:
   const KeyTypePriority key_type_priority_;
 };
 
-class TlsCertificateSelectorConfigFactoryImpl : public Ssl::TlsCertificateSelectorConfigFactory {
-public:
-  std::string name() const override { return "envoy.tls.certificate_selectors.default"; }
-  absl::StatusOr<Ssl::TlsCertificateSelectorFactoryPtr>
-  createTlsCertificateSelectorFactory(const Protobuf::Message& proto_config,
-                                      Server::Configuration::GenericFactoryContext& factory_context,
-                                      const Ssl::ServerContextConfig& config, bool) override;
-
-  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
-    return std::make_unique<DefaultTlsCertificateSelectorConfig>();
-  }
-
-  static Ssl::TlsCertificateSelectorConfigFactory* getDefaultTlsCertificateSelectorConfigFactory() {
-    static TlsCertificateSelectorConfigFactoryImpl default_tls_certificate_selector_config_factory;
-    return &default_tls_certificate_selector_config_factory;
-  }
-};
-
 } // namespace Tls
 } // namespace TransportSockets
 } // namespace Extensions
