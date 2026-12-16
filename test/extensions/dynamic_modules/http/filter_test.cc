@@ -861,12 +861,35 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamInUpstreamChainReachesTheMo
       .WillByDefault(
           testing::Return(makeOptRef<UpstreamStreamFilterCallbacks>(upstream_callbacks)));
   EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, addDownstreamWatermarkCallbacks(_));
   TestRequestHeaderMapImpl request_headers{{":path", "/"}};
-  EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, true));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
   // The filter creation and the request headers hooks.
   EXPECT_EQ(before + 2, stream_calls_());
+  // Later hooks reach the same filter, which the module creates only once.
+  Buffer::OwnedImpl request_body("request");
+  EXPECT_EQ(FilterDataStatus::Continue, filter->decodeData(request_body, true));
+  EXPECT_EQ(before + 3, stream_calls_());
   EXPECT_FALSE(decoder_callbacks_.stream_info_.hasResponseFlag(
       StreamInfo::CoreResponseFlag::OverloadManager));
+  filter->onDestroy();
+}
+
+// The same holds when the first hook of the filter in an upstream filter chain is the request body.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamInUpstreamChainReachesTheModuleAtTheBody) {
+  auto config = newConfigWithLoadShedPoint();
+  const uint64_t before = stream_calls_();
+  auto filter = newShedFilter(config);
+
+  NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
+  ON_CALL(decoder_callbacks_, upstreamCallbacks())
+      .WillByDefault(
+          testing::Return(makeOptRef<UpstreamStreamFilterCallbacks>(upstream_callbacks)));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  Buffer::OwnedImpl request_body("request");
+  EXPECT_EQ(FilterDataStatus::Continue, filter->decodeData(request_body, true));
+  // The filter creation and the request body hooks.
+  EXPECT_EQ(before + 2, stream_calls_());
   filter->onDestroy();
 }
 

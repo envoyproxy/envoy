@@ -53,9 +53,10 @@ void DynamicModuleHttpFilter::acceptShedStreamInUpstreamChain() {
   if (!shed_load_ || !decoder_callbacks_->upstreamCallbacks().has_value()) {
     return;
   }
-  // Upstream filters get no load shed point, since a local reply of theirs answers one attempt,
-  // which the router can retry. The per-route actions of an upstream composite filter create this
-  // filter as a downstream one, so it only finds out here that it runs in an upstream filter chain.
+  // The factory gives upstream filters no load shed point. The per-route actions of an upstream
+  // composite filter create this filter as a downstream one, so it only finds out here that it runs
+  // in an upstream filter chain.
+  ENVOY_LOG(debug, "dynamic module: not shedding a stream in an upstream filter chain");
   shed_load_ = false;
   in_module_filter_ = config_->on_http_filter_new_(config_->in_module_config_, thisAsVoidPtr());
   maybeRegisterDownstreamWatermarkCallbacks();

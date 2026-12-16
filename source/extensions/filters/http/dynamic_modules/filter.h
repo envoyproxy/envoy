@@ -36,7 +36,8 @@ public:
    * Initializes the in-module filter, unless the load shed point of the configuration sheds the
    * stream, in which case the first request headers, body or trailers hook, or the first response
    * headers, body or trailers hook for a response from the upstream, answers the request without
-   * calling into the module.
+   * calling into the module, unless the filter runs in an upstream filter chain, see
+   * acceptShedStreamInUpstreamChain().
    */
   void initializeInModuleFilter();
 
@@ -314,8 +315,8 @@ public:
 private:
   /**
    * Creates the in-module filter of a stream that the load shed point shed when the filter runs in
-   * an upstream filter chain, so that the stream reaches the module as if the point had accepted
-   * it. Each request and response hook calls this first.
+   * an upstream filter chain, so that the stream reaches the module from that hook on. Each hook
+   * that calls into the module calls this first.
    */
   void acceptShedStreamInUpstreamChain();
 

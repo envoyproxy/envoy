@@ -409,8 +409,7 @@ that the route configuration creates, such as through the :ref:`filter chain fil
 or that FCDS creates, on a listener that bypasses the overload manager still gets the point, and
 sheds. The per-route actions of an upstream composite filter create the filter as a downstream
 one, so it gets the point there too, but it finds at its first hook that it runs in an upstream
-filter chain and never sheds there, since its answer would end one attempt that the router can
-retry.
+filter chain and never sheds there, as no upstream filter does.
 
 The filter answers a shed stream from the first of its request headers, body or trailers hooks that
 runs, or from its response headers, body or trailers hooks for a response from the upstream. A
@@ -429,12 +428,13 @@ apart. The filter's ``503`` has no :ref:`x-envoy-local-overloaded
 ``downstream_rq_overload_close``. The point's ``shed_load_count`` counts it, and also counts
 streams that Envoy answered before they reached the filter, streams for which a matcher skips the
 filter and streams of a filter in an upstream filter chain, so it can exceed the filter's ``503``
-replies. For the same reason, the accepted load
-that a synchronous feedback resource monitor sees includes streams for which the module creates a
-filter but never sees the request. A module that also checks the same point through its own load
-shed point callbacks counts the load of a stream twice, and a point that Envoy itself also checks,
-such as ``envoy.load_shed_points.http_connection_manager_decode_headers``, sheds a stream at either
-check, so name a point of the module's own.
+replies. For the same reason, the accepted load that a synchronous feedback resource monitor sees
+includes streams for which the module creates a filter but never sees the request, and leaves out
+the streams of a filter in an upstream filter chain, which the module serves. A module that also
+checks the same point through its own load shed point callbacks counts the load of a stream twice,
+and a point that Envoy itself also checks, such as
+``envoy.load_shed_points.http_connection_manager_decode_headers``, sheds a stream at either check,
+so name a point of the module's own.
 
 Envoy's load shed points are:
 
