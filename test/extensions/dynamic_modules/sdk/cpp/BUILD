@@ -1,5 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
-load("//bazel:envoy_build_system.bzl", "envoy_cc_test", "envoy_package")
+load("//bazel:envoy_build_system.bzl", "envoy_benchmark_test", "envoy_cc_test", "envoy_package")
 
 licenses(["notice"])  # Apache 2
 
@@ -139,8 +139,8 @@ cc_test(
         "MEMORY_TRACKING_SHARED_RUNTIME_MODULE": "$(rootpath :libmemory_tracking_shared_runtime.so)",
         "MEMORY_TRACKING_SYMBOLIC_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
     },
-    # Exports the operator new and the C++ standard library of the test, which the modules then
-    # reach.
+    # Exports the log callback, the operator new and the std::get_new_handler wrapper of the test,
+    # which the interposed and shared runtime modules reach in place of their own.
     linkopts = [
         "-rdynamic",
         "-ldl",
@@ -154,6 +154,25 @@ cc_test(
         "//source/extensions/dynamic_modules/abi",
         "@googletest//:gtest_main",
     ],
+)
+
+# Measures what the memory tracking library adds to an allocation. It is a plain binary since the
+# library replaces operator new, which the allocator of Envoy's test binaries also defines.
+cc_binary(
+    name = "memory_tracking_speed_test",
+    testonly = True,
+    srcs = ["memory_tracking_speed_test.cc"],
+    linkstatic = True,
+    deps = [
+        "//source/extensions/dynamic_modules/abi",
+        "//source/extensions/dynamic_modules/sdk/cpp:memory_tracking",
+        "@benchmark",
+    ],
+)
+
+envoy_benchmark_test(
+    name = "memory_tracking_speed_test_benchmark_test",
+    benchmark_binary = "memory_tracking_speed_test",
 )
 
 cc_test(

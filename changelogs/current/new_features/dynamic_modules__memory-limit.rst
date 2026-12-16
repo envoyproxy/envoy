@@ -13,4 +13,7 @@ In the C++ SDK, a module that links the ``memory_tracking`` library implements t
 refused allocation throws ``std::bad_alloc``. An event hook that does not catch it fails, and a
 failed request headers hook stops iteration without a reply, so the stream waits for a timeout. A
 refusal in a destructor, a ``noexcept`` function or a thread that the module owns terminates the
-process, so such code allocates with the ``std::nothrow`` forms.
+process, so such code does not allocate, or allocates only with a ``std::nothrow`` form and checks
+for null. The library works on Linux in a module that links the C++ standard library and its C++
+libraries statically and is not loaded globally, as :ref:`the memory statistics
+<arch_overview_dynamic_modules_stats>` describe.

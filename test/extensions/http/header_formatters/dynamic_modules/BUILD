@@ -97,6 +97,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/filters/network/dynamic_modules:config",
         "//source/extensions/http/early_header_mutation/dynamic_modules:config",
         "//source/extensions/http/header_formatters/dynamic_modules:config",
+        "//source/extensions/http/header_formatters/dynamic_modules:header_formatter_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/integration:http_integration_lib",
         "//test/test_common:utility_lib",

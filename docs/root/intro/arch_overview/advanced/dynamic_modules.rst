@@ -298,21 +298,25 @@ A module built with the C++ SDK reports these statistics and enforces the limit 
 ``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
 ``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
 that does not link it implements neither. The module must reach that ``operator new`` even when
-Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic-functions``. A module
-that reaches another ``operator new``, or a C++ standard library outside itself such as a shared
-one, reports no memory and rejects every limit, since nothing would enforce it, and logs an error
-saying so when it loads. The module must therefore link the C++ standard library statically, and
-every C++ library that it uses too, since the check sees only the calls of the module itself, and it
-must not be :ref:`loaded globally
-<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`. The library
-works only on Linux, and keeps the module loaded as if :ref:`do_not_close
+Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic-functions``, along with
+``-Wl,-z,nodelete``, ``-ldl`` and ``-pthread``, which a module built outside Bazel passes itself. A
+module that reaches another ``operator new``, or a C++ standard library outside itself such as a
+shared one, reports no memory and rejects every limit, since nothing would enforce it, and logs an
+error saying so when it loads. The module must therefore be a shared object that links the C++
+standard library and every C++ library that it uses statically, and it must not be :ref:`loaded
+globally <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`. The
+library cannot tell when a C++ library that the module uses is shared, and then miscounts that
+library's allocations without an error. The library works only on Linux, and keeps the module loaded
+as if :ref:`do_not_close
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` were set, since
 exiting threads run its code.
 
 The library counts the usable size of every allocation made through ``operator new``, and
 ``reserved_bytes`` also counts the credit that the threads of the module hold in reserve, at most two
 batches of up to 64 KiB per thread slot, including the slots of exited threads until a limit is
-next set, since the limit is checked against that sum. It does not count memory that C libraries
+next set, since the limit is checked against that sum. A batch is 1/8192 of the limit, and the
+library keeps 256 thread slots, so the idle credit is at most 32 MiB, and at most a sixteenth of a
+limit of 8 MiB or more, which the limit leaves as headroom. It does not count memory that C libraries
 allocate with ``malloc``, memory that the module maps with ``mmap``, or memory that Envoy holds for
 the module. It accepts a limit at or above the current one, the removal of the limit, and a stricter
 limit when the reserved bytes fit under it. While a stricter limit takes effect, an allocation made
@@ -323,8 +327,9 @@ A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::no
 event hook that does not catch the exception fails as it does on any other exception, and the SDK
 logs it. A request headers hook that fails stops iteration without a reply, so the stream waits for
 a timeout. A refused allocation in a destructor, in a ``noexcept`` function or on a thread that the
-module owns terminates the process, so such code allocates with the ``std::nothrow`` forms. The
-library logs the first refusal under each limit.
+module owns terminates the process, so such code does not allocate, or allocates only with a
+``std::nothrow`` form and checks for null, which the standard containers do not do. The library logs
+the first refusal under each limit.
 
 Logging
 ---------------------------

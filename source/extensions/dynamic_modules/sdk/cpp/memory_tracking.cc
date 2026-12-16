@@ -32,11 +32,12 @@
 // The module must reach this operator new, and Envoy may export its own. The library therefore
 // links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new or the
 // C++ standard library elsewhere reports no memory and rejects every limit, since nothing would
-// enforce it. The module must therefore link the C++ standard library and every C++ library it uses
-// statically, since the check sees only the calls of the module itself, and it must not be loaded
-// globally, so that exactly its own allocations go through this operator new. The library
-// works only on Linux, and it keeps the module loaded as if do_not_close were set, since exiting
-// threads run its code.
+// enforce it. The module must therefore link the C++ standard library and every C++ library that
+// the module uses statically, and it must not be loaded globally, so that exactly its own
+// allocations go through this operator new. The checks see only the calls of the module itself, so
+// they cannot tell when a C++ library that the module uses is shared, and the count then misses or
+// miscounts that library's allocations without an error. The library works only on Linux, and it
+// keeps the module loaded as if do_not_close were set, since exiting threads run its code.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
@@ -64,7 +65,7 @@
 // hook from the thread that loads or releases a configuration, which can be any thread, while the
 // threads of the module allocate, and while it holds a process-wide lock that loading and unloading
 // any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
-// is accepted, and 0 removes the limit and returns true. A stricter limit is rejected when
+// is accepted, and 0 removes the limit. A stricter limit is rejected when
 // the module reserves more than it once the idle credit of the calling thread and of exited threads
 // returns to the pool, and the module then keeps its previous limit and Envoy fails the load. While
 // a stricter limit lands, a reservation made under the previous limit can hold the reserved bytes
@@ -75,8 +76,9 @@
 // exception escape fails as it does on any other exception. The SDK logs the exception at error
 // level and returns the result of the hook on failure, so a request headers hook stops iteration
 // without a reply and the stream waits for a timeout. A refused allocation in a destructor, in a
-// `noexcept` function or on a thread that the module owns terminates the process, so such code
-// allocates with the `std::nothrow` forms. The first refusal under each accepted limit is logged.
+// `noexcept` function or on a thread that the module owns terminates the process, so such code does
+// not allocate, or allocates only with a `std::nothrow` form and checks for null, which the
+// standard containers do not do. The first refusal under each accepted limit is logged.
 //
 // The usable size of every allocation is counted, since a delete is not always given the size.
 // Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy
@@ -209,9 +211,9 @@ void logTrackingOff(const char* message, size_t length) {
     logTrackingOff(Message, sizeof(Message) - 1);
     return;
   }
-  // Code inside a C++ standard library outside the module, such as a shared one, allocates and
-  // frees through another operator new than the code of the module, so memory that one allocates
-  // and the other frees would make the count drift.
+  // Code inside a C++ standard library outside the module, such as a shared one, allocates through
+  // whichever operator new it binds to first, which can be Envoy's or another module's, so the
+  // count would drift or cover the allocations of other modules.
   if (!in_module(reinterpret_cast<void*>(&std::get_new_handler))) {
     static constexpr char Message[] =
         "dynamic module memory tracking is off: the module reaches a C++ standard library outside "
