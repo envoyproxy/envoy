@@ -161,11 +161,12 @@ void releaseThreadSlot(void* slot_plus_one) {
 }
 
 [[gnu::cold, gnu::noinline]] size_t acquireThreadSlot() {
-  // A thread that finds every slot taken does not look again.
-  thread_slot = NoSlot;
+  // A thread that allocates before the module is pinned counts in the pool and looks again at its
+  // next allocation, while a thread that finds every slot taken does not look again.
   if (!module_pinned.load(std::memory_order_acquire)) {
     return NoSlot;
   }
+  thread_slot = NoSlot;
   pthread_once(&slot_releaser_key_once, [] {
     slot_releaser_key_created = pthread_key_create(&slot_releaser_key, releaseThreadSlot) == 0;
   });
