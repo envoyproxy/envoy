@@ -1850,9 +1850,9 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) 
   EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
 }
 
-// The first pick after the window rebuilds only the priority it picks from, so a priority that
-// takes no traffic keeps its schedule until its own first pick.
-TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRebuildsOnlyPickedPriority) {
+// The window ends for every priority at once, so the first pick after it rebuilds every priority,
+// including one that takes no traffic.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRebuildsEveryPriority) {
   round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
   host_set_.healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
                               makeTestHost(info_, "tcp://127.0.0.1:81")};
@@ -1868,7 +1868,30 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRebuildsOnlyPickedPriority)
   simTime().advanceTimeWait(std::chrono::seconds(61));
   const auto host = lb_->chooseHost(nullptr).host;
   EXPECT_TRUE(host == host_set_.healthy_hosts_[0] || host == host_set_.healthy_hosts_[1]);
-  EXPECT_EQ(2, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+}
+
+// Hosts peeked for preconnect during the window came from the old schedule, so the first peek after
+// the window drops them as a host update does, and preconnecting resumes from the new schedule up
+// to its limit of one peek per healthy host.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndDropsPeeksFromOldSchedule) {
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_EQ(nullptr, lb_->peekAnotherHost(nullptr));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  const auto first = lb_->peekAnotherHost(nullptr);
+  const auto second = lb_->peekAnotherHost(nullptr);
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+  EXPECT_EQ(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_EQ(first, lb_->chooseHost(nullptr).host);
+  EXPECT_EQ(second, lb_->chooseHost(nullptr).host);
 }
 
 TEST_P(RoundRobinLoadBalancerTest, SlowStartNoWait) {

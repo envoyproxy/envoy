@@ -652,7 +652,9 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsWeightedSchedule) {
   EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
 }
 
-// The guard is read when a rebuild is due, so turning it off reaches a balancer that exists.
+// The guard is read once, when the window ends, so turning it off reaches a balancer that exists. A
+// balancer whose window ended with the guard off keeps its schedule until a host update, and the end
+// of the next window reads the guard again.
 TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) {
   TestScopedRuntime scoped_runtime;
   envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
@@ -673,6 +675,16 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled
 
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.edf_lb_refresh_after_slow_start", "true"}});
+  EXPECT_NE(nullptr, lb_2.chooseHost(nullptr).host);
+  EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+
+  auto host3 = makeTestHost(info_, "tcp://127.0.0.1:82");
+  hostSet().healthy_hosts_.push_back(host3);
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  hostSet().runCallbacks({host3}, {});
+  EXPECT_LT(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
   EXPECT_NE(nullptr, lb_2.chooseHost(nullptr).host);
   EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
 }
