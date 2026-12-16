@@ -1607,8 +1607,8 @@ TEST_P(WasmCommonTest, RedisCallAbiBoundaryThroughRealModule) {
   ASSERT_TRUE(args.SerializeToString(&serialized_args));
 
   testing::NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
-  ON_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view(kCluster)))
-      .WillByDefault(Return(&thread_local_cluster));
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view(kCluster)))
+      .WillOnce(Return(&thread_local_cluster));
 
   envoy::extensions::wasm::v3::PluginConfig plugin_config;
   *plugin_config.mutable_vm_config()->mutable_runtime() =
