@@ -364,6 +364,7 @@ envoy_cc_test(
     deps = [
         ":http_integration_lib",
         "//source/common/upstream:load_balancer_context_base_lib",
+        "//source/extensions/load_balancing_policies/ring_hash:config",
         "//test/config:utility_lib",
         "//test/integration/filters:eds_ready_filter_config_lib",
         "//test/test_common:network_utility_lib",
