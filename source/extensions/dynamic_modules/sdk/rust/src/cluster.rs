@@ -213,8 +213,8 @@ pub trait EnvoyAsyncHostSelectionComplete: Send {
   /// The module may call this from any thread, inside [`ClusterLb::choose_host`] included. Envoy
   /// delivers the result later on the thread that called `choose_host`, never inside this call.
   /// Envoy drops the result when `choose_host` answered synchronously and when the selection was
-  /// cancelled first. It also drops a result for a load balancer that is already gone, so the
-  /// request then waits for its own timeout, which is a known limitation. Envoy tells selections
+  /// cancelled first. When the load balancer is destroyed, Envoy fails every selection still in
+  /// flight with no host and drops any result that arrives after that. Envoy tells selections
   /// apart by their request context, which every attempt of the same request shares and which a
   /// later request can reuse once the earlier one is gone, so a result that arrives after another
   /// selection with the same context has started on this load balancer counts as the result of

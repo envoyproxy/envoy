@@ -1687,7 +1687,9 @@ TEST_P(QuicHttpIntegrationTest, EcdhCurvesPerFilterChain) {
     ASSERT_TRUE(response->waitForEndStream());
     codec_client_->close();
   }
-  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_, 0));
+  // Both requests are complete, so the second entry may already be in the log when the first is
+  // read.
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_, 0, /*allow_excess_entries=*/true));
   EXPECT_EQ("P-256", waitForAccessLog(access_log_name_, 1));
 }
 

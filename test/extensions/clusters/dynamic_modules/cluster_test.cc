@@ -4688,7 +4688,8 @@ TEST_F(DynamicModuleClusterTest, AsyncSelectionCompleteAfterCancelableDestroyedD
 }
 
 // A `cancelable` may outlive its load balancer. Its destructor must still be able to drop its
-// entry, which is why the registry is shared rather than owned by the load balancer.
+// entry, which is why the registry is shared rather than owned by the load balancer. Destroying it
+// before the posted failure runs means the failure is not delivered.
 TEST_F(DynamicModuleClusterTest, AsyncSelectionCancelableOutlivesLoadBalancer) {
   auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
   ASSERT_OK(result);
@@ -4702,10 +4703,98 @@ TEST_F(DynamicModuleClusterTest, AsyncSelectionCancelableOutlivesLoadBalancer) {
   auto response = lb_instance->chooseHost(&context);
   ASSERT_NE(response.cancelable, nullptr);
 
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
   lb_instance.reset();
-  // Cancelling and destroying after the load balancer is gone must not touch freed memory.
-  response.cancelable->cancel();
+  ASSERT_EQ(posted.size(), 1);
+  // Destroying after the load balancer is gone must not touch freed memory.
   response.cancelable.reset();
+  posted[0]();
+}
+
+// Destroying the load balancer fails each selection still in flight with no host on its thread, so
+// the stream does not wait for its timeout. A cancelled selection is not touched, and a late module
+// result is dropped.
+TEST_F(DynamicModuleClusterTest, LoadBalancerDestroyFailsInFlightSelections) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  void* raw_lb_ptr = lb_instance.get();
+
+  NiceMock<Upstream::MockLoadBalancerContext> in_flight;
+  NiceMock<Upstream::MockLoadBalancerContext> cancelled;
+  auto in_flight_response = lb_instance->chooseHost(&in_flight);
+  auto cancelled_response = lb_instance->chooseHost(&cancelled);
+  ASSERT_NE(in_flight_response.cancelable, nullptr);
+  ASSERT_NE(cancelled_response.cancelable, nullptr);
+  cancelled_response.cancelable->cancel();
+
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  EXPECT_CALL(in_flight, onAsyncHostSelection(_, _)).Times(0);
+  EXPECT_CALL(cancelled, onAsyncHostSelection(_, _)).Times(0);
+  lb_instance.reset();
+  // Nothing reaches the router inside the destructor.
+  testing::Mock::VerifyAndClearExpectations(&in_flight);
+  ASSERT_EQ(posted.size(), 2);
+
+  // Like the router, drop the `cancelable` when the selection completes.
+  EXPECT_CALL(in_flight, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+        EXPECT_EQ(host, nullptr);
+        EXPECT_EQ(details, "load_balancer_destroyed");
+        in_flight_response.cancelable.reset();
+      });
+  EXPECT_CALL(cancelled, onAsyncHostSelection(_, _)).Times(0);
+  for (auto& cb : posted) {
+    cb();
+  }
+  EXPECT_EQ(in_flight_response.cancelable, nullptr);
+
+  posted.clear();
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      raw_lb_ptr, static_cast<Upstream::LoadBalancerContext*>(&in_flight), nullptr, {"late", 4});
+  EXPECT_TRUE(posted.empty());
+}
+
+// A module result posted before the load balancer is destroyed is delivered once, and the failure
+// posted on destruction for the same selection is dropped.
+TEST_F(DynamicModuleClusterTest, LoadBalancerDestroyAfterPostedResultDeliversResultOnce) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto response = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), context_ptr, nullptr, {"resolved", 8});
+  lb_instance.reset();
+  ASSERT_EQ(posted.size(), 2);
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&&, std::string&& details) {
+        EXPECT_EQ(details, "resolved");
+      });
+  for (auto& cb : posted) {
+    cb();
+  }
 }
 
 // The router can keep a `cancelable` past a CDS removal of its cluster. The `cancelable` holds the
@@ -4759,7 +4848,10 @@ TEST_F(DynamicModuleClusterTest, PostedAsyncSelectionCompletionHoldsTheClusterWe
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
   std::weak_ptr<DynamicModuleCluster> cluster_weak;
   std::unique_ptr<Upstream::AsyncHostSelectionHandle> cancelable;
-  Event::PostCb posted;
+  // The module's result, then the load balancer's destroy-time failure, which the result claims.
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
   {
     auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
     ASSERT_OK(result);
@@ -4773,12 +4865,12 @@ TEST_F(DynamicModuleClusterTest, PostedAsyncSelectionCompletionHoldsTheClusterWe
     cancelable = std::move(lb_instance->chooseHost(context_ptr).cancelable);
     ASSERT_NE(cancelable, nullptr);
 
-    expectPostCaptured(posted);
     envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
         static_cast<void*>(lb_instance.get()), context_ptr,
         const_cast<Upstream::Host*>(result_hosts[0].get()), {"resolved", 8});
-    ASSERT_NE(posted, nullptr);
+    ASSERT_EQ(posted.size(), 1);
   }
+  ASSERT_EQ(posted.size(), 2);
 
   EXPECT_TRUE(cluster_weak.expired());
   EXPECT_CALL(context, onAsyncHostSelection(_, _))
@@ -4786,7 +4878,9 @@ TEST_F(DynamicModuleClusterTest, PostedAsyncSelectionCompletionHoldsTheClusterWe
         EXPECT_EQ(host, nullptr);
         EXPECT_EQ(details, "resolved");
       });
-  posted();
+  for (auto& cb : posted) {
+    cb();
+  }
 }
 
 // A pending selection can hold the last reference to the cluster config after the cluster is gone,

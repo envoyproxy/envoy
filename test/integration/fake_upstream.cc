@@ -388,6 +388,32 @@ void FakeStream::finishGrpcStream(Grpc::Status::GrpcStatus status) {
       {"grpc-status", std::to_string(static_cast<uint32_t>(status))}});
 }
 
+AssertionResult FakeStream::waitForGrpcFrame(Event::Dispatcher& client_dispatcher,
+                                             milliseconds timeout) {
+  Event::TestTimeSystem::RealTimeBound bound(timeout);
+  absl::MutexLock lock(lock_);
+  while (decoded_grpc_frames_.empty()) {
+    if (body_.length() == 0 &&
+        !waitForWithDispatcherRun(
+            time_system_, lock_,
+            [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) { return body_.length() > 0; },
+            client_dispatcher, bound.timeLeft()) &&
+        body_.length() == 0) {
+      return AssertionFailure() << (grpc_decoder_.hasBufferedData()
+                                        ? "Timed out waiting for end of gRPC message."
+                                        : "Timed out waiting for start of gRPC message.");
+    }
+    // Decode outside absl::Condition because absl::Mutex may evaluate predicates on the unlocking
+    // thread. decode() drains body_ on OkStatus(), so each iteration makes progress.
+    const absl::Status status = grpc_decoder_.decode(body_, decoded_grpc_frames_);
+    if (!status.ok()) {
+      return AssertionFailure() << "Couldn't decode gRPC data frame (" << status.message()
+                                << "): " << body_.toString();
+    }
+  }
+  return AssertionSuccess();
+}
+
 class TestHttp1ServerConnectionImpl : public Http::Http1::ServerConnectionImpl {
 public:
   using Http::Http1::ServerConnectionImpl::ServerConnectionImpl;

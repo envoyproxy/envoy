@@ -318,15 +318,6 @@ void EdsClusterImpl::BatchUpdateHelper::updateLocalityEndpoints(
           returnOrThrow(parent_.resolveProtoAddress(additional_address.address()));
       address_list.emplace_back(address);
     }
-    if (!Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.happy_eyeballs_sort_non_ip_addresses")) {
-      for (const Network::Address::InstanceConstSharedPtr& address : address_list) {
-        // All addresses must by IP addresses.
-        if (!address->ip()) {
-          throwEnvoyExceptionOrPanic("additional_addresses must be IP addresses.");
-        }
-      }
-    }
   }
 
   // When the configuration contains duplicate hosts, only the first one will be retained.

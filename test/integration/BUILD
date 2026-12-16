@@ -1883,6 +1883,24 @@ envoy_cc_test_library(
     ]),
 )
 
+envoy_cc_test(
+    name = "fake_upstream_test",
+    srcs = ["fake_upstream_test.cc"],
+    deps = [
+        ":fake_upstream_lib",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/grpc:codec_lib",
+        "//source/common/grpc:common_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/http:http_mocks",
+        "//test/mocks/network:network_mocks",
+        "//test/proto:helloworld_proto_cc_proto",
+        "//test/test_common:environment_lib",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:utility_lib",
+    ],
+)
+
 envoy_cc_test_library(
     name = "common_extensions_lib",
     deps = [

@@ -212,39 +212,13 @@ public:
   ABSL_MUST_USE_RESULT testing::AssertionResult
   waitForGrpcMessage(Event::Dispatcher& client_dispatcher, T& message,
                      std::chrono::milliseconds timeout = TestUtility::DefaultTimeout) {
-    Event::TestTimeSystem::RealTimeBound bound(timeout);
     ENVOY_LOG(debug, "Waiting for gRPC message...");
-    if (!decoded_grpc_frames_.empty()) {
-      decodeGrpcFrame(message);
-      return AssertionSuccess();
-    }
-    if (!waitForData(client_dispatcher, 5, timeout)) {
-      return testing::AssertionFailure() << "Timed out waiting for start of gRPC message.";
-    }
-    int last_body_size = 0;
-    {
-      absl::MutexLock lock(lock_);
-      last_body_size = body_.length();
-      if (!grpc_decoder_.decode(body_, decoded_grpc_frames_).ok()) {
-        return testing::AssertionFailure()
-               << "Couldn't decode gRPC data frame: " << body_.toString();
-      }
-    }
-    if (decoded_grpc_frames_.empty()) {
-      if (!waitForData(client_dispatcher, grpc_decoder_.length() - last_body_size,
-                       bound.timeLeft())) {
-        return testing::AssertionFailure() << "Timed out waiting for end of gRPC message.";
-      }
-      {
-        absl::MutexLock lock(lock_);
-        if (!grpc_decoder_.decode(body_, decoded_grpc_frames_).ok()) {
-          return testing::AssertionFailure()
-                 << "Couldn't decode gRPC data frame: " << body_.toString();
-        }
-      }
+    const testing::AssertionResult result = waitForGrpcFrame(client_dispatcher, timeout);
+    if (!result) {
+      return result;
     }
     decodeGrpcFrame(message);
-    return AssertionSuccess();
+    return testing::AssertionSuccess();
   }
 
   // Http::StreamDecoder
@@ -310,6 +284,10 @@ protected:
   FakeHttpConnection& parent_;
 
 private:
+  ABSL_MUST_USE_RESULT
+  testing::AssertionResult waitForGrpcFrame(Event::Dispatcher& client_dispatcher,
+                                            std::chrono::milliseconds timeout);
+
   class FakeStreamRequestDecoderHandle : public Http::RequestDecoderHandle {
   public:
     explicit FakeStreamRequestDecoderHandle(FakeStream& stream) : stream_(stream) {}

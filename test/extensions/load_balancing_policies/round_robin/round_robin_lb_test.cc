@@ -1784,6 +1784,146 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWithMinWeightPercent) {
   EXPECT_DOUBLE_EQ(slow_start_min_weight_percent, 0.3);
 }
 
+// A weighted schedule built during slow start holds each host's slow start weight until it is
+// picked, so without a rebuild the heavy host takes every pick for a while after the window. The
+// rebuild restores the full weights. A schedule rebuilt on every pick would restart from the same
+// seed and pick one host each time. The seed is pinned at 0, where either defect shows within eight
+// picks.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsWeightedRotation) {
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  EXPECT_CALL(random_, random()).WillRepeatedly(Return(0));
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80", 1),
+                              makeTestHost(info_, "tcp://127.0.0.1:81", 3)};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+
+  int light = 0;
+  int heavy = 0;
+  for (int i = 0; i < 8; ++i) {
+    const auto host = lb_->chooseHost(nullptr).host;
+    light += host == hostSet().healthy_hosts_[0] ? 1 : 0;
+    heavy += host == hostSet().healthy_hosts_[1] ? 1 : 0;
+  }
+  EXPECT_GE(light, 1);
+  EXPECT_GE(heavy, 5);
+  EXPECT_EQ(8, light + heavy);
+}
+
+// Equal weight hosts in slow start get an EDF schedule, and the first pick after the window ends
+// rebuilds the schedulers so round robin goes back to its unweighted rotation.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRestoresUnweightedPick) {
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  EXPECT_LT(0, EdfLoadBalancerBasePeer::edfSchedulerCount(static_cast<EdfLoadBalancerBase&>(*lb_)));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  const auto first = lb_->chooseHost(nullptr).host;
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(static_cast<EdfLoadBalancerBase&>(*lb_)));
+  const auto second = lb_->chooseHost(nullptr).host;
+  EXPECT_NE(first, second);
+  EXPECT_EQ(first, lb_->chooseHost(nullptr).host);
+}
+
+// With the guard off, neither a peek nor a pick after the window rebuilds the schedulers or drops
+// the peeks, so round robin keeps the schedule it built during the window. Turning the guard on
+// rebuilds them at the next peek.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.edf_lb_refresh_after_slow_start", "false"}});
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  const auto& edf_lb = static_cast<EdfLoadBalancerBase&>(*lb_);
+  const size_t schedulers = EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb);
+  EXPECT_LT(0, schedulers);
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  EXPECT_EQ(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+  EXPECT_NE(nullptr, lb_->chooseHost(nullptr).host);
+  EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.edf_lb_refresh_after_slow_start", "true"}});
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+}
+
+// The window ends for every priority at once, so the first pick after it rebuilds every priority,
+// including one that takes no traffic.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRebuildsEveryPriority) {
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  host_set_.healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  host_set_.hosts_ = host_set_.healthy_hosts_;
+  failover_host_set_.healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:82"),
+                                       makeTestHost(info_, "tcp://127.0.0.1:83")};
+  failover_host_set_.hosts_ = failover_host_set_.healthy_hosts_;
+  init(false);
+  const auto& edf_lb = static_cast<EdfLoadBalancerBase&>(*lb_);
+  // All hosts and healthy hosts for each of the two priorities.
+  EXPECT_EQ(4, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  const auto host = lb_->chooseHost(nullptr).host;
+  EXPECT_TRUE(host == host_set_.healthy_hosts_[0] || host == host_set_.healthy_hosts_[1]);
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+}
+
+// A host update after the window rebuilds only its own priority, so the first pick after it still
+// rebuilds the other priority, whose schedule was built during the window.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndHostUpdateKeepsOtherPriorityRebuild) {
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  host_set_.healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  host_set_.hosts_ = host_set_.healthy_hosts_;
+  failover_host_set_.healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:82", 1),
+                                       makeTestHost(info_, "tcp://127.0.0.1:83", 3)};
+  failover_host_set_.hosts_ = failover_host_set_.healthy_hosts_;
+  init(false);
+  const auto& edf_lb = static_cast<EdfLoadBalancerBase&>(*lb_);
+  EXPECT_EQ(4, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  failover_host_set_.runCallbacks({}, {});
+  EXPECT_EQ(4, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+  EXPECT_NE(nullptr, lb_->chooseHost(nullptr).host);
+  // Only the unequal weights of the second priority keep their schedules.
+  EXPECT_EQ(2, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+}
+
+// Hosts peeked for preconnect during the window came from the old schedule, so the first peek after
+// the window drops them as a host update does, and preconnecting resumes from the new schedule up
+// to its limit of one peek per healthy host.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndDropsPeeksFromOldSchedule) {
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_EQ(nullptr, lb_->peekAnotherHost(nullptr));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  const auto first = lb_->peekAnotherHost(nullptr);
+  const auto second = lb_->peekAnotherHost(nullptr);
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+  EXPECT_EQ(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_EQ(first, lb_->chooseHost(nullptr).host);
+  EXPECT_EQ(second, lb_->chooseHost(nullptr).host);
+}
+
 TEST_P(RoundRobinLoadBalancerTest, SlowStartNoWait) {
   const auto initial_time = simTime().monotonicTime();
   round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);

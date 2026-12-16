@@ -157,7 +157,9 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
   const envoy_dynamic_module_type_on_http_filter_request_headers_status status =
       config_->on_http_filter_request_headers_(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   decode_in_continue_ =
-      status == envoy_dynamic_module_type_on_http_filter_request_headers_status_Continue;
+      status == envoy_dynamic_module_type_on_http_filter_request_headers_status_Continue ||
+      status ==
+          envoy_dynamic_module_type_on_http_filter_request_headers_status_ContinueAndDontEndStream;
   return static_cast<FilterHeadersStatus>(status);
 };
 
@@ -206,7 +208,6 @@ FilterMetadataStatus DynamicModuleHttpFilter::decodeMetadata(MetadataMap&) {
 void DynamicModuleHttpFilter::decodeComplete() {}
 
 Filter1xxHeadersStatus DynamicModuleHttpFilter::encode1xxHeaders(ResponseHeaderMap&) {
-  encode_in_continue_ = true;
   return Filter1xxHeadersStatus::Continue;
 }
 
@@ -224,12 +225,16 @@ FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, b
   const envoy_dynamic_module_type_on_http_filter_response_headers_status status =
       on_response_headers(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   encode_in_continue_ =
-      status == envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue;
+      status == envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue ||
+      status ==
+          envoy_dynamic_module_type_on_http_filter_response_headers_status_ContinueAndDontEndStream;
   return static_cast<FilterHeadersStatus>(status);
 };
 
 FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bool end_of_stream) {
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
+    // A data Continue resumes a filter that stopped on headers, so the direction is continued.
+    encode_in_continue_ = true;
     return FilterDataStatus::Continue;
   }
   const auto on_response_body = config_->on_http_filter_response_body_;
@@ -250,6 +255,8 @@ FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bo
 
 FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&) {
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
+    // As in encodeData(), a trailers Continue resumes the filter.
+    encode_in_continue_ = true;
     return FilterTrailersStatus::Continue;
   }
   const auto on_response_trailers = config_->on_http_filter_response_trailers_;
@@ -437,17 +444,38 @@ void DynamicModuleHttpFilter::onScheduled(uint64_t event_id) {
 }
 
 void DynamicModuleHttpFilter::continueDecoding() {
-  if (decoder_callbacks_ && !decode_in_continue_ && !streamControlBlocked("continue_decoding")) {
-    decoder_callbacks_->continueDecoding();
-    decode_in_continue_ = true;
+  if (decoder_callbacks_ == nullptr || streamControlBlocked("continue_decoding")) {
+    return;
   }
+  if (decode_in_continue_) {
+    // A module that continues from inside its request headers hook and then stops lands here,
+    // and its stream stalls, so say why.
+    ENVOY_STREAM_LOG(debug,
+                     "dynamic module continue_decoding ignored, the request is iterating, "
+                     "filter_name={}",
+                     *decoder_callbacks_, getFilterConfig().filterName());
+    return;
+  }
+  // Set before the call, since the filter manager can replay the buffered body and trailers into
+  // this filter before it returns, and a hook that stops again has to keep its stop.
+  decode_in_continue_ = true;
+  decoder_callbacks_->continueDecoding();
 }
 
 void DynamicModuleHttpFilter::continueEncoding() {
-  if (encoder_callbacks_ && !encode_in_continue_ && !streamControlBlocked("continue_encoding")) {
-    encoder_callbacks_->continueEncoding();
-    encode_in_continue_ = true;
+  if (encoder_callbacks_ == nullptr || streamControlBlocked("continue_encoding")) {
+    return;
   }
+  if (encode_in_continue_) {
+    ENVOY_STREAM_LOG(debug,
+                     "dynamic module continue_encoding ignored, the response is iterating, "
+                     "filter_name={}",
+                     *encoder_callbacks_, getFilterConfig().filterName());
+    return;
+  }
+  // Set before the call for the same reason as in continueDecoding().
+  encode_in_continue_ = true;
+  encoder_callbacks_->continueEncoding();
 }
 
 void DynamicModuleHttpFilter::onAboveWriteBufferHighWatermark() {

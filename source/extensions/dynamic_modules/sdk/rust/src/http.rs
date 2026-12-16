@@ -2150,6 +2150,10 @@ pub trait EnvoyHttpFilter {
   /// For example, this can be used inside the [`HttpFilter::on_http_callout_done`] or
   /// [`HttpFilter::on_scheduled`] methods to continue the decoding of the request body
   /// after the callout or scheduled event is done.
+  ///
+  /// A call while the request is iterating, such as one from inside the request headers hook, is
+  /// ignored. To resume the request from inside a body or trailers hook, return a continue status
+  /// from that hook instead.
   fn continue_decoding(&mut self);
 
   /// This is exactly the same as [`EnvoyHttpFilter::continue_decoding`], but it is
