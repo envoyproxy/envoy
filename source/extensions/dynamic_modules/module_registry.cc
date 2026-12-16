@@ -63,23 +63,22 @@ uint64_t takeNewRefusedAllocations(RegisteredModule& module, const MemoryUsage& 
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
                           absl::string_view name,
                           OnProgramGetMemoryUsageType on_program_get_memory_usage,
-                          bool first_registration) {
+                          bool newly_loaded) {
   ModuleRegistry& registry = moduleRegistry();
   absl::MutexLock lock(registry.mutex);
   auto [it, inserted] =
       registry.modules.try_emplace(std::make_pair(handle, std::string(static_module_name)));
   if (inserted) {
-    // Only the refusals after this registration count, so that a module that stayed loaded since
-    // an earlier registration does not count again the refusals counted then. A module that
-    // reports nothing now has refused nothing that was counted if no earlier load registered it,
-    // and otherwise its first report is the baseline.
-    const std::optional<MemoryUsage> usage =
-        callOnProgramGetMemoryUsage(on_program_get_memory_usage);
+    // A module that this load opened counts every refusal. One that stayed loaded since an
+    // earlier registration counts only the refusals after its first report from now on, so that
+    // the refusals counted then do not count again.
     std::optional<uint64_t> counted_refused_allocations;
-    if (usage.has_value()) {
-      counted_refused_allocations = usage->refused_allocations;
-    } else if (first_registration) {
+    if (newly_loaded) {
       counted_refused_allocations = 0;
+    } else if (const std::optional<MemoryUsage> usage =
+                   callOnProgramGetMemoryUsage(on_program_get_memory_usage);
+               usage.has_value()) {
+      counted_refused_allocations = usage->refused_allocations;
     }
     it->second = RegisteredModule{std::string(name), 0, on_program_get_memory_usage,
                                   counted_refused_allocations};

@@ -29,7 +29,7 @@ using OnProgramGetMemoryUsageType = bool (*)(envoy_dynamic_module_type_memory_us
  * A snapshot of one loaded object in the registry of loaded modules.
  */
 struct LoadedModule {
-  // The name that the first load of the object gave it.
+  // The name that the load that registered the object while no other load held it gave it.
   std::string name;
   // The number of DynamicModule objects that hold the object.
   uint32_t references;
@@ -52,22 +52,22 @@ struct ModuleMemoryReport {
 
 /**
  * Records in the process-wide registry of loaded modules that one more DynamicModule holds the
- * loaded object. The first registration of an object records its name and memory usage hook, and
- * reads the hook once so that only the refusals after it count as new. When the hook reports
- * nothing then, every refusal that it reports later counts if no earlier load registered the
- * object, and otherwise the first count that it reports later is the baseline. A later
- * registration only counts the reference.
+ * loaded object. A registration while no other DynamicModule holds the object records its name and
+ * memory usage hook. Every refusal that the module reports counts when this load opened the
+ * object. Otherwise the object stayed loaded since an earlier registration, so only the refusals
+ * after its first report from now on count, and the refusals counted then do not count again. A
+ * registration while another DynamicModule holds the object only counts the reference.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
  * @param name the name to record for the object.
  * @param on_program_get_memory_usage the memory usage hook of the module, or nullptr.
- * @param first_registration whether no earlier load registered the object, which holds when
- * this load ran the program init of a shared object successfully for the first time.
+ * @param newly_loaded whether this load opened the shared object and ran its program init
+ * successfully for the first time.
  */
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
                           absl::string_view name,
                           OnProgramGetMemoryUsageType on_program_get_memory_usage,
-                          bool first_registration);
+                          bool newly_loaded);
 
 /**
  * Records that one DynamicModule no longer holds the loaded object. When no DynamicModule holds it

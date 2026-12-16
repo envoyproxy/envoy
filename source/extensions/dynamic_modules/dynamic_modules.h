@@ -47,12 +47,12 @@ public:
   /**
    * Records this object in the process-wide registry of loaded modules until it is destroyed. The
    * loader calls it once the program init of the module succeeded. A later call does nothing.
-   * @param name the name that the registry records, if this is the first record of the loaded
+   * @param name the name that the registry records, if no other DynamicModule holds the loaded
    * object.
-   * @param first_registration whether no earlier load registered the loaded object, as
-   * registerLoadedModule() takes it.
+   * @param newly_loaded whether this load opened the loaded object, as registerLoadedModule()
+   * takes it.
    */
-  void registerLoaded(absl::string_view name, bool first_registration);
+  void registerLoaded(absl::string_view name, bool newly_loaded);
 
   /**
    * Get a function pointer from the dynamic module with a specific type.
