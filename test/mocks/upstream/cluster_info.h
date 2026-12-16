@@ -159,6 +159,7 @@ public:
   MOCK_METHOD(OptRef<const ClusterInfo::PendingRqQueuePolicy>, pendingRqQueuePolicy, (), (const));
   MOCK_METHOD(const std::optional<std::chrono::milliseconds>, pendingRqTimeout, (), (const));
   MOCK_METHOD(bool, drainConnectionsOnHostRemoval, (), (const));
+  MOCK_METHOD(bool, gracefulHostRemoval, (), (const));
   MOCK_METHOD(bool, connectionPoolPerDownstreamConnection, (), (const));
   MOCK_METHOD(bool, warmHosts, (), (const));
   MOCK_METHOD(bool, waitForWarmOnInit, (), (const));
