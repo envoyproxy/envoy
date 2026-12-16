@@ -1328,6 +1328,17 @@ TEST_F(DynamicModuleClusterTest, LbHostDataFollowsHostAcrossMembershipUpdates) {
       EXPECT_EQ(0, value_of(third));
       EXPECT_EQ(0, value_of(added[0]));
       EXPECT_EQ(1, DynamicModuleClusterTestPeer::perHostDataSize(*dm_lb));
+
+      // One update that removes two hosts drops the values of both.
+      EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_set_host_data(dm_lb, priority,
+                                                                         index_of(third), 9));
+      EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_set_host_data(dm_lb, priority,
+                                                                         index_of(added[0]), 5));
+      EXPECT_EQ(3, DynamicModuleClusterTestPeer::perHostDataSize(*dm_lb));
+      EXPECT_EQ(2, cluster->removeHosts({third, added[0]}));
+      ASSERT_EQ(1, host_set().size());
+      EXPECT_EQ(42, value_of(second));
+      EXPECT_EQ(1, DynamicModuleClusterTestPeer::perHostDataSize(*dm_lb));
     }
   }
 }

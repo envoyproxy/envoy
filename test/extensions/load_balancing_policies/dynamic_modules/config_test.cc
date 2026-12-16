@@ -1781,6 +1781,36 @@ TEST_F(DynamicModulesLoadBalancerTest, PerHostDataFollowsHostAcrossMembershipUpd
   data = 99;
   EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 1, &data));
   EXPECT_EQ(data, 42);
+
+  // One update that adds a host and removes two hosts drops the values of both removed hosts.
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_set_host_data(lb_ptr, 0, 0, 9));
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_set_host_data(lb_ptr, 0, 2, 5));
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  ON_CALL(*host4, address())
+      .WillByDefault(
+          Return(Network::Utility::parseInternetAddressNoThrow("10.0.0.4", 8080, false)));
+  ON_CALL(*host4, weight()).WillByDefault(Return(1));
+  ON_CALL(*host4, coarseHealth()).WillByDefault(Return(Upstream::Host::Health::Healthy));
+  ON_CALL(*host4, locality()).WillByDefault(ReturnRef(default_locality_));
+  mock_host_set->hosts_ = {host2_, host4};
+  mock_host_set->healthy_hosts_ = {host2_, host4};
+  mock_host_set->degraded_hosts_ = {};
+  priority_set_.runUpdateCallbacks(0, {host4}, {host3_, host1_});
+
+  // A read through a host list that still names the removed hosts finds no value for either.
+  mock_host_set->hosts_ = {host2_, host4, host3_, host1_};
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 0, &data));
+  EXPECT_EQ(data, 42);
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 1, &data));
+  EXPECT_EQ(data, 0);
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 2, &data));
+  EXPECT_EQ(data, 0);
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 3, &data));
+  EXPECT_EQ(data, 0);
 }
 
 // =============================================================================
