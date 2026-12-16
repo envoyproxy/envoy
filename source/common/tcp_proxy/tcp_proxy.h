@@ -641,6 +641,7 @@ public:
     void removeDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
     void addSidestreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
     void removeSidestreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    bool downstreamAboveHighWatermark() const override { return false; }
     void addUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks&) override {}
     void removeUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks&) override {}
     void setBufferLimit(uint64_t) override {}

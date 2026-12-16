@@ -506,6 +506,10 @@ bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
   if (name.empty() || scope_key_sets_.empty()) {
     return false;
   }
+  if (array_depth_ == 0 && current_path_segments_.empty() &&
+      (name == JSONRPC_FIELD || name == METHOD_FIELD)) {
+    has_seen_mcp_key_ = true;
+  }
   auto& current_scope = scope_key_sets_.back();
   if (!current_scope.insert(std::string(name)).second) {
     has_duplicate_keys_ = true;
@@ -636,7 +640,10 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
   return this;
 }
 
-McpFieldExtractor* McpFieldExtractor::StartList(absl::string_view) {
+McpFieldExtractor* McpFieldExtractor::StartList(absl::string_view name) {
+  if (!can_stop_parsing_ && array_depth_ == 0) {
+    checkDuplicateKey(name);
+  }
   // Arrays not supported - skip
   array_depth_++;
   return this;
@@ -864,6 +871,11 @@ bool McpFieldExtractor::requiredFieldsCollected() const {
 }
 
 void McpFieldExtractor::finalizeExtraction() {
+  if (finalized_) {
+    return;
+  }
+  finalized_ = true;
+
   if (!has_jsonrpc_ || (!has_method_ && !has_result_ && !has_error_)) {
     ENVOY_LOG(debug, "not a valid MCP message");
     is_valid_mcp_ = false;
@@ -883,6 +895,19 @@ void McpFieldExtractor::finalizeExtraction() {
 
   // Validate required fields
   validateRequiredFields();
+}
+
+void McpFieldExtractor::invalidate() {
+  is_valid_mcp_ = false;
+  has_jsonrpc_ = false;
+  has_method_ = false;
+  has_result_ = false;
+  has_error_ = false;
+  method_.clear();
+  root_metadata_.Clear();
+  extracted_fields_.clear();
+  missing_required_fields_.clear();
+  finalized_ = true;
 }
 
 bool McpFieldExtractor::hasOptionalFields() {
@@ -996,11 +1021,8 @@ absl::Status McpJsonParser::parse(absl::string_view data) {
   auto status = stream_parser_->Parse(data);
   ENVOY_LOG(trace, "status ok: {}, {}", status.ok(), status.message());
   if (!status.ok()) {
+    extractor_->invalidate();
     return status;
-  }
-  if (extractor_->shouldStopParsing()) {
-    ENVOY_LOG(trace, "Parsing complete - root object closed");
-    return finishParse();
   }
   return status;
 }
@@ -1011,6 +1033,10 @@ absl::Status McpJsonParser::finishParse() {
   }
   ENVOY_LOG(debug, "parser finishParse");
   auto status = stream_parser_->FinishParse();
+  if (!status.ok() && extractor_->shouldStopParsing()) {
+    extractor_->invalidate();
+    return status;
+  }
   extractor_->finalizeExtraction();
   return status;
 }
@@ -1028,6 +1054,8 @@ bool McpJsonParser::hasAllRequiredFields() {
 bool McpJsonParser::hasDuplicateKeys() const {
   return extractor_ && extractor_->hasDuplicateKeys();
 }
+
+bool McpJsonParser::hasSeenMcpKey() const { return extractor_ && extractor_->hasSeenMcpKey(); }
 
 const std::string& McpJsonParser::getMethod() const {
   static const std::string empty;

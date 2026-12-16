@@ -195,6 +195,7 @@ public:
   struct CreateConnectionData {
     Network::ClientConnectionPtr connection_;
     HostDescriptionConstSharedPtr host_description_;
+    Network::TransportSocketOptionsConstSharedPtr transport_socket_options_{};
   };
 
   // We use an X-macro here to make it easier to verify that all the enum values are accounted for.
@@ -1577,6 +1578,12 @@ public:
    *         after a host is removed from service discovery.
    */
   virtual bool drainConnectionsOnHostRemoval() const PURE;
+
+  /**
+   * @return whether to retain healthy removed hosts while newly added hosts await their initial
+   *         active health check, and remove them once warming completes.
+   */
+  virtual bool gracefulHostRemoval() const PURE;
 
   /**
    *  @return whether to create a new connection pool for each downstream connection routed to
