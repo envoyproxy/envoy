@@ -48,7 +48,7 @@ since the connection pool fails each of them with it. With a timeout below the c
 that started a connection to a host that never accepts it times out before that connection fails, so
 passive outlier detection sees fewer connect failures of such a host, and none when no request is
 waiting as its connect attempt fails. Likewise an HTTP/3 attempt whose QUIC handshake does not
-complete within the timeout ends as a pending timeout, which does not count toward marking HTTP/3
+complete within the timeout ends as a pending timeout, which keeps that request from marking HTTP/3
 broken, so for a host whose QUIC handshakes never complete the grid may keep trying HTTP/3 first,
 which delays each request's TCP attempt. Set the timeout above ``connect_timeout`` where passive
 outlier detection must catch a host that never accepts a connection, or rely on :ref:`active health
@@ -64,13 +64,14 @@ policies <config_http_filters_router_x-envoy-retry-on>`. Its response code detai
 upstream transport failure reason begins with ``pending request timeout``. When the last attempt of
 an HTTP/3 request to end times out in the queue and another attempt failed to connect, the HTTP/3
 connectivity grid reports that connect failure rather than the pending timeout, and the router
-reports it to outlier detection as it does any connect failure. The access log still names the
-upstream host whose pool timed the request out, while that host's own error statistics do not count
-it. A retry may return to the same saturated connection pool unless the retry policy skips
-previously attempted hosts, for example with the ``envoy.retry_host_predicates.previous_hosts``
-predicate. The retries :ref:`circuit breaker <arch_overview_circuit_break>` and any retry budget cap
-the extra load such retries put on a saturated cluster. The TCP proxy treats it as a local
-connection failure, with or without tunneling, and makes up to :ref:`max_connect_attempts
+reports it to outlier detection as it does any connect failure. For a pending timeout the router
+reports, the access log still names the upstream host whose pool timed the request out, while that
+host's own error statistics do not count it. A retry may return to the same saturated connection
+pool unless the retry policy skips previously attempted hosts, for example with the
+``envoy.retry_host_predicates.previous_hosts`` predicate. The retries :ref:`circuit breaker
+<arch_overview_circuit_break>` and any retry budget cap the extra load such retries put on a
+saturated cluster. The TCP proxy treats it as a local connection failure, with or without tunneling,
+and makes up to :ref:`max_connect_attempts
 <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.max_connect_attempts>` attempts
 in all, after which the connection carries the ``URX`` response flag. The UDP proxy's tunneling also
 treats it as a local connection failure, within its own connect attempts.
