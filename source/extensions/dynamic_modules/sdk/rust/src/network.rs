@@ -767,7 +767,7 @@ pub trait EnvoyNetworkFilter {
   /// struct TestFilter;
   /// impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestFilter {
   ///   fn on_new_connection(
-  ///     &mut self,
+  ///     &self,
   ///     envoy_filter: &mut ENF,
   ///   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
   ///     let scheduler = envoy_filter.new_scheduler();
@@ -780,7 +780,7 @@ pub trait EnvoyNetworkFilter {
   ///     abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
   ///   }
   ///
-  ///   fn on_scheduled(&mut self, _envoy_filter: &mut ENF, event_id: u64) {
+  ///   fn on_scheduled(&self, _envoy_filter: &mut ENF, event_id: u64) {
   ///     // Handle the scheduled event.
   ///     assert_eq!(event_id, 123);
   ///   }
