@@ -48,6 +48,7 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
     })),
     "send_response" => Some(Box::new(SendResponseHttpFilterConfig::new(config))),
     "http_filter_scheduler" => Some(Box::new(HttpFilterSchedulerConfig {})),
+    "continue_replay_stops_again" => Some(Box::new(ContinueReplayStopsAgainConfig {})),
     "span_across_callbacks" => Some(Box::new(SpanAcrossCallbacksConfig {})),
     "fake_external_cache" => Some(Box::new(FakeExternalCachingFilterConfig {})),
     "stats_callbacks" => {
@@ -1397,6 +1398,96 @@ impl Drop for HttpFilterScheduler {
     assert_eq!(self.thread_handles.borrow().len(), 2);
     for thread in self.thread_handles.borrow_mut().drain(..) {
       thread.join().expect("Failed to join thread");
+    }
+  }
+}
+
+struct ContinueReplayStopsAgainConfig {}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for ContinueReplayStopsAgainConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(ContinueReplayStopsAgainFilter {
+      scheduler: RefCell::new(None),
+      ticker: RefCell::new(None),
+      continued: Arc::new(AtomicBool::new(false)),
+      in_continue: Cell::new(false),
+      replayed_body_stops: Cell::new(0),
+    })
+  }
+}
+
+/// The size of the request body the test sends.
+const CONTINUE_REPLAY_BODY_SIZE: usize = 10;
+
+/// This stops all iteration at the request headers and continues once the whole request body is
+/// buffered, so Envoy replays the body into on_request_body from inside the continue. That hook
+/// appends one byte, so the upstream sees that the replay ran, stops the request again and
+/// schedules a second continue, which has to reach Envoy for the request to go upstream.
+struct ContinueReplayStopsAgainFilter {
+  scheduler: RefCell<Option<Box<dyn EnvoyHttpFilterScheduler>>>,
+  // Commits event 1 every millisecond until the filter continues. Committing it again from
+  // on_scheduled would run it again in the same event loop iteration, before the worker reads
+  // the rest of the body.
+  ticker: RefCell<Option<std::thread::JoinHandle<()>>>,
+  continued: Arc<AtomicBool>,
+  in_continue: Cell<bool>,
+  replayed_body_stops: Cell<u32>,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for ContinueReplayStopsAgainFilter {
+  fn on_request_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    *self.scheduler.borrow_mut() = Some(Box::new(envoy_filter.new_scheduler()));
+    let ticker_scheduler = envoy_filter.new_scheduler();
+    let continued = self.continued.clone();
+    *self.ticker.borrow_mut() = Some(std::thread::spawn(move || {
+      while !continued.load(Ordering::SeqCst) {
+        ticker_scheduler.commit(1);
+        std::thread::sleep(Duration::from_millis(1));
+      }
+    }));
+    envoy_dynamic_module_type_on_http_filter_request_headers_status::StopAllIterationAndBuffer
+  }
+
+  fn on_request_body(
+    &self,
+    envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_body_status {
+    if self.in_continue.get() && self.replayed_body_stops.get() == 0 {
+      self.replayed_body_stops.set(1);
+      envoy_filter.append_received_request_body(b"x");
+      if let Some(scheduler) = self.scheduler.borrow().as_ref() {
+        scheduler.commit(2);
+      }
+      return envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationAndBuffer;
+    }
+    envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
+  }
+
+  fn on_scheduled(&self, envoy_filter: &mut EHF, event_id: u64) {
+    if event_id == 1 {
+      if self.continued.load(Ordering::SeqCst)
+        || envoy_filter.get_buffered_request_body_size() < CONTINUE_REPLAY_BODY_SIZE
+      {
+        return;
+      }
+      self.continued.store(true, Ordering::SeqCst);
+    }
+    self.in_continue.set(true);
+    envoy_filter.continue_decoding();
+    self.in_continue.set(false);
+  }
+}
+
+impl Drop for ContinueReplayStopsAgainFilter {
+  fn drop(&mut self) {
+    self.continued.store(true, Ordering::SeqCst);
+    if let Some(ticker) = self.ticker.borrow_mut().take() {
+      ticker.join().expect("Failed to join thread");
     }
   }
 }
