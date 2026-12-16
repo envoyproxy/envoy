@@ -8520,7 +8520,10 @@ class DnsEmptyResponseHoldTest : public Event::TestUsingSimulatedTime,
                                  public StrictDnsClusterImplTest,
                                  public testing::WithParamInterface<bool> {
 protected:
-  std::string clusterYaml(absl::string_view hold, const std::vector<std::string>& names) {
+  // `hold` goes into the DnsCluster config and `cluster_fields` into the Cluster, one field per
+  // line at the indentation each sits at.
+  std::string clusterYaml(absl::string_view hold, const std::vector<std::string>& names,
+                          absl::string_view cluster_fields = "") {
     std::string endpoints;
     for (const std::string& name : names) {
       absl::StrAppend(&endpoints, fmt::format(R"EOF(
@@ -8534,6 +8537,7 @@ protected:
     return fmt::format(R"EOF(
     name: name
     connect_timeout: 0.25s
+    {}
     cluster_type:
       name: envoy.cluster.dns
       typed_config:
@@ -8548,13 +8552,15 @@ protected:
         endpoints:
           - lb_endpoints:{}
   )EOF",
-                       logical(), hold, endpoints);
+                       cluster_fields, logical(), hold, endpoints);
   }
 
   // Sets up one resolver per name. The mock matches the newest expectation first, so the resolvers
   // are stored in reverse order of creation to line up with the targets.
   void setUpCluster(absl::string_view hold,
-                    const std::vector<std::string>& names = {"foo.bar.com"}) {
+                    const std::vector<std::string>& names = {"foo.bar.com"},
+                    absl::string_view cluster_fields = "",
+                    std::shared_ptr<MockHealthChecker> health_checker = nullptr) {
     scoped_runtime_.mergeValues(
         {{"envoy.reloadable_features.enable_new_dns_implementation", "true"}});
     for (size_t i = 0; i < names.size(); ++i) {
@@ -8564,8 +8570,12 @@ protected:
     std::reverse(resolvers_.begin(), resolvers_.end());
     factory_context_ = std::make_unique<Envoy::Upstream::ClusterFactoryContextImpl>(
         server_context_, nullptr, nullptr, false);
-    cluster_ = *createStrictDnsCluster(parseClusterFromV3Yaml(clusterYaml(hold, names)),
-                                       *factory_context_, dns_resolver_);
+    cluster_ =
+        *createStrictDnsCluster(parseClusterFromV3Yaml(clusterYaml(hold, names, cluster_fields)),
+                                *factory_context_, dns_resolver_);
+    if (health_checker != nullptr) {
+      cluster_->setHealthChecker(health_checker);
+    }
     cluster_->initialize([] { return absl::OkStatus(); });
     member_update_cb_ = cluster_->prioritySet().addMemberUpdateCb(
         [this](const HostVector& added, const HostVector& removed) {
@@ -8591,13 +8601,19 @@ protected:
                                       TestUtility::makeDnsResponse(addresses));
   }
 
-  void fail() {
-    EXPECT_CALL(*resolvers_[0]->timer_, enableTimer(_, _));
-    resolvers_[0]->dns_callback_(Network::DnsResolver::ResolutionStatus::Failure, "",
-                                 TestUtility::makeDnsResponse({}));
+  // Sends a resolution that takes the failure path, which reschedules at the 1s failure refresh
+  // rate, jittered below it, rather than the 5s refresh rate.
+  void respondAsFailure(Network::DnsResolver::ResolutionStatus status,
+                        const std::list<std::string>& addresses = {}) {
+    EXPECT_CALL(*resolvers_[0]->timer_,
+                enableTimer(testing::Lt(std::chrono::milliseconds(1000)), _));
+    resolvers_[0]->dns_callback_(status, "", TestUtility::makeDnsResponse(addresses));
   }
 
-  size_t hostCount() { return cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size(); }
+  void fail() { respondAsFailure(Network::DnsResolver::ResolutionStatus::Failure); }
+
+  const HostVector& hosts() { return cluster_->prioritySet().hostSetsPerPriority()[0]->hosts(); }
+  size_t hostCount() { return hosts().size(); }
   const ClusterConfigUpdateStats& stats() { return cluster_->info()->configUpdateStats(); }
   uint64_t emptyUpdates() { return stats().update_empty_.value(); }
 
@@ -8646,10 +8662,13 @@ TEST_P(DnsEmptyResponseHoldTest, KeepsHostsUntilHoldEnds) {
   EXPECT_EQ(2, emptyUpdates());
   EXPECT_EQ(0, stats().update_failure_.value());
 
-  // A later response with no addresses removes nothing more, and the same addresses come back as
-  // new hosts.
+  // A later response with no addresses removes nothing more and publishes nothing, and the same
+  // addresses come back as new hosts.
+  const uint64_t no_rebuild_before = stats().update_no_rebuild_.value();
   respond({});
   EXPECT_EQ(0, hostCount());
+  EXPECT_EQ(updates_before_hold + 1, member_updates_);
+  EXPECT_EQ(no_rebuild_before + 1, stats().update_no_rebuild_.value());
   respond({"127.0.0.1", "127.0.0.2"});
   EXPECT_EQ(hostsFor(2), hostCount());
   EXPECT_EQ(2 * hostsFor(2), hosts_added_);
@@ -8694,6 +8713,8 @@ TEST_P(DnsEmptyResponseHoldTest, FirstEmptyResponseHoldsNothing) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({});
   EXPECT_EQ(0, hostCount());
+  EXPECT_EQ(0, member_updates_);
+  EXPECT_EQ(1, stats().update_no_rebuild_.value());
   EXPECT_EQ(0, emptyUpdates());
   EXPECT_EQ(0, stats().update_failure_.value());
   respond({"127.0.0.1"});
@@ -8707,6 +8728,7 @@ TEST_P(DnsEmptyResponseHoldTest, FailureKeepsHostsAndHoldClock) {
   simTime().advanceTimeWait(std::chrono::seconds(20));
   fail();
   EXPECT_EQ(hostsFor(2), hostCount());
+  EXPECT_EQ(1, stats().update_failure_.value());
   // The failure neither clears the hold nor restarts it.
   simTime().advanceTimeWait(std::chrono::seconds(5));
   respond({});
@@ -8748,6 +8770,63 @@ TEST_P(DnsEmptyResponseHoldTest, RejectsHoldBelowOneMillisecond) {
       EnvoyException, "Proto constraint validation failed.*EmptyResponseHoldTime");
 }
 
+// After the hold, strict DNS removes hosts as it removes any host that leaves DNS, so with active
+// health checking a host that passes its checks stays until it fails them. Logical DNS removes its
+// host at once. The other cases keep skip_draining_on_resolution at its default of true, so this
+// one sets it to false to show the removal does not depend on it.
+TEST_P(DnsEmptyResponseHoldTest, HoldExpiryFollowsHostRemovalRules) {
+  auto health_checker = std::make_shared<NiceMock<MockHealthChecker>>();
+  setUpCluster("empty_response_hold_time: 30s\n        skip_draining_on_resolution: false",
+               {"foo.bar.com"}, "", health_checker);
+  respond({"127.0.0.1", "127.0.0.2"});
+  ASSERT_EQ(hostsFor(2), hostCount());
+  for (const HostSharedPtr& host : hosts()) {
+    host->healthFlagClear(Host::HealthFlag::FAILED_ACTIVE_HC);
+    host->healthFlagClear(Host::HealthFlag::PENDING_ACTIVE_HC);
+  }
+
+  simTime().advanceTimeWait(std::chrono::seconds(30));
+  respond({});
+  if (logical()) {
+    EXPECT_EQ(0, hostCount());
+    EXPECT_EQ(1, hosts_removed_);
+    return;
+  }
+  ASSERT_EQ(2, hostCount());
+  for (const HostSharedPtr& host : hosts()) {
+    EXPECT_TRUE(host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
+  }
+
+  // A host that fails its checks goes on the next resolution.
+  const std::string failing = hosts()[0]->address()->asString();
+  hosts()[0]->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
+  respond({});
+  ASSERT_EQ(1, hostCount());
+  EXPECT_NE(failing, hosts()[0]->address()->asString());
+}
+
+// With ignore_health_on_host_removal, the end of the hold removes hosts that pass their checks.
+TEST_P(DnsEmptyResponseHoldTest, IgnoreHealthOnHostRemovalEndsHoldForHealthyHosts) {
+  auto health_checker = std::make_shared<NiceMock<MockHealthChecker>>();
+  setUpCluster("empty_response_hold_time: 30s", {"foo.bar.com"},
+               "ignore_health_on_host_removal: true", health_checker);
+  respond({"127.0.0.1", "127.0.0.2"});
+  ASSERT_EQ(hostsFor(2), hostCount());
+  for (const HostSharedPtr& host : hosts()) {
+    host->healthFlagClear(Host::HealthFlag::FAILED_ACTIVE_HC);
+    host->healthFlagClear(Host::HealthFlag::PENDING_ACTIVE_HC);
+  }
+
+  simTime().advanceTimeWait(std::chrono::seconds(29));
+  respond({});
+  EXPECT_EQ(hostsFor(2), hostCount());
+
+  simTime().advanceTimeWait(std::chrono::seconds(1));
+  respond({});
+  EXPECT_EQ(0, hostCount());
+  EXPECT_EQ(hostsFor(2), hosts_removed_);
+}
+
 // Without the field, strict DNS removes the hosts on the first response with no addresses, and
 // logical DNS keeps its host and counts the response as a failure.
 TEST_P(DnsEmptyResponseHoldTest, NoHoldKeepsEachDefault) {
@@ -8756,9 +8835,7 @@ TEST_P(DnsEmptyResponseHoldTest, NoHoldKeepsEachDefault) {
   EXPECT_EQ(hostsFor(2), hostCount());
   simTime().advanceTimeWait(std::chrono::seconds(1));
   if (logical()) {
-    EXPECT_CALL(*resolvers_[0]->timer_, enableTimer(_, _));
-    resolvers_[0]->dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
-                                 TestUtility::makeDnsResponse({}));
+    respondAsFailure(Network::DnsResolver::ResolutionStatus::Completed);
     EXPECT_EQ(1, hostCount());
     EXPECT_EQ(1, stats().update_failure_.value());
   } else {

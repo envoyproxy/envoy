@@ -376,7 +376,7 @@ absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDn
   return absl::OkStatus();
 }
 
-bool DnsClusterImpl::ResolveTarget::holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) {
+bool DnsClusterImpl::ResolveTarget::holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) const {
   if (parent_.empty_response_hold_time_.count() == 0 || !parsed.address_list.empty() ||
       !last_non_empty_resolution_.has_value()) {
     return false;

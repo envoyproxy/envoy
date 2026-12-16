@@ -76,7 +76,7 @@ private:
     absl::Status updateStrictDnsHosts(const ParsedDnsResponse& parsed);
     // True when a response with no addresses arrives within empty_response_hold_time of the last
     // one that returned addresses, so the hosts stay as they are.
-    bool holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed);
+    bool holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) const;
 
     DnsClusterImpl& parent_;
     Network::ActiveDnsQuery* active_query_{};
