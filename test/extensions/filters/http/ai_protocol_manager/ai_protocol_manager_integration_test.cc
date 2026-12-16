@@ -257,16 +257,15 @@ TEST_P(AiProtocolManagerIntegrationTest, UpstreamHeaderAndBodyAndTrailers) {
 // The stream is torn down *during replay*: a buffer filter placed downstream of
 // the AiProtocolManager trips its request-size limit as the offloaded body is
 // replayed back into the chain, so Envoy emits a 413 local reply from inside the
-// replay injection. That reaches the filter's onDestroy() on-stack, cancelling
-// the active replay coroutine and detaching the FilterChainBridge mid-replay
-// (the filter and its bridges are freed later, at the filter's deferred
-// destruction). Since the filter holds headers and data until replay completes,
-// a downstream filter is the only thing that can react to the replayed bytes,
-// which makes this a deterministic end-to-end exercise of the offload/replay
-// teardown path: the coroutine must unwind cleanly rather than touch its
-// released buffer/bridge. The round-trip must fail cleanly with 413 (and, under
-// ASAN, without touching torn-down state), and Envoy must stay healthy for a
-// subsequent request.
+// replay injection. That reaches the filter's onDestroy() on-stack, detaching the
+// BufferManager mid-replay (the manager is freed later, at the filter's deferred
+// destruction -- see its onDestroy()-before-destruction contract). Since the filter
+// holds headers and data until replay completes, a downstream filter is the only
+// thing that can react to the replayed bytes, which makes this a deterministic
+// end-to-end exercise of the offload/replay teardown path: the manager must unwind
+// cleanly (guarding on destroyed_) rather than touch its released buffer/bridge.
+// The round-trip must fail cleanly with 413 (and, under ASAN, without touching a
+// torn-down manager), and Envoy must stay healthy for a subsequent request.
 void AiProtocolManagerIntegrationTest::runLocalReplyDuringReplay(bool downstream) {
   // Order matters: AiProtocolManager must run first (it offloads the body), the
   // buffer filter after it (it sees the body only when the manager replays it).
@@ -449,7 +448,8 @@ typed_config:
     return Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                           {":path", "/v1/chat/completions"},
                                           {":scheme", "http"},
-                                          {":authority", "sni.lyft.com"}};
+                                          {":authority", "sni.lyft.com"},
+                                          {"content-type", "application/json"}};
   }
 
   Http::TestResponseHeaderMapImpl responseHeaders(absl::string_view content_type) {
@@ -786,6 +786,7 @@ typed_config:
                                      {":path", "/test/long/url"},
                                      {":scheme", "http"},
                                      {":authority", "sni.lyft.com"},
+                                     {"content-type", "application/json"},
                                      // Marks the request internal so the x-envoy-*
                                      // timeout/hedge headers below are honored.
                                      {"x-forwarded-for", "10.0.0.1"},
@@ -965,7 +966,8 @@ typed_config:
         Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                        {":path", "/v1/messages"},
                                        {":scheme", "http"},
-                                       {":authority", "sni.lyft.com"}},
+                                       {":authority", "sni.lyft.com"},
+                                       {"content-type", "application/json"}},
         "{}");
     waitForNextUpstreamRequest();
     upstream_request_->encodeHeaders(

@@ -4017,7 +4017,12 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_filter_continue_decoding is called by the module to continue
- decoding the HTTP request.
+ decoding the HTTP request after a request headers, body or trailers event hook stopped it. Call
+ it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ call is ignored while the request is iterating, which includes a call from inside the request
+ headers hook. To resume the request from inside a body or trailers hook, return Continue from
+ that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ is dropped too.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.*/
@@ -4028,7 +4033,12 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_filter_continue_encoding is called by the module to continue
- encoding the HTTP response.
+ encoding the HTTP response after a response headers, body or trailers event hook stopped it. Call
+ it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ call is ignored while the response is iterating, which includes a call from inside the response
+ headers hook. To resume the response from inside a body or trailers hook, return Continue from
+ that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ is dropped too.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.*/
@@ -13150,6 +13160,12 @@ unsafe extern "C" {
  instance (i.e., per worker thread) and can be used to attach per-host state for load balancing
  decisions such as moving averages or request tracking.
 
+ The value stays with the host rather than its position, so it follows the host when a membership
+ update moves the host to another index. A membership update that removes the host drops the value
+ without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ such as by host address, to free it. A host added later starts with no value, even one that was
+ removed before, and a host that moves to another priority may lose its value.
+
  The data is only valid for the lifetime of the load balancer instance. It is not shared across
  worker threads. Callers are responsible for managing the memory pointed to by the stored value
  if it represents a pointer.
@@ -14131,8 +14147,8 @@ unsafe extern "C" {
  envoy_dynamic_module_on_cluster_lb_choose_host. Envoy delivers the result later on the thread
  that called envoy_dynamic_module_on_cluster_lb_choose_host for this selection, never inside this
  call. Envoy drops the result when that call answered synchronously and when the selection was
- cancelled first. It also drops a result for a load balancer that is already gone, so the request
- then waits for its own timeout, which is a known limitation. Envoy tells selections apart by
+ cancelled first. When the load balancer is destroyed, Envoy fails every selection still in flight
+ with no host and drops any result that arrives after that. Envoy tells selections apart by
  ``context_envoy_ptr``, which every attempt of the same request shares and which a later request
  can reuse once the earlier one is gone, so a result that arrives after another selection with the
  same pointer has started on this load balancer counts as the result of that selection. A module
@@ -14751,6 +14767,12 @@ unsafe extern "C" {
  identified by priority and index within all hosts. This data is stored per load balancer instance
  (i.e., per worker thread) and can be used to attach per-host state for load balancing decisions
  such as moving averages or request tracking.
+
+ The value stays with the host rather than its position, so it follows the host when a membership
+ update moves the host to another index. A membership update that removes the host drops the value
+ without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ such as by host address, to free it. A host added later starts with no value, even one that was
+ removed before, and a host that moves to another priority may lose its value.
 
  The data is only valid for the lifetime of the load balancer instance. It is not shared across
  worker threads. Callers are responsible for managing the memory pointed to by the stored value
