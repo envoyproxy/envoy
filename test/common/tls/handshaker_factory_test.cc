@@ -277,10 +277,10 @@ protected:
             "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem")));
   }
 
-  // Returns whether a server context created from tls_context_, with `sslctx_cb` as the
-  // handshaker's SSL_CTX callback, builds credentials.
-  bool buildsCredentials(Ssl::SslCtxCb sslctx_cb) {
-    CustomProcessObjectForTest custom_process_object_for_test(std::move(sslctx_cb));
+  // Returns whether a server context created from tls_context_, with `cb` as the handshaker's
+  // SSL_CTX callback, builds credentials.
+  bool buildsCredentials(Ssl::SslCtxCb cb) {
+    CustomProcessObjectForTest custom_process_object_for_test(std::move(cb));
     auto process_context_impl = std::make_unique<Envoy::ProcessContextImpl>(
         static_cast<Envoy::ProcessObject&>(custom_process_object_for_test));
     NiceMock<Server::Configuration::MockTransportSocketFactoryContext> mock_factory_ctx;
@@ -344,7 +344,7 @@ TEST_F(HandshakerFactoryDownstreamTest, ServerHandshakerProvidingSigalgsGetsNoCr
     Ssl::HandshakerCapabilities capabilities;
     capabilities.provides_sigalgs = provides_sigalgs;
     handshaker_factory.setCapabilities(capabilities);
-    EXPECT_EQ(!provides_sigalgs, buildsCredentials(/*sslctx_cb=*/nullptr));
+    EXPECT_EQ(!provides_sigalgs, buildsCredentials(/*cb=*/nullptr));
   }
 }
 
@@ -356,8 +356,8 @@ TEST_F(HandshakerFactoryDownstreamTest, ServerHandshakerConfiguringSslCtxGetsNoC
   Registry::InjectFactory<Ssl::HandshakerFactory> registered_factory(handshaker_factory);
   useHandshakerWithCertificate();
 
-  EXPECT_TRUE(buildsCredentials(/*sslctx_cb=*/nullptr));
-  EXPECT_FALSE(buildsCredentials(/*sslctx_cb=*/[](SSL_CTX*) {}));
+  EXPECT_TRUE(buildsCredentials(/*cb=*/nullptr));
+  EXPECT_FALSE(buildsCredentials(/*cb=*/[](SSL_CTX*) {}));
 }
 
 } // namespace
