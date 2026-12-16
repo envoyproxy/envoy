@@ -67,11 +67,14 @@ to the host resets the consecutive count, so
 reaches a threshold above 1 from lost connections only when several connections to the host close
 before another request gets an upstream stream.
 
-With the runtime guard enabled, only a close that resets its requests as a connection termination
-counts once. A close that resets them for another reason still reports one error per request, such
-as an HTTP/2 close after Envoy rejects the upstream's data, an HTTP/3 close that Envoy makes with
-``QUIC_HTTP_FRAME_ERROR`` or that fails the handshake, and the requests that an HTTP/2 upstream
-refuses after a GOAWAY, which are reset as refused streams.
+With the runtime guard enabled, only the requests that a close resets as a connection termination
+count once, and every other reset reason is unchanged. On HTTP/2 a close after Envoy rejects the
+upstream's data resets its requests as protocol errors. On HTTP/3 a close that Envoy makes with
+``QUIC_HTTP_FRAME_ERROR`` resets them as protocol errors and a close with ``QUIC_HANDSHAKE_FAILED``
+or ``QUIC_HANDSHAKE_TIMEOUT`` resets them as connection failures, while most other HTTP/3 closes,
+a peer's ``QUIC_HTTP_FRAME_ERROR`` included, reset them as connection terminations. The streams that
+an HTTP/2 upstream refuses after a GOAWAY are reset as refused streams, so each still reports one
+error.
 
 It is important to understand that a cluster may be shared among several filter chains. If one filter chain
 ejects a host based on its outlier detection type, other filter chains will be also affected even though their
