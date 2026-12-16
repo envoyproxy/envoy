@@ -106,11 +106,39 @@ cc_binary(
     deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking_without_symbolic_functions"],
 )
 
+# A module linked as the memory tracking library asks, which tracks its memory even though the test
+# exports its own operator new.
+cc_binary(
+    name = "libmemory_tracking_symbolic.so",
+    testonly = True,
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
+)
+
+# A module that reaches std::get_new_handler in the test instead of in itself, as a module reaches
+# a shared C++ standard library. The toolchain links the C++ standard library statically into every
+# module, so the module wraps the function and the test exports the wrapper.
+cc_binary(
+    name = "libmemory_tracking_shared_runtime.so",
+    testonly = True,
+    linkopts = ["-Wl,--wrap=_ZSt15get_new_handlerv"],
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
+)
+
 cc_test(
     name = "memory_tracking_interposed_test",
     srcs = ["memory_tracking_interposed_test.cc"],
-    data = [":libmemory_tracking_interposed.so"],
-    env = {"MEMORY_TRACKING_INTERPOSED_MODULE": "$(rootpath :libmemory_tracking_interposed.so)"},
+    data = [
+        ":libmemory_tracking_interposed.so",
+        ":libmemory_tracking_shared_runtime.so",
+        ":libmemory_tracking_symbolic.so",
+    ],
+    env = {
+        "MEMORY_TRACKING_INTERPOSED_MODULE": "$(rootpath :libmemory_tracking_interposed.so)",
+        "MEMORY_TRACKING_SHARED_RUNTIME_MODULE": "$(rootpath :libmemory_tracking_shared_runtime.so)",
+        "MEMORY_TRACKING_SYMBOLIC_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
+    },
     # Exports the operator new of the test, which the module then reaches.
     linkopts = [
         "-rdynamic",

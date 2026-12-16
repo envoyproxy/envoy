@@ -30,11 +30,12 @@
 // so Envoy reports no memory for it and fails every load whose configuration requests a limit.
 //
 // The module must reach this operator new, and Envoy may export its own. The library therefore
-// links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new elsewhere
-// reports no memory and rejects every limit, since nothing would enforce it. The module must also
-// link the C++ standard library statically and must not be loaded globally, so that exactly its own
-// allocations go through this operator new. The library works only on Linux, and it keeps the
-// module loaded as if do_not_close were set, since exiting threads run its code.
+// links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new or the
+// C++ standard library elsewhere reports no memory and rejects every limit, since nothing would
+// enforce it. The module must therefore link the C++ standard library statically, and it must not
+// be loaded globally, so that exactly its own allocations go through this operator new. The library
+// works only on Linux, and it keeps the module loaded as if do_not_close were set, since exiting
+// threads run its code.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
@@ -179,28 +180,45 @@ int64_t creditBatch(int64_t limit_bytes) {
 // returns false if no allocation was counted yet.
 bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage);
 
-// Whether the module reaches the operator new of this library. Written once while the module loads,
-// before Envoy calls any hook.
+// Whether the module reaches the operator new of this library and its own C++ standard library.
+// Written once while the module loads, before Envoy calls any hook.
 bool operator_new_is_own = false;
+
+// Logs at load why the module tracks nothing.
+void logTrackingOff(const char* message, size_t length) {
+  envoy_dynamic_module_callback_log_v2(envoy_dynamic_module_type_log_level_Error,
+                                       envoy_dynamic_module_type_module_buffer{message, length},
+                                       envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
+}
 
 [[gnu::constructor]] void findOperatorNew() {
   Dl_info own;
-  Dl_info used;
-  operator_new_is_own =
-      dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) != 0 &&
-      dladdr(reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new)), &used) !=
-          0 &&
-      own.dli_fbase == used.dli_fbase;
-  if (!operator_new_is_own) {
+  if (dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) == 0) {
+    return;
+  }
+  const auto in_module = [&own](void* function) {
+    Dl_info used;
+    return dladdr(function, &used) != 0 && used.dli_fbase == own.dli_fbase;
+  };
+  if (!in_module(reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new)))) {
     static constexpr char Message[] =
         "dynamic module memory tracking is off: the module reaches an operator new outside the "
         "memory tracking library, so it reports no memory usage and rejects every memory limit. "
         "Link the module with -Wl,-Bsymbolic-functions.";
-    envoy_dynamic_module_callback_log_v2(
-        envoy_dynamic_module_type_log_level_Error,
-        envoy_dynamic_module_type_module_buffer{Message, sizeof(Message) - 1},
-        envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
+    logTrackingOff(Message, sizeof(Message) - 1);
+    return;
   }
+  // A C++ standard library outside the module, such as a shared one, allocates through the operator
+  // new of whichever module it binds to first and frees through its own, so no count would hold.
+  if (!in_module(reinterpret_cast<void*>(&std::get_new_handler))) {
+    static constexpr char Message[] =
+        "dynamic module memory tracking is off: the module reaches a C++ standard library outside "
+        "itself, so it reports no memory usage and rejects every memory limit. Link the module "
+        "with the C++ standard library statically.";
+    logTrackingOff(Message, sizeof(Message) - 1);
+    return;
+  }
+  operator_new_is_own = true;
 }
 
 bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage) {
