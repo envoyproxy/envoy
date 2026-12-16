@@ -764,10 +764,10 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
  *
  * Optional. Returns false when the module does not track its memory. Envoy calls it only after
  * envoy_dynamic_module_on_program_init succeeded, on the thread that loads or releases the module
- * and on the main thread at each poll of the statistics. Envoy calls it while it holds a
- * process-wide lock that loading and unloading any module waits on, so it must return promptly and
- * must not load or release a module. It can only call the callbacks that any thread can call,
- * such as the log callback.
+ * and on the main thread. The last call, when Envoy releases the module, comes after Envoy
+ * destroyed every configuration of the module and before it unloads the module. Loading and
+ * releasing any module wait while it runs, so it must return promptly and must not load or
+ * release a module.
  *
  * @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
  * until this function returns.

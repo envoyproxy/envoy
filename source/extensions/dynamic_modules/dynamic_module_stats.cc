@@ -75,7 +75,8 @@ MemoryStatsReporter::MemoryStatsReporter(Event::Dispatcher& main_thread_dispatch
 }
 
 MemoryStatsReporter::~MemoryStatsReporter() {
-  // A later server in this process must not count the refusals that this one did not report.
+  // Drops the refusals that this server did not report, so that a later server in this process
+  // does not count them. The refusals of a module released after this still reach that server.
   takeModuleMemoryReports();
 }
 

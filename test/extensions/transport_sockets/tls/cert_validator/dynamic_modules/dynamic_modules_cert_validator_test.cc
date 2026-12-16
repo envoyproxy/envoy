@@ -475,7 +475,8 @@ typed_config:
   ASSERT_THAT(result, IsOkAndHolds(::testing::NotNull()));
 }
 
-// Remote module sources are not supported for cert validators, which have no server factory context.
+// Remote module sources are not supported for cert validators, which have no server factory
+// context.
 TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorRemoteSourceRejected) {
   const std::string yaml = R"EOF(
 name: envoy.tls.cert_validator.dynamic_modules
@@ -515,7 +516,8 @@ TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorCachedRemoteSou
       Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(module_bytes));
   const std::filesystem::path cached = Envoy::Extensions::DynamicModules::moduleTempPath(sha256);
   std::filesystem::create_directories(cached.parent_path());
-  std::filesystem::copy_file(module_path, cached, std::filesystem::copy_options::overwrite_existing);
+  std::filesystem::copy_file(module_path, cached,
+                             std::filesystem::copy_options::overwrite_existing);
   // The copy keeps the read-only attribute of the Bazel output on Windows, which would prevent
   // removing the cached file later.
   std::filesystem::permissions(cached, std::filesystem::perms::owner_write,
