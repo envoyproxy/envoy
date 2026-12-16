@@ -37,7 +37,9 @@ using ::Envoy::StatusHelpers::HasStatus;
 using ::Envoy::StatusHelpers::HasStatusCode;
 using ::Envoy::StatusHelpers::HasStatusMessage;
 
-// Defined by the program_memory_usage_static test module that the test links in.
+// Defined by the program_memory_usage_static test module that the test links in. A static module
+// stays loaded for the life of the process, so each test that reads its state sets it first.
+extern "C" void set_memory_usage(bool tracks, uint64_t reserved, uint64_t refused);
 extern "C" void add_refused_allocations(uint64_t refused);
 
 namespace {
@@ -508,6 +510,7 @@ TEST(StaticModule, MultipleRustModules) {
 }
 
 TEST(StaticModule, RegistryRecordsEveryLoad) {
+  set_memory_usage(true, 1234, 5);
   absl::StatusOr<DynamicModulePtr> first = newStaticModule("program_memory_usage_static");
   ASSERT_OK(first);
   absl::StatusOr<DynamicModulePtr> second = newStaticModule("program_memory_usage_static");
@@ -1099,8 +1102,8 @@ TEST(MemoryStatsReporter, ResidentModuleCountsOnlyNewRefusals) {
   // A copy of its own on every run, since do_not_close keeps the module loaded for the rest of
   // the process, and a later load from the same path reuses it.
   static int runs = 0;
-  const std::filesystem::path path = TestEnvironment::temporaryPath(
-      absl::StrCat("program_memory_usage_resident_", ++runs, ".so"));
+  const std::filesystem::path path =
+      TestEnvironment::temporaryPath(absl::StrCat("program_memory_usage_resident_", ++runs, ".so"));
   // A copy that an earlier process left behind is read-only, like the shared object that it copies.
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_memory_usage", "c"), path);
@@ -1192,6 +1195,7 @@ TEST(MemoryStatsReporter, OpenedModuleThatReportsNothingAtItsLoadCountsEveryRefu
 // A static module runs its program init at every load, so its first report after a load is the
 // baseline, and the refusals that it reported earlier do not count.
 TEST(MemoryStatsReporter, StaticModuleCountsOnlyRefusalsAfterItsFirstReport) {
+  set_memory_usage(true, 1234, 5);
   absl::StatusOr<DynamicModulePtr> module = newStaticModule("program_memory_usage_static");
   ASSERT_OK(module);
 

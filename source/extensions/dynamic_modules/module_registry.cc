@@ -69,9 +69,9 @@ void registerLoadedModule(const void* handle, absl::string_view static_module_na
   auto [it, inserted] =
       registry.modules.try_emplace(std::make_pair(handle, std::string(static_module_name)));
   if (inserted) {
-    // A module that this load opened counts every refusal. One that stayed loaded since an
-    // earlier registration counts only the refusals after its first report from now on, so that
-    // the refusals counted then do not count again.
+    // A module whose refusals no earlier load counted counts every refusal. One that stayed loaded
+    // since an earlier registration counts only the refusals after its first report from now on,
+    // so that the refusals counted then do not count again.
     std::optional<uint64_t> counted_refused_allocations;
     if (newly_loaded) {
       counted_refused_allocations = 0;

@@ -342,7 +342,7 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
   #[cold]
   #[inline(never)]
   fn refuse(&self, bytes: i64, limit: i64) {
-    // Without a limit, only an allocation larger than any limit is refused.
+    // Without a limit, only an allocation that does not fit below the largest limit is refused.
     if limit == MAX_LIMIT_BYTES as i64 {
       return;
     }
@@ -579,10 +579,11 @@ pub struct MemoryUsage {
 ///
 /// Envoy calls [`MemoryUsageSource::memory_usage`] through the
 /// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of
-/// the module succeeded, on the thread that loads or releases the module and on the main thread.
-/// The last call, when Envoy releases the module, comes after Envoy destroyed every configuration
-/// of the module and before it unloads the module. Loading and releasing any module wait while it
-/// runs, so it must return promptly and must not load or release a module.
+/// the module succeeded, on the thread that loads or releases the module and on the main thread,
+/// so it must not call a callback that only the main thread can call. The last call, when Envoy
+/// releases the module, comes before Envoy unloads the module. Loading and releasing any module
+/// wait while it runs, so it must return promptly, must not load or release a module, and must not
+/// wait for a lock that the module holds while it calls Envoy.
 pub trait MemoryUsageSource: Sync {
   /// Returns the memory of the module, or `None` when it has none to report, so that Envoy reports
   /// nothing for the module.
