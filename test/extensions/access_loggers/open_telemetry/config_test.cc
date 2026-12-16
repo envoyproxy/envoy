@@ -9,6 +9,7 @@
 #include "source/extensions/access_loggers/open_telemetry/config.h"
 
 #include "test/mocks/server/factory_context.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -182,7 +183,8 @@ TEST_F(OpenTelemetryAccessLogConfigTest, NegativeBufferFlushIntervalFails) {
       "Invalid duration: Expected positive duration");
 }
 
-TEST_F(OpenTelemetryAccessLogConfigTest, SubMillisecondCommonConfigBufferFlushIntervalFails) {
+TEST_F(OpenTelemetryAccessLogConfigTest,
+       DEPRECATED_FEATURE_TEST(SubMillisecondCommonConfigBufferFlushIntervalFails)) {
   access_log_config_.mutable_common_config()->set_log_name("foo");
   access_log_config_.mutable_common_config()
       ->mutable_grpc_service()
@@ -206,7 +208,8 @@ TEST_F(OpenTelemetryAccessLogConfigTest, NegativeGrpcServiceTimeoutFails) {
       "Invalid duration: Expected positive duration");
 }
 
-TEST_F(OpenTelemetryAccessLogConfigTest, NegativeCommonConfigGrpcServiceTimeoutFails) {
+TEST_F(OpenTelemetryAccessLogConfigTest,
+       DEPRECATED_FEATURE_TEST(NegativeCommonConfigGrpcServiceTimeoutFails)) {
   access_log_config_.mutable_common_config()->set_log_name("foo");
   access_log_config_.mutable_common_config()
       ->mutable_grpc_service()
