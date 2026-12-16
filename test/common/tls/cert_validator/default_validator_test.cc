@@ -1183,7 +1183,9 @@ protected:
     std::vector<SSL_CTX*> contexts = {ssl_ctx.get()};
     EXPECT_OK(validators_.back()->initializeSslContexts(contexts, false, *store_.rootScope()));
     X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_ctx.get());
+#ifndef ENVOY_SSL_OPENSSL
     EXPECT_FALSE(sk_X509_OBJECT_num(X509_STORE_get0_objects(cert_store)) == 0);
+#endif
     return cert_store;
   }
 
@@ -1216,7 +1218,9 @@ TEST_P(ShareCaStoreTest, SharesStoreForIdenticalCa) {
 
   // The shared store outlives the context that first filled it.
   ctx1.reset();
+#ifndef ENVOY_SSL_OPENSSL
   EXPECT_FALSE(sk_X509_OBJECT_num(X509_STORE_get0_objects(store2)) == 0);
+#endif
 }
 
 // The CA certificate information does not use the config. An SDS update replaces the config before

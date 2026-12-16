@@ -113,6 +113,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(X509_INFO,' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(X509_NAME,' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(X509_STORE,' \
+  --uncomment-regex 'BORINGSSL_MAKE_UP_REF(X509_STORE,' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(X509_STORE_CTX,' \
   --uncomment-macro-redef 'X509_R_[[:alnum:]_]*' \
   --uncomment-macro-redef 'GEN_[[:alnum:]_]*' \
