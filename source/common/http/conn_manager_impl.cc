@@ -2596,6 +2596,25 @@ ConnectionManagerImpl::ActiveStream::routeSharedPtr(const Router::RouteCallback&
   return cached_route_.value();
 }
 
+Router::RouteConstSharedPtr
+ConnectionManagerImpl::ActiveStream::probeRoute(const RequestHeaderMap& headers) {
+  if (route_cache_blocked_) {
+    return nullptr;
+  }
+  Router::ConfigConstSharedPtr route_config = snapped_route_config_;
+  if (connection_manager_.config_->isRoutable() &&
+      connection_manager_.config_->scopedRouteConfigProvider() != nullptr &&
+      connection_manager_.config_->scopeKeyBuilder().has_value() &&
+      snapped_scoped_routes_config_ != nullptr) {
+    auto scope_key = connection_manager_.config_->scopeKeyBuilder()->computeScopeKey(headers);
+    route_config = snapped_scoped_routes_config_->getRouteConfig(scope_key);
+  }
+  if (route_config == nullptr) {
+    return nullptr;
+  }
+  return route_config->route(nullptr, headers, filter_manager_.streamInfo(), stream_id_).route;
+}
+
 void ConnectionManagerImpl::ActiveStream::setRoute(Router::RouteConstSharedPtr route) {
   Router::VirtualHostRoute vhost_route;
   if (route != nullptr) {

@@ -5858,5 +5858,68 @@ TEST_F(HttpConnectionManagerImplTest, RouteResolutionStatsDisabledByDefault) {
   EXPECT_FALSE(fake_stats_.findHistogramByString("downstream_rq_route_resolutions").has_value());
 }
 
+// Verify probeRoute evaluates alternate headers against the snapped route
+// config without mutating the cached route, stream info, or route resolution
+// count, and returns nullptr once route cache is blocked.
+TEST_F(HttpConnectionManagerImplTest, ProbeRouteDoesNotMutateCachedRoute) {
+  setup();
+  setupFilterChain(1, 0);
+
+  std::shared_ptr<Router::MockRoute> original_route(new NiceMock<Router::MockRoute>());
+  std::shared_ptr<Router::MockRoute> probed_route(new NiceMock<Router::MockRoute>());
+
+  EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _))
+      .WillOnce(Return(Router::VirtualHostRoute{original_route->virtual_host_, original_route}))
+      .WillOnce([&](const Router::RouteCallback& cb, const RequestHeaderMap& headers,
+                    const StreamInfo::StreamInfo&, uint64_t) -> Router::VirtualHostRoute {
+        EXPECT_EQ(cb, nullptr);
+        EXPECT_EQ(headers.getHostValue(), "alt.example.com");
+        EXPECT_EQ(headers.getPathValue(), "/v1/alt");
+        return Router::VirtualHostRoute{probed_route->virtual_host_, probed_route};
+      })
+      .WillOnce([&](const Router::RouteCallback& cb, const RequestHeaderMap& headers,
+                    const StreamInfo::StreamInfo&, uint64_t) -> Router::VirtualHostRoute {
+        EXPECT_EQ(cb, nullptr);
+        EXPECT_EQ(headers.getHostValue(), "missing.example.com");
+        return {};
+      });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
+      .WillOnce([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+        EXPECT_EQ(original_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
+        EXPECT_EQ(1U, decoder_filters_[0]->callbacks_->streamInfo().routeResolutionCount());
+
+        TestRequestHeaderMapImpl alt_headers{
+            {":authority", "alt.example.com"}, {":path", "/v1/alt"}, {":method", "POST"}};
+        Router::RouteConstSharedPtr probed =
+            decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(alt_headers);
+        EXPECT_EQ(probed_route, probed);
+
+        TestRequestHeaderMapImpl missing_headers{
+            {":authority", "missing.example.com"}, {":path", "/v1/missing"}, {":method", "POST"}};
+        EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(
+                               missing_headers));
+
+        // Cached route, stream info, and route resolution count remain
+        // untouched.
+        EXPECT_EQ(original_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
+        EXPECT_EQ(original_route.get(),
+                  decoder_filters_[0]->callbacks_->streamInfo().route().ptr());
+        EXPECT_EQ(1U, decoder_filters_[0]->callbacks_->streamInfo().routeResolutionCount());
+        return FilterHeadersStatus::StopIteration;
+      });
+
+  startRequest(true);
+  decoder_filters_[0]->callbacks_->encodeHeaders(
+      ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, false, "details");
+  // Once response headers are sent, route cache is blocked and probeRoute
+  // returns nullptr.
+  TestRequestHeaderMapImpl post_response_headers{
+      {":authority", "alt.example.com"}, {":path", "/v1/alt"}, {":method", "POST"}};
+  EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(
+                         post_response_headers));
+  doRemoteClose();
+}
+
 } // namespace Http
 } // namespace Envoy

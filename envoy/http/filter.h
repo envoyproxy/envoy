@@ -409,6 +409,16 @@ public:
   virtual Router::RouteConstSharedPtr routeSharedPtr(const Router::RouteCallback& cb) PURE;
 
   /**
+   * Evaluates the stream's snapped route configuration against the provided
+   * request headers without mutating cached route state, stream info, tracing,
+   * or timeouts.
+   *
+   * @return RouteConstSharedPtr the matched route for the given headers, or
+   * nullptr if no route configuration is available or no route matches.
+   */
+  virtual Router::RouteConstSharedPtr probeRoute(const RequestHeaderMap&) { return nullptr; }
+
+  /**
    * Clears the route cache for the current request. This must be called when a filter has modified
    * the headers in a way that would affect routing.
    */
