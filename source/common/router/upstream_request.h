@@ -1,9 +1,11 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/extensions/filters/http/upstream_codec/v3/upstream_codec.pb.h"
@@ -23,6 +25,7 @@
 #include "source/common/common/logger.h"
 #include "source/common/config/well_known_names.h"
 #include "source/common/http/filter_manager.h"
+#include "source/common/router/upstream_filter_state.h"
 #include "source/common/router/upstream_to_downstream_impl_base.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/common/tracing/null_span_impl.h"
@@ -174,6 +177,9 @@ public:
   StreamInfo::StreamInfo& streamInfo() { return stream_info_; }
   // Exposes streamInfo for the downstream stream.
   StreamInfo::StreamInfo& downstreamStreamInfo();
+  // Commits per-attempt FilterChain FilterState and StreamInfo flags/details to the downstream
+  // StreamInfo.
+  void commitStateToDownstream();
   bool hadUpstream() const { return had_upstream_; }
   // Disable per-try timeouts for websocket upgrades after successful handshake
   void disablePerTryTimeoutForWebsocketUpgrade();
@@ -199,6 +205,8 @@ private:
   void onPerTryIdleTimeout();
   void upstreamLog(AccessLog::AccessLogType access_log_type);
   void resetUpstreamLogFlushTimer();
+  void setRouterResponseFlag(StreamInfo::CoreResponseFlag flag);
+  void syncStreamInfoFieldsToDownstream();
 
   RouterFilterInterface& parent_;
   std::unique_ptr<GenericConnPool> conn_pool_;
@@ -209,6 +217,11 @@ private:
   Upstream::HostDescriptionConstSharedPtr upstream_host_;
   DownstreamWatermarkManager downstream_watermark_manager_{*this};
   Tracing::SpanPtr span_;
+  std::shared_ptr<UpstreamFilterState> upstream_filter_state_;
+  absl::InlinedVector<StreamInfo::ResponseFlag, 2> router_set_response_flags_;
+  std::optional<std::string> synced_response_code_details_;
+  size_t synced_response_flags_count_{0};
+  size_t synced_custom_flags_len_{0};
   StreamInfo::StreamInfoImpl stream_info_;
   const MonotonicTime start_time_;
   // This is wrapped in an optional, since we want to avoid computing zero size headers when in
@@ -270,8 +283,10 @@ private:
   bool cleaned_up_ : 1 = false;
   bool had_upstream_ : 1 = false;
   Http::ConnectionPool::Instance::StreamOptions stream_options_;
+  Tracing::Reason synced_trace_reason_{Tracing::Reason::NotTraceable};
   bool grpc_rq_success_deferred_ : 1 = false;
   bool enable_half_close_ : 1;
+  bool committed_to_downstream_ : 1 = false;
 };
 
 class UpstreamRequestFilterManagerCallbacks : public Http::FilterManagerCallbacks,

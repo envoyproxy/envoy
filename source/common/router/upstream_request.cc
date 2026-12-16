@@ -1,17 +1,25 @@
 #include "source/common/router/upstream_request.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/timer.h"
 #include "envoy/grpc/status.h"
 #include "envoy/http/conn_pool.h"
 #include "envoy/http/header_map.h"
+#include "envoy/http/protocol.h"
 #include "envoy/runtime/runtime.h"
+#include "envoy/stream_info/filter_state.h"
+#include "envoy/stream_info/stream_info.h"
+#include "envoy/tracing/trace_reason.h"
 #include "envoy/upstream/cluster_manager.h"
 #include "envoy/upstream/upstream.h"
 
@@ -35,9 +43,15 @@
 #include "source/common/router/debug_config.h"
 #include "source/common/router/router.h"
 #include "source/common/router/upstream_codec_filter.h"
+#include "source/common/router/upstream_filter_state.h"
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/stream_info/filter_state_impl.h"
+#include "source/common/stream_info/stream_id_provider_impl.h"
 #include "source/common/stream_info/uint32_accessor_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
+
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Router {
@@ -54,9 +68,15 @@ public:
         upstream_request_(request) {}
 
   StreamInfo::StreamInfo& streamInfo() override {
+    if (upstream_request_.upstream_filter_state_ != nullptr) {
+      return upstream_request_.streamInfo();
+    }
     return upstream_request_.parent_.callbacks()->streamInfo();
   }
   const StreamInfo::StreamInfo& streamInfo() const override {
+    if (upstream_request_.upstream_filter_state_ != nullptr) {
+      return upstream_request_.streamInfo();
+    }
     return upstream_request_.parent_.callbacks()->streamInfo();
   }
   // Send local replies via the downstream HTTP filter manager.
@@ -69,6 +89,11 @@ public:
     state().encoder_filter_chain_aborted_ = true;
     state().encoder_filter_chain_complete_ = true;
     state().observed_encode_end_stream_ = true;
+    // TODO(paul-r-gall): Remove this eager commitStateToDownstream() once upstream filter local
+    // replies are routed through the router's onUpstreamHeaders().
+    if (!upstream_request_.parent_.downstreamResponseStarted()) {
+      upstream_request_.commitStateToDownstream();
+    }
     // TODO(alyssawilk) this should be done through the router to play well with hedging.
     upstream_request_.parent_.callbacks()->sendLocalReply(code, body, modify_headers, grpc_status,
                                                           details);
@@ -100,11 +125,22 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
                                  bool can_send_early_data, bool can_use_http3,
                                  bool enable_half_close)
     : parent_(parent), conn_pool_(std::move(conn_pool)),
-      stream_info_(parent_.callbacks()->dispatcher().timeSource(),
+      upstream_filter_state_(
+          Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.upstream_http_filters_use_upstream_stream_info")
+              ? std::make_shared<UpstreamFilterState>(
+                    parent_.callbacks()->streamInfo().filterState())
+              : nullptr),
+      stream_info_(upstream_filter_state_ != nullptr ? parent_.callbacks()->streamInfo().protocol()
+                                                     : std::optional<Http::Protocol>{},
+                   parent_.callbacks()->dispatcher().timeSource(),
                    parent_.callbacks()->connection().has_value()
                        ? parent_.callbacks()->connection()->connectionInfoProviderSharedPtr()
                        : nullptr,
-                   StreamInfo::FilterState::LifeSpan::FilterChain),
+                   upstream_filter_state_ != nullptr
+                       ? std::static_pointer_cast<StreamInfo::FilterState>(upstream_filter_state_)
+                       : std::make_shared<StreamInfo::FilterStateImpl>(
+                             StreamInfo::FilterState::LifeSpan::FilterChain)),
       start_time_(parent_.callbacks()->dispatcher().timeSource().monotonicTime()),
       record_timeout_budget_(parent_.cluster()->timeoutBudgetStats().has_value()),
       stream_options_({can_send_early_data, can_use_http3}), enable_half_close_(enable_half_close) {
@@ -152,16 +188,35 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
     }
   }
 
+  auto& downstream_stream_info = parent_.callbacks()->streamInfo();
   stream_info_.setUpstreamInfo(std::make_shared<StreamInfo::UpstreamInfoImpl>());
   stream_info_.route_ = parent_.callbacks()->routeSharedPtr();
   stream_info_.upstreamInfo()->setUpstreamHost(upstream_host);
-  parent_.callbacks()->streamInfo().setUpstreamInfo(stream_info_.upstreamInfo());
+  downstream_stream_info.setUpstreamInfo(stream_info_.upstreamInfo());
 
-  stream_info_.healthCheck(parent_.callbacks()->streamInfo().healthCheck());
-  stream_info_.setIsShadow(parent_.callbacks()->streamInfo().isShadow());
-  if (const auto cluster_info = parent_.callbacks()->streamInfo().upstreamClusterInfo()) {
-    stream_info_.setUpstreamClusterInfo(
-        parent_.callbacks()->streamInfo().upstreamClusterInfoSharedPtr());
+  stream_info_.healthCheck(downstream_stream_info.healthCheck());
+  stream_info_.setIsShadow(downstream_stream_info.isShadow());
+  if (const auto cluster_info = downstream_stream_info.upstreamClusterInfo()) {
+    stream_info_.setUpstreamClusterInfo(downstream_stream_info.upstreamClusterInfoSharedPtr());
+  }
+  if (upstream_filter_state_ != nullptr) {
+    stream_info_.setParentStreamInfo(downstream_stream_info);
+    stream_info_.vhost_ = downstream_stream_info.virtualHostSharedPtr();
+    stream_info_.setAttemptCount(parent_.attemptCount());
+    if (const auto& vcn = downstream_stream_info.virtualClusterName(); vcn.has_value()) {
+      stream_info_.setVirtualClusterName(vcn);
+    }
+    if (auto stream_id_provider = downstream_stream_info.getStreamIdProvider();
+        stream_id_provider.has_value()) {
+      if (const auto id_view = stream_id_provider->toStringView(); id_view.has_value()) {
+        stream_info_.setStreamIdProvider(
+            std::make_shared<StreamInfo::StreamIdProviderImpl>(std::string(*id_view)));
+      }
+    }
+    if (parent_.downstreamHeaders() != nullptr) {
+      stream_info_.setRequestHeaders(*parent_.downstreamHeaders());
+    }
+    stream_info_.setDynamicMetadataTarget(&downstream_stream_info);
   }
 
   // Set up the upstream HTTP filter manager.
@@ -254,6 +309,11 @@ void UpstreamRequest::cleanUp() {
 
   stream_info_.onRequestComplete();
   upstreamLog(AccessLog::AccessLogType::UpstreamEnd);
+  if (upstream_filter_state_ != nullptr) {
+    stream_info_.setDynamicMetadataTarget(nullptr);
+    stream_info_.clearParentStreamInfo();
+    stream_info_.clearRequestHeaders();
+  }
 
   while (downstream_data_disabled_ != 0) {
     parent_.callbacks()->onDecoderFilterBelowWriteBufferLowWatermark();
@@ -353,6 +413,9 @@ void UpstreamRequest::decodeData(Buffer::Instance& data, bool end_stream) {
 
   resetPerTryIdleTimer();
   stream_info_.addBytesReceived(data.length());
+  if (committed_to_downstream_) {
+    syncStreamInfoFieldsToDownstream();
+  }
   parent_.onUpstreamData(data, *this, end_stream);
 }
 
@@ -365,6 +428,9 @@ void UpstreamRequest::decodeTrailers(Http::ResponseTrailerMapPtr&& trailers) {
   }
   if (!parent_.config().upstream_logs_.empty()) {
     upstream_trailers_ = Http::createHeaderMap<Http::ResponseTrailerMapImpl>(*trailers);
+  }
+  if (committed_to_downstream_) {
+    syncStreamInfoFieldsToDownstream();
   }
   parent_.onUpstreamTrailers(std::move(trailers), *this);
 }
@@ -387,6 +453,66 @@ const Route& UpstreamRequest::route() const { return *parent_.callbacks()->route
 
 StreamInfo::StreamInfo& UpstreamRequest::downstreamStreamInfo() {
   return parent_.callbacks()->streamInfo();
+}
+
+void UpstreamRequest::commitStateToDownstream() {
+  if (upstream_filter_state_ == nullptr) {
+    return;
+  }
+  auto& downstream_stream_info = parent_.callbacks()->streamInfo();
+  downstream_stream_info.setUpstreamInfo(stream_info_.upstreamInfo());
+  if (!committed_to_downstream_) {
+    upstream_filter_state_->commitToDownstream();
+  }
+  syncStreamInfoFieldsToDownstream();
+  committed_to_downstream_ = true;
+}
+
+void UpstreamRequest::syncStreamInfoFieldsToDownstream() {
+  auto& downstream_stream_info = parent_.callbacks()->streamInfo();
+  const auto flags = stream_info_.responseFlags();
+  for (size_t i = synced_response_flags_count_; i < flags.size(); ++i) {
+    const auto& flag = flags[i];
+    if (std::find(router_set_response_flags_.begin(), router_set_response_flags_.end(), flag) !=
+        router_set_response_flags_.end()) {
+      continue;
+    }
+    if (!downstream_stream_info.hasResponseFlag(flag)) {
+      downstream_stream_info.setResponseFlag(flag);
+    }
+  }
+  synced_response_flags_count_ = flags.size();
+
+  const absl::string_view custom_flags = stream_info_.customFlags();
+  if (custom_flags.size() > synced_custom_flags_len_) {
+    const absl::string_view unsynced = custom_flags.substr(synced_custom_flags_len_);
+    for (absl::string_view flag : StringUtil::splitToken(unsynced, ",", false)) {
+      downstream_stream_info.addCustomFlag(flag);
+    }
+    synced_custom_flags_len_ = custom_flags.size();
+  }
+
+  if (const auto& rc_details = stream_info_.responseCodeDetails();
+      rc_details.has_value() && synced_response_code_details_ != *rc_details) {
+    if (committed_to_downstream_ || !downstream_stream_info.responseCodeDetails().has_value()) {
+      downstream_stream_info.setResponseCodeDetails(*rc_details);
+    }
+    synced_response_code_details_ = *rc_details;
+  }
+
+  const Tracing::Reason trace_reason = stream_info_.traceReason();
+  if (trace_reason != synced_trace_reason_ && trace_reason != Tracing::Reason::NotTraceable) {
+    if (committed_to_downstream_ ||
+        downstream_stream_info.traceReason() == Tracing::Reason::NotTraceable) {
+      downstream_stream_info.setTraceReason(trace_reason);
+    }
+    synced_trace_reason_ = trace_reason;
+  }
+}
+
+void UpstreamRequest::setRouterResponseFlag(StreamInfo::CoreResponseFlag flag) {
+  router_set_response_flags_.push_back(flag);
+  stream_info_.setResponseFlag(flag);
 }
 
 OptRef<Http::WebTransportSession> UpstreamRequest::downstreamWebTransportSession() {
@@ -530,7 +656,7 @@ void UpstreamRequest::onResetStream(Http::StreamResetReason reason,
       span_->setTag(Tracing::Tags::get().ErrorReason, Http::Utility::resetReasonToString(reason));
     }
 
-    stream_info_.setResponseFlag(Filter::streamResetReasonToResponseFlag(reason));
+    setRouterResponseFlag(Filter::streamResetReasonToResponseFlag(reason));
   }
   clearRequestEncoder();
   awaiting_headers_ = false;
@@ -597,7 +723,7 @@ void UpstreamRequest::onPerTryIdleTimeout() {
     // Disable the per try idle timer, so it does not trigger further retries
     per_try_timeout_->disableTimer();
   }
-  stream_info_.setResponseFlag(StreamInfo::CoreResponseFlag::StreamIdleTimeout);
+  setRouterResponseFlag(StreamInfo::CoreResponseFlag::StreamIdleTimeout);
   parent_.onPerTryIdleTimeout(*this);
 }
 
@@ -612,7 +738,7 @@ void UpstreamRequest::onPerTryTimeout() {
   if (!parent_.downstreamResponseStarted()) {
     ENVOY_STREAM_LOG(debug, "upstream per try timeout", *parent_.callbacks());
 
-    stream_info_.setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout);
+    setRouterResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout);
     parent_.onPerTryTimeout(*this);
   } else {
     ENVOY_STREAM_LOG(debug,
@@ -884,6 +1010,7 @@ void UpstreamRequestFilterManagerCallbacks::resetStream(
   // send a local reply, or retry the stream.
   bool is_codec_error = absl::StrContains(transport_failure_reason, "codec_error");
   if (reset_reason == Http::StreamResetReason::LocalReset && !is_codec_error) {
+    upstream_request_.commitStateToDownstream();
     upstream_request_.parent_.callbacks()->resetStream();
     return;
   }

@@ -122,3 +122,12 @@ message BreakingChangeFilterConfig {
 }
 message StatsPrefixFilterConfig {
 }
+
+message AttemptStateTestFilterConfig {
+}
+
+message DownstreamSeedAndInspectFilterConfig {
+}
+
+message DualPerConnectionBudgetFilterConfig {
+}

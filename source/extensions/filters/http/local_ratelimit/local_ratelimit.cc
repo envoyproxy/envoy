@@ -28,6 +28,10 @@ const std::string& PerConnectionRateLimiter::key() {
   CONSTRUCT_ON_FIRST_USE(std::string, "per_connection_local_rate_limiter");
 }
 
+const std::string& PerConnectionRateLimiter::upstreamKey() {
+  CONSTRUCT_ON_FIRST_USE(std::string, "upstream_per_connection_local_rate_limiter");
+}
+
 FilterConfig::FilterConfig(
     const envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit& config,
     Server::Configuration::CommonFactoryContext& context, Stats::Scope& scope,
@@ -360,9 +364,12 @@ Filters::Common::LocalRateLimit::LocalRateLimiterImpl& Filter::getPerConnectionR
   // on a connection is used for all the following requests on it, even if they use other configs.
   ASSERT(used_config_->rateLimitPerConnection());
 
+  const std::string& limiter_key = decoder_callbacks_->upstreamCallbacks().has_value()
+                                       ? PerConnectionRateLimiter::upstreamKey()
+                                       : PerConnectionRateLimiter::key();
   auto typed_state =
       decoder_callbacks_->streamInfo().filterState()->getDataReadOnly<PerConnectionRateLimiter>(
-          PerConnectionRateLimiter::key());
+          limiter_key);
 
   if (typed_state == nullptr) {
     auto limiter = std::make_shared<PerConnectionRateLimiter>(
@@ -371,7 +378,7 @@ Filters::Common::LocalRateLimit::LocalRateLimiterImpl& Filter::getPerConnectionR
         used_config_->descriptors(), used_config_->consumeDefaultTokenBucket());
 
     decoder_callbacks_->streamInfo().filterState()->setData(
-        PerConnectionRateLimiter::key(), limiter, StreamInfo::FilterState::LifeSpan::Connection);
+        limiter_key, limiter, StreamInfo::FilterState::LifeSpan::Connection);
     return const_cast<Filters::Common::LocalRateLimit::LocalRateLimiterImpl&>(limiter->value());
   }
 

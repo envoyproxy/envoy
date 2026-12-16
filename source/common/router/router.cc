@@ -1514,6 +1514,10 @@ void Filter::onResponseTimeout() {
 
       chargeUpstreamAbort(timeout_response_code_, false, *upstream_request);
     }
+    // Only the final hedged request gets its state committed to the downstream.
+    if (upstream_requests_.empty()) {
+      upstream_request->commitStateToDownstream();
+    }
     upstream_request->resetStream();
   }
 
@@ -1594,7 +1598,9 @@ void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Cou
 
   chargeUpstreamAbort(timeout_response_code_, false, upstream_request);
 
-  // Remove this upstream request from the list now that we're done with it.
+  // maybeRetryReset() returned false so we are not going to retry; commit this terminal attempt's
+  // state and remove it from the list now that we're done with it.
+  upstream_request.commitStateToDownstream();
   upstream_request.removeFromList(upstream_requests_);
   onUpstreamTimeoutAbort(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout,
                          response_code_details);
@@ -1607,6 +1613,7 @@ void Filter::onStreamMaxDurationReached(UpstreamRequest& upstream_request) {
     return;
   }
 
+  upstream_request.commitStateToDownstream();
   upstream_request.removeFromList(upstream_requests_);
   cleanup();
 
@@ -1811,6 +1818,9 @@ void Filter::onUpstreamReset(Http::StreamResetReason reset_reason,
                                     : Http::Code::ServiceUnavailable;
   chargeUpstreamAbort(error_code, dropped, upstream_request);
   auto request_ptr = upstream_request.removeFromList(upstream_requests_);
+  if (numRequestsAwaitingHeaders() == 0 && pending_retries_ == 0) {
+    request_ptr->commitStateToDownstream();
+  }
   callbacks_->dispatcher().deferredDelete(std::move(request_ptr));
 
   // If there are other in-flight requests that might see an upstream response,
@@ -1928,6 +1938,7 @@ void Filter::onUpstream1xxHeaders(Http::ResponseHeaderMapPtr&& headers,
 
   downstream_response_started_ = true;
   final_upstream_request_ = &upstream_request;
+  final_upstream_request_->commitStateToDownstream();
   resetOtherUpstreams(upstream_request);
 
   // Don't send retries after 100-Continue has been sent on. Arguably we could attempt to do a
@@ -1951,6 +1962,9 @@ void Filter::onUpstream1xxHeaders(Http::ResponseHeaderMapPtr&& headers,
 }
 
 void Filter::resetAll() {
+  if (final_upstream_request_ == nullptr && !upstream_requests_.empty()) {
+    upstream_requests_.front()->commitStateToDownstream();
+  }
   while (!upstream_requests_.empty()) {
     auto request_ptr = upstream_requests_.back()->removeFromList(upstream_requests_);
     request_ptr->resetStream();
@@ -2094,9 +2108,10 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
 
   if (route_entry_->internalRedirectPolicy().enabled() &&
       route_entry_->internalRedirectPolicy().shouldRedirectForResponseCode(
-          static_cast<Http::Code>(response_code)) &&
-      setupRedirect(*headers)) {
-    return;
+          static_cast<Http::Code>(response_code))) {
+    if (setupRedirect(*headers, upstream_request)) {
+      return;
+    }
     // If the redirect could not be handled, fail open and let it pass to the
     // next downstream.
   }
@@ -2148,6 +2163,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   final_upstream_request_ = &upstream_request;
   // Make sure that for request hedging, we end up with the correct final upstream info.
   callbacks_->streamInfo().setUpstreamInfo(final_upstream_request_->streamInfo().upstreamInfo());
+  final_upstream_request_->commitStateToDownstream();
   resetOtherUpstreams(upstream_request);
 
   // Cancel any pending retry timers before finalizing/modifying response headers so
@@ -2184,7 +2200,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
 void Filter::onUpstreamData(Buffer::Instance& data, UpstreamRequest& upstream_request,
                             bool end_stream) {
   // When route retry policy is configured and an upstream filter is returning StopIteration
-  // in it's encodeHeaders() method, upstream_requests_.size() is equal to 0 in this case,
+  // in its encodeHeaders() method, upstream_requests_.size() is equal to 0 in this case,
   // and we should just return.
   if (upstream_requests_.empty()) {
     return;
@@ -2208,7 +2224,7 @@ void Filter::onUpstreamData(Buffer::Instance& data, UpstreamRequest& upstream_re
 void Filter::onUpstreamTrailers(Http::ResponseTrailerMapPtr&& trailers,
                                 UpstreamRequest& upstream_request) {
   // When route retry policy is configured and an upstream filter is returning StopIteration
-  // in it's encodeHeaders() method, upstream_requests_.size() is equal to 0 in this case,
+  // in its encodeHeaders() method, upstream_requests_.size() is equal to 0 in this case,
   // and we should just return.
   if (upstream_requests_.empty()) {
     return;
@@ -2303,7 +2319,8 @@ void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
   cleanup();
 }
 
-bool Filter::setupRedirect(const Http::ResponseHeaderMap& headers) {
+bool Filter::setupRedirect(const Http::ResponseHeaderMap& headers,
+                           UpstreamRequest& upstream_request) {
   ENVOY_STREAM_LOG(debug, "attempting internal redirect", *callbacks_);
   const Http::HeaderEntry* location = headers.Location();
 
@@ -2312,11 +2329,15 @@ bool Filter::setupRedirect(const Http::ResponseHeaderMap& headers) {
   // Redirects are not supported for streaming requests yet.
   if (downstream_end_stream_ && (!request_buffer_overflowed_) && location != nullptr &&
       convertRequestHeadersForInternalRedirect(*downstream_headers_, headers, *location,
-                                               status_code) &&
-      callbacks_->recreateStream(&headers)) {
-    ENVOY_STREAM_LOG(debug, "Internal redirect succeeded", *callbacks_);
-    cluster_->trafficStats()->upstream_internal_redirect_succeeded_total_.inc();
-    return true;
+                                               status_code)) {
+    final_upstream_request_ = &upstream_request;
+    upstream_request.commitStateToDownstream();
+    if (callbacks_->recreateStream(&headers)) {
+      ENVOY_STREAM_LOG(debug, "Internal redirect succeeded", *callbacks_);
+      cluster_->trafficStats()->upstream_internal_redirect_succeeded_total_.inc();
+      return true;
+    }
+    final_upstream_request_ = nullptr;
   }
   // convertRequestHeadersForInternalRedirect logs failure reasons but log
   // details for other failure modes here.

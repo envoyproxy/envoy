@@ -81,6 +81,8 @@ TEST_F(FilterManagerTest, ZeroFilterPassThrough) {
       APMRequestPayloadIndex::kFilterStateKey);
   ASSERT_NE(fs, nullptr);
   EXPECT_EQ(fs->index().json()["model"], "gpt-4");
+  EXPECT_FALSE(stream_info_.filterState()->hasDataAtOrAboveLifeSpan(
+      StreamInfo::FilterState::LifeSpan::Request));
 }
 
 class TestMutationFilter : public AiFilter {
@@ -762,6 +764,8 @@ TEST_F(FilterManagerReserializationTest, DisabledForwardsTheReceivedBody) {
       APMRequestPayloadIndex::kFilterStateKey);
   ASSERT_NE(fs, nullptr);
   EXPECT_EQ(fs->index().json()["model"], "gpt-4");
+  EXPECT_FALSE(stream_info_.filterState()->hasDataAtOrAboveLifeSpan(
+      StreamInfo::FilterState::LifeSpan::Request));
 }
 
 TEST_F(FilterManagerReserializationTest, DisabledDoesNotSendFilterEdits) {

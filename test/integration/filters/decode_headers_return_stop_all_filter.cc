@@ -86,13 +86,16 @@ private:
   // Creates a timer to continue iteration after conditions meet.
   void createTimerForContinue() {
     delay_timer_ = decoder_callbacks_->dispatcher().createTimer([this]() -> void {
+      const StreamInfo::StreamInfo& downstream_stream_info =
+          decoder_callbacks_->upstreamCallbacks().has_value()
+              ? decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo()
+              : decoder_callbacks_->streamInfo();
       // If decodeHeaders() returns StopAllIterationAndBuffer, triggers the timer when all the
       // request data has been received. If decodeHeaders() returns StopAllIterationAndWatermark,
       // triggers the timer when received data exceed buffer limit.
-      if ((content_size_ > 0 &&
-           decoder_callbacks_->streamInfo().bytesReceived() >= content_size_) ||
+      if ((content_size_ > 0 && downstream_stream_info.bytesReceived() >= content_size_) ||
           (watermark_enabled_ && buffer_limit_ > 0 &&
-           decoder_callbacks_->streamInfo().bytesReceived() >= buffer_limit_)) {
+           downstream_stream_info.bytesReceived() >= buffer_limit_)) {
         timer_triggered_ = true;
         decoder_callbacks_->continueDecoding();
       } else {
