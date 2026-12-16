@@ -144,9 +144,10 @@ message DynamicModuleConfig {
   // example by the memory that its allocator reserves for each thread, so set the limit with
   // headroom above the memory that the module uses. When a configuration that loads the module
   // synchronously, including from a cached ``module.remote``, fails this way, the client rejects
-  // it. When a module is fetched asynchronously from ``module.remote``, the client applies the
-  // limit once the module is fetched, and a failure leaves the extension uninstalled like a failed
-  // fetch.
+  // it, except that a TLS handshaker, which cannot reject its configuration, closes the connections
+  // that it would serve. When a module is fetched asynchronously from ``module.remote``, the
+  // client applies the limit once the module is fetched, and a failure leaves the extension
+  // uninstalled like a failed fetch.
   //
   // .. note::
   //   A module may abort the client when its limit refuses an allocation that the module cannot

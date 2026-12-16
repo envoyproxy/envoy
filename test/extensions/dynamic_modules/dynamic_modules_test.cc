@@ -1916,6 +1916,9 @@ TEST(MemoryStatsReporter, ReportsTheLimitOfAModuleWithoutMemoryUsage) {
   EXPECT_EQ(nullptr,
             TestUtility::findGauge(
                 store, "dynamic_modules.memory.reserved_bytes.module_name.fake_limit_only"));
+  EXPECT_EQ(nullptr,
+            TestUtility::findCounter(
+                store, "dynamic_modules.memory.refused_allocations.module_name.fake_limit_only"));
 
   releaseLoadedModuleMemoryLimit(handle, "", 1 << 20);
   unregisterLoadedModule(handle, "");

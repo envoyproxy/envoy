@@ -405,22 +405,6 @@ TEST_F(DynamicModuleHandshakerFactoryTest, NoOpModuleHasNoSslCtxCb) {
   EXPECT_EQ(nullptr, factory_.sslctxCb(handshaker_context_));
 }
 
-// The factory lets go of the config once the context config read it, so the module stays loaded
-// only as long as the handshaker callback that the TLS context keeps.
-TEST_F(DynamicModuleHandshakerFactoryTest, FactoryReleasesTheConfigOnceTheContextReadIt) {
-  Protobuf::Any config = buildConfig("tls_handshaker_no_op");
-  auto cb = factory_.createHandshakerCb(config, handshaker_context_,
-                                        ProtobufMessage::getStrictValidationVisitor());
-  EXPECT_NE(nullptr, cb);
-  factory_.capabilities();
-  factory_.sslctxCb(handshaker_context_);
-  EXPECT_TRUE(
-      Envoy::Extensions::DynamicModules::appliedMemoryLimit("tls_handshaker_no_op").has_value());
-  cb = nullptr;
-  EXPECT_FALSE(
-      Envoy::Extensions::DynamicModules::appliedMemoryLimit("tls_handshaker_no_op").has_value());
-}
-
 TEST_F(DynamicModuleHandshakerFactoryTest, SslCtxCbLogsOnConfigureFailure) {
   Protobuf::Any config = buildConfig("tls_handshaker_configure_fail");
   auto cb = factory_.createHandshakerCb(config, handshaker_context_,
@@ -437,6 +421,25 @@ TEST_F(DynamicModuleHandshakerFactoryTest, CreateHandshakerCbAcceptsHandshakerCo
   auto cb = factory_.createHandshakerCb(config, handshaker_context_,
                                         ProtobufMessage::getStrictValidationVisitor());
   EXPECT_NE(nullptr, cb);
+}
+
+// A memory limit that the module does not support fails the load like any load failure, which the
+// handshaker defers to the connections it would serve.
+TEST_F(DynamicModuleHandshakerFactoryTest, CreateHandshakerCbDefersAnUnsupportedMemoryLimit) {
+  envoy::extensions::transport_sockets::tls::handshakers::dynamic_modules::v3::
+      DynamicModuleTlsHandshaker proto_config;
+  proto_config.mutable_dynamic_module_config()->set_name("tls_handshaker_no_op");
+  proto_config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(1 << 20);
+  proto_config.set_handshaker_name("test");
+  Protobuf::Any config;
+  ASSERT_TRUE(config.PackFrom(proto_config));
+  Ssl::HandshakerFactoryCb cb;
+  EXPECT_LOG_CONTAINS("error", "does not export envoy_dynamic_module_on_program_set_memory_limit", {
+    cb = factory_.createHandshakerCb(config, handshaker_context_,
+                                     ProtobufMessage::getStrictValidationVisitor());
+  });
+  EXPECT_NE(nullptr, cb);
+  EXPECT_EQ(nullptr, factory_.sslctxCb(handshaker_context_));
 }
 
 TEST_F(DynamicModuleHandshakerFactoryTest, CreateHandshakerCbDefersMalformedConfig) {

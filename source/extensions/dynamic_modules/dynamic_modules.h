@@ -44,6 +44,9 @@ public:
       : handle_(nullptr), static_module_name_(static_module_name),
         on_program_get_memory_usage_(resolveOnProgramGetMemoryUsage()) {}
   ~DynamicModule();
+  // Each holder releases its own registration and memory limit request when it is destroyed.
+  DynamicModule(const DynamicModule&) = delete;
+  DynamicModule& operator=(const DynamicModule&) = delete;
 
   /**
    * Records this object in the process-wide registry of loaded modules until it is destroyed. The
