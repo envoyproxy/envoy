@@ -89,9 +89,10 @@ ConfigConstSharedPtr RdsRouteConfigProviderImpl::configCast() const {
 // response has been propagated to the worker thread that was the request origin.
 void RdsRouteConfigProviderImpl::requestVirtualHostsUpdate(
     const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-    std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) {
+    std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
+    std::optional<std::chrono::milliseconds> timeout) {
   config_update_info_->requestVirtualHostsUpdate(for_domain, thread_local_dispatcher,
-                                                 route_config_updated_cb);
+                                                 route_config_updated_cb, timeout);
 }
 RouteConfigProviderSharedPtr RdsFactoryImpl::createRdsRouteConfigProvider(
     const envoy::extensions::filters::network::http_connection_manager::v3::Rds& rds,

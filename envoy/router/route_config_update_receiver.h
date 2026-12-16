@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <optional>
 
@@ -58,11 +59,15 @@ public:
    * @param for_domain supplies the domain name that virtual hosts must match on
    * @param thread_local_dispatcher thread-local dispatcher
    * @param route_config_updated_cb callback to be called when the configuration update has been
-   * propagated to worker threads
+   * propagated to worker threads, or with a timed out result when `timeout` expired
+   * @param timeout how long the request may wait, if it is bounded. Requests for the same domain
+   * that are in flight at the same time share the deadline of the first one.
    */
-  virtual void requestVirtualHostsUpdate(
-      const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-      std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) PURE;
+  virtual void
+  requestVirtualHostsUpdate(const std::string& for_domain,
+                            Event::Dispatcher& thread_local_dispatcher,
+                            std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
+                            std::optional<std::chrono::milliseconds> timeout) PURE;
 
   /**
    * Notifies queued VHDS callbacks that the route configuration has been published.

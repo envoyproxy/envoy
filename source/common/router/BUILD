@@ -218,11 +218,25 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "on_demand_request_queue_lib",
+    srcs = ["on_demand_request_queue.cc"],
+    hdrs = ["on_demand_request_queue.h"],
+    deps = [
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:timer_interface",
+        "//envoy/http:filter_interface",
+        "//source/common/event:deferred_task",
+        "@abseil-cpp//absl/container:flat_hash_map",
+    ],
+)
+
+envoy_cc_library(
     name = "route_config_update_impl_lib",
     srcs = ["route_config_update_receiver_impl.cc"],
     hdrs = ["route_config_update_receiver_impl.h"],
     deps = [
         ":config_lib",
+        ":on_demand_request_queue_lib",
         ":vhds_lib",
         "//envoy/router:rds_interface",
         "//envoy/router:route_config_update_info_interface",
@@ -342,6 +356,7 @@ envoy_cc_library(
     srcs = ["scoped_rds.cc"],
     hdrs = ["scoped_rds.h"],
     deps = [
+        ":on_demand_request_queue_lib",
         ":rds_lib",
         ":scoped_config_lib",
         "//envoy/config:config_provider_interface",

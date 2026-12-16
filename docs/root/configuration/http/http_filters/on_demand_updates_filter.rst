@@ -87,6 +87,12 @@ does for on-demand CDS. When it expires the request is resumed as if the route w
 replies with a ``404`` and the ``NR`` response flag, exactly as for a virtual host that does not exist. If the listener has
 a catch-all virtual host, the request is routed there instead, again as it would for a route that was not found.
 
+Requests for the same virtual host (or scope) that wait at the same time share the timeout, as they do for
+on-demand CDS: it starts with the first of them and the others wait for what remains of it, so they all resume
+together. A request that comes after it expired waits for a whole new timeout. For that reason a request that
+joins a discovery may wait less than the configured timeout, which the ``route_discovery_duration_us`` field
+reports.
+
 The discovery itself is not cancelled and the subscription to the virtual host is kept, so a late answer from the
 management server is still applied and serves the requests that come after it. A retry of a timed out request
 does not send a new request to the management server, it waits for the answer to the original one.

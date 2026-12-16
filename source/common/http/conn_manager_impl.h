@@ -334,8 +334,8 @@ private:
     void refreshRouteConfigSnapshot() override;
     void refreshRouteCluster() override;
     void recreateClusterInfo() override;
-    void requestRouteConfigUpdate(
-        Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) override;
+    void requestRouteConfigUpdate(Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                                  std::optional<std::chrono::milliseconds> timeout) override;
     void enableHalfClose() override { state_.half_close_enabled_ = true; }
 
     void setVirtualHostRoute(Router::VirtualHostRoute route);

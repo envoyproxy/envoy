@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -306,6 +307,26 @@ public:
 };
 
 /**
+ * The outcome of an on-demand route configuration update, for RouteConfigUpdatedCallback.
+ *
+ * It converts to and from bool, which is whether the virtual host (VHDS) or the scope (S/RDS) was
+ * found, so that a callback that only cares about that can take a bool.
+ */
+struct RouteConfigUpdateResult {
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  RouteConfigUpdateResult(bool exists, bool timed_out = false)
+      : exists_(exists), timed_out_(timed_out) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  operator bool() const { return exists_; }
+
+  // The update did not complete before the timeout of the request; nothing was found.
+  static RouteConfigUpdateResult timedOut() { return {false, true}; }
+
+  bool exists_;
+  bool timed_out_;
+};
+
+/**
  * RouteConfigUpdatedCallback is used to notify an OnDemandRouteUpdate filter about completion of a
  * RouteConfig update. The filter (and the associated ActiveStream) where the original on-demand
  * request was originated can be destroyed before a response to an on-demand update request is
@@ -318,7 +339,7 @@ public:
  * In RdsRouteConfigProviderImpl::onConfigUpdate(), before invoking the callback, a check is made to
  * verify if the callback is still available.
  */
-using RouteConfigUpdatedCallback = std::function<void(bool)>;
+using RouteConfigUpdatedCallback = std::function<void(RouteConfigUpdateResult)>;
 using RouteConfigUpdatedCallbackSharedPtr = std::shared_ptr<RouteConfigUpdatedCallback>;
 
 // This class allows entities caching a route (e.g.) ActiveStream to delegate route clearing to xDS
@@ -337,18 +358,20 @@ class RouteConfigUpdateRequester {
 public:
   virtual ~RouteConfigUpdateRequester() = default;
 
-  virtual void
-  requestRouteConfigUpdate(RouteCache& route_cache,
-                           Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
-                           std::optional<Router::ConfigConstSharedPtr> route_config,
-                           Event::Dispatcher& dispatcher, RequestHeaderMap& request_headers) PURE;
-  virtual void
-  requestVhdsUpdate(const std::string& host_header, Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) PURE;
-  virtual void
-  requestSrdsUpdate(RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
-                    Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) PURE;
+  // `timeout` is how long the request may wait, if it is bounded. Requests for the same virtual
+  // host (or scope) that are in flight at the same time share the deadline of the first one.
+  virtual void requestRouteConfigUpdate(
+      RouteCache& route_cache, Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+      std::optional<Router::ConfigConstSharedPtr> route_config, Event::Dispatcher& dispatcher,
+      RequestHeaderMap& request_headers, std::optional<std::chrono::milliseconds> timeout) PURE;
+  virtual void requestVhdsUpdate(const std::string& host_header,
+                                 Event::Dispatcher& thread_local_dispatcher,
+                                 Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                                 std::optional<std::chrono::milliseconds> timeout) PURE;
+  virtual void requestSrdsUpdate(RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
+                                 Event::Dispatcher& thread_local_dispatcher,
+                                 Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                                 std::optional<std::chrono::milliseconds> timeout) PURE;
 };
 
 class RouteConfigUpdateRequesterFactory : public Config::UntypedFactory {
@@ -446,10 +469,12 @@ public:
   /**
    * Schedules a request for a RouteConfiguration update from the management server.
    * @param route_config_updated_cb callback to be called when the configuration update has been
-   * propagated to the worker thread.
+   * propagated to the worker thread, or with a timed out result when `timeout` expired.
+   * @param timeout how long the request may wait, if it is bounded. Requests for the same virtual
+   * host (or scope) that are in flight at the same time share the deadline of the first one.
    */
-  virtual void
-  requestRouteConfigUpdate(RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) PURE;
+  virtual void requestRouteConfigUpdate(RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                                        std::optional<std::chrono::milliseconds> timeout) PURE;
 
   /**
    * Enables independent half close for the current stream: the stream is not reset when the

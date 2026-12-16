@@ -309,7 +309,8 @@ private:
     absl::Status onConfigUpdate() override { return absl::OkStatus(); }
     Router::ConfigConstSharedPtr configCast() const override { return config_; }
     void requestVirtualHostsUpdate(const std::string&, Event::Dispatcher&,
-                                   std::weak_ptr<Http::RouteConfigUpdatedCallback>) override {}
+                                   std::weak_ptr<Http::RouteConfigUpdatedCallback>,
+                                   std::optional<std::chrono::milliseconds>) override {}
 
     Router::ConfigConstSharedPtr config_;
     std::optional<ConfigInfo> config_info_;

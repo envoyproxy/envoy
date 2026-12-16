@@ -1051,7 +1051,8 @@ rds:
     rds->requestVirtualHostsUpdate(
         "testing", local_thread_dispatcher,
         std::make_shared<Http::RouteConfigUpdatedCallback>(
-            Http::RouteConfigUpdatedCallback(mock_callback.AsStdFunction())));
+            Http::RouteConfigUpdatedCallback(mock_callback.AsStdFunction())),
+        std::nullopt);
   }
 
   // Invoke the callback that was scheduled on the main thread
@@ -1607,7 +1608,8 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredAliasIsAnsweredLocally) {
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
   EXPECT_CALL(mock_callback_, Call(_)).Times(0);
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
   ::testing::Mock::VerifyAndClearExpectations(&mock_callback_);
 
   // The server resolves the alias of 'bar.com' to the virtual host 'vhost_bar', which answers
@@ -1624,7 +1626,8 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredAliasIsAnsweredLocally) {
   // their posted callbacks inline.
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(0);
   EXPECT_CALL(mock_callback_, Call(true));
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
 }
 
 // A name or alias the server volunteered without a request never enters the answered cache: the
@@ -1645,7 +1648,8 @@ TEST_F(RdsVhdsOnDemandTest, UnrequestedAliasIsNotAnsweredLocally) {
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
   EXPECT_CALL(mock_callback_, Call(_)).Times(0);
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
 }
 
 // An alias the server answered with an empty resource (the virtual host doesn't exist) is
@@ -1664,7 +1668,8 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredEmptyAliasIsAnsweredLocally) {
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(absl::flat_hash_set<std::string>{
                                       "foo_route_config/unknown.com"}));
   EXPECT_CALL(mock_callback_, Call(_)).Times(0);
-  rds_->requestVirtualHostsUpdate("unknown.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("unknown.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
   ::testing::Mock::VerifyAndClearExpectations(&mock_callback_);
 
   // The server answers with an empty resource: the virtual host doesn't exist. That answers the
@@ -1680,7 +1685,8 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredEmptyAliasIsAnsweredLocally) {
   // to the server.
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(0);
   EXPECT_CALL(mock_callback_, Call(false));
-  rds_->requestVirtualHostsUpdate("unknown.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("unknown.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
 }
 
 // A callback that is queued although its alias is already answered (this happens when the
@@ -1702,7 +1708,8 @@ TEST_F(RdsVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPublish)
   // The first request for 'bar.com' goes to the server, which resolves the alias and answers it.
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
   EXPECT_CALL(mock_callback_, Call(true));
   const auto decoded_vhds_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
@@ -1716,7 +1723,8 @@ TEST_F(RdsVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPublish)
   scoped_runtime.mergeValues({{"envoy.reloadable_features.vhds_answered_alias_cache", "false"}});
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
 
   // With the cache enabled again, the next publish resolves the queued callback, although the
   // update carries only an unrelated virtual host.
@@ -1726,6 +1734,96 @@ TEST_F(RdsVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPublish)
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
           vhdsResources("vhost_baz", "baz.com"));
   EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_other_resources.refvec_, {}, "3"));
+}
+
+// Requests for the same alias that are in flight together share the timeout of the first one, like
+// the requests for the same cluster do: they time out together, the subscription is kept so a late
+// answer is applied, and the next request waits for a whole new timeout.
+TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
+  Envoy::Config::SubscriptionCallbacks* vhds_callbacks = setupWithVhds();
+  ASSERT_NE(nullptr, vhds_callbacks);
+  const auto initial_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
+          vhdsResources("vhost_initial", "initial.com"));
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(initial_resources.refvec_, {}, "1"));
+
+  std::vector<Http::RouteConfigUpdateResult> results;
+  auto make_callback = [&results]() {
+    return std::make_shared<Http::RouteConfigUpdatedCallback>(
+        [&results](Http::RouteConfigUpdateResult result) { results.push_back(result); });
+  };
+  auto first = make_callback();
+  auto joiner = make_callback();
+
+  auto* timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _)).Times(1);
+  EXPECT_CALL(vhdsSubscription(),
+              requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}))
+      .Times(2);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, first,
+                                  std::chrono::milliseconds(100));
+  // The joiner waits for what remains of the first request's timeout, not for its own.
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, joiner,
+                                  std::chrono::milliseconds(500));
+  EXPECT_TRUE(results.empty());
+
+  timer->invokeCallback();
+  ASSERT_EQ(2U, results.size());
+  for (const auto& result : results) {
+    EXPECT_TRUE(result.timed_out_);
+    EXPECT_FALSE(result.exists_);
+  }
+
+  // A request after the timeout waits for a new one.
+  results.clear();
+  auto* next_timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
+  EXPECT_CALL(*next_timer, enableTimer(std::chrono::milliseconds(100), _));
+  EXPECT_CALL(vhdsSubscription(),
+              requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
+  auto next = make_callback();
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, next,
+                                  std::chrono::milliseconds(100));
+  EXPECT_TRUE(results.empty());
+
+  // The answer in time resolves it with the virtual host, and no timeout follows.
+  const auto decoded_vhds_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
+          aliasedVhdsResources("vhost_bar", "bar.com"));
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_vhds_resources.refvec_, {}, "2"));
+  ASSERT_EQ(1U, results.size());
+  EXPECT_TRUE(results[0].exists_);
+  EXPECT_FALSE(results[0].timed_out_);
+}
+
+// A request with no timeout does not time out with the others.
+TEST_F(RdsVhdsOnDemandTest, RequestWithoutTimeoutKeepsWaiting) {
+  Envoy::Config::SubscriptionCallbacks* vhds_callbacks = setupWithVhds();
+  ASSERT_NE(nullptr, vhds_callbacks);
+  const auto initial_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
+          vhdsResources("vhost_initial", "initial.com"));
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(initial_resources.refvec_, {}, "1"));
+
+  EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(2);
+  auto* timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
+  EXPECT_CALL(mock_callback_, Call(true));
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
+  std::vector<Http::RouteConfigUpdateResult> results;
+  auto bounded = std::make_shared<Http::RouteConfigUpdatedCallback>(
+      [&results](Http::RouteConfigUpdateResult result) { results.push_back(result); });
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, bounded,
+                                  std::chrono::milliseconds(100));
+  timer->invokeCallback();
+  ASSERT_EQ(1U, results.size());
+  EXPECT_TRUE(results[0].timed_out_);
+
+  // The one without a timeout is answered by the late answer.
+  const auto decoded_vhds_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
+          aliasedVhdsResources("vhost_bar", "bar.com"));
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_vhds_resources.refvec_, {}, "2"));
 }
 
 // With the runtime guard disabled, even an answered alias goes back to the server.
@@ -1744,7 +1842,8 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredAliasCacheDisabled) {
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
   EXPECT_CALL(mock_callback_, Call(_)).Times(0);
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
 }
 
 // A virtual host that answered an alias and was later removed by the server stays answered: the
@@ -1763,7 +1862,8 @@ TEST_F(RdsVhdsOnDemandTest, RemovedAnsweredVirtualHostIsAnsweredLocallyWithFalse
   // The first request for 'bar.com' goes to the server, which answers it with 'vhost_bar'.
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
   EXPECT_CALL(mock_callback_, Call(true));
   const auto decoded_vhds_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
@@ -1783,7 +1883,8 @@ TEST_F(RdsVhdsOnDemandTest, RemovedAnsweredVirtualHostIsAnsweredLocallyWithFalse
   // alias stays, so the server pushes an update on its own if the virtual host comes back.
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(0);
   EXPECT_CALL(mock_callback_, Call(false));
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
 }
 
 // With the runtime guard disabled, a publish whose update carries no resource ids returns before
@@ -1805,7 +1906,8 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredAliasCacheDisabledPublishWithoutAliasesLeave
   // A request for 'bar.com' goes to the server and is queued.
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
-  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
+  rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_,
+                                  std::nullopt);
 
   // A removal-only update publishes with no resource ids, so the queued callback stays queued.
   EXPECT_CALL(mock_callback_, Call(_)).Times(0);

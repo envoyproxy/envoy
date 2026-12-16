@@ -55,17 +55,18 @@ ConfigConstSharedPtr StaticRouteConfigProviderImpl::configCast() const {
 
 void StaticRouteConfigProviderImpl::requestVirtualHostsUpdate(
     const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-    std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) {
+    std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
+    std::optional<std::chrono::milliseconds> timeout) {
   if (vhds_context_) {
     vhds_context_->config_update_info_->requestVirtualHostsUpdate(
-        for_domain, thread_local_dispatcher, route_config_updated_cb);
+        for_domain, thread_local_dispatcher, route_config_updated_cb, timeout);
     return;
   }
   // If no VHDS is configured, immediately notify the callback asynchronously that the
   // virtual host doesn't exist, shielding the filter chain stack from recursive reentrant calls.
   thread_local_dispatcher.post([current_cb = route_config_updated_cb] {
     if (auto cb = current_cb.lock()) {
-      (*cb)(false);
+      (*cb)(Http::RouteConfigUpdateResult(false));
     }
   });
 }

@@ -4,7 +4,6 @@
 #include <optional>
 #include <string>
 
-#include "envoy/event/timer.h"
 #include "envoy/extensions/filters/http/on_demand/v3/on_demand.pb.h"
 #include "envoy/extensions/filters/http/on_demand/v3/on_demand.pb.validate.h"
 #include "envoy/http/filter.h"
@@ -222,7 +221,7 @@ public:
   OnDemandRouteUpdate(OnDemandFilterConfigSharedPtr config);
 
   // Callback invoked when route config update is finished.
-  void onRouteConfigUpdateCompletion(bool route_exists);
+  void onRouteConfigUpdateCompletion(Http::RouteConfigUpdateResult result);
   // Callback invoked when on-demand cluster discovery is finished.
   void onClusterDiscoveryCompletion(Upstream::ClusterDiscoveryStatus cluster_status);
   // Do on-demand route discovery if the route is missing.
@@ -257,9 +256,7 @@ private:
   // The request's DiscoveryState, cached after the first use.
   DiscoveryState& discoveryState();
   void startRouteDiscovery(MonotonicTime start);
-  void finishRouteDiscovery(bool route_exists);
-  // The route discovery did not complete in time: resume the request as if no route was found.
-  void onRouteDiscoveryTimeout();
+  void finishRouteDiscovery(Http::RouteConfigUpdateResult result);
   // Records which virtual host the route discovery resolved to, if any.
   void recordVirtualHost();
   void startClusterDiscovery(MonotonicTime start, absl::string_view cluster_name);
@@ -268,8 +265,6 @@ private:
   OnDemandFilterConfigSharedPtr config_;
   Http::StreamDecoderFilterCallbacks* callbacks_{};
   Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_callback_;
-  // Only armed while a route discovery is in flight and the filter has a route discovery timeout.
-  Event::TimerPtr route_discovery_timer_;
   Upstream::ClusterDiscoveryCallbackHandlePtr cluster_discovery_handle_;
   Envoy::Http::FilterHeadersStatus filter_iteration_state_{Http::FilterHeadersStatus::Continue};
   bool decode_headers_active_{false};

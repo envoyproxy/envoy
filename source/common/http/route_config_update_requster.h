@@ -26,15 +26,15 @@ public:
   void requestRouteConfigUpdate(RouteCache& route_cache,
                                 Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
                                 std::optional<Router::ConfigConstSharedPtr> route_config,
-                                Event::Dispatcher& dispatcher,
-                                RequestHeaderMap& request_headers) override;
-  void
-  requestVhdsUpdate(const std::string& host_header, Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) override;
-  void
-  requestSrdsUpdate(RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
-                    Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) override;
+                                Event::Dispatcher& dispatcher, RequestHeaderMap& request_headers,
+                                std::optional<std::chrono::milliseconds> timeout) override;
+  void requestVhdsUpdate(const std::string& host_header, Event::Dispatcher& thread_local_dispatcher,
+                         Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                         std::optional<std::chrono::milliseconds> timeout) override;
+  void requestSrdsUpdate(RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
+                         Event::Dispatcher& thread_local_dispatcher,
+                         Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                         std::optional<std::chrono::milliseconds> timeout) override;
 
 private:
   Router::RouteConfigProvider* route_config_provider_;

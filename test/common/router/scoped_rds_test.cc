@@ -2532,7 +2532,7 @@ key:
   // More requests than the prune threshold, so the queue is scanned while it fills up. Every
   // third one is still waiting when the route table comes.
   std::vector<Http::RouteConfigUpdatedCallbackSharedPtr> waiting;
-  const int total = static_cast<int>(MinOnDemandPruneThreshold) * 3;
+  const int total = static_cast<int>(OnDemandRequestQueue::MinPruneThreshold) * 3;
   for (int i = 0; i < total; i++) {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
@@ -2549,6 +2549,59 @@ key:
   // Only the requests that are still waiting are resumed.
   EXPECT_CALL(event_dispatcher_, post(_)).Times(waiting.size());
   pushRdsConfig({"foo_routes"}, "111");
+}
+
+// Requests for the same scope that are in flight together share the timeout of the first one, which
+// resolves all of them as timed out. The scope keeps loading, so a late route table is applied and
+// serves the requests that come after it.
+TEST_F(ScopedRdsTest, OnDemandUpdateRequestsInFlightShareTheTimeout) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  std::vector<Http::RouteConfigUpdateResult> results;
+  auto request = [&](std::optional<std::chrono::milliseconds> timeout) {
+    ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
+        TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+    getScopedRdsProvider()->onDemandRdsUpdate(
+        std::move(scope_key), event_dispatcher_,
+        [&results](Http::RouteConfigUpdateResult result) { results.push_back(result); },
+        std::nullopt, timeout);
+  };
+
+  auto* timer = new Event::MockTimer(&event_dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _)).Times(1);
+  request(std::chrono::milliseconds(100));
+  // The joiner waits for what remains of the first request's timeout, not for its own.
+  request(std::chrono::milliseconds(500));
+  EXPECT_TRUE(results.empty());
+
+  timer->invokeCallback();
+  ASSERT_EQ(2U, results.size());
+  for (const auto& result : results) {
+    EXPECT_TRUE(result.timed_out_);
+    EXPECT_FALSE(result.exists_);
+  }
+
+  // The route table that comes late is applied, and nothing is resumed twice.
+  results.clear();
+  pushRdsConfig({"foo_routes"}, "111");
+  EXPECT_TRUE(results.empty());
+
+  // A request that comes after it finds the scope loaded.
+  request(std::chrono::milliseconds(100));
+  ASSERT_EQ(1U, results.size());
+  EXPECT_TRUE(results[0].exists_);
+  EXPECT_FALSE(results[0].timed_out_);
 }
 
 // A request that expires while it waits is not resumed when the route table comes, while one

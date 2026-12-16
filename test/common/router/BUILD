@@ -311,6 +311,17 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "on_demand_request_queue_test",
+    srcs = ["on_demand_request_queue_test.cc"],
+    deps = [
+        "//source/common/router:on_demand_request_queue_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/test_common:simulated_time_system_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_test(
     name = "scoped_rds_test",
     srcs = ["scoped_rds_test.cc"],
     rbe_pool = {

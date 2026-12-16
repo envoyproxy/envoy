@@ -699,7 +699,8 @@ public:
   MOCK_METHOD(ConfigConstSharedPtr, configCast, (), (const));
   MOCK_METHOD(void, requestVirtualHostsUpdate,
               (const std::string&, Event::Dispatcher&,
-               std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb));
+               std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
+               std::optional<std::chrono::milliseconds> timeout));
 
   std::shared_ptr<NiceMock<MockConfig>> route_config_{new NiceMock<MockConfig>()};
 };
