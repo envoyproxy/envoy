@@ -428,7 +428,8 @@ TEST_F(DynamicModuleHandshakerFactoryTest, CreateHandshakerCbAcceptsHandshakerCo
 TEST_F(DynamicModuleHandshakerFactoryTest, CreateHandshakerCbDefersAnUnsupportedMemoryLimit) {
   envoy::extensions::transport_sockets::tls::handshakers::dynamic_modules::v3::
       DynamicModuleTlsHandshaker proto_config;
-  proto_config.mutable_dynamic_module_config()->set_name("tls_handshaker_no_op");
+  // The custom module configures the SSL_CTX, so a missing sslctxCb shows the load failed.
+  proto_config.mutable_dynamic_module_config()->set_name("tls_handshaker_custom");
   proto_config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(1 << 20);
   proto_config.set_handshaker_name("test");
   Protobuf::Any config;

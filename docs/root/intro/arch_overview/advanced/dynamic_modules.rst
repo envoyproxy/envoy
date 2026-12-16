@@ -278,13 +278,14 @@ limit that these configurations request, which Envoy passes through the optional
 that requests a stricter limit applies it before its extension uses the module, so a valid update
 that lowers the limit takes effect while the old configuration drains. A configuration that Envoy
 rejects or removes takes its request with it, so the limit returns to the strictest remaining
-request, and Envoy removes the limit when no configuration requests one. A module that refuses to
-raise its limit keeps it, which Envoy logs, until a later release retries the raise or a request
-stricter than the kept limit lowers it, and a module that refuses to remove its limit keeps it until
-the next configuration that requests a limit. Envoy passes the removal only after it set a limit. A
-module that also sets a limit of its own on the same allocator has it overwritten when Envoy sets
-one and cleared when Envoy removes it, so a module does not set its own limit when its
-configurations set ``memory_limit_bytes``.
+request, and Envoy removes the limit when no configuration requests one. Envoy keeps the most recent
+TLS handshaker configuration, and so its request, until another TLS handshaker configuration
+replaces it. A module that refuses to raise its limit keeps it, which Envoy logs, until a later
+release retries the raise or a request stricter than the kept limit lowers it, and a module that
+refuses to remove its limit keeps it until the next configuration that requests a limit. Envoy
+passes the removal only after it set a limit. A module that also sets a limit of its own on the same
+allocator has it overwritten when Envoy sets one and cleared when Envoy removes it, so a module does
+not set its own limit when its configurations set ``memory_limit_bytes``.
 
 A load whose configuration requests a stricter limit fails, and ``memory_limit_error`` above counts
 it, when the module does not implement the hook or rejects the limit, for example because it already
