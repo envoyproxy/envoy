@@ -684,8 +684,8 @@ private:
 
   // Per-host data storage keyed by the host, so a value stays with its host when a membership
   // update moves the host to another index. The member update callback drops the values of removed
-  // hosts, so a host allocated later at the same address starts with none. This is per-LB-instance
-  // (per-worker).
+  // hosts, so a host allocated later at the same memory address starts with none. This is
+  // per-LB-instance (per-worker).
   absl::flat_hash_map<const Upstream::Host*, uintptr_t> per_host_data_;
 
   // Temporary pointers to host vectors, valid only during on_host_membership_update callback.
