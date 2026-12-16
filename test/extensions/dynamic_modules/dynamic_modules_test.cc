@@ -500,10 +500,31 @@ TEST(LoadedModuleRegistry, AppliesTheStrictestRequestOfLiveHolders) {
   EXPECT_FALSE(findLoadedModule("fake_limited").has_value());
   registerLoadedModule(handle, "", "fake_limited", nullptr);
   EXPECT_EQ(8 * MiB, findLoadedModule("fake_limited").value().memory_limit_bytes);
-  // A looser request does not call the hook, and its release tries the removal again.
-  const size_t calls = hook.calls.size();
+  // No live request backs that limit, so the next request sets its own limit on the object even
+  // when it is looser, and replaces the kept limit when the module accepts it.
+  hook.refuses_to_loosen = false;
   EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 16 * MiB));
-  EXPECT_EQ(calls, hook.calls.size());
+  EXPECT_EQ(16 * MiB, hook.calls.back());
+  EXPECT_EQ(16 * MiB, findLoadedModule("fake_limited").value().memory_limit_bytes);
+  hook.refuses_to_loosen = true;
+  EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 16777216 bytes",
+                      releaseLoadedModuleMemoryLimit(handle, "", 16 * MiB));
+  unregisterLoadedModule(handle, "");
+
+  // A module that refuses the looser request keeps the stricter limit, which the request accepts,
+  // and its release tries the removal again.
+  registerLoadedModule(handle, "", "fake_limited", nullptr);
+  EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 8 * MiB));
+  EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 8388608 bytes",
+                      releaseLoadedModuleMemoryLimit(handle, "", 8 * MiB));
+  unregisterLoadedModule(handle, "");
+  registerLoadedModule(handle, "", "fake_limited", nullptr);
+  EXPECT_EQ(8 * MiB, findLoadedModule("fake_limited").value().memory_limit_bytes);
+  EXPECT_LOG_CONTAINS(
+      "warn", "refused to raise its memory limit from 8388608 to 16777216 bytes",
+      EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 16 * MiB)));
+  EXPECT_EQ(16 * MiB, hook.calls.back());
+  EXPECT_EQ(8 * MiB, findLoadedModule("fake_limited").value().memory_limit_bytes);
   EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 8388608 bytes",
                       releaseLoadedModuleMemoryLimit(handle, "", 16 * MiB));
   EXPECT_EQ(uint64_t{0}, hook.calls.back());
@@ -1258,6 +1279,7 @@ TEST_F(NewDynamicModuleByConfigTest, RejectedMemoryLimitFailsTheLoad) {
                 "Failed to set the memory limit of 1024 bytes: the dynamic module does not "
                 "support memory limits or rejected it"));
   EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  EXPECT_EQ(0U, failureCounter(context_.scope(), ModuleLoadErrorStat, "test_module"));
   EXPECT_FALSE(findLoadedModule("limited").has_value());
 }
 
@@ -1270,6 +1292,7 @@ TEST_F(NewDynamicModuleByConfigTest, MemoryLimitFailsTheLoadOfAModuleWithoutTheH
                         "not export envoy_dynamic_module_on_program_set_memory_limit, so it does "
                         "not support memory limits"));
   EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  EXPECT_EQ(0U, failureCounter(context_.scope(), ModuleLoadErrorStat, "test_module"));
 }
 
 // The module enforces the strictest limit that its holders request, whatever the order of their
@@ -1365,10 +1388,8 @@ TEST_F(NewDynamicModuleByConfigTest, ResidentModuleLosesTheMemoryLimitWithItsLas
   EXPECT_EQ(0U, findLoadedModule("resident").value().memory_limit_bytes);
 }
 
-// A configuration that skipped validation cannot request a limit of 0, which removes a limit, or a
-// limit above the bound of the field.
-// The API rejects a limit outside the range that the loader accepts, so the loader's own check
-// below only guards a configuration that skipped validation.
+// The API rejects a limit outside the range that the loader accepts, so the check of
+// OutOfRangeMemoryLimitFailsTheLoad only guards a configuration that skipped validation.
 TEST(DynamicModuleConfigValidation, MemoryLimitBytesMustBeBetweenOneAndTheMaximum) {
   ProtoDynamicModuleConfig config;
   config.set_name("limited");
@@ -1383,6 +1404,8 @@ TEST(DynamicModuleConfigValidation, MemoryLimitBytesMustBeBetweenOneAndTheMaximu
   EXPECT_THROW(TestUtility::validate(config), ProtoValidationException);
 }
 
+// A configuration that skipped validation cannot request a limit of 0, which removes a limit, or a
+// limit above the bound of the field.
 TEST_F(NewDynamicModuleByConfigTest, OutOfRangeMemoryLimitFailsTheLoad) {
   const std::string path = testSharedObjectPath("program_memory_limit", "c");
   ProtoDynamicModuleConfig config = memoryLimitConfig(path, "limited", 0);
@@ -1450,6 +1473,7 @@ TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {
   std::optional<LoadedModule> loaded = findLoadedModule("program_memory_limit_static");
   ASSERT_TRUE(loaded.has_value());
   EXPECT_EQ(1U << 20, loaded->memory_limit_bytes);
+  EXPECT_EQ(1U << 20, program_memory_limit_get_limit());
 
   // A statically linked module stays loaded, and its last holder removes the limit.
   result->loaded.reset();
@@ -1478,6 +1502,7 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitAppliesMemoryLimit) {
               HasStatusMessage(testing::HasSubstr(
                   "does not export envoy_dynamic_module_on_program_set_memory_limit")));
   EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  EXPECT_EQ(0U, failureCounter(context_.scope(), ModuleLoadErrorStat, "test_module"));
   std::filesystem::remove(cached);
 }
 

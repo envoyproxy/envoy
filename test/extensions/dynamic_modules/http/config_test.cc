@@ -357,6 +357,10 @@ TEST_F(DynamicModuleFilterConfigTest, RejectedConfigRestoresThePreviousMemoryLim
   const auto get_limit =
       kept->loaded->getFunctionPointer<uint64_t (*)()>("program_memory_limit_get_limit");
   ASSERT_OK(get_limit);
+  const auto get_calls =
+      kept->loaded->getFunctionPointer<uint64_t (*)()>("program_memory_limit_get_calls");
+  ASSERT_OK(get_calls);
+  const uint64_t calls = (*get_calls)();
 
   // The module accepts the stricter limit, but has no HTTP filter, so the config fails.
   const std::string yaml = absl::StrCat(R"EOF(
@@ -373,6 +377,8 @@ TEST_F(DynamicModuleFilterConfigTest, RejectedConfigRestoresThePreviousMemoryLim
   DynamicModuleConfigFactory factory;
   EXPECT_THAT(factory.createFilterFactoryFromProto(proto_config, "stats", context_),
               HasStatusMessage(testing::HasSubstr("Failed to create filter config")));
+  // The module took the stricter limit and then the previous one back.
+  EXPECT_EQ(calls + 2, (*get_calls)());
   EXPECT_EQ(2U << 20, (*get_limit)());
   EXPECT_EQ(0U, failureCounter(context_.server_factory_context_.scope(), "memory_limit_error",
                                "test_filter"));

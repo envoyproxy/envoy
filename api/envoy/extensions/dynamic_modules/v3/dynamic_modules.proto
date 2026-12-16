@@ -135,7 +135,8 @@ message DynamicModuleConfig {
   // drains, and a configuration that is still warming, or that the client rejects later for
   // another reason, enforces its limit on live traffic until the client destroys it. When the
   // client releases a configuration, the limit returns to the strictest limit that the remaining
-  // configurations request, or the module has no limit when none of them requests one.
+  // configurations request, or the module has no limit when none of them requests one, unless the
+  // module refuses to raise or remove its limit, which the client logs.
   //
   // A configuration that requests a stricter limit fails when the module does not support memory
   // limits or rejects the value, for example because it already holds more memory than the limit.

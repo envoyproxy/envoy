@@ -804,8 +804,9 @@ bool envoy_dynamic_module_on_program_get_memory_usage(
  * @return true if the module enforces the limit or removed it, false if it does not support memory
  * limits or rejects this one, for example because it already holds more memory than the limit. A
  * module that returns false keeps the limit it enforced before. Envoy logs a looser limit or a
- * removal that the module refuses and keeps treating the previous limit as applied, also for the
- * next load of a module that stays loaded after Envoy released its last configuration.
+ * removal that the module refuses and keeps treating the previous limit as applied. A module that
+ * stays loaded after Envoy released its last configuration keeps a limit it refused to remove, and
+ * Envoy passes it the limit of the next configuration that requests one, even a looser one.
  */
 bool envoy_dynamic_module_on_program_set_memory_limit(uint64_t limit_bytes);
 

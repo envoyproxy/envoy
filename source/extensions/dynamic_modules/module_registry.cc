@@ -26,8 +26,9 @@ struct RegisteredModule {
   // The refusals that the module reported when they were last counted, or nullopt until the module
   // first reports, whose count then becomes the baseline.
   std::optional<uint64_t> counted_refused_allocations;
-  // The memory limit hook of the module, which every request sets and only the release of a
-  // request calls.
+  // The memory limit hook of the module, which every accepted request sets and only the release of
+  // a request calls. It is null until then, also while the object keeps a limit that it refused to
+  // remove.
   OnProgramSetMemoryLimitType on_program_set_memory_limit{};
   // The memory limits that the live holders of the object request.
   std::multiset<uint64_t> requested_memory_limits{};
@@ -141,11 +142,22 @@ bool requestLoadedModuleMemoryLimit(const void* handle, absl::string_view static
     return false;
   }
   RegisteredModule& module = it->second;
+  ASSERT(limit_bytes > 0);
   if (module.applied_memory_limit_bytes == 0 || limit_bytes < module.applied_memory_limit_bytes) {
     if (!on_program_set_memory_limit(limit_bytes)) {
       return false;
     }
     module.applied_memory_limit_bytes = limit_bytes;
+  } else if (module.requested_memory_limits.empty()) {
+    // No live request backs a limit that the object kept when it refused to remove it, so the first
+    // request sets its own limit, and the object keeps the stricter one when it refuses.
+    if (on_program_set_memory_limit(limit_bytes)) {
+      module.applied_memory_limit_bytes = limit_bytes;
+    } else {
+      ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), warn,
+                          "Dynamic module {} refused to raise its memory limit from {} to {} bytes",
+                          module.name, module.applied_memory_limit_bytes, limit_bytes);
+    }
   }
   module.on_program_set_memory_limit = on_program_set_memory_limit;
   module.requested_memory_limits.insert(limit_bytes);
@@ -174,6 +186,7 @@ void releaseLoadedModuleMemoryLimit(const void* handle, absl::string_view static
   if (module.applied_memory_limit_bytes == 0 || strictest == module.applied_memory_limit_bytes) {
     return;
   }
+  ASSERT(module.on_program_set_memory_limit != nullptr);
   if (module.on_program_set_memory_limit(strictest)) {
     module.applied_memory_limit_bytes = strictest;
     return;
