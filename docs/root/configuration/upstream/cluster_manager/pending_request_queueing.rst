@@ -48,8 +48,9 @@ since the connection pool fails each of them with it. With a timeout below the c
 that started a connection to a host that never accepts it times out before that connection fails, so
 passive outlier detection sees fewer connect failures of such a host, and none when no request is
 waiting as its connect attempt fails. Likewise an HTTP/3 attempt whose QUIC handshake does not
-complete within the timeout ends as a pending timeout, which does not mark HTTP/3 broken, so where
-QUIC handshakes never complete each request keeps trying HTTP/3 alongside TCP. Set the timeout above
+complete within the timeout ends as a pending timeout, which does not mark HTTP/3 broken, since the
+grid marks HTTP/3 broken only when every HTTP/3 address it tried failed to connect, so where QUIC
+handshakes never complete each request keeps trying HTTP/3 alongside TCP. Set the timeout above
 ``connect_timeout`` where passive outlier detection must catch a host that never accepts a
 connection, or rely on :ref:`active health checking <arch_overview_health_checking>` to remove such
 a host. On HTTP/1 and TCP pools, where a queued request usually waits for a connection of its own, a
