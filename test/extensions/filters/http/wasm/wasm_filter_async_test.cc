@@ -1,5 +1,4 @@
 #include "test/extensions/filters/http/wasm/wasm_filter_test_base.h"
-#include "test/test_common/test_runtime.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -11,6 +10,7 @@ INSTANTIATE_TEST_SUITE_P(RuntimesAndLanguages, WasmHttpFilterTest,
                          Envoy::Extensions::Common::Wasm::wasmTestParamsToString);
 
 TEST_P(WasmHttpFilterTest, AsyncCall) {
+  setEmitAsyncCallSpans(true);
   setupTest("async_call");
   setupFilter();
 
@@ -54,9 +54,7 @@ TEST_P(WasmHttpFilterTest, AsyncCall) {
   EXPECT_NE(callbacks, nullptr);
 }
 
-TEST_P(WasmHttpFilterTest, AsyncCallTracingDisabled) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.wasm_trace_async_calls", "false"}});
+TEST_P(WasmHttpFilterTest, AsyncCallNoSpanByDefault) {
   setupTest("async_call");
   setupFilter();
 
@@ -69,7 +67,7 @@ TEST_P(WasmHttpFilterTest, AsyncCallTracingDisabled) {
       .WillOnce(
           [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
               const Http::AsyncClient::RequestOptions& options) -> Http::AsyncClient::Request* {
-            // No span is created when the runtime guard is disabled.
+            // No span is created unless emit_async_call_spans is set.
             EXPECT_EQ(options.parent_span_, nullptr);
             callbacks = &cb;
             return &request;
@@ -278,6 +276,7 @@ TEST_P(WasmHttpFilterTest, GrpcCall) {
     proto_or_cluster.push_back("grpc_call_proto");
   }
   for (const auto& id : proto_or_cluster) {
+    setEmitAsyncCallSpans(true);
     setupTest(id);
     setupFilter();
 
@@ -693,6 +692,7 @@ TEST_P(WasmHttpFilterTest, GrpcCallAfterDestroyed) {
 
 void WasmHttpFilterTest::setupGrpcStreamTest(Grpc::RawAsyncStreamCallbacks*& callbacks,
                                              std::string id) {
+  setEmitAsyncCallSpans(true);
   setupTest(id);
   setupFilter();
 

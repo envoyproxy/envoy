@@ -27,7 +27,6 @@
 #include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
-#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/extensions/common/wasm/plugin.h"
 #include "source/extensions/common/wasm/wasm.h"
@@ -884,7 +883,7 @@ void Context::onUpstreamConnectionClose(CloseType close_type) {
 }
 
 Tracing::Span* Context::parentSpanForAsyncCall() {
-  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.wasm_trace_async_calls")) {
+  if (!plugin()->wasmConfig().config().emit_async_call_spans()) {
     return nullptr;
   }
   // The proxy-wasm host dispatches the HTTP and gRPC calls on the root context, so the stream that

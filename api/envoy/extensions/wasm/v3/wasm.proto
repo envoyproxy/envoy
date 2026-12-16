@@ -155,7 +155,7 @@ message EnvironmentVariables {
 }
 
 // Base Configuration for Wasm Plugins e.g. filters and services.
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message PluginConfig {
   // A unique name for a filters/services in a VM for use in identifying the filter/service if
   // multiple filters/services are handled by the same ``vm_id`` and ``root_id`` and for
@@ -210,6 +210,15 @@ message PluginConfig {
   // Whether or not to allow plugin onRequestHeaders and onResponseHeaders callbacks to return
   // FilterHeadersStatus::StopIteration.
   google.protobuf.BoolValue allow_on_headers_stop_iteration = 9;
+
+  // If true, a tracing span is created for each HTTP call, gRPC call and gRPC stream
+  // (``proxy_http_call``, ``proxy_grpc_call`` and ``proxy_grpc_stream``) made by an HTTP filter
+  // while processing a request. The span is a child of the active span of the request, and the
+  // trace context is propagated to the upstream of the call. Calls made outside of a request, for
+  // example from the root context, are never traced.
+  //
+  // Defaults to ``false``, in which case these calls do not create a span.
+  bool emit_async_call_spans = 10;
 }
 
 // WasmService is configured as a built-in ``envoy.wasm_service`` :ref:`WasmService
