@@ -3366,6 +3366,7 @@ TEST_F(TestUpstreamSocketManager, PingReadAsksFor16KiBWhateverTheMissThreshold) 
         buffer.add("RPING");
         return Api::IoCallUint64Result{5, Api::IoError::none()};
       });
+  socket_manager_->setMissThreshold(1);
   socket_manager_->onPingResponse(io_handle);
   socket_manager_->setMissThreshold(100000);
   socket_manager_->onPingResponse(io_handle);
@@ -3375,6 +3376,8 @@ TEST_F(TestUpstreamSocketManager, PingReadAsksFor16KiBWhateverTheMissThreshold) 
 // Unexpected bytes after a response keep the miss count, so a peer that pads every response is
 // closed at the threshold.
 TEST_F(TestUpstreamSocketManager, PaddedResponsesReachTheMissThreshold) {
+  recordLifecycleLogs();
+  socket_manager_->setMissThreshold(3);
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(973),
                                        std::chrono::seconds(30));
   EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
@@ -3390,6 +3393,8 @@ TEST_F(TestUpstreamSocketManager, PaddedResponsesReachTheMissThreshold) {
   socket_manager_->sendPingForConnection(973);
   readOnIdleSocket(973, "RPINGWRONG");
   EXPECT_FALSE(verifyFDToNodeMap(973));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleUnexpectedData), 1}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdleUnexpectedData)));
 }
 
 // A tail after whole responses waits for the rest of its response.

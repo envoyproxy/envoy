@@ -3023,18 +3023,23 @@ TEST_F(ReverseConnectionOnboardingTest, WorkerWithoutTheHostRefusesThoughTheMain
   const Upstream::HostSharedPtr host = hostInMap("node-a");
   ASSERT_NE(host, nullptr);
   EXPECT_THAT(priorityHosts(), ElementsAre(host));
-  // A worker's set has host set 0 from the cluster's first update, without this host.
+  // A worker's set has no host set before its cluster's first update, and host set 0 after it,
+  // without this host.
   Upstream::PrioritySetImpl stale_worker_set;
-  stale_worker_set.getOrCreateHostSet(0);
   worker_priority_set_ = &stale_worker_set;
   RevConCluster::LoadBalancer lb(cluster_);
-
-  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::HostPending);
-  runWorker();
-  EXPECT_THAT(pool_hosts_, testing::IsEmpty());
-  EXPECT_TRUE(isParked(tunnel));
-  // The refusal gives back the count the call took.
-  EXPECT_EQ(onboardedHostCount(), 0);
+  for (const bool with_host_set : {false, true}) {
+    if (with_host_set) {
+      stale_worker_set.getOrCreateHostSet(0);
+    }
+    EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::HostPending)
+        << with_host_set;
+    runWorker();
+    EXPECT_THAT(pool_hosts_, testing::IsEmpty());
+    EXPECT_TRUE(isParked(tunnel));
+    // The refusal gives back the count the call took.
+    EXPECT_EQ(onboardedHostCount(), 0);
+  }
 
   worker_priority_set_ = nullptr;
   EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::Onboarded);

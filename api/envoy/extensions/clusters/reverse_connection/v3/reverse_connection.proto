@@ -91,7 +91,10 @@ message ReverseConnectionClusterConfig {
   // reverse tunnel listener validates node identities, and tenant identities under tenant
   // isolation, any initiator can claim it. The cluster sets no idle timeout on an onboarded
   // connection, so one holds its connection slots until its initiator closes it, its keepalive
-  // times out, an upstream network filter closes it or a drain closes it. A request that names a
+  // times out, an upstream network filter closes it or a drain closes it. Onboarded connections can
+  // so hold every default-priority cluster ``max_connections`` slot, and a request to a node with
+  // no onboarded connection then overflows, which any initiator can cause under the same
+  // validation gap. A request that names a
   // cluster rather than a node picks a node with a parked tunnel on the request's worker first, so
   // it reaches a node whose tunnels there are all onboarded only when no node of that cluster has
   // one parked on that worker.

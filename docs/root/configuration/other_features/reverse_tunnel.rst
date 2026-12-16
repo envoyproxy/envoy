@@ -217,9 +217,9 @@ The lifecycle logger emits the following event names:
 **Idle-phase ping events** (emitted while the socket is idle in the cache):
 
 * ``idle_ping_sent`` – an ``RPING`` probe was sent to verify the idle connection is alive.
-* ``idle_ping_ack`` – the peer acknowledged the ``RPING``.
+* ``idle_ping_ack`` – a read held one or more whole ``RPING`` acknowledgements.
 * ``idle_ping_miss`` – no ``RPING`` acknowledgement was received within the expected window, or a
-  read of five bytes was not ``RPING``.
+  read held bytes that are not ``RPING``.
 * ``idle_ping_timeout`` – the idle connection is being closed because it reached
   ``ping_failure_threshold`` misses. The ``tunnel_closed`` event that follows carries
   ``idle_ping_timeout`` or ``idle_unexpected_data``.
@@ -255,13 +255,13 @@ the handshake (empty when the initiator does not advertise them).
 * ``idle_ping_write_failure`` – writing an ``RPING`` probe to the idle connection failed.
 * ``idle_ping_timeout`` – the idle connection was closed because ``RPING`` probes went unanswered.
 * ``idle_unexpected_data`` – the idle connection was closed after missed ``RPING`` probes, at least
-  one of which was a read of five bytes that was not ``RPING``. Unanswered probes and such reads
-  both count as misses, and an answered ``RPING`` resets the count. A read that is not ``RPING``
+  one of which was a read holding bytes that are not ``RPING``. Unanswered probes and such reads
+  both count as misses. A read of whole ``RPING`` acknowledgements resets the count unless bytes
+  that are not ``RPING`` follow them in the same read, and an acknowledgement split across reads
+  completes on the read that brings its last byte. A read with no whole ``RPING`` before such bytes
   leaves an outstanding probe's response timer running, so its timeout can add a second miss. When
   the misses reach ``ping_failure_threshold``, the close reason is ``idle_unexpected_data`` if any of
-  them was such a read, and ``idle_ping_timeout`` otherwise. A read shorter than five bytes is
-  dropped, so an ``RPING`` echo split across reads can leave later reads misaligned and close a
-  healthy peer's tunnel under this reason too.
+  them was such a read, and ``idle_ping_timeout`` otherwise.
 * ``remote_close`` – the peer closed the connection after handoff.
 * ``local_close`` – Envoy closed the connection after handoff.
 * ``explicit_close`` – the connection was explicitly closed (e.g., during shutdown).
