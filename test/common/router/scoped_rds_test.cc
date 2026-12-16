@@ -2579,7 +2579,7 @@ key:
   };
 
   auto* timer = new Event::MockTimer(&event_dispatcher_);
-  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _)).Times(1);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
   request(std::chrono::milliseconds(100));
   // The joiner waits for what remains of the first request's timeout, not for its own.
   request(std::chrono::milliseconds(500));

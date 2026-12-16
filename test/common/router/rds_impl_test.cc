@@ -1756,7 +1756,7 @@ TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
   auto joiner = make_callback();
 
   auto* timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
-  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _)).Times(1);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}))
       .Times(2);

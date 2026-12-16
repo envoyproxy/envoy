@@ -51,8 +51,9 @@ void OnDemandRequestQueue::onTimeout(const std::string& key) {
 
 void OnDemandRequestQueue::eraseGroup(Groups::iterator it, bool from_timer) {
   if (from_timer && it->second.timer_ != nullptr) {
-    Event::DeferredTaskUtil::deferredRun(dispatcher_,
-                                         [timer = std::move(it->second.timer_)]() mutable {});
+    // The task is a std::function, which needs a copyable target.
+    Event::DeferredTaskUtil::deferredRun(
+        dispatcher_, [timer = std::shared_ptr<Event::Timer>(std::move(it->second.timer_))] {});
   }
   groups_.erase(it);
 }

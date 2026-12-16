@@ -85,7 +85,7 @@ TEST_F(OnDemandRequestQueueTest, ResolveIfDecidesPerKey) {
 // all of them time out together.
 TEST_F(OnDemandRequestQueueTest, RequestsInFlightShareTheTimeout) {
   auto* timer = new Event::MockTimer(&dispatcher_);
-  EXPECT_CALL(*timer, enableTimer(milliseconds(100), _)).Times(1);
+  EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
   queue_.add("a", recorder("first"), std::nullopt, milliseconds(100));
 
   // A joiner does not start another timer, even with a longer timeout.
@@ -216,7 +216,7 @@ TEST_F(OnDemandRequestQueueTest, TransferKeepsTheRemainingTimeout) {
 TEST_F(OnDemandRequestQueueTest, TransferJoinsTheTimeoutOfTheSuccessor) {
   OnDemandRequestQueue successor(dispatcher_);
   auto* successor_timer = new Event::MockTimer(&dispatcher_);
-  EXPECT_CALL(*successor_timer, enableTimer(milliseconds(200), _)).Times(1);
+  EXPECT_CALL(*successor_timer, enableTimer(milliseconds(200), _));
   successor.add("a", recorder("successor"), std::nullopt, milliseconds(200));
 
   auto* timer = new Event::MockTimer(&dispatcher_);
