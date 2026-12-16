@@ -772,8 +772,9 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseHeadersI
   EXPECT_EQ(before, stream_calls_());
 }
 
-// A composite filter that resumes past a delegated filter can hand this filter the response body
-// first, so the 503 replaces a response from the upstream rather than the response passing unshed.
+// A composite filter whose other delegated filter holds the response headers can hand this filter
+// the response body first, so the 503 replaces a response from the upstream rather than the
+// response passing unshed.
 TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseBodyIsAnswered) {
   auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();

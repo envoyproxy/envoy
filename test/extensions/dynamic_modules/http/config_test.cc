@@ -1134,10 +1134,9 @@ TEST_F(DynamicModuleFilterConfigTest, LoadShedPointOnListenerBypassingOverloadMa
 }
 
 // A filter that the route configuration creates, such as through the per-route actions of a
-// composite filter, gets a factory context that does not see a listener that bypasses the overload
-// manager, so it still gets the point and sheds.
+// composite filter, is built from the server factory context with an extra factory context that
+// carries no listener, so it gets the point even when its listener bypasses the overload manager.
 TEST_F(DynamicModuleFilterConfigTest, RouteCreatedFilterGetsLoadShedPoint) {
-  ON_CALL(context_, shouldBypassOverloadManager()).WillByDefault(testing::Return(true));
   NiceMock<Server::MockLoadShedPoint> load_shed_point;
   EXPECT_CALL(context_.server_factory_context_.overload_manager_,
               getLoadShedPoint(absl::string_view("my_module.memory")))

@@ -401,20 +401,33 @@ The dynamic module HTTP filter can also shed its streams itself, before it calls
 at the point that its :ref:`load_shed_point
 <envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.load_shed_point>`
 names. Envoy rejects the filter's configuration when the overload manager has no point with that
-name, or when the filter would get none as above, rather than let the filter never shed. A filter
-created by the route configuration or FCDS on a listener that bypasses the overload manager still
-gets the point, and sheds, as does a filter that the per-route actions of an upstream composite
-filter create, which checks the point once per upstream attempt rather than once per stream. The
-filter answers a shed stream from the first of its request headers, body or trailers hooks that
+name, or when the filter would get none as above, rather than let the filter never shed. The points
+come from the bootstrap, so add the point there before a filter configuration names it. A filter
+that the route configuration creates, such as through a :ref:`route based filter chain
+<arch_overview_http_filters_route_based_filter_chain>` or the per-route actions of a composite
+filter, or that FCDS creates, on a listener that bypasses the overload manager still gets the
+point, and sheds. So does a filter that the per-route actions of an upstream composite filter
+create, which checks the point once per upstream attempt rather than once per stream, and whose
+``503`` a retry policy that covers it can retry.
+
+The filter answers a shed stream from the first of its request headers, body or trailers hooks that
 runs, or from its response headers, body or trailers hooks for a response from the upstream, which
 a filter that a composite filter creates late can see first. An answer on the response path
 replaces a response that the upstream already produced, and an answer after the response started
 resets the stream instead. Any other response, such as a local reply of another filter or of the
-connection manager, passes through unchanged. The filter's ``503`` has no
-:ref:`x-envoy-local-overloaded <config_http_conn_man_headers_x-envoy-local-overloaded>` header and
-does not count in ``downstream_rq_overload_close``. Count it with the point's ``shed_load_count``,
-which also counts streams that Envoy answered before they reached the filter, and streams for which
-a matcher skips the filter.
+connection manager, passes through unchanged.
+
+The filter's ``503`` carries the ``OM``
+:ref:`response flag <config_access_log_format_response_flags>` and the ``overload``
+:ref:`response code details <config_http_conn_man_details>`, while the ``503`` of the connection
+manager and of the router at their own points carries no ``OM`` flag, so the access log tells them
+apart. The filter's ``503`` has no :ref:`x-envoy-local-overloaded
+<config_http_conn_man_headers_x-envoy-local-overloaded>` header and does not count in
+``downstream_rq_overload_close``. The point's ``shed_load_count`` counts it, and also counts
+streams that Envoy answered before they reached the filter and streams for which a matcher skips
+the filter, so it and the accepted load that a synchronous feedback resource monitor sees can
+exceed the filter's ``503`` replies. A module that also checks the same point through its own load
+shed point callbacks counts the load of a stream twice.
 
 Envoy's load shed points are:
 

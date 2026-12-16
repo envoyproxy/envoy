@@ -81,8 +81,8 @@ message DynamicModuleFilter {
   bool terminal_filter = 4;
 
   // The name of an overload manager
-  // :ref:`load shed point <config_overload_manager_load_shed_points>` at which the client sheds the
-  // streams of this filter before it calls into the module for them.
+  // :ref:`load shed point <config_overload_manager_load_shed_points>` at which this filter sheds
+  // its streams before it calls into the module for them.
   //
   // The point can be any name in the :ref:`load shed points
   // <envoy_v3_api_field_config.overload.v3.OverloadManager.loadshed_points>`, such as a point of
@@ -90,34 +90,20 @@ message DynamicModuleFilter {
   // <envoy_v3_api_msg_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor>`
   // that measures the memory of the module, so that only the traffic of this filter is shed.
   //
-  // The client checks the point once per stream, when it creates the filter for the stream. When
-  // the point sheds the stream, the module creates no filter for it and none of its hooks run for
-  // it. The client answers the request with a ``503`` local reply, the ``OM`` (overload manager)
-  // :ref:`response flag <config_access_log_format_response_flags>` and the ``overload``
-  // :ref:`response code details <config_http_conn_man_details>`, from the first of these hooks of
-  // the filter that runs: the request headers, body or trailers, or the response headers, body or
-  // trailers of a response from the upstream. A filter that a composite filter creates late can see
-  // the response first. An answer sent after the response started resets the stream instead. Any
-  // other response, such as a local reply of another filter or of the connection manager, passes
-  // through unchanged. The point's ``shed_load_count`` counts the shed streams.
-  //
-  // The client checks the point even for a stream that it answers before this filter sees the
-  // request headers, such as with an early local reply or from an earlier filter, and for a stream
-  // for which a matcher skips this filter, so
-  // ``shed_load_count`` and the accepted load that a synchronous feedback resource monitor sees can
-  // exceed the ``503`` replies of this filter. A module that also checks the same point through its
-  // own load shed point callbacks counts the load of a stream twice.
+  // The point is checked once per stream, when the filter is created for the stream. A shed stream
+  // never reaches the module, and the filter answers it with a ``503`` local reply, the ``OM``
+  // (overload manager) :ref:`response flag <config_access_log_format_response_flags>` and the
+  // ``overload`` :ref:`response code details <config_http_conn_man_details>`. The point's
+  // ``shed_load_count`` counts the shed streams. The :ref:`overload manager documentation
+  // <config_overload_manager_load_shed_points>` says which hook of the filter answers, and which
+  // streams the point also counts that the filter never answers.
   //
   // The configuration is rejected when the overload manager has no load shed point with this name,
   // when the filter is an upstream filter, or when the filter is on a listener that
   // :ref:`bypasses the overload manager
   // <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`. A filter that the
-  // route configuration creates, such as through a :ref:`route based filter chain
-  // <arch_overview_http_filters_route_based_filter_chain>` or the per-route actions of a composite
-  // filter, or that the Filter Chain Discovery Service (FCDS) creates, does not see that its
-  // listener bypasses the overload manager, so it gets the point and sheds. Nor are the per-route
-  // actions of an upstream composite filter rejected, and there the client checks the point once
-  // per upstream attempt.
+  // route configuration or the Filter Chain Discovery Service (FCDS) creates on such a listener
+  // still gets the point, as the overload manager documentation describes.
   //
   // If not specified, defaults to empty, and the filter never sheds its streams.
   string load_shed_point = 5;
