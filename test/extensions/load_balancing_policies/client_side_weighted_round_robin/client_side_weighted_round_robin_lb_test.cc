@@ -484,12 +484,15 @@ TEST_P(ClientSideWeightedRoundRobinLoadBalancerTest, SlowStartConfig_RampUp) {
 
 // Hosts whose weights stay the same get no weight update, so the worker balancer keeps the schedule
 // it built during slow start until the first pick after the window rebuilds it with the full
-// weights. Without the rebuild the heavy host takes every one of the first eight picks.
+// weights. The fixed weights stand for load reports that hold steady, since the fixture runs no
+// weight update. With the seed pinned at 0, the heavy host takes every one of the first eight picks
+// without the rebuild.
 TEST_P(ClientSideWeightedRoundRobinLoadBalancerTest,
        SlowStartWindowEndRebuildsWithoutWeightUpdate) {
   lb_config_.round_robin_overrides_.mutable_slow_start_config()
       ->mutable_slow_start_window()
       ->set_seconds(60);
+  EXPECT_CALL(random_, random()).WillRepeatedly(testing::Return(0));
   hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80", 1),
                               makeTestHost(info_, "tcp://127.0.0.1:81", 3)};
   hostSet().hosts_ = hostSet().healthy_hosts_;

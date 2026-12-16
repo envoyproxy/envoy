@@ -1787,9 +1787,11 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWithMinWeightPercent) {
 // A weighted schedule built during slow start holds each host's slow start weight until it is
 // picked, so without a rebuild the heavy host takes every pick for a while after the window. The
 // rebuild restores the full weights. A schedule rebuilt on every pick would restart from the same
-// seed and pick one host each time.
+// seed and pick one host each time. The seed is pinned at 0, where either defect shows within eight
+// picks.
 TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsWeightedRotation) {
   round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  EXPECT_CALL(random_, random()).WillRepeatedly(Return(0));
   hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80", 1),
                               makeTestHost(info_, "tcp://127.0.0.1:81", 3)};
   hostSet().hosts_ = hostSet().healthy_hosts_;
