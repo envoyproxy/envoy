@@ -26,6 +26,7 @@ envoy_extension_cc_test(
         },
     },
     deps = [
+        "//envoy/config:subscription_interface",
         "//source/common/config:utility_lib",
         "//source/common/network:transport_socket_options_lib",
         "//source/common/router:string_accessor_lib",

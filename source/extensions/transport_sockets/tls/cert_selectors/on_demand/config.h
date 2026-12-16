@@ -34,13 +34,15 @@ using ConfigProto =
     envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config;
 using UpdateCb = std::function<absl::Status(absl::string_view, const Ssl::TlsCertificateConfig&)>;
 using RemoveCb = std::function<absl::Status(absl::string_view)>;
+using FailureCb = std::function<void(absl::string_view)>;
 
 class AsyncContextConfig {
 public:
   AsyncContextConfig(absl::string_view cert_name,
                      Server::Configuration::ServerFactoryContext& factory_context,
                      const envoy::config::core::v3::ConfigSource& config_source,
-                     OptRef<Init::Manager> init_manager, UpdateCb update_cb, RemoveCb remove_cb);
+                     OptRef<Init::Manager> init_manager, UpdateCb update_cb, RemoveCb remove_cb,
+                     FailureCb failure_cb);
   const std::optional<Ssl::TlsCertificateConfigImpl>& certConfig() const { return cert_config_; }
 
 private:
@@ -54,6 +56,8 @@ private:
   const Common::CallbackHandlePtr update_cb_handle_;
   RemoveCb remove_cb_;
   const Common::CallbackHandlePtr remove_cb_handle_;
+  FailureCb failure_cb_;
+  const Common::CallbackHandlePtr failure_cb_handle_;
 };
 using AsyncContextConfigConstPtr = std::unique_ptr<AsyncContextConfig>;
 
@@ -120,6 +124,12 @@ public:
    * Delete any cached state for the secret including its active subscription.
    */
   absl::Status removeCertificateConfig(absl::string_view);
+
+  /**
+   * Delete the cached state for the secret if its subscription failed before the secret
+   * arrived, failing any pending connections. The next request subscribes again.
+   */
+  void onCertificateFetchFailure(absl::string_view secret_name);
 
   /**
    * Update the thread local caches with the certificates.

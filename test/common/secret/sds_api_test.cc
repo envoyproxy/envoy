@@ -228,6 +228,26 @@ TEST_F(SdsApiTest, CertificateRemoval) {
   EXPECT_OK(subscription_factory_.callbacks_->onConfigUpdate({}, removals, ""));
 }
 
+// Validate that update failure callbacks run when the subscription reports a failure.
+TEST_F(SdsApiTest, UpdateFailureCallback) {
+  envoy::config::core::v3::ConfigSource config_source;
+  setupMocks();
+  TlsCertificateSdsApi sds_api(
+      config_source, "abc.com", subscription_factory_, time_system_, validation_visitor_, stats_,
+      []() {}, *dispatcher_, *api_, true);
+  init_manager_.add(*sds_api.initTarget());
+  initialize();
+  uint32_t failures = 0;
+  auto handle = sds_api.addUpdateFailureCallback([&failures]() { failures++; });
+  subscription_factory_.callbacks_->onConfigUpdateFailed(
+      Envoy::Config::ConfigUpdateFailureReason::FetchTimedout, nullptr);
+  EXPECT_EQ(1, failures);
+  const EnvoyException e("rejected");
+  subscription_factory_.callbacks_->onConfigUpdateFailed(
+      Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, &e);
+  EXPECT_EQ(2, failures);
+}
+
 class SdsRotationApiTest : public SdsApiTestBase {
 protected:
   SdsRotationApiTest() {

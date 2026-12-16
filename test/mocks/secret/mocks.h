@@ -90,6 +90,7 @@ public:
               (std::function<absl::Status(const SecretType&)>));
   MOCK_METHOD(Common::CallbackHandlePtr, addUpdateCallback, (std::function<absl::Status()>));
   MOCK_METHOD(Common::CallbackHandlePtr, addRemoveCallback, (std::function<absl::Status()>));
+  MOCK_METHOD(Common::CallbackHandlePtr, addUpdateFailureCallback, (std::function<void()>));
   MOCK_METHOD(const Init::Target*, initTarget, ());
   void start() override {}
 };
