@@ -277,9 +277,8 @@ public:
   const envoy::config::route::v3::RouteConfiguration rdsConfig() const override {
     envoy::config::route::v3::RouteConfiguration config = VhdsIntegrationTest::rdsConfig();
     auto* on_demand_config = config.mutable_vhds()->mutable_on_demand_config();
-    for (const auto& name : initial_vhds_subscribe_names_) {
-      on_demand_config->add_initial_resources(name);
-    }
+    on_demand_config->add_initial_resources("vhost_1");
+    on_demand_config->add_initial_resources("vhost_missing");
     return config;
   }
 

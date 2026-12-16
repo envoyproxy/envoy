@@ -942,28 +942,33 @@ TEST_F(VhdsTest, EmptyOnDemandConfigIsRejectedByValidation) {
 
 TEST_F(VhdsTest, OnDemandConfigInitialResourcesAreSubscribedOnStart) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ +
-      "  on_demand_config: {initial_resources: [my_route/vhost1, my_route/vhost2]}\n");
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [vhost1, vhost2]}\n");
   expectSubscriptionStartsWith(route_config, {"my_route/vhost1", "my_route/vhost2"});
 }
 
 TEST_F(VhdsTest, OnDemandConfigDuplicateInitialResourcesAreSubscribedOnce) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ +
-      "  on_demand_config: {initial_resources: [my_route/vhost1, my_route/vhost1]}\n");
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [vhost1, vhost1]}\n");
   expectSubscriptionStartsWith(route_config, {"my_route/vhost1"});
 }
 
 TEST_F(VhdsTest, OnDemandConfigRejectsEmptyInitialResource) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ + "  on_demand_config: {initial_resources: [my_route/vhost1, \"\"]}\n");
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [vhost1, \"\"]}\n");
   EXPECT_THROW_WITH_REGEX(TestUtility::validate(route_config), EnvoyException,
                           "InitialResources.*value length must be at least 1");
 }
 
+TEST_F(VhdsTest, OnDemandConfigRejectsReservedWildcardInitialResource) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [\"*\"]}\n");
+  EXPECT_THROW_WITH_REGEX(TestUtility::validate(route_config), EnvoyException,
+                          "InitialResources.*value must not be in list");
+}
+
 TEST_F(VhdsTest, RdsUpdateChangingInitialResourcesRestartsSubscriptionWithNewResources) {
   auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ + "  on_demand_config: {initial_resources: [my_route/vhost1]}\n");
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [vhost1]}\n");
   RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
 
   // Land the initial VHDS fetch so that the receiver is initialized.
@@ -993,14 +998,14 @@ TEST_F(VhdsTest, RdsUpdateChangingInitialResourcesRestartsSubscriptionWithNewRes
   auto updated_route_config = route_config;
   auto* on_demand_config = updated_route_config.mutable_vhds()->mutable_on_demand_config();
   on_demand_config->clear_initial_resources();
-  on_demand_config->add_initial_resources("my_route/vhost2");
-  on_demand_config->add_initial_resources("my_route/vhost3");
+  on_demand_config->add_initial_resources("vhost2");
+  on_demand_config->add_initial_resources("vhost3");
   EXPECT_OK(config_update_info->onRdsUpdate(updated_route_config, "2"));
 }
 
 TEST_F(VhdsTest, RdsUpdateWithUnchangedOnDemandConfigKeepsSubscription) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ + "  on_demand_config: {initial_resources: [my_route/vhost1]}\n");
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [vhost1]}\n");
   RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
 
   const auto added_resources = buildAddedResources({buildVirtualHost("vhost1", "vhost1.com")});
