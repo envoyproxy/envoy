@@ -785,7 +785,7 @@ message Cluster {
     // retried, and the timeout is not itself reported to outlier detection. With a timeout below
     // the cluster's :ref:`connect_timeout
     // <envoy_v3_api_field_config.cluster.v3.Cluster.connect_timeout>`, passive outlier detection
-    // may miss a host that never accepts a connection. Each such timeout counts in the
+    // may miss a host that never accepts a connection. Each pending timeout counts in the
     // ``upstream_rq_pending_timeout`` cluster statistic. See :ref:`pending request queueing
     // <config_cluster_manager_pending_request_queueing>` for how the connection pool and the
     // router, TCP proxy and UDP proxy handle it.

@@ -102,8 +102,8 @@ connect-failure
     :ref:`config_http_filters_router_x-envoy-upstream-rq-timeout-ms` or via :ref:`route
     configuration <envoy_v3_api_field_config.route.v3.RouteAction.retry_policy>` or via
     :ref:`virtual host retry policy <envoy_v3_api_field_config.route.v3.VirtualHost.retry_policy>`.
-  * **NOTE:** One request level timeout is the exception. A request that waited in the connection
-    pool's queue longer than the cluster's :ref:`pending_rq_timeout
+  * **NOTE:** Unlike those, a request that waited in the connection pool's queue longer than the
+    cluster's :ref:`pending_rq_timeout
     <envoy_v3_api_field_config.cluster.v3.Cluster.QueuingPolicies.pending_rq_timeout>` is failed
     as a connection timeout, so this policy retries it too.
 

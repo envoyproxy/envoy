@@ -64,10 +64,10 @@ policies <config_http_filters_router_x-envoy-retry-on>`. Its response code detai
 upstream transport failure reason begins with ``pending request timeout``. When the last attempt of
 an HTTP/3 request to end times out in the queue and another attempt failed to connect, the HTTP/3
 connectivity grid reports that connect failure rather than the pending timeout, and the router
-reports it to outlier detection as it does any connect failure. For a pending timeout the router
-reports, the access log still names the upstream host whose pool timed the request out, while that
-host's own error statistics do not count it. A retry may return to the same saturated connection
-pool unless the retry policy skips previously attempted hosts, for example with the
+reports it to outlier detection as it does any connect failure. When the router sees the pending
+timeout itself, the access log still names the upstream host whose pool timed the request out, while
+that host's own error statistics do not count it. A retry may return to the same saturated
+connection pool unless the retry policy skips previously attempted hosts, for example with the
 ``envoy.retry_host_predicates.previous_hosts`` predicate. The retries :ref:`circuit breaker
 <arch_overview_circuit_break>` and any retry budget cap the extra load such retries put on a
 saturated cluster. The TCP proxy treats it as a local connection failure, with or without tunneling,
