@@ -1390,8 +1390,7 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for FilterStateCallbacksFilter {
     envoy_filter: &mut EHF,
     _end_of_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
-    let typed_before =
-      envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_sdk");
+    let typed_before = envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_sdk");
     assert!(typed_before.is_none());
     let ok =
       envoy_filter.set_filter_state_typed(b"envoy.test.http_typed_object_for_sdk", b"typed_value");
