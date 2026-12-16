@@ -1063,6 +1063,8 @@ TEST_P(DynamicModulesIntegrationTest, ContinueAfterAReplayedBodyStopsAgain) {
 
   auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
   auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
   codec_client_->sendData(encoder_decoder.first, 10, true);
 
   waitForNextUpstreamRequest();
