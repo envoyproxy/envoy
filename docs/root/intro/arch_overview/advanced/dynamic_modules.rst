@@ -306,15 +306,16 @@ and rejects every limit, since nothing would enforce it, and logs an error sayin
 The module must therefore be a shared object that links the C++ standard library and every C++
 library that it uses statically. While a module that links the library is :ref:`loaded globally
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`, every module
-that links it rejects every limit, since the modules loaded after it bind its ``operator new``,
-``operator delete`` and template instantiations and so allocate against its limit, and a module
-whose operators the global scope resolves into it rejects every limit too. The library cannot tell
-when a C++ library that the module uses is shared, and then miscounts that library's allocations
-without an error. The
-library works only on Linux, and keeps the module loaded as if
+that links it rejects a stricter limit, since the modules loaded after it bind its ``operator new``,
+``operator delete`` and template instantiations and so allocate against its limit, and it still
+takes a looser limit and the removal of one. A module that does not export the symbol
+``envoy_dynamic_module_cpp_memory_tracking``, which a version script can hide, rejects a stricter
+limit too, since the library could not see it in the global scope. The library cannot tell when a
+C++ library that the module uses is shared, and then miscounts that library's allocations without
+an error. The library works only on Linux, and keeps the module loaded as if
 :ref:`do_not_close <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>`
 were set, since exiting threads run its code, so a new file at the same path loads only after a
-restart.
+restart, and each such module keeps one of the process's thread-specific data keys.
 
 The library counts the usable size of every allocation made through ``operator new``, and
 ``reserved_bytes`` also counts the credit that the threads of the module hold in reserve, at most two
@@ -326,8 +327,9 @@ the limit that much above what the module uses. Before a limit is set, each live
 to two batches of 64 KiB, so a first limit set on a module that already runs needs up to 128 KiB
 more per live thread. It does not count memory that C libraries allocate
 with ``malloc``, memory that the module maps with ``mmap``, or memory that Envoy holds for the
-module. Otherwise a module accepts a limit at or above the current one, the removal of the limit,
-and a stricter limit when the reserved bytes fit under it. While a stricter limit takes
+module. Apart from the rules above for modules loaded globally, a module accepts a limit at or
+above the current one, the removal of the limit, and a stricter limit when the reserved bytes fit
+under it. While a stricter limit takes
 effect, an allocation made under the previous one can hold the reserved bytes above it for a moment,
 which can refuse an allocation that fits.
 
@@ -338,8 +340,9 @@ must answer catches the exception and answers. A refused allocation in a destruc
 ``noexcept`` function or on a thread that the module owns terminates the process, so such code does
 not allocate, or allocates only with a ``std::nothrow`` form and checks for null, which the standard
 containers do not do. An early header mutation that a refused allocation interrupts keeps the
-headers it already changed, and the request goes on, so a mutation that removes or rewrites headers
-that later filters trust allocates what it needs before it changes any of them. The library logs the
+headers it already changed, and the request goes on without its remaining changes. Removing a header
+allocates nothing in the module, so a mutation that replaces headers that later filters trust
+removes them first and then allocates and sets their replacements. The library logs the
 first refusal under each limit, and counts an allocation that the new handler satisfies as no
 refusal.
 

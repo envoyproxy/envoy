@@ -211,9 +211,9 @@ cc_binary(
     linkshared = True,
 )
 
-# An object that exports every operator new and delete form and does not link the memory tracking
-# library, as a module that Envoy can unload does, for the test that loads it globally before the
-# memory tracking module.
+# An object that exports operator new and delete and does not link the memory tracking library, as
+# a C++ module of another SDK does, for the test that loads it globally before the memory tracking
+# module.
 cc_binary(
     name = "libmemory_tracking_all_operators.so",
     testonly = True,
@@ -222,7 +222,7 @@ cc_binary(
 )
 
 # A module that links the memory tracking library and whose version script exports its hooks and
-# operators and hides the library's marker, for the test that loads it globally.
+# operators and hides the library's marker, for the test that it rejects a limit.
 cc_binary(
     name = "libmemory_tracking_hidden_marker.so",
     testonly = True,

@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <iterator>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -37,14 +36,15 @@
 // no memory and rejects every limit, since nothing would enforce it. The module must therefore
 // link the C++ standard library and every C++ library that the module uses statically, so that
 // exactly its own allocations go through this operator new. Every module that links this library
-// rejects every limit while one such module is loaded globally, since the modules loaded after it
-// bind its operators and template instantiations and so allocate against its limit, and the
-// library cannot tell which module the global scope holds beyond the first. A module whose
-// operators the global scope resolves into it rejects every limit too. The checks see only the
-// calls of the module itself, so they cannot tell when a C++ library that the module uses is
-// shared, and the count then misses or miscounts that library's allocations without an error. The
-// library works only on Linux, and it keeps the module loaded as if do_not_close were set, since
-// exiting threads run its code.
+// rejects a stricter limit while one such module is loaded globally, since the modules loaded after
+// it bind its operators and template instantiations and so allocate against its limit, and the
+// library cannot tell which module the global scope holds beyond the first. A module that does not
+// export envoy_dynamic_module_cpp_memory_tracking, which a version script can hide, rejects every
+// stricter limit too, since the global scope would not show it. The checks see only the calls of
+// the module itself, so they cannot tell when a C++ library that the module uses is shared, and the
+// count then misses or miscounts that library's allocations without an error. The library works
+// only on Linux, and it keeps the module loaded as if do_not_close were set, since exiting threads
+// run its code, which also keeps one pthread key of the process for each module.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
@@ -91,8 +91,8 @@
 // Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy
 // holds for the module are not counted.
 
-// Marks a module that links this library, so that the global scope tells which such module comes
-// first in it.
+// Marks a module that links this library, so that a lookup in the global scope tells whether such a
+// module is there. A module that does not export it rejects every limit.
 extern "C" void envoy_dynamic_module_cpp_memory_tracking();
 
 namespace Envoy {
@@ -194,8 +194,9 @@ int64_t creditBatch(int64_t limit_bytes) {
 // returns false if no allocation was counted yet.
 bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage);
 
-// Whether the module reaches the operator new of this library and its own C++ standard library.
-// Written once while the module loads, before Envoy calls any hook.
+// Whether the module reaches the operator new of this library and its own C++ standard library and,
+// as a shared object, is linked with -Wl,-Bsymbolic and -Wl,-z,nodelete. Written once while the
+// module loads, before Envoy calls any hook.
 bool linkage_is_sound = false;
 
 // Logs at load why the module tracks nothing.
@@ -212,24 +213,36 @@ extern "C" [[gnu::weak, gnu::visibility("hidden")]] Elf64_Dyn _DYNAMIC[];
 #define DF_1_PIE 0x08000000
 #endif
 
-// Whether a shared object that the library is linked into lacks -Wl,-Bsymbolic or -Wl,-z,nodelete.
-// An executable binds its own symbols first and is never unloaded, so it needs neither, and is
-// told apart from a shared object by its type and, for a position independent one, its flags.
+// Whether the library is linked into a shared object rather than an executable, which binds its own
+// symbols first and is never unloaded. A position independent executable has the type of a shared
+// object and is told apart by its flags.
+bool inSharedObject(const Dl_info& own) {
+  if (static_cast<const Elf64_Ehdr*>(own.dli_fbase)->e_type != ET_DYN) {
+    return false;
+  }
+  for (const Elf64_Dyn* entry = &_DYNAMIC[0]; entry != nullptr && entry->d_tag != DT_NULL;
+       ++entry) {
+    if (entry->d_tag == DT_FLAGS_1 && (entry->d_un.d_val & DF_1_PIE) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The link flag that a shared object that the library is linked into lacks, -Wl,-Bsymbolic or
+// -Wl,-z,nodelete, or nullptr. A shared object without a dynamic section lacks both.
 const char* missingLinkFlag(const Dl_info& own) {
-  const Elf64_Dyn* dynamic = &_DYNAMIC[0];
-  if (dynamic == nullptr || static_cast<const Elf64_Ehdr*>(own.dli_fbase)->e_type != ET_DYN) {
+  if (!inSharedObject(own)) {
     return nullptr;
   }
   bool symbolic = false;
   bool nodelete = false;
-  for (const Elf64_Dyn* entry = dynamic; entry->d_tag != DT_NULL; ++entry) {
+  for (const Elf64_Dyn* entry = &_DYNAMIC[0]; entry != nullptr && entry->d_tag != DT_NULL;
+       ++entry) {
     if (entry->d_tag == DT_SYMBOLIC ||
         (entry->d_tag == DT_FLAGS && (entry->d_un.d_val & DF_SYMBOLIC) != 0)) {
       symbolic = true;
     } else if (entry->d_tag == DT_FLAGS_1) {
-      if ((entry->d_un.d_val & DF_1_PIE) != 0) {
-        return nullptr;
-      }
       nodelete = (entry->d_un.d_val & DF_1_NODELETE) != 0;
     }
   }
@@ -321,54 +334,39 @@ void acceptLimit(int64_t new_limit) {
   limit_reached.store(false, std::memory_order_relaxed);
 }
 
-// The mangled names of the operators that this library replaces.
-constexpr const char* ReplacedOperators[] = {
-    "_Znwm",
-    "_Znam",
-    "_ZnwmRKSt9nothrow_t",
-    "_ZnamRKSt9nothrow_t",
-    "_ZnwmSt11align_val_t",
-    "_ZnamSt11align_val_t",
-    "_ZnwmSt11align_val_tRKSt9nothrow_t",
-    "_ZnamSt11align_val_tRKSt9nothrow_t",
-    "_ZdlPv",
-    "_ZdaPv",
-    "_ZdlPvRKSt9nothrow_t",
-    "_ZdaPvRKSt9nothrow_t",
-    "_ZdlPvm",
-    "_ZdaPvm",
-    "_ZdlPvSt11align_val_t",
-    "_ZdaPvSt11align_val_t",
-    "_ZdlPvSt11align_val_tRKSt9nothrow_t",
-    "_ZdaPvSt11align_val_tRKSt9nothrow_t",
-    "_ZdlPvmSt11align_val_t",
-    "_ZdaPvmSt11align_val_t",
-};
+constexpr char Marker[] = "envoy_dynamic_module_cpp_memory_tracking";
 
-// Whether the modules loaded after this one could allocate against its limit: the global scope
-// holds a module that links this library, this one or another, whose operators and template
-// instantiations later modules bind, or it resolves one of the operators of this module. The
-// library keeps every module that links it loaded, so such a module stays in the global scope for
-// as long as the process runs. The global scope takes a module in only after its constructors ran,
-// so this is checked when a limit is set rather than at load.
-bool reachableFromGlobalScope() {
+// Whether a new limit could hold the allocations of other modules: the global scope holds a module
+// that links this library, this one or another, whose operators and template instantiations the
+// modules loaded after it bind, or this shared object does not export its marker, which the lookup
+// in the global scope would then miss. The library keeps every module that links it loaded, so such
+// a module stays in the global scope for as long as the process runs. The global scope takes a
+// module in only after its constructors ran, so this is checked when a limit is set rather than at
+// load.
+bool limitCouldHoldOtherModules() {
   Dl_info own;
   if (dladdr(reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking), &own) == 0) {
     return true;
+  }
+  if (inSharedObject(own)) {
+    void* self = dlopen(own.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+    const bool exported =
+        self != nullptr &&
+        dlsym(self, Marker) == reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking);
+    if (self != nullptr) {
+      dlclose(self);
+    }
+    if (!exported) {
+      return true;
+    }
   }
   void* program = dlopen(nullptr, RTLD_NOW | RTLD_NOLOAD);
   if (program == nullptr) {
     return true;
   }
-  bool reachable = dlsym(program, "envoy_dynamic_module_cpp_memory_tracking") != nullptr;
-  for (size_t i = 0; !reachable && i < std::size(ReplacedOperators); ++i) {
-    Dl_info found;
-    void* symbol = dlsym(program, ReplacedOperators[i]);
-    reachable =
-        symbol != nullptr && dladdr(symbol, &found) != 0 && found.dli_fbase == own.dli_fbase;
-  }
+  const bool global = dlsym(program, Marker) != nullptr;
   dlclose(program);
-  return reachable;
+  return global;
 }
 
 // Sets the limit, or removes it when limit_bytes is 0.
@@ -376,10 +374,15 @@ bool setLimit(uint64_t limit_bytes) {
   if (limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
     return false;
   }
-  // A module that the modules loaded after it would reach rejects every limit. The probe takes the
-  // loader lock, so it runs before limit_update_mutex, which a thread that loads another module can
-  // wait on while it holds the loader lock.
-  if (limit_bytes != 0 && reachableFromGlobalScope()) {
+  // A stricter limit than the current one is rejected when it could hold the allocations of other
+  // modules. A looser limit or a removal holds less, and Envoy never moves a module it loaded
+  // locally into the global scope, so a limit that was safe stays safe once loosened. The probe
+  // takes the loader lock, so it runs before limit_update_mutex, which a thread that loads another
+  // module can wait on while it holds the loader lock. Envoy calls the hook under a lock of its
+  // own, so the limit read here does not change before the lock below.
+  if (limit_bytes != 0 &&
+      static_cast<int64_t>(limit_bytes) < limit.load(std::memory_order_seq_cst) &&
+      limitCouldHoldOtherModules()) {
     return false;
   }
   const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);
