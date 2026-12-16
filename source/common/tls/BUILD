@@ -237,7 +237,6 @@ envoy_cc_library(
     ],
     deps = [
         ":context_lib",
-        "//source/common/common:byte_order_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/tls/ocsp:ocsp_lib",
         "@abseil-cpp//absl/algorithm:container",
@@ -304,6 +303,7 @@ envoy_cc_library(
         "//envoy/singleton:manager_interface",
         "//envoy/ssl:tls_certificate_config_interface",
         "//source/common/common:assert_lib",
+        "//source/common/common:byte_order_lib",
         "//source/common/common:empty_string",
         "//source/common/common:fmt_lib",
         "//source/common/common:hex_lib",

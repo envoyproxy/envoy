@@ -865,6 +865,7 @@ mapping_func_filegroup(
         "X509_cmp",
         "X509_cmp_current_time",
         "X509_CRL_cmp",
+        "X509_CRL_digest",
         "X509_CRL_dup",
         "X509_CRL_free",
         "X509_CRL_get_ext_by_NID",

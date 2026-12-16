@@ -52,6 +52,11 @@ public:
     expected_peer_address_ = expected_peer_address;
   }
 
+  bool supportsSessionResumption() const override { return supports_session_resumption_; }
+  void setSupportsSessionResumption(bool supports_session_resumption) {
+    supports_session_resumption_ = supports_session_resumption;
+  }
+
 private:
   Event::TimerPtr validation_timer_;
   std::chrono::milliseconds validation_time_out_ms_;
@@ -61,6 +66,7 @@ private:
   std::optional<std::string> expected_host_name_;
   std::optional<std::string> expected_local_address_;
   std::optional<std::string> expected_peer_address_;
+  bool supports_session_resumption_{true};
 };
 
 class TimedCertValidatorFactory : public CertValidatorFactory {
@@ -74,6 +80,7 @@ public:
     if (expected_peer_address_.has_value()) {
       validator->setExpectedPeerAddress(expected_peer_address_.value());
     }
+    validator->setSupportsSessionResumption(supports_session_resumption_);
     return validator;
   }
 
@@ -87,17 +94,22 @@ public:
   void setExpectedPeerAddress(absl::string_view expected_peer_address) {
     expected_peer_address_ = expected_peer_address;
   }
+  void setSupportsSessionResumption(bool supports_session_resumption) {
+    supports_session_resumption_ = supports_session_resumption;
+  }
 
   void resetForTest() {
     validation_time_out_ms_ = std::chrono::milliseconds(5);
     expected_host_name_.reset();
     expected_peer_address_.reset();
+    supports_session_resumption_ = true;
   }
 
 private:
   std::chrono::milliseconds validation_time_out_ms_{5};
   std::optional<std::string> expected_host_name_;
   std::optional<std::string> expected_peer_address_;
+  bool supports_session_resumption_{true};
 };
 
 DECLARE_FACTORY(TimedCertValidatorFactory);

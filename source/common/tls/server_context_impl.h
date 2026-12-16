@@ -104,7 +104,7 @@ private:
                          unsigned int inlen);
 
   absl::StatusOr<SessionContextID>
-  generateHashForSessionContextId(const std::vector<std::string>& server_names);
+  generateHashForSessionContextId(const Envoy::Ssl::ServerContextConfig& config);
 
   Ssl::TlsCertificateSelectorPtr tls_certificate_selector_;
   const std::vector<Envoy::Ssl::ServerContextConfig::SessionTicketKey> session_ticket_keys_;
