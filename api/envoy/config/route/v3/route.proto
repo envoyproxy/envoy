@@ -209,8 +209,10 @@ message Vhds {
     //
     // Must contain at least one resource name when ``on_demand_config`` is set explicitly, to
     // avoid falling back to legacy empty-list wildcard semantics.
-    repeated string initial_resources = 1
-        [(validate.rules).repeated = {min_items: 1 items {string {min_len: 1}}}];
+    repeated string initial_resources = 1 [(validate.rules).repeated = {
+      min_items: 1
+      items {string {min_len: 1}}
+    }];
   }
 
   // Configuration source specifier for VHDS.
