@@ -1320,7 +1320,8 @@ TEST_P(TcpProxyTest, AsyncHostSelectionCancelledOnDownstreamClose) {
 
 // With the runtime guard off, an asynchronous host selection is cancelled and treated as no host.
 TEST_P(TcpProxyTest, AsyncHostSelectionRuntimeGuardDisabled) {
-  scoped_runtime_.mergeValues({{"envoy.reloadable_features.async_host_selection", "false"}});
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.tcp_proxy_async_host_selection", "false"}});
   bool cancelled = false;
   expectAsyncHostSelection(cancelled);
   EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));

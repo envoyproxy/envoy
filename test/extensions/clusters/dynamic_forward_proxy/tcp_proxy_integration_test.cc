@@ -82,8 +82,22 @@ typed_config:
         }
       });
     }
+    // Deliver the DFP cluster via filesystem CDS so it can be removed.
+    if (use_cds_) {
+      config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+        envoy::config::cluster::v3::Cluster cluster = bootstrap.static_resources().clusters(0);
+        bootstrap.mutable_static_resources()->clear_clusters();
+        auto* cds_config = bootstrap.mutable_dynamic_resources()->mutable_cds_config();
+        cds_config->set_resource_api_version(envoy::config::core::v3::ApiVersion::V3);
+        cds_config->mutable_path_config_source()->set_path(cds_helper_.cdsPath());
+        cds_helper_.setCds({cluster});
+      });
+    }
     BaseIntegrationTest::initialize();
   }
+
+  bool use_cds_{false};
+  CdsHelper cds_helper_;
 
   // Completes the blocked DNS resolution with the loopback address of the test's IP version.
   void unblockResolve() {
@@ -161,11 +175,25 @@ TEST_P(TcpProxyDynamicForwardProxyIntegrationTest, DnsResolutionFailure) {
 
 // With the runtime guard off, the connection is closed without waiting for DNS resolution.
 TEST_P(TcpProxyDynamicForwardProxyIntegrationTest, RuntimeGuardDisabled) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.async_host_selection", "false");
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.tcp_proxy_async_host_selection",
+                                    "false");
   initialize();
   IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("tcp_proxy"));
   tcp_client->waitForDisconnect();
   EXPECT_EQ(0, test_server_->counter("dns_cache.foo.dns_query_success")->value());
+}
+
+// CDS removes the DFP cluster while a connection waits for DNS. Its load balancer fails the
+// selection from within the cluster removal, and the connection is closed.
+TEST_P(TcpProxyDynamicForwardProxyIntegrationTest, ClusterRemovedWhileWaitingForDns) {
+  use_cds_ = true;
+  initialize();
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("tcp_proxy"));
+  waitForParkedConnection();
+
+  cds_helper_.setCds({});
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(1));
+  tcp_client->waitForDisconnect();
 }
 
 } // namespace

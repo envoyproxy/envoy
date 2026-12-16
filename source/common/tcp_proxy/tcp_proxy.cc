@@ -880,7 +880,7 @@ bool Filter::maybeTunnel(Upstream::ThreadLocalCluster& cluster) {
   ASSERT(host_selection_cancelable_ == nullptr);
   Upstream::HostSelectionResponse host_selection_response = cluster.chooseHost(this);
   if (host_selection_response.cancelable &&
-      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.async_host_selection")) {
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tcp_proxy_async_host_selection")) {
     ENVOY_CONN_LOG(debug, "Doing asynchronous host selection", read_callbacks_->connection());
     // onAsyncHostSelection() connects to the selected host.
     host_selection_cancelable_ = std::move(host_selection_response.cancelable);
@@ -896,10 +896,13 @@ void Filter::onAsyncHostSelection(Upstream::HostConstSharedPtr&& host, std::stri
                  read_callbacks_->connection(), details);
   std::unique_ptr<Upstream::AsyncHostSelectionHandle> local_scope =
       std::move(host_selection_cancelable_);
-  // Fetch the cluster again since it may have been removed during host selection.
-  const std::string& cluster_name = route_ ? route_->clusterName() : EMPTY_STRING;
-  Upstream::ThreadLocalCluster* thread_local_cluster =
-      cluster_manager_.getThreadLocalCluster(cluster_name);
+  // Fetch the cluster again since it may have been removed during host selection. A null host can
+  // come from a load balancer destroyed with its cluster, so the cluster is not looked up then.
+  Upstream::ThreadLocalCluster* thread_local_cluster = nullptr;
+  if (host != nullptr) {
+    thread_local_cluster =
+        cluster_manager_.getThreadLocalCluster(route_ ? route_->clusterName() : EMPTY_STRING);
+  }
   if (thread_local_cluster == nullptr || !connectToHost(std::move(host), *thread_local_cluster)) {
     getStreamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::NoHealthyUpstream);
     onInitFailure(UpstreamFailureReason::NoHealthyUpstream);
