@@ -366,11 +366,15 @@ INSTANTIATE_TEST_SUITE_P(PersistentBacking, LogicalHostCrossPriorityHostMapTest,
 TEST_P(LogicalHostCrossPriorityHostMapTest, AddressChangeMovesEntry) {
   std::shared_ptr<Upstream::LogicalHost> host = makeLogicalHost(address_a_);
   updateHosts({host}, {host}, {});
+  // Workers hold the map published by the last host update, and the move must not change it.
+  const Upstream::HostLookupMapConstSharedPtr published = priority_set_.crossPriorityHostMap();
   host->setNewAddresses(address_b_, {address_b_}, lb_endpoint_);
   priority_set_.updateCrossPriorityHostAddress(host, address_a_);
   EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
   EXPECT_EQ(nullptr, findHost("127.0.0.1:80"));
   EXPECT_EQ(host, findHost("127.0.0.1:81"));
+  EXPECT_EQ(host, published->findHost("127.0.0.1:80"));
+  EXPECT_EQ(nullptr, published->findHost("127.0.0.1:81"));
 
   // The old address no longer names the host, so a second call changes nothing.
   priority_set_.updateCrossPriorityHostAddress(host, address_a_);

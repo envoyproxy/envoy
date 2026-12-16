@@ -287,8 +287,9 @@ absl::Status Cluster::addOrUpdateHost(
     if (host_map_it != host_map_.end()) {
       ASSERT(host_info == host_map_it->second.shared_host_info_);
       if (skip_draining_on_resolution_) {
-        // If we only have an address change, we can do that swap inline without any other updates.
-        // The appropriate R/W locking is in place to allow this. The details of this locking are:
+        // If we only have an address change, we can do that swap inline without a host update,
+        // moving only the host's cross priority host map entry to its new address. The
+        // appropriate R/W locking is in place to allow this. The details of this locking are:
         //  - Hosts are not thread local, they are global.
         //  - We take a read lock when reading the address and a write lock when changing it.
         //  - Address updates are very rare.
