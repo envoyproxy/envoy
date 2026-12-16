@@ -172,9 +172,11 @@ TEST(DynamicModuleTestGeneral, MemoryLimitNeedsASuccessfulProgramInit) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.dynamic_modules_rerun_failed_program_init", "false"}});
-  // A copy of its own, since do_not_close keeps the module loaded after its program init fails.
-  const std::filesystem::path path =
-      TestEnvironment::temporaryPath("program_init_fail_once_memory_limit.so");
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded after its program
+  // init fails.
+  static int runs = 0;
+  const std::filesystem::path path = TestEnvironment::temporaryPath(
+      absl::StrCat("program_init_fail_once_memory_limit_", ++runs, ".so"));
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_init_fail_once", "c"), path);
   EXPECT_LOG_CONTAINS("error", "envoy_dynamic_module_on_program_init returned null", {
@@ -444,7 +446,8 @@ bool fakeSetMemoryLimit(uint64_t limit_bytes) {
 } // namespace
 
 // The registry applies the strictest limit that the live holders of an object request, calls the
-// hook only when that limit changes, and keeps no limit for an object after its last holder.
+// hook only when that limit changes, and keeps no limit for an object after its last holder unless
+// the module refused to remove it.
 TEST(LoadedModuleRegistry, AppliesTheStrictestRequestOfLiveHolders) {
   // Only the address identifies the fake object, so no loader or module is involved.
   static const int fake_object = 0;
@@ -528,6 +531,15 @@ TEST(LoadedModuleRegistry, AppliesTheStrictestRequestOfLiveHolders) {
   EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 8388608 bytes",
                       releaseLoadedModuleMemoryLimit(handle, "", 16 * MiB));
   EXPECT_EQ(uint64_t{0}, hook.calls.back());
+  unregisterLoadedModule(handle, "");
+
+  // A request equal to the kept limit is recorded without a call, since the limit does not change.
+  registerLoadedModule(handle, "", "fake_limited", nullptr);
+  const size_t calls = hook.calls.size();
+  EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 8 * MiB));
+  EXPECT_EQ(calls, hook.calls.size());
+  EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 8388608 bytes",
+                      releaseLoadedModuleMemoryLimit(handle, "", 8 * MiB));
   unregisterLoadedModule(handle, "");
 
   // The loader forgets the limit when it opens another object at the handle.
@@ -1369,9 +1381,11 @@ TEST_F(NewDynamicModuleByConfigTest, RejectedStricterRequestKeepsTheMemoryLimit)
 // The last holder of a module that stays loaded removes the limit that Envoy set, so that the next
 // load starts without one.
 TEST_F(NewDynamicModuleByConfigTest, ResidentModuleLosesTheMemoryLimitWithItsLastHolder) {
-  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded for the rest of
+  // the process.
+  static int runs = 0;
   const std::filesystem::path path =
-      TestEnvironment::temporaryPath("program_memory_limit_resident.so");
+      TestEnvironment::temporaryPath(absl::StrCat("program_memory_limit_resident_", ++runs, ".so"));
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_memory_limit", "c"), path);
   ProtoDynamicModuleConfig config = memoryLimitConfig(path.string(), "resident", 1 << 20);
@@ -1425,9 +1439,11 @@ TEST_F(NewDynamicModuleByConfigTest, OutOfRangeMemoryLimitFailsTheLoad) {
 // A module that refuses to remove its limit when its last holder releases it keeps the limit, and
 // the next load of the module, which stays loaded, sees it.
 TEST_F(NewDynamicModuleByConfigTest, RefusedRemovalKeepsTheMemoryLimitOfAResidentModule) {
-  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
-  const std::filesystem::path path =
-      TestEnvironment::temporaryPath("program_memory_limit_refuses_removal.so");
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded for the rest of
+  // the process.
+  static int runs = 0;
+  const std::filesystem::path path = TestEnvironment::temporaryPath(
+      absl::StrCat("program_memory_limit_refuses_removal_", ++runs, ".so"));
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_memory_limit", "c"), path);
   ProtoDynamicModuleConfig config = memoryLimitConfig(path.string(), "keeps_limit", 1 << 20);
@@ -1448,14 +1464,34 @@ TEST_F(NewDynamicModuleByConfigTest, RefusedRemovalKeepsTheMemoryLimitOfAResiden
   EXPECT_EQ(1U << 20, findLoadedModule("keeps_limit").value().memory_limit_bytes);
   EXPECT_EQ(1U << 20, enforcedMemoryLimit(*resident->loaded));
 
-  // A later request and its release remove the limit once the module accepts the removal.
+  // A later request sets its own limit on the module, even a looser one, and its release removes
+  // the limit once the module accepts the removal.
   (*set_refuses_removal)(false);
   auto limited =
       newDynamicModuleByConfig(memoryLimitConfig(path.string(), "keeps_limit", 2 << 20), "test");
   ASSERT_OK(limited);
+  EXPECT_EQ(2U << 20, findLoadedModule("keeps_limit").value().memory_limit_bytes);
+  EXPECT_EQ(2U << 20, enforcedMemoryLimit(*resident->loaded));
   limited->loaded.reset();
   EXPECT_EQ(0U, findLoadedModule("keeps_limit").value().memory_limit_bytes);
   EXPECT_EQ(0U, enforcedMemoryLimit(*resident->loaded));
+}
+
+// A holder requests one limit, so a second request fails and its release lifts the first.
+TEST_F(NewDynamicModuleByConfigTest, SecondMemoryLimitOfAHolderFails) {
+  const std::string path = testSharedObjectPath("program_memory_limit", "c");
+  auto unlimited = newDynamicModuleByConfig(memoryLimitConfig(path, "one_request", 0), "test");
+  ASSERT_OK(unlimited);
+  auto limited = newDynamicModuleByConfig(memoryLimitConfig(path, "one_request", 2 << 20), "test");
+  ASSERT_OK(limited);
+  EXPECT_THAT(limited->loaded->setMemoryLimit(1 << 20),
+              HasStatus(absl::StatusCode::kFailedPrecondition,
+                        "Failed to set the memory limit of 1048576 bytes: the holder already "
+                        "requests a memory limit of 2097152 bytes"));
+  EXPECT_EQ(2U << 20, findLoadedModule("one_request").value().memory_limit_bytes);
+  limited->loaded.reset();
+  EXPECT_EQ(0U, findLoadedModule("one_request").value().memory_limit_bytes);
+  EXPECT_EQ(0U, enforcedMemoryLimit(*unlimited->loaded));
 }
 
 TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {

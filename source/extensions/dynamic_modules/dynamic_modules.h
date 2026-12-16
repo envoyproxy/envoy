@@ -59,9 +59,9 @@ public:
    * the module through envoy_dynamic_module_on_program_set_memory_limit when it changes. Called on
    * the thread that loads the module, at most once per holder.
    * @param limit_bytes the requested memory limit in bytes.
-   * @return FailedPrecondition if the program init of the module did not succeed, and
-   * InvalidArgument if the limit is 0 or above MaxMemoryLimitBytes, the module does not export the
-   * hook or it rejects a limit stricter than the one it enforces.
+   * @return FailedPrecondition if the program init of the module did not succeed or the holder
+   * already requests a limit, and InvalidArgument if the limit is 0 or above MaxMemoryLimitBytes,
+   * the module does not export the hook or it rejects a limit stricter than the one it enforces.
    */
   absl::Status setMemoryLimit(uint64_t limit_bytes);
 

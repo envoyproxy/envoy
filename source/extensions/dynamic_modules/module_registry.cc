@@ -26,9 +26,8 @@ struct RegisteredModule {
   // The refusals that the module reported when they were last counted, or nullopt until the module
   // first reports, whose count then becomes the baseline.
   std::optional<uint64_t> counted_refused_allocations;
-  // The memory limit hook of the module, which every accepted request sets and only the release of
-  // a request calls. It is null until then, also while the object keeps a limit that it refused to
-  // remove.
+  // The memory limit hook of the module, which every recorded request sets and only the release of
+  // a request calls. It is null until the first recorded request of a registration.
   OnProgramSetMemoryLimitType on_program_set_memory_limit{};
   // The memory limits that the live holders of the object request.
   std::multiset<uint64_t> requested_memory_limits{};
@@ -148,7 +147,8 @@ bool requestLoadedModuleMemoryLimit(const void* handle, absl::string_view static
       return false;
     }
     module.applied_memory_limit_bytes = limit_bytes;
-  } else if (module.requested_memory_limits.empty()) {
+  } else if (module.requested_memory_limits.empty() &&
+             limit_bytes > module.applied_memory_limit_bytes) {
     // No live request backs a limit that the object kept when it refused to remove it, so the first
     // request sets its own limit, and the object keeps the stricter one when it refuses.
     if (on_program_set_memory_limit(limit_bytes)) {

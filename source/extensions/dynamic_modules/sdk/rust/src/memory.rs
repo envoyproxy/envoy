@@ -603,7 +603,10 @@ pub trait MemoryUsageSource: Sync {
   /// the module succeeded, whenever that limit changes. It passes a stricter limit when it loads a
   /// configuration that requests one, before it creates any extension configuration of that load,
   /// which fails when this returns false. It passes a looser limit when it releases the
-  /// configuration that requested the strictest one, and logs a refusal. It calls it from the
+  /// configuration that requested the strictest one, and logs a refusal. After the source refused
+  /// to remove its limit, it also passes the looser limit of the next configuration that requests
+  /// one, whose load does not fail when this returns false, since the source keeps the stricter
+  /// limit. It calls it from the
   /// thread that loads or releases the configuration, while other threads of the module may
   /// allocate.
   ///
@@ -640,9 +643,18 @@ impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
     })
   }
 
-  /// Calls [`TrackingAllocator::set_limit`]. A refused allocation aborts the process unless the
-  /// module allocates with a fallible API such as `Vec::try_reserve`.
+  /// Calls [`TrackingAllocator::set_limit`] when the allocator is the global allocator of the
+  /// module, and returns false otherwise, since it would not limit the allocations of the module. A
+  /// refused allocation aborts the process unless the module allocates with a fallible API such as
+  /// `Vec::try_reserve`.
   fn set_limit(&self, limit_bytes: NonZeroU64) -> bool {
+    if !self.counting.load(Ordering::Relaxed) {
+      // An allocator that has counted nothing yet counts this allocation if it is the global one.
+      drop(std::hint::black_box(Box::new(0u8)));
+      if !self.counting.load(Ordering::Relaxed) {
+        return false;
+      }
+    }
     TrackingAllocator::set_limit(self, limit_bytes)
   }
 
@@ -1351,7 +1363,16 @@ mod tests {
     assert_eq!(ALLOCATOR.memory_usage(), None);
     assert!(!unsafe { envoy_dynamic_module_on_program_get_memory_usage(&mut usage) });
     assert_eq!(usage, untouched);
+    // Nor does it limit the allocations of the module, so it refuses a limit.
+    assert!(!envoy_dynamic_module_on_program_set_memory_limit(1 << 20));
+    assert_eq!(ALLOCATOR.memory_usage(), None);
 
+    // An allocator that counts accepts a limit.
+    unsafe {
+      let first = ALLOCATOR.alloc(layout(1));
+      assert!(!first.is_null());
+      ALLOCATOR.dealloc(first, layout(1));
+    }
     assert!(envoy_dynamic_module_on_program_set_memory_limit(1 << 20));
     assert!(OTHER_ALLOCATOR.set_limit(limit(4096)));
     unsafe {

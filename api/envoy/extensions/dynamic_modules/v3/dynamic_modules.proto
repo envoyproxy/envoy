@@ -153,7 +153,8 @@ message DynamicModuleConfig {
   //   handle. See the documentation of the SDK that the module is built with.
   //
   // If not set, this configuration requests no limit. The limit of the module is the strictest
-  // limit that a configuration the client keeps requests, or none.
+  // limit that a configuration the client keeps requests, or none, unless the module refused to
+  // raise or remove its limit.
   google.protobuf.UInt64Value memory_limit_bytes = 8
       [(validate.rules).uint64 = {lte: 4611686018427387904 gt: 0}];
 }

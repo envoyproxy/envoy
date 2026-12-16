@@ -265,7 +265,7 @@ file is named after it. A module built with the Rust SDK reports these statistic
 
   reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. This includes the memory that its allocator holds in reserve, such as the idle credit of each thread in the Rust SDK's ``TrackingAllocator``, up to two batches of 64 KiB per active thread without a limit. It returns to 0 when no loaded object holds the module, even if the module stays resident."
   refused_allocations, Counter, "Total allocations that the module refused under its memory limit since the process first loaded it."
-  limit_bytes, Gauge, "The memory limit that Envoy applied to the module from :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when Envoy applied none. A limit that the module sets by itself is not reflected, and neither is a limit that the module refused to remove once no loaded configuration holds it. Modules whose names give the same tag report the sum of their limits, or 0 when any of them has none. It is reported for a module that reports its memory or that Envoy applied a limit to."
+  limit_bytes, Gauge, "The memory limit that Envoy applied to the module from :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when Envoy applied none. A limit that the module sets by itself is not reflected. A limit that the module refused to remove is reported while any configuration loads the module, and the gauge reads 0 while none does. Modules whose names give the same tag report the sum of their limits, or 0 when any of them has none. It is reported for a module that reports its memory or that Envoy applied a limit to."
 
 The :ref:`memory_limit_bytes
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` field
@@ -276,8 +276,9 @@ limit that these configurations request, which Envoy passes through the optional
 that requests a stricter limit applies it before its extension uses the module, so a valid update
 that lowers the limit takes effect while the old configuration drains. A configuration that Envoy
 rejects or removes takes its request with it, so the limit returns to the strictest remaining
-request, and Envoy removes the limit when no configuration requests one. Envoy passes the removal
-only after it set a limit. A module that also sets a limit of its own on the same allocator has it
+request, and Envoy removes the limit when no configuration requests one. A module that refuses to
+raise or remove its limit keeps it, which Envoy logs, until the next configuration that requests a
+limit. Envoy passes the removal only after it set a limit. A module that also sets a limit of its own on the same allocator has it
 overwritten when Envoy sets one and cleared when Envoy removes it, so a module does not set its own
 limit when its configurations set ``memory_limit_bytes``.
 
@@ -288,8 +289,9 @@ configuration. A module fetched asynchronously instead leaves its extension unin
 fetch, which counts only ``memory_limit_error`` and not ``remote_fetch_error``. A configuration
 applies a stricter limit when Envoy creates it, so a configuration that is still warming, or that
 Envoy rejects later for another reason, enforces its limit on live traffic until Envoy destroys it.
-A module built with the Rust SDK enforces the limit once it passes its ``TrackingAllocator``
-to ``memory::report_memory_usage``. The idle credit of its threads counts against the limit, so set
+A module built with the Rust SDK enforces the limit once it passes the ``TrackingAllocator`` that
+is its global allocator to ``memory::report_memory_usage``, and a ``TrackingAllocator`` that is not
+its global allocator refuses the limit. The idle credit of its threads counts against the limit, so set
 the limit with headroom above the memory that the module uses. A refused allocation aborts the
 process unless the module allocates with a fallible API such as ``Vec::try_reserve``, so shed load
 before the module reaches its limit.

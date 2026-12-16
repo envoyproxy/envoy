@@ -926,8 +926,9 @@ unsafe extern "C" {
  limits or rejects this one, for example because it already holds more memory than the limit. A
  module that returns false keeps the limit it enforced before. Envoy logs a looser limit or a
  removal that the module refuses and keeps treating the previous limit as applied. A module that
- stays loaded after Envoy released its last configuration keeps a limit it refused to remove, and
- Envoy passes it the limit of the next configuration that requests one, even a looser one.*/
+ refused to remove its limit when Envoy released the last configuration that requested one keeps
+ it, also while it stays loaded with no configuration, and Envoy passes it the limit of the next
+ configuration that requests one, even a looser one.*/
     pub fn envoy_dynamic_module_on_program_set_memory_limit(limit_bytes: u64) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
