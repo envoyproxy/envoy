@@ -259,10 +259,11 @@ file is named after it. A module built with the Rust SDK reports these statistic
 ``TrackingAllocator`` reports after its first allocation. A module built with the Go SDK reports
 them once it imports
 ``github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/memory``, which reports the
-memory that the Go runtime of the module holds as its reserved bytes, including the free heap that
-the runtime keeps in reserve until it returns it to the operating system, which can take minutes
-after the load of the module drops, and no refused allocations. On Linux a Go module never unloads,
-so its runtime stays resident after its gauge returns to 0.
+memory that the Go runtime of the module holds as its reserved bytes and reports no refused
+allocations. The reserved bytes include the free heap that the runtime has not returned to the
+operating system, which the runtime can take minutes to return after the module frees memory, and
+some of which it can keep indefinitely. On Linux a Go module never unloads, whatever its
+``do_not_close`` setting, so its runtime stays resident after its gauge returns to 0.
 
 .. csv-table::
   :header: Name, Type, Description

@@ -7,6 +7,6 @@ counter, tagged with ``module_name``, which is the configured ``name`` of the mo
 name, and refreshed at the bootstrap ``stats_flush_interval``. In the Rust SDK, a module passes any
 ``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``. In the
 Go SDK, a module imports the ``memory`` package to report the memory that its Go runtime holds,
-including the free heap that the runtime keeps in reserve until it returns it to the operating
-system. The dynamic modules TLS certificate validator now rejects a remote module source before
+including the free heap that the runtime has not returned to the operating system. The dynamic
+modules TLS certificate validator now rejects a remote module source before
 loading, so it no longer loads a cached remote module, which its configuration never supported.

@@ -12,12 +12,13 @@
 // soft limit never refuses an allocation, so the hook reports zero refused allocations. The count
 // includes the objects on the Go heap, the goroutine stacks, the metadata of the runtime and the
 // free heap that the runtime has not returned to the operating system. The scavenger of the runtime
-// can take minutes to return free heap after the load of the module drops and can keep some of it
+// can take minutes to return free heap after the module frees memory and can keep some of it
 // indefinitely, so the reported bytes can stay above the live memory of the module long after a
-// garbage collection. It returns more of it as the runtime nears its soft memory limit. Memory that
-// the module allocates through cgo is not counted. The hook returns false when the runtime does not
-// report one of these metrics. On Linux the Go linker marks the module so that it never unloads, so
-// its runtime stays resident after the gauge returns to 0 once no configuration holds the module.
+// garbage collection. The scavenger returns more free heap as the runtime nears its soft memory
+// limit. Memory that the module allocates through cgo is not counted. The hook returns false when
+// the runtime does not report one of these metrics. On Linux the Go linker marks the module as
+// never unloaded, whatever its do_not_close setting, so its runtime stays resident after the gauge
+// returns to 0 when no loaded object holds the module.
 //
 // Envoy calls the hook only after envoy_dynamic_module_on_program_init succeeded, from any thread,
 // while it holds a process-wide lock that loading and unloading any module waits on, so the hook
