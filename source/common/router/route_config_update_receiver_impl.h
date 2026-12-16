@@ -12,10 +12,10 @@
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
 #include "source/common/common/logger.h"
+#include "source/common/config/on_demand_request_queue.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/rds/route_config_update_receiver_impl.h"
 #include "source/common/router/config_impl.h"
-#include "source/common/router/on_demand_request_queue.h"
 #include "source/common/router/vhds.h"
 
 #include "absl/container/flat_hash_map.h"
@@ -147,7 +147,7 @@ private:
   // the server has answered each of them in a published update.
   absl::flat_hash_map<std::string, bool> requested_vhds_resource_ids_;
   // The requests waiting for an alias to be answered, by alias.
-  OnDemandRequestQueue on_demand_requests_;
+  Config::OnDemandRequestQueue on_demand_requests_;
   // A flag used to determine if this instance of RouteConfigUpdateReceiverImpl hasn't been
   // deallocated. Please also see a comment in requestVirtualHostsUpdate() method implementation.
   std::shared_ptr<bool> still_alive_{std::make_shared<bool>(true)};

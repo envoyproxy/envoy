@@ -222,7 +222,7 @@ ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProvide
 // 4. After route provider has been initialized, if RouteConfiguration is null,
 // cache the callback and wait for RouteConfiguration to come.
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdateCallback(
-    OnDemandRequestQueue::Callback callback, OnDemandRequester requester,
+    Config::OnDemandRequestQueue::Callback callback, OnDemandRequester requester,
     std::optional<std::chrono::milliseconds> timeout) {
   // If RouteConfiguration has been initialized, run the callback to continue in filter chain,
   // otherwise cache it and wait for the route table to be initialized. If RouteConfiguration hasn't
@@ -707,7 +707,7 @@ void ScopedRdsConfigSubscription::onDemandRdsUpdate(
       return;
     }
     // Wrap the thread local dispatcher inside the callback.
-    OnDemandRequestQueue::Callback thread_local_updated_callback =
+    Config::OnDemandRequestQueue::Callback thread_local_updated_callback =
         [route_config_updated_cb, &thread_local_dispatcher](Http::RouteConfigUpdateResult result) {
           thread_local_dispatcher.post(
               [route_config_updated_cb, result] { route_config_updated_cb(result); });

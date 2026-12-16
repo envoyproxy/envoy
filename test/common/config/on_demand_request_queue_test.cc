@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include "source/common/router/on_demand_request_queue.h"
+#include "source/common/config/on_demand_request_queue.h"
 
 #include "test/mocks/event/mocks.h"
 #include "test/test_common/simulated_time_system.h"
@@ -16,7 +16,7 @@ using testing::_;
 using testing::NiceMock;
 
 namespace Envoy {
-namespace Router {
+namespace Config {
 namespace {
 
 using Result = Http::RouteConfigUpdateResult;
@@ -229,5 +229,5 @@ TEST_F(OnDemandRequestQueueTest, TransferJoinsTheTimeoutOfTheSuccessor) {
 }
 
 } // namespace
-} // namespace Router
+} // namespace Config
 } // namespace Envoy

@@ -18,6 +18,7 @@
 #include "source/common/config/api_version.h"
 #include "source/common/config/config_provider_impl.h"
 #include "source/common/config/null_grpc_mux_impl.h"
+#include "source/common/config/on_demand_request_queue.h"
 #include "source/common/protobuf/message_validator_impl.h"
 #include "source/common/router/route_provider_manager.h"
 #include "source/common/router/scoped_rds.h"
@@ -2532,7 +2533,7 @@ key:
   // More requests than the prune threshold, so the queue is scanned while it fills up. Every
   // third one is still waiting when the route table comes.
   std::vector<Http::RouteConfigUpdatedCallbackSharedPtr> waiting;
-  const int total = static_cast<int>(OnDemandRequestQueue::MinPruneThreshold) * 3;
+  const int total = static_cast<int>(Config::OnDemandRequestQueue::MinPruneThreshold) * 3;
   for (int i = 0; i < total; i++) {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});

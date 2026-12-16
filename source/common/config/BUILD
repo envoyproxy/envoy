@@ -9,6 +9,19 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_library(
+    name = "on_demand_request_queue_lib",
+    srcs = ["on_demand_request_queue.cc"],
+    hdrs = ["on_demand_request_queue.h"],
+    deps = [
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:timer_interface",
+        "//envoy/http:filter_interface",
+        "//source/common/event:deferred_task",
+        "@abseil-cpp//absl/container:flat_hash_map",
+    ],
+)
+
+envoy_cc_library(
     name = "ecds_subscription_registry_lib",
     srcs = ["ecds_subscription_registry.cc"],
     hdrs = ["ecds_subscription_registry.h"],

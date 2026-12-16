@@ -1,4 +1,4 @@
-#include "source/common/router/on_demand_request_queue.h"
+#include "source/common/config/on_demand_request_queue.h"
 
 #include <algorithm>
 #include <iterator>
@@ -6,7 +6,7 @@
 #include "source/common/event/deferred_task.h"
 
 namespace Envoy {
-namespace Router {
+namespace Config {
 
 void OnDemandRequestQueue::add(const std::string& key, Callback callback, Requester requester,
                                std::optional<std::chrono::milliseconds> timeout) {
@@ -148,5 +148,5 @@ void OnDemandRequestQueue::pruneExpired() {
   prune_threshold_ = std::max(MinPruneThreshold, 2 * size_);
 }
 
-} // namespace Router
+} // namespace Config
 } // namespace Envoy

@@ -14,7 +14,7 @@
 #include "absl/container/flat_hash_map.h"
 
 namespace Envoy {
-namespace Router {
+namespace Config {
 
 /**
  * The requests that wait on the main thread for an on-demand route discovery (a virtual host over
@@ -106,5 +106,5 @@ private:
   size_t prune_threshold_{MinPruneThreshold};
 };
 
-} // namespace Router
+} // namespace Config
 } // namespace Envoy

@@ -17,9 +17,9 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/config/config_provider_impl.h"
+#include "source/common/config/on_demand_request_queue.h"
 #include "source/common/config/resource_type_helper.h"
 #include "source/common/init/manager_impl.h"
-#include "source/common/router/on_demand_request_queue.h"
 #include "source/common/router/rds_impl.h"
 #include "source/common/router/scoped_config_impl.h"
 
@@ -30,7 +30,7 @@ namespace Router {
 
 // Identifies the stream waiting for an on-demand scope update, so that a request that stopped
 // waiting (the stream ended, or gave up after its on-demand timeout) does not stay queued.
-using OnDemandRequester = OnDemandRequestQueue::Requester;
+using OnDemandRequester = Config::OnDemandRequestQueue::Requester;
 
 // Scoped routing configuration utilities.
 namespace ScopedRoutesConfigProviderUtil {
@@ -175,7 +175,7 @@ private:
     // the stream that asked for it is gone or gave up waiting, instead of staying queued until the
     // route configuration arrives, which may be never. Callbacks queued while another one is
     // waiting share its `timeout`, after which they run with a timed out result.
-    void addOnDemandUpdateCallback(OnDemandRequestQueue::Callback callback,
+    void addOnDemandUpdateCallback(Config::OnDemandRequestQueue::Callback callback,
                                    OnDemandRequester requester = std::nullopt,
                                    std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
@@ -213,7 +213,7 @@ private:
     Common::CallbackHandlePtr rds_update_callback_handle_;
     Common::CallbackHandlePtr rds_removal_callback_handle_;
     // The requests waiting for the scope's route configuration, under the scope's name.
-    OnDemandRequestQueue on_demand_requests_;
+    Config::OnDemandRequestQueue on_demand_requests_;
   };
 
   using RdsRouteConfigProviderHelperPtr = std::unique_ptr<RdsRouteConfigProviderHelper>;

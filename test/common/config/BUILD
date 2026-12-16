@@ -13,6 +13,17 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_test(
+    name = "on_demand_request_queue_test",
+    srcs = ["on_demand_request_queue_test.cc"],
+    deps = [
+        "//source/common/config:on_demand_request_queue_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/test_common:simulated_time_system_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_test(
     name = "ecds_subscription_registry_test",
     srcs = ["ecds_subscription_registry_test.cc"],
     deps = [
