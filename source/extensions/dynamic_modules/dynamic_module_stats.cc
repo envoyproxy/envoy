@@ -82,9 +82,9 @@ MemoryStatsReporter::~MemoryStatsReporter() {
 void MemoryStatsReporter::startIfNeeded(
     OptRef<Server::Configuration::ServerFactoryContext> context) {
   // The process sets its server context only on the main thread, so a load without a context on
-  // a worker, such as the Hickory DNS resolver's, starts nothing. A load before the server sets it
-  // starts nothing either, and the next load that has it starts the reporter, which then polls
-  // every module loaded earlier.
+  // a worker, such as the Hickory DNS resolver of a UDP DNS filter, starts nothing. A load before
+  // the server sets it starts nothing either, and the next load that has it starts the reporter,
+  // which then polls every module loaded earlier.
   Server::Configuration::ServerFactoryContext* server_context =
       context.has_value() ? &*context
                           : Server::Configuration::ServerFactoryContextInstance::getExisting();

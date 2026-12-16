@@ -883,9 +883,11 @@ unsafe extern "C" {
  module uses, which Envoy reports in the dynamic_modules.memory statistics.
 
  Optional. Returns false when the module does not track its memory. Envoy calls it only after
- envoy_dynamic_module_on_program_init succeeded, from any thread. Envoy calls it while it holds a
+ envoy_dynamic_module_on_program_init succeeded, on the thread that loads or releases the module
+ and on the main thread at each poll of the statistics. Envoy calls it while it holds a
  process-wide lock that loading and unloading any module waits on, so it must return promptly and
- must not call back into Envoy.
+ must not load or release a module. It can only call the callbacks that any thread can call,
+ such as the log callback.
 
  @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
  until this function returns.

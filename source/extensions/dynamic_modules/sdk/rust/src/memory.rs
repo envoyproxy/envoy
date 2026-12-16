@@ -566,8 +566,8 @@ impl<A: GlobalAlloc + Sync + 'static> ResourceMonitor for MemoryResourceMonitor<
 pub struct MemoryUsage {
   /// The bytes that the module has reserved for its allocations, which its memory limit caps. This
   /// can exceed its live allocations by the memory that its allocator holds in reserve, such as
-  /// the idle credit in the thread slots of a [`TrackingAllocator`], up to two batches of 64 KiB
-  /// per slot without a limit, which a slot keeps after its thread exits. A module without a
+  /// the idle credit of a [`TrackingAllocator`], up to two batches of 64 KiB in each of its 256
+  /// thread slots without a limit, which a slot keeps after its thread exits. A module without a
   /// memory limit, or one that does not reserve memory for its allocations, reports its best count
   /// of the heap bytes that it holds.
   pub reserved_bytes: u64,
@@ -579,9 +579,10 @@ pub struct MemoryUsage {
 ///
 /// Envoy calls [`MemoryUsageSource::memory_usage`] through the
 /// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of
-/// the module succeeded, from any thread. It calls it while it holds a process-wide lock that
-/// loading and unloading any module waits on, so it must return promptly and must not call back
-/// into Envoy.
+/// the module succeeded, on the thread that loads or releases the module and on the main thread
+/// at each poll of the statistics. It calls it while it holds a process-wide lock that loading and
+/// unloading any module waits on, so it must return promptly and must not load or release a
+/// module.
 pub trait MemoryUsageSource: Sync {
   /// Returns the memory of the module, or `None` when it has none to report, so that Envoy reports
   /// nothing for the module.
@@ -589,11 +590,12 @@ pub trait MemoryUsageSource: Sync {
 }
 
 impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
-  /// Returns the bytes that the allocator checks against its limit, which include the credit that
-  /// its threads hold beyond [`TrackingAllocator::allocated_bytes`] and reach the limit when the
-  /// allocator starts to refuse allocations, and the allocations that a limit refused. Returns
-  /// `None` until the allocator has counted an allocation, so that a module whose global allocator
-  /// is another one reports nothing.
+  /// Returns the bytes that the allocator checks against its limit, which include the credit idle
+  /// in its thread slots beyond [`TrackingAllocator::allocated_bytes`], and the allocations that a
+  /// limit refused. A limit refuses an allocation that does not fit under it, so the bytes can stay
+  /// below the limit by less than the refused allocation. Returns `None` until the allocator has
+  /// counted an allocation, so that a module whose global allocator is another one reports
+  /// nothing.
   fn memory_usage(&self) -> Option<MemoryUsage> {
     if !self.counting.load(Ordering::Relaxed) {
       return None;
@@ -919,8 +921,10 @@ mod tests {
     let allocator = TrackingAllocator::new(System);
     unsafe {
       let memory = allocator.alloc(layout(64));
-      // Without a limit, only an allocation larger than any limit is refused.
-      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES + 1)).is_null());
+      // Without a limit, only an allocation larger than any limit is refused. The bytes reserved
+      // above leave less room than this request, so it is refused before it reaches the inner
+      // allocator.
+      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES)).is_null());
       assert!(!allocator.limit_reached.load(Ordering::Relaxed));
       allocator.dealloc(memory, layout(64));
     }
@@ -1240,8 +1244,12 @@ mod tests {
     let refused = || allocator.refused_allocations.0.load(Ordering::Relaxed);
     unsafe {
       // Without a limit, only an allocation larger than any limit is refused, which is not counted.
-      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES + 1)).is_null());
+      // The bytes reserved first leave less room than this request, so it is refused before it
+      // reaches the inner allocator.
+      let memory = allocator.alloc(layout(64));
+      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES)).is_null());
       assert_eq!(refused(), 0);
+      allocator.dealloc(memory, layout(64));
       assert!(allocator.set_limit(limit(1 << 20)));
       let half = allocator.alloc(layout(512 << 10));
       assert!(!half.is_null());
@@ -1294,7 +1302,8 @@ mod tests {
       assert!(OTHER_ALLOCATOR.alloc(layout(8192)).is_null());
       assert!(OTHER_ALLOCATOR.alloc(layout(8192)).is_null());
       assert!(envoy_dynamic_module_on_program_get_memory_usage(&mut usage));
-      // The reported bytes reach the limit when the allocator starts to refuse allocations.
+      // The allocations filled the limit before the allocator refused one, so the reported bytes
+      // are the limit.
       assert_eq!(
         usage,
         abi::envoy_dynamic_module_type_memory_usage {

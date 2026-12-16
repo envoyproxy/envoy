@@ -5,6 +5,4 @@ reports them for every loaded module, whichever extension loads it, in the
 ``dynamic_modules.memory.reserved_bytes`` gauge and the ``dynamic_modules.memory.refused_allocations``
 counter, tagged with ``module_name``, which is the configured ``name`` of the module or else its file
 name, and refreshed at the bootstrap ``stats_flush_interval``. In the Rust SDK, a module passes any
-``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``. The
-dynamic modules TLS certificate validator now rejects a remote module source before loading, so it
-no longer loads a cached remote module, which its configuration never supported.
+``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``.
