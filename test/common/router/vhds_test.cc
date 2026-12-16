@@ -932,11 +932,12 @@ TEST_F(VhdsTest, WithoutOnDemandConfigStartsWithNoInitialResources) {
       {});
 }
 
-TEST_F(VhdsTest, EmptyOnDemandConfigStartsWithNoInitialResources) {
+TEST_F(VhdsTest, EmptyOnDemandConfigIsRejectedByValidation) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
       default_vhds_config_ + "  on_demand_config: {initial_resources: []}\n");
   ASSERT_TRUE(route_config.vhds().has_on_demand_config());
-  expectSubscriptionStartsWith(route_config, {});
+  EXPECT_THROW_WITH_REGEX(TestUtility::validate(route_config), EnvoyException,
+                          "InitialResources.*value must contain at least 1 item");
 }
 
 TEST_F(VhdsTest, OnDemandConfigInitialResourcesAreSubscribedOnStart) {

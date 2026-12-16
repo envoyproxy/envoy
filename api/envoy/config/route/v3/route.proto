@@ -207,10 +207,10 @@ message Vhds {
     // sent verbatim in the initial ``DeltaDiscoveryRequest.resource_names_subscribe`` field
     // (for example, ``<route_config_name>/<domain>``).
     //
-    // If empty or unset, VHDS starts with an empty resource list (legacy wildcard
-    // subscription), preserving existing behavior.
+    // Must contain at least one resource name when ``on_demand_config`` is set explicitly, to
+    // avoid falling back to legacy empty-list wildcard semantics.
     repeated string initial_resources = 1
-        [(validate.rules).repeated = {items {string {min_len: 1}}}];
+        [(validate.rules).repeated = {min_items: 1 items {string {min_len: 1}}}];
   }
 
   // Configuration source specifier for VHDS.
