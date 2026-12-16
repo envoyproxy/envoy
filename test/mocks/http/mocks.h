@@ -232,7 +232,8 @@ public:
 
   MOCK_METHOD(OptRef<const Router::Route>, route, (const Router::RouteCallback&));
   MOCK_METHOD(Router::RouteConstSharedPtr, routeSharedPtr, (const Router::RouteCallback&));
-  MOCK_METHOD(Router::RouteConstSharedPtr, probeRoute, (const RequestHeaderMap&));
+  MOCK_METHOD(Router::RouteConstSharedPtr, probeRoute, (const RequestHeaderMap&),
+              (const, override));
   MOCK_METHOD(void, setRoute, (Router::RouteConstSharedPtr));
   MOCK_METHOD(void, requestRouteConfigUpdate, (Http::RouteConfigUpdatedCallbackSharedPtr));
   MOCK_METHOD(void, clearRouteCache, ());
