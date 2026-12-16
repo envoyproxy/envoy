@@ -142,11 +142,9 @@ through the optional ``envoy_dynamic_module_on_program_get_memory_usage`` event 
 of the module's resource monitor event hooks. The pressure is the bytes that the module has reserved
 for its allocations divided by :ref:`max_heap_size_bytes
 <envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.MemoryUsage.max_heap_size_bytes>`,
-which defaults to the limit that the monitor itself requests with the :ref:`memory_limit_bytes
-<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` of its
-``dynamic_module_config``. Envoy rejects the configuration when it sets neither, or when the module
-does not export the event hook. A module built with the Rust SDK reports its memory once it passes
-its ``TrackingAllocator`` to ``memory::report_memory_usage``.
+which must be set and greater than 0. Envoy rejects the configuration when the module does not
+export the event hook. A module built with the Rust SDK reports its memory once it passes its
+``TrackingAllocator`` to ``memory::report_memory_usage``.
 
 Prefer this mode to the Rust SDK's ``MemoryResourceMonitor`` for a module built with any SDK that
 reports its memory, to keep resource monitor code out of the module, or to have load shed points
@@ -161,14 +159,15 @@ exports the hook from every module, and the hook reports nothing until the modul
 warning once, on the first refresh at which the module does not report, since the module either
 never registered its memory or has not allocated yet. A module that never reports never sheds load,
 since its pressure stays 0, while each refresh fails, which the ``failed_updates`` statistic of the
-resource counts and the overload manager logs at ``info`` level.
+resource counts and the overload manager logs at ``info`` level. A failed refresh also holds back
+the early flush of the other resources' updates, so they reach the workers up to one refresh
+interval later.
 
-The module enforces the strictest limit that the configurations Envoy keeps request, and the
-monitor's request lasts as long as the monitor, so the module's limit is never looser than that
-default. When a filter configuration of the same module requests a stricter limit, or the module
-kept a stricter limit that it refused to loosen or remove, the module refuses allocations before the
-pressure reaches 1, so request the same limit in every configuration of the module, or set
-``max_heap_size_bytes`` to the strictest one.
+The heap size is independent of the :ref:`memory_limit_bytes
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` that
+the configurations of the module request. The module enforces the strictest limit among them and
+refuses allocations once its reserved bytes reach it, so set ``max_heap_size_bytes`` at or below
+that limit for the pressure to reach 1 before the module refuses allocations.
 
 This monitor gives synchronous feedback, so a load shed point with a trigger on it reads the memory
 of the module each time it decides whether to shed load. When the module does not report its
@@ -189,10 +188,11 @@ For example, a module's HTTP filter can check a load shed point of its own befor
 that allocates, which it looks up with
 ``envoy_dynamic_module_callback_http_filter_config_get_load_shed_point``, or
 ``EnvoyHttpFilterConfig::get_load_shed_point`` in the Rust SDK. The following configuration
-requests a memory limit of 1 GiB for the module, sheds a growing share of that work from 75% of the
-limit and all of it from 90%, so that the module sheds work before its allocator refuses
-allocations. It sets ``do_not_close`` on the monitor for a module that must stay loaded, since the
-setting on a later load of the module has no effect.
+requests a memory limit of 1 GiB for the module, monitors its memory against a heap size of the same
+1 GiB, and sheds a growing share of that work from 75% of the limit and all of it from 90%, so that
+the module sheds work before its allocator refuses allocations. It sets ``do_not_close`` on the
+monitor for a module that must stay loaded, since the setting on a later load of the module has no
+effect.
 
 .. yamlinclude:: _include/overload-manager-dynamic-module-memory-usage.yaml
     :path: overload_manager

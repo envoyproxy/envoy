@@ -156,9 +156,10 @@ void DynamicModuleMemoryResourceMonitor::updateResourceUsage(
       ENVOY_LOG_TO_LOGGER(
           Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), warn,
           "The dynamic module of a memory resource monitor does not report its memory usage, so "
-          "the monitor reports no pressure and sheds no load until it does. Either the module "
-          "never registered a memory usage source, such as with memory::report_memory_usage in "
-          "the Rust SDK, or it has not allocated memory yet");
+          "the monitor keeps the pressure of its last successful refresh, or 0 before one, until "
+          "it does. Either the module never registered a memory usage source, such as with "
+          "memory::report_memory_usage in the Rust SDK, it has not allocated memory yet, or it "
+          "stopped reporting");
     }
     callbacks.onFailure(absl::InternalError("the module does not report its memory usage"));
     return;
@@ -171,6 +172,8 @@ absl::StatusOr<Server::ResourceMonitorPtr>
 newDynamicModuleMemoryResourceMonitor(Extensions::DynamicModules::DynamicModulePtr dynamic_module,
                                       uint64_t max_heap_size_bytes) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // The config validation of max_heap_size_bytes rejects 0, so the pressure is always finite.
+  ASSERT(max_heap_size_bytes > 0);
   // A Rust module exports the hook whether or not it reports, so this only rejects a module that
   // cannot report at all.
   if (!dynamic_module->hasMemoryUsageHook()) {

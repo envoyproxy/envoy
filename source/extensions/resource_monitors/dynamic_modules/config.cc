@@ -23,22 +23,12 @@ createMemoryResourceMonitor(const DynamicModuleResourceMonitorProto& config) {
     return absl::InvalidArgumentError(
         "resource_monitor_name and resource_monitor_config must not be set with memory_usage");
   }
-  uint64_t max_heap_size_bytes = 0;
-  if (config.memory_usage().has_max_heap_size_bytes()) {
-    max_heap_size_bytes = config.memory_usage().max_heap_size_bytes().value();
-  } else if (config.dynamic_module_config().has_memory_limit_bytes()) {
-    // The monitor holds the module and with it the request for this limit, so the limit that the
-    // module enforces is never looser.
-    max_heap_size_bytes = config.dynamic_module_config().memory_limit_bytes().value();
-  } else {
-    return absl::InvalidArgumentError("memory_usage requires max_heap_size_bytes or the "
-                                      "memory_limit_bytes of dynamic_module_config");
-  }
 
   auto load_result =
       Extensions::DynamicModules::newDynamicModuleByConfig(config.dynamic_module_config(), {});
   RETURN_IF_NOT_OK_REF(load_result.status());
-  return newDynamicModuleMemoryResourceMonitor(std::move(load_result->loaded), max_heap_size_bytes);
+  return newDynamicModuleMemoryResourceMonitor(std::move(load_result->loaded),
+                                               config.memory_usage().max_heap_size_bytes());
 }
 
 } // namespace

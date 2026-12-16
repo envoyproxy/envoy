@@ -23,6 +23,6 @@ With :ref:`memory_usage
 the resource monitor reports the memory of a module with no resource monitor code in the module,
 as the bytes that the module reports through ``envoy_dynamic_module_on_program_get_memory_usage``
 divided by :ref:`max_heap_size_bytes
-<envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.MemoryUsage.max_heap_size_bytes>`,
-which defaults to the ``memory_limit_bytes`` that the monitor itself requests. It gives synchronous
-feedback, and shares the loaded module with the filters that name the same module file.
+<envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.MemoryUsage.max_heap_size_bytes>`.
+It gives synchronous feedback, and shares the loaded module with the filters that name the same
+module file.

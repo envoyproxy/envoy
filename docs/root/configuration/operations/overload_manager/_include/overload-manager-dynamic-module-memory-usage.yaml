@@ -7,7 +7,8 @@ overload_manager:
         name: "my_module"
         do_not_close: true
         memory_limit_bytes: 1073741824
-      memory_usage: {}
+      memory_usage:
+        max_heap_size_bytes: 1073741824
   loadshed_points:
   - name: "my_module.start_work"
     triggers:
