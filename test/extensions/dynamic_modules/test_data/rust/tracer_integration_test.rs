@@ -1,9 +1,19 @@
 //! Integration test module for tracer dynamic modules.
 //!
-//! Registers a tracer, selecting the implementation by `tracer_name`. Metrics are defined once at
+//! Registers a tracer, selecting the implementation by `name`. Metrics are defined once at
 //! config-creation time, and every span lifecycle hook maintains per-span state: baggage
-//! round-trips through an in-memory map, trace/span ids are generated per span, and context
-//! injection writes back into the Envoy-side span.
+//! round-trips through an in-memory map, span ids are generated per span, and context injection
+//! writes back into the Envoy-side span.
+//!
+//! Pinned test values:
+//! - Trace/span ids are `"trace-{id}"`/`"span-{id}"`, where `id` comes from one counter per
+//!   tracer config. A child shares its parent's trace id.
+//! - `"null_span"` as `operation_name`/`name` makes `start_span`/`spawn_child` return `None`.
+//! - Baggage keys equal the hook's parameter name (e.g. `operation` from `set_operation`), except
+//!   `set_tag`/`set_baggage`, which use the caller's key directly.
+//! - `reason` matches `Tracing::Reason`'s enumerator spellings.
+//! - Context keys: `"x-test-header"` (read by `start_span`), `"x-test-trace-id"` (written by
+//!   `inject_context`).
 
 use envoy_proxy_dynamic_modules_rust_sdk::tracer::*;
 use envoy_proxy_dynamic_modules_rust_sdk::*;
