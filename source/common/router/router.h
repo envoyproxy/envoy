@@ -731,6 +731,9 @@ private:
   // True if cross-cluster retry is enabled: refreshClusterOnRetry is set in the effective retry
   // policy and there is no hedge policy (hedging is incompatible with cross-cluster retry).
   bool cross_cluster_retry_ : 1 = false;
+  // True if the effective retry policy opts out of router-managed request body buffering and
+  // replay on retries (for example, because an upstream filter handles buffering and replay).
+  bool disable_retry_body_buffering_ : 1 = false;
   // Indicate that ORCA report is received to process it only once in either response headers or
   // trailers.
   bool orca_load_report_received_ : 1 = false;
