@@ -116,13 +116,14 @@ message DnsCluster {
 
   // If set, an endpoint keeps its hosts through DNS resolutions that complete with no addresses,
   // such as an NXDOMAIN or a NODATA answer from c-ares, until this much time has passed since the
-  // first of them. The first such resolution after that removes the hosts by the usual host
-  // removal rules, and a resolution that returns addresses ends the hold. A failed resolution
-  // keeps the hosts whether or not this is set. This applies to strict and logical DNS alike.
-  // Logical DNS keeps its host through such resolutions when this is unset, so for logical DNS it
-  // bounds that and counts each such resolution as a success rather than a failure. It takes
-  // effect only when ``envoy.reloadable_features.enable_new_dns_implementation`` is true, and
-  // must be at least 1ms. See
+  // first of them. The first such resolution after that removes the hosts, by the host removal
+  // rules for strict DNS and at once for logical DNS, and a resolution that returns addresses ends
+  // the hold. A failed resolution keeps the hosts whether or not this is set. This applies to
+  // strict and logical DNS alike. Logical DNS keeps its host through such resolutions when this is
+  // unset, so for logical DNS it bounds that and counts each such resolution as a success rather
+  // than a failure. It takes effect only when
+  // ``envoy.reloadable_features.enable_new_dns_implementation`` is true, and must be at least 1ms.
+  // See
   // :ref:`DNS answers with no addresses <arch_overview_service_discovery_dns_empty_response_hold>`.
   google.protobuf.Duration empty_response_hold_time = 12
       [(validate.rules).duration = {gte {nanos: 1000000}}];

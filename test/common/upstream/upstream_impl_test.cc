@@ -8856,7 +8856,13 @@ TEST_P(DnsEmptyResponseHoldTest, HoldExpiryFollowsHostRemovalRules) {
     host->healthFlagClear(Host::HealthFlag::PENDING_ACTIVE_HC);
   }
 
+  // Within the hold nothing is marked for removal or published.
+  const size_t updates_before_hold = member_updates_;
   respond({});
+  EXPECT_EQ(updates_before_hold, member_updates_);
+  for (const HostSharedPtr& host : hosts()) {
+    EXPECT_FALSE(host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
+  }
   simTime().advanceTimeWait(std::chrono::seconds(30));
   respond({});
   if (logical()) {
