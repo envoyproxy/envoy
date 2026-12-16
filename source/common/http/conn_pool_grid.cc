@@ -184,8 +184,8 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
 
   // If this point is reached, all pools have been tried. Pass the pool failure up to the
   // original caller, if the caller hasn't already been notified. A pending timeout does not show
-  // that the host failed, so another attempt's connect failure is the one reported, whichever
-  // order the attempts ended in.
+  // that the host failed, so when this last attempt timed out in the queue, the latest connect
+  // failure of another attempt is the one reported.
   if (reason == ConnectionPool::PoolFailureReason::PendingTimeout &&
       last_connect_failure_.has_value()) {
     const std::string details =
