@@ -67,8 +67,10 @@ Logical DNS uses a similar asynchronous resolution mechanism to strict DNS. Howe
 strictly taking the results of the DNS query and assuming that they comprise the entire upstream
 cluster, a logical DNS cluster only uses the first IP address returned *when a new connection needs
 to be initiated*. Thus, a single logical connection pool may contain physical connections to a
-variety of different upstream hosts. Connections are never drained,
-including on a DNS resolution that completes with no addresses, unless the DNS cluster extension's
+variety of different upstream hosts. Connections are not drained when the resolved addresses
+change, unless the DNS cluster extension's
+:ref:`skip_draining_on_resolution <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.skip_draining_on_resolution>`
+is false, and are not drained on a DNS resolution that completes with no addresses, unless its
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
 is set, in which case the first such resolution after the hold removes the host and drains its
 connections.

@@ -108,7 +108,7 @@ message DnsCluster {
   // frequently, e.g. for load balancing. If false, the logical host is replaced by a new host
   // whenever the resolved addresses change, which drains the connection pools of the old host,
   // so that connections to addresses that are no longer resolved are drained as well. Either way,
-  // once a set
+  // once a configured
   // :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
   // has passed, a resolution with no addresses removes the host.
   // Defaults to true.
