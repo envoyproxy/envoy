@@ -826,10 +826,10 @@ TEST(TranscodingEngineTest, RegisterPackKeepsSchemasAlreadySetOnThePack) {
   // No schemas are passed as arguments, so the pack's own `dialect_schema` must survive.
   ASSERT_THAT(engine.registerPack(std::move(pack)), IsOk());
 
-  // `model` is `.required()` in Anthropic's schema. If the pack's schema had been cleared, this
-  // payload would transcode without complaint.
+  // `max_tokens` is `.required()` in Anthropic's schema. If the pack's schema had been cleared,
+  // this payload would transcode without complaint.
   nlohmann::json payload = nlohmann::json::parse(R"({
-    "max_tokens": 10,
+    "model": "claude-sonnet-4-20250514",
     "messages": [{"role": "user", "content": "Hi"}]
   })");
 

@@ -36,6 +36,9 @@ public:
   // SwitchViaFilterManager message is processed by a downstream Read filter and signals
   // to the filter manager to convey the signal to the terminal filter.
   static constexpr absl::string_view SwitchViaFilterManager = "switchViaFM";
+  // WriteThenSwitchAtTerminal is written to the upstream in clear-text by the terminal filter,
+  // which then switches the upstream to secure mode in the same callback.
+  static constexpr absl::string_view WriteThenSwitchAtTerminal = "writeThenSwitch";
 
   ~StartTlsSwitchFilter() override {
     if (upstream_connection_) {
@@ -44,6 +47,7 @@ public:
   }
 
   void onCommand(Buffer::Instance& data);
+  void writeThenSwitch(Buffer::Instance& data);
 
   // Network::ReadFilter
   Network::FilterStatus onData(Buffer::Instance& data, bool end_stream) override;
@@ -146,6 +150,11 @@ Network::FilterStatus StartTlsSwitchFilter::onData(Buffer::Instance& data, bool 
     return Network::FilterStatus::StopIteration;
   }
 
+  if (data.toString() == WriteThenSwitchAtTerminal) {
+    writeThenSwitch(data);
+    return Network::FilterStatus::Continue;
+  }
+
   onCommand(data);
   upstream_connection_->write(data, end_stream);
   return Network::FilterStatus::Continue;
@@ -162,6 +171,12 @@ void StartTlsSwitchFilter::onCommand(Buffer::Instance& buf) {
     // Start the upstream secure transport immediately since we clearly have all the bytes
     ASSERT_TRUE(upstream_connection_->startSecureTransport());
   }
+}
+
+void StartTlsSwitchFilter::writeThenSwitch(Buffer::Instance& buf) {
+  // The connection has only buffered the write when the switch is requested.
+  upstream_connection_->write(buf, false);
+  ASSERT_TRUE(upstream_connection_->startSecureTransport());
 }
 
 // Config factory for StartTlsSwitchFilter terminal filter.
@@ -195,13 +210,10 @@ private:
   Network::ConnectionCallbacks* upstream_callbacks_;
 };
 
-using StartTlsTestParamsType = std::pair<Network::Address::IpVersion, absl::string_view>;
-// Fixture class for integration tests.
-class StartTlsIntegrationTest : public testing::TestWithParam<StartTlsTestParamsType>,
-                                public BaseIntegrationTest {
+class StartTlsIntegrationTestBase : public BaseIntegrationTest {
 public:
-  StartTlsIntegrationTest()
-      : BaseIntegrationTest(GetParam().first, ConfigHelper::baseConfig()),
+  explicit StartTlsIntegrationTestBase(Network::Address::IpVersion ip_version)
+      : BaseIntegrationTest(ip_version, ConfigHelper::baseConfig()),
         stream_info_(timeSystem(), nullptr, StreamInfo::FilterState::LifeSpan::Connection) {}
   void initialize() override;
 
@@ -219,7 +231,7 @@ public:
   StreamInfo::StreamInfoImpl stream_info_;
 };
 
-void StartTlsIntegrationTest::initialize() {
+void StartTlsIntegrationTestBase::initialize() {
   config_helper_.renameListener("starttls_test");
 
   // Modifications to ConfigHelper::baseConfig.
@@ -282,6 +294,14 @@ void StartTlsIntegrationTest::initialize() {
 
   BaseIntegrationTest::initialize();
 }
+
+using StartTlsTestParamsType = std::pair<Network::Address::IpVersion, absl::string_view>;
+
+class StartTlsIntegrationTest : public testing::TestWithParam<StartTlsTestParamsType>,
+                                public StartTlsIntegrationTestBase {
+public:
+  StartTlsIntegrationTest() : StartTlsIntegrationTestBase(GetParam().first) {}
+};
 
 // Test creates a client connection to Envoy and passes some date to fake_upstream.
 // After that fake_upstream is converted to use TLS transport socket.
@@ -346,6 +366,45 @@ TEST_P(StartTlsIntegrationTest, SwitchToTlsFromClient) {
   test_server_.reset();
 }
 
+class StartTlsClearTextIntegrationTest : public testing::TestWithParam<Network::Address::IpVersion>,
+                                         public StartTlsIntegrationTestBase {
+public:
+  StartTlsClearTextIntegrationTest() : StartTlsIntegrationTestBase(GetParam()) {}
+};
+
+// A filter writes the last clear-text message of a protocol to the upstream and switches the
+// upstream to secure mode in the same callback, before the connection has written the message.
+// The message must still reach fake_upstream in clear-text, ahead of the TLS handshake.
+TEST_P(StartTlsClearTextIntegrationTest, ClearTextWrittenBeforeSwitchIsNotEncrypted) {
+  initialize();
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("starttls_test"));
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  // A clear-text round trip first, so the upstream connection has finished connecting. A
+  // connection that is still connecting refuses to switch with bytes buffered.
+  ASSERT_TRUE(tcp_client->write("hello"));
+  ASSERT_TRUE(fake_upstream_connection->waitForData(5));
+  fake_upstream_connection->clearData();
+
+  // fake_upstream keeps reading clear-text, so it sees the bytes exactly as Envoy wrote them: the
+  // message, then the ClientHello that starts the TLS handshake.
+  const std::string message(StartTlsSwitchFilter::WriteThenSwitchAtTerminal);
+  ASSERT_TRUE(tcp_client->write(message));
+  std::string received;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(
+      [&message](const std::string& data) { return data.length() > message.length(); }, &received));
+  EXPECT_EQ(message, received.substr(0, message.length()));
+  // The first byte after the message is the content type of a TLS handshake record.
+  EXPECT_EQ(0x16, received[message.length()]);
+
+  // Cleanup.
+  tcp_client->close();
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+  test_server_.reset();
+}
+
 // Create matrix of parameters for parameterized test.
 std::vector<StartTlsTestParamsType> generateTestParams() {
   std::vector<absl::string_view> switch_messages = {
@@ -364,5 +423,7 @@ std::vector<StartTlsTestParamsType> generateTestParams() {
 
 INSTANTIATE_TEST_SUITE_P(StartTlsIntegrationTestSuite, StartTlsIntegrationTest,
                          testing::ValuesIn(generateTestParams()));
+INSTANTIATE_TEST_SUITE_P(IpVersions, StartTlsClearTextIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()));
 
 } // namespace Envoy

@@ -1,6 +1,7 @@
 #include "source/extensions/config_subscription/grpc/xds_mux/grpc_mux_impl.h"
 
 #include <memory>
+#include <type_traits>
 
 #include "envoy/common/exception.h"
 #include "envoy/config/endpoint/v3/endpoint.pb.h"
@@ -8,6 +9,7 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/common/backoff_strategy.h"
+#include "source/common/common/macros.h"
 #include "source/common/config/dependent_type_urls.h"
 #include "source/common/config/resource_name.h"
 #include "source/common/config/utility.h"
@@ -15,6 +17,7 @@
 #include "source/common/config/xds_resource.h"
 #include "source/common/memory/utils.h"
 #include "source/common/protobuf/protobuf.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/singleton/threadsafe_singleton.h"
 #include "source/extensions/config_subscription/grpc/eds_resources_cache_impl.h"
 #include "source/extensions/config_subscription/grpc/grpc_mux_context.h"
@@ -42,6 +45,10 @@ private:
   absl::flat_hash_set<ShutdownableMux*> muxes_;
 };
 using AllMuxes = ThreadSafeSingleton<AllMuxesState>;
+
+const absl::flat_hash_set<std::string>& wildcardInterest() {
+  CONSTRUCT_ON_FIRST_USE(absl::flat_hash_set<std::string>, {std::string(Wildcard)});
+}
 } // namespace
 
 template <class S, class F, class RQ, class RS>
@@ -54,6 +61,8 @@ GrpcMuxImpl<S, F, RQ, RS>::GrpcMuxImpl(std::unique_ptr<F> subscription_state_fac
                                           std::move(grpc_mux_context.backoff_strategy_),
                                           grpc_mux_context.rate_limit_settings_)),
       subscription_state_factory_(std::move(subscription_state_factory)),
+      explicit_wildcard_interest_(
+          Runtime::runtimeFeatureEnabled("envoy.restart_features.xds_explicit_wildcard_interest")),
       skip_subsequent_node_(grpc_mux_context.skip_subsequent_node_),
       local_info_(grpc_mux_context.local_info_),
       dynamic_update_callback_handle_(
@@ -150,12 +159,13 @@ Config::GrpcMuxWatchPtr GrpcMuxImpl<S, F, RQ, RS>::addWatch(
     // We don't yet have a subscription for type_url! Make one!
     watch_map = watch_maps_
                     .emplace(type_url, std::make_unique<WatchMap>(
-                                           type_url, config_validators_.get(), resources_cache))
+                                           type_url, config_validators_.get(), resources_cache,
+                                           dispatcher_, std::is_same_v<S, DeltaSubscriptionState>))
                     .first;
     subscriptions_.emplace(type_url, subscription_state_factory_->makeSubscriptionState(
                                          type_url, *watch_maps_[type_url], resource_decoder,
-                                         xds_config_tracker_, xds_resources_delegate_,
-                                         target_xds_authority_));
+                                         explicit_wildcard_interest_, xds_config_tracker_,
+                                         xds_resources_delegate_, target_xds_authority_));
     subscription_ordering_.emplace_back(type_url);
   }
 
@@ -199,24 +209,28 @@ template <class S, class F, class RQ, class RS>
 void GrpcMuxImpl<S, F, RQ, RS>::updateWatch(const std::string& type_url, Watch* watch,
                                             const absl::flat_hash_set<std::string>& resources,
                                             const SubscriptionOptions& options) {
+  // An empty set of names asks for every resource of the type. It is tracked as an explicit
+  // wildcard, so that the watch map and the subscription state count it like any other name instead
+  // of inferring it from an empty interest. The subscription state still sends a lone wildcard in
+  // the legacy form (no names) where that is equivalent.
+  if (resources.empty() && explicit_wildcard_interest_) {
+    setWatchInterest(type_url, watch, wildcardInterest());
+    return;
+  }
+  setWatchInterest(type_url, watch, effectiveResources(resources, options));
+}
+
+template <class S, class F, class RQ, class RS>
+void GrpcMuxImpl<S, F, RQ, RS>::setWatchInterest(
+    const std::string& type_url, Watch* watch,
+    const absl::flat_hash_set<std::string>& effective_resources) {
   ENVOY_LOG(debug, "GrpcMuxImpl::updateWatch for {}", type_url);
   ASSERT(watch != nullptr);
   auto& sub = subscriptionStateFor(type_url);
   WatchMap& watch_map = watchMapFor(type_url);
 
-  const absl::flat_hash_set<std::string> effective_resources =
-      effectiveResources(resources, options);
-
   auto added_removed = watch_map.updateWatchInterest(watch, effective_resources);
-  if (xds_config_tracker_.has_value() && !added_removed.removed_.empty()) {
-    ENVOY_LOG(debug,
-              "GrpcMuxImpl::updateWatch calling onResourceUnsubscribed for "
-              "{} resources",
-              added_removed.removed_.size());
-    for (absl::string_view resource : added_removed.removed_) {
-      xds_config_tracker_->onResourceUnsubscribed(type_url, resource);
-    }
-  }
+  notifyResourcesUnsubscribed(type_url, added_removed.removed_);
   sub.updateSubscriptionInterest(added_removed.added_, added_removed.removed_);
 
   // Tell the server about our change in interest, if any.
@@ -238,18 +252,27 @@ void GrpcMuxImpl<S, F, RQ, RS>::updateWatch(
   auto added_removed = watchMapFor(type_url).updateWatchInterest(
       watch, effectiveResources(resources_to_add, options),
       effectiveResources(resources_to_remove, options));
-  if (xds_config_tracker_.has_value() && !added_removed.removed_.empty()) {
-    ENVOY_LOG(debug,
-              "GrpcMuxImpl::updateWatch calling onResourceUnsubscribed for "
-              "{} resources",
-              added_removed.removed_.size());
-    for (absl::string_view resource : added_removed.removed_) {
-      xds_config_tracker_->onResourceUnsubscribed(type_url, resource);
-    }
-  }
+  notifyResourcesUnsubscribed(type_url, added_removed.removed_);
   sub.updateSubscriptionInterest(added_removed.added_, added_removed.removed_);
   if (sub.subscriptionUpdatePending()) {
     trySendDiscoveryRequests();
+  }
+}
+
+template <class S, class F, class RQ, class RS>
+void GrpcMuxImpl<S, F, RQ, RS>::notifyResourcesUnsubscribed(
+    const std::string& type_url, const absl::flat_hash_set<std::string>& removed) {
+  if (!xds_config_tracker_.has_value() || removed.empty() || !xds_config_tracker_->enabled()) {
+    return;
+  }
+  ENVOY_LOG(debug, "GrpcMuxImpl::updateWatch calling onResourceUnsubscribed for {} resources",
+            removed.size());
+  for (absl::string_view resource : removed) {
+    // The wildcard is not a resource; the tracker is only told about named resources.
+    if (resource == Wildcard) {
+      continue;
+    }
+    xds_config_tracker_->onResourceUnsubscribed(type_url, resource);
   }
 }
 
@@ -263,8 +286,13 @@ void GrpcMuxImpl<S, F, RQ, RS>::accept(const std::string& type_url, Watch* watch
 
 template <class S, class F, class RQ, class RS>
 void GrpcMuxImpl<S, F, RQ, RS>::removeWatch(const std::string& type_url, Watch* watch) {
-  updateWatch(type_url, watch, {}, {});
-  watchMapFor(type_url).removeWatch(watch);
+  // Drops every name of the watch, including the wildcard, unlike updateWatch() with no names.
+  setWatchInterest(type_url, watch, {});
+  WatchMap& watch_map = watchMapFor(type_url);
+  watch_map.removeWatch(watch);
+  if (!watch_map.hasWatches()) {
+    subscriptionStateFor(type_url).onAllWatchesRemoved();
+  }
 }
 
 template <class S, class F, class RQ, class RS>
@@ -362,12 +390,18 @@ void GrpcMuxImpl<S, F, RQ, RS>::genericHandleResponse(const std::string& type_ur
     }
   }
 
+  // Watch callbacks may add a type, which invalidates `sub`; the state itself stays put.
+  S& sub_state = *sub->second;
   UpdateAck ack = [&]() {
     ScopedResume resume_dependent_type_urls = pause(Config::dependentTypeUrls(type_url));
-    return sub->second->handleResponse(response_proto);
+    return sub_state.handleResponse(response_proto);
   }();
 
   pausable_ack_queue_.push(std::move(ack));
+  if (!watchMapFor(type_url).hasWatches()) {
+    // The last watch may have gone during this update, or before the response arrived.
+    sub_state.onAllWatchesRemoved();
+  }
   trySendDiscoveryRequests();
   Memory::Utils::tryShrinkHeap();
 }
@@ -533,7 +567,9 @@ GrpcMuxDelta::GrpcMuxDelta(GrpcMuxContext& grpc_mux_context)
                   grpc_mux_context) {}
 
 GrpcMuxSotw::GrpcMuxSotw(GrpcMuxContext& grpc_mux_context)
-    : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(grpc_mux_context.dispatcher_),
+    : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(
+                      grpc_mux_context.dispatcher_, grpc_mux_context.scope_,
+                      grpc_mux_context.reuse_unchanged_resources_),
                   grpc_mux_context) {}
 
 Config::GrpcMuxWatchPtr NullGrpcMuxImpl::addWatch(const std::string&,
@@ -642,7 +678,8 @@ public:
         /*target_xds_authority_=*/"",
         /*eds_resources_cache_=*/std::make_unique<EdsResourcesCacheImpl>(dispatcher),
         /*skip_subsequent_node_=*/ads_config.set_node_on_first_message_only(),
-        /*load_stats_reporter_factory_=*/load_stats_reporter_factory};
+        /*load_stats_reporter_factory_=*/load_stats_reporter_factory,
+        /*reuse_unchanged_resources_=*/ads_config.reuse_unchanged_resources()};
     return std::make_shared<GrpcMuxSotw>(grpc_mux_context);
   }
 };

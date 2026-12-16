@@ -11,6 +11,7 @@
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/deterministic_hash.h"
+#include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/http/cache/cache_custom_headers.h"
 #include "source/extensions/filters/http/cache/cache_headers_utils.h"
 
@@ -59,6 +60,8 @@ LookupRequest::LookupRequest(const Http::RequestHeaderMap& request_headers, Syst
 // flush.
 size_t stableHashKey(const Key& key) { return DeterministicProtoHash::hash(key); }
 
+SerializedKey serializeKey(const Key& key) { return MessageUtil::serializeDeterministically(key); }
+
 void LookupRequest::initializeRequestCacheControl(const Http::RequestHeaderMap& request_headers) {
   const absl::string_view cache_control =
       request_headers.getInlineValue(CacheCustomHeaders::requestCacheControl());
@@ -106,7 +109,7 @@ bool LookupRequest::requiresValidation(const Http::ResponseHeaderMap& response_h
     freshness_lifetime = expires_value - date_value;
   }
 
-  if (response_age > freshness_lifetime) {
+  if (response_age >= freshness_lifetime) {
     // Response is stale, requires validation if
     // the response does not allow being served stale,
     // or the request max-stale directive does not allow it.

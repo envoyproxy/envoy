@@ -66,14 +66,22 @@ Dynamic Forward Proxy cluster has two types of circuit breakers:
    Forward Proxy cluster. These limit connections, requests, retries, etc. to the upstream hosts and are configured
    like any other Envoy cluster.
 
-.. literalinclude:: _include/dns-cache-circuit-breaker.yaml
-    :language: yaml
+.. yamlinclude:: _include/dns-cache-circuit-breaker.yaml
+    :emphasize:
+       static_resources.listeners[name=listener_0]
+          filter_chains[0]
+          filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.http_filters[name=envoy.filters.http.dynamic_forward_proxy]
+          typed_config.dns_cache_config.dns_cache_circuit_breaker
+       static_resources.clusters[name=dynamic_forward_proxy_cluster]
+          circuit_breakers
+       static_resources.clusters[name=dynamic_forward_proxy_cluster]
+          cluster_type.typed_config.dns_cache_config.dns_cache_circuit_breaker
 
 The above example uses typed config :ref:`CaresDnsResolverConfig<envoy_v3_api_msg_extensions.network.dns_resolver.cares.v3.CaresDnsResolverConfig>`.
 To use :ref:`AppleDnsResolverConfig<envoy_v3_api_msg_extensions.network.dns_resolver.apple.v3.AppleDnsResolverConfig>` (iOS/macOS only), follow the below example:
 
-.. literalinclude:: _include/dns-cache-circuit-breaker-apple.yaml
-    :language: yaml
+.. yamlinclude:: _include/dns-cache-circuit-breaker-apple.yaml
 
 Dynamic Host Resolution via Filter State
 ----------------------------------------
@@ -112,21 +120,16 @@ Filter State Usage Example
 The filter state values can be set by other filters in the filter chain before the dynamic forward proxy
 filter processes the request. For example, using a Set Filter State HTTP filter:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.set_filter_state
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.set_filter_state.v3.Config
-      on_request_headers:
-      - object_key: "envoy.upstream.dynamic_host"
-        format_string:
-          text_format_source:
-            inline_string: "example.com"
-      - object_key: "envoy.upstream.dynamic_port"
-        format_string:
-          text_format_source:
-            inline_string: "443"
+.. yamlinclude:: _include/dynamic-forward-proxy-filter-state.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=envoy.filters.http.set_filter_state].typed_config.on_request_headers
+       [name=envoy.filters.http.dynamic_forward_proxy]
+          typed_config.allow_dynamic_host_from_filter_state
 
 Statistics
 ----------

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "envoy/buffer/buffer.h"
+#include "envoy/common/platform.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/event/dispatcher.h"
@@ -21,6 +22,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/thread_annotations.h"
+#include "source/common/common/utility.h"
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/utility.h"
@@ -52,6 +54,7 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_replace.h"
 #include "absl/time/time.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
 
 #ifdef ENVOY_ENABLE_QUIC
@@ -249,13 +252,6 @@ TEST_P(ProtocolIntegrationTest, UpstreamRequestsPerConnectionMetricHandshakeFail
 // configured network namespace fails at connection time (the namespace file cannot be opened),
 // the request fails gracefully with a 503 instead of crashing on a null connection.
 TEST_P(ProtocolIntegrationTest, UpstreamConnectionCreationFailure) {
-  if (upstreamProtocol() == Http::CodecType::HTTP3) {
-    // QUIC upstream connections are created through a different code path which does not support
-    // binding to a network namespace, so the connection-time failure exercised here does not
-    // apply.
-    return;
-  }
-
   // This test intentionally fails to create the upstream connection, so bypass the check that
   // the test used upstream connections.
   testing_upstream_intentionally_ = true;
@@ -867,7 +863,7 @@ Network::ClientConnectionPtr ProtocolIntegrationTest::makeDownstreamMtlsConnecti
     // initialize() created the QUIC client transport socket factory with the default client
     // certificate; replace it with one presenting the requested certificate.
     quic_transport_socket_factory_ = IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-        *api_, stats_store_, context_manager_, thread_local_,
+        *api_, clientTlsStatsStore(), context_manager_, thread_local_,
         Ssl::ClientSslTransportOptions(options)
             .setAlpn(true)
             .setSan(san_to_match_)
@@ -5616,11 +5612,19 @@ TEST_P(ProtocolIntegrationTest, HandleUpstreamSocketFail) {
 
   ASSERT_TRUE(response->waitForEndStream());
   if (upstreamProtocol() == Http::CodecType::HTTP3) {
+#ifdef WIN32
+    // QUICHE formats this error via the C runtime lookup for `WSAEBADF` ("Unknown error"),
+    // whereas Envoy::errorDetails uses Win32 FormatMessage.
+    const std::string expected_error_description = "Unknown_error";
+#else
+    const std::string expected_error_description =
+        StringUtil::replaceAllEmptySpace(errorDetails(SOCKET_ERROR_BADF));
+#endif
     EXPECT_THAT(
         waitForAccessLog(access_log_name_),
-        HasSubstr(
-            "upstream_reset_before_response_started{connection_termination|QUIC_"
-            "PACKET_WRITE_ERROR|FROM_SELF|Write_failed_with_error:_9_(Bad_file_descriptor)}"));
+        HasSubstr(fmt::format("upstream_reset_before_response_started{{connection_termination|QUIC_"
+                              "PACKET_WRITE_ERROR|FROM_SELF|Write_failed_with_error:_{}_({})}}",
+                              SOCKET_ERROR_BADF, expected_error_description)));
   } else {
     EXPECT_THAT(waitForAccessLog(access_log_name_),
                 HasSubstr("upstream_reset_before_response_started{connection_termination}"));

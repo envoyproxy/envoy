@@ -35,6 +35,11 @@
 // If issues are found that require a runtime feature to be disabled, it should be reported
 // ASAP by filing a bug on github. Overriding non-buggy code is strongly discouraged to avoid the
 // problem of the bugs being found after the old code path has been removed.
+
+// When enabled, which is the default, the ALTS transport socket's server-side handshakes talk to
+// the ALTS handshaker service through Envoy's async gRPC client, so a worker thread never waits for
+// the handshaker service. Disable to restore the previous blocking gRPC calls.
+RUNTIME_GUARD(envoy_reloadable_features_alts_async_handshaker);
 RUNTIME_GUARD(envoy_reloadable_features_async_host_selection);
 RUNTIME_GUARD(envoy_reloadable_features_cache_parsed_tls_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_cares_dual_resolution_preserve_failure);
@@ -43,6 +48,10 @@ RUNTIME_GUARD(envoy_reloadable_features_cares_dual_resolution_preserve_failure);
 // update.
 RUNTIME_GUARD(envoy_reloadable_features_cds_sotw_track_resources);
 RUNTIME_GUARD(envoy_reloadable_features_cel_message_serialize_text_format);
+// A TCP client connection whose pre-bind socket options or bind failed no longer connects to the
+// remote host before it closes, and a failed pre-bind socket option sets the failure reason.
+// Disable to connect anyway, from a source address the kernel picks.
+RUNTIME_GUARD(envoy_reloadable_features_client_connection_skip_connect_after_local_error);
 RUNTIME_GUARD(envoy_reloadable_features_coalesce_formatter_accept_empty_values);
 RUNTIME_GUARD(envoy_reloadable_features_coalesce_lb_rebuilds_on_batch_update);
 RUNTIME_GUARD(envoy_reloadable_features_composite_cluster_skip_clusters_without_hosts);
@@ -52,17 +61,28 @@ RUNTIME_GUARD(envoy_reloadable_features_conn_pool_grid_early_return_on_teardown)
 RUNTIME_GUARD(envoy_reloadable_features_connectivity_grid_prevent_double_h2_scheduled);
 RUNTIME_GUARD(envoy_reloadable_features_decouple_explicit_drain_pools_and_dns_refresh);
 RUNTIME_GUARD(envoy_reloadable_features_default_client_tls_max_version_is_1_3);
+RUNTIME_GUARD(envoy_reloadable_features_dfp_cluster_coalesce_host_updates);
 RUNTIME_GUARD(envoy_reloadable_features_direct_local_reply_flush_saved_response_metadata);
 RUNTIME_GUARD(envoy_reloadable_features_disallow_quic_client_udp_mmsg);
 RUNTIME_GUARD(envoy_reloadable_features_disallow_redirect_prefix_rewrite_with_path_match_policy);
+// When enabled, which is the default, a load of a dynamic module that is already loaded runs its
+// envoy_dynamic_module_on_program_init again if it failed before, for example on a module that
+// do_not_close keeps loaded. Disable to restore the previous behavior, in which such a load skips
+// the init function and uses the module without it.
+RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_rerun_failed_program_init);
 // When enabled, which is the default, dynamic modules are loaded with RTLD_NOW so that every
 // referenced symbol is resolved at load time instead of lazily on first use. A module that
 // references a symbol the main program does not provide then fails to load rather than crashing
 // later when the symbol is first reached. Disable to restore the previous RTLD_LAZY behavior.
 RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_rtld_now);
+// When enabled, which is the default, an HTTP dynamic module's append of no data to a buffered body
+// changes nothing, so it never turns a header-only request or response into one with an empty body.
+// Disable to restore the previous behavior, in which such an append created an empty buffered body.
+RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_skip_empty_buffered_append);
 // When enabled, the filter factory of an ECDS HTTP filter uses the stats prefix of its parent
 // (e.g. "http.<stat_prefix>.") rather than "extension_config_discovery.<type>.<name>.".
 RUNTIME_GUARD(envoy_reloadable_features_ecds_filter_use_parent_stats_prefix);
+RUNTIME_GUARD(envoy_reloadable_features_eds_reuse_unchanged_hosts);
 // When enabled, per-priority host updates that arrive during a main-thread batch host update are
 // posted to the worker threads as a single batched cross-thread update at the end of the batch,
 // instead of one post per priority. Combined with
@@ -81,6 +101,10 @@ RUNTIME_GUARD(envoy_reloadable_features_enable_send_rst_on_user_space_socket);
 // Ignore the automated "remove this flag" issue: never remove this before 2027/10. Confirm with
 // @yanjunxiang-google before removing.
 RUNTIME_GUARD(envoy_reloadable_features_ext_proc_fail_close_spurious_resp);
+RUNTIME_GUARD(envoy_reloadable_features_ext_proc_graceful_grpc_close);
+// Ignore the automated "remove this flag" issue: do not remove this before
+// envoy.reloadable_features.filter_manager_per_filter_buffer is removed, since it is
+// still used when that flag is disabled.
 RUNTIME_GUARD(envoy_reloadable_features_ext_proc_inject_data_with_state_update);
 RUNTIME_GUARD(envoy_reloadable_features_ext_proc_not_send_empty_data_with_false_eos);
 RUNTIME_GUARD(envoy_reloadable_features_ext_proc_report_client_creation_error);
@@ -99,8 +123,26 @@ RUNTIME_GUARD(envoy_reloadable_features_filter_manager_forward_added_data_on_con
 // every later filter, instead of dispatching them from the adding filter at the end of the data
 // pass.
 RUNTIME_GUARD(envoy_reloadable_features_filter_manager_forward_held_trailers);
+// When resuming filter chain iteration, compute end_stream from whether the end of the stream has
+// reached the resuming filter, instead of from the stream-level flag. When enabled,
+// envoy.reloadable_features.ext_proc_inject_data_with_state_update is ignored.
+// Also buffer the body data stopped at each filter in that filter's own buffer instead of the
+// buffer shared by the whole stream. decodingBuffer()/encodingBuffer() then only return the data
+// held by the calling filter.
+// Disabled by default because out-of-tree extensions may read the body buffered by other filters
+// through decodingBuffer()/encodingBuffer(), which no longer return it when this is enabled.
+// TODO(wbpcode): flip to true once those extensions have had time to adapt.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_filter_manager_per_filter_buffer);
 RUNTIME_GUARD(envoy_reloadable_features_fix_http3_early_data_timing);
+RUNTIME_GUARD(envoy_reloadable_features_flush_clear_text_before_secure_transport);
 RUNTIME_GUARD(envoy_reloadable_features_geoip_sanitize_geo_headers);
+// When enabled, a request is only treated as gRPC for the purpose of local replies if it uses the
+// POST method, as the gRPC over HTTP/2 protocol requires. A GET or HEAD request that carries a gRPC
+// content type then gets an ordinary HTTP local reply (e.g. 503) instead of a trailers-only 200.
+// The gRPC HTTP/1.1 reverse bridge applies the same rule and does not bridge such requests.
+// The value is latched when an HTTP connection manager is created.
+// See https://github.com/envoyproxy/envoy/issues/48070.
+RUNTIME_GUARD(envoy_reloadable_features_grpc_local_reply_requires_post);
 RUNTIME_GUARD(envoy_reloadable_features_grpc_side_stream_flow_control);
 RUNTIME_GUARD(envoy_reloadable_features_happy_eyeballs_sort_non_ip_addresses);
 RUNTIME_GUARD(envoy_reloadable_features_header_mutation_url_encode_query_params);
@@ -108,6 +150,8 @@ RUNTIME_GUARD(envoy_reloadable_features_health_check_after_cluster_warming);
 RUNTIME_GUARD(envoy_reloadable_features_hide_transport_failure_reason_in_response_body);
 RUNTIME_GUARD(envoy_reloadable_features_hot_restart_propagate_stat_tags);
 RUNTIME_GUARD(envoy_reloadable_features_http1_allow_query_method);
+RUNTIME_GUARD(envoy_reloadable_features_http1_skip_delayed_close_on_idle_drain);
+RUNTIME_GUARD(envoy_reloadable_features_http1_synthesize_websocket_key);
 RUNTIME_GUARD(envoy_reloadable_features_http2_discard_host_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_fix_goaway_loadshed_point);
 RUNTIME_GUARD(envoy_reloadable_features_http2_flood_protection_active_streams);
@@ -115,6 +159,7 @@ RUNTIME_GUARD(envoy_reloadable_features_http2_include_cookies_in_limits);
 RUNTIME_GUARD(envoy_reloadable_features_http2_mask_continuation_flags);
 RUNTIME_GUARD(envoy_reloadable_features_http2_oghttp2_cap_data_frame_payload);
 RUNTIME_GUARD(envoy_reloadable_features_http2_reject_frames_after_end_stream);
+RUNTIME_GUARD(envoy_reloadable_features_http2_reject_pseudo_header_after_regular_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_track_size_of_dropped_host_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_trailers_after_exhausted_window);
 RUNTIME_GUARD(envoy_reloadable_features_http3_fix_goaway_loadshed_point);
@@ -125,10 +170,15 @@ RUNTIME_GUARD(envoy_reloadable_features_http_preserve_rst_no_error);
 // Delay deprecation and decommission until UHV is enabled.
 RUNTIME_GUARD(envoy_reloadable_features_http_reject_path_with_fragment);
 RUNTIME_GUARD(envoy_reloadable_features_incremental_health_transition);
+// When an internal listener closes a connection, propagate its local close reason and upstream
+// transport failure reason to the client side connection and surface them through HTTP/1 and
+// HTTP/2 client codecs and the router on connection resets.
+RUNTIME_GUARD(envoy_reloadable_features_internal_listener_propagate_close_details);
 RUNTIME_GUARD(envoy_reloadable_features_ja4_alpn_hex_conversion_fix);
 RUNTIME_GUARD(envoy_reloadable_features_ja4_filter_grease_signature_algorithms);
 RUNTIME_GUARD(envoy_reloadable_features_json_formatter_omit_empty_values);
 RUNTIME_GUARD(envoy_reloadable_features_jwt_authn_add_verification_status_header);
+RUNTIME_GUARD(envoy_reloadable_features_jwt_authn_remove_query_param_in_place);
 RUNTIME_GUARD(envoy_reloadable_features_jwt_authn_sanitize_payload_headers_filter_wide);
 RUNTIME_GUARD(envoy_reloadable_features_jwt_authn_select_key_by_x5t);
 // A SotW LDS update removes only the listeners received through LDS, so it no longer removes the
@@ -138,11 +188,14 @@ RUNTIME_GUARD(envoy_reloadable_features_lds_sotw_track_resources);
 RUNTIME_GUARD(envoy_reloadable_features_limit_json_parser_nesting_depth);
 RUNTIME_GUARD(envoy_reloadable_features_listener_filter_reentrant_continue_guard);
 RUNTIME_GUARD(envoy_reloadable_features_listener_in_place_address_update);
+RUNTIME_GUARD(envoy_reloadable_features_listener_socket_reuse_compares_v6only);
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_local_cluster_preserve_one_request);
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_shadow_mode_no_short_circuit);
+RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_zero_cost_probe);
 RUNTIME_GUARD(envoy_reloadable_features_match_headers_individually);
 RUNTIME_GUARD(envoy_reloadable_features_metadata_formatter_only_truncate_string);
 RUNTIME_GUARD(envoy_reloadable_features_mobile_use_network_observer_registry);
+RUNTIME_GUARD(envoy_reloadable_features_network_ext_proc_enforce_processing_mode);
 // When enabled, a non-graceful admin drain (/drain_listeners without `graceful`) also starts a
 // drain sequence and notifies the connections of the covered listeners that a drain has begun,
 // instead of only stopping the listeners, and accepts `skip_exit` to drain without stopping them.
@@ -157,32 +210,51 @@ RUNTIME_GUARD(envoy_reloadable_features_oauth2_client_retries_respect_user_retry
 // false once their cookie TTL has elapsed and no legacy cookies remain in circulation.
 // TODO: flip the default to false and remove the flag once the migration window has elapsed.
 RUNTIME_GUARD(envoy_reloadable_features_oauth2_legacy_cbc_decrypt_compat);
+RUNTIME_GUARD(envoy_reloadable_features_oauth2_use_scheme_from_token_endpoint_uri);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_no_recreate_stream);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_require_route_match);
 RUNTIME_GUARD(envoy_reloadable_features_orca_accept_unpadded_base64);
 RUNTIME_GUARD(envoy_reloadable_features_orca_weight_manager_use_named_metrics_first);
+RUNTIME_GUARD(envoy_reloadable_features_p384_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_pqc_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_preserve_downstream_keepalive);
+RUNTIME_GUARD(envoy_reloadable_features_prometheus_stats_unsorted);
 RUNTIME_GUARD(envoy_reloadable_features_propagate_downstream_rst_to_upstream);
 RUNTIME_GUARD(envoy_reloadable_features_proxy_protocol_added_tlvs_format_string);
 RUNTIME_GUARD(envoy_reloadable_features_proxy_protocol_remove_too_long_tlvs);
+RUNTIME_GUARD(envoy_reloadable_features_quic_apply_tls_params);
 // TODO(panting): Default to true after ssl fix.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_quic_enable_reset_ssl_after_handshake);
 RUNTIME_GUARD(envoy_reloadable_features_quic_hot_restart_time_wait_before_forward);
 RUNTIME_GUARD(envoy_reloadable_features_quic_mtls_resumption_disabled_by_default);
 RUNTIME_GUARD(envoy_reloadable_features_quic_mtls_server_enabled);
+RUNTIME_GUARD(envoy_reloadable_features_quic_report_zero_stream_limit_before_handshake);
 // Ignore the automated "remove this flag" issue: we should keep this for 1 year. Confirm with
 // @danzh2010 or @RyanTheOptimist before removing.
 RUNTIME_GUARD(envoy_reloadable_features_quic_send_server_preferred_address_to_all_clients);
 RUNTIME_GUARD(envoy_reloadable_features_quic_support_additional_ecdsa_curves);
+RUNTIME_GUARD(envoy_reloadable_features_quic_tls_handshake_stats);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_auto_host_sni);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_client_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_reads_fixed_number_packets);
 RUNTIME_GUARD(envoy_reloadable_features_quic_validate_headers_only_content_length);
 RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
+// When enabled, RDS updates reuse the deterministic serialized RouteConfiguration bytes computed
+// during change detection instead of re-serializing, and skip deep-copying RouteConfiguration
+// unless VHDS virtual hosts must be merged. Disable to restore the previous copy and
+// re-serialization behavior.
+RUNTIME_GUARD(envoy_reloadable_features_rds_reuse_serialized_route_config);
 RUNTIME_GUARD(envoy_reloadable_features_re2_use_latin1_mode);
+// Reports ECONNABORTED as a connection reset. On TLS sockets this takes effect only while
+// ssl_socket_report_connection_reset is also true.
+RUNTIME_GUARD(envoy_reloadable_features_report_connection_aborted_as_reset);
 RUNTIME_GUARD(envoy_reloadable_features_report_load_for_non_zero_stats);
 RUNTIME_GUARD(envoy_reloadable_features_response_headers_to_remove_on_1xx);
+// On a cluster update, reuse the previous version's transport socket factory for each named
+// transport_socket_matches entry whose transport_socket config is unchanged. Disable to build a
+// new factory for every entry.
+RUNTIME_GUARD(envoy_reloadable_features_reuse_unchanged_transport_socket_factories);
+RUNTIME_GUARD(envoy_reloadable_features_router_refresh_transport_and_lb_on_retry);
 RUNTIME_GUARD(envoy_reloadable_features_sanitize_html_stats_names);
 RUNTIME_GUARD(envoy_reloadable_features_sanitize_upstream_stream_duration_header);
 RUNTIME_GUARD(envoy_reloadable_features_scope_upstream_tls_session_cache_by_sni);
@@ -191,6 +263,8 @@ RUNTIME_GUARD(envoy_reloadable_features_skip_partition_original_dst_hosts);
 RUNTIME_GUARD(envoy_reloadable_features_skip_pending_overflow_count_on_active_rq);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_reject_empty_trust_bundle);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_use_upstream_subject_alt_names);
+// Among its effects, reports a lone queued ECONNRESET on a TLS socket as a connection reset, and
+// a lone queued ECONNABORTED the same way while report_connection_aborted_as_reset is also true.
 RUNTIME_GUARD(envoy_reloadable_features_ssl_socket_report_connection_reset);
 RUNTIME_GUARD(envoy_reloadable_features_strip_dotdot_segments_with_parameters);
 RUNTIME_GUARD(envoy_reloadable_features_strip_path_parameters_per_segment);
@@ -199,14 +273,22 @@ RUNTIME_GUARD(envoy_reloadable_features_tap_honor_tap_enabled);
 RUNTIME_GUARD(envoy_reloadable_features_tcp_tunnel_allow_upstream_half_close);
 RUNTIME_GUARD(envoy_reloadable_features_tcp_upstream_no_error_reset_after_end_stream);
 RUNTIME_GUARD(envoy_reloadable_features_test_feature_true);
+RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_stats_scope);
+RUNTIME_GUARD(envoy_reloadable_features_tls_distinct_unnamed_certificate_names);
 RUNTIME_GUARD(envoy_reloadable_features_tls_ecdsa_selection_check_supported_versions);
 RUNTIME_GUARD(envoy_reloadable_features_tls_inspector_enforce_client_tls_version);
+RUNTIME_GUARD(envoy_reloadable_features_tls_sni_mapper_validate_hostname);
 RUNTIME_GUARD(envoy_reloadable_features_udp_hot_restart_session_handoff);
 RUNTIME_GUARD(envoy_reloadable_features_udp_send_zero_length_datagrams);
 RUNTIME_GUARD(envoy_reloadable_features_udp_set_do_not_fragment);
 RUNTIME_GUARD(envoy_reloadable_features_uhv_allow_malformed_url_encoding);
 RUNTIME_GUARD(envoy_reloadable_features_unambiguous_tls_session_context_id);
+RUNTIME_GUARD(envoy_reloadable_features_unified_mux);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_bind_config_fix_port_exhaustion);
+// When enabled, local replies from upstream HTTP filters traverse upstream encoder filters and the
+// router, where they can be retried. Downstream local_reply_config rules and downstream
+// onLocalReply() callbacks do not run for them.
+RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_local_reply_via_upstream_filter_chain);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_http_filters_correct_stats_prefix);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_wasm_filter_uses_root_scope);
 RUNTIME_GUARD(envoy_reloadable_features_uri_template_mixed_variable_literals);
@@ -221,34 +303,55 @@ RUNTIME_GUARD(envoy_reloadable_features_use_response_decoder_handle);
 // they read is empty, instead of passing that prefix as a string and relying on every filter to
 // prepend it to its stat names itself.
 RUNTIME_GUARD(envoy_reloadable_features_use_stats_prefix_scope_for_http_filter);
+// When enabled, user-space sockets drain any pending received data before returning ECONNRESET
+// after an abortive close from the peer. Disable to return ECONNRESET immediately.
+RUNTIME_GUARD(envoy_reloadable_features_user_space_socket_read_pending_data_before_rst);
+// When enabled, PreviousPrioritiesRetryPriorityFactory validates its config once at config-load
+// time instead of downcasting and validating on every request on the data path. Disable to restore
+// the legacy deferred validation behavior.
+RUNTIME_GUARD(envoy_reloadable_features_validate_retry_priority_config_at_load);
 // When an on-demand VHDS request asks for an alias the server has already answered (including
 // with an empty resource meaning the virtual host doesn't exist), answer it from the published
 // route configuration instead of sending another VHDS request and waiting for the response.
 RUNTIME_GUARD(envoy_reloadable_features_vhds_answered_alias_cache);
 RUNTIME_GUARD(envoy_reloadable_features_vhds_overrides_rds_virtual_hosts_with_same_name);
+RUNTIME_GUARD(envoy_reloadable_features_xds_continue_on_watch_update_error);
 RUNTIME_GUARD(envoy_reloadable_features_xds_failover_to_primary_enabled);
+// When a never-notified SDS watch is added for a secret name that another watch on the same mux
+// already subscribes to, replay the last delivered secret to the new watch instead of waiting for
+// the server to resend it.
+RUNTIME_GUARD(envoy_reloadable_features_xds_replay_cached_resources);
 // This is only needed if sharing c-ares query cache across dns clusters.
 // Disabled by default for now to prevent behavior changes.
 FALSE_RUNTIME_GUARD(envoy_restart_features_shared_cares_dns_resolver);
 RUNTIME_GUARD(envoy_reloadable_features_zipkin_preserve_b3_single_header_format);
 RUNTIME_GUARD(envoy_reloadable_features_zstd_compressor_flush);
 RUNTIME_GUARD(envoy_restart_features_defer_worker_routing_init);
+// When true (and the stats config carries no custom tags extraction rules), the stats store uses
+// the explicit-tags scope logic that propagates scope-level tags onto every stat instead of
+// re-parsing the flat stat name. Evaluated once at startup, before the runtime loader exists, so
+// it can ONLY be overridden by the static layers of the bootstrap `layered_runtime`; disk, admin
+// and RTDS layers have no effect on it.
+RUNTIME_GUARD(envoy_restart_features_enable_stats_explicit_tags);
+RUNTIME_GUARD(envoy_restart_features_freeze_restart_features);
 RUNTIME_GUARD(envoy_restart_features_worker_threads_watchdog_fix);
+// The unified xDS mux tracks a subscription to every resource of a type as the "*" wildcard
+// instead of an empty interest. Read when each unified xDS mux is created.
+RUNTIME_GUARD(envoy_restart_features_xds_explicit_wildcard_interest);
 // Begin false flags. Most of them should come with a TODO to flip true.
 
+// Opt in to reverse-tunnel listener drain handling and responder exclusion of draining nodes.
+// TODO: flip to true after operators have validated the new drain behavior.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_reverse_tunnel_listener_drain);
 // Sentinel and test flag.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_test_feature_false);
+// Test flag.
+FALSE_RUNTIME_GUARD(envoy_restart_features_test_feature);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_srds_partial_acceptance);
-// When true (and the stats config carries no custom tags), the stats store uses the explicit-tags
-// scope logic that propagates scope-level tags onto every stat. Evaluated once at startup.
-// TODO: flip to true after sufficient testing.
-FALSE_RUNTIME_GUARD(envoy_reloadable_features_enable_stats_explicit_tags);
 // TODO: Flip to true after sufficient testing to enable formatter support for rate limit action
 // descriptor_value fields by default.
 FALSE_RUNTIME_GUARD(
     envoy_reloadable_features_enable_formatter_for_ratelimit_action_descriptor_value);
-// TODO(adisuissa) reset to true to enable unified mux by default
-FALSE_RUNTIME_GUARD(envoy_reloadable_features_unified_mux);
 // OAuth2 filter cookie encryption: when true, encrypt() emits AES-256-GCM ciphertexts with a
 // "gcm." marker; when false (the default), it emits the legacy AES-256-CBC format with no
 // marker. The default is false so that newly upgraded instances stay wire-compatible with
@@ -307,12 +410,18 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_connection_close_through_filter_ma
 // TODO(adisuissa): flip to true after all xDS types use the new subscription
 // method, and this is tested extensively.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_xdstp_based_config_singleton_subscriptions);
-// TODO(yanjunxiang-google): flip to true after canarying the feature internally.
+// TODO(yanjunxiang-google): flip both flow control runtime flags to true after canarying
+// the feature internally. To safely enable downstream flow control to push-back sidestream,
+// both flags must be set to True simultaneously
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_async_client_downstream_flow_control2);
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_grpc_side_stream_flow_control_3);
 // TODO(abeyad): Flip to true after prod testing.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_disable_quic_rx_queue_overflow_socket_options);
 // TODO(abeyad): Flip to true after prod testing.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_disable_quic_ip_packet_info_socket_options);
+// When enabled, the admin filter returns to the event loop between the chunks of a response.
+// TODO(wbpcode): flip to true after prod testing.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_admin_filter_yield_between_chunks);
 
 // A flag to set the maximum TLS version for google_grpc client to TLS1.2, when needed for
 // compliance restrictions.
@@ -321,8 +430,6 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_google_grpc_disable_tls_13);
 // TODO(jwendell): Flip to true to make gRPC timeout responses return DEADLINE_EXCEEDED
 // instead of UNAVAILABLE.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_grpc_timeout_returns_deadline_exceeded);
-
-FALSE_RUNTIME_GUARD(envoy_reloadable_features_ext_proc_graceful_grpc_close);
 
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_getaddrinfo_no_ai_flags);
 
@@ -347,6 +454,13 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_fixed_heap_use_allocated);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_http2_use_oghttp2);
 
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_least_request_lb_count_pending_requests);
+// Skip visiting the hosts of clusters without load to report in the LRS client, and mark the
+// host load updates that this relies on, see HostLoadUpdates in envoy/upstream/upstream.h.
+// A restart feature, as the data plane, which marks the updates, and the LRS client, which skips
+// the clusters without any, must agree. The cluster bookkeeping of the LRS client, which was
+// reworked in #49353, is not guarded.
+// TODO(pradeepcrao): Flip to true after prod testing.
+FALSE_RUNTIME_GUARD(envoy_restart_features_lrs_skip_idle_clusters);
 // When enabled, dynamic modules metrics will be registered as custom stat namespaces, causing
 // the namespace prefix to be stripped from prometheus output and no envoy_ prefix added.
 // This is the legacy behavior. When disabled which is the default, metrics appear with the
@@ -374,6 +488,11 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // TODO(wbpcode): flip to true after deployments have had a few releases to adopt the behavior
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
+
+// Selects TLS certificates by the type and size of their keys.
+// TODO(ggreenway): flip to true once the order of key preference is configurable and QUIC passes
+// the ClientHello to certificate selection. See https://github.com/envoyproxy/envoy/issues/49895.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_key_preference);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT
@@ -430,6 +549,10 @@ bool isRuntimeFeature(absl::string_view feature) {
   return RuntimeFeaturesDefaults::get().getFlag(feature) != nullptr;
 }
 
+bool isRestartFeature(absl::string_view feature) {
+  return absl::StartsWith(feature, "envoy.restart_features.") && isRuntimeFeature(feature);
+}
+
 bool isLegacyRuntimeFeature(absl::string_view feature) {
   return feature == Http::MaxRequestHeadersCountOverrideKey ||
          feature == Http::MaxResponseHeadersCountOverrideKey ||
@@ -438,7 +561,10 @@ bool isLegacyRuntimeFeature(absl::string_view feature) {
 }
 
 bool runtimeFeatureEnabled(absl::string_view feature) {
-  absl::CommandLineFlag* flag = RuntimeFeaturesDefaults::get().getFlag(feature);
+  return runtimeFeatureEnabled(RuntimeFeaturesDefaults::get().getFlag(feature), feature);
+}
+
+bool runtimeFeatureEnabled(absl::CommandLineFlag* flag, absl::string_view feature) {
   if (flag == nullptr) {
     IS_ENVOY_BUG(absl::StrCat("Unable to find runtime feature ", feature));
     return false;

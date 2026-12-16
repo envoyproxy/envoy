@@ -314,20 +314,8 @@ Example configuration
 
 Minimal configuration with round robin endpoint picking:
 
-.. code-block:: yaml
-
-  load_balancing_policy:
-    policies:
-    - typed_extension_config:
-        name: envoy.load_balancing_policies.load_aware_locality
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.load_aware_locality.v3.LoadAwareLocality
-          endpoint_picking_policy:
-            policies:
-            - typed_extension_config:
-                name: envoy.load_balancing_policies.round_robin
-                typed_config:
-                  "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.round_robin.v3.RoundRobin
+.. yamlinclude:: _include/load-aware-locality.yaml
+    :path: static_resources.clusters[name=service].load_balancing_policy
 
 Configuration parameters
 ^^^^^^^^^^^^^^^^^^^^^^^^

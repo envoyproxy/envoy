@@ -170,20 +170,5 @@ private:
   const uint32_t match_index_;
 };
 
-/**
- * Implements a tag with a fixed value. These are added unconditionally, but
- * participate in duplicate reduction.
- */
-class TagExtractorFixedImpl : public TagExtractorImplBase {
-public:
-  TagExtractorFixedImpl(absl::string_view name, absl::string_view value);
-
-  bool extractTag(TagExtractionContext& context, std::vector<Tag>& tags,
-                  IntervalSet<size_t>& remove_characters) const override;
-
-private:
-  const std::string value_;
-};
-
 } // namespace Stats
 } // namespace Envoy

@@ -27,11 +27,13 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//source/common/config:ecds_subscription_registry_lib",
         "//source/common/config:utility_lib",
         "//source/common/filter:config_discovery_lib",
         "//source/common/json:json_loader_lib",
         "//source/common/network:filter_matcher_lib",
         "//test/integration/filters:add_body_filter_config_lib",
+        "//test/mocks/network:network_mocks",
         "//test/mocks/protobuf:protobuf_mocks",
         "//test/mocks/server:server_mocks",
         "//test/mocks/upstream:upstream_mocks",

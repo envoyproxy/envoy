@@ -14,12 +14,14 @@
 
 #include "test/common/grpc/grpc_client_integration.h"
 #include "test/common/http/common.h"
+#include "test/extensions/filters/http/ext_proc/ext_proc_callback_observer.h"
 #include "test/extensions/filters/http/ext_proc/ext_proc_test_filters.pb.h"
 #include "test/extensions/filters/http/ext_proc/logging_test_filter.pb.h"
 #include "test/extensions/filters/http/ext_proc/utils.h"
 #include "test/integration/filters/common.h"
 #include "test/integration/http_integration.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/test_runtime.h"
 
 #include "absl/strings/string_view.h"
@@ -104,10 +106,16 @@ public:
 // These tests exercise the ext_proc filter through Envoy's integration test
 // environment by configuring an instance of the Envoy server and driving it
 // through the mock network stack.
-class ExtProcIntegrationTest : public HttpIntegrationTest,
+class ExtProcIntegrationTest : public Event::TestUsingSimulatedTime,
+                               public HttpIntegrationTest,
                                public Grpc::GrpcClientIntegrationParamTest {
 protected:
-  ExtProcIntegrationTest() : HttpIntegrationTest(Http::CodecType::HTTP2, ipVersion()) {}
+  ExtProcIntegrationTest();
+  ~ExtProcIntegrationTest() override;
+
+  void sendGrpcResponse(FakeStream& stream, const ProcessingResponse& response);
+  void startGrpcStream(FakeStream& stream, bool send_headers = true);
+  void finishGrpcStream(FakeStream& stream, Grpc::Status::GrpcStatus status);
 
   void createUpstreams() override;
 
@@ -211,6 +219,10 @@ protected:
   void testSendDynamicMetadata();
   void testSendTypedDynamicMetadata();
   void testSidestreamPushbackDownstream(uint32_t body_size, bool check_downstream_flow_control);
+  void initializeDownstreamPushbackConfig(
+      envoy::extensions::filters::http::ext_proc::v3::ProcessingMode_BodySendMode body_mode,
+      bool send_headers = false, bool send_trailers = false);
+  void verifyUpstreamAndSidestreamFlowControlPaused(bool expect_sidestream_paused);
   void performStandAloneModeOverrideNormal(
       envoy::extensions::filters::http::ext_proc::v3::ProcessingMode_BodySendMode initial_body_mode,
       bool delay_header_response = false);
@@ -236,6 +248,8 @@ protected:
   void initializeLogConfig(std::string& access_log_path);
   void prependExtProcCompositeFilter(const Protobuf::Message& match_input);
 
+  ExtProcCallbackObserver ext_proc_callback_observer_;
+
   std::unique_ptr<UniqueSimpleFilterConfig<
       DynamicMetadataToHeadersFilter,
       test::extensions::filters::http::ext_proc::DynamicMetadataToHeadersFilterConfig>>
@@ -248,6 +262,7 @@ protected:
       processing_response_factory_registration_;
   envoy::extensions::filters::http::ext_proc::v3::ExternalProcessor proto_config_;
   envoy::extensions::filters::http::ext_proc::v3::ExternalProcessor proto_config_1_;
+  envoy::extensions::filters::http::ext_proc::v3::ExternalProcessor proto_config_2_;
   bool protocol_config_encoded_ = false;
   ProtocolConfiguration protocol_config_;
   uint32_t max_message_timeout_ms_{0};
@@ -256,6 +271,8 @@ protected:
   FakeStreamPtr processor_stream_;
   FakeHttpConnectionPtr processor_connection_1_;
   FakeStreamPtr processor_stream_1_;
+  FakeHttpConnectionPtr processor_connection_2_;
+  FakeStreamPtr processor_stream_2_;
   TestScopedRuntime scoped_runtime_;
   // Number of grpc upstreams in the test.
   int grpc_upstream_count_ = 2;

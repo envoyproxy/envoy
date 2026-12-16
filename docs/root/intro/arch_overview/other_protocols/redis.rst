@@ -245,6 +245,8 @@ For details on each command's usage see the official
   HEXPIRETIME, Hash
   HGET, Hash
   HGETALL, Hash
+  HGETDEL, Hash
+  HGETEX, Hash
   HINCRBY, Hash
   HINCRBYFLOAT, Hash
   HKEYS, Hash
@@ -259,6 +261,7 @@ For details on each command's usage see the official
   HRANDFIELD, Hash
   HSCAN, Hash
   HSET, Hash
+  HSETEX, Hash
   HSETNX, Hash
   HSTRLEN, Hash
   HTTL, Hash

@@ -33,6 +33,9 @@ namespace Common {
 // an HTTP/gRPC call, timer, or asynchronous payload access.
 class SyncAiFilter : public HttpFilters::AiProtocolManager::AiFilter {
 public:
+  // Synchronous decode-only filters do not inspect or transform responses.
+  bool handlesResponse() const override { return false; }
+
   virtual absl::Status decodeSync(HttpFilters::AiProtocolManager::AiRequest& request,
                                   HttpFilters::AiProtocolManager::LocalReplier reply_locally) PURE;
 

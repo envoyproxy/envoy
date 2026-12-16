@@ -20,6 +20,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/cpu_affinity.h"
 #include "source/common/common/fmt.h"
+#include "source/common/common/hash.h"
 #include "source/common/common/thread.h"
 #include "source/common/config/utility.h"
 #include "source/common/network/filter_matcher.h"
@@ -324,7 +325,7 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
     if (bind_type != BindType::NoBind && address->type() == Network::Address::Type::Ip &&
         &address->socketInterface() == &Network::SocketInterfaceSingleton::get()) {
       Network::SocketSharedPtr parent_socket =
-          duplicateParentListenSocket(address, socket_type, options, worker_index);
+          duplicateParentListenSocket(address, socket_type, options, bind_type, worker_index);
       if (parent_socket != nullptr) {
         return parent_socket;
       }
@@ -359,9 +360,35 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
                                     worker_index, /*try_parent_socket=*/true);
 }
 
+namespace {
+
+// Whether a socket of the hot restart parent has the IPV6_V6ONLY mode of the address. The kernel
+// accepts the option only before a socket binds, so an IPv6 listener whose ipv4_compat changed
+// across the restart cannot use the parent's socket. The parent finds the socket by the address
+// string, which does not carry the mode. Socket options that set IPV6_V6ONLY are not read here.
+// They fail on the bound socket of the parent, so such a listener still fails, as before, unless
+// its ipv4_compat differs from the parent's mode and both sockets use reuse port.
+bool parentSocketModeMatches(Network::IoHandle& io_handle,
+                             const Network::Address::Instance& address) {
+  if (!ListenerImpl::comparesV6only(address)) {
+    return true;
+  }
+  // A parent socket whose mode cannot be read is inherited, as before.
+  const std::optional<bool> v6only = ListenerImpl::socketFlag(io_handle, IPPROTO_IPV6, IPV6_V6ONLY);
+  return !v6only.has_value() || *v6only == address.ip()->ipv6()->v6only();
+}
+
+// Whether a new reuse port socket can bind beside the parent's socket, which the kernel allows only
+// when the parent's socket set SO_REUSEPORT too.
+bool parentSocketReusesPort(Network::IoHandle& io_handle) {
+  return ListenerImpl::socketFlag(io_handle, SOL_SOCKET, SO_REUSEPORT).value_or(false);
+}
+
+} // namespace
+
 Network::SocketSharedPtr ProdListenerComponentFactory::duplicateParentListenSocket(
     const Network::Address::InstanceConstSharedPtr& address, Network::Socket::Type socket_type,
-    const Network::Socket::OptionsSharedPtr& options, uint32_t worker_index) {
+    const Network::Socket::OptionsSharedPtr& options, BindType bind_type, uint32_t worker_index) {
   const std::string scheme = (socket_type == Network::Socket::Type::Stream)
                                  ? std::string(Network::Utility::TCP_SCHEME)
                                  : std::string(Network::Utility::UDP_SCHEME);
@@ -371,8 +398,34 @@ Network::SocketSharedPtr ProdListenerComponentFactory::duplicateParentListenSock
   if (fd == -1) {
     return nullptr;
   }
-  ENVOY_LOG(debug, "obtained socket for address {} from parent", addr);
   Network::IoHandlePtr io_handle = std::make_unique<Network::IoSocketHandleImpl>(fd);
+  // A UDP listener keeps the parent's sockets, which keep receiving through the parent's drain.
+  if (socket_type == Network::Socket::Type::Stream &&
+      !parentSocketModeMatches(*io_handle, *address)) {
+    // Unless both sockets use reuse port a new socket cannot bind while the parent's socket
+    // listens, so the listener keeps the parent's socket and its mode rather than fail. Each worker
+    // asks the parent for its own socket, so only the first logs the outcome.
+    if (bind_type != BindType::ReusePort || !parentSocketReusesPort(*io_handle)) {
+      if (worker_index == 0) {
+        ENVOY_LOG(warn,
+                  "listener keeps the socket for address {} from the hot restart parent, whose "
+                  "IPV6_V6ONLY mode differs from the ipv4_compat of the listener, since a new "
+                  "socket binds beside it only when both sockets use reuse port",
+                  address->asStringView());
+      }
+    } else {
+      if (worker_index == 0) {
+        ENVOY_LOG(info,
+                  "listener opens a new socket for address {} rather than use the socket from the "
+                  "hot restart parent, whose IPV6_V6ONLY mode differs from the ipv4_compat of the "
+                  "listener",
+                  address->asStringView());
+      }
+      io_handle->close();
+      return nullptr;
+    }
+  }
+  ENVOY_LOG(debug, "obtained socket for address {} from parent", addr);
   if (socket_type == Network::Socket::Type::Stream) {
     return std::make_shared<Network::TcpListenSocket>(std::move(io_handle), address, options);
   }
@@ -432,18 +485,35 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
 
   if (bind_type != BindType::NoBind && try_parent_socket) {
     Network::SocketSharedPtr parent_socket =
-        duplicateParentListenSocket(address, socket_type, options, worker_index);
+        duplicateParentListenSocket(address, socket_type, options, bind_type, worker_index);
     if (parent_socket != nullptr) {
       return parent_socket;
     }
   }
 
+  if (bind_type != BindType::NoBind) {
+    // Create the socket here rather than in the listen socket constructor, which cannot report a
+    // failure, so that socket(2) failing (e.g. with EMFILE) fails the listener instead of crashing.
+    Network::IoHandlePtr io_handle =
+        Network::ioHandleForAddr(socket_type, address, creation_options);
+    if (io_handle == nullptr || !io_handle->isOpen()) {
+      return absl::UnavailableError(
+          fmt::format("failed to create listen socket for address {}", address->asString()));
+    }
+    if (socket_type == Network::Socket::Type::Stream) {
+      return std::make_shared<Network::TcpListenSocket>(std::move(io_handle), address, options,
+                                                        std::nullopt, /*bind_to_port=*/true);
+    }
+    return std::make_shared<Network::UdpListenSocket>(std::move(io_handle), address, options,
+                                                      std::nullopt, /*bind_to_port=*/true);
+  }
+
   if (socket_type == Network::Socket::Type::Stream) {
-    return std::make_shared<Network::TcpListenSocket>(
-        address, options, bind_type != BindType::NoBind, creation_options);
+    return std::make_shared<Network::TcpListenSocket>(address, options, /*bind_to_port=*/false,
+                                                      creation_options);
   } else {
-    return std::make_shared<Network::UdpListenSocket>(
-        address, options, bind_type != BindType::NoBind, creation_options);
+    return std::make_shared<Network::UdpListenSocket>(address, options, /*bind_to_port=*/false,
+                                                      creation_options);
   }
 }
 
@@ -738,17 +808,43 @@ absl::StatusOr<bool> ListenerManagerImpl::addOrUpdateListenerInternal(
     return false;
   }
 
-  const uint64_t hash = MessageUtil::hash(config);
-  ENVOY_LOG(debug, "begin add/update listener: name={} hash={}", name, hash);
+  // Each check below compares the serialized config first, so MessageUtil::hash() only runs for a
+  // new config or one whose bytes differ from the listener it is compared with.
+  const uint64_t serialized_hash =
+      HashUtil::xxHash64(MessageUtil::serializeDeterministically(config));
+  ENVOY_LOG(debug, "begin add/update listener: name={} serialized_hash={}", name, serialized_hash);
+  std::optional<uint64_t> hash;
+  const auto block_lds_update = [&config, serialized_hash, &hash](ListenerImpl& listener) {
+    if (listener.serializedConfigHash() == serialized_hash) {
+      return true;
+    }
+    if (!hash.has_value()) {
+      hash = MessageUtil::hash(config);
+    }
+    if (!listener.blockLdsUpdate(*hash)) {
+      return false;
+    }
+    // Storing the hash of these bytes lets the next push of the same bytes skip
+    // MessageUtil::hash(). An update that this listener blocks, or that reverts to it, brings new
+    // bytes when the listener is static, or when MessageUtil::hash() finds the config equal
+    // although its bytes differ, for example on a full-proto build when the sender re-encodes an
+    // Any payload with its map entries in another order after a restart or an upgrade. Without
+    // this, every later push of these bytes would pay for both hashes, which costs more than
+    // MessageUtil::hash() alone. A sender that re-encodes on every push pays for both anyway.
+    listener.setSerializedConfigHash(serialized_hash);
+    return true;
+  };
 
   auto existing_active_listener = getListenerByName(active_listeners_, name);
   auto existing_warming_listener = getListenerByName(warming_listeners_, name);
 
   // The listener should be updated back to its original state and the warming listener should be
-  // removed.
+  // removed. A warming listener only exists for an update that the active one did not block, so a
+  // push of the warming listener's own bytes skips this check and its MessageUtil::hash().
   if (existing_warming_listener != warming_listeners_.end() &&
       existing_active_listener != active_listeners_.end() &&
-      (*existing_active_listener)->blockLdsUpdate(hash)) {
+      (*existing_warming_listener)->serializedConfigHash() != serialized_hash &&
+      block_lds_update(**existing_active_listener)) {
     warming_listeners_.erase(existing_warming_listener);
     updateWarmingActiveGauges();
     stats_.listener_modified_.inc();
@@ -758,11 +854,14 @@ absl::StatusOr<bool> ListenerManagerImpl::addOrUpdateListenerInternal(
   // Do a quick blocked update check before going further. This check needs to be done against both
   // warming and active.
   if ((existing_warming_listener != warming_listeners_.end() &&
-       (*existing_warming_listener)->blockLdsUpdate(hash)) ||
+       block_lds_update(**existing_warming_listener)) ||
       (existing_active_listener != active_listeners_.end() &&
-       (*existing_active_listener)->blockLdsUpdate(hash))) {
+       block_lds_update(**existing_active_listener))) {
     ENVOY_LOG(debug, "duplicate/locked listener '{}'. no add/update", name);
     return false;
+  }
+  if (!hash.has_value()) {
+    hash = MessageUtil::hash(config);
   }
 
   ListenerImplPtr new_listener = nullptr;
@@ -775,18 +874,18 @@ absl::StatusOr<bool> ListenerManagerImpl::addOrUpdateListenerInternal(
   const bool in_place_update = in_place_update_kind != ListenerImpl::InPlaceUpdate::None;
   if (in_place_update) {
     ENVOY_LOG(debug, "use in place update filter chain update path for listener name={} hash={}",
-              name, hash);
+              name, *hash);
     auto listener_or_error =
         (*existing_active_listener)
-            ->newListenerWithFilterChain(config, version_info, workers_started_, hash,
-                                         in_place_update_kind);
+            ->newListenerWithFilterChain(config, version_info, workers_started_, *hash,
+                                         serialized_hash, in_place_update_kind);
     RETURN_IF_NOT_OK_REF(listener_or_error.status());
     new_listener = std::move(*listener_or_error);
     stats_.listener_in_place_updated_.inc();
   } else {
-    ENVOY_LOG(debug, "use full listener update path for listener name={} hash={}", name, hash);
+    ENVOY_LOG(debug, "use full listener update path for listener name={} hash={}", name, *hash);
     auto listener_or_error = ListenerImpl::create(config, version_info, *this, name, added_via_api,
-                                                  workers_started_, hash);
+                                                  workers_started_, *hash, serialized_hash);
     RETURN_IF_NOT_OK_REF(listener_or_error.status());
     new_listener = std::move(*listener_or_error);
   }
@@ -1270,10 +1369,14 @@ void ListenerManagerImpl::drainGroup(
     }
   }
 
-  // Start the drain sequence which completes when the listener's drain manager has completed
-  // draining at whatever the server configured drain times are.
+  // After the drain time, or at once when the group has nothing to drain, every worker removes
+  // the filter chains the group still drains and its stopped addresses, and the group, with any
+  // previous listener version it holds, is released once all of them have done so.
+  const bool nothing_to_drain =
+      draining_group->numDrainingFilterChains() == 0 && draining_group->numDrainingAddresses() == 0;
   draining_group->startDrainSequence(
-      server_.options().drainTime(), server_.dispatcher(), [this, draining_group]() -> void {
+      nothing_to_drain ? std::chrono::seconds(0) : server_.options().drainTime(),
+      server_.dispatcher(), [this, draining_group]() -> void {
         if (auto listener = draining_group->getDrainingListener(); listener) {
           listener->debugLog(
               absl::StrCat("removing draining filter chains from listener ", listener->name()));

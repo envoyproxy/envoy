@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "envoy/common/hashable.h"
@@ -3060,6 +3061,15 @@ virtual_hosts:
 
   {
     Http::TestRequestHeaderMapImpl headers = genHeaders("www.lyft.com", "/", "GET");
+    headers.addCopy("test_header_multiple1", "test1");
+    headers.addCopy("test_header_multiple1", "another-test1");
+    headers.addCopy("test_header_multiple2", "test2");
+    EXPECT_EQ("local_service_with_multiple_headers",
+              config.route(headers, 0)->routeEntry()->clusterName());
+  }
+
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("www.lyft.com", "/", "GET");
     headers.addCopy("non_existent_header", "foo");
     EXPECT_EQ("local_service_without_headers",
               config.route(headers, 0)->routeEntry()->clusterName());
@@ -4583,6 +4593,88 @@ virtual_hosts:
       config.route(genHeaders("www.lyft.com", "/foo", "GET"), 43)->routeEntry()->clusterName());
 }
 
+// Prefix, exact path and path separated prefix routes compare the path before their other
+// matchers, so a route whose path misses never reads its runtime fraction, and a route whose path
+// matches still lets the fraction decide.
+TEST_F(RouteMatcherTest, PathMatchRunsBeforeOtherMatchers) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: "www2"
+    domains: ["www.lyft.com"]
+    routes:
+      - match:
+          prefix: "/prefix"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "prefix_key"
+        route:
+          cluster: "prefix"
+      - match:
+          path: "/exact"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "path_key"
+        route:
+          cluster: "path"
+      - match:
+          path_separated_prefix: "/separated"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "separated_key"
+        route:
+          cluster: "separated"
+      - match:
+          prefix: "/"
+        route:
+          cluster: "default"
+  )EOF";
+
+  Runtime::MockSnapshot snapshot;
+  ON_CALL(factory_context_.runtime_loader_, snapshot()).WillByDefault(ReturnRef(snapshot));
+
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false,
+                        creation_status_);
+
+  const auto fraction = testing::Matcher<const envoy::type::v3::FractionalPercent&>(_);
+  const auto route_keys = testing::AnyOf("prefix_key", "path_key", "separated_key");
+
+  // No route's path matches, so no route reads its fraction.
+  EXPECT_CALL(snapshot, featureEnabled(route_keys, fraction, _)).Times(0);
+  for (const std::string path : {"/other", "/exactly", "/separatedness", "/pre"}) {
+    EXPECT_EQ(
+        "default",
+        config.route(genHeaders("www.lyft.com", path, "GET"), 41)->routeEntry()->clusterName())
+        << path;
+  }
+  testing::Mock::VerifyAndClearExpectations(&snapshot);
+
+  // Only the route whose path matches reads its fraction, once per request, and the fraction
+  // still picks between that route and the fallback.
+  const std::vector<std::tuple<std::string, std::string, std::string>> cases = {
+      {"/prefix/foo", "prefix_key", "prefix"},
+      {"/exact", "path_key", "path"},
+      {"/separated/foo", "separated_key", "separated"},
+  };
+  for (const auto& [path, key, cluster] : cases) {
+    EXPECT_CALL(snapshot, featureEnabled(route_keys, fraction, _)).Times(0);
+    EXPECT_CALL(snapshot, featureEnabled(key, fraction, 41)).WillOnce(Return(true));
+    EXPECT_EQ(
+        cluster,
+        config.route(genHeaders("www.lyft.com", path, "GET"), 41)->routeEntry()->clusterName());
+    EXPECT_CALL(snapshot, featureEnabled(key, fraction, 43)).WillOnce(Return(false));
+    EXPECT_EQ(
+        "default",
+        config.route(genHeaders("www.lyft.com", path, "GET"), 43)->routeEntry()->clusterName());
+    testing::Mock::VerifyAndClearExpectations(&snapshot);
+  }
+}
+
 TEST_F(RouteMatcherTest, ClusterNotFound) {
   const std::string yaml = R"EOF(
 virtual_hosts:
@@ -5054,6 +5146,139 @@ virtual_hosts:
   }
 }
 
+TEST_F(RouteMatcherTest, RequestMirrorPoliciesRetryPolicyAndTimeout) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - www.lyft.com
+  retry_policy:
+    retry_on: connect-failure
+    num_retries: 7
+  routes:
+  - match:
+      prefix: "/foo"
+    route:
+      retry_policy:
+        retry_on: gateway-error
+        num_retries: 5
+      request_mirror_policies:
+        - cluster: some_cluster
+          retry_policy:
+            retry_on: 5xx,reset
+            num_retries: 3
+            per_try_timeout: 0.2s
+          timeout: 2s
+        - cluster: some_cluster
+          timeout: 0s
+        - cluster: some_cluster
+      cluster: www2
+  )EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"www2", "some_cluster"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok());
+  const auto& shadow_policies =
+      config.route(genHeaders("www.lyft.com", "/foo", "GET"), 0)->routeEntry()->shadowPolicies();
+  ASSERT_EQ(3, shadow_policies.size());
+
+  const RetryPolicyConstSharedPtr& retry_policy = shadow_policies[0]->retryPolicy();
+  ASSERT_NE(nullptr, retry_policy);
+  EXPECT_EQ(3U, retry_policy->numRetries());
+  EXPECT_EQ(RetryPolicy::RETRY_ON_5XX | RetryPolicy::RETRY_ON_RESET, retry_policy->retryOn());
+  EXPECT_EQ(std::chrono::milliseconds(200), retry_policy->perTryTimeout());
+  EXPECT_EQ(std::chrono::milliseconds(2000), shadow_policies[0]->timeout());
+
+  // The route and virtual host retry policies do not apply to mirrors.
+  EXPECT_EQ(nullptr, shadow_policies[1]->retryPolicy());
+  EXPECT_EQ(std::chrono::milliseconds(0), shadow_policies[1]->timeout());
+
+  EXPECT_EQ(nullptr, shadow_policies[2]->retryPolicy());
+  EXPECT_EQ(std::nullopt, shadow_policies[2]->timeout());
+}
+
+TEST_F(RouteMatcherTest, RequestMirrorPoliciesInvalidRetryPolicy) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - www.lyft.com
+  routes:
+  - match:
+      prefix: "/foo"
+    route:
+      request_mirror_policies:
+        - cluster: some_cluster
+          retry_policy:
+            retry_on: 5xx
+            retry_back_off:
+              base_interval: 1s
+              max_interval: 0.5s
+      cluster: www2
+  )EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"www2", "some_cluster"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  EXPECT_EQ(creation_status_.message(),
+            "retry_policy.max_interval must greater than or equal to the base_interval");
+}
+
+// The mirror retry policy is subject to the same proto constraints as route retry policies.
+TEST_F(RouteMatcherTest, RequestMirrorPoliciesRetryPolicyProtoValidation) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - www.lyft.com
+  routes:
+  - match:
+      prefix: "/foo"
+    route:
+      request_mirror_policies:
+        - cluster: some_cluster
+          retry_policy:
+            retry_on: 5xx
+            retry_back_off:
+              base_interval: 0s
+      cluster: www2
+  )EOF";
+
+  EXPECT_THROW_WITH_REGEX(TestConfigImpl(parseRouteConfigurationFromYaml(yaml), factory_context_,
+                                         true, creation_status_),
+                          EnvoyException, "Proto constraint validation failed.*");
+}
+
+// A negative timeout is rejected by the config validation, and by the mirror policy itself if the
+// config was not validated.
+TEST_F(RouteMatcherTest, RequestMirrorPoliciesNegativeTimeout) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - www.lyft.com
+  routes:
+  - match:
+      prefix: "/foo"
+    route:
+      request_mirror_policies:
+        - cluster: some_cluster
+          timeout: -1s
+      cluster: www2
+  )EOF";
+
+  EXPECT_THROW_WITH_REGEX(parseRouteConfigurationFromYaml(yaml), EnvoyException,
+                          "Invalid duration: Expected positive duration");
+
+  envoy::config::route::v3::RouteConfiguration route_config;
+  TestUtility::loadFromYaml(yaml, route_config);
+  factory_context_.cluster_manager_.initializeClusters({"www2", "some_cluster"}, {});
+  TestConfigImpl config(route_config, factory_context_, true, creation_status_);
+  EXPECT_THAT(creation_status_.message(),
+              testing::HasSubstr("Invalid duration: Expected positive duration"));
+}
+
 // Test for request mirror policies with headers - verifies header mutations are applied correctly.
 TEST_F(RouteMatcherTest, RequestMirrorPoliciesWithHeaders) {
   const std::string yaml = R"EOF(
@@ -5188,6 +5413,98 @@ virtual_hosts:
       config.route(genHeaders("www2.lyft.com", "/bar", "GET"), 0)->routeEntry()->shadowPolicies();
   EXPECT_EQ(1, rc_policies.size());
   EXPECT_EQ("rc_cluster", rc_policies[0]->cluster());
+
+  // Routes without their own request_mirror_policies share the virtual host's vector without
+  // copying.
+  const auto& vhost_shadow_policies =
+      dynamic_cast<const CommonVirtualHostImpl&>(
+          config.route(genHeaders("www.lyft.com", "/bar", "GET"), 0)->virtualHost())
+          .shadowPolicies();
+  EXPECT_EQ(&vhost_shadow_policies, &rc_vh_shadow_policies);
+  EXPECT_NE(&vhost_shadow_policies, &rc_vh_route_shadow_policies);
+}
+
+TEST_F(RouteMatcherTest, MinimalRouteLazySubStructs) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www
+  domains: ["*"]
+  routes:
+  - match:
+      prefix: "/minimal"
+    route:
+      cluster: c1
+  - match:
+      prefix: "/idle_only"
+    route:
+      cluster: c1
+      idle_timeout: 5s
+    request_body_buffer_limit: 2000
+  - match:
+      prefix: "/grpc_only"
+      grpc: {}
+    route:
+      cluster: c1
+  - match:
+      prefix: "/direct_empty"
+    direct_response:
+      status: 204
+)EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"c1"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+
+  const auto minimal = config.route(genHeaders("example.com", "/minimal", "GET"), 0);
+  ASSERT_NE(nullptr, minimal.route);
+  const auto* minimal_entry = minimal->routeEntry();
+  ASSERT_NE(nullptr, minimal_entry);
+  EXPECT_EQ(nullptr, minimal_entry->pathMatcher());
+  EXPECT_EQ(nullptr, minimal_entry->pathRewriter());
+  EXPECT_TRUE(minimal_entry->opaqueConfig().empty());
+  EXPECT_TRUE(minimal_entry->upgradeMap().empty());
+  EXPECT_EQ(std::nullopt, minimal_entry->idleTimeout());
+  EXPECT_EQ(std::nullopt, minimal_entry->flushTimeout());
+  EXPECT_EQ(std::nullopt, minimal_entry->maxStreamDuration());
+  EXPECT_EQ(std::nullopt, minimal_entry->connectConfig());
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), minimal_entry->requestBodyBufferLimit());
+  EXPECT_EQ(nullptr, minimal_entry->corsPolicy());
+  EXPECT_EQ(nullptr, minimal_entry->hashPolicy());
+  EXPECT_EQ(nullptr, minimal_entry->metadataMatchCriteria());
+  EXPECT_EQ(nullptr, minimal_entry->tlsContextMatchCriteria());
+  EXPECT_EQ(nullptr, minimal->decorator());
+  EXPECT_EQ(nullptr, minimal->tracingConfig());
+
+  Http::TestRequestHeaderMapImpl req_headers = genHeaders("example.com", "/minimal", "GET");
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_TRUE(minimal_entry->currentUrlPathAfterRewrite(req_headers, {}, stream_info).empty());
+  minimal_entry->finalizeRequestHeaders(req_headers, {}, stream_info, false);
+  EXPECT_EQ("/minimal", req_headers.getPathValue());
+  EXPECT_EQ("example.com", req_headers.getHostValue());
+
+  const auto idle_only = config.route(genHeaders("example.com", "/idle_only", "GET"), 0);
+  ASSERT_NE(nullptr, idle_only.route);
+  EXPECT_EQ(std::chrono::milliseconds(5000), idle_only->routeEntry()->idleTimeout());
+  EXPECT_EQ(2000, idle_only->routeEntry()->requestBodyBufferLimit());
+  EXPECT_EQ(std::nullopt, idle_only->routeEntry()->flushTimeout());
+
+  EXPECT_EQ(nullptr, config.route(genHeaders("example.com", "/grpc_only", "POST"), 0).route);
+  auto grpc_headers = genHeaders("example.com", "/grpc_only", "POST");
+  grpc_headers.setContentType("application/grpc");
+  EXPECT_NE(nullptr, config.route(grpc_headers, 0).route);
+
+  const auto direct_empty = config.route(genHeaders("example.com", "/direct_empty", "GET"), 0);
+  ASSERT_NE(nullptr, direct_empty.route);
+  const auto* direct_entry = direct_empty->directResponseEntry();
+  ASSERT_NE(nullptr, direct_entry);
+  EXPECT_EQ(Http::Code::NoContent, direct_entry->responseCode());
+  EXPECT_TRUE(direct_entry->responseContentType().empty());
+  std::string body_out;
+  Http::TestResponseHeaderMapImpl response_headers;
+  EXPECT_TRUE(direct_entry
+                  ->formatBody(genHeaders("example.com", "/direct_empty", "GET"), response_headers,
+                               stream_info, body_out)
+                  .empty());
 }
 
 // Test if the higher level mirror policies are properly applied when routes
@@ -5482,6 +5799,383 @@ virtual_hosts:
                     ->retryPolicy()
                     ->retryOptionsPredicates()
                     .size());
+}
+
+class CustomTestRetryPolicy : public RetryPolicyImpl {
+public:
+  static absl::StatusOr<std::shared_ptr<CustomTestRetryPolicy>>
+  create(const envoy::config::route::v3::RetryPolicy& retry_policy,
+         ProtobufMessage::ValidationVisitor& validation_visitor,
+         Server::Configuration::CommonFactoryContext& common_context) {
+    absl::Status creation_status = absl::OkStatus();
+    auto ret = std::shared_ptr<CustomTestRetryPolicy>(new CustomTestRetryPolicy(
+        retry_policy, validation_visitor, common_context, creation_status));
+    RETURN_IF_NOT_OK(creation_status);
+    return ret;
+  }
+
+  RetryStatePtr createRetryState(Http::RequestHeaderMap&, const Upstream::ClusterInfo&,
+                                 Server::Configuration::CommonFactoryContext&, Event::Dispatcher&,
+                                 Upstream::ResourcePriority,
+                                 OptRef<StreamInfo::StreamInfo> stream_info) const override {
+    last_stream_info_present_ = stream_info.has_value();
+    auto state = std::make_unique<NiceMock<MockRetryState>>();
+    ON_CALL(*state, enabled()).WillByDefault(Return(true));
+    return state;
+  }
+
+  mutable bool last_stream_info_present_{false};
+
+private:
+  using RetryPolicyImpl::RetryPolicyImpl;
+};
+
+class CustomTestRetryPolicyFactory : public RetryPolicyFactory {
+public:
+  absl::StatusOr<RetryPolicyConstSharedPtr>
+  createRetryPolicy(const Protobuf::Message& config,
+                    ProtobufMessage::ValidationVisitor& validation_visitor,
+                    Server::Configuration::CommonFactoryContext& context) override {
+    envoy::config::route::v3::RetryPolicy retry_policy;
+    retry_policy.mutable_num_retries()->set_value(7);
+    retry_policy.set_retry_on("5xx");
+    // Ensure config was unpacked as expected.
+    EXPECT_EQ(config.GetTypeName(), "google.protobuf.Struct");
+    return CustomTestRetryPolicy::create(retry_policy, validation_visitor, context);
+  }
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Envoy::Protobuf::Struct>();
+  }
+
+  std::string name() const override { return "envoy.router.retry_policy.custom_test"; }
+};
+
+TEST_F(RouteMatcherTest, RetryPolicyTypedConfigDefaultFactory) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  retry_policy_typed_config:
+    "@type": type.googleapis.com/envoy.config.route.v3.RetryPolicy
+    num_retries: 3
+    per_try_timeout: 1s
+    retry_on: '5xx,gateway-error'
+  routes:
+  - match: {prefix: /typed_override}
+    route:
+      cluster: www
+      retry_policy_typed_config:
+        "@type": type.googleapis.com/envoy.config.route.v3.RetryPolicy
+        num_retries: 5
+        per_try_timeout: 2s
+        retry_on: connect-failure
+  - match: {prefix: /regular_override}
+    route:
+      cluster: www
+      retry_policy:
+        num_retries: 2
+        retry_on: reset
+  - match: {prefix: /inherit_vhost}
+    route: {cluster: www}
+  )EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"www"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok());
+
+  // Route-level retry_policy_typed_config overrides vhost retry_policy_typed_config.
+  const auto typed_override_policy =
+      config.route(genHeaders("www.lyft.com", "/typed_override", "GET"), 0)
+          ->routeEntry()
+          ->retryPolicy();
+  EXPECT_EQ(std::chrono::milliseconds(2000), typed_override_policy->perTryTimeout());
+  EXPECT_EQ(5U, typed_override_policy->numRetries());
+  EXPECT_EQ(RetryPolicy::RETRY_ON_CONNECT_FAILURE, typed_override_policy->retryOn());
+
+  // Route-level retry_policy overrides vhost retry_policy_typed_config.
+  const auto regular_override_policy =
+      config.route(genHeaders("www.lyft.com", "/regular_override", "GET"), 0)
+          ->routeEntry()
+          ->retryPolicy();
+  EXPECT_EQ(std::chrono::milliseconds(0), regular_override_policy->perTryTimeout());
+  EXPECT_EQ(2U, regular_override_policy->numRetries());
+  EXPECT_EQ(RetryPolicy::RETRY_ON_RESET, regular_override_policy->retryOn());
+
+  // Route without retry policy inherits vhost retry_policy_typed_config.
+  const auto vhost_policy = config.route(genHeaders("www.lyft.com", "/inherit_vhost", "GET"), 0)
+                                ->routeEntry()
+                                ->retryPolicy();
+  EXPECT_EQ(std::chrono::milliseconds(1000), vhost_policy->perTryTimeout());
+  EXPECT_EQ(3U, vhost_policy->numRetries());
+  EXPECT_EQ(RetryPolicy::RETRY_ON_5XX | RetryPolicy::RETRY_ON_GATEWAY_ERROR,
+            vhost_policy->retryOn());
+}
+
+TEST_F(RouteMatcherTest, RetryPolicyTypedConfigCustomFactoryAndRetryState) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - match: {prefix: /custom}
+    route:
+      cluster: www
+      retry_policy_typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+
+  CustomTestRetryPolicyFactory factory;
+  Registry::InjectFactory<RetryPolicyFactory> registered(factory);
+
+  factory_context_.cluster_manager_.initializeClusters({"www"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok());
+
+  const auto policy =
+      config.route(genHeaders("www.lyft.com", "/custom", "GET"), 0)->routeEntry()->retryPolicy();
+  EXPECT_EQ(7U, policy->numRetries());
+  EXPECT_EQ(RetryPolicy::RETRY_ON_5XX, policy->retryOn());
+
+  Http::TestRequestHeaderMapImpl headers;
+  NiceMock<Upstream::MockClusterInfo> cluster;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  auto retry_state = policy->createRetryState(headers, cluster, factory_context_, dispatcher,
+                                              Upstream::ResourcePriority::Default,
+                                              makeOptRef<StreamInfo::StreamInfo>(stream_info));
+  ASSERT_NE(nullptr, retry_state);
+  EXPECT_TRUE(retry_state->enabled());
+  const auto* custom_policy = dynamic_cast<const CustomTestRetryPolicy*>(policy.get());
+  ASSERT_NE(nullptr, custom_policy);
+  EXPECT_TRUE(custom_policy->last_stream_info_present_);
+}
+
+TEST_F(RouteMatcherTest, RetryPolicyTypedConfigValidationErrors) {
+  factory_context_.cluster_manager_.initializeClusters({"www"}, {});
+
+  // Both retry_policy and retry_policy_typed_config on VirtualHost.
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  retry_policy:
+    num_retries: 2
+  retry_policy_typed_config:
+    "@type": type.googleapis.com/envoy.config.route.v3.RetryPolicy
+    num_retries: 3
+  routes:
+  - match: {prefix: /}
+    route: {cluster: www}
+    )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false, status);
+    EXPECT_EQ(absl::StatusCode::kInvalidArgument, status.code());
+    EXPECT_THAT(status.message(),
+                testing::HasSubstr(
+                    "Cannot set both retry_policy and retry_policy_typed_config in VirtualHost."));
+  }
+
+  // Both retry_policy and retry_policy_typed_config on RouteAction.
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - match: {prefix: /}
+    route:
+      cluster: www
+      retry_policy:
+        num_retries: 2
+      retry_policy_typed_config:
+        "@type": type.googleapis.com/envoy.config.route.v3.RetryPolicy
+        num_retries: 3
+    )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false, status);
+    EXPECT_EQ(absl::StatusCode::kInvalidArgument, status.code());
+    EXPECT_THAT(status.message(),
+                testing::HasSubstr(
+                    "Cannot set both retry_policy and retry_policy_typed_config in RouteAction."));
+  }
+
+  // Unregistered type URL in retry_policy_typed_config.
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - match: {prefix: /}
+    route:
+      cluster: www
+      retry_policy_typed_config:
+        "@type": type.googleapis.com/google.protobuf.StringValue
+    )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false, status);
+    EXPECT_EQ(absl::StatusCode::kInvalidArgument, status.code());
+    EXPECT_THAT(
+        status.message(),
+        testing::HasSubstr("Didn't find a registered RetryPolicyFactory implementation for type:"));
+  }
+
+  // Unregistered type URL in VirtualHost retry_policy_typed_config.
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  retry_policy_typed_config:
+    "@type": type.googleapis.com/google.protobuf.StringValue
+  routes:
+  - match: {prefix: /}
+    route: {cluster: www}
+    )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false, status);
+    EXPECT_EQ(absl::StatusCode::kInvalidArgument, status.code());
+    EXPECT_THAT(
+        status.message(),
+        testing::HasSubstr("Didn't find a registered RetryPolicyFactory implementation for type:"));
+  }
+
+  // Malformed TypedStruct wire bytes in retry_policy_typed_config return Status error without
+  // throwing EnvoyException.
+  {
+    envoy::config::route::v3::RouteConfiguration route_config;
+    auto* vhost = route_config.add_virtual_hosts();
+    vhost->set_name("www");
+    vhost->add_domains("www.lyft.com");
+    auto* typed_config = vhost->mutable_retry_policy_typed_config();
+    typed_config->set_type_url("type.googleapis.com/xds.type.v3.TypedStruct");
+    typed_config->set_value(std::string("\x80\xff\xff", 3));
+    auto* route = vhost->add_routes();
+    route->mutable_match()->set_prefix("/");
+    route->mutable_route()->set_cluster("www");
+
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(route_config, factory_context_, false, status);
+    EXPECT_FALSE(status.ok());
+  }
+
+  // Null RetryPolicy returned by a factory fails closed with InvalidArgument.
+  {
+    class NullRetryPolicyFactory : public RetryPolicyFactory {
+    public:
+      absl::StatusOr<RetryPolicyConstSharedPtr>
+      createRetryPolicy(const Protobuf::Message&, ProtobufMessage::ValidationVisitor&,
+                        Server::Configuration::CommonFactoryContext&) override {
+        return RetryPolicyConstSharedPtr{nullptr};
+      }
+      ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+        return std::make_unique<Envoy::Protobuf::Struct>();
+      }
+      std::string name() const override { return "envoy.router.retry_policy.null_test"; }
+    };
+
+    NullRetryPolicyFactory null_factory;
+    Registry::InjectFactory<RetryPolicyFactory> registered(null_factory);
+
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - match: {prefix: /}
+    route:
+      cluster: www
+      retry_policy_typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+    )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false, status);
+    EXPECT_EQ(absl::StatusCode::kInvalidArgument, status.code());
+    EXPECT_THAT(status.message(),
+                testing::HasSubstr("RetryPolicyFactory returned null policy for type:"));
+  }
+
+  // Invalid RetryPolicy inside retry_policy_typed_config (max_interval < base_interval).
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - match: {prefix: /}
+    route:
+      cluster: www
+      retry_policy_typed_config:
+        "@type": type.googleapis.com/envoy.config.route.v3.RetryPolicy
+        retry_back_off:
+          base_interval: 10s
+          max_interval: 1s
+    )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false, status);
+    EXPECT_EQ(absl::StatusCode::kInvalidArgument, status.code());
+    EXPECT_THAT(status.message(),
+                testing::HasSubstr(
+                    "retry_policy.max_interval must greater than or equal to the base_interval"));
+  }
+
+  // PGV constraint violation inside retry_policy_typed_config (base_interval: 0s).
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - match: {prefix: /}
+    route:
+      cluster: www
+      retry_policy_typed_config:
+        "@type": type.googleapis.com/envoy.config.route.v3.RetryPolicy
+        retry_back_off:
+          base_interval: 0s
+    )EOF";
+    absl::Status status = absl::OkStatus();
+    EXPECT_THROW_WITH_REGEX(
+        TestConfigImpl(parseRouteConfigurationFromYaml(yaml), factory_context_, true, status),
+        ProtoValidationException, "Proto constraint validation failed");
+  }
+}
+
+TEST_F(RouteMatcherTest, ClusterHeaderRouteRefreshesClusterOnRetry) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - match: {prefix: /}
+    route:
+      cluster_header: x-target-cluster
+      retry_policy:
+        retry_on: 5xx
+        refresh_cluster_on_retry: true
+  )EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"cluster_a", "cluster_b"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok());
+
+  Http::TestRequestHeaderMapImpl headers = genHeaders("www.lyft.com", "/v1", "GET");
+  headers.setCopy(Http::LowerCaseString("x-target-cluster"), "cluster_a");
+
+  RouteConstSharedPtr route = config.route(headers, 0);
+  ASSERT_NE(nullptr, route);
+  ASSERT_NE(nullptr, route->routeEntry());
+  EXPECT_EQ("cluster_a", route->routeEntry()->clusterName());
+
+  headers.setCopy(Http::LowerCaseString("x-target-cluster"), "cluster_b");
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  route->routeEntry()->refreshRouteCluster(headers, stream_info);
+  EXPECT_EQ("cluster_b", route->routeEntry()->clusterName());
 }
 
 TEST_F(RouteMatcherTest, GrpcRetry) {
@@ -8212,6 +8906,10 @@ virtual_hosts:
     route:
       cluster: www2
   - match:
+      prefix: "/foo2"
+    route:
+      cluster: www2
+  - match:
       prefix: "/bar"
     route:
       cluster: www2
@@ -8225,29 +8923,26 @@ virtual_hosts:
   TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
                         creation_status_);
 
-  // Default allows safe requests using early data.
+  // Default allows safe requests using early data and shares the singleton policy instance.
   Http::TestRequestHeaderMapImpl foo_request1 = genHeaders("www.lyft.com", "/foo", "GET");
-  EXPECT_TRUE(config.route(foo_request1, 0)
-                  ->routeEntry()
-                  ->earlyDataPolicy()
-                  .allowsEarlyDataForRequest(foo_request1));
+  const auto foo_route = config.route(foo_request1, 0);
+  EXPECT_TRUE(foo_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(foo_request1));
   Http::TestRequestHeaderMapImpl foo_request2 = genHeaders("www.lyft.com", "/foo", "POST");
-  EXPECT_FALSE(config.route(foo_request2, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(foo_request2));
+  EXPECT_FALSE(foo_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(foo_request2));
+
+  Http::TestRequestHeaderMapImpl foo2_request = genHeaders("www.lyft.com", "/foo2", "GET");
+  const auto foo2_route = config.route(foo2_request, 0);
+  EXPECT_EQ(&foo_route->routeEntry()->earlyDataPolicy(),
+            &foo2_route->routeEntry()->earlyDataPolicy());
 
   // Disable early data.
   Http::TestRequestHeaderMapImpl bar_request1 = genHeaders("www.lyft.com", "/bar", "GET");
-  EXPECT_FALSE(config.route(bar_request1, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(bar_request1));
+  const auto bar_route = config.route(bar_request1, 0);
+  EXPECT_NE(&foo_route->routeEntry()->earlyDataPolicy(),
+            &bar_route->routeEntry()->earlyDataPolicy());
+  EXPECT_FALSE(bar_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(bar_request1));
   Http::TestRequestHeaderMapImpl bar_request2 = genHeaders("www.lyft.com", "/bar", "POST");
-  EXPECT_FALSE(config.route(bar_request2, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(bar_request2));
+  EXPECT_FALSE(bar_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(bar_request2));
 }
 
 TEST_F(RouteMatcherTest, ConfigRouteStats) {
@@ -12578,6 +13273,41 @@ virtual_hosts:
 
   const auto route5 = config.route(genHeaders("host3", "/route5", "GET"), 0);
   EXPECT_TRUE(route5->filterDisabled("test.filter").value());
+}
+
+TEST_F(PerFilterConfigsTest, EmptyPerFilterConfigsReturnsNullptr) {
+  Protobuf::Map<std::string, Protobuf::Any> empty_configs;
+  NiceMock<Init::MockManager> init_manager;
+  auto empty_or_error = PerFilterConfigs::create(
+      empty_configs, factory_context_, ProtobufMessage::getStrictValidationVisitor(), init_manager);
+  ASSERT_OK(empty_or_error.status());
+  EXPECT_EQ(nullptr, empty_or_error.value());
+
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: bar
+    domains: ["*"]
+    routes:
+      - match: { prefix: "/single" }
+        route: { cluster: baz }
+      - match: { prefix: "/weighted" }
+        route:
+          weighted_clusters:
+            clusters:
+              - name: baz
+                weight: 100
+)EOF";
+  factory_context_.cluster_manager_.initializeClusters({"baz"}, {});
+  const TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                              creation_status_);
+
+  for (const char* path : {"/single", "/weighted"}) {
+    const auto route = config.route(genHeaders("host", path, "GET"), 0);
+    ASSERT_NE(nullptr, route.route);
+    EXPECT_EQ(nullptr, route->mostSpecificPerFilterConfig("test.filter"));
+    EXPECT_TRUE(route->perFilterConfigs("test.filter").empty());
+    EXPECT_EQ(std::nullopt, route->filterDisabled("test.filter"));
+  }
 }
 
 class RouteMatchOverrideTest : public testing::Test, public ConfigImplTestBase {};

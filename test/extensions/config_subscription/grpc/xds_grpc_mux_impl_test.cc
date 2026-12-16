@@ -4,6 +4,8 @@
 #include "envoy/config/endpoint/v3/endpoint.pb.h"
 #include "envoy/config/endpoint/v3/endpoint.pb.validate.h"
 #include "envoy/event/timer.h"
+#include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
+#include "envoy/extensions/transport_sockets/tls/v3/secret.pb.validate.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
 #include "source/common/common/empty_string.h"
@@ -89,7 +91,9 @@ public:
             random_),
         /*target_xds_authority_=*/"",
         /*eds_resources_cache_=*/std::unique_ptr<MockEdsResourcesCache>(eds_resources_cache_),
-        /*skip_subsequent_node_=*/true};
+        /*skip_subsequent_node_=*/true,
+        /*load_stats_reporter_factory_=*/nullptr,
+        /*reuse_unchanged_resources_=*/reuse_unchanged_resources_};
     grpc_mux_ = std::make_unique<XdsMux::GrpcMuxSotw>(grpc_mux_context);
   }
 
@@ -154,6 +158,7 @@ public:
   Stats::Gauge& control_plane_connected_state_;
   Stats::Gauge& control_plane_pending_requests_;
   MockEdsResourcesCache* eds_resources_cache_{nullptr};
+  bool reuse_unchanged_resources_{false};
 };
 
 class GrpcMuxImplTest : public GrpcMuxImplTestBase {
@@ -303,6 +308,75 @@ TEST_P(GrpcMuxImplTest, TypeUrlMismatch) {
     grpc_mux_->onDiscoveryResponse(std::move(invalid_response), control_plane_stats_);
   }
   expectSendMessage("type_url_foo", {}, "");
+}
+
+class GrpcMuxImplReuseTest : public GrpcMuxImplTest {
+public:
+  void startWithReuse() {
+    reuse_unchanged_resources_ = true;
+    setup();
+    EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+    EXPECT_CALL(async_stream_, sendMessageRaw_(_, false)).Times(testing::AnyNumber());
+  }
+
+  void sendLoadAssignment(const std::string& name, const std::string& version) {
+    auto response = std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>();
+    response->set_type_url(Config::TestTypeUrl::get().ClusterLoadAssignment);
+    response->set_version_info(version);
+    envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
+    load_assignment.set_cluster_name(name);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
+    grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
+  }
+
+  uint64_t hits() { return stats_.counter("control_plane.resource_reuse_hit").value(); }
+  uint64_t misses() { return stats_.counter("control_plane.resource_reuse_miss").value(); }
+};
+
+INSTANTIATE_TEST_SUITE_P(GrpcMuxImpl, GrpcMuxImplReuseTest, ::testing::Bool());
+
+TEST_P(GrpcMuxImplReuseTest, UnchangedResourceIsReused) {
+  startWithReuse();
+  auto watch = makeWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {"x"});
+  grpc_mux_->start();
+  sendLoadAssignment("x", "1");
+  sendLoadAssignment("x", "2");
+  EXPECT_EQ(1, hits());
+  EXPECT_EQ(1, misses());
+}
+
+// The type keeps no decodes once its last watch is gone, including from a response that arrives
+// after that.
+TEST_P(GrpcMuxImplReuseTest, LastWatchRemovalForgetsDecodes) {
+  startWithReuse();
+  auto watch = makeWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {"x"});
+  grpc_mux_->start();
+  sendLoadAssignment("x", "1");
+  watch.reset();
+  sendLoadAssignment("x", "2");
+
+  watch = makeWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {"x"});
+  sendLoadAssignment("x", "3");
+  EXPECT_EQ(0, hits());
+  EXPECT_EQ(3, misses());
+}
+
+// A last watch removed while its update is delivered also leaves no decodes.
+TEST_P(GrpcMuxImplReuseTest, LastWatchRemovedDuringUpdateForgetsDecodes) {
+  startWithReuse();
+  auto watch = makeWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {"x"});
+  grpc_mux_->start();
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, "1")).WillOnce(testing::InvokeWithoutArgs([&watch]() {
+    watch.reset();
+    return absl::OkStatus();
+  }));
+  sendLoadAssignment("x", "1");
+
+  watch = makeWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {"x"});
+  sendLoadAssignment("x", "2");
+  EXPECT_EQ(0, hits());
+  EXPECT_EQ(2, misses());
 }
 
 TEST_P(GrpcMuxImplTest, RpcErrorMessageTruncated) {
@@ -1670,6 +1744,18 @@ public:
 
 INSTANTIATE_TEST_SUITE_P(GrpcMuxImpl, GrpcMuxImplConfigTrackerTest, ::testing::Bool());
 
+TEST_P(GrpcMuxImplConfigTrackerTest, XdsConfigTrackerSkipsUnsubscriptionsWhileDisabled) {
+  xds_config_tracker_.enabled_ = false;
+  auto watch = grpc_mux_->addWatch(type_url_, {"x", "y"}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(xds_config_tracker_, onResourceUnsubscribed(_, _)).Times(0);
+  watch->update({"y"});
+  testing::Mock::VerifyAndClearExpectations(&xds_config_tracker_);
+
+  xds_config_tracker_.enabled_ = true;
+  EXPECT_CALL(xds_config_tracker_, onResourceUnsubscribed(type_url_, "y"));
+  watch.reset();
+}
+
 TEST_P(GrpcMuxImplConfigTrackerTest, XdsConfigTrackerUnsubscriptionTest) {
   // 1. Add watch1 for {"x", "y"}
   auto watch1 = grpc_mux_->addWatch(type_url_, {"x", "y"}, callbacks_, resource_decoder_, {});
@@ -1726,6 +1812,44 @@ TEST_P(GrpcMuxImplConfigTrackerTest, XdsConfigTrackerTransitionToWildcardTest) {
 
   // Update to wildcard (empty set)
   watch->update({});
+}
+
+TEST_P(GrpcMuxImplTest, ReplaysCachedSecretToLateWatch) {
+  setup();
+  const std::string& type_url = Config::TestTypeUrl::get().Secret;
+  auto decoder = std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
+      envoy::extensions::transport_sockets::tls::v3::Secret>>("name");
+  auto* replay_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  NiceMock<MockSubscriptionCallbacks> callbacks1;
+  auto watch1 = makeWatch(type_url, {"alice"}, callbacks1, decoder);
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage(type_url, {"alice"}, "", true);
+  grpc_mux_->start();
+
+  auto response = std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>();
+  response->set_type_url(type_url);
+  response->set_version_info("1");
+  envoy::extensions::transport_sockets::tls::v3::Secret secret;
+  secret.set_name("alice");
+  std::ignore = response->add_resources()->PackFrom(secret);
+  EXPECT_CALL(callbacks1, onConfigUpdate(_, "1"));
+  expectSendMessage(type_url, {"alice"}, "1");
+  grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
+
+  // No new request for an already-subscribed name; the cache replays with the SotW form.
+  EXPECT_CALL(*replay_cb, scheduleCallbackNextIteration());
+  NiceMock<MockSubscriptionCallbacks> callbacks2;
+  auto watch2 = makeWatch(type_url, {"alice"}, callbacks2, decoder);
+  EXPECT_CALL(callbacks2, onConfigUpdate(_, "1"))
+      .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        EXPECT_EQ(1, resources.size());
+        EXPECT_TRUE(resources[0].get().fromCache());
+        return absl::OkStatus();
+      });
+  replay_cb->invokeCallback();
+
+  // Unsubscribe when the last watch on "alice" goes away.
+  expectSendMessage(type_url, {}, "1");
 }
 
 } // namespace

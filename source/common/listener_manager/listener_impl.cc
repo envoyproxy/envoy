@@ -24,8 +24,10 @@
 #include "source/common/listener_manager/active_raw_udp_listener_config.h"
 #include "source/common/listener_manager/filter_chain_manager_impl.h"
 #include "source/common/listener_manager/listener_manager_impl.h"
+#include "source/common/network/address_impl.h"
 #include "source/common/network/connection_balancer_impl.h"
 #include "source/common/network/resolver_impl.h"
+#include "source/common/network/socket_interface.h"
 #include "source/common/network/socket_option_factory.h"
 #include "source/common/network/socket_option_impl.h"
 #include "source/common/network/udp_listener_impl.h"
@@ -112,6 +114,29 @@ bool containsAddress(const std::vector<Network::Address::InstanceConstSharedPtr>
                      [&address](const Network::Address::InstanceConstSharedPtr& other) {
                        return *other == address;
                      });
+}
+
+// Whether the configs of two equal addresses give their sockets different IPV6_V6ONLY modes, which
+// the address equality does not compare, so both addresses are IPv6 when the first is. Only a TCP
+// listener takes new sockets for another mode, since it closes the sockets of the listener it
+// replaces when that listener drains, while a UDP listener keeps them through the drain and they
+// would keep receiving the IPv6 datagrams.
+bool socketModesDiffer(Network::Socket::Type socket_type, const Network::Address::Instance& address,
+                       const Network::Address::Instance& other) {
+  return socket_type == Network::Socket::Type::Stream && ListenerImpl::comparesV6only(address) &&
+         address.ip()->ipv6()->v6only() != other.ip()->ipv6()->v6only();
+}
+
+// Whether socket options set IPV6_V6ONLY on a TCP IPv6 socket before it binds, which then decides
+// the mode of the socket rather than ipv4_compat.
+bool optionsSetV6only(
+    const Protobuf::RepeatedPtrField<envoy::config::core::v3::SocketOption>& options) {
+  return std::any_of(
+      options.begin(), options.end(), [](const envoy::config::core::v3::SocketOption& option) {
+        return option.level() == IPPROTO_IPV6 && option.name() == IPV6_V6ONLY &&
+               !(option.type().has_datagram() && !option.type().has_stream()) &&
+               option.ip_version() != envoy::config::core::v3::SocketOption::SOCKET_IP_VERSION_IPV4;
+      });
 }
 
 } // namespace
@@ -388,14 +413,14 @@ absl::StatusOr<std::unique_ptr<ListenerImpl>>
 ListenerImpl::create(const envoy::config::listener::v3::Listener& config,
                      const std::string& version_info, ListenerManagerImpl& parent,
                      const std::string& name, bool added_via_api, bool workers_started,
-                     uint64_t hash) {
+                     uint64_t hash, uint64_t serialized_hash) {
   auto stats_scope_pair_or_error = generateListenerStatsScope(config, parent.server_);
   RETURN_IF_NOT_OK_REF(stats_scope_pair_or_error.status());
 
   absl::Status creation_status = absl::OkStatus();
   auto ret = std::unique_ptr<ListenerImpl>(
       new ListenerImpl(config, version_info, parent, name, added_via_api, workers_started, hash,
-                       std::move(stats_scope_pair_or_error->first),
+                       serialized_hash, std::move(stats_scope_pair_or_error->first),
                        std::move(stats_scope_pair_or_error->second), creation_status));
   RETURN_IF_NOT_OK(creation_status);
   return ret;
@@ -404,7 +429,7 @@ ListenerImpl::create(const envoy::config::listener::v3::Listener& config,
 ListenerImpl::ListenerImpl(const envoy::config::listener::v3::Listener& config,
                            const std::string& version_info, ListenerManagerImpl& parent,
                            const std::string& name, bool added_via_api, bool workers_started,
-                           uint64_t hash, Stats::ScopeSharedPtr scope,
+                           uint64_t hash, uint64_t serialized_hash, Stats::ScopeSharedPtr scope,
                            Stats::ScopeSharedPtr listener_scope, absl::Status& creation_status)
     : parent_(parent),
       socket_type_(config.has_internal_listener()
@@ -419,6 +444,7 @@ ListenerImpl::ListenerImpl(const envoy::config::listener::v3::Listener& config,
           PROTOBUF_GET_MS_OR_DEFAULT(config, per_connection_buffer_high_watermark_timeout, 0))),
       listener_tag_(parent_.factory_->nextListenerTag()), name_(name),
       added_via_api_(added_via_api), workers_started_(workers_started), maybe_stale_hash_(hash),
+      serialized_config_hash_(serialized_hash),
       tcp_backlog_size_(
           PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, tcp_backlog_size, ENVOY_TCP_BACKLOG_SIZE)),
       max_connections_to_accept_per_socket_event_(
@@ -465,6 +491,7 @@ ListenerImpl::ListenerImpl(const envoy::config::listener::v3::Listener& config,
           POOL_COUNTER(listener_factory_context_->listenerScope()))}) {
   std::vector<Network::Socket::OptionsSharedPtr> address_opts_list;
   SET_AND_RETURN_IF_NOT_OK(buildAddresses(config, address_opts_list), creation_status);
+  ASSERT(v6only_set_by_socket_options_.size() == addresses_.size());
 
   const Runtime::Snapshot::ConstStringOptRef runtime_val =
       listener_factory_context_->serverFactoryContext().runtime().snapshot().get(
@@ -517,7 +544,7 @@ ListenerImpl::ListenerImpl(ListenerImpl& origin,
                            const envoy::config::listener::v3::Listener& config,
                            const std::string& version_info, ListenerManagerImpl& parent,
                            const std::string& name, bool added_via_api, bool workers_started,
-                           uint64_t hash, bool in_place_address_update,
+                           uint64_t hash, uint64_t serialized_hash, bool in_place_address_update,
                            absl::Status& creation_status)
     : parent_(parent), addresses_(origin.addresses_), socket_type_(origin.socket_type_),
       bind_to_port_(shouldBindToPort(config)), mptcp_enabled_(config.enable_mptcp()),
@@ -529,8 +556,9 @@ ListenerImpl::ListenerImpl(ListenerImpl& origin,
           PROTOBUF_GET_MS_OR_DEFAULT(config, per_connection_buffer_high_watermark_timeout, 0))),
       listener_tag_(origin.listener_tag_), name_(name), added_via_api_(added_via_api),
       workers_started_(workers_started), in_place_address_update_(in_place_address_update),
-      maybe_stale_hash_(hash), tcp_backlog_size_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(
-                                   config, tcp_backlog_size, ENVOY_TCP_BACKLOG_SIZE)),
+      maybe_stale_hash_(hash), serialized_config_hash_(serialized_hash),
+      tcp_backlog_size_(
+          PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, tcp_backlog_size, ENVOY_TCP_BACKLOG_SIZE)),
       max_connections_to_accept_per_socket_event_(
           PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, max_connections_to_accept_per_socket_event,
                                           Network::DefaultMaxConnectionsToAcceptPerSocketEvent)),
@@ -545,6 +573,7 @@ ListenerImpl::ListenerImpl(ListenerImpl& origin,
           fmt::format("Listener-local-init-manager {} {}", name, hash))),
       config_maybe_partial_filter_chains_(config), version_info_(version_info),
       listen_socket_options_list_(origin.listen_socket_options_list_),
+      v6only_set_by_socket_options_(origin.v6only_set_by_socket_options_),
       listener_filters_timeout_(
           PROTOBUF_GET_MS_OR_DEFAULT(config, listener_filters_timeout, 15000)),
       continue_on_listener_filters_timeout_(config.continue_on_listener_filters_timeout()),
@@ -570,8 +599,10 @@ ListenerImpl::ListenerImpl(ListenerImpl& origin,
   if (in_place_address_update_) {
     addresses_.clear();
     listen_socket_options_list_.clear();
+    v6only_set_by_socket_options_.clear();
     std::vector<Network::Socket::OptionsSharedPtr> address_opts_list;
     SET_AND_RETURN_IF_NOT_OK(buildAddresses(config, address_opts_list), creation_status);
+    ASSERT(v6only_set_by_socket_options_.size() == addresses_.size());
     buildListenSocketOptions(config, address_opts_list);
     // Drop the connection balancers of the removed addresses, so that they do not pile up over the
     // updates.
@@ -610,6 +641,7 @@ ListenerImpl::buildAddresses(const envoy::config::listener::v3::Listener& config
         std::make_shared<Network::Address::EnvoyInternalInstance>(config.name()));
     address_opts_list.emplace_back(
         Network::SocketOptionFactory::buildLiteralOptions(config.socket_options()));
+    v6only_set_by_socket_options_.push_back(false);
     return absl::OkStatus();
   }
   // All the addresses should be same socket type, so get the first address's socket type is
@@ -631,6 +663,7 @@ ListenerImpl::buildAddresses(const envoy::config::listener::v3::Listener& config
   addListenSocketOptions(
       opts, Network::SocketOptionFactory::buildLiteralOptions(config.socket_options()));
   address_opts_list.emplace_back(opts);
+  v6only_set_by_socket_options_.push_back(optionsSetV6only(config.socket_options()));
 
   for (auto i = 0; i < config.additional_addresses_size(); i++) {
     if (socket_type_ !=
@@ -667,15 +700,13 @@ ListenerImpl::buildAddresses(const envoy::config::listener::v3::Listener& config
       addListenSocketOptions(opts, additional_keepalive_opts);
     }
 
-    if (config.additional_addresses(i).has_socket_options()) {
-      addListenSocketOptions(opts,
-                             Network::SocketOptionFactory::buildLiteralOptions(
-                                 config.additional_addresses(i).socket_options().socket_options()));
-    } else {
-      addListenSocketOptions(
-          opts, Network::SocketOptionFactory::buildLiteralOptions(config.socket_options()));
-    }
+    const auto& socket_options =
+        config.additional_addresses(i).has_socket_options()
+            ? config.additional_addresses(i).socket_options().socket_options()
+            : config.socket_options();
+    addListenSocketOptions(opts, Network::SocketOptionFactory::buildLiteralOptions(socket_options));
     address_opts_list.emplace_back(opts);
+    v6only_set_by_socket_options_.push_back(optionsSetV6only(socket_options));
   }
   return absl::OkStatus();
 }
@@ -1249,8 +1280,8 @@ void ListenerImpl::dumpListenerConfig(Protobuf::Any& dump) const {
 
 void ListenerImpl::debugLog(const std::string& message) {
   UNREFERENCED_PARAMETER(message);
-  ENVOY_LOG(debug, "{}: name={}, original_hash={}, tag={}, address={}", message, name_,
-            maybe_stale_hash_, listener_tag_,
+  ENVOY_LOG(debug, "{}: name={}, original_hash={}, serialized_hash={}, tag={}, address={}", message,
+            name_, maybe_stale_hash_, serialized_config_hash_, listener_tag_,
             absl::StrJoin(addresses_, ",", Network::AddressStrFormatter()));
 }
 
@@ -1418,19 +1449,18 @@ ListenerImpl::listenSocketFactory(const Network::Address::Instance& address) con
   return iter == socket_factories_.end() ? nullptr : iter->get();
 }
 
-absl::StatusOr<ListenerImplPtr>
-ListenerImpl::newListenerWithFilterChain(const envoy::config::listener::v3::Listener& config,
-                                         const std::string& version_info, bool workers_started,
-                                         uint64_t hash, InPlaceUpdate in_place_update) {
+absl::StatusOr<ListenerImplPtr> ListenerImpl::newListenerWithFilterChain(
+    const envoy::config::listener::v3::Listener& config, const std::string& version_info,
+    bool workers_started, uint64_t hash, uint64_t serialized_hash, InPlaceUpdate in_place_update) {
 
   absl::Status creation_status = absl::OkStatus();
   const bool in_place_address_update = in_place_update == InPlaceUpdate::FilterChainsAndAddresses;
   // Use WrapUnique since the constructor is private.
-  auto ret = absl::WrapUnique(
-      new ListenerImpl(*this, config, in_place_address_update ? version_info : version_info_,
-                       parent_, name_, added_via_api_,
-                       /* new new workers started state */ workers_started,
-                       /* use new hash */ hash, in_place_address_update, creation_status));
+  auto ret = absl::WrapUnique(new ListenerImpl(
+      *this, config, in_place_address_update ? version_info : version_info_, parent_, name_,
+      added_via_api_,
+      /* new new workers started state */ workers_started,
+      /* use new hash */ hash, serialized_hash, in_place_address_update, creation_status));
   RETURN_IF_NOT_OK(creation_status);
   return ret;
 }
@@ -1442,13 +1472,12 @@ void ListenerImpl::diffFilterChain(const ListenerImpl& another_listener,
   }
 
   // Filter chain manager maintains an optional default filter chain besides the filter chains
-  // indexed by message.
-  if (auto eq = MessageUtil();
-      filter_chain_manager_->defaultFilterChainMessage().has_value() &&
-      (!another_listener.filter_chain_manager_->defaultFilterChainMessage().has_value() ||
-       !eq(*another_listener.filter_chain_manager_->defaultFilterChainMessage(),
-           *filter_chain_manager_->defaultFilterChainMessage()))) {
-    callback(*filter_chain_manager_->defaultFilterChain());
+  // indexed by their serialized messages. The new listener of an in place update is built from
+  // this one, so it holds the same default filter chain exactly when it reuses it.
+  const auto& default_filter_chain = filter_chain_manager_->defaultFilterChain();
+  if (default_filter_chain != nullptr &&
+      default_filter_chain != another_listener.filter_chain_manager_->defaultFilterChain()) {
+    callback(*default_filter_chain);
   }
 }
 
@@ -1522,6 +1551,42 @@ bool ListenerImpl::getReusePortOrDefault(Server::Instance& server,
   return initial_reuse_port_value;
 }
 
+bool ListenerImpl::comparesV6only(const Network::Address::Instance& address) {
+  // A socket that forceV6() makes never sets IPV6_V6ONLY, and the options of a socket that a socket
+  // interface other than the process default makes may not follow the address either.
+  return address.ip() != nullptr && address.ip()->ipv6() != nullptr &&
+         address.ip()->isAnyAddress() && !Network::Address::forceV6() &&
+         &address.socketInterface() == &Network::SocketInterfaceSingleton::get() &&
+         Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.listener_socket_reuse_compares_v6only");
+}
+
+std::optional<bool> ListenerImpl::socketFlag(Network::IoHandle& io_handle, int level, int optname) {
+  int value = 0;
+  socklen_t size = sizeof(value);
+  if (SOCKET_FAILURE(io_handle.getOption(level, optname, &value, &size).return_value_)) {
+    return std::nullopt;
+  }
+  return value != 0;
+}
+
+bool ListenerImpl::socketOptionsSetV6only(uint32_t address_index) const {
+  ASSERT(address_index < v6only_set_by_socket_options_.size());
+  return v6only_set_by_socket_options_[address_index];
+}
+
+bool ListenerImpl::socketsReusePort() const {
+  // A socket cloned from a listener without reuse port does not have SO_REUSEPORT, and the socket
+  // of a listener that does not bind has no handle.
+  return std::all_of(
+      socket_factories_.begin(), socket_factories_.end(),
+      [](const Network::ListenSocketFactoryPtr& socket_factory) {
+        const Network::SocketSharedPtr socket = socket_factory->getListenSocket(0);
+        return socket->isOpen() &&
+               socketFlag(socket->ioHandle(), SOL_SOCKET, SO_REUSEPORT).value_or(false);
+      });
+}
+
 bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   // First, check if the listener has the same socket type and the same number of addresses.
   if (socket_type_ != other.socket_type_ || addresses_.size() != other.addresses().size()) {
@@ -1534,11 +1599,27 @@ bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   // zero port addresses, only need to ensure there are the same number of zero
   // port addresses. So create a copy of other's addresses here, remove it for any
   // finding to avoid matching same zero port address to the same one.
+  //
+  // A bound socket keeps its IPV6_V6ONLY mode, so an address of the other mode needs a new socket.
+  // It binds beside the old one only when both set SO_REUSEPORT, so otherwise the listener keeps
+  // the old socket, and cloneSocketFactoryFrom() warns. The modes compared are those of the
+  // configs, so a socket kept with another mode stays until the address gets new sockets. A
+  // listener that does not bind holds no socket, and one that holds no socket yet opens them with
+  // the reuse port of its config.
+  const bool compares_modes = bindToPort() && reuse_port_ && other.reuse_port_;
   auto other_addresses = other.addresses();
-  for (auto& addr : addresses()) {
+  for (uint32_t i = 0; i < addresses_.size(); i++) {
+    const Network::Address::InstanceConstSharedPtr& addr = addresses_[i];
+    // Equal socket options, which the third check requires in address order, set the same mode on
+    // both sockets.
+    const bool compares_address_modes = compares_modes && !socketOptionsSetV6only(i);
     auto iter = std::find_if(other_addresses.begin(), other_addresses.end(),
-                             [&addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
-                               return *addr == *other_addr;
+                             [this, &other, compares_address_modes,
+                              &addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
+                               return *addr == *other_addr &&
+                                      !(compares_address_modes &&
+                                        socketModesDiffer(socket_type_, *addr, *other_addr) &&
+                                        socketsReusePort() && other.socketsReusePort());
                              });
     if (iter == other_addresses.end()) {
       return false;
@@ -1597,6 +1678,28 @@ absl::Status ListenerImpl::cloneSocketFactoryFrom(const ListenerImpl& other) {
     // socket_options, tcp_fast_open_queue_length) are already covered by socketOptionsEqual() and
     // cause a full socket drain/recreate when changed.
     RETURN_IF_NOT_OK(addSocketFactory(socket_factory->clone(tcp_backlog_size_)));
+  }
+  // hasCompatibleAddress() keeps a socket of another IPV6_V6ONLY mode unless both sockets use reuse
+  // port. The mode is read from the cloned socket, which an earlier listener or the hot restart
+  // parent bound.
+  if (bindToPort() && socket_type_ == Network::Socket::Type::Stream) {
+    for (uint32_t i = 0; i < addresses_.size(); i++) {
+      const Network::Address::InstanceConstSharedPtr& address = addresses_[i];
+      Network::ListenSocketFactory* socket_factory = other.listenSocketFactory(*address);
+      // A listener that did not bind, which an update to bind_to_port clones, has no handle.
+      if (socket_factory == nullptr || !comparesV6only(*address) || socketOptionsSetV6only(i) ||
+          !socket_factory->getListenSocket(0)->isOpen()) {
+        continue;
+      }
+      const std::optional<bool> v6only =
+          socketFlag(socket_factory->getListenSocket(0)->ioHandle(), IPPROTO_IPV6, IPV6_V6ONLY);
+      if (v6only.has_value() && *v6only != address->ip()->ipv6()->v6only()) {
+        ENVOY_LOG(warn,
+                  "listener '{}' keeps the socket for address {}, whose IPV6_V6ONLY mode differs "
+                  "from the ipv4_compat of the listener, until the address gets new sockets",
+                  name_, address->asStringView());
+      }
+    }
   }
   return absl::OkStatus();
 }

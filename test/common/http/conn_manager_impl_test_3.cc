@@ -2482,7 +2482,7 @@ TEST_F(HttpConnectionManagerImplTest, HeaderValidatorRejectGrpcRequest) {
         {"content-type", "application/grpc"}, // Make Envoy interpret this request as gRPC call
         {":authority", "host"},
         {":path", "/something"},
-        {":method", "GET"}}};
+        {":method", "POST"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     data.drain(4);
     return Http::okStatus();
@@ -2544,7 +2544,7 @@ TEST_F(HttpConnectionManagerImplTest, HeaderValidatorRedirectGrpcRequest) {
         {"content-type", "application/grpc"}, // Make Envoy interpret this request as gRPC call
         {":authority", "host"},
         {":path", "/something"},
-        {":method", "GET"}}};
+        {":method", "POST"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     data.drain(4);
     return Http::okStatus();
@@ -3638,8 +3638,7 @@ TEST_F(HttpConnectionManagerImplTest, ProactiveDrainIdleConnection) {
   EXPECT_EQ(1U, stats_.named_.downstream_cx_drain_close_.value());
 
   EXPECT_CALL(*codec_, goAway());
-  EXPECT_CALL(filter_callbacks_.connection_,
-              close(Network::ConnectionCloseType::FlushWriteAndDelay, _));
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite, _));
   EXPECT_CALL(*proactive_drain_timer, disableTimer());
   EXPECT_CALL(*drain_timer, disableTimer());
   drain_timer->invokeCallback();

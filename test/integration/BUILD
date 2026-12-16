@@ -364,6 +364,7 @@ envoy_cc_test(
     deps = [
         ":http_integration_lib",
         "//source/common/upstream:load_balancer_context_base_lib",
+        "//source/extensions/load_balancing_policies/ring_hash:config",
         "//test/config:utility_lib",
         "//test/integration/filters:eds_ready_filter_config_lib",
         "//test/test_common:network_utility_lib",
@@ -1046,12 +1047,20 @@ envoy_cc_test(
         "coverage": {"link": "linux_x64_large"},
         "tsan": {"link": "linux_x64_small"},
     },
+    shard_count = 4,
     tags = [
         "cpu:3",
     ],
     deps = [
         ":http_integration_lib",
         ":integration_lib",
+        ":test_host_predicate_proto_cc_proto",
+        "//envoy/grpc:status",
+        "//envoy/stream_info:filter_state_interface",
+        "//envoy/upstream:retry_interface",
+        "//source/common/common:macros",
+        "//source/extensions/filters/http/common:pass_through_filter_lib",
+        "//test/config:utility_lib",
         "//test/integration/filters:add_header_filter_config_lib",
         "//test/integration/filters:add_header_filter_proto_cc_proto",
         "//test/integration/filters:async_upstream_filter_lib",
@@ -1060,9 +1069,16 @@ envoy_cc_test(
         "//test/integration/filters:on_local_reply_filter_config_lib",
         "//test/integration/filters:repick_cluster_filter_lib",
         "//test/integration/filters:test_filters_proto_cc_proto",
+        "//test/mocks/http:http_mocks",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/access_loggers/file/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/router/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/filters/http/upstream_codec/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
     ],
 )
@@ -1374,6 +1390,7 @@ envoy_cc_test(
         "//test/integration/filters:metadata_control_filter_lib",
         "//test/integration/filters:non_terminal_encoding_filter_lib",
         "//test/integration/filters:on_local_reply_filter_config_lib",
+        "//test/integration/filters:per_filter_buffer_test_filters_lib",
         "//test/integration/filters:remove_response_headers_lib",
         "//test/integration/filters:reset_stream_filter_config_lib",
         "//test/integration/filters:stop_iteration_and_continue",
@@ -1381,6 +1398,7 @@ envoy_cc_test(
         "//test/integration/filters:wait_for_whole_request_and_response_config_lib",
         "//test/test_common:logging_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -1543,6 +1561,7 @@ envoy_cc_test(
     ],
     deps = [
         ":http_protocol_integration_lib",
+        "//source/common/common:cleanup_lib",
         "//source/common/http:header_map_lib",
         "//source/extensions/filters/http/buffer:config",
         "//test/integration/filters:encoder_decoder_buffer_filter_lib",
@@ -1593,6 +1612,8 @@ envoy_cc_test(
     ],
     deps = [
         ":http_protocol_integration_lib",
+        ":socket_interface_swap_lib",
+        "//envoy/common:optref_lib",
         "//envoy/http:header_map_interface",
         "//source/common/stats:histogram_lib",
         "//source/common/stats:stats_matcher_lib",
@@ -1600,6 +1621,7 @@ envoy_cc_test(
         "//test/common/stats:stat_test_utility_lib",
         "//test/test_common:stats_utility_lib",
         "//test/test_common:status_utility_lib",
+        "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
@@ -1985,6 +2007,7 @@ envoy_cc_test_library(
         "//envoy/server:options_interface",
         "//envoy/server:process_context_interface",
         "//envoy/stats:stats_interface",
+        "//envoy/stats:tag_interface",
         "//source/common/api:api_lib",
         "//source/common/common:assert_lib",
         "//source/common/common:cleanup_lib",
@@ -2174,6 +2197,7 @@ envoy_cc_test(
         "//test/integration/filters:stop_iteration_and_continue",
         "//test/mocks/http:http_mocks",
         "//test/test_common:registry_lib",
+        "//test/test_common:simulated_time_system_lib",
         "//test/test_common:threadsafe_singleton_injector_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
@@ -2233,6 +2257,19 @@ envoy_cc_test_library(
     hdrs = ["websocket_integration_test.h"],
 )
 
+envoy_cc_test_library(
+    name = "websocket_handshake_test_utility_lib",
+    hdrs = ["websocket_handshake_test_utility.h"],
+    deps = [
+        "//envoy/http:codec_interface",
+        "//envoy/http:header_map_interface",
+        "//source/common/http:headers_lib",
+        "//source/common/http:utility_lib",
+        "//source/common/websocket:handshake_lib",
+        "//test/test_common:utility_lib",
+    ],
+)
+
 envoy_cc_test(
     name = "websocket_integration_test",
     srcs = ["websocket_integration_test.cc"],
@@ -2245,6 +2282,7 @@ envoy_cc_test(
     shard_count = 8,
     deps = [
         ":http_protocol_integration_lib",
+        ":websocket_handshake_test_utility_lib",
         ":websocket_integration_test_lib",
         "//source/common/http:header_map_lib",
         "//source/extensions/access_loggers/file:config",
@@ -2316,6 +2354,7 @@ envoy_cc_test(
 
 envoy_cc_test(
     name = "load_stats_integration_test",
+    size = "large",
     srcs = ["load_stats_integration_test.cc"],
     rbe_pool = {
         "gcc": {"build": "linux_x64_small"},
@@ -2323,9 +2362,17 @@ envoy_cc_test(
         "coverage": {"link": "linux_x64_large"},
         "tsan": {"link": "linux_x64_small"},
     },
+    # Every test waits for load reports in real time, and runs with
+    # envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+    # Shard it enough to bring the run time in line with other integration tests.
+    shard_count = 2,
     deps = [
         ":http_integration_lib",
+        "//envoy/network:address_interface",
+        "//source/common/common:fmt_lib",
+        "//test/common/grpc:grpc_client_integration_lib",
         "//test/config:utility_lib",
+        "//test/test_common:environment_lib",
         "//test/test_common:network_utility_lib",
         "//test/test_common:resources_lib",
         "//test/test_common:utility_lib",
@@ -2653,7 +2700,6 @@ envoy_cc_test(
         "sds_dynamic_integration_test.cc",
     ],
     data = [
-        "sds_dynamic_key_rotation_setup.sh",
         "//test/config/integration/certs",
     ],
     rbe_pool = {
@@ -2680,7 +2726,9 @@ envoy_cc_test(
         "//source/common/event:dispatcher_lib",
         "//source/common/network:connection_lib",
         "//source/common/network:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/ssl:ssl_lib",
+        "//source/common/stats:thread_local_store_lib",
         "//source/common/tls:context_config_lib",
         "//source/common/tls:context_lib",
         "//source/common/tls:utility_lib",
@@ -2769,6 +2817,7 @@ envoy_cc_test(
     deps = [
         ":fake_access_log_lib",
         ":integration_lib",
+        ":socket_interface_swap_lib",
         ":tcp_proxy_integration_proto_cc_proto",
         ":tcp_proxy_integration_test_lib",
         "//source/common/config:api_version_lib",
@@ -2870,12 +2919,15 @@ envoy_cc_test(
         ":http_integration_lib",
         ":http_protocol_integration_lib",
         ":tcp_tunneling_integration_lib",
+        ":websocket_handshake_test_utility_lib",
         "//source/extensions/filters/network/tcp_proxy:config",
         "//source/extensions/upstreams/http/tcp:config",
         "//test/integration/filters:add_header_filter_config_lib",
         "//test/integration/filters:add_header_filter_proto_cc_proto",
+        "//test/integration/filters:local_reply_during_host_selection_filter_lib",
         "//test/integration/filters:stop_in_headers_continue_in_data_filter_lib",
         "//test/integration/filters:stop_iteration_and_continue",
+        "//test/integration/filters:test_filters_proto_cc_proto",
         "//test/test_common:logging_lib",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
@@ -3113,6 +3165,7 @@ envoy_cc_test(
     deps = [
         ":http_integration_lib",
         ":http_protocol_integration_lib",
+        "//source/common/protobuf:utility_lib",
         "//source/common/tls:context_config_lib",
         "//source/common/tls:context_lib",
         "//source/extensions/filters/network/tcp_proxy:config",
@@ -3126,7 +3179,10 @@ envoy_cc_test(
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/runtime/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/secret/v3:pkg_cc_proto",
     ],
