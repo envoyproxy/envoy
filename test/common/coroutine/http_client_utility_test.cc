@@ -245,6 +245,20 @@ TEST_F(HttpClientUtilityTest, RequestRejectsNullMessage) {
   EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(HttpClientUtilityTest, RequestPreCancelledBeforeStartDoesNotStartStream) {
+  // No start() expectation on the strict mock: a pre-cancelled request must bail out before
+  // starting a stream or sending headers.
+  std::optional<ResponseResult> result;
+  auto h = launch(
+      request(async_client_, makeRequestMessage("/pre-cancelled", "body"),
+              Envoy::Http::AsyncClient::StreamOptions()),
+      executor_, [&](ResponseResult r) { result = std::move(r); }, StartMode::Scheduled);
+  h.cancel();
+  executor_->drain();
+  ASSERT_TRUE(result.has_value());
+  EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kCancelled));
+}
+
 TEST_F(HttpClientUtilityTest, RequestStartsLazilyAndSendsHeaderOnlyRequest) {
   // Creating the task does not call start().
   auto task = request(async_client_, makeRequestMessage("/lazy"),

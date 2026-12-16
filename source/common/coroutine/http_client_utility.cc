@@ -68,6 +68,7 @@ request(Envoy::Http::AsyncClient& async_client, Envoy::Http::RequestMessagePtr r
   if (request == nullptr) {
     co_return absl::InvalidArgumentError("request must not be null");
   }
+  CO_RETURN_IF_ERROR(co_await checkCancelled());
   ASSIGN_OR_CO_RETURN(auto stream, startWithoutStreamInfo(async_client, options));
 
   auto headers =
