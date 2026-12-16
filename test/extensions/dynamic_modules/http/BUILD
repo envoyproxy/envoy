@@ -137,6 +137,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/filters/http/dynamic_modules:filter_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/http:http_mocks",
+        "//test/mocks/server:overload_manager_mocks",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "//test/mocks/upstream:thread_local_cluster_mocks",
@@ -251,7 +252,10 @@ envoy_extension_cc_dyn_module_test(
     env = {
         "GODEBUG": "cgocheck=0",
     },
-    extension_names = ["envoy.filters.http.dynamic_modules"],
+    extension_names = [
+        "envoy.filters.http.composite",
+        "envoy.filters.http.dynamic_modules",
+    ],
     rbe_pool = {
         "gcc": {"build": "linux_x64_small"},
         "openssl": {"link": "linux_x64_small"},
@@ -266,6 +270,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/common/common:minimal_logger_lib",
         "//source/common/protobuf",
         "//source/extensions/dynamic_modules:abi_impl",
+        "//source/extensions/filters/http/composite:config",
         "//source/extensions/filters/http/dynamic_modules:abi_impl",
         "//source/extensions/filters/http/dynamic_modules:factory_registration",
         "//test/extensions/dynamic_modules:util",
@@ -273,8 +278,10 @@ envoy_extension_cc_dyn_module_test(
         "//test/integration:base_overload_integration_test_lib",
         "//test/integration:http_integration_lib",
         "//test/integration/filters:add_encode_metadata_filter_lib",
+        "//test/integration/filters:local_reply_during_decoding_filter_lib",
         "//test/integration/filters:request_metadata_filter_config_lib",
         "//test/test_common:logging_lib",
+        "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/dynamic_modules/v3:pkg_cc_proto",
     ],
 )

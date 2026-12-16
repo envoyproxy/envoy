@@ -39,6 +39,25 @@ DynamicModuleHttpFilter::ensureSchedulerTarget() {
 
 void DynamicModuleHttpFilter::initializeInModuleFilter() {
   ASSERT(in_module_filter_ == nullptr);
+  // Checked before the module creates its filter, so that a shed stream costs the module nothing.
+  Server::LoadShedPoint* load_shed_point = config_->load_shed_point_;
+  if (load_shed_point != nullptr && load_shed_point->shouldShedLoad()) {
+    shed_load_ = true;
+    return;
+  }
+  in_module_filter_ = config_->on_http_filter_new_(config_->in_module_config_, thisAsVoidPtr());
+  maybeRegisterDownstreamWatermarkCallbacks();
+}
+
+void DynamicModuleHttpFilter::acceptShedStreamInUpstreamChain() {
+  if (!shed_load_ || !decoder_callbacks_->upstreamCallbacks().has_value()) {
+    return;
+  }
+  // The factory gives upstream filters no load shed point. The per-route actions of an upstream
+  // composite filter create this filter as a downstream one, so it only finds out here that it runs
+  // in an upstream filter chain.
+  ENVOY_LOG(debug, "dynamic module: not shedding a stream in an upstream filter chain");
+  shed_load_ = false;
   in_module_filter_ = config_->on_http_filter_new_(config_->in_module_config_, thisAsVoidPtr());
   maybeRegisterDownstreamWatermarkCallbacks();
 }
@@ -146,8 +165,13 @@ void DynamicModuleHttpFilter::destroy(OptRef<Event::Dispatcher> dispatcher) {
 }
 
 FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bool end_of_stream) {
+  acceptShedStreamInUpstreamChain();
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
+    if (shed_load_) {
+      sendShedLocalReply();
+      return FilterHeadersStatus::StopIteration;
+    }
     // The module failed to create the filter, so fail the request closed instead of calling a null
     // filter. Network and listener filters guard the same way.
     sendLocalReply(Code::InternalServerError, "", nullptr, std::nullopt,
@@ -162,7 +186,9 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
 };
 
 FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bool end_of_stream) {
+  acceptShedStreamInUpstreamChain();
   if (in_module_filter_ == nullptr) {
+    sendShedLocalReply();
     return FilterDataStatus::StopIterationNoBuffer;
   }
   const auto on_request_body = config_->on_http_filter_request_body_;
@@ -182,7 +208,9 @@ FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bo
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::decodeTrailers(RequestTrailerMap&) {
+  acceptShedStreamInUpstreamChain();
   if (in_module_filter_ == nullptr) {
+    sendShedLocalReply();
     return FilterTrailersStatus::StopIteration;
   }
   const auto on_request_trailers = config_->on_http_filter_request_trailers_;
@@ -211,8 +239,10 @@ Filter1xxHeadersStatus DynamicModuleHttpFilter::encode1xxHeaders(ResponseHeaderM
 }
 
 FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, bool end_of_stream) {
+  acceptShedStreamInUpstreamChain();
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
-    return FilterHeadersStatus::Continue;
+    return sendShedLocalReplyForUpstreamResponse() ? FilterHeadersStatus::StopIteration
+                                                   : FilterHeadersStatus::Continue;
   }
   const auto on_response_headers = config_->on_http_filter_response_headers_;
   if (on_response_headers == nullptr) {
@@ -229,8 +259,10 @@ FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, b
 };
 
 FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bool end_of_stream) {
+  acceptShedStreamInUpstreamChain();
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
-    return FilterDataStatus::Continue;
+    return sendShedLocalReplyForUpstreamResponse() ? FilterDataStatus::StopIterationNoBuffer
+                                                   : FilterDataStatus::Continue;
   }
   const auto on_response_body = config_->on_http_filter_response_body_;
   if (on_response_body == nullptr) {
@@ -249,8 +281,10 @@ FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bo
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&) {
+  acceptShedStreamInUpstreamChain();
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
-    return FilterTrailersStatus::Continue;
+    return sendShedLocalReplyForUpstreamResponse() ? FilterTrailersStatus::StopIteration
+                                                   : FilterTrailersStatus::Continue;
   }
   const auto on_response_trailers = config_->on_http_filter_response_trailers_;
   if (on_response_trailers == nullptr) {
@@ -279,6 +313,30 @@ void DynamicModuleHttpFilter::sendLocalReply(
   }
   sent_local_reply_ = true;
   decoder_callbacks_->sendLocalReply(code, body, modify_headers, grpc_status, details);
+}
+
+bool DynamicModuleHttpFilter::sendShedLocalReply() {
+  if (!shed_load_ || sent_local_reply_) {
+    return false;
+  }
+  decoder_callbacks_->streamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::OverloadManager);
+  sendLocalReply(Code::ServiceUnavailable, "envoy overloaded", nullptr, std::nullopt,
+                 StreamInfo::ResponseCodeDetails::get().Overload);
+  return sent_local_reply_;
+}
+
+bool DynamicModuleHttpFilter::sendShedLocalReplyForUpstreamResponse() {
+  if (!shed_load_) {
+    return false;
+  }
+  // A local reply from an earlier filter or the connection manager also reaches this filter first
+  // on the response path, and replacing it would turn answers such as a health check into a 503.
+  const std::optional<std::string>& details =
+      decoder_callbacks_->streamInfo().responseCodeDetails();
+  if (!details.has_value() || *details != StreamInfo::ResponseCodeDetails::get().ViaUpstream) {
+    return false;
+  }
+  return sendShedLocalReply();
 }
 
 void DynamicModuleHttpFilter::sendResponseHeaders(ResponseHeaderMapPtr&& headers, bool end_stream) {

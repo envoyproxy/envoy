@@ -153,6 +153,28 @@ with its pressure in the ``overload.my_module_memory.pressure`` gauge:
         "@type": type.googleapis.com/google.protobuf.StringValue
         value: "1073741824"
 
+To shed only the traffic of the module's HTTP filter as its memory fills, add a load shed point of
+its own, with a
+trigger on this resource monitor at a soft threshold below the hard limit, and name the point in the
+:ref:`load_shed_point
+<envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.load_shed_point>`
+of the module's HTTP filter. Past the threshold, the filter answers new requests with a ``503``
+before the module allocates anything for them, and the hard limit stays the backstop. Requests
+already in flight keep allocating, and a resource monitor that is not synchronous only updates the
+pressure once per ``refresh_interval``, so leave room between the two for both. A threshold
+trigger sheds every new request at once, while a ``scaled`` trigger sheds a growing share of them
+as the memory fills, which is smoother:
+
+.. yamlinclude:: _include/overload-manager-dynamic-module-load-shed-point.yaml
+    :path: overload_manager.loadshed_points
+
+.. yamlinclude:: _include/overload-manager-dynamic-module-load-shed-point.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+
 .. _config_overload_manager_triggers:
 
 Triggers
@@ -375,6 +397,45 @@ listener that :ref:`bypasses the overload manager
 <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` gets none, unless it was
 created by the route configuration or the Filter Chain Discovery Service (FCDS), and upstream HTTP
 filters get none.
+
+The dynamic module HTTP filter can also shed its streams itself, before it calls into the module,
+at the point that its :ref:`load_shed_point
+<envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.load_shed_point>`
+names. Envoy rejects the filter's configuration when the overload manager has no point with that
+name, or when the filter would get none as above, rather than let the filter never shed. The points
+come from the bootstrap, so add the point there before a filter configuration names it. A filter
+that the route configuration creates, such as through the :ref:`filter chain filter
+<arch_overview_http_filters_filter_chain_filter>` or the per-route actions of a composite filter,
+or that FCDS creates, on a listener that bypasses the overload manager still gets the point, and
+sheds. The per-route actions of an upstream composite filter create the filter as a downstream
+one, so it gets the point there too, but it finds at its first hook that it runs in an upstream
+filter chain and never sheds there, as no upstream filter does.
+
+The filter answers a shed stream from the first of its request headers, body or trailers hooks that
+runs, or from its response headers, body or trailers hooks for a response from the upstream. A
+filter that a composite filter creates late, or whose other delegated filter holds the headers, can
+see a later hook first. An answer on the response path replaces a response that the upstream
+already produced, and an answer after the response started resets the stream instead. Any other
+response, such as a local reply of another filter or of the connection manager, passes through
+unchanged.
+
+The filter's ``503`` carries the ``OM``
+:ref:`response flag <config_access_log_format_response_flags>` and the ``overload``
+:ref:`response code details <config_http_conn_man_details>`, while the ``503`` of the connection
+manager and of the router at their own points carries no ``OM`` flag, so the access log tells them
+apart. The filter's ``503`` has no :ref:`x-envoy-local-overloaded
+<config_http_conn_man_headers_x-envoy-local-overloaded>` header and does not count in
+``downstream_rq_overload_close``. The point's ``shed_load_count`` counts it, and also counts
+streams that Envoy answered before they reached the filter, streams for which a matcher skips the
+filter and streams of a filter in an upstream filter chain, so it can exceed the filter's ``503``
+replies. For the same reason, the accepted load that a synchronous feedback resource monitor sees
+includes streams for which the module creates a filter but never sees the request, and leaves out
+the streams that the point sheds for a filter in an upstream filter chain, which the module still
+serves. A module that also
+checks the same point through its own load shed point callbacks counts the load of a stream twice,
+and a point that Envoy itself also checks, such as
+``envoy.load_shed_points.http_connection_manager_decode_headers``, sheds a stream at either check,
+so name a point of the module's own.
 
 Envoy's load shed points are:
 

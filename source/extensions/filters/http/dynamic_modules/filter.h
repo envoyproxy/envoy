@@ -33,7 +33,11 @@ public:
   ~DynamicModuleHttpFilter() override;
 
   /**
-   * Initializes the in-module filter.
+   * Initializes the in-module filter, unless the load shed point of the configuration sheds the
+   * stream, in which case the first request headers, body or trailers hook, or the first response
+   * headers, body or trailers hook for a response from the upstream, answers the request without
+   * calling into the module, unless the filter runs in an upstream filter chain, see
+   * acceptShedStreamInUpstreamChain().
    */
   void initializeInModuleFilter();
 
@@ -310,6 +314,31 @@ public:
 
 private:
   /**
+   * Creates the in-module filter of a stream that the load shed point shed when the filter runs in
+   * an upstream filter chain, so that the stream reaches the module from that hook on. Each
+   * request and response headers, body and trailers hook calls this first.
+   */
+  void acceptShedStreamInUpstreamChain();
+
+  /**
+   * Answers the request of a stream that the load shed point shed, unless the stream was not shed
+   * or the answer was already sent. A filter that a composite filter creates late, or whose other
+   * delegated filter holds the headers, can first see the request body or trailers, or the
+   * response headers, body or trailers, so each of those hooks calls this when the module created
+   * no filter.
+   * @return true if the answer was sent.
+   */
+  bool sendShedLocalReply();
+
+  /**
+   * Same as sendShedLocalReply(), but only for a response that came from the upstream. Any other
+   * response, such as a local reply of another filter or of the connection manager, passes
+   * through unchanged.
+   * @return true if the answer was sent.
+   */
+  bool sendShedLocalReplyForUpstreamResponse();
+
+  /**
    * This is a helper function to get the `this` pointer as a void pointer which is passed to the
    * various event hooks.
    */
@@ -354,6 +383,9 @@ private:
   // the configuration disabled the stream complete hook. See streamControlBlocked().
   bool in_local_reply_hook_ = false;
   bool stream_completed_ = false;
+  // True when the load shed point of the configuration shed this stream, in which case the module
+  // never created a filter for it.
+  bool shed_load_ = false;
 
   const DynamicModuleHttpFilterConfigSharedPtr config_ = nullptr;
   envoy_dynamic_module_type_http_filter_module_ptr in_module_filter_ = nullptr;

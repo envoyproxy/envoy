@@ -29,6 +29,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // <envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.terminal_filter>`
 // to ``true``. A terminal dynamic module can use ``send_`` ABI methods to send response headers,
 // body, and trailers to the downstream.
+// [#next-free-field: 6]
 message DynamicModuleFilter {
   // Specifies the shared-object level configuration.
   envoy.extensions.dynamic_modules.v3.DynamicModuleConfig dynamic_module_config = 1;
@@ -78,6 +79,37 @@ message DynamicModuleFilter {
   //
   // Defaults to ``false``.
   bool terminal_filter = 4;
+
+  // The name of an overload manager
+  // :ref:`load shed point <config_overload_manager_load_shed_points>` at which this filter sheds
+  // its streams before it calls into the module for them.
+  //
+  // The point can be any name in the :ref:`load shed points
+  // <envoy_v3_api_field_config.overload.v3.OverloadManager.loadshed_points>`, such as a point of
+  // its own with a trigger on a :ref:`dynamic module resource monitor
+  // <envoy_v3_api_msg_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor>`
+  // that measures the memory of the module, so that only the traffic of this filter is shed.
+  //
+  // The point is checked once per stream, when the filter is created for the stream. A shed stream
+  // never reaches the module, and the filter answers it with a ``503`` local reply, the ``OM``
+  // (overload manager) :ref:`response flag <config_access_log_format_response_flags>` and the
+  // ``overload`` :ref:`response code details <config_http_conn_man_details>`, or resets the stream
+  // when the response already started. The point's
+  // ``shed_load_count`` counts the shed streams. The :ref:`overload manager documentation
+  // <config_overload_manager_load_shed_points>` says which hook of the filter answers, and which
+  // streams the point also counts that the filter never answers.
+  //
+  // The configuration is rejected when the overload manager has no load shed point with this name,
+  // when the filter is an upstream filter, or when the filter is on a listener that
+  // :ref:`bypasses the overload manager
+  // <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`. A filter that the
+  // route configuration or the Filter Chain Discovery Service (FCDS) creates on such a listener
+  // still gets the point, as the overload manager documentation describes. A filter that the
+  // per-route actions of an upstream composite filter create runs in an upstream filter chain and
+  // never sheds.
+  //
+  // If not specified, defaults to empty, and the filter never sheds its streams.
+  string load_shed_point = 5;
 }
 
 // Configuration of the HTTP per-route filter for dynamic modules.
