@@ -79,7 +79,9 @@ class ConnectionTerminationCounted : public StreamInfo::FilterState::Object {};
 // ConnectionTermination hands onPoolReady the stream info of its upstream connection, so every
 // stream on that connection shares its filter state, and of the streams that one close resets only
 // the first counts. This relies on ConnectionTermination being raised only when the connection
-// closes, since a marked connection counts no later termination. On HTTP/3 the per-stream mapping
+// closes, since a marked connection counts no later termination, so an upstream filter that resets
+// one stream of an open connection with ConnectionTermination leaves that connection's later close
+// uncounted. No in-tree upstream filter resets with that reason. On HTTP/3 the per-stream mapping
 // of QUIC_STREAM_CONNECTION_ERROR keeps to that, since quiche decodes no IETF RESET_STREAM or
 // STOP_SENDING code to it and Envoy does not negotiate RESET_STREAM_AT.
 bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request) {
