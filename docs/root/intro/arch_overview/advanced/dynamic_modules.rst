@@ -325,8 +325,7 @@ allocation that fits.
 
 A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
 event hook that does not catch the exception fails as it does on any other exception, and the SDK
-logs it. A request headers hook that fails stops iteration without a reply, so the stream waits for
-a timeout. A refused allocation in a destructor, in a ``noexcept`` function or on a thread that the
+logs it. A refused allocation in a destructor, in a ``noexcept`` function or on a thread that the
 module owns terminates the process, so such code does not allocate, or allocates only with a
 ``std::nothrow`` form and checks for null, which the standard containers do not do. The library logs
 the first refusal under each limit.
