@@ -3996,18 +3996,18 @@ TEST_F(StatsThreadLocalStoreMainThreadDeletionTest, ScopeReleasedOnUnregisteredT
 }
 
 // Code outside the scopes, such as a retained stats sink snapshot, can hold the last reference to
-// a stat after its evictable scope evicts it. If that code releases the reference on another
+// a stat, as when an evictable scope evicts it. If that code releases the reference on another
 // thread, the stat must still be deleted on the main thread. The main thread runs a real
 // dispatcher, driven by the test thread.
-class StatsThreadLocalStoreEvictableDeletionTest : public testing::Test {
+class StatsThreadLocalStoreDeferredDeletionTest : public testing::Test {
 protected:
-  StatsThreadLocalStoreEvictableDeletionTest()
+  StatsThreadLocalStoreDeferredDeletionTest()
       : alloc_(symbol_table_, [this]() { counter_destroyed_on_ = std::this_thread::get_id(); }),
         store_(std::make_unique<ThreadLocalStoreImpl>(alloc_)) {
     store_->initializeThreading(*main_thread_dispatcher_, tls_);
   }
 
-  ~StatsThreadLocalStoreEvictableDeletionTest() override { shutdownThreading(); }
+  ~StatsThreadLocalStoreDeferredDeletionTest() override { shutdownThreading(); }
 
   void shutdownThreading() {
     if (!threading_shut_down_) {
@@ -4038,7 +4038,7 @@ protected:
   bool threading_shut_down_{false};
 };
 
-TEST_F(StatsThreadLocalStoreEvictableDeletionTest, EvictedCounterReleasedOnAnotherThread) {
+TEST_F(StatsThreadLocalStoreDeferredDeletionTest, EvictedCounterReleasedOnAnotherThread) {
   ScopeSharedPtr scope = store_->createScope("scope.", true);
   CounterSharedPtr counter(&scope->counterFromString("c"));
   // The counter was never used, so the first pass evicts it. The mock TLS clears the caches
@@ -4057,7 +4057,7 @@ TEST_F(StatsThreadLocalStoreEvictableDeletionTest, EvictedCounterReleasedOnAnoth
 
 // Likewise for a histogram. Debug builds also assert that the histogram is destroyed on the main
 // thread.
-TEST_F(StatsThreadLocalStoreEvictableDeletionTest, EvictedHistogramReleasedOnAnotherThread) {
+TEST_F(StatsThreadLocalStoreDeferredDeletionTest, EvictedHistogramReleasedOnAnotherThread) {
   ScopeSharedPtr scope = store_->createScope("scope.", true);
   ParentHistogramSharedPtr histogram(&dynamic_cast<ParentHistogram&>(
       scope->histogramFromString("h", Histogram::Unit::Unspecified)));
@@ -4070,8 +4070,45 @@ TEST_F(StatsThreadLocalStoreEvictableDeletionTest, EvictedHistogramReleasedOnAno
   EXPECT_FALSE(alloc_.hasDeferredDeletionsForTest());
 }
 
+// Apart from eviction, code outside the scopes is not expected to hold the last reference to a
+// stat, so debug builds assert when a regular scope's stat is released on another thread, to help
+// find the holder. Release builds defer its deletion to the main thread, as for an evicted stat.
+TEST_F(StatsThreadLocalStoreDeferredDeletionTest, RegularCounterReleasedOnAnotherThread) {
+  ScopeSharedPtr scope = store_->createScope("scope.");
+  CounterSharedPtr counter(&scope->counterFromString("c"));
+  // Releasing the scope posts its cleanup to the main thread, after which `counter` holds the last
+  // reference.
+  scope.reset();
+  runMainThread();
+  EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
+
+  EXPECT_DEBUG_DEATH(releaseOnAnotherThread(counter), "isMainThread");
+#ifdef NDEBUG
+  EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
+  EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());
+  runMainThread();
+  EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
+#endif
+}
+
+// Likewise for a histogram.
+TEST_F(StatsThreadLocalStoreDeferredDeletionTest, RegularHistogramReleasedOnAnotherThread) {
+  ScopeSharedPtr scope = store_->createScope("scope.");
+  ParentHistogramSharedPtr histogram(&dynamic_cast<ParentHistogram&>(
+      scope->histogramFromString("h", Histogram::Unit::Unspecified)));
+  scope.reset();
+  runMainThread();
+
+  EXPECT_DEBUG_DEATH(releaseOnAnotherThread(histogram), "isMainThread");
+#ifdef NDEBUG
+  EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());
+  runMainThread();
+  EXPECT_FALSE(alloc_.hasDeferredDeletionsForTest());
+#endif
+}
+
 // A stat released on the main thread is deleted right away, even if it is evictable.
-TEST_F(StatsThreadLocalStoreEvictableDeletionTest, EvictedCounterReleasedOnMainThread) {
+TEST_F(StatsThreadLocalStoreDeferredDeletionTest, EvictedCounterReleasedOnMainThread) {
   ScopeSharedPtr scope = store_->createScope("scope.", true);
   CounterSharedPtr counter(&scope->counterFromString("c"));
   store_->evictUnused();
@@ -4083,7 +4120,7 @@ TEST_F(StatsThreadLocalStoreEvictableDeletionTest, EvictedCounterReleasedOnMainT
 
 // Shutting down stats threading deletes the stats still waiting for the main thread, and the
 // stats released afterwards are deleted by the releasing thread.
-TEST_F(StatsThreadLocalStoreEvictableDeletionTest, ShutdownDeletesDeferredStats) {
+TEST_F(StatsThreadLocalStoreDeferredDeletionTest, ShutdownDeletesDeferredStats) {
   ScopeSharedPtr scope = store_->createScope("scope.", true);
   CounterSharedPtr counter(&scope->counterFromString("c"));
   store_->evictUnused();
@@ -4097,7 +4134,7 @@ TEST_F(StatsThreadLocalStoreEvictableDeletionTest, ShutdownDeletesDeferredStats)
 
 // Only stats that an evictable scope has held are marked evictable, including a stat that a
 // regular scope created first.
-TEST_F(StatsThreadLocalStoreEvictableDeletionTest, MarksStatsHeldByEvictableScopes) {
+TEST_F(StatsThreadLocalStoreDeferredDeletionTest, MarksStatsHeldByEvictableScopes) {
   ScopeSharedPtr regular = store_->createScope("scope.");
   Counter& regular_only = regular->counterFromString("regular_only");
   Counter& shared = regular->counterFromString("shared");

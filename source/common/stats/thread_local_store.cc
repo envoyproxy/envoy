@@ -280,9 +280,9 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
   main_thread_dispatcher_ = &main_thread_dispatcher;
   // From here until `shutdownThreading()`, stats must be destroyed on the main thread. Releasing a
   // scope or evicting stats clears the TLS caches on the workers, and then releases the stats from
-  // a completion callback on the main thread. Code outside the scopes may still hold an evicted
-  // stat and release it on another thread; the allocator then defers its deletion to the main
-  // thread.
+  // a completion callback on the main thread. Code outside the scopes may still hold a stat, such
+  // as an evicted one, and release it on another thread; the allocator then defers its deletion to
+  // the main thread.
 #ifndef NDEBUG
   alloc_.setRequireMainThreadDeletion(true);
 #endif
@@ -328,8 +328,8 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     central_cache_entries_to_cleanup_.clear();
   }
 
-  // Delete the evictable stats that other threads released and that are still waiting for the main
-  // thread. Stats released from now on are deleted by the releasing thread.
+  // Delete the stats that other threads released and that are still waiting for the main thread.
+  // Stats released from now on are deleted by the releasing thread.
   alloc_.shutdownThreading();
 }
 
@@ -724,8 +724,8 @@ StatType& ThreadLocalStoreImpl::ScopeImpl::safeMakeStat(
       stat->markAsNoTagExtraction();
     }
     if (evictable_) {
-      // Eviction can leave code outside the scopes holding the last reference; see
-      // Allocator::deferEvictableDeletion().
+      // Eviction can leave code outside the scopes holding the last reference and releasing it on
+      // another thread, so debug builds do not flag such releases; see Metric::evictable().
       stat->markEvictable();
     }
     central_ref = &central_cache_map[stat->statName()];
@@ -1264,9 +1264,15 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
     ASSERT(count == 1);
     sinked_histograms_.erase(&hist);
   }
-  // As in StatsSharedImpl::decRefCount(), the main thread may delete `hist` before
-  // deferEvictableDeletion() returns.
-  return !(hist.evictable() && alloc_.deferEvictableDeletion(hist));
+#ifndef NDEBUG
+  // See StatsSharedImpl::decRefCount() in allocator.cc.
+  if (!hist.evictable() && alloc_.requireMainThreadDeletion()) {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+  }
+#endif
+  // As in StatsSharedImpl::decRefCount(), the main thread may delete `hist` before deferDeletion()
+  // returns.
+  return !alloc_.deferDeletion(hist);
 }
 
 SymbolTable& ParentHistogramImpl::symbolTable() { return thread_local_store_.symbolTable(); }

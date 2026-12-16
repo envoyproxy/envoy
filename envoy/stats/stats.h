@@ -121,7 +121,9 @@ public:
   /**
    * Indicates whether an evictable scope has held this metric. Once eviction or the deletion of
    * that scope drops the scope's reference, code outside the scopes may hold the last one and
-   * release it on any thread, so stores defer the deletion of such a metric to the main thread.
+   * release it on any thread. Stores defer the deletion of any metric released off the main thread
+   * to the main thread, but debug builds assert on such releases of metrics that are not evictable,
+   * to help find the code holding them.
    */
   virtual bool evictable() const PURE;
 

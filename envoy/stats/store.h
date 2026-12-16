@@ -74,7 +74,8 @@ public:
 
   // The lists returned by counters(), gauges(), textReadouts(), and histograms() hold references
   // to their stats, possibly the last ones to stats of deleted scopes. Once a store has initialized
-  // threading, its stats must be destroyed on the main thread, so release the lists there.
+  // threading, release the lists on the main thread: a store defers the deletion of stats released
+  // elsewhere to the main thread, but debug builds assert unless an evictable scope held the stat.
 
   /**
    * @return a list of all known counters.

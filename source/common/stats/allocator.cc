@@ -118,13 +118,17 @@ public:
       alloc_.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
       metric = removeFromSetLockHeld();
     }
-    if (!evictable()) {
-      return true;
+#ifndef NDEBUG
+    // Only eviction is expected to leave code outside the scopes holding the last reference to a
+    // stat, so flag other releases off the main thread to help find the code holding them.
+    if (!evictable() && alloc_.requireMainThreadDeletion()) {
+      ASSERT_IS_MAIN_OR_TEST_THREAD();
     }
-    // The main thread may delete `metric`, and so `this`, before deferEvictableDeletion() returns,
-    // so cache the allocator rather than reading `alloc_` afterwards.
+#endif
+    // The main thread may delete `metric`, and so `this`, before deferDeletion() returns, so cache
+    // the allocator rather than reading `alloc_` afterwards.
     Allocator& alloc = alloc_;
-    return !alloc.deferEvictableDeletion(*metric);
+    return !alloc.deferDeletion(*metric);
   }
   uint32_t use_count() const override { return ref_count_.load(std::memory_order_relaxed); }
 
@@ -559,15 +563,15 @@ void Allocator::markTextReadoutForDeletion(const TextReadoutSharedPtr& text_read
 }
 
 void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
-  // Record the thread before deferral becomes active, so that deferEvictableDeletion() reads it
-  // only after seeing deferral active.
+  // Record the thread before deferral becomes active, so that deferDeletion() reads it only after
+  // seeing deferral active.
   main_thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
   deferred_deleter_.initialize(main_thread_dispatcher);
 }
 
 void Allocator::shutdownThreading() { deferred_deleter_.shutdown(); }
 
-bool Allocator::deferEvictableDeletion(Metric& metric) {
+bool Allocator::deferDeletion(Metric& metric) {
   // Compare with the thread that initialized threading rather than calling
   // Thread::MainThread::isMainOrTestThread(), which takes a lock and also accepts the process's
   // first thread when the main thread is another one, as in Envoy Mobile.

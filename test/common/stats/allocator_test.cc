@@ -294,11 +294,11 @@ TEST_F(AllocatorTest, RequireMainThreadDeletion) {
   EXPECT_EQ(nullptr, alloc_.findCounter(counter_name));
 }
 
-// Evictable stats are deleted inline only on the thread that initialized threading, which runs the
-// main thread dispatcher. Another thread defers, even one that `Thread::MainThread` considers the
-// main or test thread, such as the process's first thread when Envoy runs its main thread on
-// another one, as Envoy Mobile does.
-TEST_F(AllocatorTest, DefersEvictableDeletionOffThreadThatInitializedThreading) {
+// Stats are deleted inline only on the thread that initialized threading, which runs the main
+// thread dispatcher. Another thread defers, even one that `Thread::MainThread` considers the main
+// or test thread, such as the process's first thread when Envoy runs its main thread on another
+// one, as Envoy Mobile does.
+TEST_F(AllocatorTest, DefersDeletionOffThreadThatInitializedThreading) {
   Api::ApiPtr api = Api::createApiForTest();
   Event::DispatcherPtr main_thread_dispatcher = api->allocateDispatcher("main_thread");
   Thread::threadFactoryForTest()
@@ -307,7 +307,6 @@ TEST_F(AllocatorTest, DefersEvictableDeletionOffThreadThatInitializedThreading) 
 
   const StatName counter_name = makeStat("counter");
   CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
-  counter->markEvictable();
   counter.reset();
   EXPECT_EQ(nullptr, alloc_.findCounter(counter_name));
   EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());
@@ -316,13 +315,12 @@ TEST_F(AllocatorTest, DefersEvictableDeletionOffThreadThatInitializedThreading) 
   EXPECT_FALSE(alloc_.hasDeferredDeletionsForTest());
 }
 
-// The allocator holds the stats marked for deletion until it is destroyed. Releasing an evictable
-// one then consults the deferred deleter, which must still be alive. MSAN builds, which check for
-// use after destruction, catch a deleter destroyed first.
-TEST_F(AllocatorTest, DestroyWithEvictableStatMarkedForDeletion) {
+// The allocator holds the stats marked for deletion until it is destroyed. Releasing one then
+// consults the deferred deleter, which must still be alive. MSAN builds, which check for use after
+// destruction, catch a deleter destroyed first.
+TEST_F(AllocatorTest, DestroyWithStatMarkedForDeletion) {
   auto alloc = std::make_unique<Allocator>(symbol_table_);
   CounterSharedPtr counter = alloc->makeCounter(makeStat("counter"), StatName(), {});
-  counter->markEvictable();
   alloc->markCounterForDeletion(counter);
   counter.reset();
   alloc.reset();
