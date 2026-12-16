@@ -535,18 +535,30 @@ pub trait TransportSocketFactoryConfig<ETS: EnvoyTransportSocket + ?Sized>: Sync
 ///
 /// All the event hooks are called on the same thread as the one that the [`TransportSocket`] is
 /// created via the [`TransportSocketFactoryConfig::new_transport_socket`] method.
+///
+/// Every hook takes `&self`, since Envoy can call a hook again on the same socket while an earlier
+/// hook is still running. [`EnvoyTransportSocket::flush_write_buffer`] makes Envoy call
+/// [`TransportSocket::on_do_write`] before it returns, and so does
+/// [`EnvoyTransportSocket::raise_event`] with [`ConnectionEvent::Connected`], when the write buffer
+/// holds bytes. A close that Envoy starts can reach [`TransportSocket::on_close`] and
+/// [`TransportSocket::on_do_write`] the same way. A module keeps the state that its hooks change in
+/// a [`Cell`](std::cell::Cell) or a [`RefCell`](std::cell::RefCell), and holds no borrow of that
+/// state across `flush_write_buffer`, `raise_event` or a call that closes the connection, so a
+/// nested hook does not find it borrowed. A nested hook that does panics, which the SDK turns into
+/// a close of the connection for [`TransportSocket::on_do_read`] and
+/// [`TransportSocket::on_do_write`], and logs for the others.
 pub trait TransportSocket<ETS: EnvoyTransportSocket + ?Sized> {
   /// Called when Envoy installs callbacks on the transport socket.
-  fn on_set_callbacks(&mut self, envoy: &mut ETS);
+  fn on_set_callbacks(&self, envoy: &mut ETS);
   /// Called when the transport reports that the connection is established.
-  fn on_connected(&mut self, envoy: &mut ETS);
+  fn on_connected(&self, envoy: &mut ETS);
   /// Performs a read/decrypt step into the read buffer.
-  fn on_do_read(&mut self, envoy: &mut ETS) -> IoResult;
+  fn on_do_read(&self, envoy: &mut ETS) -> IoResult;
   /// Performs an encrypt/write step from the write buffer.
-  fn on_do_write(&mut self, envoy: &mut ETS, end_stream: bool) -> IoResult;
+  fn on_do_write(&self, envoy: &mut ETS, end_stream: bool) -> IoResult;
   /// Called when the transport socket is closed. When `abort_reset` is true the connection is being
   /// torn down with a TCP reset and any graceful shutdown should be skipped.
-  fn on_close(&mut self, envoy: &mut ETS, event: ConnectionEvent, abort_reset: bool);
+  fn on_close(&self, envoy: &mut ETS, event: ConnectionEvent, abort_reset: bool);
   /// Returns the negotiated application protocol, if any.
   fn get_protocol(&self, envoy: &mut ETS) -> String;
   /// Returns a human-readable failure reason, if any.
@@ -556,7 +568,7 @@ pub trait TransportSocket<ETS: EnvoyTransportSocket + ?Sized> {
   /// Instructs the socket to begin using secure transport, as used by the STARTTLS pattern. Returns
   /// whether the socket switched to secure transport. Sockets that do not support this return
   /// false.
-  fn start_secure_transport(&mut self, envoy: &mut ETS) -> bool;
+  fn start_secure_transport(&self, envoy: &mut ETS) -> bool;
 }
 
 // Internal Implementation Types
@@ -567,6 +579,9 @@ thread_local! {
 }
 
 /// Wraps an in-module transport socket instance for use in FFI callbacks.
+///
+/// The hooks only ever take a shared reference to it, since Envoy can re-enter a hook of the same
+/// socket from inside another one.
 struct TransportSocketWrapper {
   socket: Box<dyn TransportSocket<EnvoyTransportSocketImpl>>,
 }
@@ -691,7 +706,7 @@ ffi_export! {
     transport_socket_envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
     transport_socket_module_ptr: abi::envoy_dynamic_module_type_transport_socket_module_ptr,
   ) {
-    let wrapper = unsafe { &mut *(transport_socket_module_ptr as *mut TransportSocketWrapper) };
+    let wrapper = unsafe { &*(transport_socket_module_ptr as *const TransportSocketWrapper) };
     let mut envoy = EnvoyTransportSocketImpl::new(transport_socket_envoy_ptr);
     wrapper.socket.on_set_callbacks(&mut envoy);
   }
@@ -706,7 +721,7 @@ ffi_export! {
     transport_socket_envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
     transport_socket_module_ptr: abi::envoy_dynamic_module_type_transport_socket_module_ptr,
   ) {
-    let wrapper = unsafe { &mut *(transport_socket_module_ptr as *mut TransportSocketWrapper) };
+    let wrapper = unsafe { &*(transport_socket_module_ptr as *const TransportSocketWrapper) };
     let mut envoy = EnvoyTransportSocketImpl::new(transport_socket_envoy_ptr);
     wrapper.socket.on_connected(&mut envoy);
   }
@@ -721,7 +736,7 @@ ffi_export! {
     transport_socket_envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
     transport_socket_module_ptr: abi::envoy_dynamic_module_type_transport_socket_module_ptr,
   ) -> abi::envoy_dynamic_module_type_transport_socket_io_result {
-    let wrapper = unsafe { &mut *(transport_socket_module_ptr as *mut TransportSocketWrapper) };
+    let wrapper = unsafe { &*(transport_socket_module_ptr as *const TransportSocketWrapper) };
     let mut envoy = EnvoyTransportSocketImpl::new(transport_socket_envoy_ptr);
     let io = wrapper.socket.on_do_read(&mut envoy);
     io.into()
@@ -739,7 +754,7 @@ ffi_export! {
     transport_socket_module_ptr: abi::envoy_dynamic_module_type_transport_socket_module_ptr,
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_transport_socket_io_result {
-    let wrapper = unsafe { &mut *(transport_socket_module_ptr as *mut TransportSocketWrapper) };
+    let wrapper = unsafe { &*(transport_socket_module_ptr as *const TransportSocketWrapper) };
     let mut envoy = EnvoyTransportSocketImpl::new(transport_socket_envoy_ptr);
     let io = wrapper.socket.on_do_write(&mut envoy, end_stream);
     io.into()
@@ -758,7 +773,7 @@ ffi_export! {
     event: abi::envoy_dynamic_module_type_network_connection_event,
     abort_reset: bool,
   ) {
-    let wrapper = unsafe { &mut *(transport_socket_module_ptr as *mut TransportSocketWrapper) };
+    let wrapper = unsafe { &*(transport_socket_module_ptr as *const TransportSocketWrapper) };
     let mut envoy = EnvoyTransportSocketImpl::new(transport_socket_envoy_ptr);
     wrapper
       .socket
@@ -825,7 +840,7 @@ ffi_export! {
     transport_socket_envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
     transport_socket_module_ptr: abi::envoy_dynamic_module_type_transport_socket_module_ptr,
   ) -> bool {
-    let wrapper = unsafe { &mut *(transport_socket_module_ptr as *mut TransportSocketWrapper) };
+    let wrapper = unsafe { &*(transport_socket_module_ptr as *const TransportSocketWrapper) };
     let mut envoy = EnvoyTransportSocketImpl::new(transport_socket_envoy_ptr);
     wrapper.socket.start_secure_transport(&mut envoy)
   }

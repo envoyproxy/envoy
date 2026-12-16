@@ -149,6 +149,34 @@ TEST_F(DecoderFilterChainBridgeTest, UnrecoverableErrorSendsLocalReply) {
   EXPECT_EQ(stats_.request_external_buffer_error_.value(), 1);
 }
 
+// Passing an explicit ingest buffer limit overrides callbacks.decoderBufferLimit() so the caller
+// can tighten ingest back-pressure independently of the stream's buffer limit.
+TEST(DecoderFilterChainBridgeExplicitLimitTest, ExplicitBufferLimitOverridesCallbacksBufferLimit) {
+  NiceMock<Stats::MockIsolatedStatsStore> stats_store;
+  AiProtocolManagerStats stats{
+      ALL_AI_PROTOCOL_MANAGER_STATS(POOL_COUNTER_PREFIX(*stats_store.rootScope(), ""))};
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  EXPECT_CALL(callbacks, bufferLimit()).Times(0);
+
+  DecoderFilterChainBridge bridge(callbacks, stats, /*buffer_limit=*/64);
+
+  EXPECT_CALL(callbacks, onDecoderFilterAboveWriteBufferHighWatermark()).Times(0);
+  bridge.addUnacked(64);
+  EXPECT_FALSE(bridge.ingestPaused());
+
+  EXPECT_CALL(callbacks, onDecoderFilterAboveWriteBufferHighWatermark());
+  bridge.addUnacked(1);
+  EXPECT_TRUE(bridge.ingestPaused());
+
+  EXPECT_CALL(callbacks, onDecoderFilterBelowWriteBufferLowWatermark()).Times(0);
+  bridge.releaseUnacked(32); // 33 remaining, still above low watermark (32).
+  EXPECT_TRUE(bridge.ingestPaused());
+
+  EXPECT_CALL(callbacks, onDecoderFilterBelowWriteBufferLowWatermark());
+  bridge.releaseUnacked(1); // 32 remaining, at low watermark.
+  EXPECT_FALSE(bridge.ingestPaused());
+}
+
 // Both DownstreamFilterManager and UpstreamFilterManager fan the decoder's own high/low watermark
 // calls out to every upstream watermark subscriber, including this bridge. Wire the mock to do the
 // same.

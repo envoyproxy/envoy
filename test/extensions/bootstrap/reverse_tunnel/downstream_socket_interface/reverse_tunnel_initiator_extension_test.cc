@@ -1,8 +1,12 @@
 #include <algorithm>
 #include <memory>
 
+#include "envoy/config/core/v3/protocol.pb.h"
+#include "envoy/config/core/v3/protocol.pb.validate.h"
 #include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.h"
+#include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.validate.h"
 #include "envoy/extensions/formatter/file_content/v3/file_content.pb.h"
+#include "envoy/registry/registry.h"
 #include "envoy/server/factory_context.h"
 #include "envoy/thread_local/thread_local.h"
 
@@ -13,12 +17,15 @@
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/protobuf.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/common/thread_local/thread_local_impl.h"
+#include "source/extensions/bootstrap/reverse_tunnel/common/handshake_initiator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator_extension.h"
+#include "source/extensions/bootstrap/reverse_tunnel/http1/http1_handshake_initiator.h"
 
 #include "test/common/formatter/command_extension.h"
 #include "test/mocks/access_log/mocks.h"
@@ -1170,6 +1177,105 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSurviveListenerResetFil
   EXPECT_TRUE(after_close.empty());
 }
 
+// Parent listener teardown detaches live child tunnels; activeTunnels must still report the
+// draining tunnel safely without dereferencing the null parent, and destroying the child must
+// unregister it from the worker registry so no dangling pointer remains.
+TEST_F(ReverseTunnelInitiatorExtensionTest,
+       ActiveTunnelsSurviveParentTeardownAndUnregisterOnChildClose) {
+  setupThreadLocalSlot();
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-a";
+  config.src_node_id = "node-a";
+  config.src_tenant_id = "tenant-a";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "a1");
+
+  // Destroy parent first (triggers detachParent() on live child).
+  parent.reset();
+  EXPECT_TRUE(tunnel->listenerStopped());
+
+  // Inspecting active tunnels while the detached child is alive must not dereference null parent.
+  absl::flat_hash_map<std::string, size_t> while_draining;
+  registry->activeTunnels(while_draining);
+  EXPECT_THAT(while_draining, UnorderedElementsAre(Pair("node-a:cluster-a:tenant-a", 1)));
+
+  // Closing and destroying the detached child must still unregister it from io_handles_.
+  tunnel.reset();
+  absl::flat_hash_map<std::string, size_t> after_close;
+  registry->activeTunnels(after_close);
+  EXPECT_TRUE(after_close.empty());
+}
+
+// Regression test isolating the destructor unregistration path after parent teardown.
+TEST_F(ReverseTunnelInitiatorExtensionTest,
+       ActiveTunnelsUnregistersChildAfterParentTeardownWithoutDanglingPointer) {
+  setupThreadLocalSlot();
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-b";
+  config.src_node_id = "node-b";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "b1");
+
+  parent.reset();
+  tunnel.reset();
+
+  absl::flat_hash_map<std::string, size_t> after_close;
+  registry->activeTunnels(after_close);
+  EXPECT_TRUE(after_close.empty());
+}
+
+// Dropping the worker-local registry while a tunnel is still alive must not leave a dangling
+// reference when the tunnel subsequently closes and is destroyed.
+TEST_F(ReverseTunnelInitiatorExtensionTest, TunnelDestructionIsSafeAfterLocalRegistryDestroyed) {
+  setupThreadLocalSlot();
+  const size_t slot_index = thread_local_.data_.size() - 1;
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-c";
+  config.src_node_id = "node-c";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "c1");
+
+  absl::flat_hash_map<std::string, size_t> before_drop;
+  registry->activeTunnels(before_drop);
+  EXPECT_THAT(before_drop, UnorderedElementsAre(Pair("node-c:cluster-c:", 1)));
+
+  // Destroy the thread-local registry while the tunnel is still alive. The fixture keeps its own
+  // reference, so drop it too and check that nothing else keeps the registry alive.
+  std::weak_ptr<DownstreamSocketThreadLocal> registry_observer = thread_local_registry_;
+  thread_local_.data_[slot_index].reset();
+  thread_local_registry_.reset();
+  ASSERT_TRUE(registry_observer.expired());
+  EXPECT_EQ(extension_->getLocalRegistry(), nullptr);
+
+  // Closing and destroying the tunnel must safely observe the expired weak_ptr.
+  tunnel.reset();
+  parent.reset();
+}
+
+// Worker indices at or beyond active_tunnels.size() must trigger an ENVOY_BUG and be skipped.
+TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSkipsOutOfRangeWorkerIndex) {
+  setupThreadLocalSlot();
+  const size_t slot_index = thread_local_.data_.size() - 1;
+
+  absl::InlinedVector<absl::flat_hash_map<std::string, size_t>, 3> active_tunnels(1);
+  auto callback = [] {};
+
+  NiceMock<Event::MockDispatcher> out_of_range{"worker_1"};
+  thread_local_.data_[slot_index] =
+      std::make_shared<DownstreamSocketThreadLocal>(out_of_range, *stats_scope_);
+  EXPECT_ENVOY_BUG(extension_->activeTunnels(callback, active_tunnels),
+                   "worker index 1 out of range for active_tunnels size 1");
+}
+
 TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSkipsNonWorkerAndUninitializedSlots) {
   setupThreadLocalSlot();
   const size_t slot_index = thread_local_.data_.size() - 1;
@@ -1429,6 +1535,208 @@ TEST(ReverseTunnelInitiatorExtensionFileContentTest, FileContentResolvesOnWorker
   main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
   tls.shutdownGlobalThreading();
   tls.shutdownThread();
+}
+
+namespace {
+
+// Test handshake configurator carrying a distinct response deadline so custom_handshake selection
+// and timeout propagation are observable.
+class TestInitiatorHandshakeConfigurator : public InitiatorHandshakeConfigurator {
+public:
+  explicit TestInitiatorHandshakeConfigurator(std::chrono::milliseconds timeout)
+      : timeout_(timeout) {}
+
+  std::unique_ptr<InitiatorHandshake> createHandshake(InitiatorHandshakeCallbacks&) const override {
+    PANIC("not used by these tests");
+  }
+
+  std::chrono::milliseconds handshakeTimeout() const override { return timeout_; }
+
+private:
+  std::chrono::milliseconds timeout_;
+};
+
+// Test factory registered under a distinct name so custom_handshake selection can be observed.
+// Its typed config type is distinct from the in-tree factories' types, which the factory registry
+// requires within a category.
+class TestInitiatorHandshakeConfiguratorFactory : public InitiatorHandshakeConfiguratorFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<envoy::config::core::v3::KeepaliveSettings>();
+  }
+  std::string name() const override { return "envoy.reverse_tunnel.initiator_handshake.test"; }
+
+  absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
+  createConfigurator(const Protobuf::Message& config,
+                     Server::Configuration::ServerFactoryContext&) override {
+    MessageUtil::downcastAndValidate<const envoy::config::core::v3::KeepaliveSettings&>(
+        config, ProtobufMessage::getStrictValidationVisitor());
+    return configurator_;
+  }
+
+  std::shared_ptr<TestInitiatorHandshakeConfigurator> configurator_{
+      std::make_shared<TestInitiatorHandshakeConfigurator>(std::chrono::milliseconds{12345})};
+};
+
+} // namespace
+
+// The default configuration installs the HTTP/1 handshake with the default response deadline.
+TEST_F(ReverseTunnelInitiatorExtensionTest, DefaultHandshakeConfigurator) {
+  ASSERT_NE(extension_->handshakeConfigurator(), nullptr);
+  EXPECT_EQ(15000, extension_->handshakeTimeoutMs());
+  EXPECT_EQ(std::chrono::milliseconds{15000},
+            extension_->handshakeConfigurator()->handshakeTimeout());
+}
+
+// The http_handshake response deadline carries into the HTTP/1 handshake configurator.
+TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeTimeoutOverride) {
+  auto custom_config = config_;
+  custom_config.mutable_http_handshake()->mutable_handshake_timeout()->set_seconds(25);
+  auto custom_extension =
+      std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
+  EXPECT_EQ(25000, custom_extension->handshakeTimeoutMs());
+  EXPECT_EQ(std::chrono::milliseconds{25000},
+            custom_extension->handshakeConfigurator()->handshakeTimeout());
+}
+
+// A custom_handshake extension selects its factory by type URL and the response deadline comes from
+// the factory's configurator.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeSelectsFactory) {
+  TestInitiatorHandshakeConfiguratorFactory test_factory;
+  Registry::InjectFactory<InitiatorHandshakeConfiguratorFactory> injection(test_factory);
+
+  auto custom_config = config_;
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.test");
+  envoy::config::core::v3::KeepaliveSettings keepalive;
+  keepalive.mutable_timeout()->set_seconds(1);
+  std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+  auto custom_extension =
+      std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
+  EXPECT_EQ(test_factory.configurator_, custom_extension->handshakeConfigurator());
+  EXPECT_EQ(12345, custom_extension->handshakeTimeoutMs());
+}
+
+// A custom handshake factory that returns no configurator is rejected at load.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeNullConfiguratorThrows) {
+  TestInitiatorHandshakeConfiguratorFactory test_factory;
+  test_factory.configurator_ = nullptr;
+  Registry::InjectFactory<InitiatorHandshakeConfiguratorFactory> injection(test_factory);
+
+  auto custom_config = config_;
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.test");
+  envoy::config::core::v3::KeepaliveSettings keepalive;
+  keepalive.mutable_timeout()->set_seconds(1);
+  std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+  EXPECT_THROW_WITH_MESSAGE(
+      std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
+      EnvoyException, "reverse_tunnel: the custom initiator handshake returned no configurator");
+}
+
+// A custom handshake timeout outside the range http_handshake allows is rejected at load.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeTimeoutOutOfRangeThrows) {
+  for (const auto timeout : {std::chrono::milliseconds{0}, std::chrono::milliseconds{-1},
+                             std::chrono::milliseconds{300001}}) {
+    TestInitiatorHandshakeConfiguratorFactory test_factory;
+    test_factory.configurator_ = std::make_shared<TestInitiatorHandshakeConfigurator>(timeout);
+    Registry::InjectFactory<InitiatorHandshakeConfiguratorFactory> injection(test_factory);
+
+    auto custom_config = config_;
+    auto* custom = custom_config.mutable_custom_handshake();
+    custom->set_name("envoy.reverse_tunnel.initiator_handshake.test");
+    envoy::config::core::v3::KeepaliveSettings keepalive;
+    keepalive.mutable_timeout()->set_seconds(1);
+    std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+    EXPECT_THROW_WITH_MESSAGE(
+        std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
+        EnvoyException,
+        fmt::format("reverse_tunnel: the custom initiator handshake timeout must be in "
+                    "(0s, 300s], got {}ms",
+                    timeout.count()));
+  }
+}
+
+// The built-in HTTP/1 handshake selected through custom_handshake takes its framing from its
+// typed config.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeHttp1TypedConfigFraming) {
+  auto custom_config = config_;
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.http1");
+  envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+      DownstreamReverseConnectionSocketInterface::HttpHandshakeConfig http_config;
+  http_config.set_request_path("/explicit");
+  http_config.set_use_http_upgrade(true);
+  http_config.mutable_handshake_timeout()->set_seconds(25);
+  auto* header = http_config.add_additional_headers()->mutable_header();
+  header->set_key("x-explicit");
+  header->set_value("value");
+  std::ignore = custom->mutable_typed_config()->PackFrom(http_config);
+
+  auto extension = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
+  const auto* http1 =
+      dynamic_cast<const Http1HandshakeConfigurator*>(extension->handshakeConfigurator().get());
+  ASSERT_NE(http1, nullptr);
+  EXPECT_EQ(http1->framingForTest().request_path, "/explicit");
+  EXPECT_TRUE(http1->framingForTest().use_http_upgrade);
+  ASSERT_EQ(http1->framingForTest().additional_headers.size(), 1);
+  EXPECT_EQ(http1->framingForTest().additional_headers[0].header().key(), "x-explicit");
+  EXPECT_EQ(25000, extension->handshakeTimeoutMs());
+}
+
+// Formatted headers are only built for http_handshake, so the HTTP/1 typed config rejects them.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeHttp1TypedConfigFormattersThrow) {
+  auto custom_config = config_;
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.http1");
+  envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+      DownstreamReverseConnectionSocketInterface::HttpHandshakeConfig http_config;
+  auto* formatter = http_config.add_formatters();
+  formatter->set_name("envoy.formatter.test");
+  std::ignore =
+      formatter->mutable_typed_config()->PackFrom(envoy::config::core::v3::KeepaliveSettings());
+  std::ignore = custom->mutable_typed_config()->PackFrom(http_config);
+
+  EXPECT_THROW_WITH_MESSAGE(
+      std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
+      EnvoyException,
+      "reverse_tunnel: custom_handshake typed_config for "
+      "'envoy.reverse_tunnel.initiator_handshake.http1' does not support formatters");
+}
+
+// A typed_config type that no initiator handshake factory registers is rejected.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeUnknownFactoryTypeThrows) {
+  auto custom_config = config_;
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.unknown");
+  std::ignore =
+      custom->mutable_typed_config()->PackFrom(envoy::config::core::v3::KeepaliveSettings());
+
+  EXPECT_THROW_WITH_MESSAGE(
+      std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
+      EnvoyException,
+      "Didn't find a registered implementation for "
+      "'envoy.reverse_tunnel.initiator_handshake.unknown' with type URL: "
+      "'envoy.config.core.v3.KeepaliveSettings'");
+}
+
+// custom_handshake and http_handshake cannot both be set.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeWithHttpHandshakeThrows) {
+  auto custom_config = config_;
+  custom_config.mutable_http_handshake()->set_request_path("/explicit");
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.http1");
+  std::ignore = custom->mutable_typed_config()->PackFrom(
+      envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+          DownstreamReverseConnectionSocketInterface::HttpHandshakeConfig());
+
+  EXPECT_THROW_WITH_MESSAGE(
+      std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
+      EnvoyException,
+      "reverse_tunnel: custom_handshake cannot be set together with http_handshake");
 }
 
 } // namespace ReverseConnection

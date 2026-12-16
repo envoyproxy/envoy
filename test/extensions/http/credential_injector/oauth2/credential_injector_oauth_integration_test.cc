@@ -78,7 +78,17 @@ resources:
     addFakeUpstream(Http::CodecType::HTTP2);
   }
 
-  void TearDown() override { test_server_.reset(); }
+  void TearDown() override {
+    test_server_.reset();
+    // Envoy's shutdown closes its connection to the token server. Wait for the fake upstream's
+    // thread to see the close, which destroys the connection's codec on that thread. Otherwise the
+    // codec is destroyed on this thread, unordered with the fake upstream thread's last use of it.
+    if (fake_oauth2_connection_ != nullptr) {
+      AssertionResult result = fake_oauth2_connection_->waitForDisconnect();
+      RELEASE_ASSERT(result, result.message());
+      fake_oauth2_connection_.reset();
+    }
+  }
 
   virtual void checkUserAgentInRequest(const Http::RequestHeaderMap& headers) {
     const auto user_agent = headers.getUserAgentValue();

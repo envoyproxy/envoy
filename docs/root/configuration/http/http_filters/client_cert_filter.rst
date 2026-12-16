@@ -62,9 +62,10 @@ Example configuration
 
 Full filter configuration:
 
-.. literalinclude:: _include/client_cert_filter.yaml
-    :language: yaml
-    :lines: 25-32
-    :emphasize-lines: 2-5
-    :linenos:
-    :caption: :download:`client_cert_filter.yaml <_include/client_cert_filter.yaml>`
+.. yamlinclude:: _include/client_cert_filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize: [name=envoy.filters.http.client_cert]

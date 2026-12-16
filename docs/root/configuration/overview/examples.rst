@@ -316,8 +316,7 @@ re-use or dynamically generate configuration fragments.
 
 See the following example:
 
-.. literalinclude:: _include/tagged.yaml
-    :language: yaml
+.. yamlinclude:: _include/tagged.yaml
 
 .. warning::
     If you parse Envoy YAML configuration using external loaders, you may need to inform these

@@ -59,59 +59,59 @@ Example configuration
 
 Example filter configuration:
 
-.. literalinclude:: _include/aws-request-signing-filter.yaml
-    :language: yaml
-    :lines: 25-35
-    :lineno-start: 25
-    :linenos:
-    :caption: :download:`aws-request-signing-filter.yaml <_include/aws-request-signing-filter.yaml>`
+.. yamlinclude:: _include/aws-request-signing-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.aws_request_signing]
 
 This filter also supports per route configuration. Below is an example of route-level config overriding the config at the virtual-host level.
 
-.. literalinclude:: _include/aws-request-signing-filter-route-level-override.yaml
-    :language: yaml
-    :lines: 20-37
-    :lineno-start: 20
-    :linenos:
-    :caption: :download:`aws-request-signing-filter-route-level-override.yaml <_include/aws-request-signing-filter-route-level-override.yaml>`
+.. yamlinclude:: _include/aws-request-signing-filter-route-level-override.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=app]
+       routes
 
 An example of configuring this filter to use ``AWS_SIGV4A`` signing with a wildcarded region set, to an Amazon VPC Lattice service, using query string signing and a 3 second expiration:
 
-.. literalinclude:: _include/aws-request-signing-filter-sigv4a.yaml
-    :language: yaml
-    :lines: 26-36
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`aws-request-signing-filter-sigv4a.yaml <_include/aws-request-signing-filter-sigv4a.yaml>`
+.. yamlinclude:: _include/aws-request-signing-filter-sigv4a.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.aws_request_signing]
 
 An example of using the credential provider configuration to modify the default behaviour of the credential provider chain. In this scenario, we use
 the ``custom_credential_provider_chain`` option to disable the default credential provider chain and use specific settings for the credential file
 credentials provider. These settings include a ``watched_directory``, which configures the filter to reload the credentials file when it changes.
 
-.. literalinclude:: _include/aws-request-signing-filter-credential-provider-config.yaml
-    :language: yaml
-    :lines: 46-56
-    :lineno-start: 46
-    :linenos:
-    :caption: :download:`aws-request-signing-filter-credential-provider-config.yaml <_include/aws-request-signing-filter-credential-provider-config.yaml>`
+.. yamlinclude:: _include/aws-request-signing-filter-credential-provider-config.yaml
+    :path:
+       static_resources.clusters[name=default_service]
+       typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".http_filters[name=envoy.filters.http.aws_request_signing]
+    :emphasize: typed_config.credential_provider
 
 An example of configuring this filter to use IAM Roles Anywhere to retrieve credentials:
 
-.. literalinclude:: _include/aws-request-signing-filter-iam-roles-anywhere.yaml
-    :language: yaml
-    :lines: 25-44
-    :lineno-start: 25
-    :linenos:
-    :caption: :download:`aws-request-signing-filter-iam-roles-anywhere.yaml <_include/aws-request-signing-filter-iam-roles-anywhere.yaml>`
+.. yamlinclude:: _include/aws-request-signing-filter-iam-roles-anywhere.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.aws_request_signing]
+    :emphasize: typed_config.credential_provider
 
 An example of configuring this filter to use STS AssumeRole to retrieve credentials:
 
-.. literalinclude:: _include/aws-request-signing-filter-assumeroleprovider.yaml
-    :language: yaml
-    :lines: 45-60
-    :lineno-start: 45
-    :linenos:
-    :caption: :download:`aws-request-signing-filter-assumeroleprovider.yaml <_include/aws-request-signing-filter-assumeroleprovider.yaml>`
+.. yamlinclude:: _include/aws-request-signing-filter-assumeroleprovider.yaml
+    :path:
+       static_resources.clusters[name=default_service]
+       typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".http_filters[name=envoy.filters.http.aws_request_signing]
+    :emphasize: typed_config.credential_provider
 
 Configuration as an upstream HTTP filter
 ----------------------------------------
@@ -126,12 +126,10 @@ HTTP fields.
 Configuring this filter as an upstream HTTP filter is done in a similar way to the downstream case, but using the :ref:`http_filters <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.http_filters>`
 filter chain within the cluster configuration.
 
-.. literalinclude:: _include/aws-request-signing-filter-upstream.yaml
-    :language: yaml
-    :lines: 47-57
-    :lineno-start: 47
-    :linenos:
-    :caption: :download:`aws-request-signing-filter-upstream.yaml <_include/aws-request-signing-filter-upstream.yaml>`
+.. yamlinclude:: _include/aws-request-signing-filter-upstream.yaml
+    :path:
+       static_resources.clusters[name=default_service]
+       typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".http_filters[name=envoy.filters.http.aws_request_signing]
 
 .. include:: _include/aws_credentials.rst
 

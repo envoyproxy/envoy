@@ -3,6 +3,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "envoy/common/callback.h"
@@ -17,6 +18,7 @@
 #include "envoy/server/lifecycle_notifier.h"
 #include "envoy/stats/scope.h"
 #include "envoy/thread_local/thread_local.h"
+#include "envoy/upstream/load_balancer.h"
 #include "envoy/upstream/upstream.h"
 
 #include "source/common/common/logger.h"
@@ -500,9 +502,30 @@ public:
     }
   }
 
-  /** Called by the load balancer's destructor, after which nothing is posted to its thread. */
+  /**
+   * Called by the load balancer's destructor. Posts a no-host result for every selection still in
+   * flight, so its stream fails instead of waiting for a timeout, then stops posting to the thread.
+   */
   void onLoadBalancerDestroyed() {
+    std::vector<std::pair<envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+                          std::shared_ptr<std::atomic<bool>>>>
+        in_flight;
+    {
+      absl::MutexLock lock(&mutex_);
+      in_flight.assign(entries_.begin(), entries_.end());
+    }
     absl::MutexLock lock(&dispatcher_mutex_);
+    for (auto& [context, cancelled] : in_flight) {
+      // Posted rather than called inline, so the router never runs inside load balancer teardown.
+      dispatcher_->post([context, cancelled = std::move(cancelled)]() {
+        // A selection the router cancelled or the module completed first is not touched.
+        if (cancelled->exchange(true, std::memory_order_acq_rel)) {
+          return;
+        }
+        static_cast<Upstream::LoadBalancerContext*>(context)->onAsyncHostSelection(
+            nullptr, "load_balancer_destroyed");
+      });
+    }
     dispatcher_ = nullptr;
   }
 
