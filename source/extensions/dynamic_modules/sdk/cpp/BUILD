@@ -67,7 +67,8 @@ cc_library(
 # vtables, through which a virtual destructor or release would otherwise free with another operator
 # delete when Envoy or such an object exports the same template instantiation.
 # -z nodelete keeps the module loaded, since the threads that allocated through it run its code when
-# they exit. The library keeps per-thread state in pthread keys.
+# they exit. The library keeps per-thread state in pthread keys, and pins the module itself when
+# it loads, so a module built without the flag stays loaded too.
 MEMORY_TRACKING_LINKOPTS = [
     "-Wl,-Bsymbolic",
     "-Wl,-z,nodelete",

@@ -33,16 +33,16 @@
 // The module must reach this operator new and its own virtual tables, and Envoy may export its own.
 // The library therefore links the module with -Wl,-Bsymbolic, and a module that lacks it, or that
 // resolves operator new or the C++ standard library elsewhere, reports no memory and rejects every
-// limit, since nothing would enforce it. The module must therefore
-// link the C++ standard library and every C++ library that the module uses statically, so that
-// exactly its own allocations go through this operator new. Every module that links this library
-// rejects a stricter limit while one such module is loaded globally, since the modules loaded after
-// it bind its operators and template instantiations and so allocate against its limit, and the
-// library cannot tell which module the global scope holds beyond the first. A module that does not
-// export envoy_dynamic_module_cpp_memory_tracking, which a version script can hide, tracks nothing
-// and rejects every limit, since the global scope would not show it. The checks see only the calls
-// of the module itself, so they cannot tell when a C++ library that the module uses is shared, and
-// the count then misses or miscounts that library's allocations without an error. The library works
+// limit, since nothing would enforce it. The module must therefore link the C++ standard library
+// and every C++ library that the module uses statically, so that exactly its own allocations go
+// through this operator new. Every module that links this library rejects a stricter limit while
+// one such module is loaded globally, since the modules loaded after it bind its operators and
+// template instantiations and so allocate against its limit, and the library cannot tell which
+// module the global scope holds beyond the first. A module that does not export
+// envoy_dynamic_module_cpp_memory_tracking, which a version script can hide, tracks nothing and
+// rejects every limit, since the global scope would not show it. The checks see only the calls of
+// the module itself, so they cannot tell when a C++ library that the module uses is shared, and the
+// count then misses or miscounts that library's allocations without an error. The library works
 // only on Linux, and it keeps the module loaded as if do_not_close were set, since exiting threads
 // run its code, which also keeps one pthread key of the process for each module.
 //
@@ -74,10 +74,10 @@
 // threads of the module allocate, and while it holds a process-wide lock that loading and unloading
 // any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
 // is accepted, and 0 removes the limit. A stricter limit is rejected when the module reserves more
-// than it once the idle credit of the calling thread returns to the pool, and
-// the module then keeps its previous limit and Envoy fails the load. While a stricter limit lands,
-// a reservation made under the previous limit can hold the reserved bytes above it for a moment,
-// which can refuse an allocation that fits.
+// than it once the idle credit of the calling thread returns to the pool, and the module then keeps
+// its previous limit and Envoy fails the load. While a stricter limit lands, a reservation made
+// under the previous limit can hold the reserved bytes above it for a moment, which can refuse an
+// allocation that fits.
 //
 // A refused allocation runs the new handler as the default operator new does, and then throws
 // std::bad_alloc, or returns nullptr from a `std::nothrow` form. An event hook that lets the
@@ -143,8 +143,10 @@ constinit thread_local size_t thread_slot = UnassignedSlot;
 // thread-local destructor would take the lock of the dynamic loader when it is registered, which a
 // thread that loads a module holds while the module waits for another thread. Threads that exit
 // after the module is closed still run the destructor, so a thread takes a slot only once the
-// module has made itself impossible to unload, which module_pinned says.
+// module has made itself impossible to unload, which module_pinned says. A module that failed to
+// pin itself sets pin_failed, so that threads stop looking for a slot.
 constinit std::atomic<bool> module_pinned{false};
+constinit std::atomic<bool> pin_failed{false};
 pthread_key_t slot_releaser_key;
 bool slot_releaser_key_created = false;
 constinit pthread_once_t slot_releaser_key_once = PTHREAD_ONCE_INIT;
@@ -164,6 +166,9 @@ void releaseThreadSlot(void* slot_plus_one) {
   // A thread that allocates before the module is pinned counts in the pool and looks again at its
   // next allocation, while a thread that finds every slot taken does not look again.
   if (!module_pinned.load(std::memory_order_acquire)) {
+    if (pin_failed.load(std::memory_order_relaxed)) {
+      thread_slot = NoSlot;
+    }
     return NoSlot;
   }
   thread_slot = NoSlot;
@@ -291,6 +296,7 @@ bool exportsMarker(const Dl_info& own) {
         "dynamic module memory tracking is off: the module could not find its own object, so it "
         "reports no memory usage and rejects every memory limit.";
     logTrackingOff(Message, sizeof(Message) - 1);
+    pin_failed.store(true, std::memory_order_relaxed);
     return;
   }
   // First, so that a module that tracks nothing is safe to close as well.
@@ -299,6 +305,7 @@ bool exportsMarker(const Dl_info& own) {
         "dynamic module memory tracking is off: the module could not keep itself loaded, so it "
         "reports no memory usage and rejects every memory limit.";
     logTrackingOff(Message, sizeof(Message) - 1);
+    pin_failed.store(true, std::memory_order_relaxed);
     return;
   }
   module_pinned.store(true, std::memory_order_release);

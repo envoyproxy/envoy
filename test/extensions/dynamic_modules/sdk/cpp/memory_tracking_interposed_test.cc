@@ -187,6 +187,8 @@ TEST(MemoryTrackingInterposedTest, StaysLoadedWithoutNodelete) {
   allocated.wait();
   envoy_dynamic_module_type_memory_usage usage{};
   EXPECT_TRUE(get_memory_usage(&usage));
+  // The thread holds a batch of credit in its slot, so it did take one.
+  EXPECT_GE(usage.reserved_bytes, uint64_t{32} << 10);
   ASSERT_EQ(0, dlclose(handle));
   void* still_loaded = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
   EXPECT_NE(nullptr, still_loaded);

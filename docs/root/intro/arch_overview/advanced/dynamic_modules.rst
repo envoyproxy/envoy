@@ -298,24 +298,27 @@ A module built with the C++ SDK reports these statistics and enforces the limit 
 ``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
 ``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
 that does not link it implements neither. The module must reach that ``operator new`` and its own
-vtables even when Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic`` and
-``-Wl,-z,nodelete``, along with ``-ldl`` and ``-pthread``, which a module built outside Bazel passes
-itself. A module that lacks ``-Wl,-Bsymbolic``, or that reaches another ``operator new`` or a
-C++ standard library outside itself such as a shared one, reports no memory and rejects every limit,
-since nothing would enforce it, and logs an error saying so when it loads. The module must therefore
-be a shared object that links the C++ standard library and every C++ library that it uses
-statically. While a module that links the library is :ref:`loaded globally
+vtables even when Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic``,
+along with ``-Wl,-z,nodelete``, ``-ldl`` and ``-pthread``. A module built outside Bazel passes
+``-Wl,-Bsymbolic``, ``-ldl`` and ``-pthread`` itself, and the library keeps the module loaded
+without ``-Wl,-z,nodelete`` too. A module that lacks ``-Wl,-Bsymbolic``, that cannot keep itself
+loaded, or that reaches another ``operator new`` or a C++ standard library outside itself such as a
+shared one, reports no memory and rejects every limit, since nothing would enforce it, and logs an
+error saying so when it loads. The module must therefore be a shared object that links the C++
+standard library and every C++ library that it uses statically. While a module that links the
+library is :ref:`loaded globally
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`, every module
 that links it rejects a stricter limit, since the modules loaded after it bind its ``operator new``,
 ``operator delete`` and template instantiations and so allocate against its limit, and it still
-takes a looser limit and the removal of one. A module loaded globally that depends on a module
+takes a looser limit and the removal of one. Such a module stays loaded globally until Envoy
+restarts, since the library keeps it loaded. A module loaded globally that depends on a module
 loaded locally moves that one into the global scope too, and a limit that the one loaded locally
-accepted before stays in force, so such a dependency is not supported. A module that does not export the symbol
-``envoy_dynamic_module_cpp_memory_tracking``, which a version script can hide, tracks nothing and
-rejects every limit, since the library could not see it in the global scope, and logs why when it
-loads. The library cannot tell when a C++ library that the module uses is shared, and then miscounts
-that library's allocations without an error. The library works only on Linux, and keeps the module
-loaded as if :ref:`do_not_close
+accepted before stays in force, so such a dependency is not supported. A module that does not export
+the symbol ``envoy_dynamic_module_cpp_memory_tracking``, which a version script can hide, tracks
+nothing and rejects every limit, since the library could not see it in the global scope, and logs
+why when it loads. The library cannot tell when a C++ library that the module uses is shared, and
+then miscounts that library's allocations without an error. The library works only on Linux, and
+keeps the module loaded as if :ref:`do_not_close
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` were set, since
 exiting threads run its code, so a new file at the same path loads only after a restart, and each
 such module keeps one of the process's thread-specific data keys.
