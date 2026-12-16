@@ -884,7 +884,8 @@ void ConnPoolImplBase::onPendingStreamCancel(PendingStream& stream,
 }
 
 void ConnPoolImplBase::onPendingStreamTimeout(PendingStream& stream) {
-  ENVOY_LOG(debug, "pending stream timed out after {} ms", pending_rq_timeout_->count());
+  ENVOY_LOG(debug, "pending stream for cluster {} timed out after {} ms", host_->cluster().name(),
+            pending_rq_timeout_->count());
   host_->cluster().trafficStats()->upstream_rq_pending_timeout_.inc();
   {
     // The stream is still queued, since every path that takes it out of the queue destroys it, and

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include <string>
+
 #include "envoy/server/overload/overload_manager.h"
 
 #include "source/common/http/conn_pool_base.h"

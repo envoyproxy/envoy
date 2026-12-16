@@ -755,11 +755,11 @@ void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,
   stream_info_.upstreamInfo()->setUpstreamTransportFailureReason(transport_failure_reason);
 
   if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
-    // A long wait in the pool's queue does not show that the host failed. The
-    // retry state still learns the host, so a retry can avoid it, but upstream_host_ stays unset,
-    // which keeps the reset out of outlier detection and the host's error stats, as for a pending
-    // request that the route timeout ends. The TCP proxy's upstream HTTP filters mode reads that
-    // unset host to tell this reset from a connect timeout.
+    // A long wait in the pool's queue does not show that the host failed. The retry state still
+    // learns the host, so a retry can avoid it, but upstream_host_ stays unset, which keeps the
+    // reset out of outlier detection and the host's error stats, as for a pending request that the
+    // route timeout ends. The TCP proxy's upstream HTTP filters mode reads that unset host to tell
+    // this reset from a connect timeout.
     parent_.onUpstreamHostSelected(host, false);
   } else {
     onUpstreamHostSelected(host, false);

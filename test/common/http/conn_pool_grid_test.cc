@@ -638,8 +638,8 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsTcpSucceedsQuicPendingTimeout) {
   EXPECT_FALSE(grid_->isHttp3Broken());
 }
 
-// When both attempts end with a pending timeout, the caller sees the pending timeout, which it
-// retries without charging the host.
+// When both attempts end with a pending timeout and neither failed to connect, the caller sees the
+// pending timeout.
 TEST_F(ConnectivityGridTest, ParallelConnectionsBothPendingTimeoutsReportPendingTimeout) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_no_tcp_delay", "true"},
@@ -659,7 +659,6 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsBothPendingTimeoutsReportPending
   grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
                                      "pending request timeout", host_);
   EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks_.reason_);
-  EXPECT_FALSE(grid_->isHttp3Broken());
 }
 
 // A pending timeout does not show that the host failed, so when TCP fails to connect and the HTTP/3

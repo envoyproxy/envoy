@@ -49,13 +49,13 @@ that started a connection to a host that never accepts it times out before that 
 passive outlier detection sees fewer connect failures of such a host, and none when no request is
 waiting as its connect attempt fails. Likewise an HTTP/3 attempt whose QUIC handshake does not
 complete within the timeout ends as a pending timeout, which does not mark HTTP/3 broken, so where
-QUIC handshakes never complete each request keeps trying HTTP/3 first and waits up to the timeout,
-or the connectivity grid's delay before it starts TCP if that is shorter, before it is served over
-TCP. Set the timeout above ``connect_timeout`` where passive outlier detection must catch a host
-that never accepts a connection, or rely on :ref:`active health checking
-<arch_overview_health_checking>` to remove such a host. On HTTP/1 and TCP pools, where a queued
-request usually waits for a connection of its own, a timeout below the expected time to connect
-fails most requests to a new or cold host.
+QUIC handshakes never complete each request keeps trying HTTP/3 first, and waits up to the timeout
+for each HTTP/3 address it tries, or the connectivity grid's delay before it starts TCP if that is
+shorter, before it is served over TCP. Set the timeout above ``connect_timeout`` where passive
+outlier detection must catch a host that never accepts a connection, or rely on :ref:`active health
+checking <arch_overview_health_checking>` to remove such a host. On HTTP/1 and TCP pools, where a
+queued request usually waits for a connection of its own, a timeout below the expected time to
+connect fails most requests to a new or cold host.
 
 The :ref:`router <config_http_filters_router>` resets a request that timed out in the queue with the
 ``connection timeout`` reason and the ``UF`` response flag, so it is retried under the
@@ -64,21 +64,25 @@ policies <config_http_filters_router_x-envoy-retry-on>`. Its response code detai
 ``upstream_reset_before_response_started{connection_timeout|pending_request_timeout``, and its
 upstream transport failure reason begins with ``pending request timeout``. When one attempt of an
 HTTP/3 request times out in the queue and another one fails to connect, the HTTP/3 connectivity grid
-reports the connect failure, whichever ended last, and its details name the pending timeout too
-unless the pending timeout ended before the other attempt started. The access log still names the
-upstream host whose pool timed the request out, while that host's own error statistics do not count
-it. A retry may return to the same saturated connection pool unless the retry policy skips
-previously attempted hosts, for example with the ``envoy.retry_host_predicates.previous_hosts``
-predicate. The TCP proxy treats it as a local connection failure, with or without tunneling, and
-retries it up to :ref:`max_connect_attempts
-<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.max_connect_attempts>`, after
-which the connection carries the ``URX`` response flag. The UDP proxy's tunneling also retries it as
-a local connection failure, up to its own connect attempts.
+reports the first connect failure, whichever order the attempts ended in, and its details name the
+pending timeout too unless the pending timeout ended before the other attempt started. The access
+log still names the upstream host whose pool timed the request out, while that host's own error
+statistics do not count it. A retry may return to the same saturated connection pool unless the
+retry policy skips previously attempted hosts, for example with the
+``envoy.retry_host_predicates.previous_hosts`` predicate. The retries :ref:`circuit breaker
+<arch_overview_circuit_break>` and any retry budget cap the extra load such retries put on a
+saturated cluster. The TCP proxy treats it as a local connection failure, with or without tunneling,
+and makes up to :ref:`max_connect_attempts
+<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.max_connect_attempts>` attempts
+in all, after which the connection carries the ``URX`` response flag. The UDP proxy's tunneling also
+treats it as a local connection failure, within its own connect attempts.
 
 After enabling it, check the ``upstream_rq_pending_timeout`` :ref:`cluster statistic
-<config_cluster_manager_cluster_stats>`, which counts each request the pending timeout failed. An
-HTTP/3 request whose wait timed out in more than one connection pool counts once for each, and so
-does the HTTP/3 attempt the grid keeps after TCP served the request.
+<config_cluster_manager_cluster_stats>`, which counts each wait in a connection pool's queue that
+the pending timeout failed. An HTTP/3 request whose wait timed out in more than one connection pool
+counts once for each, and so does the HTTP/3 attempt the grid keeps after TCP served the request. To
+turn the timeout off, remove the field. A connection pool reads it when it is built, so a cluster
+update applies to the connection pools the updated cluster builds.
 
 Queue policies
 --------------

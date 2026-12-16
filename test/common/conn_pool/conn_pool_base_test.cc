@@ -1449,8 +1449,9 @@ TEST_F(ConnPoolImplPendingTimeoutTest, DrainingPoolKeepsConnectingConnectionForQ
   advanceTimeAndRun(50);
   testing::Mock::VerifyAndClearExpectations(pool_.get());
   EXPECT_EQ(1U, state_.pending_streams_);
+  // Checked first, since a closed connection's client is freed.
+  ASSERT_EQ(0U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
   EXPECT_EQ(ActiveClient::State::Connecting, clients_.back()->state());
-  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
 
   // The last queued stream's timeout then closes the connection being established for it.
   EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,

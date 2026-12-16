@@ -124,7 +124,8 @@ void MixedConnPoolImplTest::testAlpnHandshake(std::optional<Protocol> protocol) 
 TEST_F(MixedConnPoolImplTest, BasicNoAlpnHandshakeNew) { testAlpnHandshake({}); }
 
 // A request whose pending request timeout passes while its connection is still completing the
-// ALPN handshake fails then, and the connection that connects later serves no stream.
+// ALPN handshake fails then, and the pool handles that connection completing later with nothing
+// queued.
 TEST_F(MixedConnPoolImplTest, PendingRequestTimeoutBeforeAlpnHandshake) {
   ON_CALL(*cluster_, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
   // Rebuild the pool, which reads the timeout when it is built.
