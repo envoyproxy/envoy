@@ -315,8 +315,8 @@ public:
 private:
   /**
    * Creates the in-module filter of a stream that the load shed point shed when the filter runs in
-   * an upstream filter chain, so that the stream reaches the module from that hook on. Each hook
-   * that calls into the module calls this first.
+   * an upstream filter chain, so that the stream reaches the module from that hook on. Each
+   * request and response headers, body and trailers hook calls this first.
    */
   void acceptShedStreamInUpstreamChain();
 

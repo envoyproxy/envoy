@@ -848,8 +848,8 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, LocalReplyFromElsewherePassesThrough)
 
 // The per-route actions of an upstream composite filter create this filter in an upstream filter
 // chain, where upstream filters get no load shed point. The filter only finds that out at its first
-// hook, so a stream that the point shed there reaches the module from that hook on, as one that
-// the point accepted.
+// hook, so a stream that the point shed there reaches the module from that hook on, though the
+// point counted it as shed.
 TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamInUpstreamChainReachesTheModule) {
   auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();

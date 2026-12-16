@@ -430,7 +430,8 @@ streams that Envoy answered before they reached the filter, streams for which a 
 filter and streams of a filter in an upstream filter chain, so it can exceed the filter's ``503``
 replies. For the same reason, the accepted load that a synchronous feedback resource monitor sees
 includes streams for which the module creates a filter but never sees the request, and leaves out
-the streams of a filter in an upstream filter chain, which the module serves. A module that also
+the streams that the point sheds for a filter in an upstream filter chain, which the module still
+serves. A module that also
 checks the same point through its own load shed point callbacks counts the load of a stream twice,
 and a point that Envoy itself also checks, such as
 ``envoy.load_shed_points.http_connection_manager_decode_headers``, sheds a stream at either check,
