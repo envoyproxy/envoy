@@ -802,6 +802,19 @@ func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 		val.ToUnsafeString() != "typed_value" {
 		panic(fmt.Sprintf("typed filter state mismatch: ok=%v val=%q", ok, val.ToUnsafeString()))
 	}
+	const typedKey = "envoy.test.http_typed_object_for_rust"
+	if val, ok := p.handle.GetFilterStateFieldString(typedKey, "value"); !ok || val.ToUnsafeString() != "typed_value" {
+		panic("unexpected string field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "length"); !ok || val != int64(len("typed_value")) {
+		panic("unexpected integer field")
+	}
+	if _, ok := p.handle.GetFilterStateFieldString(typedKey, "length"); ok {
+		panic("read integer field as string")
+	}
+	if _, ok := p.handle.GetFilterStateFieldInt(typedKey, "missing"); ok {
+		panic("read missing field as integer")
+	}
 	if !p.handle.SetFilterStateValue("shared_filter_state_key", []byte("shared_filter_state_value"),
 		shared.FilterStateLifeSpanConnection, shared.FilterStateStreamSharingSharedWithUpstreamConnection) {
 		panic("failed to set filter state value")

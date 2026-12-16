@@ -7220,6 +7220,59 @@ fn test_http_set_filter_state_value() {
   ));
 }
 
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_get_filter_state_field_string(
+  _filter: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  let found = module_buffer_to_string(key) == "object" && module_buffer_to_string(field) == "empty";
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+  }
+  found
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_get_filter_state_field_int(
+  _filter: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut i64,
+) -> bool {
+  if module_buffer_to_string(key) != "object" || module_buffer_to_string(field) != "delta" {
+    return false;
+  }
+  unsafe {
+    *result = i64::MIN;
+  }
+  true
+}
+
+#[test]
+fn test_http_filter_state_fields() {
+  let filter = http::EnvoyHttpFilterImpl {
+    raw_ptr: std::ptr::null_mut(),
+  };
+  assert!(filter
+    .get_filter_state_field_string(b"object", b"empty")
+    .unwrap()
+    .as_slice()
+    .is_empty());
+  assert_eq!(
+    filter.get_filter_state_field_int(b"object", b"delta"),
+    Some(i64::MIN)
+  );
+  assert!(filter
+    .get_filter_state_field_string(b"object", b"delta")
+    .is_none());
+  assert_eq!(filter.get_filter_state_field_int(b"other", b"delta"), None);
+}
+
 // Single-slot store backing the has_filter_state FFI stub below.
 static HAS_FILTER_STATE_RESULT: std::sync::atomic::AtomicBool =
   std::sync::atomic::AtomicBool::new(false);

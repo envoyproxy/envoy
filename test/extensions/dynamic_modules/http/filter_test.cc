@@ -43,14 +43,28 @@ namespace {
 
 using ::Envoy::StatusHelpers::HasStatusMessage;
 
-// Test ObjectFactory used by the Rust SDK typed filter state test. Creates a StringAccessorImpl
-// from the provided bytes.
+class HttpTypedObject : public Router::StringAccessorImpl {
+public:
+  using Router::StringAccessorImpl::StringAccessorImpl;
+
+  bool hasFieldSupport() const override { return true; }
+  FieldType getField(absl::string_view field) const override {
+    if (field == "value") {
+      return asString();
+    }
+    if (field == "length") {
+      return static_cast<int64_t>(asString().size());
+    }
+    return absl::monostate{};
+  }
+};
+
 class HttpTypedObjectForRustFactory : public StreamInfo::FilterState::ObjectFactory {
 public:
   std::string name() const override { return "envoy.test.http_typed_object_for_rust"; }
   std::unique_ptr<StreamInfo::FilterState::Object>
   createFromBytes(absl::string_view data) const override {
-    return std::make_unique<Router::StringAccessorImpl>(data);
+    return std::make_unique<HttpTypedObject>(data);
   }
 };
 

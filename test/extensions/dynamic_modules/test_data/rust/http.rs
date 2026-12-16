@@ -1399,6 +1399,24 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for FilterStateCallbacksFilter {
     let result = envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_rust");
     assert!(result.is_some());
     assert_eq!(result.unwrap().as_slice(), b"typed_value");
+    let key = b"envoy.test.http_typed_object_for_rust";
+    assert_eq!(
+      envoy_filter
+        .get_filter_state_field_string(key, b"value")
+        .unwrap()
+        .as_slice(),
+      b"typed_value"
+    );
+    assert_eq!(
+      envoy_filter.get_filter_state_field_int(key, b"length"),
+      Some(b"typed_value".len() as i64)
+    );
+    assert!(envoy_filter
+      .get_filter_state_field_int(key, b"value")
+      .is_none());
+    assert!(envoy_filter
+      .get_filter_state_field_string(key, b"missing")
+      .is_none());
     let ok = envoy_filter.set_filter_state_typed(b"no.such.factory", b"value");
     assert!(!ok);
 
