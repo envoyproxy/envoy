@@ -49,8 +49,10 @@ public:
    * loader calls it once the program init of the module succeeded. A later call does nothing.
    * @param name the name that the registry records, if this is the first record of the loaded
    * object.
+   * @param first_registration whether no earlier load registered the loaded object, as
+   * registerLoadedModule() takes it.
    */
-  void registerLoaded(absl::string_view name);
+  void registerLoaded(absl::string_view name, bool first_registration);
 
   /**
    * Get a function pointer from the dynamic module with a specific type.
@@ -275,7 +277,8 @@ struct DynamicModuleLoadResult {
  * @param context the server factory context, used to access the singleton, cluster, dispatcher and
  * random generator needed for remote fetches and background caching, to count load failures and to
  * start the dynamic_modules.memory statistics. May be absent; in that case a remote source is
- * rejected with an error while local-file and by-name sources still load.
+ * rejected with an error while local-file and by-name sources still load, and a load on the main
+ * thread starts the statistics from the server factory context of the process.
  * @param init_manager the init manager used to register the asynchronous remote fetch target. May
  * be absent; in that case a remote source that is not already cached is rejected with an error.
  * @param on_loaded invoked on the main thread with the loaded module once an asynchronous remote

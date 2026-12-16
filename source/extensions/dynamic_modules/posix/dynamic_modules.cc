@@ -76,7 +76,7 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
       DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);
       // A module whose program init failed is not polled for its memory.
       if (program_init_succeeded) {
-        dynamic_module->registerLoaded(registry_name);
+        dynamic_module->registerLoaded(registry_name, /*first_registration=*/false);
       }
       return dynamic_module;
     }
@@ -137,7 +137,8 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
                         "Dynamic module ABI version {} matched.", module_abi_version);
   }
-  dynamic_module->registerLoaded(registry_name);
+  // No earlier load registered the object, since its program init only now succeeded.
+  dynamic_module->registerLoaded(registry_name, /*first_registration=*/true);
   return dynamic_module;
 }
 
@@ -370,7 +371,9 @@ absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
                         "Static module ABI version {} matched.", abi_version);
   }
-  dynamic_module->registerLoaded(module_name);
+  // A static module is part of the binary and runs its program init at every load, so an
+  // earlier load may have registered it.
+  dynamic_module->registerLoaded(module_name, /*first_registration=*/false);
   return dynamic_module;
 }
 

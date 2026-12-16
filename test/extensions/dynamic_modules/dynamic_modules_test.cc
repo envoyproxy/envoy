@@ -342,7 +342,7 @@ TEST(LoadedModuleRegistry, RegisteringAgainDoesNothing) {
   absl::StatusOr<DynamicModulePtr> module =
       newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false);
   ASSERT_OK(module);
-  (*module)->registerLoaded("another_name");
+  (*module)->registerLoaded("another_name", /*first_registration=*/true);
   std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage");
   ASSERT_TRUE(loaded.has_value());
   EXPECT_EQ(1U, loaded->references);
@@ -1158,6 +1158,28 @@ TEST(MemoryStatsReporter, BaselineOfAModuleThatReportsNothingAtItsLoadIsItsFirst
   setMemoryUsage(**module, true, 100, 14);
   timer->invokeCallback();
   EXPECT_EQ(7U, memoryRefusedAllocations(scope, "untracked_module"));
+}
+
+// An object that its load opened counts every refusal that it reports, also when it reports nothing
+// at its load, as a Rust module does until its first allocation.
+TEST(MemoryStatsReporter, OpenedModuleThatReportsNothingAtItsLoadCountsEveryRefusal) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("program_memory_usage_untracked", "c"), false, false,
+                       "opened_untracked_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 3);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(3U, memoryRefusedAllocations(scope, "opened_untracked_module"));
+
+  setMemoryUsage(**module, true, 100, 4);
+  timer->invokeCallback();
+  EXPECT_EQ(4U, memoryRefusedAllocations(scope, "opened_untracked_module"));
 }
 
 // The refusals that a server did not report do not reach the next server of the process.

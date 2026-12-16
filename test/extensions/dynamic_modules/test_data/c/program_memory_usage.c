@@ -2,7 +2,12 @@
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
+#ifdef PROGRAM_MEMORY_USAGE_STARTS_UNTRACKED
+// Reports nothing until the test sets its memory, as a Rust module does until its first allocation.
+static atomic_bool tracks_memory = false;
+#else
 static atomic_bool tracks_memory = true;
+#endif
 static atomic_uint_fast64_t reserved_bytes = 1234;
 static atomic_uint_fast64_t refused_allocations = 5;
 
