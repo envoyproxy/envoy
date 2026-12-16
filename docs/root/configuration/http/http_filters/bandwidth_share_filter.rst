@@ -38,11 +38,17 @@ Example configuration
 
 Example filter configuration for a globally enabled bandwidth share but disabled for a specific route:
 
-.. literalinclude:: _include/bandwidth-share-filter.yaml
-    :language: yaml
-    :lines: 11-53
-    :emphasize-lines: 9-25
-    :caption: :download:`bandwidth-share-filter.yaml <_include/bandwidth-share-filter.yaml>`
+.. yamlinclude:: _include/bandwidth-share-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+    :emphasize:
+       route_config.virtual_hosts[name=local_service]
+          routes[0]
+          typed_per_filter_config
+       http_filters[name=envoy.filters.http.bandwidth_share]
 
 Statistics
 ----------

@@ -36,19 +36,8 @@ Configuration
 The Postgres proxy filter should be chained with the TCP proxy as shown in the configuration
 example below:
 
-.. code-block:: yaml
-
-    filter_chains:
-    - filters:
-      - name: envoy.filters.network.postgres_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.postgres_proxy.v3alpha.PostgresProxy
-          stat_prefix: postgres
-      - name: envoy.tcp_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-          stat_prefix: tcp
-          cluster: postgres_cluster
+.. yamlinclude:: _include/postgres-proxy-filter.yaml
+    :path: static_resources.listeners[name=listener_0].filter_chains
 
 
 .. _config_network_filters_postgres_proxy_rbac:
@@ -83,15 +72,12 @@ fields the engine can see.
 
 For example, this policy entry permits cancellation in an ``ALLOW`` ruleset.
 
-.. code-block:: yaml
-
-   allow_cancel:
-     principals: [{any: true}]
-     permissions:
-     - metadata:
-         filter: envoy.filters.network.postgres_proxy.rbac
-         path: [{key: packet_type}]
-         value: {string_match: {exact: cancel_request}}
+.. yamlinclude:: _include/postgres-proxy-filter-rbac.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.postgres_proxy]
+       typed_config.rules.policies.allow_cancel
 
 ``ALLOW`` and ``DENY`` rules enforce authorization. An empty ``ALLOW`` ruleset denies all
 connections. With enforcing rules, oversized or invalid client startup packets, including a

@@ -649,6 +649,49 @@ TEST_F(UpstreamFilterStateTest, HedgedAttemptRequestCollisionDoesNotMutateDownst
   EXPECT_EQ(1, attempt1.getDataReadOnly<SimpleIntObject>("hedged_key")->value());
 }
 
+TEST_F(UpstreamFilterStateTest, ClearDataAndClearIndexedData) {
+  constexpr auto kIdx = FilterStateIndex::UpstreamServerName;
+  downstream_fs_->setData("ds_fc", std::make_shared<StringAccessorImpl>("from_ds_fc"),
+                          FilterState::LifeSpan::FilterChain);
+  downstream_fs_->setData("ds_req", std::make_shared<StringAccessorImpl>("from_ds_req"),
+                          FilterState::LifeSpan::Request);
+  downstream_fs_->setIndexedData(kIdx, std::make_shared<StringAccessorImpl>("ds.example.com"),
+                                 FilterState::LifeSpan::FilterChain);
+
+  UpstreamFilterState ufs(downstream_fs_);
+  ufs.setData("ds_fc", std::make_shared<StringAccessorImpl>("from_local"),
+              FilterState::LifeSpan::FilterChain);
+  ufs.setData("local_only", std::make_shared<StringAccessorImpl>("temp"),
+              FilterState::LifeSpan::FilterChain);
+  ufs.setIndexedData(kIdx, std::make_shared<StringAccessorImpl>("local.example.com"),
+                     FilterState::LifeSpan::FilterChain);
+
+  // Pre-commit FilterChain clears remove attempt-local state without mutating downstream.
+  ufs.clearData("ds_fc", FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ("from_ds_fc", ufs.getDataReadOnly<StringAccessor>("ds_fc")->asString());
+  EXPECT_EQ("from_ds_fc", downstream_fs_->getDataReadOnly<StringAccessor>("ds_fc")->asString());
+
+  ufs.clearData("local_only", FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(ufs.hasDataWithName("local_only"));
+
+  ufs.clearIndexedData(kIdx, FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ("ds.example.com", ufs.getIndexedDataReadOnly<StringAccessor>(kIdx)->asString());
+  EXPECT_EQ("ds.example.com",
+            downstream_fs_->getIndexedDataReadOnly<StringAccessor>(kIdx)->asString());
+
+  // Pre-commit Request clear delegates directly to downstream_fs_ without touching local data.
+  ufs.clearData("ds_req", FilterState::LifeSpan::Request);
+  EXPECT_FALSE(ufs.hasDataWithName("ds_req"));
+  EXPECT_FALSE(downstream_fs_->hasDataWithName("ds_req"));
+
+  // Post-commit FilterChain clears delegate directly to downstream_fs_.
+  ufs.commitToDownstream();
+  ufs.clearData("ds_fc", FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(downstream_fs_->hasDataWithName("ds_fc"));
+  ufs.clearIndexedData(kIdx, FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(downstream_fs_->hasIndexedData(kIdx));
+}
+
 } // namespace
 } // namespace Router
 } // namespace Envoy

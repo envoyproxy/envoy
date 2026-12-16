@@ -732,6 +732,9 @@ impl envoy_proxy_dynamic_modules_rust_sdk::EnvoySpan for FakeSpan {
   fn get_span_id(&self) -> Option<String> {
     None
   }
+  fn is_sampled(&self) -> bool {
+    false
+  }
   fn spawn_child(
     &self,
     _operation_name: &str,
@@ -754,6 +757,11 @@ fn test_span_callbacks_filter_calls_set_tags() {
   envoy_filter
     .expect_set_request_header()
     .withf(|name, _| name == "x-span-callbacks")
+    .return_const(true)
+    .once();
+  envoy_filter
+    .expect_set_request_header()
+    .withf(|name, value| name == "x-span-sampled" && value == b"false")
     .return_const(true)
     .once();
 

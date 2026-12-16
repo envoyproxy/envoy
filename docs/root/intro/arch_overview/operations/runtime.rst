@@ -93,15 +93,25 @@ To introduce and track a breaking change:
    ``%FILTER_STATE(envoy.breaking_changes_tracker:PLAIN)%``.
 
 3. To check in the code whether the breaking change is enabled or disabled, use the
-   ``BREAKING_CHANGE_ENABLED`` macro:
+   ``BREAKING_CHANGE_ENABLED`` macro, or the ``REQUEST_BREAKING_CHANGE_ENABLED`` macro to evaluate
+   it with the ``StreamInfo`` of a request:
 
    .. code-block:: cpp
 
+     // Without request context:
      if (BREAKING_CHANGE_ENABLED(my_breaking_change)) {
        // Code path when the breaking change is enabled.
      } else {
        // Code path when the breaking change is disabled.
      }
+
+     // With request context:
+     if (REQUEST_BREAKING_CHANGE_ENABLED(my_breaking_change, stream_info)) {
+       // ...
+     }
+
+   Both macros call the :ref:`extensible runtime <arch_overview_runtime_extensible_runtime>`
+   functions to evaluate the breaking change.
 
 .. _arch_overview_runtime_breaking_changes_observability:
 
@@ -117,23 +127,18 @@ To enable observability:
    <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_breaking_changes_observability>` flag in
    the :ref:`Bootstrap <envoy_v3_api_msg_config.bootstrap.v3.Bootstrap>` configuration:
 
-   .. code-block:: yaml
-
-      enable_breaking_changes_observability: true
+   .. yamlinclude:: _include/runtime-breaking-changes.yaml
+       :path: enable_breaking_changes_observability
 
 2. Configure access logging to include the ``envoy.breaking_changes_tracker`` filter state using
    ``%FILTER_STATE(envoy.breaking_changes_tracker:PLAIN)%``:
 
-   .. code-block:: yaml
-
-      access_log:
-        - name: envoy.access_loggers.file
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
-            path: /dev/stdout
-            log_format:
-              text_format_source:
-                inline_string: "[%START_TIME%] \"%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%\" %RESPONSE_CODE% breaking_changes=\"%FILTER_STATE(envoy.breaking_changes_tracker:PLAIN)%\"\n"
+   .. yamlinclude:: _include/runtime-breaking-changes.yaml
+       :path:
+          static_resources.listeners[name=listener_0]
+          filter_chains[0]
+          filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.access_log
 
 When the :ref:`enable_breaking_changes_observability
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_breaking_changes_observability>` flag in

@@ -248,6 +248,7 @@ private:
 
   // True when connect() has finished, either success or failure.
   bool connect_finished_ = false;
+  bool secure_transport_started_ = false;
   // Set if the wrapper is notified of a drain sequence before the final connection has been
   // chosen. Retained so that deferred callbacks registered after the notification are replayed it,
   // and so that the event can be handed to the chosen connection once the connect completes.

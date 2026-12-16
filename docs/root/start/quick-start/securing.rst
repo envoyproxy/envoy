@@ -43,25 +43,20 @@ in the :ref:`transport_socket <extension_envoy.transport_sockets.tls>` of a
 
 You will also need to provide valid certificates.
 
-.. literalinclude:: _include/envoy-demo-tls.yaml
-   :language: yaml
-   :linenos:
-   :lines: 1-40
-   :emphasize-lines: 30-39
-   :caption: :download:`envoy-demo-tls.yaml <_include/envoy-demo-tls.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      transport_socket
 
 Connecting to an "upstream" ``TLS`` service is conversely done by adding an
 :ref:`UpstreamTLSContext <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.UpstreamTlsContext>`
 to the :ref:`transport_socket <extension_envoy.transport_sockets.tls>` of a
 :ref:`cluster <envoy_v3_api_msg_config.cluster.v3.Cluster>`.
 
-.. literalinclude:: _include/envoy-demo-tls.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 40
-   :lines: 40-58
-   :emphasize-lines: 15-19
-   :caption: :download:`envoy-demo-tls.yaml <_include/envoy-demo-tls.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls.yaml
+   :path: static_resources.clusters
+   :emphasize: [name=service_envoyproxy_io].transport_socket
 
 .. _start_quick_start_securing_validation:
 
@@ -76,13 +71,10 @@ to specify how Envoy should validate these certificates.
 
 Firstly, you can ensure that the certificates are from a mutually trusted certificate authority:
 
-.. literalinclude:: _include/envoy-demo-tls-validation.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 42
-   :lines: 42-52
-   :emphasize-lines: 8-11
-   :caption: :download:`envoy-demo-tls-validation.yaml <_include/envoy-demo-tls-validation.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls-validation.yaml
+   :path:
+      static_resources.clusters[name=service_envoyproxy_io]
+      transport_socket.typed_config.common_tls_context.validation_context.trusted_ca
 
 You should also ensure that the Subject Alternative Names (SANs) for the certificate match.
 
@@ -100,13 +92,10 @@ To validate that a certificate has a SAN matching the downstream request ``host`
 When multiple validation options are configured, ``auto_san_validation`` has the highest priority, followed by ``auto_sni_san_validation``,
 followed by ``match_typed_subject_alt_names``.
 
-.. literalinclude:: _include/envoy-demo-tls-validation.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 44
-   :lines: 44-54
-   :emphasize-lines: 6-7, 10-11
-   :caption: :download:`envoy-demo-tls-validation.yaml <_include/envoy-demo-tls-validation.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls-validation.yaml
+   :path:
+      static_resources.clusters[name=service_envoyproxy_io]
+      transport_socket.typed_config.common_tls_context.validation_context.match_typed_subject_alt_names
 
 
 .. note::
@@ -125,26 +114,25 @@ At a minimum you will need to set
 :ref:`require_client_certificate <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.require_client_certificate>`
 and specify a mutually trusted certificate authority:
 
-.. literalinclude:: _include/envoy-demo-tls-client-auth.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 29
-   :lines: 29-43
-   :emphasize-lines: 6, 8-10
-   :caption: :download:`envoy-demo-tls-client-auth.yaml <_include/envoy-demo-tls-client-auth.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls-client-auth.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      transport_socket.typed_config
+   :emphasize:
+      require_client_certificate
+      common_tls_context.validation_context.trusted_ca
 
 You can further restrict the authentication of connecting clients by specifying the allowed
 "Subject Alternative Names" in
 :ref:`match_typed_subject_alt_names <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.match_typed_subject_alt_names>`,
 similar to validating upstream certificates :ref:`described above <start_quick_start_securing_validation>`.
 
-.. literalinclude:: _include/envoy-demo-tls-client-auth.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 29
-   :lines: 29-43
-   :emphasize-lines: 7, 11-14
-   :caption: :download:`envoy-demo-tls-client-auth.yaml <_include/envoy-demo-tls-client-auth.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls-client-auth.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      transport_socket.typed_config.common_tls_context.validation_context.match_typed_subject_alt_names
 
 .. note::
 
@@ -158,13 +146,10 @@ Use mutual ``TLS`` (``mTLS``) to connect with client certificates
 
 When connecting to an upstream with client certificates you can set them as follows:
 
-.. literalinclude:: _include/envoy-demo-tls-client-auth.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 46
-   :lines: 46-70
-   :emphasize-lines: 22-25
-   :caption: :download:`envoy-demo-tls-client-auth.yaml <_include/envoy-demo-tls-client-auth.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls-client-auth.yaml
+   :path:
+      static_resources.clusters[name=service_envoyproxy_io]
+      transport_socket.typed_config.common_tls_context
 
 .. _start_quick_start_securing_sni:
 
@@ -178,13 +163,11 @@ To secure specific domains on a listening connection with ``SNI``, you should se
 :ref:`filter_chain_match <envoy_v3_api_msg_config.listener.v3.FilterChainMatch>` of the
 :ref:`listener <envoy_v3_api_msg_config.listener.v3.Listener>`:
 
-.. literalinclude:: _include/envoy-demo-tls-sni.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 29
-   :lines: 29-37
-   :emphasize-lines: 2-4
-   :caption: :download:`envoy-demo-tls-sni.yaml <_include/envoy-demo-tls-sni.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls-sni.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filter_chain_match
 
 See here for :ref:`more info about creating multiple endpoints with SNI <faq_how_to_setup_sni>`
 
@@ -199,13 +182,10 @@ of the :ref:`UpstreamTLSContext <envoy_v3_api_msg_extensions.transport_sockets.t
 
 This will usually be the DNS name of the service you are connecting to.
 
-.. literalinclude:: _include/envoy-demo-tls-sni.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 57
-   :lines: 57-62
-   :emphasize-lines: 6
-   :caption: :download:`envoy-demo-tls-sni.yaml <_include/envoy-demo-tls-sni.yaml>`
+.. yamlinclude:: _include/envoy-demo-tls-sni.yaml
+   :path:
+      static_resources.clusters[name=service_envoyproxy_io]
+      transport_socket.typed_config.sni
 
 When connecting to an Envoy endpoint that is protected by ``SNI``, this must match one of the
 :ref:`server_names <envoy_v3_api_field_config.listener.v3.FilterChainMatch.server_names>` set in the endpoint's

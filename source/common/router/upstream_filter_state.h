@@ -46,6 +46,9 @@ public:
       StreamInfo::FilterState::LifeSpan life_span = StreamInfo::FilterState::LifeSpan::FilterChain,
       StreamInfo::StreamSharingMayImpactPooling stream_sharing =
           StreamInfo::StreamSharingMayImpactPooling::None) override;
+  void clearData(absl::string_view data_name,
+                 StreamInfo::FilterState::LifeSpan life_span =
+                     StreamInfo::FilterState::LifeSpan::FilterChain) override;
   bool hasDataWithName(absl::string_view data_name) const override;
   const Object* getDataReadOnlyGeneric(absl::string_view data_name) const override;
   Object* getDataMutableGeneric(absl::string_view data_name) override;
@@ -62,6 +65,9 @@ public:
       StreamInfo::FilterState::LifeSpan life_span = StreamInfo::FilterState::LifeSpan::FilterChain,
       StreamInfo::StreamSharingMayImpactPooling stream_sharing =
           StreamInfo::StreamSharingMayImpactPooling::None) override;
+  void clearIndexedData(StreamInfo::FilterStateIndex index,
+                        StreamInfo::FilterState::LifeSpan life_span =
+                            StreamInfo::FilterState::LifeSpan::FilterChain) override;
   const Object* getIndexedDataReadOnlyGeneric(StreamInfo::FilterStateIndex index) const override;
   Object* getIndexedDataMutableGeneric(StreamInfo::FilterStateIndex index) override;
   std::shared_ptr<Object>
