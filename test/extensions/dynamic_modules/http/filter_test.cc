@@ -68,16 +68,16 @@ public:
   }
 };
 
-class HttpTypedObjectForRustFactory : public StreamInfo::FilterState::ObjectFactory {
+class HttpTypedObjectForSdkFactory : public StreamInfo::FilterState::ObjectFactory {
 public:
-  std::string name() const override { return "envoy.test.http_typed_object_for_rust"; }
+  std::string name() const override { return "envoy.test.http_typed_object_for_sdk"; }
   std::unique_ptr<StreamInfo::FilterState::Object>
   createFromBytes(absl::string_view data) const override {
     return std::make_unique<HttpTypedObject>(data);
   }
 };
 
-REGISTER_FACTORY(HttpTypedObjectForRustFactory, StreamInfo::FilterState::ObjectFactory);
+REGISTER_FACTORY(HttpTypedObjectForSdkFactory, StreamInfo::FilterState::ObjectFactory);
 
 // The test hooks below replace module hooks and record how Envoy calls them.
 size_t test_hook_calls = 0;
@@ -1206,7 +1206,7 @@ TEST_P(DynamicModuleHttpLanguageTests, FilterStateCallbacks) {
   const auto* value = stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("key");
   ASSERT_EQ(value, nullptr);
   const auto* typed_value = stream_info.filterState()->getDataReadOnly<Router::StringAccessor>(
-      "envoy.test.http_typed_object_for_rust");
+      "envoy.test.http_typed_object_for_sdk");
   ASSERT_NE(typed_value, nullptr);
   EXPECT_EQ(typed_value->serializeAsString(), "typed_value");
   const auto* shared_value =

@@ -1391,15 +1391,15 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for FilterStateCallbacksFilter {
     _end_of_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
     let typed_before =
-      envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_rust");
+      envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_sdk");
     assert!(typed_before.is_none());
     let ok =
-      envoy_filter.set_filter_state_typed(b"envoy.test.http_typed_object_for_rust", b"typed_value");
+      envoy_filter.set_filter_state_typed(b"envoy.test.http_typed_object_for_sdk", b"typed_value");
     assert!(ok);
-    let result = envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_rust");
+    let result = envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_sdk");
     assert!(result.is_some());
     assert_eq!(result.unwrap().as_slice(), b"typed_value");
-    let key = b"envoy.test.http_typed_object_for_rust";
+    let key = b"envoy.test.http_typed_object_for_sdk";
     assert_eq!(
       envoy_filter
         .get_filter_state_field_string(key, b"value")
@@ -1420,7 +1420,7 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for FilterStateCallbacksFilter {
     let ok = envoy_filter.set_filter_state_typed(b"no.such.factory", b"value");
     assert!(!ok);
 
-    assert!(envoy_filter.has_filter_state(b"envoy.test.http_typed_object_for_rust"));
+    assert!(envoy_filter.has_filter_state(b"envoy.test.http_typed_object_for_sdk"));
     assert!(!envoy_filter.has_filter_state(b"nonexistent_key"));
 
     envoy_filter.set_filter_state_bytes(b"req_header_key", b"req_header_value");

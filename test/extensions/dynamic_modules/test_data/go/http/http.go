@@ -792,17 +792,17 @@ func (f *filterStateCallbacksFactory) Create(handle shared.HttpFilterHandle) sha
 func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 	endOfStream bool) shared.HeadersStatus {
 	p.testFilterState("req_header_key", "req_header_value")
-	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_rust"); ok {
+	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_sdk"); ok {
 		panic(fmt.Sprintf("unexpected typed filter state: %s", val.ToUnsafeString()))
 	}
-	if !p.handle.SetFilterStateTyped("envoy.test.http_typed_object_for_rust", []byte("typed_value")) {
+	if !p.handle.SetFilterStateTyped("envoy.test.http_typed_object_for_sdk", []byte("typed_value")) {
 		panic("failed to set typed filter state")
 	}
-	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_rust"); !ok ||
+	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_sdk"); !ok ||
 		val.ToUnsafeString() != "typed_value" {
 		panic(fmt.Sprintf("typed filter state mismatch: ok=%v val=%q", ok, val.ToUnsafeString()))
 	}
-	const typedKey = "envoy.test.http_typed_object_for_rust"
+	const typedKey = "envoy.test.http_typed_object_for_sdk"
 	if val, ok := p.handle.GetFilterStateFieldString(typedKey, "value"); !ok || val.ToUnsafeString() != "typed_value" {
 		panic("unexpected string field")
 	}
@@ -832,7 +832,7 @@ func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 		val.ToUnsafeString() != "shared_filter_state_value" {
 		panic(fmt.Sprintf("shared filter state mismatch: ok=%v val=%q", ok, val.ToUnsafeString()))
 	}
-	if !p.handle.HasFilterState("envoy.test.http_typed_object_for_rust") {
+	if !p.handle.HasFilterState("envoy.test.http_typed_object_for_sdk") {
 		panic("expected HasFilterState to return true for existing key")
 	}
 	if p.handle.HasFilterState("nonexistent_key") {
