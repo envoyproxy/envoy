@@ -123,7 +123,7 @@ TEST_F(OnDemandFilterTest, TestDecodeHeadersRouteConfigUpdateCompletesSynchronou
   // returns, i.e. while decode_headers_active_ is still true.
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _))
       .WillOnce([](Http::RouteConfigUpdatedCallbackSharedPtr callback,
-                   std::optional<std::chrono::milliseconds>) -> Common::CallbackHandlePtr {
+                   std::optional<std::chrono::milliseconds>) -> Envoy::Common::CallbackHandlePtr {
         (*callback)(true);
         return nullptr;
       });
@@ -526,7 +526,7 @@ public:
   }
 
   // The handle of the route config update request, which tells when it is destroyed.
-  class TrackedHandle : public Common::CallbackHandle {
+  class TrackedHandle : public Envoy::Common::CallbackHandle {
   public:
     explicit TrackedHandle(bool* destroyed) : destroyed_(destroyed) {}
     ~TrackedHandle() override { *destroyed_ = true; }
@@ -623,11 +623,12 @@ TEST_F(OnDemandFilterStatsTest, SynchronousRouteUpdateCompletionIsNotADiscovery)
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _))
-      .WillOnce(Invoke([](Http::RouteConfigUpdatedCallbackSharedPtr callback,
-                          std::optional<std::chrono::milliseconds>) -> Common::CallbackHandlePtr {
-        (*callback)(false);
-        return nullptr;
-      }));
+      .WillOnce(
+          Invoke([](Http::RouteConfigUpdatedCallbackSharedPtr callback,
+                    std::optional<std::chrono::milliseconds>) -> Envoy::Common::CallbackHandlePtr {
+            (*callback)(false);
+            return nullptr;
+          }));
   filter_->decodeHeaders(headers, true);
   EXPECT_EQ(0UL, counter("route_discovery_requested"));
   EXPECT_EQ(0UL, counter("route_discovery_found"));
