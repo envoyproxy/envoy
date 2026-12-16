@@ -317,6 +317,15 @@ bool DynamicModuleHttpFilter::sendShedLocalReplyForUpstreamResponse() {
   if (!details.has_value() || *details != StreamInfo::ResponseCodeDetails::get().ViaUpstream) {
     return false;
   }
+  // In an upstream filter chain the stream info is the downstream one, which keeps the details of
+  // the response of an earlier attempt, while a local reply of another upstream filter records its
+  // details on the attempt's own stream info.
+  const OptRef<UpstreamStreamFilterCallbacks> upstream_callbacks =
+      decoder_callbacks_->upstreamCallbacks();
+  if (upstream_callbacks.has_value() &&
+      upstream_callbacks->upstreamStreamInfo().responseCodeDetails().has_value()) {
+    return false;
+  }
   return sendShedLocalReply();
 }
 

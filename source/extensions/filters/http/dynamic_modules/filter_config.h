@@ -283,7 +283,9 @@ public:
   const OptRef<Server::LoadShedPointProvider> load_shed_point_provider_;
 
   // The load shed point at which the filters of this configuration shed their streams before they
-  // call into the module, or nullptr when the configuration names none.
+  // call into the module, or nullptr when the configuration names none. The overload manager owns
+  // it and can be destroyed before this configuration, so it is read only when a filter is created
+  // for a stream, while the workers run, and never from the destructor or a module thread.
   Server::LoadShedPoint* const load_shed_point_;
 
   bool terminal_filter_ = false;

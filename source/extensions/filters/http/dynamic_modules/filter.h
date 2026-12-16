@@ -314,9 +314,10 @@ public:
 private:
   /**
    * Answers the request of a stream that the load shed point shed, unless the stream was not shed
-   * or the answer was already sent. A filter that a composite filter creates late, or resumes
-   * past, can first see the request body or trailers, or the response headers, body or trailers,
-   * so each of those hooks calls this when the module created no filter.
+   * or the answer was already sent. A filter that a composite filter creates late, or whose other
+   * delegated filter holds the headers, can first see the request body or trailers, or the
+   * response headers, body or trailers, so each of those hooks calls this when the module created
+   * no filter.
    * @return true if the answer was sent.
    */
   bool sendShedLocalReply();

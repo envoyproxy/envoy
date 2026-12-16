@@ -93,7 +93,8 @@ message DynamicModuleFilter {
   // The point is checked once per stream, when the filter is created for the stream. A shed stream
   // never reaches the module, and the filter answers it with a ``503`` local reply, the ``OM``
   // (overload manager) :ref:`response flag <config_access_log_format_response_flags>` and the
-  // ``overload`` :ref:`response code details <config_http_conn_man_details>`. The point's
+  // ``overload`` :ref:`response code details <config_http_conn_man_details>`, or resets the stream
+  // when the response already started. The point's
   // ``shed_load_count`` counts the shed streams. The :ref:`overload manager documentation
   // <config_overload_manager_load_shed_points>` says which hook of the filter answers, and which
   // streams the point also counts that the filter never answers.
@@ -103,7 +104,9 @@ message DynamicModuleFilter {
   // :ref:`bypasses the overload manager
   // <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`. A filter that the
   // route configuration or the Filter Chain Discovery Service (FCDS) creates on such a listener
-  // still gets the point, as the overload manager documentation describes.
+  // still gets the point, as does a filter that the per-route actions of an upstream composite
+  // filter create, which checks it once per upstream attempt, as the overload manager documentation
+  // describes.
   //
   // If not specified, defaults to empty, and the filter never sheds its streams.
   string load_shed_point = 5;

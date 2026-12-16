@@ -733,8 +733,8 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtRequestTrailersI
   EXPECT_EQ(before, stream_calls_());
 }
 
-// A composite filter that resumes past a delegated filter can hand this filter the request body
-// first, so the 503 goes out from there rather than the stream stalling.
+// A composite filter whose other delegated filter holds the request headers can hand this filter
+// the request body first, so the 503 goes out from there rather than the stream stalling.
 TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtRequestBodyIsAnswered) {
   auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();
@@ -795,8 +795,9 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseBodyIsAn
   EXPECT_EQ(before, stream_calls_());
 }
 
-// A composite filter that resumes past a delegated filter can hand this filter the response
-// trailers first, after the response headers went out, so the shed answer there resets the stream.
+// A composite filter whose other delegated filter holds the response headers and then resumes them
+// past this filter can hand this filter the response trailers first, after the response headers
+// went out, so the shed answer there resets the stream.
 TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseTrailersIsAnswered) {
   auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();
@@ -841,6 +842,48 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, LocalReplyFromElsewherePassesThrough)
     EXPECT_EQ(before, stream_calls_());
     testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
   }
+}
+
+// In an upstream filter chain, the stream info is the downstream one, which keeps the details of
+// the response of an earlier attempt. The local reply of another upstream filter on a retried
+// attempt records its details on the attempt's own stream info, and passes through unchanged.
+TEST_F(DynamicModuleHttpLoadShedPointTest, LocalReplyOfUpstreamFilterOnRetryPassesThrough) {
+  auto config = newConfigWithLoadShedPoint();
+  auto filter = newShedFilter(config);
+
+  NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
+  upstream_callbacks.upstream_stream_info_.response_code_details_ = "rate_limited";
+  ON_CALL(decoder_callbacks_, upstreamCallbacks())
+      .WillByDefault(
+          testing::Return(makeOptRef<UpstreamStreamFilterCallbacks>(upstream_callbacks)));
+  decoder_callbacks_.stream_info_.setResponseCodeDetails(
+      StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  TestResponseHeaderMapImpl response_headers{{":status", "429"}};
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+  EXPECT_FALSE(decoder_callbacks_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+  filter->onDestroy();
+}
+
+// In an upstream filter chain, a response from the upstream leaves the attempt's own details unset,
+// and the shed answer replaces it.
+TEST_F(DynamicModuleHttpLoadShedPointTest, UpstreamResponseInUpstreamChainIsAnswered) {
+  auto config = newConfigWithLoadShedPoint();
+  auto filter = newShedFilter(config);
+
+  NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
+  ON_CALL(decoder_callbacks_, upstreamCallbacks())
+      .WillByDefault(
+          testing::Return(makeOptRef<UpstreamStreamFilterCallbacks>(upstream_callbacks)));
+  decoder_callbacks_.stream_info_.setResponseCodeDetails(
+      StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+  expectShedLocalReply();
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+  EXPECT_TRUE(decoder_callbacks_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+  filter->onDestroy();
 }
 
 // A stream that the point accepts reaches the module as it does without a point.

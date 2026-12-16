@@ -190,7 +190,7 @@ DynamicModuleConfigFactory::createHttpFilterFactoryFromProtoTyped(
   // The hooks of upstream filters can run after the overload manager is destroyed, so they get no
   // load shed point. The per-route actions of an upstream composite filter are created as
   // downstream filters, so they still get the points, the one that the configuration names
-  // included.
+  // included. That one is read only when a filter is created for a stream, while the workers run.
   const bool has_load_shed_points =
       !extra_context.is_upstream && !extra_context.bypass_overload_manager;
   return createFilterFactory(
