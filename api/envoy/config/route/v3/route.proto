@@ -215,12 +215,7 @@ message Vhds {
     // currently rejected.
     repeated string initial_resources = 1 [(validate.rules).repeated = {
       min_items: 1
-      items {
-        string {
-          min_len: 1
-          not_in: ["*"]
-        }
-      }
+      items {string {min_len: 1 not_in: "*"}}
     }];
   }
 
