@@ -885,8 +885,8 @@ unsafe extern "C" {
  Optional. Returns false when the module does not track its memory. Envoy calls it only after
  envoy_dynamic_module_on_program_init succeeded, on any thread that loads or releases the module
  and on the main thread, so it can only call the callbacks that any thread can call, such as the
- log callback. Envoy never runs two calls of it at once, but a call can run while other hooks of
- the module run on other threads. The last call, when Envoy releases the module, comes before
+ logging callbacks. Envoy never runs two calls of it at once, but a call can run while other hooks
+ of the module run on other threads. The last call, when Envoy releases the module, comes before
  Envoy unloads it. Loading and releasing any module wait while it runs, so it must return
  promptly, must not load or release a module, and must not wait for a lock that the module holds
  while it calls Envoy.

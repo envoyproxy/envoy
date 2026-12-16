@@ -580,8 +580,8 @@ pub struct MemoryUsage {
 /// Envoy calls [`MemoryUsageSource::memory_usage`] through the
 /// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of the
 /// module succeeded, on any thread that loads or releases the module and on the main thread, so it
-/// can only call the callbacks that any thread can call, such as the log callback. Envoy never runs
-/// two calls of it at once, but a call can run while other hooks of the module run on other
+/// can only call the callbacks that any thread can call, such as the logging callbacks. Envoy never
+/// runs two calls of it at once, but a call can run while other hooks of the module run on other
 /// threads. The last call, when Envoy releases the module, comes before Envoy unloads it. Loading
 /// and releasing any module wait while it runs, so it must return promptly, must not load or
 /// release a module, and must not wait for a lock that the module holds while it calls Envoy.

@@ -47,9 +47,9 @@ message DynamicModuleConfig {
   // specified, the ``module`` field takes precedence.
   //
   // The name also tags the :ref:`memory statistics <arch_overview_dynamic_modules_stats>` of the
-  // module, also when ``module`` is set, so setting it keeps those series stable. A load that holds
-  // a module that no other load holds sets its tag. If not specified, the tag is the file name of
-  // the module without the ``lib`` prefix and its extension.
+  // module, including when ``module`` is set, so setting it keeps those series stable. A load that
+  // holds a module that no other load holds sets its tag. If not specified, the tag is the file
+  // name of the module without the ``lib`` prefix and its extension.
   //
   // .. note::
   //   There is some remaining work to make the search path configurable via command line options.
