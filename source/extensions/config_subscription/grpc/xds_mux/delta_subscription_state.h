@@ -50,7 +50,8 @@ private:
   void addResourceStateFromServer(const envoy::service::discovery::v3::Resource& resource);
   // Updates internal state when a resource is removed by the server or expires via TTL: resets
   // an explicitly requested resource back to waitingForServer, or erases the resource from the
-  // wildcard and ambiguous state maps. Returns true if the resource was tracked in any state map.
+  // wildcard, "<prefix>/*" and ambiguous state maps. Returns true if the resource was tracked in
+  // any state map.
   bool removeResourceStateFromServer(absl::string_view resource_name);
 
   class ResourceState {
@@ -84,9 +85,23 @@ private:
   OptRef<ResourceState> getRequestedResourceState(absl::string_view resource_name);
   OptRef<const ResourceState> getRequestedResourceState(absl::string_view resource_name) const;
 
+  // Resource name to version of the resources received via one "<prefix>/*" glob.
+  using PrefixGlobBucket = absl::node_hash_map<std::string, std::string>;
+  // Returns the bucket of the active "<prefix>/*" glob whose prefix is the namespace of
+  // resource_name, or nullptr if there is none.
+  const PrefixGlobBucket* prefixGlobBucketFor(absl::string_view resource_name) const;
+  PrefixGlobBucket* prefixGlobBucketFor(absl::string_view resource_name);
+  // Whether resource_name is a concrete resource covered by an active "<prefix>/*" glob.
+  bool isCoveredByPrefixGlob(absl::string_view resource_name) const;
+  // Removes resource_name from its "<prefix>/*" bucket and returns its version, if it was there.
+  std::optional<std::string> takePrefixGlobResourceVersion(absl::string_view resource_name);
+  // Drops the bucket of each unsubscribed "<prefix>/*" glob in 'removed'.
+  void dropRemovedPrefixGlobs(const absl::flat_hash_set<std::string>& removed);
+  // Drops the resources received via the unsubscribed wildcard, except those still covered by an
+  // active "<prefix>/*" glob.
+  void dropWildcardResources();
+
   bool isInitialRequestForLegacyWildcard();
-  // Drops the TTLs of the resources that came from the wildcard subscription.
-  void clearTtlsOfWildcardResources();
   // subscriptionUpdatePending() when explicit_wildcard_interest_ is false.
   bool legacySubscriptionUpdatePending() const;
 
@@ -103,14 +118,23 @@ private:
   // A map from resource name to per-resource version. The keys of this map are resource names we
   // have received as a part of the wildcard subscription.
   absl::node_hash_map<std::string, std::string> wildcard_resource_state_;
+  // Active "<prefix>/*" glob subscriptions, keyed by "<prefix>". Each bucket holds the concrete
+  // "<prefix>/<id>" resources received via that glob. A covered resource received via the
+  // wildcard before the glob was added stays in wildcard_resource_state_ until the server sends it
+  // again or the wildcard is unsubscribed. Only used when
+  // envoy.restart_features.xds_prefix_glob_subscription is enabled.
+  absl::node_hash_map<std::string, PrefixGlobBucket> prefix_glob_resource_state_;
   // Used for storing resources that we lost interest in, but could
-  // also be a part of wildcard subscription.
+  // also be a part of wildcard or "<prefix>/*" subscription.
   absl::node_hash_map<std::string, std::string> ambiguous_resource_state_;
 
   // Whether the owner passes a subscription to every resource as "*" (the unified mux with
   // envoy.restart_features.xds_explicit_wildcard_interest) rather than as no names (the legacy
   // delta mux).
   const bool explicit_wildcard_interest_{false};
+  // Cached value of envoy.restart_features.xds_prefix_glob_subscription: whether a non-xdstp
+  // "<prefix>/*" name is a single-level glob rather than a plain resource name.
+  const bool enable_prefix_glob_subscription_;
   bool in_initial_legacy_wildcard_{true};
   bool any_request_sent_yet_in_current_stream_{};
   bool should_send_initial_resource_versions_{true};

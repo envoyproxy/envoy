@@ -19,6 +19,7 @@ envoy_cc_library(
         "//source/common/config:utility_lib",
         "//source/common/grpc:common_lib",
         "//source/common/protobuf",
+        "//source/common/runtime:runtime_features_lib",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
     ],
 )
