@@ -343,8 +343,9 @@ threads still counts, so a small limit can fail to apply while the module holds 
 Envoy calls ``envoy_dynamic_module_on_program_get_memory_usage`` from the timer of the memory
 statistics, while it holds the process-wide lock that loading and unloading any module wait on, from
 each refresh of a memory monitor on the main thread, at each load shed decision on the thread that
-makes it, and, under the same lock, when a module is first loaded or last released, so calls
-overlap. A ``TrackingAllocator`` answers with a few atomic loads.
+makes it, and, under the same lock, when a module is first loaded or last released and once more
+when the server shuts down, so calls can overlap. A ``TrackingAllocator`` answers with a few atomic
+loads.
 
 Graph and alert on these statistics:
 
