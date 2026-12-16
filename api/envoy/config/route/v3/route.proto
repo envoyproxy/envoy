@@ -210,12 +210,11 @@ message Vhds {
     // sent as ``<route_config_name>/example.com``).
     //
     // Must contain at least one resource name when ``on_demand_config`` is set explicitly, to
-    // avoid falling back to legacy empty-list wildcard semantics. The single ``*`` value is
-    // reserved for future prefix glob subscription support (``<route_config_name>/*``) and is
-    // currently rejected.
+    // avoid falling back to legacy empty-list wildcard semantics. If ``*`` is configured, it must
+    // be the only element in the list and the subscription is treated as a wildcard subscription.
     repeated string initial_resources = 1 [(validate.rules).repeated = {
       min_items: 1
-      items {string {min_len: 1 not_in: "*"}}
+      items {string {min_len: 1}}
     }];
   }
 

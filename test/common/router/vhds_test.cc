@@ -959,11 +959,22 @@ TEST_F(VhdsTest, OnDemandConfigRejectsEmptyInitialResource) {
                           "InitialResources.*value length must be at least 1");
 }
 
-TEST_F(VhdsTest, OnDemandConfigRejectsReservedWildcardInitialResource) {
+TEST_F(VhdsTest, OnDemandConfigSingleWildcardStartsWildcardSubscription) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
       default_vhds_config_ + "  on_demand_config: {initial_resources: [\"*\"]}\n");
-  EXPECT_THROW_WITH_REGEX(TestUtility::validate(route_config), EnvoyException,
-                          "InitialResources.*value must not be in list");
+  EXPECT_NO_THROW(TestUtility::validate(route_config));
+  expectSubscriptionStartsWith(route_config, {});
+}
+
+TEST_F(VhdsTest, OnDemandConfigWildcardWithOtherResourcesIsRejected) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [\"*\", vhost1]}\n");
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  EXPECT_FALSE(subscription_or.ok());
+  EXPECT_THAT(subscription_or.status().message(),
+              ::testing::HasSubstr("'*' must be the only entry in"));
 }
 
 TEST_F(VhdsTest, RdsUpdateChangingInitialResourcesRestartsSubscriptionWithNewResources) {
