@@ -528,6 +528,7 @@ envoy_cc_library(
         "//envoy/router:router_ratelimit_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:empty_string",
+        "//source/common/common:logger_lib",
         "//source/common/config:metadata_lib",
         "//source/common/config:utility_lib",
         "//source/common/formatter:substitution_formatter_lib",
