@@ -532,9 +532,6 @@ protected:
     // and either their original weights differ or it was built during a slow start window. When
     // not present, chooseHostOnce and peekAnotherHost fall back to the unweighted pick and peek.
     std::unique_ptr<EdfScheduler<Host>> edf_;
-    // True when edf_ was built during a slow start window, so the first pick or peek after the
-    // window rebuilds it with the full weights, or with no schedule when the weights are equal.
-    bool built_in_slow_start_{false};
   };
 
   void initialize();
@@ -564,16 +561,18 @@ private:
   virtual HostConstSharedPtr unweightedHostPick(const HostVector& hosts_to_use,
                                                 const HostsSource& source) PURE;
 
-  // Returns the scheduler for the source, first rebuilding its priority when its EDF schedule was
-  // built during a slow start window that has ended, since no host update may follow the window.
-  // The rebuild runs only while envoy.reloadable_features.edf_lb_refresh_after_slow_start is on.
-  Scheduler& schedulerForPick(const HostsSource& source);
+  // Rebuilds every priority once an EDF schedule built during a slow start window outlives the
+  // window, since no host update may follow it. The rebuild runs only while
+  // envoy.reloadable_features.edf_lb_refresh_after_slow_start is on when the window ends.
+  void refreshIfSlowStartEnded();
 
   // Scheduler for each valid HostsSource.
   absl::flat_hash_map<HostsSource, Scheduler, HostsSourceHash> scheduler_;
   Common::CallbackHandlePtr priority_update_cb_;
   Common::CallbackHandlePtr member_update_cb_;
   absl::flat_hash_set<uint32_t> dirty_priorities_;
+  // True while an EDF schedule built during a slow start window waits for the window to end.
+  bool built_in_slow_start_{false};
 
 protected:
   // Slow start related config

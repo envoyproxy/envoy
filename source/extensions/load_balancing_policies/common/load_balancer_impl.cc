@@ -1065,7 +1065,9 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
     // A schedule built during slow start holds slow start weights, and a pick reinserts only the
     // host it picks, so the first pick or peek after the window rebuilds it with the full weights,
     // or with no schedule at all when the weights are equal.
-    scheduler.built_in_slow_start_ = in_slow_start;
+    if (in_slow_start) {
+      built_in_slow_start_ = true;
+    }
 
     // Populate the scheduler with the host list with a randomized starting point.
     // TODO(mattklein123): We must build the EDF schedule even if all of the hosts are currently
@@ -1117,26 +1119,27 @@ bool EdfLoadBalancerBase::noHostsAreInSlowStart() const {
   return true;
 }
 
-EdfLoadBalancerBase::Scheduler& EdfLoadBalancerBase::schedulerForPick(const HostsSource& source) {
-  auto scheduler_it = scheduler_.find(source);
-  // We should always have a scheduler for any return value from
-  // hostSourceToUse() via the construction in refresh();
-  ASSERT(scheduler_it != scheduler_.end());
-  // The guard is read only after the window has ended, so a pick during the window never reads it,
-  // and it is not latched, so flipping it reaches a balancer that already exists.
-  if (scheduler_it->second.built_in_slow_start_ && noHostsAreInSlowStart() &&
-      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start")) {
-    ENVOY_LOG(debug, "slow start window ended, rebuilding load balancer priority {}",
-              static_cast<uint32_t>(source.priority_));
-    // Rebuilding replaces every scheduler of the priority, so look the source up again.
-    refresh(source.priority_);
-    scheduler_it = scheduler_.find(source);
-    ASSERT(scheduler_it != scheduler_.end());
+void EdfLoadBalancerBase::refreshIfSlowStartEnded() {
+  if (!built_in_slow_start_ || !noHostsAreInSlowStart()) {
+    return;
   }
-  return scheduler_it->second;
+  // The window ends for every priority at once. The guard is read once when it ends, so a later
+  // pick reads neither the guard nor the clock, and a flip reaches the end of the next window.
+  built_in_slow_start_ = false;
+  if (!ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start")) {
+    return;
+  }
+  ENVOY_LOG(debug, "slow start window ended, rebuilding the load balancer");
+  for (uint32_t priority = 0; priority < priority_set_.hostSetsPerPriority().size(); ++priority) {
+    refresh(priority);
+  }
+  // The randoms stashed for hosts peeked from the old schedules would pair them with picks from the
+  // new ones, so drop them as a host update does.
+  stashed_random_.clear();
 }
 
 HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* context) {
+  refreshIfSlowStartEnded();
   if (tooManyPreconnects(stashed_random_.size(), total_healthy_hosts_)) {
     return nullptr;
   }
@@ -1146,7 +1149,11 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
     return nullptr;
   }
 
-  auto& scheduler = schedulerForPick(*hosts_source);
+  auto scheduler_it = scheduler_.find(*hosts_source);
+  // We should always have a scheduler for any return value from
+  // hostSourceToUse() via the construction in refresh();
+  ASSERT(scheduler_it != scheduler_.end());
+  auto& scheduler = scheduler_it->second;
 
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
@@ -1164,11 +1171,16 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
 }
 
 HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* context) {
+  refreshIfSlowStartEnded();
   const std::optional<HostsSource> hosts_source = hostSourceToUse(context, random(false));
   if (!hosts_source) {
     return nullptr;
   }
-  auto& scheduler = schedulerForPick(*hosts_source);
+  auto scheduler_it = scheduler_.find(*hosts_source);
+  // We should always have a scheduler for any return value from
+  // hostSourceToUse() via the construction in refresh();
+  ASSERT(scheduler_it != scheduler_.end());
+  auto& scheduler = scheduler_it->second;
 
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
