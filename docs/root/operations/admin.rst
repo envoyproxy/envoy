@@ -1063,8 +1063,8 @@ modify different aspects of the server:
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or
     else its file name without the ``lib`` prefix and the extension, as the first load since Envoy
     last held no reference to the module set it.
-  * ``path``: the path that the configuration of the first load since Envoy last held no reference
-    to the module gave the loader, or empty for a module linked statically into Envoy. It is not
+  * ``path``: the path that Envoy passed to the dynamic linker on the first load since Envoy last
+    held no reference to the module, or empty for a module linked statically into Envoy. It is not
     resolved, so a module that the dynamic linker found on its search path shows the bare
     ``lib<name>.so``, and the file at the path can differ from the loaded module after the file was
     replaced or its symbolic link retargeted while the module stayed loaded. A remote module is

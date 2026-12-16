@@ -760,7 +760,8 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
 
 /**
  * envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
- * module uses, which Envoy reports in the dynamic_modules.memory statistics.
+ * module uses, which Envoy reports in the dynamic_modules.memory statistics and in each response of
+ * the /dynamic_modules admin endpoint.
  *
  * Optional. Returns false when the module does not track its memory. Envoy calls it only after
  * envoy_dynamic_module_on_program_init succeeded, from any thread. Envoy calls it while it holds a

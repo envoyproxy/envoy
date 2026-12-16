@@ -166,9 +166,10 @@ std::string moduleNameFromPath(const std::filesystem::path& object_file_path);
  * the shared ``dynamic_modules.module_load_error`` counter (tagged with ``config_name``) is
  * incremented, so every dynamic-module extension that loads by name reports load failures
  * consistently without repeating the bookkeeping at each call site. Pass the server context
- * (``ServerFactoryContext``), NOT a listener context — see incrementLoadFailure(). It also starts
- * the dynamic_modules.memory statistics and registers the ``/dynamic_modules`` admin endpoint, see
- * MemoryStatsReporter::startIfNeeded().
+ * (``ServerFactoryContext``), NOT a listener context — see incrementLoadFailure(). With or without
+ * it, a load on the main thread also starts the dynamic_modules.memory statistics and registers the
+ * ``/dynamic_modules`` admin endpoint, with the server context of the process when it is absent,
+ * see MemoryStatsReporter::startIfNeeded().
  * @param stat_name the configured name of the extension instance using the module (e.g.
  * ``filter_name``, ``transport_socket_name``); used as the ``config_name`` tag. Falls back to
  * ``default`` if empty. Only used when ``context`` is provided.

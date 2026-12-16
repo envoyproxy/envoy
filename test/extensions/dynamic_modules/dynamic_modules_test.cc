@@ -1740,6 +1740,20 @@ TEST(LoadedModulesAdmin, ServerWithoutAdminInterface) {
   MemoryStatsReporter::startIfNeeded(context);
 }
 
+// A load that fails still registers the endpoint, so that a 404 means that no configuration reached
+// the loader.
+TEST(LoadedModulesAdmin, FailedLoadRegistersTheEndpoint) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  EXPECT_CALL(context.admin_,
+              addHandler("/dynamic_modules", testing::_, testing::_, false, false, testing::_))
+      .WillOnce(testing::Return(true));
+  new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  ProtoDynamicModuleConfig config;
+  config.mutable_module()->mutable_local()->set_filename(
+      TestEnvironment::temporaryPath("no_such_module.so"));
+  EXPECT_FALSE(newDynamicModuleByConfig(config, "test_module", context).ok());
+}
+
 // An extension that is not a dynamic module can take the path first, and the memory statistics
 // still start.
 TEST(LoadedModulesAdmin, PathTakenByAnotherHandler) {
