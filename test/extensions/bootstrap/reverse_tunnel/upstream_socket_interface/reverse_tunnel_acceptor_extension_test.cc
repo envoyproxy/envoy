@@ -649,6 +649,62 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeFollowsTheIdlePool) {
   EXPECT_EQ(idle_gauge("c2"), nullptr);
 }
 
+// Onboarding takes a socket out of the idle pool, so it leaves the idle gauge as a request's
+// checkout does, under the node's first cluster, and its close later leaves the gauge alone.
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeDropsAnOnboardedSocket) {
+  thread_local_.setDispatcher(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
+  setupThreadLocalSlot();
+  auto* socket_manager = extension_->getLocalRegistry()->socketManager();
+  const auto add_socket = [socket_manager](int fd, const std::string& cluster) {
+    auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
+    EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*io_handle));
+    socket->io_handle_ = std::move(io_handle);
+    socket->connection_info_provider_->setLocalAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
+    socket->connection_info_provider_->setRemoteAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
+    socket_manager->addConnectionSocket("n1", cluster, std::move(socket),
+                                        std::chrono::seconds(30), false /* rebalanced */);
+  };
+  const auto idle_gauge = [this](const std::string& cluster) {
+    return TestUtility::findGauge(
+        stats_store_, "test_scope.reverse_connections.worker_0.idle.cluster." + cluster);
+  };
+
+  struct TakingOnboarding : public TunnelOnboarding {
+    explicit TakingOnboarding(UpstreamSocketManager& manager) : manager_(manager) {}
+    TunnelOnboardingResult onboardTunnel(const std::string& node_id) override {
+      taken_ = manager_.takeOnboardingSocket(node_id);
+      return TunnelOnboardingResult::Onboarded;
+    }
+    UpstreamSocketManager& manager_;
+    Network::ConnectionSocketPtr taken_;
+  };
+
+  // n1 registers 401 under c1, then 402 under c2, so both count under c1.
+  add_socket(401, "c1");
+  add_socket(402, "c2");
+  ASSERT_EQ(idle_gauge("c1")->value(), 2);
+
+  TakingOnboarding onboarding(*socket_manager);
+  ASSERT_EQ(socket_manager->onboardSocket(402, onboarding), TunnelOnboardingResult::Onboarded);
+  ASSERT_NE(onboarding.taken_, nullptr);
+  EXPECT_EQ(idle_gauge("c1")->value(), 1);
+  EXPECT_EQ(idle_gauge("c2"), nullptr);
+
+  // The onboarded socket closing leaves the idle count alone.
+  socket_manager->markSocketDead(402);
+  EXPECT_EQ(idle_gauge("c1")->value(), 1);
+  socket_manager->markSocketDead(401);
+  EXPECT_EQ(idle_gauge("c1")->value(), 0);
+}
+
 // A skip_detailed_stats socket never touches the per-cluster idle gauge, so ephemeral nodes do
 // not create one gauge each, and a mixed node's count covers only its normal sockets.
 TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeSkipsSkipDetailedStatsSockets) {

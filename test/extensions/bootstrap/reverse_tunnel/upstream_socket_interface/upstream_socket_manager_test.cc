@@ -3430,15 +3430,15 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketStillBeingRegistered) 
   FakeTunnelOnboarding onboarding;
   TunnelOnboardingResult during_setup = TunnelOnboardingResult::Onboarded;
   bool called = false;
-  ON_CALL(*access_log, log(_, _))
-      .WillByDefault([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
-        if (called || lifecycleMetadata(stream_info).fields().at("event").string_value() !=
-                          kLifecycleEventTunnelSetup) {
-          return;
-        }
+  // Only the setup log reads this body's locals, since TearDown() logs the close after they go.
+  EXPECT_CALL(*access_log, log(_, _))
+      .WillOnce([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        EXPECT_EQ(lifecycleMetadata(stream_info).fields().at("event").string_value(),
+                  kLifecycleEventTunnelSetup);
         called = true;
         during_setup = socket_manager_->onboardSocket(971, onboarding);
-      });
+      })
+      .WillRepeatedly(Return());
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(971),
                                        std::chrono::seconds(30));
   ASSERT_TRUE(called);
