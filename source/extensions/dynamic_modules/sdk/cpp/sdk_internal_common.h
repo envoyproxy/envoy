@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -64,6 +66,15 @@ inline void logAbiException(const char* function_name, const char* what) {
       envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
 }
 
+// Whether to log the refused allocation that a hook just threw. A module at its memory limit can
+// fail a hook on every request with one, so only the first, the second, the fourth and so on are
+// logged, while the module's memory statistics count every refusal.
+inline bool shouldLogRefusedAllocation() {
+  static std::atomic<uint64_t> refused{0};
+  const uint64_t count = refused.fetch_add(1, std::memory_order_relaxed) + 1;
+  return (count & (count - 1)) == 0;
+}
+
 // Runs a module hook body and returns fail_closed if it throws, so a module exception never crosses
 // the C ABI boundary and aborts the process. This mirrors the Rust SDK panic barrier. The return
 // type is taken from the body, so fail_closed only needs to be convertible to it.
@@ -72,6 +83,10 @@ auto failClosed(const char* function_name, Fail&& fail_closed, Body&& body) noex
     -> decltype(body()) {
   try {
     return body();
+  } catch (const std::bad_alloc& e) {
+    if (shouldLogRefusedAllocation()) {
+      logAbiException(function_name, e.what());
+    }
   } catch (const std::exception& e) {
     logAbiException(function_name, e.what());
   } catch (...) {
@@ -84,6 +99,10 @@ auto failClosed(const char* function_name, Fail&& fail_closed, Body&& body) noex
 template <class Body> void failClosedVoid(const char* function_name, Body&& body) noexcept {
   try {
     body();
+  } catch (const std::bad_alloc& e) {
+    if (shouldLogRefusedAllocation()) {
+      logAbiException(function_name, e.what());
+    }
   } catch (const std::exception& e) {
     logAbiException(function_name, e.what());
   } catch (...) {

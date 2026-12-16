@@ -12,7 +12,6 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <type_traits>
 #include <utility>
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -31,16 +30,16 @@
 // so Envoy reports no memory for it and fails every load whose configuration requests a limit.
 //
 // The module must reach this operator new, and Envoy may export its own. The library therefore
-// links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new or the
+// links the module with -Wl,-Bsymbolic, and a module that resolves operator new or the
 // C++ standard library elsewhere reports no memory and rejects every limit, since nothing would
 // enforce it. The module must therefore link the C++ standard library and every C++ library that
 // the module uses statically, so that exactly its own allocations go through this operator new. A
-// module loaded globally rejects every limit when the global scope resolves any operator that it
-// replaces into it, since the modules loaded after it would reach that operator. The checks see
-// only the calls of the module itself, so they cannot tell when a C++ library that the module uses
-// is shared, and the count then misses or miscounts that library's allocations without an error.
-// The library works only on Linux, and it keeps the module loaded as if do_not_close were set,
-// since exiting threads run its code.
+// module loaded globally rejects every limit, since the modules loaded after it would reach its
+// operators, unless another module that links this library was loaded globally before it. The
+// checks see only the calls of the module itself, so they cannot tell when a C++ library that the
+// module uses is shared, and the count then misses or miscounts that library's allocations without
+// an error. The library works only on Linux, and it keeps the module loaded as if do_not_close were
+// set, since exiting threads run its code.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
@@ -85,6 +84,10 @@
 // The usable size of every allocation is counted, since a delete is not always given the size.
 // Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy
 // holds for the module are not counted.
+
+// Marks a module that links this library, so that the global scope tells which such module comes
+// first in it.
+extern "C" void envoy_dynamic_module_cpp_memory_tracking();
 
 namespace Envoy {
 namespace DynamicModules {
@@ -209,7 +212,7 @@ void logTrackingOff(const char* message, size_t length) {
     static constexpr char Message[] =
         "dynamic module memory tracking is off: the module reaches an operator new outside the "
         "memory tracking library, so it reports no memory usage and rejects every memory limit. "
-        "Link the module with -Wl,-Bsymbolic-functions.";
+        "Link the module with -Wl,-Bsymbolic.";
     logTrackingOff(Message, sizeof(Message) - 1);
     return;
   }
@@ -265,55 +268,19 @@ void acceptLimit(int64_t new_limit) {
   limit_reached.store(false, std::memory_order_relaxed);
 }
 
-// The mangled names of the operators that this library replaces, where size_t is unsigned long, as
-// on every 64-bit Linux target.
-static_assert(std::is_same_v<size_t, unsigned long>);
-constexpr const char* ReplacedOperators[] = {
-    "_Znwm",
-    "_Znam",
-    "_ZnwmRKSt9nothrow_t",
-    "_ZnamRKSt9nothrow_t",
-    "_ZnwmSt11align_val_t",
-    "_ZnamSt11align_val_t",
-    "_ZnwmSt11align_val_tRKSt9nothrow_t",
-    "_ZnamSt11align_val_tRKSt9nothrow_t",
-    "_ZdlPv",
-    "_ZdaPv",
-    "_ZdlPvRKSt9nothrow_t",
-    "_ZdaPvRKSt9nothrow_t",
-    "_ZdlPvm",
-    "_ZdaPvm",
-    "_ZdlPvSt11align_val_t",
-    "_ZdaPvSt11align_val_t",
-    "_ZdlPvSt11align_val_tRKSt9nothrow_t",
-    "_ZdaPvSt11align_val_tRKSt9nothrow_t",
-    "_ZdlPvmSt11align_val_t",
-    "_ZdaPvmSt11align_val_t",
-};
-
-// Whether the global scope resolves any operator that this library replaces into this module, so
-// that the modules loaded after it reach that operator, as they do when the module is loaded
-// globally and nothing before it in that scope exports the operator. The global scope takes the
-// module in only after its constructors ran, so this is checked when a limit is set rather than at
-// load.
+// Whether this module is the first module that links this library in the global scope, where the
+// modules loaded after it reach its operators, as it is when it is loaded globally. A module that
+// links this library and is loaded globally before it keeps the operators of the global scope for
+// as long as the process runs, since the library keeps every such module loaded. The global scope
+// takes the module in only after its constructors ran, so this is checked when a limit is set
+// rather than at load.
 bool loadedGlobally() {
-  Dl_info own;
-  if (dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) == 0) {
-    return true;
-  }
   void* program = dlopen(nullptr, RTLD_NOW | RTLD_NOLOAD);
   if (program == nullptr) {
     return true;
   }
-  bool global = false;
-  for (const char* name : ReplacedOperators) {
-    Dl_info found;
-    void* symbol = dlsym(program, name);
-    if (symbol != nullptr && dladdr(symbol, &found) != 0 && found.dli_fbase == own.dli_fbase) {
-      global = true;
-      break;
-    }
-  }
+  const bool global = dlsym(program, "envoy_dynamic_module_cpp_memory_tracking") ==
+                      reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking);
   dlclose(program);
   return global;
 }
@@ -581,6 +548,8 @@ void operator delete(void* memory, size_t, std::align_val_t) noexcept { dealloca
 void operator delete[](void* memory, size_t, std::align_val_t) noexcept { deallocate(memory); }
 
 extern "C" {
+
+void envoy_dynamic_module_cpp_memory_tracking() {}
 
 bool envoy_dynamic_module_on_program_get_memory_usage(
     envoy_dynamic_module_type_memory_usage* usage) {

@@ -1,7 +1,8 @@
 // Measures what the memory tracking library adds to an allocation, against malloc and free of the
 // same size. This binary links the library, so its operator new and delete are the tracked ones,
 // over the malloc that the binary links, while a module inside Envoy runs over Envoy's. A module
-// also reads the slot of its thread through __tls_get_addr, which an executable does not.
+// also reads the slot of its thread through the dynamic TLS model, such as __tls_get_addr on
+// x86-64, which an executable does not.
 
 #include <cstddef>
 #include <cstdint>

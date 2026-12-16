@@ -42,19 +42,28 @@ TEST(MemoryTrackingGlobalTest, TakesLimitWhenLoadedLocally) {
   EXPECT_TRUE(set_memory_limit(0));
 }
 
-// A module loaded globally puts its operator new first in the global scope, where the modules
-// loaded after it would reach it, so it rejects every limit and still takes the removal of one.
-// Objects loaded globally before it that export the same hook, as a module of another SDK does, or
-// only some forms of operator new, as a module linked with a static libstdc++ does, leave later
-// modules reaching its other forms, and do not change that.
+// A module loaded globally puts its operators in the global scope, where the modules loaded after
+// it would reach them, so it rejects every limit and still takes the removal of one. Objects loaded
+// globally before it that export the same hook, as a module of another SDK does, only some forms of
+// operator new, as a module linked with a static libstdc++ does, or every form, as a module that
+// Envoy can unload and so leave this module's operators first does, do not change that. A second
+// module that links the library and is loaded globally after it stays behind it, whose operators
+// the later modules reach, so the second one takes a limit.
 TEST(MemoryTrackingGlobalTest, RejectsLimitWhenLoadedGlobally) {
   ASSERT_NE(nullptr, loadSetMemoryLimit("MEMORY_TRACKING_HOOK_ONLY_MODULE", RTLD_GLOBAL));
   ASSERT_NE(nullptr, load("MEMORY_TRACKING_NEW_ONLY_MODULE", RTLD_GLOBAL));
+  ASSERT_NE(nullptr, load("MEMORY_TRACKING_ALL_OPERATORS_MODULE", RTLD_GLOBAL));
   SetMemoryLimit set_memory_limit =
       loadSetMemoryLimit("MEMORY_TRACKING_GLOBAL_MODULE", RTLD_GLOBAL);
   ASSERT_NE(nullptr, set_memory_limit);
   EXPECT_FALSE(set_memory_limit(uint64_t{1} << 30));
   EXPECT_TRUE(set_memory_limit(0));
+
+  SetMemoryLimit second_set_memory_limit =
+      loadSetMemoryLimit("MEMORY_TRACKING_SECOND_GLOBAL_MODULE", RTLD_GLOBAL);
+  ASSERT_NE(nullptr, second_set_memory_limit);
+  EXPECT_TRUE(second_set_memory_limit(uint64_t{1} << 30));
+  EXPECT_TRUE(second_set_memory_limit(0));
 }
 
 } // namespace

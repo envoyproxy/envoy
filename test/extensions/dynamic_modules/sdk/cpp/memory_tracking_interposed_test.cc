@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <string>
 
@@ -26,7 +27,7 @@ namespace Envoy {
 namespace DynamicModules {
 namespace {
 
-// The module is linked without -Bsymbolic-functions and this test exports its own operator new, so
+// The module is linked without -Bsymbolic and this test exports its own operator new, so
 // the module allocates through the operator new of this test, as a module would through the one
 // that Envoy exports.
 TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleUsesAnotherOperatorNew) {
@@ -35,7 +36,7 @@ TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleUsesAnotherOperatorNew) 
   void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   ASSERT_NE(nullptr, handle) << dlerror();
   // The module says why it tracks nothing when it loads.
-  EXPECT_NE(std::string::npos, logged_messages.find("-Wl,-Bsymbolic-functions"));
+  EXPECT_NE(std::string::npos, logged_messages.find("Link the module with -Wl,-Bsymbolic."));
   auto* set_memory_limit = reinterpret_cast<bool (*)(uint64_t)>(
       dlsym(handle, "envoy_dynamic_module_on_program_set_memory_limit"));
   auto* get_memory_usage = reinterpret_cast<bool (*)(envoy_dynamic_module_type_memory_usage*)>(
@@ -50,7 +51,34 @@ TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleUsesAnotherOperatorNew) 
   dlclose(handle);
 }
 
-// A module linked with -Wl,-Bsymbolic-functions and a static C++ standard library reaches its own
+// This test makes shared strings too, so it exports the vtable of their control block, as Envoy
+// built with -Wl,-E exports what it instantiates. The module still frees its own shared strings
+// through its own operator delete, so its counts come back.
+TEST(MemoryTrackingInterposedTest, CountsBalanceWhenTheHostExportsTheSameVtable) {
+  const auto host_value = std::make_shared<std::string>(64, 'y');
+  const char* path = std::getenv("MEMORY_TRACKING_CHURN_MODULE");
+  ASSERT_NE(nullptr, path);
+  void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  ASSERT_NE(nullptr, handle) << dlerror();
+  auto* churn = reinterpret_cast<void (*)(uint64_t)>(dlsym(handle, "churnSharedStrings"));
+  auto* get_memory_usage = reinterpret_cast<bool (*)(envoy_dynamic_module_type_memory_usage*)>(
+      dlsym(handle, "envoy_dynamic_module_on_program_get_memory_usage"));
+  ASSERT_NE(nullptr, churn);
+  ASSERT_NE(nullptr, get_memory_usage);
+
+  churn(1);
+  envoy_dynamic_module_type_memory_usage before{};
+  ASSERT_TRUE(get_memory_usage(&before));
+  churn(100000);
+  envoy_dynamic_module_type_memory_usage after{};
+  ASSERT_TRUE(get_memory_usage(&after));
+  // The idle credit of a thread moves the reserved bytes by at most two batches of 64 KiB.
+  EXPECT_LE(after.reserved_bytes, before.reserved_bytes + (uint64_t{1} << 20));
+  EXPECT_EQ(64, host_value->size());
+  dlclose(handle);
+}
+
+// A module linked with -Wl,-Bsymbolic and a static C++ standard library reaches its own
 // operator new even though this test exports another, so it tracks its memory and takes a limit.
 TEST(MemoryTrackingInterposedTest, TracksWhenModuleUsesItsOwnOperatorNew) {
   const char* path = std::getenv("MEMORY_TRACKING_SYMBOLIC_MODULE");

@@ -297,17 +297,18 @@ before the module reaches its limit.
 A module built with the C++ SDK reports these statistics and enforces the limit when it links
 ``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
 ``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
-that does not link it implements neither. The module must reach that ``operator new`` even when
-Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic-functions``, along with
-``-Wl,-z,nodelete``, ``-ldl`` and ``-pthread``, which a module built outside Bazel passes itself. A
+that does not link it implements neither. The module must reach that ``operator new`` and its own
+vtables even when Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic``,
+along with ``-Wl,-z,nodelete``, ``-ldl`` and ``-pthread``, which a module built outside Bazel passes
+itself. A
 module that reaches another ``operator new``, or a C++ standard library outside itself such as a
 shared one, reports no memory and rejects every limit, since nothing would enforce it, and logs an
 error saying so when it loads. The module must therefore be a shared object that links the C++
 standard library and every C++ library that it uses statically, and a module :ref:`loaded globally
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>` rejects every
-limit when the modules loaded after it would reach any ``operator new`` or ``operator delete`` that
-it replaces, as they do unless Envoy or the modules loaded globally before it export every form, and
-its reserved bytes can include their allocations. The library cannot tell when a C++ library that
+limit, since the modules loaded after it would reach its ``operator new`` and ``operator delete``,
+unless another module that links the library was loaded globally before it, and its reserved bytes
+can include their allocations. The library cannot tell when a C++ library that
 the module uses is shared, and then miscounts that library's allocations without an error. The
 library works only on Linux, and keeps the module loaded as if
 :ref:`do_not_close <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>`

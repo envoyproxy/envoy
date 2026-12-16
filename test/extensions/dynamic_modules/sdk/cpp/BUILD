@@ -103,7 +103,17 @@ cc_binary(
     name = "libmemory_tracking_interposed.so",
     testonly = True,
     linkshared = True,
-    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking_without_symbolic_functions"],
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking_without_symbolic"],
+)
+
+# A module that links the memory tracking library and frees objects through virtual functions, for
+# the test whose host exports the same template instantiations.
+cc_binary(
+    name = "libmemory_tracking_churn.so",
+    testonly = True,
+    srcs = ["memory_tracking_churn.cc"],
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
 )
 
 # A module linked as the memory tracking library asks, which tracks its memory even though the test
@@ -130,11 +140,13 @@ cc_test(
     name = "memory_tracking_interposed_test",
     srcs = ["memory_tracking_interposed_test.cc"],
     data = [
+        ":libmemory_tracking_churn.so",
         ":libmemory_tracking_interposed.so",
         ":libmemory_tracking_shared_runtime.so",
         ":libmemory_tracking_symbolic.so",
     ],
     env = {
+        "MEMORY_TRACKING_CHURN_MODULE": "$(rootpath :libmemory_tracking_churn.so)",
         "MEMORY_TRACKING_INTERPOSED_MODULE": "$(rootpath :libmemory_tracking_interposed.so)",
         "MEMORY_TRACKING_SHARED_RUNTIME_MODULE": "$(rootpath :libmemory_tracking_shared_runtime.so)",
         "MEMORY_TRACKING_SYMBOLIC_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
@@ -177,6 +189,26 @@ cc_binary(
     linkshared = True,
 )
 
+# An object that exports every operator new and delete form and does not link the memory tracking
+# library, as a module that Envoy can unload does, for the test that loads it globally before the
+# memory tracking module.
+cc_binary(
+    name = "libmemory_tracking_all_operators.so",
+    testonly = True,
+    srcs = ["memory_tracking_all_operators.cc"],
+    linkshared = True,
+)
+
+# A second module that links the memory tracking library, for the test that loads it globally after
+# the first, with its own soname so that its bytes differ from the first's.
+cc_binary(
+    name = "libmemory_tracking_second_global.so",
+    testonly = True,
+    linkopts = ["-Wl,-soname,libmemory_tracking_second_global.so"],
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
+)
+
 # An object that exports operator new and operator new[] and no other form, as a module linked with
 # a static libstdc++ exports only the forms it uses, for the test that loads it globally before the
 # memory tracking module.
@@ -191,15 +223,19 @@ cc_test(
     name = "memory_tracking_global_test",
     srcs = ["memory_tracking_global_test.cc"],
     data = [
+        ":libmemory_tracking_all_operators.so",
         ":libmemory_tracking_global.so",
         ":libmemory_tracking_hook_only.so",
         ":libmemory_tracking_new_only.so",
+        ":libmemory_tracking_second_global.so",
         ":libmemory_tracking_symbolic.so",
     ],
     env = {
+        "MEMORY_TRACKING_ALL_OPERATORS_MODULE": "$(rootpath :libmemory_tracking_all_operators.so)",
         "MEMORY_TRACKING_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_global.so)",
         "MEMORY_TRACKING_HOOK_ONLY_MODULE": "$(rootpath :libmemory_tracking_hook_only.so)",
         "MEMORY_TRACKING_NEW_ONLY_MODULE": "$(rootpath :libmemory_tracking_new_only.so)",
+        "MEMORY_TRACKING_SECOND_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_second_global.so)",
         "MEMORY_TRACKING_LOCAL_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
     },
     # Exports the log callback alone, as Envoy exports its callbacks and not its operator new.

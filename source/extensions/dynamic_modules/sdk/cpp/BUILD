@@ -62,12 +62,14 @@ cc_library(
     alwayslink = True,
 )
 
-# -Bsymbolic-functions makes the module reach its own operator new when Envoy or an object loaded
-# before the module exports one, without which the library tracks nothing and rejects every limit.
+# -Bsymbolic makes the module reach its own operator new when Envoy or an object loaded before the
+# module exports one, without which the library tracks nothing and rejects every limit, and its own
+# vtables, through which a virtual destructor or release would otherwise free with another operator
+# delete when Envoy or such an object exports the same template instantiation.
 # -z nodelete keeps the module loaded, since the threads that allocated through it run its code when
 # they exit. The library keeps per-thread state in pthread keys.
 MEMORY_TRACKING_LINKOPTS = [
-    "-Wl,-Bsymbolic-functions",
+    "-Wl,-Bsymbolic",
     "-Wl,-z,nodelete",
     "-ldl",
     "-pthread",
@@ -103,13 +105,13 @@ cc_library(
     alwayslink = True,
 )
 
-# The memory tracking library without -Bsymbolic-functions, for the test of a module that reaches
-# another operator new.
+# The memory tracking library without -Bsymbolic, for the test of a module that reaches another
+# operator new.
 cc_library(
-    name = "memory_tracking_without_symbolic_functions",
+    name = "memory_tracking_without_symbolic",
     testonly = True,
     srcs = ["memory_tracking.cc"],
-    linkopts = [opt for opt in MEMORY_TRACKING_LINKOPTS if opt != "-Wl,-Bsymbolic-functions"],
+    linkopts = [opt for opt in MEMORY_TRACKING_LINKOPTS if opt != "-Wl,-Bsymbolic"],
     target_compatible_with = ["@platforms//os:linux"],
     visibility = ["//test/extensions/dynamic_modules/sdk/cpp:__pkg__"],
     deps = ["//source/extensions/dynamic_modules/abi"],
