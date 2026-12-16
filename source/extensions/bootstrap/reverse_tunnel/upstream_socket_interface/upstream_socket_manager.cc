@@ -346,8 +346,9 @@ TunnelOnboardingResult UpstreamSocketManager::onboardSocket(const int fd,
     ENVOY_LOG(debug, "reverse_tunnel: fd {} is draining; not onboarding it.", fd);
     return TunnelOnboardingResult::NotParked;
   }
+  // The rest of a partly read response would reach the pool's codec.
   if (response_timer_it->second->enabled() || fd_to_ping_misses_.contains(fd) ||
-      fd_to_unanswered_pings_.contains(fd)) {
+      fd_to_unanswered_pings_.contains(fd) || fd_to_partial_ping_.contains(fd)) {
     ENVOY_LOG(debug, "reverse_tunnel: fd {} has a ping unanswered or missed; not onboarding it.",
               fd);
     return TunnelOnboardingResult::NotParked;
@@ -403,7 +404,7 @@ Network::ConnectionSocketPtr UpstreamSocketManager::checkOutSocket(
     decrementIdleCount(node_id);
   }
   // Both kinds of checkout leave the idle pool, so both leave the idle gauge, under the node's
-  // record the gauge rose under. A reference, since this runs on every request's checkout.
+  // record the gauge rose under. A reference, since this runs on every checkout.
   if (auto* extension = getUpstreamExtension()) {
     const auto cluster_it = node_to_cluster_map_.find(node_id);
     if (cluster_it != node_to_cluster_map_.end()) {
@@ -420,6 +421,7 @@ Network::ConnectionSocketPtr UpstreamSocketManager::checkOutSocket(
   fd_to_ping_interval_map_.erase(fd);
   fd_to_ping_misses_.erase(fd);
   fd_to_unanswered_pings_.erase(fd);
+  fd_to_partial_ping_.erase(fd);
   fd_to_socket_it_map_.erase(fd);
 
   auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -624,6 +626,7 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
   fd_to_cluster_map_.erase(fd);
   fd_to_ping_misses_.erase(fd);
   fd_to_unanswered_pings_.erase(fd);
+  fd_to_partial_ping_.erase(fd);
 
   // Decrement the active FD counter for the node.
   auto count_it = node_to_active_fd_count_.find(node_id);
@@ -778,11 +781,19 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
     }
   };
 
+  const uint64_t ping_size = ReverseConnectionUtility::PING_MESSAGE.size();
   Buffer::OwnedImpl buffer;
-  const auto ping_size =
-      ::Envoy::Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::PING_MESSAGE
-          .size();
-  Api::IoCallUint64Result result = io_handle.read(buffer, std::make_optional(ping_size));
+  if (auto partial_it = fd_to_partial_ping_.find(fd); partial_it != fd_to_partial_ping_.end()) {
+    buffer.add(partial_it->second);
+    fd_to_partial_ping_.erase(partial_it);
+  }
+  // Responses that arrive together raise one edge event, so one read takes all of them up to a
+  // bound past the miss_threshold_ responses after which misses close the socket. A read that
+  // stops at the bound leaves the rest for the next event.
+  constexpr uint64_t kMaxPingReadBytes = 16 * 1024;
+  const uint64_t max_read = std::min<uint64_t>(
+      kMaxPingReadBytes, (static_cast<uint64_t>(miss_threshold_) + 1) * ping_size);
+  Api::IoCallUint64Result result = io_handle.read(buffer, std::make_optional(max_read));
   if (!result.ok()) {
     ENVOY_LOG(debug, "reverse_tunnel: Read error on FD: {}: error - {}", fd,
               result.err_->getErrorDetails());
@@ -806,29 +817,46 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
     return;
   }
 
-  if (result.return_value_ < ping_size) {
-    ENVOY_LOG(debug, "reverse_tunnel: FD: {}: no complete ping data yet", fd);
-    rearm_read_event();
-    return;
+  using RpingPrefixMatch = ReverseConnectionUtility::RpingPrefixMatch;
+  uint64_t responses = 0;
+  RpingPrefixMatch match = RpingPrefixMatch::PartialPrefix;
+  while (buffer.length() > 0) {
+    const uint64_t front_size = std::min(buffer.length(), ping_size);
+    match = ReverseConnectionUtility::classifyRpingPrefix(
+        absl::string_view(static_cast<const char*>(buffer.linearize(front_size)), front_size));
+    if (match != RpingPrefixMatch::Complete) {
+      break;
+    }
+    buffer.drain(ping_size);
+    ++responses;
   }
-
-  const char* data = static_cast<const char*>(buffer.linearize(ping_size));
-  absl::string_view view{data, static_cast<size_t>(ping_size)};
-  if (!::Envoy::Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::isPingMessage(
-          view)) {
+  if (match == RpingPrefixMatch::NotRping) {
     ENVOY_LOG(debug, "reverse_tunnel: response is not RPING. fd: {}.", fd);
-    // Treat as a miss; do not immediately kill unless threshold crossed.
+    // Treat as a miss; do not immediately kill unless threshold crossed. Nothing after the bytes
+    // can be read as a response, so the read goes with them.
     onPingMiss(fd, true /* unexpected_data */);
     rearm_read_event();
     return;
   }
-  ENVOY_LOG(trace, "reverse_tunnel: received ping response. fd: {}.", fd);
+  if (buffer.length() > 0) {
+    fd_to_partial_ping_[fd] = buffer.toString();
+  }
+  if (responses == 0) {
+    ENVOY_LOG(debug, "reverse_tunnel: FD: {}: no complete ping data yet", fd);
+    rearm_read_event();
+    return;
+  }
+  ENVOY_LOG(trace, "reverse_tunnel: received {} ping responses. fd: {}.", responses, fd);
   fd_to_timer_map_[fd]->disableTimer();
   // Reset miss counter on success.
   fd_to_ping_misses_.erase(fd);
   if (auto unanswered_it = fd_to_unanswered_pings_.find(fd);
-      unanswered_it != fd_to_unanswered_pings_.end() && --unanswered_it->second == 0) {
-    fd_to_unanswered_pings_.erase(unanswered_it);
+      unanswered_it != fd_to_unanswered_pings_.end()) {
+    if (unanswered_it->second <= responses) {
+      fd_to_unanswered_pings_.erase(unanswered_it);
+    } else {
+      unanswered_it->second -= responses;
+    }
   }
 
   if (auto* ext = getUpstreamExtension()) {

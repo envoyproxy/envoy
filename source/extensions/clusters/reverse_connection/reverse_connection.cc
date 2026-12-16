@@ -1,5 +1,6 @@
 #include "source/extensions/clusters/reverse_connection/reverse_connection.h"
 
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <list>
@@ -286,8 +287,17 @@ RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_
       if (onboarded_hosts_ >= resources.connections().max()) {
         return TunnelOnboardingResult::HostLimit;
       }
+      // A worker's priority set gets a host only from the main thread, and destroying the worker's
+      // cluster drains the pools of that set's hosts alone, so a pool opened before then outlives
+      // a cluster update. The main thread posts a host to the workers in the task that takes it
+      // off the queue, ahead of any cluster update it handles later, so a host off the queue is
+      // drained. A host counted here was off it already.
       if (host == nullptr) {
-        host = createHost(node_id, *socket_manager, post_add_pending_hosts);
+        createHost(node_id, *socket_manager, post_add_pending_hosts);
+        return TunnelOnboardingResult::HostPending;
+      }
+      if (std::find(pending_hosts_.begin(), pending_hosts_.end(), host) != pending_hosts_.end()) {
+        return TunnelOnboardingResult::HostPending;
       }
     }
     HostEntry& entry = host_map_.find(node_id)->second;

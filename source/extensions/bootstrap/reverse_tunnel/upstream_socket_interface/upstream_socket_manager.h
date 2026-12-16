@@ -384,6 +384,9 @@ private:
   // Pings sent per file descriptor whose response has not been read. The late response to a ping
   // that timed out clears its miss while the next ping's response is still to come.
   absl::flat_hash_map<int, uint32_t> fd_to_unanswered_pings_;
+  // The start of a ping response per file descriptor whose last read ended inside it, fewer bytes
+  // than one response.
+  absl::flat_hash_map<int, std::string> fd_to_partial_ping_;
   // The FD whose ping response onPingResponse() is reading and has not finished with, or -1.
   int fd_in_ping_read_{-1};
   // Miss threshold before declaring a socket dead.

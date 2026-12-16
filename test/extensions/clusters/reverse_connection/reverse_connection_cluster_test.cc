@@ -2877,10 +2877,15 @@ public:
   }
 
   // Hands the parked tunnel fd to the cluster, as the listener's onboarding does, and runs the
-  // worker until the pool's connection writes what it has.
+  // worker until the pool's connection writes what it has. The main thread runs its posts at
+  // once unless a test holds them, so a new node's host is added after the first call, and the
+  // call is made again, as a caller does once the host is added.
   TunnelOnboardingResult onboard(int fd) {
     RevConCluster::LoadBalancer lb(cluster_);
-    const TunnelOnboardingResult result = socketManager().onboardSocket(fd, lb);
+    TunnelOnboardingResult result = socketManager().onboardSocket(fd, lb);
+    if (result == TunnelOnboardingResult::HostPending) {
+      result = socketManager().onboardSocket(fd, lb);
+    }
     runWorker();
     return result;
   }
@@ -2897,6 +2902,10 @@ public:
     peers_.erase(fd);
     runWorker();
   }
+
+  // Creates node_id's host as a request does, and the main thread adds it at once, since
+  // onboarding opens no pool for a host the cluster has not added.
+  void addHost(const std::string& node_id) { ASSERT_NE(chooseNode(node_id), nullptr); }
 
   // Whether the tunnel fd is still parked, without taking it.
   bool isParked(int fd) {
@@ -2951,11 +2960,74 @@ TEST_F(ReverseConnectionOnboardingTest, OnboardsTheSlottedTunnelWhileAnOlderOneS
   EXPECT_EQ(host->stats().cx_active_.value(), 0);
 }
 
+// A pool opened before the worker's priority set holds its host would escape a cluster update's
+// drain, so a new node's tunnel stays parked until the main thread adds the host.
+TEST_F(ReverseConnectionOnboardingTest, NewNodesTunnelWaitsForTheMainThreadToAddItsHost) {
+  setupOnboardingCluster(onboardingCluster());
+  holdPosts();
+  const int tunnel = parkTunnel("node-a");
+  RevConCluster::LoadBalancer lb(cluster_);
+
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::HostPending);
+  runWorker();
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_THAT(pool_hosts_, testing::IsEmpty());
+  EXPECT_THAT(priorityHosts(), testing::IsEmpty());
+  EXPECT_TRUE(isParked(tunnel));
+  EXPECT_EQ(onboardedHostCount(), 0);
+  // A call while the host is still queued refuses too.
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::HostPending);
+
+  runPosted();
+  EXPECT_THAT(priorityHosts(), ElementsAre(host));
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::Onboarded);
+  runWorker();
+  EXPECT_THAT(pool_hosts_, ElementsAre(host));
+  EXPECT_EQ(host->stats().cx_active_.value(), 1);
+}
+
+// A host a request created waits in the same queue.
+TEST_F(ReverseConnectionOnboardingTest, RequestsQueuedHostRefusesOnboardingUntilAdded) {
+  setupOnboardingCluster(onboardingCluster());
+  holdPosts();
+  const int tunnel = parkTunnel("node-a");
+  const Upstream::HostConstSharedPtr host = chooseNode("node-a");
+  ASSERT_NE(host, nullptr);
+  RevConCluster::LoadBalancer lb(cluster_);
+
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::HostPending);
+  EXPECT_THAT(pool_hosts_, testing::IsEmpty());
+
+  runPosted();
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::Onboarded);
+  runWorker();
+  EXPECT_THAT(pool_hosts_, ElementsAre(host));
+}
+
+// cleanup() adds the queued hosts itself, after which onboarding goes ahead.
+TEST_F(ReverseConnectionOnboardingTest, CleanupAddingTheQueuedHostLetsItOnboard) {
+  setupOnboardingCluster(onboardingCluster());
+  holdPosts();
+  const int tunnel = parkTunnel("node-a");
+  RevConCluster::LoadBalancer lb(cluster_);
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::HostPending);
+
+  callCleanup();
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_THAT(priorityHosts(), ElementsAre(host));
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::Onboarded);
+  runWorker();
+  EXPECT_THAT(pool_hosts_, ElementsAre(host));
+}
+
 // A close inside the onboarding call empties the slot before the pool's connect runs.
 TEST_F(ReverseConnectionOnboardingTest, EmptySlotFailsTheConnectWhileAnOlderTunnelStaysParked) {
   setupOnboardingCluster(onboardingCluster());
   const int older = parkTunnel("node-a");
   const int answered = parkTunnel("node-a");
+  addHost("node-a");
 
   struct CloseThenOnboard : public BootstrapReverseConnection::TunnelOnboarding {
     CloseThenOnboard(BootstrapReverseConnection::UpstreamSocketManager& manager, int fd,
@@ -3175,6 +3247,7 @@ TEST_F(ReverseConnectionOnboardingTest, PoolOutcomesMapToOnboardingResults) {
   };
   for (const auto& [opened, expected] : cases) {
     const int tunnel = parkTunnel("node-a");
+    addHost("node-a");
     EXPECT_CALL(pool, openIdleConnection()).WillOnce([&, opened = opened]() {
       if (opened == Opened::Opened) {
         taken.push_back(socketManager().takeOnboardingSocket("node-a"));
@@ -3230,13 +3303,15 @@ TEST_F(ReverseConnectionOnboardingTest, DirectCallWithoutAnArmedSlotRefuses) {
   EXPECT_EQ(hostMapSize(), 0);
 }
 
-// Two calls for one new node overlap: the inner one onboards while the outer one is refused, so the
-// outer call's refusal must not give back the count the inner one's connection holds.
+// Two calls for one node whose host counts nothing yet overlap: the inner one onboards while the
+// outer one is refused, so the outer call's refusal must not give back the count the inner one's
+// connection holds.
 TEST_F(ReverseConnectionOnboardingTest, OverlappingRefusalKeepsAnOnboardedHostCounted) {
   auto cluster_config = onboardingCluster();
   setCircuitBreakers(cluster_config, 2, 1);
   setupOnboardingCluster(cluster_config);
   const int tunnel = parkTunnel("node-a");
+  addHost("node-a");
   RevConCluster::LoadBalancer lb(cluster_);
 
   TunnelOnboardingResult inner = TunnelOnboardingResult::NotEnabled;
@@ -3260,8 +3335,9 @@ TEST_F(ReverseConnectionOnboardingTest, OverlappingRefusalKeepsAnOnboardedHostCo
   EXPECT_EQ(onboardedHostCount(), 1);
 }
 
-// Two calls for one new node overlap: the inner one is refused while the outer one is still in
-// flight, so the inner call's refusal must not give back the count the outer one goes on to use.
+// Two calls for one node whose host counts nothing yet overlap: the inner one is refused while the
+// outer one is still in flight, so the inner call's refusal must not give back the count the outer
+// one goes on to use.
 TEST_F(ReverseConnectionOnboardingTest, RefusalDuringAnotherCallInFlightKeepsTheHostCounted) {
   bool shed = false;
   NiceMock<Server::MockLoadShedPoint> load_shed_point;
@@ -3272,6 +3348,7 @@ TEST_F(ReverseConnectionOnboardingTest, RefusalDuringAnotherCallInFlightKeepsThe
   setCircuitBreakers(cluster_config, 2, 2);
   setupOnboardingCluster(cluster_config);
   const int tunnel = parkTunnel("node-a");
+  addHost("node-a");
   RevConCluster::LoadBalancer lb(cluster_);
 
   TunnelOnboardingResult inner = TunnelOnboardingResult::NotEnabled;
@@ -3297,8 +3374,8 @@ TEST_F(ReverseConnectionOnboardingTest, RefusalDuringAnotherCallInFlightKeepsThe
   clearPools();
 }
 
-// The host is created on the worker, and the main thread's cleanup() can run before the pool
-// takes its handle on it.
+// The main thread's cleanup() can run after it adds the host and before the pool takes its handle
+// on it.
 TEST_F(ReverseConnectionOnboardingTest, CleanupBetweenHostCreationAndThePoolsHandleKeepsTheHost) {
   setupOnboardingCluster(onboardingCluster());
   const int tunnel = parkTunnel("node-a");

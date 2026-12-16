@@ -140,6 +140,8 @@ protected:
   }
   void erasePingInterval(int fd) { socket_manager_->fd_to_ping_interval_map_.erase(fd); }
 
+  bool verifyFDToPingMissesMap(int fd) { return socket_manager_->fd_to_ping_misses_.contains(fd); }
+
   bool verifyFDToSocketItMap(int fd) {
     return socket_manager_->fd_to_socket_it_map_.find(fd) !=
            socket_manager_->fd_to_socket_it_map_.end();
@@ -3274,6 +3276,85 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWithAPingStillUnanswer
   readOnIdleSocket(957, "RPING");
   EXPECT_EQ(socket_manager_->onboardSocket(957, onboarding), TunnelOnboardingResult::ConnectFailed);
   EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// Two responses that arrive together raise one edge event, so one read takes both.
+TEST_F(TestUpstreamSocketManager, OnboardingAcceptsASocketWhoseTwoResponsesArriveInOneRead) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(965),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  FakeTunnelOnboarding onboarding;
+  socket_manager_->sendPingForConnection(965);
+  socket_manager_->onPingTimeout(965);
+  socket_manager_->sendPingForConnection(965);
+  readOnIdleSocket(965, "RPINGRPING");
+  EXPECT_EQ(socket_manager_->onboardSocket(965, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// A response split across reads completes on the read that brings its last byte.
+TEST_F(TestUpstreamSocketManager, OnboardingAcceptsASocketWhoseResponseIsSplitAcrossReads) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(966),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  FakeTunnelOnboarding onboarding;
+  socket_manager_->sendPingForConnection(966);
+  readOnIdleSocket(966, "RPI");
+  EXPECT_EQ(socket_manager_->onboardSocket(966, onboarding), TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+
+  readOnIdleSocket(966, "NG");
+  EXPECT_FALSE(verifyFDToPingMissesMap(966));
+  EXPECT_EQ(socket_manager_->onboardSocket(966, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// The rest of a partly read response would reach the pool's codec, even one no ping asked for.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWithAPartlyReadResponse) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(969),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding onboarding;
+  readOnIdleSocket(969, "RP");
+  EXPECT_EQ(socket_manager_->onboardSocket(969, onboarding), TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+
+  readOnIdleSocket(969, "ING");
+  EXPECT_EQ(socket_manager_->onboardSocket(969, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// A partial response goes with its socket, so the next socket on the FD starts a fresh response.
+TEST_F(TestUpstreamSocketManager, ClosedSocketsPartialResponseDoesNotJoinItsFdsNextSocket) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(967),
+                                       std::chrono::seconds(30));
+  readOnIdleSocket(967, "RPI");
+  socket_manager_->markSocketDead(967);
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(967),
+                                       std::chrono::seconds(30));
+  readOnIdleSocket(967, "NGRPI");
+  EXPECT_TRUE(verifyFDToPingMissesMap(967));
+}
+
+// A checked out socket leaves its partial response behind too.
+TEST_F(TestUpstreamSocketManager, CheckedOutSocketsPartialResponseDoesNotJoinItsFdsNextSocket) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(968),
+                                       std::chrono::seconds(30));
+  readOnIdleSocket(968, "RPI");
+  ASSERT_NE(socket_manager_->getConnectionSocket("node-a"), nullptr);
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(968),
+                                       std::chrono::seconds(30));
+  readOnIdleSocket(968, "NGRPI");
+  EXPECT_TRUE(verifyFDToPingMissesMap(968));
 }
 
 // The hand-off removes the socket's read event and per-fd state, so a call from inside that
