@@ -946,7 +946,7 @@ WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_head
   options.setHashPolicy(hash_policy);
   options.setSendXff(false);
   if (auto* parent_span = parentSpanForAsyncCall(); parent_span != nullptr) {
-    options.setParentSpan(*parent_span);
+    options.setParentSpan(*parent_span).setSampled(std::nullopt);
   }
   auto http_request =
       thread_local_cluster->httpAsyncClient().send(std::move(message), handler, options);
