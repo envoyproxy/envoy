@@ -55,6 +55,15 @@ public:
     if (field == "length") {
       return static_cast<int64_t>(asString().size());
     }
+    if (field == "empty") {
+      return absl::string_view{};
+    }
+    if (field == "zero") {
+      return int64_t{0};
+    }
+    if (field == "delta") {
+      return int64_t{-42};
+    }
     return absl::monostate{};
   }
 };

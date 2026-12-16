@@ -809,6 +809,15 @@ func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "length"); !ok || val != int64(len("typed_value")) {
 		panic("unexpected integer field")
 	}
+	if val, ok := p.handle.GetFilterStateFieldString(typedKey, "empty"); !ok || val.Len != 0 {
+		panic("expected a present empty string field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "zero"); !ok || val != 0 {
+		panic("expected a present zero integer field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "delta"); !ok || val != -42 {
+		panic("expected a negative integer field")
+	}
 	if _, ok := p.handle.GetFilterStateFieldString(typedKey, "length"); ok {
 		panic("read integer field as string")
 	}

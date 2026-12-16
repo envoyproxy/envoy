@@ -3311,8 +3311,9 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
  * @param filter_envoy_ptr is the pointer to the HTTP filter.
  * @param key is the filter state object key.
  * @param field is the field name understood by that object.
- * @param result receives a borrowed string, valid until the object is modified or replaced or the
- * current event hook returns, whichever comes first. On failure it receives an empty buffer.
+ * @param result must be non-null. It receives a borrowed string, valid until the object is
+ * modified or replaced or the current event hook returns, whichever comes first. On failure it
+ * receives an empty buffer.
  * @return true for a string field, including an empty string. False if stream info, the object or
  * the field is missing, the object does not support field access, or the field is not a string.
  */
@@ -3328,7 +3329,7 @@ bool envoy_dynamic_module_callback_http_get_filter_state_field_string(
  * @param filter_envoy_ptr is the pointer to the HTTP filter.
  * @param key is the filter state object key.
  * @param field is the field name understood by that object.
- * @param result receives the integer and is left unchanged on failure.
+ * @param result must be non-null. It receives the integer on success and is unchanged on failure.
  * @return true for an integer field, including zero. False in the same cases as
  * envoy_dynamic_module_callback_http_get_filter_state_field_string, except that an integer
  * field succeeds and a string field fails.
