@@ -3890,7 +3890,12 @@ bool envoy_dynamic_module_callback_http_filter_config_stream_send_trailers(
 
 /**
  * envoy_dynamic_module_callback_http_filter_continue_decoding is called by the module to continue
- * decoding the HTTP request.
+ * decoding the HTTP request after a request headers, body or trailers event hook stopped it. Call
+ * it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ * call is ignored while the request is iterating, which includes a call from inside the request
+ * headers hook. To resume the request from inside a body or trailers hook, return Continue from
+ * that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ * is dropped too.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -3901,7 +3906,12 @@ void envoy_dynamic_module_callback_http_filter_continue_decoding(
 
 /**
  * envoy_dynamic_module_callback_http_filter_continue_encoding is called by the module to continue
- * encoding the HTTP response.
+ * encoding the HTTP response after a response headers, body or trailers event hook stopped it. Call
+ * it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ * call is ignored while the response is iterating, which includes a call from inside the response
+ * headers hook. To resume the response from inside a body or trailers hook, return Continue from
+ * that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ * is dropped too.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
