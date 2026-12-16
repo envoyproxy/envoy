@@ -686,6 +686,9 @@ public:
                                  absl::FunctionRef<void(const DynamicModuleLoadBalancer&)> f);
 
 private:
+  // Drops the per-host data of the hosts a membership update removed.
+  void dropRemovedHostData(const Upstream::HostVector& hosts_removed);
+
   const DynamicModuleClusterHandleSharedPtr handle_;
   // Worker local priority set that backs the membership update subscription and answers host
   // queries from the lb callbacks.
@@ -702,8 +705,11 @@ private:
   // Atomic so a read from another thread is not a data race.
   std::atomic<Event::Dispatcher*> worker_dispatcher_{nullptr};
 
-  // Per-host data storage keyed by (priority, index). This is per-LB-instance (per-worker).
-  absl::flat_hash_map<std::pair<uint32_t, size_t>, uintptr_t> per_host_data_;
+  // Per-host data storage keyed by the host, so a value stays with its host when a membership
+  // update moves the host to another index. The member update callback drops the values of removed
+  // hosts, so a host allocated later at the same memory address starts with none. This is
+  // per-LB-instance (per-worker).
+  absl::flat_hash_map<const Upstream::Host*, uintptr_t> per_host_data_;
 
   // Temporary pointers to host vectors, valid only during on_host_membership_update callback.
   const Upstream::HostVector* hosts_added_{};
