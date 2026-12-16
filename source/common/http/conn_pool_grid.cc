@@ -143,8 +143,8 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
       reason == ConnectionPool::PoolFailureReason::LocalConnectionFailure ||
       reason == ConnectionPool::PoolFailureReason::RemoteConnectionFailure ||
       reason == ConnectionPool::PoolFailureReason::Timeout;
-  if (connect_failure && !first_connect_failure_.has_value()) {
-    first_connect_failure_ = {reason, std::string(transport_failure_reason), host};
+  if (connect_failure) {
+    last_connect_failure_ = {reason, std::string(transport_failure_reason), host};
   }
 
   if (grid_.isPoolHttp3(attempt->pool())) {
@@ -187,14 +187,13 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
   // that the host failed, so another attempt's connect failure is the one reported, whichever
   // order the attempts ended in.
   if (reason == ConnectionPool::PoolFailureReason::PendingTimeout &&
-      first_connect_failure_.has_value()) {
+      last_connect_failure_.has_value()) {
     const std::string details =
         fmt::format("{} (with other attempt failure reason {}, {}: {})",
-                    first_connect_failure_->details, static_cast<int>(reason),
+                    last_connect_failure_->details, static_cast<int>(reason),
                     grid_.isPoolHttp3(attempt->pool()) ? "QUIC" : "TCP", transport_failure_reason);
     prev_pool_failure_reason_.reset();
-    signalFailureAndDeleteSelf(first_connect_failure_->reason, details,
-                               first_connect_failure_->host);
+    signalFailureAndDeleteSelf(last_connect_failure_->reason, details, last_connect_failure_->host);
     return;
   }
   signalFailureAndDeleteSelf(reason, transport_failure_reason, host);

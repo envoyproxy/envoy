@@ -934,6 +934,40 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsQuicFailsThenTwoPendingTimeoutsR
   EXPECT_FALSE(grid_->isHttp3Broken());
 }
 
+// When both HTTP/3 addresses fail to connect and TCP then ends with a pending timeout, the caller
+// sees the latest connect failure, as it does when a connect failure ends last.
+TEST_F(ConnectivityGridTest, ParallelConnectionsTwoQuicFailuresThenTcpPendingTimeout) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"}});
+
+  initialize();
+  grid_->alternate_immediate_ = false;
+  addHttp3AlternateProtocol();
+
+  // This timer will be returned and armed as the grid creates the wrapper's failover timer.
+  Event::MockTimer* failover_timer = new StrictMock<MockTimer>(&dispatcher_);
+  EXPECT_CALL(*failover_timer, enableTimer(std::chrono::milliseconds(300), nullptr)).Times(2);
+  EXPECT_CALL(*failover_timer, enabled()).WillRepeatedly(Return(false));
+
+  grid_->newStream(decoder_, callbacks_,
+                   {/*can_send_early_data=*/false,
+                    /*can_use_http3_=*/true});
+  // The failover timer starts the alternate HTTP/3 address and TCP.
+  failover_timer->invokeCallback();
+  ASSERT_EQ(grid_->callbackSize(), 3);
+
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "first reason", host_);
+  grid_->callbacks(2)->onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                     "second reason", host_);
+  EXPECT_CALL(callbacks_.pool_failure_, ready());
+  grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                                     "pending request timeout", host_);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::RemoteConnectionFailure, callbacks_.reason_);
+  EXPECT_EQ(callbacks_.transport_failure_reason_,
+            "second reason (with other attempt failure reason 4, TCP: pending request timeout)");
+}
+
 TEST_F(ConnectivityGridTest, ParallelConnectionsNoTcpDelayTcpAndQuicFail) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_no_tcp_delay", "true"}});

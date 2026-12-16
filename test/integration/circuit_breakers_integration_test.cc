@@ -491,17 +491,17 @@ TEST_P(OutlierDetectionIntegrationTest, ClusterOverwriteGatewayErrors) {
 // connection is established, so the timeout leaves a loopback connect ample time on a slow build.
 TEST_P(CircuitBreakersIntegrationTest, PendingRequestTimeoutIsRetriedWithoutEjection) {
   // Keep the harness from merging its default connect timeout over the one set below.
-  config_helper_.setConnectTimeout(std::chrono::seconds(1));
+  config_helper_.setConnectTimeout(std::chrono::seconds(2));
   config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
     auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
     envoy::config::cluster::v3::Cluster cluster_patch;
     TestUtility::loadFromYaml(R"EOF(
-connect_timeout: 1s
+connect_timeout: 2s
 circuit_breakers:
   thresholds:
   - max_connections: 1
 queuing_policies:
-  pending_rq_timeout: 0.5s
+  pending_rq_timeout: 1s
 outlier_detection:
   split_external_local_origin_errors: true
   consecutive_local_origin_failure: 1

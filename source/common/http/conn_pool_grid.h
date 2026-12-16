@@ -175,14 +175,14 @@ public:
     bool http3_attempt_pending_timeout_{};
     // True if the TCP attempt succeeded.
     bool tcp_attempt_succeeded_{};
-    // The first attempt that failed to connect, which a pending timeout of another attempt does not
-    // replace when the grid reports the failure.
+    // The latest attempt that failed to connect, which a pending timeout of another attempt does
+    // not replace when the grid reports the failure.
     struct ConnectFailure {
       ConnectionPool::PoolFailureReason reason;
       std::string details;
       Upstream::HostDescriptionConstSharedPtr host;
     };
-    std::optional<ConnectFailure> first_connect_failure_;
+    std::optional<ConnectFailure> last_connect_failure_;
     // Latch the passed-in stream options.
     const Instance::StreamOptions stream_options_{};
     std::optional<ConnectionPool::PoolFailureReason> prev_pool_failure_reason_;
