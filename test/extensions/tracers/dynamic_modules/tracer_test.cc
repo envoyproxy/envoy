@@ -361,15 +361,15 @@ TEST_F(DriverTest, AllTraceReasons) {
 
 class DriverWithSdkTest : public Envoy::Extensions::DynamicModules::DynamicModuleTestLanguages {
 public:
-  DriverWithSdkTest() {
+  void SetUp() override {
     auto module = Envoy::Extensions::DynamicModules::newDynamicModule(
         Envoy::Extensions::DynamicModules::testSharedObjectPath("tracer_integration_test",
                                                                 GetParam()),
         false);
-    EXPECT_OK(module);
+    ASSERT_OK(module);
     auto config_or = newDynamicModuleTracerConfig("test_tracer", "", "test_ns",
                                                   std::move(module.value()), *store_.rootScope());
-    EXPECT_OK(config_or);
+    ASSERT_OK(config_or);
     config_ = config_or.value();
     driver_ = std::make_shared<DynamicModuleDriver>(config_);
   }
@@ -467,6 +467,26 @@ TEST_P(DriverWithSdkTest, StartSpanRecordsUntraced) {
   EXPECT_EQ(span->getBaggage("traced"), "false");
 }
 
+TEST_P(DriverWithSdkTest, StartSpanRecordsTraced) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  ASSERT_NE(span, nullptr);
+  EXPECT_EQ(span->getBaggage("traced"), "true");
+}
+
+TEST_P(DriverWithSdkTest, StartSpanRecordsOperationName) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span = driver_->startSpan(tracing_config_, trace_context, stream_info_, "operation_abc123",
+                                 decision);
+  ASSERT_NE(span, nullptr);
+  EXPECT_EQ(span->getBaggage("operation_name"), "operation_abc123");
+}
+
 TEST_P(DriverWithSdkTest, StartSpanRecordsIncomingHeader) {
   Tracing::TestTraceContextImpl trace_context{{"x-test-header", "test-value"}};
   Tracing::Decision decision{Tracing::Reason::Sampling, true};
@@ -545,8 +565,9 @@ TEST_P(DriverWithSdkTest, SpanLogRecordsTimestampAndEvent) {
   auto span =
       driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
   ASSERT_NE(span, nullptr);
-  span->log(SystemTime{}, "test_event");
-  EXPECT_EQ(span->getBaggage("timestamp_ns"), "0");
+
+  span->log(SystemTime(std::chrono::seconds(5)), "test_event");
+  EXPECT_EQ(span->getBaggage("timestamp_ns"), "5000000000");
   EXPECT_EQ(span->getBaggage("event"), "test_event");
 }
 
@@ -572,6 +593,11 @@ TEST_P(DriverWithSdkTest, SpanBaggageRoundTrips) {
   span->setBaggage("key", "value");
   EXPECT_EQ(span->getBaggage("key"), "value");
   EXPECT_TRUE(span->getBaggage("unset_key").empty());
+
+  // Ensures setBaggage wasn't misrouted to the tag hook, since the fixture writes both to one map.
+  auto counter = TestUtility::findCounter(store_, "test_ns.tags_set");
+  ASSERT_NE(counter, nullptr);
+  EXPECT_EQ(counter->value(), 0);
 }
 
 TEST_P(DriverWithSdkTest, SpanGetTraceIdAndSpanIdAreUniquePerSpan) {
@@ -602,6 +628,20 @@ TEST_P(DriverWithSdkTest, SpawnChildSharesTraceIdAndGetsNewSpanId) {
   EXPECT_NE(child->getSpanId(), span->getSpanId());
 }
 
+TEST_P(DriverWithSdkTest, SpawnChildRecordsNameAndStartTime) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  auto child =
+      span->spawnChild(tracing_config_, "child_operation", SystemTime(std::chrono::seconds(5)));
+
+  ASSERT_NE(child, nullptr);
+  EXPECT_EQ(child->getBaggage("name"), "child_operation");
+  EXPECT_EQ(child->getBaggage("start_time_ns"), "5000000000");
+}
+
 TEST_P(DriverWithSdkTest, SpanSetSampledRecordsSampled) {
   Tracing::TestTraceContextImpl trace_context{};
   Tracing::Decision decision{Tracing::Reason::Sampling, true};
@@ -611,6 +651,8 @@ TEST_P(DriverWithSdkTest, SpanSetSampledRecordsSampled) {
   ASSERT_NE(span, nullptr);
   span->setSampled(false);
   EXPECT_EQ(span->getBaggage("sampled"), "false");
+  span->setSampled(true);
+  EXPECT_EQ(span->getBaggage("sampled"), "true");
 }
 
 TEST_P(DriverWithSdkTest, SpanUseLocalDecisionIsFalse) {

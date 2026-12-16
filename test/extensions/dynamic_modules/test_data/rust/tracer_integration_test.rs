@@ -161,7 +161,7 @@ impl TracerSpan for TracerSpanImpl {
     }
   }
 
-  fn spawn_child(&mut self, name: &str, _start_time_ns: i64) -> Option<Box<dyn TracerSpan>> {
+  fn spawn_child(&mut self, name: &str, start_time_ns: i64) -> Option<Box<dyn TracerSpan>> {
     if name == "null_span" {
       return None;
     }
@@ -171,11 +171,12 @@ impl TracerSpan for TracerSpanImpl {
       .increment_counter(self.metrics.children_spawned, 1);
 
     let id = self.metrics.next_id.fetch_add(1, Ordering::Relaxed);
-    Some(Box::new(TracerSpanImpl::new(
-      self.metrics.clone(),
-      self.trace_id.clone(),
-      id,
-    )))
+    let mut child = TracerSpanImpl::new(self.metrics.clone(), self.trace_id.clone(), id);
+    child.baggage.insert("name".to_string(), name.to_string());
+    child
+      .baggage
+      .insert("start_time_ns".to_string(), start_time_ns.to_string());
+    Some(Box::new(child))
   }
 
   fn set_sampled(&mut self, sampled: bool) {
