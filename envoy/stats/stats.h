@@ -119,10 +119,24 @@ public:
   virtual void markAsNoTagExtraction() PURE;
 
   /**
+   * Indicates whether an evictable scope has held this metric. Once eviction or the deletion of
+   * that scope drops the scope's reference, code outside the scopes may hold the last one and
+   * release it on any thread, so stores defer the deletion of such a metric to the main thread.
+   */
+  virtual bool evictable() const PURE;
+
+  /**
+   * Records that an evictable scope holds this metric. Called by stores when they add the metric
+   * to an evictable scope.
+   */
+  virtual void markEvictable() PURE;
+
+  /**
    * Flags:
    * Used: used by all stats types to figure out whether they have been used.
    * Logic...: used by gauges to cache how they should be combined with a parent's value.
    * NoTagExtraction: the metric's tags were supplied at creation rather than tag-extracted.
+   * Evictable: an evictable scope has held the metric.
    */
   struct Flags {
     static constexpr uint8_t Used = 0x01;
@@ -130,6 +144,7 @@ public:
     static constexpr uint8_t NeverImport = 0x04;
     static constexpr uint8_t Hidden = 0x08;
     static constexpr uint8_t NoTagExtraction = 0x10;
+    static constexpr uint8_t Evictable = 0x20;
   };
   virtual SymbolTable& symbolTable() PURE;
   virtual const SymbolTable& constSymbolTable() const PURE;

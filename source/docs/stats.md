@@ -48,6 +48,10 @@ This implementation is complicated so here is a rough overview of the threading 
    scope are released by the completion callback of its cache flush, which runs on the main thread
    once every thread has flushed its cache. Debug builds assert this in the stat destructors.
    Stores that never initialize threading, such as `IsolatedStoreImpl`, are exempt.
+ * Code outside the scopes can hold stat references too. If such code holds the last reference to
+   a stat that an evictable scope has held, and releases it on another thread, the allocator queues
+   the stat for deletion on the main thread. Other code that holds stat references beyond the life
+   of their scopes, such as a retained stats sink snapshot, must release them on the main thread.
  * Scopes use a unique incrementing ID for the cache key. This ensures that if a new scope is
    created at the same address as a recently deleted scope, cache references will not accidentally
    reference the old scope which may be about to be cache flushed.

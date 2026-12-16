@@ -3446,6 +3446,28 @@ TEST_F(BootstrapAbiImplTest, MainThreadCallbacksOffMainThreadFailClosed) {
              envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_remove(
                  nullptr, {"chain", 5}));
        }},
+      {"envoy_dynamic_module_callback_bootstrap_extension_iterate_counters",
+       [] {
+         envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+             nullptr,
+             [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+                void*) -> envoy_dynamic_module_type_stats_iteration_action {
+               ADD_FAILURE() << "iterated off the main thread";
+               return envoy_dynamic_module_type_stats_iteration_action_Stop;
+             },
+             nullptr);
+       }},
+      {"envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges",
+       [] {
+         envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+             nullptr,
+             [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+                void*) -> envoy_dynamic_module_type_stats_iteration_action {
+               ADD_FAILURE() << "iterated off the main thread";
+               return envoy_dynamic_module_type_stats_iteration_action_Stop;
+             },
+             nullptr);
+       }},
   };
   for (const auto& [callback_name, call] : calls) {
     EXPECT_ENVOY_BUG(

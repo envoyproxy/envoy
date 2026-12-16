@@ -227,6 +227,8 @@ public:
   uint64_t value() const override { return counter_->value(); }
   bool noTagExtraction() const override { return counter_->noTagExtraction(); }
   void markAsNoTagExtraction() override { counter_->markAsNoTagExtraction(); }
+  bool evictable() const override { return counter_->evictable(); }
+  void markEvictable() override { counter_->markEvictable(); }
   void incRefCount() override { counter_->incRefCount(); }
   bool decRefCount() override { return counter_->decRefCount(); }
   uint32_t use_count() const override { return counter_->use_count(); }

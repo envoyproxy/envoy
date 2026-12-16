@@ -124,6 +124,8 @@ public:
   bool used() const override;
   void markUnused() override;
   bool hidden() const override;
+  bool evictable() const override { return evictable_; }
+  void markEvictable() override { evictable_ = true; }
 
   // RefcountInterface
   void incRefCount() override;
@@ -151,6 +153,7 @@ private:
   std::list<TlsHistogramSharedPtr> tls_histograms_ ABSL_GUARDED_BY(merge_lock_);
   bool merged_{false};
   std::atomic<bool> shutting_down_{false};
+  std::atomic<bool> evictable_{false};
   std::atomic<uint32_t> ref_count_{0};
   const uint64_t id_; // Index into TlsCache::histogram_cache_.
 };

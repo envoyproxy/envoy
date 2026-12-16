@@ -229,6 +229,8 @@ public:
   bool hidden() const override { return inner_->hidden(); }
   bool noTagExtraction() const override { return inner_->noTagExtraction(); }
   void markAsNoTagExtraction() override { inner_->markAsNoTagExtraction(); }
+  bool evictable() const override { return inner_->evictable(); }
+  void markEvictable() override { inner_->markEvictable(); }
   SymbolTable& symbolTable() override { return inner_->symbolTable(); }
   const SymbolTable& constSymbolTable() const override { return inner_->constSymbolTable(); }
 

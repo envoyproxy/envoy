@@ -85,6 +85,8 @@ public:
   }
   bool noTagExtraction() const override { return no_tag_extraction_; }
   void markAsNoTagExtraction() override { no_tag_extraction_ = true; }
+  bool evictable() const override { return evictable_; }
+  void markEvictable() override { evictable_ = true; }
 
   TestUtil::TestSymbolTable symbol_table_; // Must outlive name_.
   MetricName name_;
@@ -123,6 +125,7 @@ private:
   StatNamePool tag_pool_;
   std::unique_ptr<StatNameManagedStorage> tag_extracted_stat_name_;
   bool no_tag_extraction_{false};
+  bool evictable_{false};
 };
 
 template <class BaseClass> class MockStatWithRefcount : public MockMetric<BaseClass> {

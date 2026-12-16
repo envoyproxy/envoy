@@ -3,11 +3,13 @@
 #include <atomic>
 #include <vector>
 
+#include "envoy/event/dispatcher.h"
 #include "envoy/stats/sink.h"
 #include "envoy/stats/stats.h"
 
 #include "source/common/common/thread.h"
 #include "source/common/common/thread_synchronizer.h"
+#include "source/common/stats/deferred_metric_deleter.h"
 #include "source/common/stats/metric_impl.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -117,6 +119,37 @@ public:
   void markGaugeForDeletion(const GaugeSharedPtr& gauge);
   void markTextReadoutForDeletion(const TextReadoutSharedPtr& text_readout);
 
+  /**
+   * Starts deferring the deletion of evictable stats released off the main thread to
+   * `main_thread_dispatcher`; see `deferEvictableDeletion()`. `ThreadLocalStoreImpl` calls this on
+   * the main thread when it initializes stats threading.
+   */
+  void initializeThreading(Event::Dispatcher& main_thread_dispatcher);
+
+  /**
+   * Stops deferring deletions and deletes the stats still waiting for the main thread. Must be
+   * called on the main thread, before the dispatcher passed to `initializeThreading()` is
+   * destroyed. Stats released afterwards are deleted by the releasing thread.
+   */
+  void shutdownThreading();
+
+  /**
+   * Called with an evictable stat whose last reference was just released. Once eviction, or the
+   * deletion of its evictable scope, drops the scope's reference, code outside the scopes can hold
+   * the last reference and release it on any thread. Off the main thread, while deferral is
+   * active, this queues the stat for deletion on the main thread. The stat may be deleted before
+   * this returns, so the caller must not touch it once this returns true.
+   * @param metric the stat to delete, which may wrap the stat whose reference was released.
+   * @return true if `metric` will be deleted on the main thread, or false if the caller must
+   *         delete it.
+   */
+  bool deferEvictableDeletion(Metric& metric);
+
+  /**
+   * @return whether stats are waiting to be deleted on the main thread, exposed for testing.
+   */
+  bool hasDeferredDeletionsForTest() const { return !deferred_deleter_.empty(); }
+
 #ifndef NDEBUG
   /**
    * While enabled, debug builds assert that stats from this allocator are destroyed on the main
@@ -181,6 +214,11 @@ private:
   std::vector<CounterSharedPtr> deleted_counters_ ABSL_GUARDED_BY(mutex_);
   std::vector<GaugeSharedPtr> deleted_gauges_ ABSL_GUARDED_BY(mutex_);
   std::vector<TextReadoutSharedPtr> deleted_text_readouts_ ABSL_GUARDED_BY(mutex_);
+
+  // Deletes on the main thread the evictable stats released off it; see deferEvictableDeletion().
+  // Declared last so that its destructor deletes any stats still queued before the other members
+  // are destroyed.
+  DeferredMetricDeleter deferred_deleter_;
 };
 
 } // namespace Stats

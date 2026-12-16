@@ -280,10 +280,13 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
   main_thread_dispatcher_ = &main_thread_dispatcher;
   // From here until `shutdownThreading()`, stats must be destroyed on the main thread. Releasing a
   // scope or evicting stats clears the TLS caches on the workers, and then releases the stats from
-  // a completion callback on the main thread.
+  // a completion callback on the main thread. Code outside the scopes may still hold an evicted
+  // stat and release it on another thread; the allocator then defers its deletion to the main
+  // thread.
 #ifndef NDEBUG
   alloc_.setRequireMainThreadDeletion(true);
 #endif
+  alloc_.initializeThreading(main_thread_dispatcher);
   tls_cache_ = ThreadLocal::TypedSlot<TlsCache>::makeUnique(tls);
   tls_cache_->set(
       [](Event::Dispatcher&) -> std::shared_ptr<TlsCache> { return std::make_shared<TlsCache>(); });
@@ -324,6 +327,10 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     scopes_to_cleanup_.clear();
     central_cache_entries_to_cleanup_.clear();
   }
+
+  // Delete the evictable stats that other threads released and that are still waiting for the main
+  // thread. Stats released from now on are deleted by the releasing thread.
+  alloc_.shutdownThreading();
 }
 
 void ThreadLocalStoreImpl::mergeHistograms(PostMergeCb merge_complete_cb) {
@@ -716,6 +723,11 @@ StatType& ThreadLocalStoreImpl::ScopeImpl::safeMakeStat(
       // decide which stats need their tags transmitted to the child explicitly.
       stat->markAsNoTagExtraction();
     }
+    if (evictable_) {
+      // Eviction can leave code outside the scopes holding the last reference; see
+      // Allocator::deferEvictableDeletion().
+      stat->markEvictable();
+    }
     central_ref = &central_cache_map[stat->statName()];
     *central_ref = stat;
   }
@@ -1013,6 +1025,9 @@ Histogram& ThreadLocalStoreImpl::ScopeImpl::getOrCreateHistogramBase(
       }
     }
 
+    if (evictable_) {
+      stat->markEvictable();
+    }
     central_ref = &central_cache->histograms_[stat->statName()];
     *central_ref = stat;
   }
@@ -1236,17 +1251,22 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
   // same name'd stat after we decrement it, and we'll wind up with a
   // dtor/update race. To avoid this we must hold the lock until the stat is
   // removed from the map.
-  Thread::LockGuard lock(hist_mutex_);
-  ASSERT(ref_count >= 1);
-  if (--ref_count == 0) {
-    if (!shutting_down_) {
-      const size_t count = histogram_set_.erase(hist.statName());
-      ASSERT(shutting_down_ || count == 1);
-      sinked_histograms_.erase(&hist);
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    ASSERT(ref_count >= 1);
+    if (--ref_count != 0) {
+      return false;
     }
-    return true;
+    if (shutting_down_) {
+      return true;
+    }
+    const size_t count = histogram_set_.erase(hist.statName());
+    ASSERT(count == 1);
+    sinked_histograms_.erase(&hist);
   }
-  return false;
+  // As in StatsSharedImpl::decRefCount(), the main thread may delete `hist` before
+  // deferEvictableDeletion() returns.
+  return !(hist.evictable() && alloc_.deferEvictableDeletion(hist));
 }
 
 SymbolTable& ParentHistogramImpl::symbolTable() { return thread_local_store_.symbolTable(); }
