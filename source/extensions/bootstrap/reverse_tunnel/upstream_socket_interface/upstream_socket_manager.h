@@ -373,9 +373,9 @@ private:
   // this to us.
   absl::flat_hash_map<int, MonotonicTime> fd_to_start_time_map_;
 
-  // Consecutive ping misses per file descriptor. A read that is not RPING leaves an outstanding
-  // ping's response timer armed, so its timeout can add a second miss. Any such read in the run
-  // names the close reason.
+  // Consecutive ping misses per file descriptor. A read with unexpected bytes and no whole RPING
+  // before them leaves an outstanding ping's response timer armed, so its timeout can add a second
+  // miss. Any read with unexpected bytes in the run names the close reason.
   struct PingMisses {
     uint32_t count{0};
     bool unexpected_data{false};

@@ -92,12 +92,13 @@ message ReverseConnectionClusterConfig {
   // isolation, any initiator can claim it. The cluster sets no idle timeout on an onboarded
   // connection, so one holds its connection slots until its initiator closes it, its keepalive
   // times out, an upstream network filter closes it or a drain closes it. Onboarded connections can
-  // so hold every default-priority cluster ``max_connections`` slot, and a request to a node with
-  // no onboarded connection then overflows, which any initiator can cause under the same
-  // validation gap. A request that names a
-  // cluster rather than a node picks a node with a parked tunnel on the request's worker first, so
-  // it reaches a node whose tunnels there are all onboarded only when no node of that cluster has
-  // one parked on that worker.
+  // hold every default-priority cluster ``max_connections`` slot, and a node with no connection
+  // then gets just the one connection a pool opens past the breaker, which ``upstream_cx_overflow``
+  // counts, while its further requests queue against ``max_pending_requests``. Without that
+  // validation, any initiator can cause this. A request that names a cluster rather than a node
+  // picks a node with a parked tunnel on the request's worker first, so it reaches a node whose
+  // tunnels there are all onboarded only when no node of that cluster has one parked on that
+  // worker.
   //
   // An update or removal of the cluster drains its pools, which closes the idle onboarded
   // connections, so their initiators redial. A tunnel stays parked until its worker holds the

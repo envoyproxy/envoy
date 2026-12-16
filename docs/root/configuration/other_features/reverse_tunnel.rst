@@ -298,7 +298,7 @@ shutdown. An initiator that restarts or drains closes its idle tunnels, so ``idl
   idle_read_error, Counter, Idle tunnels closed on a read error.
   idle_ping_write_failure, Counter, Idle tunnels closed because an ``RPING`` write failed.
   idle_ping_timeout, Counter, Idle tunnels closed because ``RPING`` probes went unanswered.
-  idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a five-byte read that was not ``RPING``.
+  idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a read holding bytes that are not ``RPING``.
 
 .. _config_reverse_tunnel_idle_socket_stats:
 

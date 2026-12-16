@@ -3023,8 +3023,9 @@ TEST_F(ReverseConnectionOnboardingTest, WorkerWithoutTheHostRefusesThoughTheMain
   const Upstream::HostSharedPtr host = hostInMap("node-a");
   ASSERT_NE(host, nullptr);
   EXPECT_THAT(priorityHosts(), ElementsAre(host));
-  // A worker's set has no host set before its cluster's first update, and host set 0 after it,
-  // without this host.
+  // A set with no host set, as a thread-local cluster other than a worker's ClusterEntry can have,
+  // and a set whose host set 0 lacks the host, as a worker's has until the main thread's update
+  // reaches it.
   Upstream::PrioritySetImpl stale_worker_set;
   worker_priority_set_ = &stale_worker_set;
   RevConCluster::LoadBalancer lb(cluster_);
