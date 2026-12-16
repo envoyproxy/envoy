@@ -669,8 +669,8 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeDropsAnOnboardedSocket
         Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
     socket->connection_info_provider_->setRemoteAddress(
         Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
-    socket_manager->addConnectionSocket("n1", cluster, std::move(socket),
-                                        std::chrono::seconds(30), false /* rebalanced */);
+    socket_manager->addConnectionSocket("n1", cluster, std::move(socket), std::chrono::seconds(30),
+                                        false /* rebalanced */);
   };
   const auto idle_gauge = [this](const std::string& cluster) {
     return TestUtility::findGauge(
@@ -703,6 +703,66 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeDropsAnOnboardedSocket
   EXPECT_EQ(idle_gauge("c1")->value(), 1);
   socket_manager->markSocketDead(401);
   EXPECT_EQ(idle_gauge("c1")->value(), 0);
+}
+
+// Under tenant isolation onboarding takes the socket of the tenant-scoped node it names, and the
+// cluster's one idle gauge drops by that socket alone.
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeDropsAnOnboardedTenantSocket) {
+  thread_local_.setDispatcher(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
+  setupThreadLocalSlot();
+  auto* socket_manager = extension_->getLocalRegistry()->socketManager();
+  socket_manager->setTenantIsolationEnabled(true);
+  const auto add_socket = [socket_manager](int fd, const std::string& tenant) {
+    auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
+    EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*io_handle));
+    socket->io_handle_ = std::move(io_handle);
+    socket->connection_info_provider_->setLocalAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
+    socket->connection_info_provider_->setRemoteAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
+    socket_manager->addConnectionSocket("n1", "c1", std::move(socket), std::chrono::seconds(30),
+                                        false /* rebalanced */, tenant);
+  };
+  const auto idle = [this]() {
+    return TestUtility::findGauge(stats_store_,
+                                  "test_scope.reverse_connections.worker_0.idle.cluster.c1")
+        ->value();
+  };
+
+  struct TakingOnboarding : public TunnelOnboarding {
+    explicit TakingOnboarding(UpstreamSocketManager& manager) : manager_(manager) {}
+    TunnelOnboardingResult onboardTunnel(const std::string& node_id) override {
+      node_id_ = node_id;
+      taken_ = manager_.takeOnboardingSocket(node_id);
+      return TunnelOnboardingResult::Onboarded;
+    }
+    UpstreamSocketManager& manager_;
+    std::string node_id_;
+    Network::ConnectionSocketPtr taken_;
+  };
+
+  add_socket(411, "t1");
+  add_socket(412, "t2");
+  ASSERT_EQ(idle(), 2);
+
+  TakingOnboarding onboarding(*socket_manager);
+  ASSERT_EQ(socket_manager->onboardSocket(412, onboarding), TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(onboarding.node_id_, ReverseConnectionUtility::buildTenantScopedIdentifier("t2", "n1"));
+  ASSERT_NE(onboarding.taken_, nullptr);
+  EXPECT_EQ(onboarding.taken_->ioHandle().fdDoNotUse(), 412);
+  EXPECT_EQ(idle(), 1);
+
+  // The onboarded socket closing leaves the other tenant's idle socket counted.
+  socket_manager->markSocketDead(412);
+  EXPECT_EQ(idle(), 1);
+  socket_manager->markSocketDead(411);
+  EXPECT_EQ(idle(), 0);
 }
 
 // A skip_detailed_stats socket never touches the per-cluster idle gauge, so ephemeral nodes do

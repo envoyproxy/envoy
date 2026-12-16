@@ -257,6 +257,8 @@ RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_
       cluster_manager_.getThreadLocalCluster(info()->name());
   // A cluster that replaced this one under the same name has its own hosts, pools and bounds.
   if (thread_local_cluster == nullptr || thread_local_cluster->info() != info()) {
+    ENVOY_LOG(debug, "reverse_connection: cluster {} is not this worker's; not onboarding node {}.",
+              info()->name(), node_id);
     return TunnelOnboardingResult::PoolUnavailable;
   }
   constexpr Upstream::ResourcePriority priority = Upstream::ResourcePriority::Default;
@@ -264,6 +266,10 @@ RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_
   // The factory refuses max_connection_pools at load, but a runtime override can set one, and the
   // limit evicts the pool this call fills.
   if (resources.connectionPools().max() != std::numeric_limits<uint64_t>::max()) {
+    ENVOY_LOG(debug,
+              "reverse_connection: cluster {} has a runtime max_connection_pools; not onboarding "
+              "node {}.",
+              info()->name(), node_id);
     return TunnelOnboardingResult::PoolUnavailable;
   }
 
@@ -334,6 +340,8 @@ RevConCluster::openIdleConnection(Upstream::ThreadLocalCluster& thread_local_clu
   // socket options uses.
   auto pool = thread_local_cluster.httpConnPool(host, priority, std::nullopt, nullptr);
   if (!pool.has_value()) {
+    ENVOY_LOG(debug, "reverse_connection: no pool for host {}; not onboarding it.",
+              host->hostname());
     return TunnelOnboardingResult::PoolUnavailable;
   }
   const Http::ConnectionPool::OpenIdleConnectionResult opened = pool->openIdleConnection();
@@ -354,6 +362,8 @@ RevConCluster::openIdleConnection(Upstream::ThreadLocalCluster& thread_local_clu
     return TunnelOnboardingResult::ConnectFailed;
   case Http::ConnectionPool::OpenIdleConnectionResult::NotSupported:
   case Http::ConnectionPool::OpenIdleConnectionResult::Draining:
+    ENVOY_LOG(debug, "reverse_connection: the pool of host {} is draining or not HTTP/2.",
+              host->hostname());
     return TunnelOnboardingResult::PoolUnavailable;
   }
   PANIC_DUE_TO_CORRUPT_ENUM;
@@ -693,15 +703,15 @@ absl::Status RevConClusterFactory::validateOnboardingProto(
   }
   // A connection binds its source address before its connect, and binding a connected tunnel
   // fails, so the connection would close at once. A local address selector can return a source
-  // address too. The cluster's bind config overrides the bootstrap's.
+  // address too. The cluster's bind config overrides the bootstrap's. A bind config with extra or
+  // additional source addresses and no source address fails to load anyway, in
+  // createUpstreamLocalAddressSelector(), so the source address covers them.
   const envoy::config::core::v3::BindConfig* bind_config =
       cluster.has_upstream_bind_config()
           ? &cluster.upstream_bind_config()
           : (bootstrap_bind_config.has_value() ? &*bootstrap_bind_config : nullptr);
   if (bind_config != nullptr &&
-      (bind_config->has_source_address() || bind_config->additional_source_addresses_size() > 0 ||
-       bind_config->extra_source_addresses_size() > 0 ||
-       bind_config->has_local_address_selector())) {
+      (bind_config->has_source_address() || bind_config->has_local_address_selector())) {
     return refuseOnboarding(cluster,
                             "must not bind a source address or set a local_address_selector");
   }

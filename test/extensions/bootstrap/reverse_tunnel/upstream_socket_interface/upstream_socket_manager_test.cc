@@ -3420,6 +3420,7 @@ TEST_F(TestUpstreamSocketManager, OnboardingRecordsNoUpgradeTime) {
   EXPECT_EQ(socket_manager_->onboardSocket(931, onboarding), TunnelOnboardingResult::Onboarded);
   EXPECT_NE(taken, nullptr);
   EXPECT_FALSE(verifyFDToStartTimeMap(931));
+  EXPECT_FALSE(verifyFDToPingIntervalMap(931));
 }
 
 // The setup log runs before the socket's read event and send timer exist, so a call from it is

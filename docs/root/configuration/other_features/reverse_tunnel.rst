@@ -319,6 +319,8 @@ takes only its own tenant's. Tunnels accepted by a ``reverse_tunnel`` filter wit
 <envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.skip_detailed_stats>`
 set are not counted, and create no gauge. Otherwise, a worker has no idle gauge for a cluster until a
 node's first tunnel there registers under it, and the idle gauge stays at 0 once its tunnels leave.
+A tunnel onboarded into a reverse connection cluster's pool leaves the gauge too, though requests
+still use it there as a pooled connection.
 
 .. _config_reverse_tunnel_network_filter:
 

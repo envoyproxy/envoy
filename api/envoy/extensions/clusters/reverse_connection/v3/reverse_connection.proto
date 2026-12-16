@@ -87,7 +87,11 @@ message ReverseConnectionClusterConfig {
   // counts a host from its first onboarded connection until the cluster removes the host, and once
   // it counts the default-priority ``max_connections`` hosts it onboards into no host it does not
   // already count, a host a request created included, which holds exactly across workers. That host
-  // budget is one per cluster, shared by every tenant and node.
+  // budget is one per cluster, shared by every tenant and node, so a reverse tunnel listener that
+  // does not validate node identities lets any initiator claim it, and an idle onboarded
+  // connection holds its connection slots until its initiator closes it. A request that names a
+  // cluster rather than a node picks a node with a parked tunnel first, so it reaches a node whose
+  // tunnels are all onboarded only when no node of that cluster has one parked.
   //
   // An update or removal of the cluster drains its pools, which closes the idle onboarded
   // connections, so their initiators redial. A pool opened for a new node's host before the worker
