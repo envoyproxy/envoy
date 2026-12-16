@@ -563,7 +563,7 @@ private:
 
   // Rebuilds every priority once an EDF schedule built during a slow start window outlives the
   // window, since no host update may follow it. The rebuild runs only while
-  // envoy.reloadable_features.edf_lb_refresh_after_slow_start is on when the window ends.
+  // envoy.reloadable_features.edf_lb_refresh_after_slow_start is on.
   void refreshIfSlowStartEnded();
 
   // Scheduler for each valid HostsSource.
@@ -571,7 +571,8 @@ private:
   Common::CallbackHandlePtr priority_update_cb_;
   Common::CallbackHandlePtr member_update_cb_;
   absl::flat_hash_set<uint32_t> dirty_priorities_;
-  // True while an EDF schedule built during a slow start window waits for the window to end.
+  // Set when an EDF schedule is built during a slow start window, and cleared by the rebuild after
+  // the window ends. A host update after the window leaves it set, so that rebuild runs anyway.
   bool built_in_slow_start_{false};
 
 protected:

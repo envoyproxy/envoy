@@ -1828,8 +1828,9 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRestoresUnweightedPick) {
   EXPECT_EQ(first, lb_->chooseHost(nullptr).host);
 }
 
-// With the guard off, neither a peek nor a pick after the window rebuilds the schedulers, so round
-// robin keeps the schedule it built during the window until the next host update.
+// With the guard off, neither a peek nor a pick after the window rebuilds the schedulers or drops
+// the peeks, so round robin keeps the schedule it built during the window until the next host
+// update.
 TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
@@ -1842,9 +1843,11 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) 
   const auto& edf_lb = static_cast<EdfLoadBalancerBase&>(*lb_);
   const size_t schedulers = EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb);
   EXPECT_LT(0, schedulers);
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
 
   simTime().advanceTimeWait(std::chrono::seconds(61));
-  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_EQ(nullptr, lb_->peekAnotherHost(nullptr));
   EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
   EXPECT_NE(nullptr, lb_->chooseHost(nullptr).host);
   EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));

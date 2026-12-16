@@ -1120,15 +1120,15 @@ bool EdfLoadBalancerBase::noHostsAreInSlowStart() const {
 }
 
 void EdfLoadBalancerBase::refreshIfSlowStartEnded() {
-  if (!built_in_slow_start_ || !noHostsAreInSlowStart()) {
+  // The guard is read before the clock, so while it is off this check reads no clock, and turning
+  // it on reaches a balancer whose window has already ended.
+  if (!built_in_slow_start_ ||
+      !ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start") ||
+      !noHostsAreInSlowStart()) {
     return;
   }
-  // The window ends for every priority at once. The guard is read once when it ends, so a later
-  // pick reads neither the guard nor the clock, and a flip reaches the end of the next window.
+  // The window ends for every priority at once, so one rebuild covers them all.
   built_in_slow_start_ = false;
-  if (!ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start")) {
-    return;
-  }
   ENVOY_LOG(debug, "slow start window ended, rebuilding the load balancer");
   for (uint32_t priority = 0; priority < priority_set_.hostSetsPerPriority().size(); ++priority) {
     refresh(priority);
