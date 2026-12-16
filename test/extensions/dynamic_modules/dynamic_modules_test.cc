@@ -1,9 +1,11 @@
+#include <cstdint>
 #include <fstream>
 #include <limits>
 #include <optional>
 #include <vector>
 
 #include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.h"
+#include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.validate.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/hex.h"
@@ -29,6 +31,10 @@
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+
+// The limit that program_memory_limit_static enforces. Its archive prefixes only the event hooks,
+// so the test reads it through the unprefixed symbol.
+extern "C" uint64_t program_memory_limit_get_limit(void);
 
 namespace Envoy {
 namespace Extensions {
@@ -508,6 +514,31 @@ TEST(LoadedModuleRegistry, AppliesTheStrictestRequestOfLiveHolders) {
   registerLoadedModule(handle, "", "fake_limited", nullptr);
   EXPECT_EQ(0U, findLoadedModule("fake_limited").value().memory_limit_bytes);
   unregisterLoadedModule(handle, "");
+}
+
+// Two holders can request the same limit, such as a configuration and the identical one that
+// replaces it, and releasing one of them keeps the limit of the other.
+TEST(LoadedModuleRegistry, EqualRequestsAreReleasedOneAtATime) {
+  static const int fake_object = 0;
+  const void* handle = &fake_object;
+  FakeMemoryLimitHook& hook = fake_memory_limit_hook;
+  hook = FakeMemoryLimitHook{};
+  constexpr uint64_t MiB = uint64_t{1} << 20;
+  registerLoadedModule(handle, "", "fake_equal_limits", nullptr);
+  registerLoadedModule(handle, "", "fake_equal_limits", nullptr);
+  EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 1 * MiB));
+  EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 1 * MiB));
+
+  releaseLoadedModuleMemoryLimit(handle, "", 1 * MiB);
+  EXPECT_EQ(1 * MiB, findLoadedModule("fake_equal_limits").value().memory_limit_bytes);
+  EXPECT_THAT(hook.calls, testing::ElementsAre(1 * MiB));
+  releaseLoadedModuleMemoryLimit(handle, "", 1 * MiB);
+  EXPECT_EQ(0U, findLoadedModule("fake_equal_limits").value().memory_limit_bytes);
+  EXPECT_THAT(hook.calls, testing::ElementsAre(1 * MiB, uint64_t{0}));
+
+  unregisterLoadedModule(handle, "");
+  unregisterLoadedModule(handle, "");
+  EXPECT_FALSE(findLoadedModule("fake_equal_limits").has_value());
 }
 
 // The holders that request memory limits can release them on any thread, which raises and removes
@@ -1336,6 +1367,22 @@ TEST_F(NewDynamicModuleByConfigTest, ResidentModuleLosesTheMemoryLimitWithItsLas
 
 // A configuration that skipped validation cannot request a limit of 0, which removes a limit, or a
 // limit above the bound of the field.
+// The API rejects a limit outside the range that the loader accepts, so the loader's own check
+// below only guards a configuration that skipped validation.
+TEST(DynamicModuleConfigValidation, MemoryLimitBytesMustBeBetweenOneAndTheMaximum) {
+  ProtoDynamicModuleConfig config;
+  config.set_name("limited");
+  TestUtility::validate(config);
+  config.mutable_memory_limit_bytes()->set_value(1);
+  TestUtility::validate(config);
+  config.mutable_memory_limit_bytes()->set_value(MaxMemoryLimitBytes);
+  TestUtility::validate(config);
+  config.mutable_memory_limit_bytes()->set_value(0);
+  EXPECT_THROW(TestUtility::validate(config), ProtoValidationException);
+  config.mutable_memory_limit_bytes()->set_value(MaxMemoryLimitBytes + 1);
+  EXPECT_THROW(TestUtility::validate(config), ProtoValidationException);
+}
+
 TEST_F(NewDynamicModuleByConfigTest, OutOfRangeMemoryLimitFailsTheLoad) {
   const std::string path = testSharedObjectPath("program_memory_limit", "c");
   ProtoDynamicModuleConfig config = memoryLimitConfig(path, "limited", 0);
@@ -1394,6 +1441,7 @@ TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {
   config.mutable_memory_limit_bytes()->set_value(1 << 20);
   auto result = newDynamicModuleByConfig(config, "test_module", context_);
   ASSERT_OK(result);
+  EXPECT_EQ(1U << 20, program_memory_limit_get_limit());
 
   config.mutable_memory_limit_bytes()->set_value(1024);
   EXPECT_THAT(newDynamicModuleByConfig(config, "test_module", context_),
@@ -1411,6 +1459,7 @@ TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {
   loaded = findLoadedModule("program_memory_limit_static");
   ASSERT_TRUE(loaded.has_value());
   EXPECT_EQ(0U, loaded->memory_limit_bytes);
+  EXPECT_EQ(0U, program_memory_limit_get_limit());
 }
 
 TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitAppliesMemoryLimit) {

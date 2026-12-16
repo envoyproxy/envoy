@@ -26,19 +26,14 @@ struct RegisteredModule {
   // The refusals that the module reported when they were last counted, or nullopt until the module
   // first reports, whose count then becomes the baseline.
   std::optional<uint64_t> counted_refused_allocations;
-  // The memory limit hook of the module, set with the first request.
+  // The memory limit hook of the module, which every request sets and only the release of a
+  // request calls.
   OnProgramSetMemoryLimitType on_program_set_memory_limit{};
   // The memory limits that the live holders of the object request.
   std::multiset<uint64_t> requested_memory_limits{};
   // The memory limit that Envoy applied to the module, or 0 if it applied none. It is never looser
   // than the strictest request.
   uint64_t applied_memory_limit_bytes{};
-};
-
-// A memory limit that a module refused to remove when its last holder released it.
-struct RetainedMemoryLimit {
-  uint64_t limit_bytes;
-  OnProgramSetMemoryLimitType on_program_set_memory_limit;
 };
 
 using ModuleKey = std::pair<const void*, std::string>;
@@ -50,9 +45,10 @@ struct ModuleRegistry {
   absl::flat_hash_map<ModuleKey, RegisteredModule> modules ABSL_GUARDED_BY(mutex);
   // The refusals of the objects released since the last report, by name.
   absl::flat_hash_map<std::string, uint64_t> released_refused_allocations ABSL_GUARDED_BY(mutex);
-  // The limits that objects which are not in modules may still enforce, since they can stay
-  // loaded, until the next registration of the object or forgetRetainedMemoryLimit().
-  absl::flat_hash_map<ModuleKey, RetainedMemoryLimit> retained_memory_limits ABSL_GUARDED_BY(mutex);
+  // The limits that objects which are not in modules may still enforce, since they refused to
+  // remove them and can stay loaded, until the next registration of the object or
+  // forgetRetainedMemoryLimit().
+  absl::flat_hash_map<ModuleKey, uint64_t> retained_memory_limits ABSL_GUARDED_BY(mutex);
 };
 
 ModuleRegistry& moduleRegistry() { MUTABLE_CONSTRUCT_ON_FIRST_USE(ModuleRegistry); }
@@ -98,8 +94,7 @@ void registerLoadedModule(const void* handle, absl::string_view static_module_na
     // It also keeps a limit that it refused to remove.
     if (auto retained = registry.retained_memory_limits.find(key);
         retained != registry.retained_memory_limits.end()) {
-      it->second.applied_memory_limit_bytes = retained->second.limit_bytes;
-      it->second.on_program_set_memory_limit = retained->second.on_program_set_memory_limit;
+      it->second.applied_memory_limit_bytes = retained->second;
       registry.retained_memory_limits.erase(retained);
     }
   }
@@ -124,9 +119,7 @@ void unregisterLoadedModule(const void* handle, absl::string_view static_module_
     }
   }
   if (module.applied_memory_limit_bytes != 0) {
-    registry.retained_memory_limits.insert_or_assign(
-        it->first,
-        RetainedMemoryLimit{module.applied_memory_limit_bytes, module.on_program_set_memory_limit});
+    registry.retained_memory_limits.insert_or_assign(it->first, module.applied_memory_limit_bytes);
   }
   registry.modules.erase(it);
 }

@@ -77,6 +77,7 @@ envoy_extension_cc_dyn_module_test(
         "tsan": {"link": "linux_x64_small"},
     },
     deps = [
+        "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/filters/http/dynamic_modules:abi_impl",
         "//source/extensions/filters/http/dynamic_modules:factory_registration",
         "//source/extensions/resource_monitors/dynamic_modules:config",

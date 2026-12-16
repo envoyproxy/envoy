@@ -765,7 +765,7 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
  * Optional. Returns false when the module does not track its memory. Envoy calls it only after
  * envoy_dynamic_module_on_program_init succeeded, from any thread. Envoy calls it while it holds a
  * process-wide lock that loading and unloading any module waits on, so it must return promptly and
- * must not call back into Envoy.
+ * must not call back into Envoy, except to log.
  *
  * @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
  * until this function returns.
@@ -795,12 +795,12 @@ bool envoy_dynamic_module_on_program_get_memory_usage(
  * thread that loads or releases a configuration of the module, which can be any thread, while
  * other threads of the module may allocate and free memory. Envoy calls it while it holds a
  * process-wide lock that loading and unloading any module waits on, so it must return promptly and
- * must not call back into Envoy. A load whose configuration requests a stricter limit fails when
- * the module does not export this function or this function returns false.
+ * must not call back into Envoy, except to log. A load whose configuration requests a stricter
+ * limit fails when the module does not export this function or this function returns false.
  *
- * @param limit_bytes is the memory limit in bytes, or 0 to remove the limit that Envoy set. Under a
- * limit, the module refuses any allocation that would make the bytes it counts against the limit
- * exceed it.
+ * @param limit_bytes is the memory limit in bytes, at most 2^62, or 0 to remove the limit that
+ * Envoy set. Under a limit, the module refuses any allocation that would make the bytes it counts
+ * against the limit exceed it.
  * @return true if the module enforces the limit or removed it, false if it does not support memory
  * limits or rejects this one, for example because it already holds more memory than the limit. A
  * module that returns false keeps the limit it enforced before. Envoy logs a looser limit or a

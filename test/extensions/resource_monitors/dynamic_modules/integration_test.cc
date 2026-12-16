@@ -3,6 +3,8 @@
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/overload/v3/overload.pb.h"
 
+#include "source/extensions/dynamic_modules/dynamic_modules.h"
+
 #include "test/integration/http_integration.h"
 #include "test/integration/utility.h"
 #include "test/test_common/environment.h"
@@ -245,10 +247,17 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }
 
-// Runs after RefusesMemoryBeyondHardLimit in the order of this file. The module stays loaded
-// between the tests of this binary, and Envoy removed the hard limit of that test when its server
-// released the configurations that requested it, so the module retains more than that limit.
+// The module stays loaded between the tests of this binary, so a hard limit would outlive the
+// holder that requested it unless Envoy removed it. This test requests one and releases it before
+// its server starts, and the module then retains more than that limit.
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, RemovesTheHardLimitWithItsConfigurations) {
+  {
+    absl::StatusOr<Extensions::DynamicModules::DynamicModulePtr> holder =
+        Extensions::DynamicModules::newDynamicModuleByName("memory_tracking_integration_test",
+                                                           /*do_not_close=*/true);
+    ASSERT_TRUE(holder.ok()) << holder.status();
+    ASSERT_TRUE((*holder)->setMemoryLimit(2097152).ok());
+  }
   initializeMemoryMonitor("memory_tracking_integration_test", "1048576");
   test_server_->waitForGauge(MemoryLimitBytesStat, Eq(0));
 
