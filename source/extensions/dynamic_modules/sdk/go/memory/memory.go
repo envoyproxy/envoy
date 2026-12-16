@@ -12,18 +12,21 @@
 // soft limit never refuses an allocation, so the hook reports zero refused allocations. The count
 // includes the objects on the Go heap, the goroutine stacks, the metadata of the runtime and the
 // free heap that the runtime has not returned to the operating system. The scavenger of the runtime
-// can keep some free heap indefinitely, and returns more of it as the runtime nears a memory limit,
-// so the reported bytes can stay above the live memory of the module after a garbage collection.
-// Memory that the module allocates through cgo is not counted. The hook returns false when the
-// runtime does not report one of these metrics.
+// can take minutes to return free heap after the load of the module drops and can keep some of it
+// indefinitely, so the reported bytes can stay above the live memory of the module long after a
+// garbage collection. It returns more of it as the runtime nears its soft memory limit. Memory that
+// the module allocates through cgo is not counted. The hook returns false when the runtime does not
+// report one of these metrics. On Linux the Go linker marks the module so that it never unloads, so
+// its runtime stays resident after the gauge returns to 0 once no configuration holds the module.
 //
 // Envoy calls the hook only after envoy_dynamic_module_on_program_init succeeded, from any thread,
 // while it holds a process-wide lock that loading and unloading any module waits on, so the hook
-// must return promptly and must not call back into Envoy. That lock keeps two calls from
-// overlapping, but the ABI does not promise it, so a call that finds another call reading returns
-// the bytes of the last completed read instead of waiting. The hook reads runtime/metrics into
-// samples allocated once, so that it does not allocate, and it can still wait briefly on the lock
-// of the runtime that every reader of runtime/metrics in the module shares.
+// returns promptly and calls back into Envoy only to log a panic that it recovers. That lock keeps
+// two calls from overlapping, but the ABI documents only the lock and not that two calls never
+// overlap, so a call that finds another call reading returns the bytes of the last completed read
+// instead of waiting. The hook reads runtime/metrics into samples allocated once, so that it does
+// not allocate, and it can still wait briefly on the lock of the runtime that every reader of
+// runtime/metrics in the module shares.
 package memory
 
 /*
@@ -74,8 +77,8 @@ func heldBytes(samples []metrics.Sample) (uint64, bool) {
 // readHeldBytes returns the bytes that the Go runtime holds, or false when the runtime did not
 // report them.
 func readHeldBytes() (uint64, bool) {
-	// The ABI does not promise that two calls never overlap, so a call that finds another reading
-	// returns the last completed read instead of waiting.
+	// The ABI documents only the lock that Envoy holds and not that two calls never overlap, so a
+	// call that finds another reading returns the last completed read instead of waiting.
 	if !reading.CompareAndSwap(false, true) {
 		held := lastReadHeldBytes.Load()
 		return held, held != unreported
