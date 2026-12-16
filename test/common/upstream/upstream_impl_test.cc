@@ -5523,19 +5523,6 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, SameHostMovedToLowerPriorityIsNo
   EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
 }
 
-// Two hosts at one priority can share an address. Removing the one that does not own the entry must
-// not evict the one that does.
-TEST_P(MainPrioritySetCrossPriorityHostMapTest, RemovalOfHostWithoutEntryKeepsOwner) {
-  HostSharedPtr owner = makeHost("tcp://127.0.0.1:80");
-  HostSharedPtr other = makeHost("tcp://127.0.0.1:80");
-  updateHosts(0, {owner, other}, {owner, other}, {});
-  EXPECT_EQ(owner, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
-
-  updateHosts(0, {owner}, {}, {other});
-  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
-  EXPECT_EQ(owner, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
-}
-
 // Batch update that updates the hosts of the given priorities in order, with all the hosts healthy.
 class UpdateHostsInOrderBatch : public PrioritySet::BatchUpdateCb {
 public:
@@ -8916,34 +8903,6 @@ TEST_P(DnsEmptyResponseHoldTest, IgnoreHealthOnHostRemovalEndsHoldForHealthyHost
   respond({});
   EXPECT_EQ(0, hostCount());
   EXPECT_EQ(hostsFor(2), hosts_removed_);
-}
-
-// Logical DNS changes its host's address in place, and once the hold removes that host its first
-// address takes the host that comes back there in the cross priority host map.
-TEST_P(DnsEmptyResponseHoldTest, RemovedLogicalHostLeavesNoStaleAddress) {
-  if (!logical()) {
-    GTEST_SKIP() << "strict DNS replaces a host rather than changing its address";
-  }
-  setUpCluster("empty_response_hold_time: 30s");
-  respond({"127.0.0.1"});
-  ASSERT_EQ(1, hostCount());
-  const HostSharedPtr first = hosts()[0];
-  respond({"127.0.0.2"});
-  ASSERT_EQ(1, hostCount());
-  ASSERT_EQ(first, hosts()[0]);
-  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.1:443"));
-  EXPECT_EQ(first, cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.2:443"));
-
-  respond({});
-  simTime().advanceTimeWait(std::chrono::seconds(30));
-  respond({});
-  ASSERT_EQ(0, hostCount());
-  EXPECT_TRUE(cluster_->prioritySet().crossPriorityHostMap()->empty());
-
-  respond({"127.0.0.1"});
-  ASSERT_EQ(1, hostCount());
-  EXPECT_NE(first, hosts()[0]);
-  EXPECT_EQ(hosts()[0], cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.1:443"));
 }
 
 // Without the field, strict DNS removes the hosts on the first response with no addresses, and

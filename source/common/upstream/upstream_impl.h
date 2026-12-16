@@ -909,18 +909,6 @@ public:
    */
   void usePersistentCrossPriorityHostMap();
 
-  /**
-   * Moves the cross priority host map entry of a host whose address changed in place, such as a
-   * logical host after setNewAddresses(), from its old address to its current one. Nothing changes
-   * when the old address does not map to the host, and the host gets no entry when another host
-   * already holds the new address. This publishes no host update, so workers see the change with
-   * the next one.
-   * @param host the host whose address changed.
-   * @param old_address the address the host had before the change.
-   */
-  void updateCrossPriorityHostAddress(const HostSharedPtr& host,
-                                      const Network::Address::InstanceConstSharedPtr& old_address);
-
 protected:
   void updateCrossPriorityHostMap(uint32_t priority, const HostVector& hosts_added,
                                   const HostVector& hosts_removed);
