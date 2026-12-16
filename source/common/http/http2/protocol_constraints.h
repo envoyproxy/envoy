@@ -113,9 +113,9 @@ public:
   // Add `weight` to the glitch score, and return each action once. Only call this when
   // `glitchScoreEnabled()` is true.
   GlitchAction trackGlitch(uint32_t weight);
-  // Track a HEADERS or CONTINUATION frame, and add to the glitch score when a header block ends
-  // after more than four CONTINUATION frames and less than 1 KiB of block payload, the HEADERS
-  // frame included, per CONTINUATION frame. Only call this when `glitchScoreEnabled()` is true.
+  // Track a HEADERS or CONTINUATION frame. When a header block of N CONTINUATION frames and L
+  // bytes of payload, the HEADERS frame included, ends with N > 4 and L < 1024 * N, add
+  // (N + 15) / 16 to the glitch score. Only call this when `glitchScoreEnabled()` is true.
   GlitchAction trackHeaderBlockFrame(uint8_t type, size_t length, bool end_headers);
 
   // ScopeTrackedObject

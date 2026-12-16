@@ -768,7 +768,9 @@ public:
   /**
    * Fires when the codec asks for the connection to drain gracefully, such as when the peer
    * misbehaves. The codec calls it at most once per connection, from inside dispatch(), and the
-   * callee may call back into the codec, such as through shutdownNotice(), before it returns.
+   * callee may call back into the codec, such as through shutdownNotice(), before it returns. The
+   * callee must not close the connection, since the codec goes on decoding the input after it
+   * returns.
    * @return whether this request started a drain, which is false when the connection is already
    *   draining or the callee does not drain.
    */

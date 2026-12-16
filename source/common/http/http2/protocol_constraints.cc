@@ -155,7 +155,7 @@ ProtocolConstraints::trackHeaderBlockFrame(uint8_t type, size_t length, bool end
   }
   // A client splits a large header block into frames of nearly the maximum frame size, so many
   // small frames point to a peer that spends the codec's per-frame work on purpose. Weigh one
-  // glitch per 16 CONTINUATION frames, as HAProxy does.
+  // glitch per 16 CONTINUATION frames, rounded up, as HAProxy does.
   const uint64_t fragments = header_block_continuation_frames_;
   if (fragments <= 4 || fragments <= header_block_length_ / 1024) {
     return GlitchAction::None;

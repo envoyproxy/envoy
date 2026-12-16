@@ -5718,10 +5718,12 @@ protected:
     EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(AnyNumber());
   }
 
-  // Counts the drain requests and answers each as having started a drain.
+  // Counts the drain requests and answers each as the connection manager does, with a shutdown
+  // notice submitted from inside the codec callback that asked for the drain.
   void countDrains(int& drains) {
-    EXPECT_CALL(server_callbacks_, onDrainRequested()).WillRepeatedly([&drains]() {
+    EXPECT_CALL(server_callbacks_, onDrainRequested()).WillRepeatedly([this, &drains]() {
       ++drains;
+      server_->shutdownNotice();
       return true;
     });
   }
@@ -5766,7 +5768,7 @@ TEST_P(Http2CodecGlitchScoreTest, InvalidMessagesDrainThenClose) {
   EXPECT_EQ(1, drains);
   EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_drain").value());
   EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
-  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError));
 
   const Status status = dispatchToServer({invalidRequest(3)});
   EXPECT_TRUE(isBufferFloodError(status));
@@ -5777,7 +5779,7 @@ TEST_P(Http2CodecGlitchScoreTest, InvalidMessagesDrainThenClose) {
   EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
   EXPECT_EQ(1, server_stats_store_.counter("http2.goaway_sent").value());
   EXPECT_EQ(4, server_stats_store_.counter("http2.rx_messaging_error").value());
-  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(EnhanceYourCalm));
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError, EnhanceYourCalm));
 }
 
 // A drain request that finds the connection already draining is not counted.
@@ -5793,6 +5795,8 @@ TEST_P(Http2CodecGlitchScoreTest, DrainOfDrainingConnectionNotCounted) {
   EXPECT_OK(dispatchToServer({invalidRequest(0)}));
   EXPECT_EQ(1, serverGlitchScore());
   EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_drain").value());
+  // The codec leaves the drain's GOAWAY to the callee, which sent none.
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre());
 }
 
 // A drain and a close in one input: the drain's GOAWAY goes out before the close's.
@@ -6039,6 +6043,7 @@ TEST_P(Http2CodecGlitchScoreTest, HeaderRejectionResetsCount) {
   EXPECT_EQ(3, serverGlitchScore());
   // The drain score is (3 * 4 + 1) / 4 = 3.
   EXPECT_EQ(1, drains);
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError));
 #endif
 }
 
@@ -6109,12 +6114,53 @@ TEST_P(Http2CodecGlitchScoreTest, SplitHeaderBlockCounts) {
   EXPECT_EQ(1, drains);
   EXPECT_EQ(3, decoded);
   EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError));
   // Five more reach the threshold, and that block's headers never decode.
   EXPECT_TRUE(isBufferFloodError(dispatchToServer(splitHeaderBlock(request, 3, 5))));
   EXPECT_EQ(4, serverGlitchScore());
   EXPECT_EQ(3, decoded);
   EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
-  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(EnhanceYourCalm));
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError, EnhanceYourCalm));
+}
+
+// A header block adds no weight when the codec library stops passing it to Envoy before the frame
+// that ends it, as it does once a header is rejected.
+TEST_P(Http2CodecGlitchScoreTest, HeaderBlockRejectedBeforeItsLastFrameAddsNoWeight) {
+  expect_buffered_data_on_teardown_ = true;
+  max_request_headers_count_ = 1;
+  glitch_threshold_ = 10;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+  // The second header is past the limit and is rejected well before the last of the 17
+  // CONTINUATION frames, which would weigh 2, so only the rejection counts.
+  const Http2Frame request = Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/", {{"x-a", "b"}, {"x-b", "c"}});
+  EXPECT_OK(dispatchToServer(splitHeaderBlock(request, 0, 17)));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.header_overflow").value());
+  EXPECT_EQ(1, serverGlitchScore());
+}
+
+// A header block whose rejected header is in the frame that ends it adds its weight, since the
+// codec weighs the block when that frame arrives.
+TEST_P(Http2CodecGlitchScoreTest, HeaderBlockRejectedInItsLastFrameAddsItsWeight) {
+  expect_buffered_data_on_teardown_ = true;
+  max_request_headers_count_ = 5;
+  glitch_threshold_ = 10;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+  // The sixth header is the last of the block, so the last frame carries its end. The 17
+  // CONTINUATION frames weigh 2 and the rejection adds 1.
+  const Http2Frame request = Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/", {{"x-a", "b"}, {"x-b", "c"}});
+  EXPECT_OK(dispatchToServer(splitHeaderBlock(request, 0, 17)));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.header_overflow").value());
+  EXPECT_EQ(3, serverGlitchScore());
 }
 
 // A stream whose response ended but is still queued takes the deferred reset when more data

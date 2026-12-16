@@ -888,10 +888,12 @@ message Http2ProtocolOptions {
   // streams the connection manager created, so either one can close the connection first. With
   // ``oghttp2``, the codec library resets some invalid streams itself and they are not counted,
   // such as a stream whose header field or header list exceeds ``max_request_headers_kb`` or whose
-  // ``DATA`` overruns its flow control window or its ``content-length``, and neither is a header
-  // block whose stream it resets before the block ends. In builds with the universal header
-  // validator, the connection manager answers the requests that validator rejects, the underscore
-  // check included, and they are not counted.
+  // ``DATA`` overruns its flow control window or its ``content-length``. With either codec, a
+  // header block adds no weight when the codec library stops passing it to Envoy before the frame
+  // that ends it, as it does once it refuses or resets the stream itself or Envoy rejects one of
+  // the block's headers. In builds with the universal header validator, the connection manager
+  // answers the requests that validator rejects, the underscore check included, and they are not
+  // counted.
   //
   // The score never decays: it sums every counted anomaly over the life of the connection.
   //

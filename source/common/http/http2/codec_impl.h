@@ -801,7 +801,8 @@ protected:
   bool glitch_close_pending_ = false;
   int32_t glitch_close_last_stream_id_ = 0;
   // The lowest last stream ID that submitGoAway() has submitted. RFC 9113, sec. 6.8, forbids a
-  // later GOAWAY to raise it, and oghttp2 raises its highest received stream ID on any frame.
+  // later GOAWAY to raise it, and oghttp2 raises its highest received stream ID on any frame, so
+  // the GOAWAY of the glitch close never goes above it.
   int32_t goaway_last_stream_id_ = std::numeric_limits<int32_t>::max();
 
   // For the flood mitigation to work the onSend callback must be called once for each outbound

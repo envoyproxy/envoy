@@ -1151,9 +1151,9 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
 
     if (glitch_close_pending_) {
       // Submit the GOAWAY after the resets this slice submitted, so they reach the peer before it.
-      // A reset deferred behind unsent response data is dropped, as on the other flood closes. The
-      // error code of the GOAWAY makes onFrameSend() fail the send once the GOAWAY is written, so
-      // the error is expected and dropped.
+      // Response data still queued, and a reset deferred behind it, is dropped, as on the other
+      // flood closes. The error code of the GOAWAY makes onFrameSend() fail the send once the
+      // GOAWAY is written, so the error is expected and dropped.
       submitGoAway(std::min(glitch_close_last_stream_id_, goaway_last_stream_id_),
                    http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
       (void)sendPendingFrames();
