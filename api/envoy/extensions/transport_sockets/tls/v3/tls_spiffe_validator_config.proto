@@ -80,7 +80,7 @@ message SPIFFECertValidatorConfig {
   //
   // .. note::
   //
-  //   If DataSource is a file, downstream TLS session resumption is disabled, since a session
+  //   If ``DataSource`` is a file, downstream TLS session resumption is disabled, since a session
   //   established before the file is updated could otherwise be resumed without being validated
   //   against the updated trust bundles.
   config.core.v3.DataSource trust_bundles = 2;

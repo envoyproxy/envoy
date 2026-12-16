@@ -213,7 +213,7 @@ SystemTime getExpirationTime(const X509& cert);
 std::optional<std::string> getLastCryptoError();
 
 /**
- * Adds a field to the digest of a TLS session context ID. With prefix_type_and_length, the type
+ * Adds a field to the digest of a TLS session context ID. With `prefix_type_and_length`, the type
  * and the length of the field precede its bytes, so that no two different sequences of fields hash
  * the same bytes.
  * @param md the digest to update.

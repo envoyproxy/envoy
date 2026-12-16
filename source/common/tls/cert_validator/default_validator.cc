@@ -467,7 +467,7 @@ enum class SessionIdField : uint8_t {
   CertificateHash = 3,
   CertificateSpkiHash = 4,
   VerifyTrustedCa = 5,
-  SubjectAltNameMatcherHash = 6,
+  SubjectAltNameMatcher = 6,
   CertificateRevocationList = 7,
   AllowExpiredCertificate = 8,
   TrustChainVerification = 9,
@@ -546,9 +546,17 @@ void DefaultCertValidator::updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md,
 
   if (config_ != nullptr) {
     for (const auto& matcher : config_->subjectAltNameMatchers()) {
-      size_t hash = MessageUtil::hash(matcher);
-      updateDigestForSessionIdField(md, covers_client_validation,
-                                    SessionIdField::SubjectAltNameMatcherHash, &hash, sizeof(hash));
+      if (covers_client_validation) {
+        // Hash the matcher itself, since a 64-bit hash of it could collide.
+        const std::string serialized = MessageUtil::serializeDeterministically(matcher);
+        updateDigestForSessionIdField(md, covers_client_validation,
+                                      SessionIdField::SubjectAltNameMatcher, serialized.data(),
+                                      serialized.size());
+      } else {
+        size_t hash = MessageUtil::hash(matcher);
+        updateDigestForSessionIdField(md, covers_client_validation,
+                                      SessionIdField::SubjectAltNameMatcher, &hash, sizeof(hash));
+      }
     }
 
     const std::string& crl = config_->certificateRevocationList();

@@ -4213,6 +4213,8 @@ envoy_cc_test(
         ":quic_http_integration_test_lib",
         "//source/common/quic:quic_ssl_connection_info_lib",
         "//source/extensions/formatter/cel:config",
+        "//test/common/config:dummy_config_proto_cc_proto",
+        "//test/common/tls/cert_validator:timed_cert_validator",
         "//test/test_common:logging_lib",
         "//test/test_common:utility_lib",
     ]),

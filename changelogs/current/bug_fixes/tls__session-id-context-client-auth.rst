@@ -15,12 +15,7 @@ validated against the new ones, for example by a client without a certificate af
 certificate became required. The digest now includes them. It also hashes each setting of the
 default certificate validator with its type and length, so that different settings, such as the
 same hash in ``verify_certificate_hash`` or ``verify_certificate_spki``, no longer hash the same
-bytes. This changes every session context ID once, so a session established before the upgrade
-takes a full handshake. This change can be temporarily reverted by setting the runtime guard
+bytes. This changes every session context ID once, so a session established before the upgrade,
+or by an Envoy instance without this change that shares the session ticket keys, takes a full
+handshake. This change can be temporarily reverted by setting the runtime guard
 ``envoy.reloadable_features.tls_session_context_id_covers_client_validation`` to ``false``.
-
-Session resumption is now also disabled when the SPIFFE certificate validator uses a
-``trust_bundles`` file, which is reloaded in place when modified, or a ``workload_trust_domain``,
-which selects the trust bundle per connection, since the session ID context reflects neither. This
-behavioral change can be temporarily reverted by setting the runtime guard
-``envoy.reloadable_features.spiffe_validator_disable_resumption_for_dynamic_trust`` to ``false``.

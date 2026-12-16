@@ -10,6 +10,8 @@
 #include "source/common/tls/cert_validator/default_validator.h"
 #include "source/common/tls/cert_validator/factory.h"
 
+#include "test/common/config/dummy_config.pb.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace TransportSockets {
@@ -71,6 +73,10 @@ private:
 
 class TimedCertValidatorFactory : public CertValidatorFactory {
 public:
+  // The value of `a` in a `DummyConfig` validator config that makes the validator not support
+  // session resumption. The validator config isn't part of the session context id.
+  static constexpr absl::string_view NoSessionResumption = "no_session_resumption";
+
   absl::StatusOr<CertValidatorPtr>
   createCertValidator(const Envoy::Ssl::CertificateValidationContextConfig* config, SslStats& stats,
                       Server::Configuration::CommonFactoryContext& context,
@@ -80,7 +86,15 @@ public:
     if (expected_peer_address_.has_value()) {
       validator->setExpectedPeerAddress(expected_peer_address_.value());
     }
-    validator->setSupportsSessionResumption(supports_session_resumption_);
+    bool supports_session_resumption = supports_session_resumption_;
+    if (config != nullptr && config->customValidatorConfig().has_value()) {
+      test::common::config::DummyConfig dummy_config;
+      if (config->customValidatorConfig()->typed_config().UnpackTo(&dummy_config) &&
+          dummy_config.a() == NoSessionResumption) {
+        supports_session_resumption = false;
+      }
+    }
+    validator->setSupportsSessionResumption(supports_session_resumption);
     return validator;
   }
 

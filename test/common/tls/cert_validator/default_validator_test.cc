@@ -1184,6 +1184,32 @@ TEST(DefaultCertValidatorTest, SessionIdDigestFramesFields) {
   EXPECT_EQ(legacy_digest_with_hash_pin, legacy_digest_with_spki_pin);
 }
 
+// The session ID digest covers the SAN matchers, with or without the runtime guard. With it, the
+// digest covers each matcher itself rather than a 64-bit hash of it.
+TEST(DefaultCertValidatorTest, SessionIdDigestCoversSanMatchers) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  const auto digest = [&](const std::string& exact) {
+    envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher matcher;
+    matcher.set_san_type(envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher::DNS);
+    matcher.mutable_matcher()->set_exact(exact);
+    TestCertificateValidationContextConfig config(envoy::config::core::v3::TypedExtensionConfig(),
+                                                  /*allow_expired_certificate=*/false, {matcher});
+    DefaultCertValidator validator(&config, stats, context);
+    return computeSessionIdDigest(validator);
+  };
+
+  EXPECT_NE(digest("a.example.com"), digest("b.example.com"));
+  EXPECT_EQ(digest("a.example.com"), digest("a.example.com"));
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_session_context_id_covers_client_validation", "false"}});
+  EXPECT_NE(digest("a.example.com"), digest("b.example.com"));
+}
+
 // Certificate validation context config that reports a fixed CRL blob, used to
 // exercise CRL sharing across validators.
 class CrlValidationContextConfig : public TestCertificateValidationContextConfig {

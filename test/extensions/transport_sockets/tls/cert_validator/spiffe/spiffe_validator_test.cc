@@ -1392,6 +1392,47 @@ TEST_F(TestSPIFFEValidator, SessionIdDigestCoversAllowExpiredCertificate) {
   EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
 }
 
+// The session ID digest covers `allow_optional_client_certificate` itself, so that it doesn't
+// depend on `addClientValidationContext()` having been called.
+TEST_F(TestSPIFFEValidator, SessionIdDigestCoversAllowOptionalClientCertificate) {
+  const std::string config = singleTrustDomainConfig("example.com", "", "ca_cert.pem");
+  ASSERT_OK(initialize(config));
+  const auto digest = computeSpiffeSessionIdDigest(validator());
+
+  ASSERT_OK(initialize(config + "\n  allow_optional_client_certificate: true\n"));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+}
+
+// The session ID digest covers every trust domain, not only the last one, and a later trust domain
+// without a workload trust domain doesn't enable session resumption again.
+TEST_F(TestSPIFFEValidator, SessionIdDigestCoversEveryTrustDomain) {
+  const auto config = [](absl::string_view first_trust_bundle_file) {
+    return TestEnvironment::substitute(fmt::format(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  trust_domains:
+    - name: example.com
+      workload_trust_domain: mydomain.org
+      trust_bundle:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/{}"
+    - name: example.org
+      trust_bundle:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ca_cert.pem"
+  )EOF",
+                                                   first_trust_bundle_file));
+  };
+
+  ASSERT_OK(initialize(config("ca_cert.pem")));
+  const auto digest = computeSpiffeSessionIdDigest(validator());
+  EXPECT_FALSE(validator().supportsSessionResumption());
+
+  // Only the bundle of the first trust domain changes.
+  ASSERT_OK(initialize(config("intermediate_ca_cert.pem")));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+  EXPECT_FALSE(validator().supportsSessionResumption());
+}
+
 TEST_F(TestSPIFFEValidator, SessionIdDigestCoversSanMatchers) {
   const std::string config = singleTrustDomainConfig("example.com", "", "ca_cert.pem");
   ASSERT_OK(initialize(config));

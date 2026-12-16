@@ -7423,6 +7423,44 @@ TEST_P(SslSocketTest, TicketSessionResumptionWithoutClientCertificateAfterRequir
   }
 }
 
+// A certificate validator that doesn't support session resumption refuses a session that a
+// context with the same session context id issued, while a validator that supports it resumes the
+// session. The config of the timed test validator, which decides whether it supports resumption,
+// isn't part of the session context id.
+TEST_P(SslSocketTest, TicketSessionResumptionCertValidatorOptOut) {
+  const auto server_ctx_yaml = [](absl::string_view validator_config) {
+    return fmt::format(R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ca_cert.pem"
+      custom_validator_config:
+        name: "envoy.tls.cert_validator.timed_cert_validator"
+        typed_config:
+          "@type": type.googleapis.com/test.common.config.DummyConfig
+          a: "{}"
+  session_ticket_keys:
+    keys:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ticket_key_a"
+)EOF",
+                       validator_config);
+  };
+  const std::string client_ctx_yaml = R"EOF(
+    common_tls_context:
+  )EOF";
+
+  testTicketSessionResumption(server_ctx_yaml("first"), {}, server_ctx_yaml("second"), {},
+                              client_ctx_yaml, /*expect_reuse=*/true, version_);
+  testTicketSessionResumption(server_ctx_yaml("first"), {},
+                              server_ctx_yaml(TimedCertValidatorFactory::NoSessionResumption), {},
+                              client_ctx_yaml, /*expect_reuse=*/false, version_);
+}
+
 void SslSocketTest::testClientSessionResumption(const std::string& server_ctx_yaml,
                                                 const std::string& client_ctx_yaml,
                                                 bool expect_reuse,

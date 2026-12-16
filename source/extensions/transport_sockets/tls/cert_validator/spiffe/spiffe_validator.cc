@@ -202,8 +202,7 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
         SET_AND_RETURN_IF_NOT_OK(status_or_matcher.status(), creation_status);
 
         subject_alt_name_matchers_.emplace_back(std::move(*status_or_matcher));
-        const size_t matcher_hash = MessageUtil::hash(matcher);
-        digestUpdate(config_md.get(), &matcher_hash, sizeof(matcher_hash));
+        digestUpdateWithLength(config_md.get(), MessageUtil::serializeDeterministically(matcher));
         ++matcher_count;
       }
     }
@@ -211,6 +210,8 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
   digestUpdate(config_md.get(), &matcher_count, sizeof(matcher_count));
   digestUpdate(config_md.get(), &allow_expired_certificate_, sizeof(allow_expired_certificate_));
   digestUpdate(config_md.get(), &suppress_client_ca_list_, sizeof(suppress_client_ca_list_));
+  digestUpdate(config_md.get(), &allow_optional_client_certificate_,
+               sizeof(allow_optional_client_certificate_));
   digestFinal(config_md.get(), config_digest_);
 
   // Sessions can't be resumed if the trust bundles can change without this validator being
