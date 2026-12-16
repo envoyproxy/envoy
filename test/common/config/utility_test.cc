@@ -1081,6 +1081,67 @@ TEST(UtilityTest, ValidateEmptyFactoryNameError) {
                             EnvoyException,
                             "Provided name for static registration lookup was empty.");
 }
+
+Protobuf::RepeatedPtrField<std::string> initialResources(const std::vector<std::string>& names) {
+  return Protobuf::RepeatedPtrField<std::string>(names.begin(), names.end());
+}
+
+TEST(UtilityTest, ValidateInitialResourcesAcceptsValidLists) {
+  EXPECT_OK(Utility::validateInitialResources(initialResources({})));
+  EXPECT_OK(Utility::validateInitialResources(initialResources({"foo", "bar"})));
+  EXPECT_OK(Utility::validateInitialResources(initialResources({"*"})));
+  EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*"})));
+  EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*", "bar/*"})));
+  EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*", "bar", "foobar/baz"})));
+}
+
+TEST(UtilityTest, ValidateInitialResourcesRejectsEmptyEntry) {
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo", ""})),
+              HasStatusMessage("initial_resources must not contain empty entries."));
+}
+
+TEST(UtilityTest, ValidateInitialResourcesRejectsDuplicates) {
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo", "bar", "foo"})),
+              HasStatusMessage("initial_resources contains duplicate entry 'foo'."));
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo/*", "foo/*"})),
+              HasStatusMessage("initial_resources contains duplicate entry 'foo/*'."));
+}
+
+TEST(UtilityTest, ValidateInitialResourcesRejectsWildcardWithOtherEntries) {
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"*", "foo"})),
+              HasStatusMessage("'*' must be the only entry in initial_resources."));
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo", "*"})),
+              HasStatusMessage("'*' must be the only entry in initial_resources."));
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"*", "*"})),
+              HasStatusMessage("'*' must be the only entry in initial_resources."));
+}
+
+TEST(UtilityTest, ValidateInitialResourcesRejectsCollectionWithoutPrefix) {
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"/*"})),
+              HasStatusMessage("initial_resources entry '/*' must have a non-empty prefix."));
+}
+
+TEST(UtilityTest, ValidateInitialResourcesRejectsResourceOverlappingCollection) {
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo/*", "foo/bar"})),
+              HasStatusMessage("initial_resources entry 'foo/bar' overlaps with collection "
+                               "'foo/*'."));
+  // Order does not matter.
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo/bar", "foo/*"})),
+              HasStatusMessage("initial_resources entry 'foo/bar' overlaps with collection "
+                               "'foo/*'."));
+  // Nested collections overlap too.
+  EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo/*", "foo/bar/*"})),
+              HasStatusMessage("initial_resources entry 'foo/bar/*' overlaps with collection "
+                               "'foo/*'."));
+}
+
+TEST(UtilityTest, IsWildcardInitialResources) {
+  EXPECT_TRUE(Utility::isWildcardInitialResources(initialResources({})));
+  EXPECT_TRUE(Utility::isWildcardInitialResources(initialResources({"*"})));
+  EXPECT_FALSE(Utility::isWildcardInitialResources(initialResources({"foo"})));
+  EXPECT_FALSE(Utility::isWildcardInitialResources(initialResources({"foo", "bar"})));
+  EXPECT_FALSE(Utility::isWildcardInitialResources(initialResources({"foo/*"})));
+}
 } // namespace
 } // namespace Config
 } // namespace Envoy

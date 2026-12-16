@@ -54,13 +54,11 @@ absl::StatusOr<VhdsSubscriptionPtr> VhdsSubscription::createVhdsSubscription(
   }
 
   if (route_config.vhds().has_on_demand_config()) {
-    const auto& initial_resources = route_config.vhds().on_demand_config().initial_resources();
-    const bool has_wildcard =
-        std::any_of(initial_resources.begin(), initial_resources.end(),
-                    [](const std::string& name) { return name == Envoy::Config::Wildcard; });
-    if (has_wildcard && initial_resources.size() > 1) {
+    const absl::Status validation_status = Envoy::Config::Utility::validateInitialResources(
+        route_config.vhds().on_demand_config().initial_resources());
+    if (!validation_status.ok()) {
       return absl::InvalidArgumentError(
-          "vhds: '*' must be the only entry in on_demand_config.initial_resources.");
+          absl::StrCat("vhds: invalid on_demand_config: ", validation_status.message()));
     }
   }
 
@@ -102,8 +100,8 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
       initial_resources_([&route_config]() {
         absl::flat_hash_set<std::string> resources;
         const auto& configured = route_config.vhds().on_demand_config().initial_resources();
-        if (configured.size() == 1 && configured[0] == Envoy::Config::Wildcard) {
-          // A lone '*' configures a wildcard subscription (empty initial set).
+        if (Envoy::Config::Utility::isWildcardInitialResources(configured)) {
+          // No resources or a lone '*' configures a wildcard subscription (empty initial set).
           return resources;
         }
         resources.reserve(configured.size());

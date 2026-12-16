@@ -445,6 +445,21 @@ public:
                                               bool is_terminal_filter,
                                               bool last_filter_in_current_config);
 
+  // Validates a list of initial resource names for an xDS subscription. Each entry must be a
+  // non-empty plain resource name, a non-empty '<prefix>/*' glob collection, or the wildcard '*'.
+  // Entries must be unique, '*' must be the only entry if present, and no entry may fall under the
+  // namespace of a configured '<prefix>/*' collection.
+  static absl::Status
+  validateInitialResources(const Protobuf::RepeatedPtrField<std::string>& initial_resources);
+
+  /**
+   * @param initial_resources the initial resource names of an xDS subscription.
+   * @return true if the list is empty or consists solely of the wildcard ``*``, i.e. the
+   *         subscription uses wildcard semantics.
+   */
+  static bool
+  isWildcardInitialResources(const Protobuf::RepeatedPtrField<std::string>& initial_resources);
+
   /**
    * Prepares the DNS failure refresh backoff strategy given the cluster configuration.
    * @param config the config that contains dns refresh information.

@@ -1,6 +1,7 @@
 #include "source/common/config/utility.h"
 
 #include <optional>
+#include <vector>
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
@@ -15,7 +16,9 @@
 #include "source/common/common/assert.h"
 #include "source/common/protobuf/utility.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 
 namespace Envoy {
 namespace Config {
@@ -408,6 +411,53 @@ absl::Status Utility::validateTerminalFilters(const std::string& name,
                                                   name, filter_type, filter_chain_type, extra));
   }
   return absl::OkStatus();
+}
+
+absl::Status Utility::validateInitialResources(
+    const Protobuf::RepeatedPtrField<std::string>& initial_resources) {
+  absl::flat_hash_set<absl::string_view> seen;
+  // Configured '<prefix>/*' collections.
+  std::vector<absl::string_view> collections;
+  for (const std::string& name : initial_resources) {
+    if (name.empty()) {
+      return absl::InvalidArgumentError("initial_resources must not contain empty entries.");
+    }
+    if (!seen.insert(name).second) {
+      return absl::InvalidArgumentError(
+          fmt::format("initial_resources contains duplicate entry '{}'.", name));
+    }
+    if (name == Wildcard) {
+      if (initial_resources.size() != 1) {
+        return absl::InvalidArgumentError("'*' must be the only entry in initial_resources.");
+      }
+      continue;
+    }
+    if (absl::EndsWith(name, "/*")) {
+      if (name.size() == 2) {
+        return absl::InvalidArgumentError(
+            "initial_resources entry '/*' must have a non-empty prefix.");
+      }
+      collections.push_back(name);
+    }
+  }
+
+  for (const absl::string_view collection : collections) {
+    // The collection namespace including the trailing '/'.
+    const absl::string_view collection_namespace = collection.substr(0, collection.size() - 1);
+    for (const std::string& name : initial_resources) {
+      if (name != collection && absl::StartsWith(name, collection_namespace)) {
+        return absl::InvalidArgumentError(fmt::format(
+            "initial_resources entry '{}' overlaps with collection '{}'.", name, collection));
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+
+bool Utility::isWildcardInitialResources(
+    const Protobuf::RepeatedPtrField<std::string>& initial_resources) {
+  return initial_resources.empty() ||
+         (initial_resources.size() == 1 && initial_resources[0] == Wildcard);
 }
 
 } // namespace Config

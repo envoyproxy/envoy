@@ -946,10 +946,34 @@ TEST_F(VhdsTest, OnDemandConfigInitialResourcesAreSubscribedOnStart) {
   expectSubscriptionStartsWith(route_config, {"my_route/vhost1", "my_route/vhost2"});
 }
 
-TEST_F(VhdsTest, OnDemandConfigDuplicateInitialResourcesAreSubscribedOnce) {
+TEST_F(VhdsTest, OnDemandConfigDuplicateInitialResourcesAreRejected) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
       default_vhds_config_ + "  on_demand_config: {initial_resources: [vhost1, vhost1]}\n");
-  expectSubscriptionStartsWith(route_config, {"my_route/vhost1"});
+  EXPECT_THROW_WITH_REGEX(TestUtility::validate(route_config), EnvoyException,
+                          "InitialResources.*unique items");
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  EXPECT_FALSE(subscription_or.ok());
+  EXPECT_THAT(subscription_or.status().message(), ::testing::HasSubstr("duplicate entry 'vhost1'"));
+}
+
+TEST_F(VhdsTest, OnDemandConfigPrefixedCollectionIsSubscribedOnStart) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [\"foo/*\", vhost1]}\n");
+  EXPECT_NO_THROW(TestUtility::validate(route_config));
+  expectSubscriptionStartsWith(route_config, {"my_route/foo/*", "my_route/vhost1"});
+}
+
+TEST_F(VhdsTest, OnDemandConfigResourceOverlappingPrefixedCollectionIsRejected) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  on_demand_config: {initial_resources: [\"foo/*\", foo/bar]}\n");
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  EXPECT_FALSE(subscription_or.ok());
+  EXPECT_THAT(subscription_or.status().message(),
+              ::testing::HasSubstr("'foo/bar' overlaps with collection 'foo/*'"));
 }
 
 TEST_F(VhdsTest, OnDemandConfigRejectsEmptyInitialResource) {
