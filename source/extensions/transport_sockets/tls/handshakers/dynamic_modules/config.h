@@ -115,8 +115,9 @@ public:
 private:
   // Transient config set during `createHandshakerCb` and read by `capabilities()` and
   // `sslctxCb()`. The context config creation calls these three in sequence on the main thread, so
-  // a plain member is safe. The returned handshaker callback and the `sslctxCb` lambda hold their
-  // own shared_ptr to the config, so it outlives this transient reference.
+  // a plain member is safe. `sslctxCb()` clears it, and the returned handshaker callback and the
+  // `sslctxCb` lambda hold their own shared_ptr to the config, so it outlives this transient
+  // reference and no longer.
   mutable DynamicModuleHandshakerConfigSharedPtr pending_config_;
 };
 

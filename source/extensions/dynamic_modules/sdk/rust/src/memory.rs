@@ -611,9 +611,8 @@ pub trait MemoryUsageSource: Sync {
   /// configuration that requested the strictest one, and logs a refusal. After the source refused
   /// to remove its limit, it also passes the looser limit of the next configuration that requests
   /// one, whose load does not fail when this returns false, since the source keeps the stricter
-  /// limit. It calls it from the
-  /// thread that loads or releases the configuration, while other threads of the module may
-  /// allocate.
+  /// limit. It calls it from the thread that loads or releases the configuration, while other
+  /// threads of the module may allocate.
   ///
   /// The default returns false, for a source that does not enforce memory limits. A source that
   /// overrides it also overrides [`MemoryUsageSource::remove_limit`].
@@ -649,14 +648,23 @@ impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
     })
   }
 
-  /// Calls [`TrackingAllocator::set_limit`] when the allocator is the global allocator of the
-  /// module, and returns false otherwise, since it would not limit the allocations of the module. A
-  /// refused allocation aborts the process unless the module allocates with a fallible API such as
+  /// Calls [`TrackingAllocator::set_limit`] once the allocator has counted an allocation, and
+  /// returns false for an allocator that counts none, such as one that is not the global allocator
+  /// of the module, since it would not limit the allocations of the module. A refused allocation
+  /// aborts the process unless the module allocates with a fallible API such as
   /// `Vec::try_reserve`.
   fn set_limit(&self, limit_bytes: NonZeroU64) -> bool {
     if !self.counting.load(Ordering::Relaxed) {
       // An allocator that has counted nothing yet counts this allocation if it is the global one.
-      drop(std::hint::black_box(Box::new(0u8)));
+      // The probe is fallible so that a global allocator that refuses it does not abort, and
+      // black_box keeps the compiler from eliding the allocation.
+      let probe_layout = Layout::new::<u8>();
+      // SAFETY: the layout has a nonzero size.
+      let probe = std::hint::black_box(unsafe { std::alloc::alloc(probe_layout) });
+      if !probe.is_null() {
+        // SAFETY: the pointer came from the global allocator with this layout.
+        unsafe { std::alloc::dealloc(probe, probe_layout) };
+      }
       if !self.counting.load(Ordering::Relaxed) {
         return false;
       }

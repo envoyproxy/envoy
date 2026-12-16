@@ -105,10 +105,10 @@ void unregisterLoadedModule(const void* handle, absl::string_view static_module_
  * Records that one holder of a registered object requests a memory limit. The object enforces the
  * strictest limit that its live holders request, so Envoy calls the memory limit hook of the module
  * only when the request is stricter than the limit that it applied, when it applied none, or when
- * no live request backs the limit it applied, which then becomes the request when the module
- * accepts it. A stricter request that the module rejects is not recorded. The registry stays locked
- * while the module runs the hook, so that the applied limit is always the one the module accepted
- * last.
+ * the object has no recorded request and the request is looser than the limit it kept, which then
+ * becomes the request when the module accepts it. A stricter request that the module rejects is not
+ * recorded. The registry stays locked while the module runs the hook, so that the applied limit is
+ * always the one the module accepted last.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
  * @param on_program_set_memory_limit the memory limit hook of the module.

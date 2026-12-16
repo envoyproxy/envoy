@@ -241,7 +241,10 @@ Ssl::HandshakerCapabilities DynamicModuleHandshakerFactory::capabilities() const
 }
 
 Ssl::SslCtxCb DynamicModuleHandshakerFactory::sslctxCb(Ssl::HandshakerFactoryContext&) const {
-  DynamicModuleHandshakerConfigSharedPtr config = pending_config_;
+  // The context config reads this last, so the factory, which lives for the process, lets go of the
+  // config, whose module and memory limit request then last only as long as the TLS context.
+  DynamicModuleHandshakerConfigSharedPtr config = std::move(pending_config_);
+  pending_config_ = nullptr;
   if (config == nullptr || config->on_configure_ssl_context_ == nullptr) {
     return nullptr;
   }

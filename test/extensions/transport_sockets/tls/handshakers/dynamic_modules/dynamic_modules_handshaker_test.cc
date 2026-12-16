@@ -405,6 +405,22 @@ TEST_F(DynamicModuleHandshakerFactoryTest, NoOpModuleHasNoSslCtxCb) {
   EXPECT_EQ(nullptr, factory_.sslctxCb(handshaker_context_));
 }
 
+// The factory lets go of the config once the context config read it, so the module stays loaded
+// only as long as the handshaker callback that the TLS context keeps.
+TEST_F(DynamicModuleHandshakerFactoryTest, FactoryReleasesTheConfigOnceTheContextReadIt) {
+  Protobuf::Any config = buildConfig("tls_handshaker_no_op");
+  auto cb = factory_.createHandshakerCb(config, handshaker_context_,
+                                        ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_NE(nullptr, cb);
+  factory_.capabilities();
+  factory_.sslctxCb(handshaker_context_);
+  EXPECT_TRUE(
+      Envoy::Extensions::DynamicModules::appliedMemoryLimit("tls_handshaker_no_op").has_value());
+  cb = nullptr;
+  EXPECT_FALSE(
+      Envoy::Extensions::DynamicModules::appliedMemoryLimit("tls_handshaker_no_op").has_value());
+}
+
 TEST_F(DynamicModuleHandshakerFactoryTest, SslCtxCbLogsOnConfigureFailure) {
   Protobuf::Any config = buildConfig("tls_handshaker_configure_fail");
   auto cb = factory_.createHandshakerCb(config, handshaker_context_,

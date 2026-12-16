@@ -45,7 +45,7 @@ absl::Status DynamicModule::setMemoryLimit(uint64_t limit_bytes) {
                      " bytes: the program init of the dynamic module did not succeed"));
   }
   if (requested_memory_limit_bytes_ != 0) {
-    return absl::FailedPreconditionError(
+    return absl::AlreadyExistsError(
         absl::StrCat("Failed to set the memory limit of ", limit_bytes,
                      " bytes: the holder already requests a memory limit of ",
                      requested_memory_limit_bytes_, " bytes"));

@@ -1491,10 +1491,11 @@ TEST_F(NewDynamicModuleByConfigTest, SecondMemoryLimitOfAHolderFails) {
   auto limited = newDynamicModuleByConfig(memoryLimitConfig(path, "one_request", 2 << 20), "test");
   ASSERT_OK(limited);
   EXPECT_THAT(limited->loaded->setMemoryLimit(1 << 20),
-              HasStatus(absl::StatusCode::kFailedPrecondition,
+              HasStatus(absl::StatusCode::kAlreadyExists,
                         "Failed to set the memory limit of 1048576 bytes: the holder already "
                         "requests a memory limit of 2097152 bytes"));
   EXPECT_EQ(2U << 20, findLoadedModule("one_request").value().memory_limit_bytes);
+  EXPECT_EQ(2U << 20, enforcedMemoryLimit(*limited->loaded));
   limited->loaded.reset();
   EXPECT_EQ(0U, findLoadedModule("one_request").value().memory_limit_bytes);
   EXPECT_EQ(0U, enforcedMemoryLimit(*unlimited->loaded));

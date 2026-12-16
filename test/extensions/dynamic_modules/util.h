@@ -1,4 +1,7 @@
 #pragma once
+#include <cstdint>
+#include <optional>
+
 #include "envoy/stats/scope.h"
 
 #include "test/test_common/environment.h"
@@ -35,6 +38,12 @@ uint64_t memoryReservedBytes(Stats::Scope& scope, absl::string_view module_name)
  * counter has never been incremented.
  */
 uint64_t memoryRefusedAllocations(Stats::Scope& scope, absl::string_view module_name);
+
+/**
+ * Returns the memory limit that Envoy applied to the loaded object of the given name, 0 when it
+ * applied none, or nullopt when no loaded object has that name.
+ */
+std::optional<uint64_t> appliedMemoryLimit(absl::string_view module_name);
 
 /**
  * Class to test the identical behavior of the dynamic module among different languages.

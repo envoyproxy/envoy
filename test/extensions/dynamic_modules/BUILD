@@ -133,6 +133,7 @@ envoy_cc_test_library(
     hdrs = ["util.h"],
     deps = [
         "//source/common/stats:utility_lib",
+        "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//test/test_common:environment_lib",
         "//test/test_common:utility_lib",
     ],

@@ -279,8 +279,9 @@ that requests a stricter limit applies it before its extension uses the module, 
 that lowers the limit takes effect while the old configuration drains. A configuration that Envoy
 rejects or removes takes its request with it, so the limit returns to the strictest remaining
 request, and Envoy removes the limit when no configuration requests one. A module that refuses to
-raise or remove its limit keeps it, which Envoy logs, until the next configuration that requests a
-limit. Envoy passes the removal only after it set a limit. A module that also sets a limit of its
+raise its limit keeps it, which Envoy logs, until a later release or a stricter request changes the
+strictest request, and a module that refuses to remove its limit keeps it until the next
+configuration that requests a limit. Envoy passes the removal only after it set a limit. A module that also sets a limit of its
 own on the same allocator has it overwritten when Envoy sets one and cleared when Envoy removes it,
 so a module does not set its own limit when its configurations set ``memory_limit_bytes``.
 
@@ -292,11 +293,11 @@ fetch, which counts only ``memory_limit_error`` and not ``remote_fetch_error``. 
 applies a stricter limit when Envoy creates it, so a configuration that is still warming, or that
 Envoy rejects later for another reason, enforces its limit on live traffic until Envoy destroys it.
 A module built with the Rust SDK enforces the limit once it passes the ``TrackingAllocator`` that
-is its global allocator to ``memory::report_memory_usage``, and a ``TrackingAllocator`` that is not
-its global allocator refuses the limit. The idle credit of its threads counts against the limit,
-so set the limit with headroom above the memory that the module uses. A refused allocation aborts
-the process unless the module allocates with a fallible API such as ``Vec::try_reserve``, so shed
-load before the module reaches its limit.
+is its global allocator to ``memory::report_memory_usage``, and a ``TrackingAllocator`` that has
+counted no allocation, such as one that is not its global allocator, refuses the limit. The idle
+credit of its threads counts against the limit, so set the limit with headroom above the memory
+that the module uses. A refused allocation aborts the process unless the module allocates with a
+fallible API such as ``Vec::try_reserve``, so shed load before the module reaches its limit.
 
 Logging
 ---------------------------

@@ -96,6 +96,7 @@ protected:
 // =============================================================================
 
 // Pull the shared dynamic-modules test helper into scope.
+using ::Envoy::Extensions::DynamicModules::appliedMemoryLimit;
 using ::Envoy::Extensions::DynamicModules::failureCounter;
 
 TEST_F(DynamicModuleCertValidatorTest, ConfigNewSuccess) {
@@ -643,6 +644,10 @@ typed_config:
                                             *store_.rootScope());
   ASSERT_THAT(result, IsOkAndHolds(::testing::NotNull()));
   EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "memory_limit_error", "test"));
+  // The validator holds the limit that its configuration requests for as long as it lives.
+  EXPECT_EQ(1U << 20, appliedMemoryLimit("cert_validator_no_op"));
+  result->reset();
+  EXPECT_EQ(0U, appliedMemoryLimit("cert_validator_no_op").value_or(0));
 }
 
 TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorMemoryLimitUnsupported) {
