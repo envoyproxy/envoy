@@ -287,7 +287,7 @@ private:
   SystemTime snapshot_time_;
 };
 
-}
+} // namespace
 
 void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, Stats::Store& store,
                                        Upstream::ClusterManager& cm, TimeSource& time_source) {
