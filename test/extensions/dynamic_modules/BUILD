@@ -34,6 +34,7 @@ envoy_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:program_init_fail_once",
         "//test/extensions/dynamic_modules/test_data/c:program_memory_limit",
         "//test/extensions/dynamic_modules/test_data/c:program_memory_usage",
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_usage_untracked",
         "//test/extensions/dynamic_modules/test_data/rust:abi_version_mismatch",
         "//test/extensions/dynamic_modules/test_data/rust:no_op",
         "//test/extensions/dynamic_modules/test_data/rust:no_program_init",

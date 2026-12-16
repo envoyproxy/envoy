@@ -31,7 +31,7 @@ using OnProgramSetMemoryLimitType = bool (*)(uint64_t);
  * A snapshot of one loaded object in the registry of loaded modules.
  */
 struct LoadedModule {
-  // The name that the first load of the object gave it.
+  // The name that the load that registered the object while no other load held it gave it.
   std::string name;
   // The number of DynamicModule objects that hold the object.
   uint32_t references;
@@ -72,18 +72,24 @@ inline uint64_t combineMemoryLimits(uint64_t first, uint64_t second) {
 
 /**
  * Records in the process-wide registry of loaded modules that one more DynamicModule holds the
- * loaded object. The first registration of an object records its name and memory usage hook, and
- * reads the hook once so that only the refusals after it count as new. When the hook reports
- * nothing then, the first count that it reports later is the baseline. A later registration only
- * counts the reference.
+ * loaded object. A registration while no other DynamicModule holds the object records its name and
+ * memory usage hook. Every refusal that the module reports counts when the loader knows that no
+ * earlier load counted its refusals. A static module, and an object that stayed loaded since an
+ * earlier registration, count only the refusals after their first report from now on, so that
+ * refusals that an earlier load counted do not count again. A registration while another
+ * DynamicModule holds the object only counts the reference.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
  * @param name the name to record for the object.
  * @param on_program_get_memory_usage the memory usage hook of the module, or nullptr.
+ * @param newly_loaded whether the loader knows that no earlier load counted the refusals of the
+ * object, which it knows only when this load ran the program init of a shared object successfully
+ * for the first time.
  */
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
                           absl::string_view name,
-                          OnProgramGetMemoryUsageType on_program_get_memory_usage);
+                          OnProgramGetMemoryUsageType on_program_get_memory_usage,
+                          bool newly_loaded);
 
 /**
  * Records that one DynamicModule no longer holds the loaded object. When no DynamicModule holds it

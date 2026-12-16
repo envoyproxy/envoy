@@ -720,9 +720,9 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
 typedef struct envoy_dynamic_module_type_memory_usage {
   // The bytes that the module has reserved for its allocations, which its memory limit caps. This
   // can exceed its live allocations by the memory that its allocator holds in reserve, such as the
-  // idle credit of each thread in the Rust SDK's TrackingAllocator, up to two batches of 64 KiB per
-  // active thread without a limit. A module without a memory limit, or one that does not reserve
-  // memory for its allocations, reports its best count of the heap bytes that it holds.
+  // credit that it reserved for its threads and has not allocated yet. A module without a memory
+  // limit, or one that does not reserve memory for its allocations, reports its best count of the
+  // bytes of memory that it holds.
   uint64_t reserved_bytes;
   // The allocations that the module refused under its memory limit since it was loaded.
   uint64_t refused_allocations;
@@ -763,9 +763,13 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
  * module uses, which Envoy reports in the dynamic_modules.memory statistics.
  *
  * Optional. Returns false when the module does not track its memory. Envoy calls it only after
- * envoy_dynamic_module_on_program_init succeeded, from any thread. Envoy calls it while it holds a
- * process-wide lock that loading and unloading any module waits on, so it must return promptly and
- * must not call back into Envoy, except to log.
+ * envoy_dynamic_module_on_program_init succeeded, on any thread that loads or releases the module
+ * and on the main thread, so it can only call the callbacks that any thread can call, such as the
+ * logging callbacks. Envoy never runs two calls of it at once, but a call can run while other hooks
+ * of the module run on other threads. The last call, when Envoy releases the module, comes before
+ * Envoy unloads it. Loading and releasing any module wait while it runs, so it must return
+ * promptly, must not load or release a module, and must not wait for a lock that the module holds
+ * while it calls Envoy.
  *
  * @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
  * until this function returns.
@@ -793,10 +797,12 @@ bool envoy_dynamic_module_on_program_get_memory_usage(
  *
  * Optional. Envoy calls it only after envoy_dynamic_module_on_program_init succeeded, from the
  * thread that loads or releases a configuration of the module, which can be any thread, while
- * other threads of the module may allocate and free memory. Envoy calls it while it holds a
- * process-wide lock that loading and unloading any module waits on, so it must return promptly and
- * must not call back into Envoy, except to log. A load whose configuration requests a stricter
- * limit fails when the module does not export this function or this function returns false.
+ * other threads of the module may allocate and free memory, so it can only call the callbacks that
+ * any thread can call, such as the logging callbacks. Envoy never runs two calls of it at once.
+ * Loading and releasing any module wait while it runs, so it must return promptly, must not load or
+ * release a module, and must not wait for a lock that the module holds while it calls Envoy. A load
+ * whose configuration requests a stricter limit fails when the module does not export this
+ * function or this function returns false.
  *
  * @param limit_bytes is the memory limit in bytes, at most 2^62, or 0 to remove the limit that
  * Envoy set. Under a limit, the module refuses any allocation that would make the bytes it counts

@@ -18,11 +18,12 @@ OnProgramGetMemoryUsageType DynamicModule::resolveOnProgramGetMemoryUsage() cons
       .value_or(nullptr);
 }
 
-void DynamicModule::registerLoaded(absl::string_view name) {
+void DynamicModule::registerLoaded(absl::string_view name, bool newly_loaded) {
   if (registered_) {
     return;
   }
-  registerLoadedModule(handle_, static_module_name_, name, on_program_get_memory_usage_);
+  registerLoadedModule(handle_, static_module_name_, name, on_program_get_memory_usage_,
+                       newly_loaded);
   registered_ = true;
 }
 

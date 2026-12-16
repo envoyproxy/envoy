@@ -39,7 +39,7 @@ struct RegisteredModule {
 using ModuleKey = std::pair<const void*, std::string>;
 
 // Loads and releases can run on any thread, since the last holder of a module can release it on
-// any thread and the Hickory DNS resolver loads a static module on a worker.
+// any thread and the Hickory DNS resolver of a UDP DNS filter loads a static module on a worker.
 struct ModuleRegistry {
   absl::Mutex mutex;
   absl::flat_hash_map<ModuleKey, RegisteredModule> modules ABSL_GUARDED_BY(mutex);
@@ -78,20 +78,28 @@ uint64_t takeNewRefusedAllocations(RegisteredModule& module, const MemoryUsage& 
 
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
                           absl::string_view name,
-                          OnProgramGetMemoryUsageType on_program_get_memory_usage) {
+                          OnProgramGetMemoryUsageType on_program_get_memory_usage,
+                          bool newly_loaded) {
   ModuleRegistry& registry = moduleRegistry();
   absl::MutexLock lock(registry.mutex);
   const ModuleKey key(handle, std::string(static_module_name));
   auto [it, inserted] = registry.modules.try_emplace(key);
   if (inserted) {
-    // A module that stayed loaded since an earlier registration keeps the refusals that were
-    // counted then.
-    const std::optional<MemoryUsage> usage =
-        callOnProgramGetMemoryUsage(on_program_get_memory_usage);
-    it->second = RegisteredModule{
-        std::string(name), 0, on_program_get_memory_usage,
-        usage.has_value() ? std::optional<uint64_t>(usage->refused_allocations) : std::nullopt};
-    // It also keeps a limit that it refused to remove.
+    // A module whose refusals the loader knows that no earlier load counted counts every refusal.
+    // A static module, and one that stayed loaded since an earlier registration, count only the
+    // refusals after their first report from now on, so that refusals that an earlier load counted
+    // do not count again.
+    std::optional<uint64_t> counted_refused_allocations;
+    if (newly_loaded) {
+      counted_refused_allocations = 0;
+    } else if (const std::optional<MemoryUsage> usage =
+                   callOnProgramGetMemoryUsage(on_program_get_memory_usage);
+               usage.has_value()) {
+      counted_refused_allocations = usage->refused_allocations;
+    }
+    it->second = RegisteredModule{std::string(name), 0, on_program_get_memory_usage,
+                                  counted_refused_allocations};
+    // A module that stayed loaded also keeps a limit that it refused to remove.
     if (auto retained = registry.retained_memory_limits.find(key);
         retained != registry.retained_memory_limits.end()) {
       it->second.applied_memory_limit_bytes = retained->second;

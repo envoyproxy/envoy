@@ -88,7 +88,8 @@ public:
 private:
   void report();
 
-  Stats::Scope& scope_;
+  // Shared, since the server destroys its server scope before the singletons that it pins.
+  const Stats::ScopeSharedPtr scope_;
   const std::chrono::milliseconds interval_;
   // The sanitized names whose reserved bytes gauge the last report set.
   absl::flat_hash_set<std::string> reported_names_;
