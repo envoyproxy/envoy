@@ -343,18 +343,19 @@ threads still counts, so a small limit can fail to apply while the module holds 
 Envoy calls ``envoy_dynamic_module_on_program_get_memory_usage`` from the timer of the memory
 statistics, while it holds the process-wide lock that loading and unloading any module wait on, from
 each refresh of a memory monitor on the main thread, at each load shed decision on the thread that
-makes it, and, under the same lock, when a module is first loaded or last released and once more
-when the server shuts down, so calls can overlap. A ``TrackingAllocator`` answers with a few atomic
-loads.
+makes it, and, under the same lock, when a load finds no other holder of the module, when its last
+holder releases it and once more when the server shuts down, so calls can overlap. A
+``TrackingAllocator`` answers with a few atomic loads.
 
 Graph and alert on these statistics:
 
 * Graph ``dynamic_modules.memory.reserved_bytes`` against ``dynamic_modules.memory.limit_bytes``
   for each ``module_name``. These gauges lag by up to a stats flush interval, while a load shed
   point reads the memory at each decision.
-* Graph the memory monitor's ``overload.<resource>.pressure``, and alert on its
-  ``overload.<resource>.failed_updates``, which counts the refreshes at which the module reported no
-  memory. A module that never reports leaves the pressure at 0, so its load shed points never shed.
+* Graph the memory monitor's ``overload.<resource>.pressure``, a percentage from 0 to 100 while
+  trigger thresholds run from 0 to 1, and alert on its ``overload.<resource>.failed_updates``, which
+  counts the refreshes at which the module reported no memory. A module that never reports leaves
+  the pressure at 0, so its load shed points never shed.
 * Graph the load shed point's ``overload.<name>.shed_load_count``. Its ``scale_percent`` stays 0
   when its triggers are on a synchronous monitor such as the memory monitor. Some filters get no
   load shed point, such as one on a listener that bypasses the overload manager, as :ref:`load shed
