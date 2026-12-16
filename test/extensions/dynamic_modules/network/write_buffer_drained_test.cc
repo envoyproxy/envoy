@@ -65,6 +65,15 @@ void onDrainedThatWrites(envoy_dynamic_module_type_network_filter_envoy_ptr filt
   }
 }
 
+// Closes the connection from inside the event. The Rust SDK's CatchUnwind does the same when a hook
+// panics.
+void onDrainedThatCloses(envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+                         envoy_dynamic_module_type_network_filter_module_ptr) {
+  ++g_drained_events;
+  static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr)
+      ->close(Network::ConnectionCloseType::FlushWrite);
+}
+
 // A dynamic module network filter on a real ConnectionImpl. The transport socket and the
 // dispatcher are mocks, as in MockTransportConnectionImplTest, so each test drives the writes,
 // reads and closes itself, and the scheduled delivery runs only when the test runs it.
@@ -213,6 +222,17 @@ TEST_F(WriteBufferDrainedConnectionTest, ADrainInsideTheEventSchedulesTheNextOne
   EXPECT_EQ(1u, g_drained_events);
   runDelivery();
   EXPECT_EQ(2u, g_drained_events);
+}
+
+// The close destroys the delivery callback while it is running. The event is raised once, and
+// nothing is delivered after the close.
+TEST_F(WriteBufferDrainedConnectionTest, CloseInsideTheEventDestroysTheRunningDelivery) {
+  config_->on_network_filter_write_buffer_drained_ = onDrainedThatCloses;
+  writeAndFlush("abc");
+  runDelivery();
+  EXPECT_EQ(1u, g_drained_events);
+  EXPECT_EQ(Network::Connection::State::Closed, connection_->state());
+  EXPECT_EQ(nullptr, drained_cb_);
 }
 
 TEST_F(WriteBufferDrainedConnectionTest, WritesBeforeTheDeliveryShareOneEvent) {

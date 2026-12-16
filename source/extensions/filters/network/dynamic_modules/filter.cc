@@ -172,7 +172,9 @@ void DynamicModuleNetworkFilter::onEvent(Network::ConnectionEvent event) {
   if (event == Network::ConnectionEvent::RemoteClose ||
       event == Network::ConnectionEvent::LocalClose) {
     // Nothing more can be written once the connection has closed, and the filter can outlive it,
-    // so a pending delivery is cancelled here on the worker.
+    // so a pending delivery is cancelled here on the worker. The module can close the connection
+    // from inside that delivery, so this can destroy the callback that is running. That is safe
+    // because deliverWriteBufferDrained() touches nothing of the callback after the module returns.
     write_buffer_drained_callback_.reset();
   }
   HookScope hook_scope(*this);
@@ -319,7 +321,7 @@ void DynamicModuleNetworkFilter::deliverWriteBufferDrained() {
   }
   const std::optional<uint64_t> buffered = connection().writeBufferLength();
   if (!buffered.has_value() || *buffered != 0) {
-    // A later write that empties the buffer posts again.
+    // A later write that empties the buffer schedules the delivery again.
     return;
   }
   onWriteBufferDrained();

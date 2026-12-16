@@ -7496,14 +7496,17 @@ fn test_span_is_sampled() {
   assert!(!span.is_sampled());
 }
 
-static NETWORK_CLOSE_CALLED: AtomicBool = AtomicBool::new(false);
+// Thread-local so that tests running in parallel don't see each other's close.
+thread_local! {
+  static NETWORK_CLOSE_CALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_close(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
   _close_type: abi::envoy_dynamic_module_type_network_connection_close_type,
 ) {
-  NETWORK_CLOSE_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+  NETWORK_CLOSE_CALLED.with(|called| called.set(true));
 }
 
 static LISTENER_CLOSE_SOCKET_CALLED: AtomicBool = AtomicBool::new(false);
@@ -7559,7 +7562,7 @@ fn test_catch_unwind_network_filter_panic() {
     }
   }
 
-  NETWORK_CLOSE_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  NETWORK_CLOSE_CALLED.with(|called| called.set(false));
 
   let mut envoy_filter = network::EnvoyNetworkFilterImpl {
     raw: std::ptr::null_mut(),
@@ -7571,7 +7574,7 @@ fn test_catch_unwind_network_filter_panic() {
     status,
     abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration,
   );
-  assert!(NETWORK_CLOSE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(NETWORK_CLOSE_CALLED.with(std::cell::Cell::get));
 }
 
 #[test]
@@ -7641,7 +7644,7 @@ fn test_catch_unwind_network_on_write_panic() {
     }
   }
 
-  NETWORK_CLOSE_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  NETWORK_CLOSE_CALLED.with(|called| called.set(false));
 
   let mut envoy_filter = network::EnvoyNetworkFilterImpl {
     raw: std::ptr::null_mut(),
@@ -7653,7 +7656,7 @@ fn test_catch_unwind_network_on_write_panic() {
     status,
     abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration,
   );
-  assert!(NETWORK_CLOSE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(NETWORK_CLOSE_CALLED.with(std::cell::Cell::get));
 }
 
 #[test]
@@ -7686,10 +7689,10 @@ fn test_catch_unwind_network_write_buffer_drained() {
 
   // A panic in the event is caught and closes the connection, and the filter isn't called again.
   DRAINED_CALLS.with(|calls| calls.set(0));
-  NETWORK_CLOSE_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  NETWORK_CLOSE_CALLED.with(|called| called.set(false));
   let mut wrapper = CatchUnwind::new(DrainedFilter { panic: true });
   NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
-  assert!(NETWORK_CLOSE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(NETWORK_CLOSE_CALLED.with(std::cell::Cell::get));
   NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
   assert_eq!(DRAINED_CALLS.with(std::cell::Cell::get), 1);
 }
