@@ -518,6 +518,45 @@ TEST_P(DynamicModulesIntegrationTest,
   expectNoCppHookAfterThrow(0);
 }
 
+// A callout stream hook that throws inside the local reply hook of the filter's own reply leaves
+// that reply to go out. The request headers hook that sent it goes on after the throw, which the
+// counter sees once.
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionInsideItsOwnLocalReplyKeepsTheReply) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  initializeFilter("throw_in_hook", "http_stream_reset_in_own_local_reply");
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("403", response->headers().Status()->value().getStringView());
+  expectNoCppHookAfterThrow(1);
+}
+
+// A callout stream hook that throws while the request headers hook resets that stream resets the
+// downstream stream, and the request headers hook returns its stop status.
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterNestedExceptionInRequestHeadersResetsTheStream) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  initializeFilter("throw_in_hook", "http_stream_reset_in_request_headers");
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForReset());
+
+  EXPECT_FALSE(response->complete());
+  expectNoCppHookAfterThrow(0);
+}
+
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterCalloutStreamHeadersExceptionResetsTheStream) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  expectCppHookExceptionResetsTheStream("http_stream_headers");
+}
+
 // Sets a small buffer limit and adds cluster_1 on a second upstream for the callout streams, then
 // sends a request whose large response from cluster_0 takes the downstream connection above its
 // high watermark.

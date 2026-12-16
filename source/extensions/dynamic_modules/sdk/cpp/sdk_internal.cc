@@ -356,8 +356,9 @@ std::unique_ptr<ChildSpan> SpanImpl::spawnChild(std::string_view operation) {
 // What the SDK does to the stream the first time a hook of an HTTP filter throws, on top of
 // returning the hook's fail-closed status, as the Rust SDK does.
 enum class HttpHookFailure {
-  // Sends a 500 local reply, unless the stream already has a local reply. For the request path,
-  // where nothing has been sent downstream yet.
+  // Sends a 500 local reply, unless the filter sent its own local reply. For the request path,
+  // where
+  // nothing has been sent downstream yet.
   LocalReply,
   // Resets the stream. For the response path and the asynchronous hooks, where a response may
   // already be on its way downstream.
@@ -366,6 +367,11 @@ enum class HttpHookFailure {
   // outcome of the stream, so stopping the filter there would leave nothing to end the stream.
   LogOnly,
 };
+
+// How many watermark hooks of the module's HTTP filters are on the stack of this thread. A hook of
+// one filter can run inside a watermark hook of another, as when that one continues the stream, so
+// the count covers every filter of the module rather than each filter's own.
+static thread_local uint32_t http_watermark_hook_depth = 0;
 
 // HttpFilterHandle implementation
 class HttpFilterHandleImpl : public HttpFilterHandle {
@@ -385,16 +391,16 @@ public:
 
   // Marks the filter failed after a hook threw and ends the stream once, unless the failure is
   // LogOnly. A nested hook of the same filter can throw first and end the stream, so a later
-  // failure does nothing. Inside a watermark hook, Envoy walks the stream's watermark callbacks,
-  // which ending the stream from there would free, so the stream ends from a scheduled event
-  // instead. The event comes from a scheduler of its own with the id 0, which the filter's
-  // scheduler never hands out.
+  // failure does nothing. Inside a watermark hook of a filter of the module, Envoy walks the
+  // stream's watermark callbacks, which ending the stream from there would free, so the stream ends
+  // from a scheduled event instead. The event comes from a scheduler of its own with the id 0,
+  // which the filter's scheduler never hands out.
   void fail(HttpHookFailure failure) noexcept {
     if (failure == HttpHookFailure::LogOnly || failed_) {
       return;
     }
     failed_ = true;
-    if (watermark_hook_depth_ == 0) {
+    if (http_watermark_hook_depth == 0) {
       endStream(failure);
       return;
     }
@@ -1156,9 +1162,8 @@ public:
   // later body hook that returns Continue would release the headers that the hook that threw had
   // stopped.
   bool failed_ = false;
-  // How many watermark hooks of the filter are on the stack, during which the stream is ended from
-  // the event that failure_scheduler_ delivers, and the failure that event carries out.
-  uint32_t watermark_hook_depth_ = 0;
+  // The failure that the event of failure_scheduler_ carries out, after a hook threw inside a
+  // watermark hook.
   HttpHookFailure deferred_failure_ = HttpHookFailure::LogOnly;
   void* failure_scheduler_ = nullptr;
 };
@@ -1564,12 +1569,13 @@ envoy_dynamic_module_type_http_filter_module_ptr envoy_dynamic_module_on_http_fi
 void envoy_dynamic_module_on_http_filter_destroy(
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr) {
   failClosedVoid("envoy_dynamic_module_on_http_filter_destroy", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+    // Owned before the module runs, so that the handle is freed even if onDestroy throws.
+    std::unique_ptr<HttpFilterHandleImpl> plugin_handle(
+        unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr));
     if (plugin_handle == nullptr) {
       return;
     }
     plugin_handle->plugin_->onDestroy();
-    delete plugin_handle;
   });
 }
 
@@ -1849,12 +1855,12 @@ void envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_wate
       !plugin_handle->downstream_watermark_callbacks_) {
     return;
   }
-  ++plugin_handle->watermark_hook_depth_;
+  ++http_watermark_hook_depth;
   runHttpFilterHookVoid(
       "envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark",
       *plugin_handle, HttpHookFailure::LogOnly,
       [&]() { plugin_handle->downstream_watermark_callbacks_->onAboveWriteBufferHighWatermark(); });
-  --plugin_handle->watermark_hook_depth_;
+  --http_watermark_hook_depth;
 }
 
 void envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark(
@@ -1865,12 +1871,12 @@ void envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_water
       !plugin_handle->downstream_watermark_callbacks_) {
     return;
   }
-  ++plugin_handle->watermark_hook_depth_;
+  ++http_watermark_hook_depth;
   runHttpFilterHookVoid(
       "envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark",
       *plugin_handle, HttpHookFailure::LogOnly,
       [&]() { plugin_handle->downstream_watermark_callbacks_->onBelowWriteBufferLowWatermark(); });
-  --plugin_handle->watermark_hook_depth_;
+  --http_watermark_hook_depth;
 }
 
 envoy_dynamic_module_type_on_http_filter_local_reply_status
@@ -1899,8 +1905,9 @@ envoy_dynamic_module_on_http_filter_local_reply(
   // drops a reset or a reply made from inside a local reply hook. The failed filter's response
   // hooks would then hold a reply that another filter sent, so the stream is reset instead. The
   // filter's own reply, sent before this hook, skips those hooks and goes out, unless the module
-  // asked for the reset.
-  if (!failed_before && plugin_handle->failed_) {
+  // asked for the reset. Inside a watermark hook the failure already waits for a scheduled event,
+  // which ends the stream outside Envoy's walk over the watermark callbacks.
+  if (!failed_before && plugin_handle->failed_ && http_watermark_hook_depth == 0) {
     return own_reply &&
                    module_status !=
                        envoy_dynamic_module_type_on_http_filter_local_reply_status_ContinueAndResetStream

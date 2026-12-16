@@ -206,6 +206,12 @@ struct ThrowInHookMetrics {
 // - local_reply sends a 403 from the request headers hook, whose local reply hook throws.
 // - http_stream_reset_in_local_reply starts a callout stream that the local reply hook of the
 //   route's direct response resets, and the stream's reset hook throws.
+// - http_stream_reset_in_own_local_reply does the same from the local reply hook of the 403 that
+//   the request headers hook sends.
+// - http_stream_reset_in_request_headers starts a callout stream and resets it from the request
+//   headers hook, and the stream's reset hook throws.
+// - http_stream_headers starts a callout stream, stops the request headers and throws when the
+//   callout's response headers arrive.
 // - downstream_watermark throws from the high watermark hook.
 // - http_stream_reset_in_watermark starts a callout stream that the high watermark hook resets,
 //   and the stream's reset hook throws.
@@ -229,19 +235,26 @@ public:
       handle_.httpCallout("cluster_0", headers, "", 5000, *this);
       return HeadersStatus::Stop;
     }
-    if (hook_ == "http_stream_reset_in_local_reply" || hook_ == "http_stream_reset_in_watermark") {
+    if (hook_.starts_with("http_stream_")) {
       const HeaderView headers[] = {
           {":method", "POST"}, {":path", "/stream"}, {":authority", "callout"}};
       stream_id_ = handle_
                        .startHttpStream(hook_ == "http_stream_reset_in_watermark" ? "cluster_1"
                                                                                   : "cluster_0",
-                                        headers, "", false, 5000, *this)
+                                        headers, "", hook_ == "http_stream_headers", 5000, *this)
                        .second;
+    }
+    if (hook_ == "http_stream_reset_in_request_headers") {
+      resetCalloutStream();
+    }
+    if (hook_ == "http_stream_headers") {
+      return HeadersStatus::Stop;
     }
     if (hook_ == "downstream_watermark" || hook_ == "http_stream_reset_in_watermark") {
       handle_.setDownstreamWatermarkCallbacks(*this);
     }
-    if (hook_ == "request_headers_after_local_reply" || hook_ == "local_reply") {
+    if (hook_ == "request_headers_after_local_reply" || hook_ == "local_reply" ||
+        hook_ == "http_stream_reset_in_own_local_reply") {
       handle_.sendLocalResponse(403, {}, "denied", "throw_in_hook_denied");
       reached("request_headers_after_local_reply");
     }
@@ -269,7 +282,8 @@ public:
   }
   LocalReplyStatus onLocalReply(uint32_t, std::string_view, bool) override {
     reached("local_reply");
-    if (hook_ == "http_stream_reset_in_local_reply") {
+    if (hook_ == "http_stream_reset_in_local_reply" ||
+        hook_ == "http_stream_reset_in_own_local_reply") {
       resetCalloutStream();
     }
     return LocalReplyStatus::Continue;
