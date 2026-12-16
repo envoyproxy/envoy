@@ -136,9 +136,9 @@ message DynamicModuleConfig {
   // another reason, enforces its limit on live traffic until the client destroys it. When the
   // client releases a configuration, the limit returns to the strictest limit that the remaining
   // configurations request, or the module has no limit when none of them requests one, unless the
-  // module refuses to raise or remove its limit, which the client logs. Envoy keeps the most recent
-  // TLS handshaker configuration, and so its request, until another TLS handshaker configuration
-  // replaces it.
+  // module refuses to raise or remove its limit, which the client logs. The client keeps the most
+  // recent dynamic module TLS handshaker configuration, and so its request, until another dynamic
+  // module TLS handshaker configuration replaces it, including one that fails to load.
   //
   // A configuration that requests a stricter limit fails when the module does not support memory
   // limits or rejects the value, for example because it already holds more memory than the limit.

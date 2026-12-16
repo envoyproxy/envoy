@@ -279,27 +279,30 @@ that requests a stricter limit applies it before its extension uses the module, 
 that lowers the limit takes effect while the old configuration drains. A configuration that Envoy
 rejects or removes takes its request with it, so the limit returns to the strictest remaining
 request, and Envoy removes the limit when no configuration requests one. Envoy keeps the most recent
-TLS handshaker configuration, and so its request, until another TLS handshaker configuration
-replaces it. A module that refuses to raise its limit keeps it, which Envoy logs, until a later
-release retries the raise or a request stricter than the kept limit lowers it, and a module that
-refuses to remove its limit keeps it until the next configuration that requests a limit. Envoy
-passes the removal only after it set a limit. A module that also sets a limit of its own on the same
-allocator has it overwritten when Envoy sets one and cleared when Envoy removes it, so a module does
-not set its own limit when its configurations set ``memory_limit_bytes``.
+dynamic module TLS handshaker configuration, and so its request, until another dynamic module TLS
+handshaker configuration replaces it, including one that fails to load. A module that refuses to
+raise its limit keeps it, which Envoy logs, until a later release retries the raise or a request
+stricter than the kept limit lowers it, and a module that refuses to remove its limit keeps it until
+the next configuration that requests a limit. Envoy passes the removal only after it set a limit. A
+module that also sets a limit of its own on the same allocator has it overwritten when Envoy sets
+one and cleared when Envoy removes it, so a module does not set its own limit when its
+configurations set ``memory_limit_bytes``.
 
 A load whose configuration requests a stricter limit fails, and ``memory_limit_error`` above counts
 it, when the module does not implement the hook or rejects the limit, for example because it already
 holds more memory. A synchronous load, including from a cached remote module, then rejects the
-configuration. A module fetched asynchronously instead leaves its extension uninstalled like a failed
-fetch, which counts only ``memory_limit_error`` and not ``remote_fetch_error``. A configuration
-applies a stricter limit when Envoy creates it, so a configuration that is still warming, or that
-Envoy rejects later for another reason, enforces its limit on live traffic until Envoy destroys it.
-A module built with the Rust SDK enforces the limit once it passes the ``TrackingAllocator`` that
-is its global allocator to ``memory::report_memory_usage``, and a ``TrackingAllocator`` that has
-counted no allocation, such as one that is not its global allocator, refuses the limit. The idle
-credit of its threads counts against the limit, so set the limit with headroom above the memory
-that the module uses. A refused allocation aborts the process unless the module allocates with a
-fallible API such as ``Vec::try_reserve``, so shed load before the module reaches its limit.
+configuration, except that a TLS handshaker, which cannot reject its configuration, closes the
+connections that it would serve. A module fetched asynchronously instead leaves its extension
+uninstalled like a failed fetch, which counts only ``memory_limit_error`` and not
+``remote_fetch_error``. A configuration applies a stricter limit when Envoy creates it, so a
+configuration that is still warming, or that Envoy rejects later for another reason, enforces its
+limit on live traffic until Envoy destroys it. A module built with the Rust SDK enforces the limit
+once it passes the ``TrackingAllocator`` that is its global allocator to
+``memory::report_memory_usage``, and a ``TrackingAllocator`` that has counted no allocation, such as
+one that is not its global allocator, refuses the limit. The idle credit of its threads counts
+against the limit, so set the limit with headroom above the memory that the module uses. A refused
+allocation aborts the process unless the module allocates with a fallible API such as
+``Vec::try_reserve``, so shed load before the module reaches its limit.
 
 Logging
 ---------------------------
