@@ -7,6 +7,6 @@ details ``dynamic_module_filter_exception``, unless the filter sent its own loca
 exception in a response hook or an asynchronous hook resets the stream. The filter is not called
 again after that, apart from ``onDestroy``, so a module that continued to serve a stream after a
 caught exception in one of those hooks no longer does. An exception in a notification hook, such as
-a watermark or the local reply hook, is only logged, as before. A callout hook that throws inside a
-watermark hook ends the stream from a scheduled event, and one inside the local reply hook of
-another filter's reply resets the stream.
+a watermark or the local reply hook, is only logged, as before. A hook that throws inside a
+watermark hook of one of the module's own filters ends the stream from a scheduled event, and one
+inside the local reply hook of another filter's reply resets the stream.

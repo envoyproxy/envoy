@@ -1414,7 +1414,8 @@ template <class T> void* wrapPointer(const T* ptr) {
 // Runs a hook of the filter behind HANDLE through the exception barrier. A hook that throws ends
 // the stream as FAILURE says, and a failed filter is never called again, so its hooks return
 // FAIL_CLOSED at once. A hook that returns after a nested hook of the same filter failed it
-// returns FAIL_CLOSED too, since the stream is ending.
+// returns FAIL_CLOSED too, since the stream is ending. Every per-stream hook of the HTTP filter
+// runs through this or runHttpFilterHookVoid, apart from destroy, which always runs onDestroy.
 template <class Status, class Body>
 Status runHttpFilterHook(const char* function_name, HttpFilterHandleImpl& handle,
                          HttpHookFailure failure, Status fail_closed, Body&& body) noexcept {
