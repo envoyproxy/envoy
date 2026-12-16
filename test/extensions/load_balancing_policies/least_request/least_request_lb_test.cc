@@ -652,7 +652,8 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsWeightedSchedule) {
   EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
 }
 
-// The guard is read when a rebuild is due, so turning it off reaches a balancer that exists.
+// The guard is read on each pick rather than latched at construction, so turning it off and back
+// on reaches a balancer that exists.
 TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) {
   TestScopedRuntime scoped_runtime;
   envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;

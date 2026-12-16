@@ -572,8 +572,9 @@ private:
   Common::CallbackHandlePtr member_update_cb_;
   absl::flat_hash_set<uint32_t> dirty_priorities_;
   // Set when an EDF schedule is built during a slow start window, and cleared by the rebuild after
-  // the window ends. A host update after the window leaves it set, so that rebuild runs anyway.
-  bool built_in_slow_start_{false};
+  // the window ends. A host update after the window leaves it set, since it rebuilds only its own
+  // priority and the other priorities may still hold schedules built during the window.
+  bool rebuild_after_slow_start_{false};
 
 protected:
   // Slow start related config

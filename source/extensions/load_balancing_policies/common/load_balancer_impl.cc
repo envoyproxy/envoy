@@ -1063,10 +1063,10 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
     }
 
     // A schedule built during slow start holds slow start weights, and a pick reinserts only the
-    // host it picks, so the first pick or peek after the window rebuilds it with the full weights,
-    // or with no schedule at all when the weights are equal.
+    // host it picks, so while the runtime guard is on the first pick or peek after the window
+    // rebuilds it with the full weights, or with no schedule at all when the weights are equal.
     if (in_slow_start) {
-      built_in_slow_start_ = true;
+      rebuild_after_slow_start_ = true;
     }
 
     // Populate the scheduler with the host list with a randomized starting point.
@@ -1122,17 +1122,15 @@ bool EdfLoadBalancerBase::noHostsAreInSlowStart() const {
 void EdfLoadBalancerBase::refreshIfSlowStartEnded() {
   // The guard is read before the clock, so while it is off this check reads no clock, and turning
   // it on reaches a balancer whose window has already ended.
-  if (!built_in_slow_start_ ||
+  if (!rebuild_after_slow_start_ ||
       !ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start") ||
       !noHostsAreInSlowStart()) {
     return;
   }
   // The window ends for every priority at once, so one rebuild covers them all.
-  built_in_slow_start_ = false;
+  rebuild_after_slow_start_ = false;
   ENVOY_LOG(debug, "slow start window ended, rebuilding the load balancer");
-  for (uint32_t priority = 0; priority < priority_set_.hostSetsPerPriority().size(); ++priority) {
-    refresh(priority);
-  }
+  initialize();
   // The randoms stashed for hosts peeked from the old schedules would pair them with picks from the
   // new ones, so drop them as a host update does.
   stashed_random_.clear();
