@@ -257,7 +257,9 @@ RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_
       cluster_manager_.getThreadLocalCluster(info()->name());
   // A cluster that replaced this one under the same name has its own hosts, pools and bounds.
   if (thread_local_cluster == nullptr || thread_local_cluster->info() != info()) {
-    ENVOY_LOG(debug, "reverse_connection: cluster {} is not this worker's; not onboarding node {}.",
+    ENVOY_LOG(debug,
+              "reverse_connection: this worker has no cluster {} or holds a replacement of it; "
+              "not onboarding node {}.",
               info()->name(), node_id);
     return TunnelOnboardingResult::PoolUnavailable;
   }
@@ -362,7 +364,7 @@ RevConCluster::openIdleConnection(Upstream::ThreadLocalCluster& thread_local_clu
     return TunnelOnboardingResult::ConnectFailed;
   case Http::ConnectionPool::OpenIdleConnectionResult::NotSupported:
   case Http::ConnectionPool::OpenIdleConnectionResult::Draining:
-    ENVOY_LOG(debug, "reverse_connection: the pool of host {} is draining or not HTTP/2.",
+    ENVOY_LOG(debug, "reverse_connection: the pool of host {} is draining or not HTTP/2 only.",
               host->hostname());
     return TunnelOnboardingResult::PoolUnavailable;
   }

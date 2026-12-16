@@ -2792,6 +2792,8 @@ public:
   }
 
   void TearDown() override {
+    // A test's hook captures its own locals, which are gone by now.
+    before_pool_ = nullptr;
     // The pools close their connections, and so their tunnels, while the socket manager is alive.
     clearPools();
     worker_dispatcher_->clearDeferredDeleteList();

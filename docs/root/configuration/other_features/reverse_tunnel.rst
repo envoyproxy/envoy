@@ -450,12 +450,11 @@ tunnel parked on another worker. Each initiator worker dials its own ``connectio
 each responder host, as :ref:`Connection count semantics <config_reverse_tunnel_connection_count>`
 describes, and the responder places each new tunnel on the worker with the fewest parked or
 onboarded tunnels to that node, unless the reverse tunnel filter sets ``skip_rebalancing``. So the
-initiator's worker
-count times ``connection_count`` must be at least the responder's worker count times the peak number
-of requests in flight to the node on one responder worker. A reverse tunnel filter with
-``enable_connection_limit`` also caps the tunnels it accepts per node at the upstream socket
-interface's ``max_connections_per_node``. That cap applies on each responder worker, and it is best
-effort.
+initiator's worker count times ``connection_count`` must be at least the responder's worker count
+times the peak number of requests in flight to the node on one responder worker. A reverse tunnel
+filter with ``enable_connection_limit`` also caps the tunnels it accepts per node at the upstream
+socket interface's ``max_connections_per_node``. That cap applies on each responder worker, and it
+is best effort.
 
 Every HTTP/1.1 request in flight holds a connection of the cluster, and so does every idle pooled
 tunnel, so the cluster's ``max_connections`` and ``max_requests`` circuit breakers, each 1024 by

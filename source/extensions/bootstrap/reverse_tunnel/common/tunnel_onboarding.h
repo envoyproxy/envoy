@@ -35,7 +35,9 @@ enum class TunnelOnboardingResult {
   // The overload manager's connection pool load shed point refused the connection.
   LoadShed,
   // The pool's connection did not take the tunnel, the pool could not create the connection, or
-  // the connection took the tunnel and the pool then reported a refusal.
+  // the connection took the tunnel and the pool then reported a refusal. A connection that did not
+  // take the tunnel fails its connect, which the host's and the cluster's connect failure stats
+  // count.
   ConnectFailed,
   // The tunnel is a connection in its node's default-priority HTTP/2 pool.
   Onboarded,
