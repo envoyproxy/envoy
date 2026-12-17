@@ -1,12 +1,12 @@
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
 
 #include <array>
-#include <cstring>
 #include <sstream>
 
 #include "envoy/buffer/buffer.h"
 #include "envoy/network/address.h"
 
+#include "source/common/common/safe_memcpy.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/runtime/runtime_features.h"
 
@@ -58,8 +58,8 @@ uint32_t v2AddrStructLen(const Network::Address::Ip& src, const Network::Address
 }
 
 // Writes the address bytes straight from the Ip object. Formatting the address to a string
-// and re-parsing it must be avoided: a scoped IPv6 address stringifies with its zone id
-// (e.g. "fe80::1%1"), which the parser rejects by throwing.
+// and re-parsing it must be avoided: a scoped IPv6 address is rendered with its zone id,
+// which the parser rejects by throwing.
 void addV2Address(const Network::Address::Ip& address, bool as_ipv6, Buffer::Instance& out) {
   if (!as_ipv6) {
     const uint32_t net_addr = address.ipv4()->address();
@@ -72,7 +72,7 @@ void addV2Address(const Network::Address::Ip& address, bool as_ipv6, Buffer::Ins
     mapped[10] = 0xff;
     mapped[11] = 0xff;
     const uint32_t net_addr = address.ipv4()->address();
-    memcpy(&mapped[12], &net_addr, 4);
+    safeMemcpyUnsafeDst(&mapped[12], &net_addr);
     out.add(mapped.data(), mapped.size());
   }
 }
@@ -109,8 +109,8 @@ void generateV2HeaderInternal(const Network::Address::Ip& src, const Network::Ad
   const uint8_t version_and_command = PROXY_PROTO_V2_VERSION << 4 | PROXY_PROTO_V2_ONBEHALF_OF;
   out.add(&version_and_command, 1);
 
-  uint8_t address_family_and_protocol =
-      (as_ipv6 ? PROXY_PROTO_V2_AF_INET6 : PROXY_PROTO_V2_AF_INET) << 4;
+  uint8_t address_family_and_protocol = (as_ipv6 ? PROXY_PROTO_V2_AF_INET6 : PROXY_PROTO_V2_AF_INET)
+                                        << 4;
   address_family_and_protocol |= PROXY_PROTO_V2_TRANSPORT_STREAM;
   out.add(&address_family_and_protocol, 1);
 

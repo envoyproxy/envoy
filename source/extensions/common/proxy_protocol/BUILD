@@ -18,6 +18,7 @@ envoy_cc_library(
         "//envoy/buffer:buffer_interface",
         "//envoy/network:address_interface",
         "//envoy/network:connection_interface",
+        "//source/common/common:safe_memcpy_lib",
         "//source/common/network:address_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
