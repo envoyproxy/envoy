@@ -73,7 +73,8 @@ void ActiveStreamListenerBase::newConnection(Network::ConnectionSocketPtr&& sock
 
 ActiveConnections::ActiveConnections(OwnedActiveStreamListenerBase& listener,
                                      const Network::FilterChain& filter_chain)
-    : listener_(listener), filter_chain_(filter_chain) {}
+    : listener_(listener), filter_chain_(filter_chain),
+      filter_chain_owner_(filter_chain.ownerForConnections()) {}
 
 ActiveConnections::~ActiveConnections() {
   // connections should be defer deleted already.
