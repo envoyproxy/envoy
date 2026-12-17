@@ -27,6 +27,10 @@ void initializeUpstreamTlsContextConfig(
     const ClientSslTransportOptions& options,
     envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& tls_context,
     bool connect_to_upstream) {
+  if (options.certificate_compression_.has_value()) {
+    *tls_context.mutable_common_tls_context()->mutable_certificate_compression() =
+        *options.certificate_compression_;
+  }
   const std::string rundir = TestEnvironment::runfilesDirectory();
   if (connect_to_upstream) {
     tls_context.mutable_common_tls_context()

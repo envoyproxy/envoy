@@ -1877,6 +1877,7 @@ envoy_cc_test_library(
         "//source/common/quic:active_quic_listener_lib",
         "//source/common/quic:quic_client_factory_lib",
         "//source/common/quic:quic_server_factory_lib",
+        "//source/common/tls:cert_compression_lib",
         "@quiche//:quic_test_tools_session_peer_lib",
     ]) + envoy_select_envoy_mobile_listener([
         "//source/common/listener_manager:listener_manager_lib",
@@ -3871,6 +3872,8 @@ envoy_cc_test(
         ":quic_http_integration_test_lib",
         "//test/test_common:logging_lib",
         "@envoy_api//envoy/extensions/udp_packet_writer/v3:pkg_cc_proto",
+        "@xds//udpa/type/v1:pkg_cc_proto",
+        "@xds//xds/type/v3:pkg_cc_proto",
     ]),
 )
 
