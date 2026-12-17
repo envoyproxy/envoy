@@ -125,13 +125,14 @@ For example, to configure retries to prefer hosts that haven't been attempted al
 :ref:`PreviousHostsPredicate <envoy_v3_api_file_envoy/extensions/retry/host/previous_hosts/v3/previous_hosts.proto>`
 can be used:
 
-.. literalinclude:: /_configs/retry/retry-previous-hosts.yaml
-    :language: yaml
-    :lines: 24-36
-    :emphasize-lines: 6-11
-    :linenos:
-    :lineno-start: 24
-    :caption: :download:`retry-previous-hosts.yaml </_configs/retry/retry-previous-hosts.yaml>`
+.. yamlinclude:: /_configs/retry/retry-previous-hosts.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       route.retry_policy
 
 This will reject hosts previously attempted, retrying host selection a maximum of 3 times. The bound
 on attempts is necessary in order to deal with scenarios in which finding an acceptable host is either
@@ -145,13 +146,14 @@ To reject a host based on its metadata,
 :ref:`OmitHostMetadataConfig <envoy_v3_api_file_envoy/extensions/retry/host/omit_host_metadata/v3/omit_host_metadata_config.proto>`
 can be used:
 
-.. literalinclude:: /_configs/retry/retry-omit-host-metadata.yaml
-    :language: yaml
-    :lines: 24-39
-    :emphasize-lines: 6-14
-    :linenos:
-    :lineno-start: 24
-    :caption: :download:`retry-omit-host-metadata.yaml </_configs/retry/retry-omit-host-metadata.yaml>`
+.. yamlinclude:: /_configs/retry/retry-omit-host-metadata.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       route.retry_policy
 
 This will reject any host with matching (key, value) in its metadata.
 
@@ -162,13 +164,14 @@ To configure retries to attempt other priorities during retries, the built-in
 :ref:`PreviousPrioritiesConfig <envoy_v3_api_file_envoy/extensions/retry/priority/previous_priorities/v3/previous_priorities_config.proto>`
 can be used.
 
-.. literalinclude:: /_configs/retry/retry-previous-priorities.yaml
-    :language: yaml
-    :lines: 24-36
-    :emphasize-lines: 6-11
-    :linenos:
-    :lineno-start: 24
-    :caption: :download:`retry-previous-priorities.yaml </_configs/retry/retry-previous-priorities.yaml>`
+.. yamlinclude:: /_configs/retry/retry-previous-priorities.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       route.retry_policy
 
 This will target priorities in subsequent retry attempts that haven't been already used. The
 :ref:`update_frequency <envoy_v3_api_field_extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig.update_frequency>`
@@ -180,13 +183,14 @@ Combined retry policy
 These plugins can be combined, which will exclude both previously attempted hosts as well as
 previously attempted priorities.
 
-.. literalinclude:: /_configs/retry/retry-combined-hosts-priorities.yaml
-    :language: yaml
-    :lines: 24-41
-    :emphasize-lines: 6-16
-    :linenos:
-    :lineno-start: 24
-    :caption: :download:`retry-combined-hosts-priorities.yaml </_configs/retry/retry-combined-hosts-priorities.yaml>`
+.. yamlinclude:: /_configs/retry/retry-combined-hosts-priorities.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       route.retry_policy
 
 .. _arch_overview_internal_redirects:
 

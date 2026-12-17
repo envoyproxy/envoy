@@ -3,6 +3,7 @@
 #include <string>
 
 #include "envoy/admin/v3/config_dump.pb.h"
+#include "envoy/common/optref.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/metrics/v3/stats.pb.h"
@@ -16,14 +17,18 @@
 #include "source/common/stats/stats_matcher_impl.h"
 
 #include "test/common/stats/stat_test_utility.h"
+#include "test/integration/socket_interface_swap.h"
 #include "test/integration/utility.h"
 #include "test/test_common/stats_utility.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/notification.h"
 #include "gtest/gtest.h"
 #include "spdlog/spdlog.h"
 
+using testing::ContainsRegex;
 using testing::Eq;
 using testing::HasSubstr;
 using testing::Not;
@@ -175,7 +180,7 @@ TEST_P(IntegrationAdminTest, Admin) {
   EXPECT_EQ("200", request("admin", "GET", "/stats/recentlookups", response));
   EXPECT_EQ("text/plain; charset=UTF-8", contentType(response));
   EXPECT_TRUE(absl::StartsWith(response->body(), "   Count Lookup\n")) << response->body();
-  EXPECT_LT(28, response->body().size());
+  EXPECT_THAT(response->body(), ContainsRegex("total: [1-9][0-9]*\n"));
 
   // Now disable recent-lookups tracking and check that we get the error again.
   EXPECT_EQ("200", request("admin", "POST", "/stats/recentlookups/disable", response));
@@ -232,15 +237,13 @@ TEST_P(IntegrationAdminTest, Admin) {
   EXPECT_THAT(response->body(), Eq("{\"stats\":[]}"));
 
   EXPECT_EQ("200", request("admin", "GET", "/stats?format=prometheus", response));
-  EXPECT_THAT(
-      response->body(),
-      HasSubstr("envoy_http_downstream_rq_xx{envoy_response_code_class=\"4\",envoy_http_conn_"
-                "manager_prefix=\"admin\"} 2\n"));
+  EXPECT_THAT(response->body(),
+              HasSubstr("envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix=\"admin\","
+                        "envoy_response_code_class=\"4\"} 2\n"));
   EXPECT_THAT(response->body(), HasSubstr("# TYPE envoy_http_downstream_rq_xx counter\n"));
-  EXPECT_THAT(
-      response->body(),
-      HasSubstr("envoy_listener_admin_http_downstream_rq_xx{envoy_response_code_class=\"4\","
-                "envoy_http_conn_manager_prefix=\"admin\"} 2\n"));
+  EXPECT_THAT(response->body(),
+              HasSubstr("envoy_listener_admin_http_downstream_rq_xx{envoy_http_conn_manager_prefix="
+                        "\"admin\",envoy_response_code_class=\"4\"} 2\n"));
   EXPECT_THAT(response->body(), HasSubstr("# TYPE envoy_cluster_upstream_cx_active gauge\n"));
   EXPECT_THAT(response->body(),
               HasSubstr("envoy_cluster_upstream_cx_active{envoy_cluster_name=\"cluster_0\"} 0\n"));
@@ -264,15 +267,13 @@ TEST_P(IntegrationAdminTest, Admin) {
   }
 
   EXPECT_EQ("200", request("admin", "GET", "/stats/prometheus", response));
-  EXPECT_THAT(
-      response->body(),
-      HasSubstr("envoy_http_downstream_rq_xx{envoy_response_code_class=\"4\",envoy_http_conn_"
-                "manager_prefix=\"admin\"} 2\n"));
+  EXPECT_THAT(response->body(),
+              HasSubstr("envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix=\"admin\","
+                        "envoy_response_code_class=\"4\"} 2\n"));
   EXPECT_THAT(response->body(), HasSubstr("# TYPE envoy_http_downstream_rq_xx counter\n"));
-  EXPECT_THAT(
-      response->body(),
-      HasSubstr("envoy_listener_admin_http_downstream_rq_xx{envoy_response_code_class=\"4\","
-                "envoy_http_conn_manager_prefix=\"admin\"} 2\n"));
+  EXPECT_THAT(response->body(),
+              HasSubstr("envoy_listener_admin_http_downstream_rq_xx{envoy_http_conn_manager_prefix="
+                        "\"admin\",envoy_response_code_class=\"4\"} 2\n"));
   EXPECT_THAT(response->body(), HasSubstr("# TYPE envoy_cluster_upstream_cx_active gauge\n"));
   EXPECT_THAT(response->body(),
               HasSubstr("envoy_cluster_upstream_cx_active{envoy_cluster_name=\"cluster_0\"} 0\n"));
@@ -470,6 +471,35 @@ TEST_P(IntegrationAdminTest, Admin) {
   EXPECT_EQ("OK\n", response->body());
 
   test_server_->waitForCounter("listener_manager.listener_stopped", Eq(1));
+}
+
+// The bootstrap config dump reports the node's live dynamic context params, which bootstrap
+// extensions set via the context provider and which otherwise only appear in xDS discovery
+// requests.
+TEST_P(IntegrationAdminTest, ConfigDumpNodeDynamicParameters) {
+  initialize();
+
+  absl::Status status;
+  absl::Notification param_set;
+  test_server_->server().dispatcher().post([&]() {
+    status = test_server_->server().localInfo().contextProvider().setDynamicContextParam(
+        "type.googleapis.com/some.resource.Type", "some_key", "some_value");
+    param_set.Notify();
+  });
+  param_set.WaitForNotification();
+  ASSERT_OK(status);
+
+  BufferingStreamDecoderPtr response;
+  EXPECT_EQ("200", request("admin", "GET", "/config_dump?mask=bootstrap", response));
+  envoy::admin::v3::ConfigDump config_dump;
+  TestUtility::loadFromJson(response->body(), config_dump);
+  ASSERT_EQ(1, config_dump.configs_size());
+  envoy::admin::v3::BootstrapConfigDump bootstrap_dump;
+  ASSERT_TRUE(config_dump.configs(0).UnpackTo(&bootstrap_dump));
+  const auto& dynamic_params = bootstrap_dump.bootstrap().node().dynamic_parameters();
+  ASSERT_TRUE(dynamic_params.contains("type.googleapis.com/some.resource.Type"));
+  EXPECT_EQ("some_value",
+            dynamic_params.at("type.googleapis.com/some.resource.Type").params().at("some_key"));
 }
 
 // Test Prometheus protobuf format with content negotiation via Accept header, and
@@ -861,6 +891,182 @@ TEST_P(StatsMatcherIntegrationTest, DEPRECATED_FEATURE_TEST(IncludeExact)) {
   initialize();
   makeRequest();
   EXPECT_EQ(response_->body(), "listener_manager.listener_create_success: 1\n");
+}
+
+// Emits num_chunks chunks of chunk_size bytes, counts the chunks produced in num_produced and
+// notifies all_produced after the last one.
+class CountingChunksRequest : public Server::Admin::Request {
+public:
+  CountingChunksRequest(uint32_t num_chunks, uint32_t chunk_size,
+                        std::atomic<uint32_t>& num_produced, absl::Notification& all_produced)
+      : num_chunks_(num_chunks), chunk_size_(chunk_size), num_produced_(num_produced),
+        all_produced_(all_produced) {}
+
+  Http::Code start(Http::ResponseHeaderMap&) override { return Http::Code::OK; }
+  bool nextChunk(Buffer::Instance& response) override {
+    response.add(std::string(chunk_size_, 'a'));
+    if (++num_produced_ < num_chunks_) {
+      return true;
+    }
+    all_produced_.Notify();
+    return false;
+  }
+
+private:
+  const uint32_t num_chunks_;
+  const uint32_t chunk_size_;
+  std::atomic<uint32_t>& num_produced_;
+  absl::Notification& all_produced_;
+};
+
+class AdminFlowControlIntegrationTest : public SocketInterfaceSwap,
+                                        public HttpProtocolIntegrationTest {
+public:
+  static constexpr uint32_t BufferLimit = 16 * 1024;
+  static constexpr uint32_t ChunkSize = 16 * 1024;
+  static constexpr uint32_t NumChunks = 64;
+
+  AdminFlowControlIntegrationTest() : SocketInterfaceSwap(Network::Socket::Type::Stream) {}
+
+  void initializeWithBufferLimit(uint32_t limit) {
+    // Flow control only applies when yielding between chunks.
+    config_helper_.addRuntimeOverride("envoy.reloadable_features.admin_filter_yield_between_chunks",
+                                      "true");
+    config_helper_.addConfigModifier([limit](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      if (limit > 0) {
+        bootstrap.mutable_admin()->mutable_per_connection_buffer_limit_bytes()->set_value(limit);
+      }
+    });
+    initialize();
+    ASSERT_TRUE(test_server_->server().admin()->addStreamingHandler(
+        "/chunks", "chunks",
+        [this](Server::AdminStream&) -> Server::Admin::RequestPtr {
+          return std::make_unique<CountingChunksRequest>(NumChunks, ChunkSize, num_produced_,
+                                                         all_produced_);
+        },
+        true, false));
+    ASSERT_TRUE(test_server_->server().admin()->addHandler(
+        "/body_size", "body_size",
+        [](Http::ResponseHeaderMap&, Buffer::Instance& response,
+           Server::AdminStream& admin_stream) -> Http::Code {
+          const Buffer::Instance* body = admin_stream.getRequestBody();
+          response.add(absl::StrCat(body == nullptr ? 0 : body->length()));
+          return Http::Code::OK;
+        },
+        true, false));
+    // Dispatcher callbacks must be created on the main thread.
+    runOnMainThread([this]() {
+      next_iteration_cb_ = test_server_->server().dispatcher().createSchedulableCallback(
+          [this]() { iteration_done_->Notify(); });
+    });
+  }
+
+  // Starts /chunks on the admin port with writes to the client stalled.
+  IntegrationStreamDecoderPtr startStalledRequest() {
+    write_matcher_->setSourcePort(lookupPort("admin"));
+    write_matcher_->setWriteReturnsEgain();
+    codec_client_ = makeHttpConnection(lookupPort("admin"));
+    return codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
+        {":method", "GET"}, {":path", "/chunks"}, {":scheme", "http"}, {":authority", "admin"}});
+  }
+
+  ~AdminFlowControlIntegrationTest() override {
+    // The callback must be destroyed on the main thread that runs it.
+    if (next_iteration_cb_ != nullptr) {
+      runOnMainThread([this]() { next_iteration_cb_.reset(); });
+    }
+  }
+
+  void runOnMainThread(std::function<void()> cb) {
+    absl::Notification done;
+    test_server_->server().dispatcher().post([&cb, &done]() {
+      cb();
+      done.Notify();
+    });
+    done.WaitForNotification();
+  }
+
+  // Blocks until the main thread has started this many new event loop iterations. A posted
+  // callback alone is not enough, as several posts may run within the same iteration. An unpaused
+  // response produces a chunk per event loop iteration.
+  void waitForMainThreadIterations(uint32_t iterations) {
+    for (uint32_t i = 0; i < iterations; ++i) {
+      absl::Notification done;
+      iteration_done_ = done;
+      // libevent locks the event base, so this is safe off the main thread.
+      next_iteration_cb_->scheduleCallbackNextIteration();
+      done.WaitForNotification();
+      iteration_done_.reset();
+    }
+  }
+
+  std::atomic<uint32_t> num_produced_{0};
+  absl::Notification all_produced_;
+  Event::SchedulableCallbackPtr next_iteration_cb_;
+  OptRef<absl::Notification> iteration_done_;
+};
+
+// Runs each test once per downstream protocol, HTTP/1 and HTTP/2. Admin has no upstream, so the
+// upstream protocol is unused.
+INSTANTIATE_TEST_SUITE_P(Protocols, AdminFlowControlIntegrationTest,
+                         testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
+                             {Http::CodecType::HTTP1, Http::CodecType::HTTP2},
+                             {Http::CodecType::HTTP1})),
+                         HttpProtocolIntegrationTest::protocolTestParamsToString);
+
+TEST_P(AdminFlowControlIntegrationTest, StalledClientStopsAdminResponseProduction) {
+  initializeWithBufferLimit(BufferLimit);
+  IntegrationStreamDecoderPtr response = startStalledRequest();
+
+  test_server_->waitForGauge("http.admin.downstream_cx_tx_bytes_buffered",
+                             testing::Ge(BufferLimit));
+  // Without flow control these iterations would produce much more than 2 chunks.
+  waitForMainThreadIterations(8 * NumChunks);
+  // A chunk is as large as the limit, so the first one already raises the high watermark.
+  EXPECT_LE(num_produced_.load(), 2u);
+  EXPECT_LE(test_server_->gauge("http.admin.downstream_cx_tx_bytes_buffered")->value(),
+            BufferLimit + ChunkSize);
+
+  write_matcher_->setResumeWrites();
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(NumChunks * ChunkSize, response->body().size());
+  EXPECT_EQ(NumChunks, num_produced_.load());
+}
+
+TEST_P(AdminFlowControlIntegrationTest, NoBufferLimitProducesWholeResponse) {
+  initializeWithBufferLimit(0);
+  IntegrationStreamDecoderPtr response = startStalledRequest();
+
+  test_server_->waitForGauge("http.admin.downstream_cx_tx_bytes_buffered", testing::Ge(ChunkSize));
+  // Without a limit the whole response is produced even though nothing is written.
+  ASSERT_TRUE(
+      all_produced_.WaitForNotificationWithTimeout(absl::FromChrono(TestUtility::DefaultTimeout)));
+  EXPECT_EQ(NumChunks, num_produced_.load());
+
+  write_matcher_->setResumeWrites();
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(NumChunks * ChunkSize, response->body().size());
+}
+
+TEST_P(AdminFlowControlIntegrationTest, RequestBodyNotLimitedByBufferLimit) {
+  initializeWithBufferLimit(BufferLimit);
+  codec_client_ = makeHttpConnection(lookupPort("admin"));
+  // 1 MiB is far larger than the buffer limit. On HTTP/2, 65536 bytes also crosses the clamped
+  // stream window only with the END_STREAM frame.
+  for (const uint64_t body_size : {65536u, 1024u * 1024u}) {
+    IntegrationStreamDecoderPtr response =
+        codec_client_->makeRequestWithBody(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                          {":path", "/body_size"},
+                                                                          {":scheme", "http"},
+                                                                          {":authority", "admin"}},
+                                           body_size);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    // The handler sees the whole body.
+    EXPECT_EQ(absl::StrCat(body_size), response->body());
+  }
+  EXPECT_EQ(0, test_server_->counter("http.admin.downstream_rq_too_large")->value());
 }
 
 } // namespace Envoy

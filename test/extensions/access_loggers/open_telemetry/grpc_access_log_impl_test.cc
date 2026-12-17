@@ -1,5 +1,6 @@
 #include <chrono>
 #include <memory>
+#include <optional>
 
 #include "envoy/config/core/v3/grpc_service.pb.h"
 #include "envoy/extensions/access_loggers/grpc/v3/als.pb.h"
@@ -17,6 +18,8 @@
 #include "test/mocks/stats/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
+#include "test/test_common/simulated_time_system.h"
 
 #include "opentelemetry/proto/collector/logs/v1/logs_service.pb.h"
 #include "opentelemetry/proto/common/v1/common.pb.h"
@@ -55,24 +58,35 @@ public:
   void expectSentMessage(
       const std::string& expected_message_yaml,
       Grpc::Status::GrpcStatus response_status = Grpc::Status::WellKnownGrpcStatus::Ok,
-      uint32_t rejected_log_records = 0) {
+      int64_t rejected_log_records = 0, const std::string& error_message = "",
+      std::optional<std::chrono::milliseconds> expected_timeout = std::nullopt,
+      bool force_partial_success_field = false) {
     opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest expected_message;
     TestUtility::loadFromYaml(expected_message_yaml, expected_message);
     EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
-        .WillOnce([expected_message, response_status, rejected_log_records](
+        .WillOnce([expected_message, response_status, rejected_log_records, error_message,
+                   expected_timeout, force_partial_success_field](
                       absl::string_view, absl::string_view, Buffer::InstancePtr&& request,
                       Grpc::RawAsyncRequestCallbacks& callback, Tracing::Span& span,
-                      const Http::AsyncClient::RequestOptions&) {
+                      const Http::AsyncClient::RequestOptions& options) {
+          EXPECT_EQ(options.timeout, expected_timeout);
           opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest message;
 
           Buffer::ZeroCopyInputStreamImpl request_stream(std::move(request));
           EXPECT_TRUE(message.ParseFromZeroCopyStream(&request_stream));
           EXPECT_EQ(message.DebugString(), expected_message.DebugString());
           if (response_status != Grpc::Status::WellKnownGrpcStatus::Ok) {
-            callback.onFailure(response_status, "err", span);
+            callback.onFailure(response_status, error_message.empty() ? "err" : error_message,
+                               span);
           } else {
             opentelemetry::proto::collector::logs::v1::ExportLogsServiceResponse resp;
-            resp.mutable_partial_success()->set_rejected_log_records(rejected_log_records);
+            if (rejected_log_records != 0 || !error_message.empty() ||
+                force_partial_success_field) {
+              resp.mutable_partial_success()->set_rejected_log_records(rejected_log_records);
+              if (!error_message.empty()) {
+                resp.mutable_partial_success()->set_error_message(error_message);
+              }
+            }
             callback.onSuccessRaw(Grpc::Common::serializeMessage(resp), span);
           }
           return nullptr; // We don't care about the returned request.
@@ -88,13 +102,13 @@ public:
   GrpcAccessLoggerImplTest()
       : async_client_(new Grpc::MockAsyncClient), timer_(new Event::MockTimer(&dispatcher_)),
         grpc_access_logger_impl_test_helper_(server_context_.local_info_, async_client_, true) {
-    EXPECT_CALL(*timer_, enableTimer(_, _));
     *config_.mutable_common_config()->mutable_log_name() = "test_log_name";
     config_.mutable_common_config()->mutable_buffer_size_bytes()->set_value(BUFFER_SIZE_BYTES);
     config_.mutable_common_config()->mutable_buffer_flush_interval()->set_nanos(
         std::chrono::duration_cast<std::chrono::nanoseconds>(FlushInterval).count());
   }
 
+  Event::SimulatedTimeSystem time_system_;
   Grpc::MockAsyncClient* async_client_;
   NiceMock<Stats::MockIsolatedStatsStore> stats_store_;
   NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
@@ -104,7 +118,8 @@ public:
   GrpcAccessLoggerImplTestHelper grpc_access_logger_impl_test_helper_;
   envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config_;
 
-  void setUpLogger() {
+  void setUpLogger(std::chrono::milliseconds expected_flush_interval = FlushInterval) {
+    EXPECT_CALL(*timer_, enableTimer(expected_flush_interval, _));
     logger_ = std::make_unique<GrpcAccessLoggerImpl>(Grpc::RawAsyncClientPtr{async_client_},
                                                      config_, dispatcher_,
                                                      *stats_store_.rootScope(), server_context_);
@@ -234,6 +249,394 @@ TEST_F(GrpcAccessLoggerImplTest, StatsWithCustomPrefix) {
           .get()
           .value(),
       1);
+}
+
+TEST_F(GrpcAccessLoggerImplTest, TopLevelBufferFlushIntervalAndSizeBytesPreferred) {
+  constexpr std::chrono::milliseconds TopLevelFlushInterval(250);
+  opentelemetry::proto::logs::v1::LogRecord entry;
+  entry.set_severity_text("test-severity-text");
+  const uint32_t single_entry_size = static_cast<uint32_t>(entry.ByteSizeLong());
+
+  config_.mutable_buffer_flush_interval()->set_nanos(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(TopLevelFlushInterval).count());
+  config_.mutable_buffer_size_bytes()->set_value(single_entry_size + 1);
+  setUpLogger(TopLevelFlushInterval);
+
+  // First entry fits under top-level buffer_size_bytes (unlike common_config.buffer_size_bytes=0),
+  // so it is buffered without flushing.
+  logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+
+  // Second entry crosses top-level buffer_size_bytes and flushes both entries together.
+  grpc_access_logger_impl_test_helper_.expectSentMessage(R"EOF(
+  resource_logs:
+    resource:
+      attributes:
+        - key: "log_name"
+          value:
+            string_value: "test_log_name"
+        - key: "zone_name"
+          value:
+            string_value: "zone_name"
+        - key: "cluster_name"
+          value:
+            string_value: "cluster_name"
+        - key: "node_name"
+          value:
+            string_value: "node_name"
+    scope_logs:
+      - log_records:
+          - severity_text: "test-severity-text"
+          - severity_text: "test-severity-text"
+  )EOF");
+  logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_written")
+                .value()
+                .get()
+                .value(),
+            2);
+
+  // Timer callback flushes a buffered entry and re-arms with the top-level flush interval.
+  logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+  grpc_access_logger_impl_test_helper_.expectSentMessage(R"EOF(
+  resource_logs:
+    resource:
+      attributes:
+        - key: "log_name"
+          value:
+            string_value: "test_log_name"
+        - key: "zone_name"
+          value:
+            string_value: "zone_name"
+        - key: "cluster_name"
+          value:
+            string_value: "cluster_name"
+        - key: "node_name"
+          value:
+            string_value: "node_name"
+    scope_logs:
+      - log_records:
+          - severity_text: "test-severity-text"
+  )EOF");
+  EXPECT_CALL(*timer_, enableTimer(TopLevelFlushInterval, _));
+  timer_->invokeCallback();
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_written")
+                .value()
+                .get()
+                .value(),
+            3);
+}
+
+TEST_F(GrpcAccessLoggerImplTest, GrpcServiceTimeoutPassedInRequestOptions) {
+  config_.mutable_grpc_service()->mutable_timeout()->set_seconds(5);
+  config_.mutable_common_config()->mutable_grpc_service()->mutable_timeout()->set_seconds(2);
+  setUpLogger();
+
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      R"EOF(
+  resource_logs:
+    resource:
+      attributes:
+        - key: "log_name"
+          value:
+            string_value: "test_log_name"
+        - key: "zone_name"
+          value:
+            string_value: "zone_name"
+        - key: "cluster_name"
+          value:
+            string_value: "cluster_name"
+        - key: "node_name"
+          value:
+            string_value: "node_name"
+    scope_logs:
+      - log_records:
+          - severity_text: "test-severity-text"
+  )EOF",
+      Grpc::Status::WellKnownGrpcStatus::Ok, 0, "", std::chrono::milliseconds(5000));
+  opentelemetry::proto::logs::v1::LogRecord entry;
+  entry.set_severity_text("test-severity-text");
+  logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+}
+
+TEST_F(GrpcAccessLoggerImplTest, CommonConfigGrpcServiceTimeoutFallback) {
+  config_.mutable_common_config()->mutable_grpc_service()->mutable_timeout()->set_seconds(3);
+  setUpLogger();
+
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      R"EOF(
+  resource_logs:
+    resource:
+      attributes:
+        - key: "log_name"
+          value:
+            string_value: "test_log_name"
+        - key: "zone_name"
+          value:
+            string_value: "zone_name"
+        - key: "cluster_name"
+          value:
+            string_value: "cluster_name"
+        - key: "node_name"
+          value:
+            string_value: "node_name"
+    scope_logs:
+      - log_records:
+          - severity_text: "test-severity-text"
+  )EOF",
+      Grpc::Status::WellKnownGrpcStatus::Ok, 0, "", std::chrono::milliseconds(3000));
+  opentelemetry::proto::logs::v1::LogRecord entry;
+  entry.set_severity_text("test-severity-text");
+  logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+}
+
+TEST_F(GrpcAccessLoggerImplTest, GrpcServiceZeroTimeoutLeavesRequestTimeoutUnset) {
+  config_.mutable_grpc_service()->mutable_timeout()->set_seconds(0);
+  setUpLogger();
+
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      R"EOF(
+  resource_logs:
+    resource:
+      attributes:
+        - key: "log_name"
+          value:
+            string_value: "test_log_name"
+        - key: "zone_name"
+          value:
+            string_value: "zone_name"
+        - key: "cluster_name"
+          value:
+            string_value: "cluster_name"
+        - key: "node_name"
+          value:
+            string_value: "node_name"
+    scope_logs:
+      - log_records:
+          - severity_text: "test-severity-text"
+  )EOF",
+      Grpc::Status::WellKnownGrpcStatus::Ok, 0, "", std::nullopt);
+  opentelemetry::proto::logs::v1::LogRecord entry;
+  entry.set_severity_text("test-severity-text");
+  logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+}
+
+TEST_F(GrpcAccessLoggerImplTest, LogFailureLogsThrottledWarning) {
+  setUpLogger();
+  const std::string expected_message_yaml = R"EOF(
+  resource_logs:
+    resource:
+      attributes:
+        - key: "log_name"
+          value:
+            string_value: "test_log_name"
+        - key: "zone_name"
+          value:
+            string_value: "zone_name"
+        - key: "cluster_name"
+          value:
+            string_value: "cluster_name"
+        - key: "node_name"
+          value:
+            string_value: "node_name"
+    scope_logs:
+      - log_records:
+          - severity_text: "test-severity-text"
+  )EOF";
+  opentelemetry::proto::logs::v1::LogRecord entry;
+  entry.set_severity_text("test-severity-text");
+  const std::string expected_warning =
+      "OTLP gRPC access log export failed (status=Unavailable, dropped=1): upstream unavailable";
+
+  // Verify warnings emit at Envoy's default info log level and are throttled per logger instance.
+  {
+    Envoy::LogLevelSetter save_levels(spdlog::level::info);
+    Envoy::StartStopRecording recording(Envoy::GetLogSink());
+
+    // First failure logs immediately.
+    grpc_access_logger_impl_test_helper_.expectSentMessage(
+        expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Unavailable, 0,
+        "upstream unavailable");
+    logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+
+    // Immediate retry within the 10s throttle window is suppressed.
+    grpc_access_logger_impl_test_helper_.expectSentMessage(
+        expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Unavailable, 0,
+        "upstream unavailable");
+    logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+
+    // Still suppressed at +9s.
+    time_system_.advanceTimeWait(std::chrono::seconds(9));
+    grpc_access_logger_impl_test_helper_.expectSentMessage(
+        expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Unavailable, 0,
+        "upstream unavailable");
+    logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+
+    // Once the 10s window elapses, the next failure logs again.
+    time_system_.advanceTimeWait(std::chrono::seconds(1));
+    grpc_access_logger_impl_test_helper_.expectSentMessage(
+        expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Unavailable, 0,
+        "upstream unavailable");
+    logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry));
+
+    int matching_warnings = 0;
+    for (const std::string& msg : recording.messages()) {
+      if (msg.find("warning") != std::string::npos &&
+          msg.find(expected_warning) != std::string::npos) {
+        ++matching_warnings;
+      }
+    }
+    EXPECT_EQ(2, matching_warnings);
+  }
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_dropped")
+                .value()
+                .get()
+                .value(),
+            4);
+}
+
+TEST_F(GrpcAccessLoggerImplTest, PartialSuccessLogsThrottledWarning) {
+  setUpLogger();
+  const std::string expected_message_yaml = R"EOF(
+  resource_logs:
+    resource:
+      attributes:
+        - key: "log_name"
+          value:
+            string_value: "test_log_name"
+        - key: "zone_name"
+          value:
+            string_value: "zone_name"
+        - key: "cluster_name"
+          value:
+            string_value: "cluster_name"
+        - key: "node_name"
+          value:
+            string_value: "node_name"
+    scope_logs:
+      - log_records:
+          - severity_text: "test-severity-text"
+  )EOF";
+  opentelemetry::proto::logs::v1::LogRecord entry;
+  entry.set_severity_text("test-severity-text");
+
+  // Clean success without partial_success field emits no warning.
+  grpc_access_logger_impl_test_helper_.expectSentMessage(expected_message_yaml);
+  EXPECT_LOG_NOT_CONTAINS("warning", "OTLP gRPC access log export partial success",
+                          logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry)));
+
+  // Present-but-empty partial_success (0 rejected, empty error_message) emits no warning.
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Ok, 0, "", std::nullopt,
+      /*force_partial_success_field=*/true);
+  EXPECT_LOG_NOT_CONTAINS("warning", "OTLP gRPC access log export partial success",
+                          logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry)));
+
+  // First partial_success logs immediately.
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Ok, 1, "quota exceeded");
+  EXPECT_LOG_CONTAINS(
+      "warning",
+      "OTLP gRPC access log export partial success: 1 of 1 log records rejected: quota exceeded",
+      logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry)));
+
+  // Immediate follow-up within the 10s window is suppressed.
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Ok, 1, "throttled");
+  EXPECT_LOG_NOT_CONTAINS("warning", "OTLP gRPC access log export partial success",
+                          logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry)));
+
+  // After advancing 10s, empty error_message logs "empty message".
+  time_system_.advanceTimeWait(std::chrono::seconds(10));
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Ok, 1, "");
+  EXPECT_LOG_CONTAINS(
+      "warning",
+      "OTLP gRPC access log export partial success: 1 of 1 log records rejected: empty message",
+      logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry)));
+
+  // After advancing 10s, warning-only partial_success (0 rejected, non-empty message) logs and
+  // still counts the record as written.
+  time_system_.advanceTimeWait(std::chrono::seconds(10));
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Ok, 0, "warning only");
+  EXPECT_LOG_CONTAINS(
+      "warning",
+      "OTLP gRPC access log export partial success: 0 of 1 log records rejected: warning only",
+      logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry)));
+
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_written")
+                .value()
+                .get()
+                .value(),
+            3);
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_dropped")
+                .value()
+                .get()
+                .value(),
+            3);
+}
+
+TEST_F(GrpcAccessLoggerImplTest, PartialSuccessExtremeRejectedCounts) {
+  setUpLogger();
+  const std::string expected_message_yaml = R"EOF(
+  resource_logs:
+    resource:
+      attributes:
+        - key: "log_name"
+          value:
+            string_value: "test_log_name"
+        - key: "zone_name"
+          value:
+            string_value: "zone_name"
+        - key: "cluster_name"
+          value:
+            string_value: "cluster_name"
+        - key: "node_name"
+          value:
+            string_value: "node_name"
+    scope_logs:
+      - log_records:
+          - severity_text: "test-severity-text"
+  )EOF";
+  opentelemetry::proto::logs::v1::LogRecord entry;
+  entry.set_severity_text("test-severity-text");
+
+  // Negative rejected_log_records logs a warning without wrapping to unsigned drop count.
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Ok, -1, "invalid negative count");
+  EXPECT_LOG_CONTAINS("warning",
+                      "OTLP gRPC access log export partial success: -1 of 1 log records rejected: "
+                      "invalid negative count",
+                      logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry)));
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_written")
+                .value()
+                .get()
+                .value(),
+            1);
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_dropped")
+                .value()
+                .get()
+                .value(),
+            0);
+
+  // Values >= 2^32 must not truncate modulo 2^32 to 0; all sent records are counted as dropped.
+  time_system_.advanceTimeWait(std::chrono::seconds(10));
+  grpc_access_logger_impl_test_helper_.expectSentMessage(
+      expected_message_yaml, Grpc::Status::WellKnownGrpcStatus::Ok, int64_t{1} << 32, "");
+  EXPECT_LOG_CONTAINS("warning",
+                      "OTLP gRPC access log export partial success: 4294967296 of 1 log records "
+                      "rejected: empty message",
+                      logger_->log(opentelemetry::proto::logs::v1::LogRecord(entry)));
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_written")
+                .value()
+                .get()
+                .value(),
+            1);
+  EXPECT_EQ(stats_store_.findCounterByString("access_logs.open_telemetry_access_log.logs_dropped")
+                .value()
+                .get()
+                .value(),
+            1);
 }
 
 class GrpcAccessLoggerCacheImplTest : public testing::Test {

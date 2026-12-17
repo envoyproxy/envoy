@@ -14,6 +14,7 @@
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/dynamic_modules/metric_registry.h"
+#include "source/extensions/dynamic_modules/scheduler.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -37,6 +38,8 @@ using OnNetworkFilterAboveWriteBufferHighWatermarkType =
     decltype(&envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark);
 using OnNetworkFilterBelowWriteBufferLowWatermarkType =
     decltype(&envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark);
+using OnNetworkFilterWriteBufferDrainedType =
+    decltype(&envoy_dynamic_module_on_network_filter_write_buffer_drained);
 
 // The default custom stat namespace which prepends all user-defined metrics.
 // Note that the prefix is removed from the final output of ``/stats`` endpoints.
@@ -108,11 +111,18 @@ public:
       on_network_filter_above_write_buffer_high_watermark_ = nullptr;
   OnNetworkFilterBelowWriteBufferLowWatermarkType
       on_network_filter_below_write_buffer_low_watermark_ = nullptr;
+  // Optional: only modules that enable write buffer drained events need it.
+  OnNetworkFilterWriteBufferDrainedType on_network_filter_write_buffer_drained_ = nullptr;
 
   Envoy::Upstream::ClusterManager& cluster_manager_;
 
   // The main thread dispatcher for scheduling config-level events.
   Event::Dispatcher& main_thread_dispatcher_;
+
+  // Shared with the schedulers of this config. Initialized once the config is held by a shared
+  // pointer, before the module can create a scheduler, and cleared at the start of the destructor.
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleNetworkFilterConfig> scheduler_target_{
+      std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleNetworkFilterConfig>>()};
 
   // The provider of the load shed points that the module can check. It is empty when the factory
   // context of the filter bypasses the overload manager.
@@ -167,28 +177,8 @@ private:
  * envoy_dynamic_module_callback_network_filter_config_scheduler_new and deleted via
  * envoy_dynamic_module_callback_network_filter_config_scheduler_delete.
  */
-class DynamicModuleNetworkFilterConfigScheduler {
-public:
-  explicit DynamicModuleNetworkFilterConfigScheduler(
-      std::weak_ptr<DynamicModuleNetworkFilterConfig> config)
-      : config_(std::move(config)) {}
-
-  void commit(uint64_t event_id) {
-    // Lock the config so its dispatcher member stays valid across `post`.
-    auto config_shared = config_.lock();
-    if (!config_shared) {
-      return;
-    }
-    config_shared->main_thread_dispatcher_.post([config = config_, event_id]() {
-      if (std::shared_ptr<DynamicModuleNetworkFilterConfig> cs = config.lock()) {
-        cs->onScheduled(event_id);
-      }
-    });
-  }
-
-private:
-  std::weak_ptr<DynamicModuleNetworkFilterConfig> config_;
-};
+using DynamicModuleNetworkFilterConfigScheduler =
+    DynamicModuleScheduler<DynamicModuleNetworkFilterConfig>;
 
 /**
  * Creates a new DynamicModuleNetworkFilterConfig for given configuration.

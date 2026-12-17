@@ -376,6 +376,119 @@ TEST(LlmBindingReadTest, ReadsTheClientPathUnderTheFirstBindingThatMatches) {
   EXPECT_EQ(readClientPath(gateway, own, clients, "/gw/m", body, lookup())->model, "m");
 }
 
+// A read says what the path decided over the body: the model when the binding keeps it in the
+// path alone or the body named none, the streaming mode when the path's spelling named one.
+TEST(LlmBindingReadTest, SaysWhatThePathDecided) {
+  const LlmBindingConstSharedPtr claude = parseOk(VertexClaude);
+  constexpr absl::string_view claude_path =
+      "/v1/projects/acme/locations/us-east5/publishers/anthropic/models/claude-opus-5";
+  nlohmann::json body = nlohmann::json::parse(R"({"model": "from-body"})");
+  std::optional<LlmBindingRead> arrived =
+      read(claude, absl::StrCat(claude_path, ":streamRawPredict"), body);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_TRUE(arrived->model_from_path); // The binding removes `model`: the path is its home.
+  EXPECT_EQ(arrived->stream, true);      // The body did not name it.
+  body = nlohmann::json::parse(R"({"stream": true})");
+  arrived = read(claude, absl::StrCat(claude_path, ":rawPredict"), body);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_FALSE(arrived->stream.has_value()); // The body's stands under a binding that keeps it.
+
+  const LlmBindingConstSharedPtr keeps_model = parseOk("/gw/{model}/{chat|chat-stream}");
+  body = nlohmann::json::parse(R"({"model": "from-body"})");
+  arrived = read(keeps_model, "/gw/from-path/chat", body);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_FALSE(arrived->model_from_path);
+  EXPECT_EQ(arrived->model, "from-path");
+  body = nlohmann::json::object();
+  arrived = read(keeps_model, "/gw/from-path/chat", body);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_TRUE(arrived->model_from_path);
+  EXPECT_FALSE(arrived->stream.has_value()); // A unary spelling adds nothing to a body without it.
+}
+
+// Reading a match leaves the body alone and says what `readClientPath` would: same first match.
+TEST(LlmBindingReadTest, ReadingAMatchDoesNotEdit) {
+  const LlmBindingConstSharedPtr own = parseOk(GeminiApi);
+  const std::vector<LlmBindingConstSharedPtr> clients{parseOk(VertexClaude)};
+  const nlohmann::json body = nlohmann::json::parse(
+      R"({"model": "from-body", "anthropic_version": "vertex-2023-10-16", "max_tokens": 8})");
+  const nlohmann::json original = body;
+  const auto peek = [&](absl::string_view path) -> std::optional<LlmBindingRead> {
+    const std::optional<LlmBindingMatch> match = matchClientPath(nullptr, own, clients, path);
+    return match.has_value() ? std::make_optional(readMatchedBinding(*match, body)) : std::nullopt;
+  };
+
+  std::optional<LlmBindingRead> peeked =
+      peek("/v1/projects/acme/locations/us-east5/publishers/anthropic/models/"
+           "claude-opus-5:streamRawPredict");
+  ASSERT_TRUE(peeked.has_value());
+  EXPECT_EQ(peeked->binding, clients.front());
+  EXPECT_EQ(peeked->model, "claude-opus-5");
+  EXPECT_TRUE(peeked->model_from_path);
+  EXPECT_EQ(peeked->stream, true);
+  EXPECT_EQ(peeked->path_variables.at("location"), "us-east5");
+  EXPECT_EQ(peeked->written_fields.at("anthropic_version"), "vertex-2023-10-16");
+  EXPECT_TRUE(peeked->written_headers.empty()); // Headers are not read.
+  EXPECT_EQ(body, original);
+
+  peeked = peek("/v1beta/models/g:generateContent");
+  ASSERT_TRUE(peeked.has_value());
+  EXPECT_EQ(peeked->binding, own);
+  EXPECT_TRUE(peeked->model_from_path);
+  EXPECT_EQ(peeked->stream, false);
+  EXPECT_EQ(body, original);
+  EXPECT_FALSE(peek("/v1/messages").has_value());
+
+  // The same as a read would say, on the same body.
+  nlohmann::json edited = body;
+  const std::optional<LlmBindingRead> arrived =
+      readClientPath(nullptr, own, clients, "/v1beta/models/g:generateContent", edited, lookup());
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_EQ(arrived->model, peeked->model);
+  EXPECT_EQ(arrived->model_from_path, peeked->model_from_path);
+  EXPECT_EQ(arrived->stream, peeked->stream);
+  EXPECT_EQ(edited, nlohmann::json::parse(R"({"model": "g", "stream": false,)"
+                                          R"( "anthropic_version": "vertex-2023-10-16",)"
+                                          R"( "max_tokens": 8})"));
+}
+
+// A binding that both captures `{model}` from the path and writes `model` to the body keeps the
+// path's model in `body` instead of stripping it back out as a written field.
+TEST(LlmBindingReadTest, PathModelStaysWhenBindingAlsoWritesModel) {
+  const LlmBindingConstSharedPtr binding =
+      parseOk(R"({"uri_pattern": "/gw/{model}",)"
+              R"( "body_mutations": [{"append": {"record": {"key": "model", "value": "default"},)"
+              R"( "action": "ADD_IF_ABSENT"}}]})");
+  nlohmann::json body = nlohmann::json::object();
+  const std::optional<LlmBindingRead> arrived = read(binding, "/gw/gpt-4o", body);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_EQ(arrived->model, "gpt-4o");
+  EXPECT_TRUE(arrived->model_from_path);
+  EXPECT_TRUE(arrived->written_fields.empty());
+  EXPECT_EQ(body, nlohmann::json::parse(R"({"model": "gpt-4o"})"));
+}
+
+// `model` and `stream` are the request's own, so a binding that writes them does not have the
+// body's taken out as its fields: they stand, as under a binding that leaves them alone.
+TEST(LlmBindingReadTest, TheBodysModelAndStreamStayWhenTheBindingWritesThem) {
+  const LlmBindingConstSharedPtr binding = parseOk(
+      R"({"uri_pattern": "/gw/{model}/{chat|chat-stream}", "body_mutations": [{"append": {"record": {"key": "model", "value": "default"}, "action": "ADD_IF_ABSENT"}}, {"append": {"record": {"key": "stream", "value": false}, "action": "ADD_IF_ABSENT"}}]})");
+  const nlohmann::json sent = nlohmann::json::parse(R"({"model": "from-body", "stream": true})");
+  nlohmann::json body = sent;
+  const std::optional<LlmBindingRead> arrived = read(binding, "/gw/from-path/chat", body);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_EQ(arrived->model, "from-path");
+  EXPECT_FALSE(arrived->model_from_path);
+  EXPECT_FALSE(arrived->stream.has_value());
+  EXPECT_TRUE(arrived->written_fields.empty());
+  EXPECT_EQ(body, sent);
+
+  // Back out in the same binding, the path is rendered from what the body kept.
+  EXPECT_THAT(write(*binding, &*arrived, body),
+              IsOkAndHolds(std::make_optional<std::string>("/gw/from-body/chat-stream")));
+  EXPECT_EQ(body, sent);
+}
+
 // `{model}` is the body's; every other variable is the client's path's, even when the body has a
 // field of that name.
 TEST(LlmBindingWriteTest, RendersTheModelFromTheBodyAndTheRestFromThePath) {
@@ -632,6 +745,56 @@ TEST(LlmBindingHeaderTest, TheSameBindingRestoresTheClientsHeader) {
   headers.clear();
   ASSERT_THAT(write(*anthropic, &*bare, body, nullptr, &headers), IsOk());
   EXPECT_THAT(describe(headers), ::testing::ElementsAre("anthropic-version: 2023-06-01"));
+}
+
+// Applying a cached path match evaluates the live body and headers, so edits made by earlier
+// filters are respected without re-running URI matching.
+TEST(LlmBindingHeaderTest, ApplyingAMatchedBindingReadsLiveBodyAndHeaders) {
+  const LlmBindingConstSharedPtr api = parseOk(GeminiApi);
+  const LlmBindingConstSharedPtr header_only = parseOk(
+      R"({"header_mutations": [{"append": {"header": {"key": "x-goog-user-project", "value": "{project}"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}}]})");
+  constexpr absl::string_view path = "/v1beta/models/m:generateContent";
+  const Headers later{{"x-goog-user-project", "later"}};
+
+  nlohmann::json body = nlohmann::json::parse(R"({"model": "from-body"})");
+  const std::optional<LlmBindingMatch> matched = matchClientPath(header_only, api, {}, path);
+  ASSERT_TRUE(matched.has_value());
+  const LlmBindingRead peeked = readMatchedBinding(*matched, body);
+  EXPECT_TRUE(peeked.written_headers.empty());
+  const LlmBindingRead applied = applyMatchedBinding(*matched, body, lookup(later));
+
+  nlohmann::json read_body = nlohmann::json::parse(R"({"model": "from-body"})");
+  const std::optional<LlmBindingRead> arrived = read(header_only, path, read_body, api, later);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_EQ(body, read_body);
+  EXPECT_EQ(body, nlohmann::json::parse(R"({"model": "m", "stream": false})"));
+  EXPECT_THAT(applied.written_headers,
+              ::testing::ElementsAre(::testing::Pair("x-goog-user-project", "later")));
+  EXPECT_EQ(applied.written_headers, arrived->written_headers);
+
+  // With no binding of the caller's, the one that matched stands alone.
+  const LlmBindingConstSharedPtr anthropic = parseOk(AnthropicApi);
+  body = nlohmann::json::parse(R"({"model": "m"})");
+  const std::optional<LlmBindingMatch> anthropic_match =
+      matchClientPath(nullptr, anthropic, {}, "/v1/messages");
+  ASSERT_TRUE(anthropic_match.has_value());
+  const LlmBindingRead anthropic_applied =
+      applyMatchedBinding(*anthropic_match, body, lookup({{"anthropic-version", "2024-01-01"}}));
+  EXPECT_THAT(anthropic_applied.written_headers,
+              ::testing::ElementsAre(::testing::Pair("anthropic-version", "2024-01-01")));
+  EXPECT_EQ(body, nlohmann::json::parse(R"({"model": "m"})"));
+
+  // A binding that keeps `model` in the body sees a `model` added after an earlier peek.
+  const LlmBindingConstSharedPtr keeps_model = parseOk("/gw/{model}");
+  const std::optional<LlmBindingMatch> gw_match =
+      matchClientPath(keeps_model, nullptr, {}, "/gw/from-path");
+  ASSERT_TRUE(gw_match.has_value());
+  body = nlohmann::json::object();
+  EXPECT_TRUE(readMatchedBinding(*gw_match, body).model_from_path);
+  body["model"] = "set-by-filter";
+  const LlmBindingRead gw_applied = applyMatchedBinding(*gw_match, body, lookup({}));
+  EXPECT_FALSE(gw_applied.model_from_path);
+  EXPECT_EQ(body["model"], "set-by-filter");
 }
 
 // A header edit is handed back whatever the body is; a failure hands back none.

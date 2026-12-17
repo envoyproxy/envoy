@@ -36,17 +36,13 @@ in the route's ``typed_per_filter_config``. This replaces the deprecated
 An empty ``rate_limits`` list on a route is the same as not setting the field, so it does not stop
 the virtual host rate limits. To exempt a route from them, set ``vh_rate_limits`` to ``IGNORE``:
 
-.. code-block:: yaml
-
-  routes:
-  - match:
-      prefix: "/healthz"
-    route:
-      cluster: backend
-    typed_per_filter_config:
-      envoy.filters.http.ratelimit:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-        vh_rate_limits: IGNORE
+.. yamlinclude:: _include/rate-limit-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
 
 If the rate limit service is called, and the response for any of the descriptors is over limit, a
 429 response is returned (the response is configurable via :ref:`rate_limited_status <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.rate_limited_status>`). The rate limit filter also sets the :ref:`x-envoy-ratelimited<config_http_filters_router_x-envoy-ratelimited>` header,
@@ -71,15 +67,14 @@ The header is not emitted for an upstream-generated 429 response, when rate limi
 enforced, when a custom status other than 429 is configured, or when the service does not return an
 over-limit descriptor status. The option is disabled by default.
 
-.. code-block:: yaml
-
-  domain: foo
-  enable_retry_after_header: true
-  rate_limit_service:
-    transport_api_version: V3
-    grpc_service:
-      envoy_grpc:
-        cluster_name: rate_limit_service
+.. yamlinclude:: _include/rate-limit-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ratelimit]
+       typed_config
+    :emphasize: enable_retry_after_header
 
 .. _config_http_filters_rate_limit_composing_actions:
 
@@ -103,12 +98,14 @@ For example, to generate the following descriptor:
 
 The configuration would be:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 26-33
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       typed_per_filter_config
 
 Example 2
 ^^^^^^^^^
@@ -118,12 +115,14 @@ the configuration.
 
 For the following configuration:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 39-47
-    :lineno-start: 39
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[1]
+       typed_per_filter_config
 
 If a request did not set :ref:`x-forwarded-for<config_http_conn_man_headers_x-forwarded-for>`,
 no descriptor is generated.
@@ -157,12 +156,14 @@ Example 3
 
 The following configuration
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 53-65
-    :lineno-start: 53
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[2]
+       typed_per_filter_config
 
 .. _config_http_filters_rate_limit_override_dynamic_metadata:
 
@@ -185,21 +186,25 @@ Rate limit descriptors are extensible with custom descriptors. For example, :ref
 <envoy_v3_api_msg_extensions.rate_limit_descriptors.expr.v3.Descriptor>` extension allows using any of the
 :ref:`request attributes <arch_overview_request_attributes>` as a descriptor value:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 71-81
-    :lineno-start: 71
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[3]
+       typed_per_filter_config
 
 :ref:`HTTP matching input functions <arch_overview_matching_api>` are supported as descriptor producers:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 87-96
-    :lineno-start: 87
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[4]
+       typed_per_filter_config
 
 The above example produces an entry with the key ``custom`` and the value of
 the request header ``x-header-name``. If the header is absent, then the

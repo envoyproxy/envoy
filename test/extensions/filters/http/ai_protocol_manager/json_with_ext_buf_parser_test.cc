@@ -249,6 +249,36 @@ TEST_F(JsonWithExtBufParserTest, FeedAfterCompletionIsRejected) {
               HasStatusCode(absl::StatusCode::kFailedPrecondition));
 }
 
+// A second document is rejected on the feed() that carries it, not at end_stream.
+TEST_F(JsonWithExtBufParserTest, TrailingDocumentInNonFinalChunkIsRejected) {
+  {
+    JsonWithExtBufParser parser(config_);
+    EXPECT_THAT(parser.feed(R"({"valid":1} {"extra":"data"})", /*end_stream=*/false),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(parser.feed("", /*end_stream=*/true),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+    EXPECT_TRUE(parser.takeDocument().json().is_null());
+  }
+  {
+    JsonWithExtBufParser parser(config_);
+    ASSERT_OK(parser.feed(R"({"valid":1})", /*end_stream=*/false));
+    EXPECT_THAT(parser.feed(R"({"extra":"data"})", /*end_stream=*/false),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(parser.feed("", /*end_stream=*/true),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+    EXPECT_TRUE(parser.takeDocument().json().is_null());
+  }
+}
+
+// Trailing whitespace over several non-final chunks is fine.
+TEST_F(JsonWithExtBufParserTest, TrailingWhitespaceAcrossChunksIsAccepted) {
+  JsonWithExtBufParser parser(config_);
+  ASSERT_OK(parser.feed(R"({"valid":1})", /*end_stream=*/false));
+  ASSERT_OK(parser.feed(" \n", /*end_stream=*/false));
+  ASSERT_OK(parser.feed("\t", /*end_stream=*/true));
+  EXPECT_EQ(parser.takeDocument().json(), nlohmann::json::parse(R"({"valid":1})"));
+}
+
 // Errors are sticky: the same failure comes back rather than half a document.
 TEST_F(JsonWithExtBufParserTest, ErrorsAreTerminal) {
   JsonWithExtBufParser parser(config_);
@@ -307,6 +337,20 @@ TEST_F(JsonWithExtBufParserTest, CallbacksNoOpOnceAnErrorIsRecorded) {
 
   EXPECT_THAT(parser.feed("{}", /*end_stream=*/true), HasStatusCode(absl::StatusCode::kInternal));
   EXPECT_TRUE(parser.takeDocument().json().is_null());
+}
+
+// Once an error is recorded, onKey/onNumber/onBoolean return it so the cursor stops.
+TEST_F(JsonWithExtBufParserTest, ValueCallbacksReturnTheRecordedError) {
+  JsonWithExtBufParser parser(config_);
+  // Record an error: a close with nothing open.
+  parser.onContainerClose(/*depth=*/1, /*token_end=*/0);
+
+  EXPECT_THAT(parser.onKey("k", /*depth=*/1, /*token_start=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onNumber("k", "7", /*depth=*/1, /*token_start=*/0, /*token_end=*/1),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onBoolean("k", true, /*depth=*/1, /*token_start=*/0, /*token_end=*/4),
+              HasStatusCode(absl::StatusCode::kInternal));
 }
 
 // Trailing bytes are rejected by the cursor, so a value can only follow the

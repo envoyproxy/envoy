@@ -24,16 +24,12 @@ Configuration
 
 An example configuration of the filter may look like the following:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.basic_auth
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth
-      users:
-        inline_string: |-
-          user1:{SHA}hashed_user1_password
-          user2:{SHA}hashed_user2_password
+.. yamlinclude:: _include/basic-auth-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.basic_auth]
 
 Note that only SHA format is currently supported. Other formats may be added in the future.
 
@@ -42,30 +38,12 @@ Per-Route Configuration
 
 An example configuration of the route filter may look like the following:
 
-.. code-block:: yaml
-
-  route_config:
-    name: local_route
-    virtual_hosts:
-    - name: local_service
-      domains: ["*"]
-      routes:
-      - match: { path: "/admin" }
-        route: { cluster: some_service }
-        typed_per_filter_config:
-          envoy.filters.http.basic_auth:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute
-            users:
-              inline_string: |-
-                admin:{SHA}hashed_admin_password
-      - match: { prefix: "/static" }
-        route: { cluster: some_service }
-        typed_per_filter_config:
-          envoy.filters.http.basic_auth:
-            "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
-            disabled: true
-      - match: { prefix: "/" }
-        route: { cluster: some_service }
+.. yamlinclude:: _include/basic-auth-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config
 
 In this example we customize users for ``/admin`` route, and disable authentication for ``/static`` prefixed routes.
 

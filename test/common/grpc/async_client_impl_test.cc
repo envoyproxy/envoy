@@ -119,6 +119,35 @@ TEST_F(EnvoyAsyncClientImplTest, ParsedRetryPolicyWillBeOverrideByCallerOptions)
   EXPECT_EQ(grpc_stream, nullptr);
 }
 
+// Validates that internal gRPC async client sets HTTP/2 protocol in StreamOptions by default.
+TEST_F(EnvoyAsyncClientImplTest, Http2ProtocolOptionSetByDefault) {
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  EXPECT_CALL(http_client_, start(_, _))
+      .WillOnce([](Http::AsyncClient::StreamCallbacks&,
+                   const Http::AsyncClient::StreamOptions& opts) -> Http::AsyncClient::Stream* {
+        EXPECT_EQ(opts.protocol, Http::Protocol::Http2);
+        return nullptr;
+      });
+  auto grpc_stream =
+      grpc_client_->start(*method_descriptor_, grpc_callbacks, Http::AsyncClient::StreamOptions());
+  EXPECT_EQ(grpc_stream, nullptr);
+}
+
+// Validates that caller-provided protocol option is preserved.
+TEST_F(EnvoyAsyncClientImplTest, CustomProtocolOptionPreserved) {
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  EXPECT_CALL(http_client_, start(_, _))
+      .WillOnce([](Http::AsyncClient::StreamCallbacks&,
+                   const Http::AsyncClient::StreamOptions& opts) -> Http::AsyncClient::Stream* {
+        EXPECT_EQ(opts.protocol, Http::Protocol::Http3);
+        return nullptr;
+      });
+  auto grpc_stream =
+      grpc_client_->start(*method_descriptor_, grpc_callbacks,
+                          Http::AsyncClient::StreamOptions().setProtocol(Http::Protocol::Http3));
+  EXPECT_EQ(grpc_stream, nullptr);
+}
+
 // Validates that the HTTP stream keeps the async client default buffer limit when
 // per_stream_buffer_limit_bytes is not configured.
 TEST_F(EnvoyAsyncClientImplTest, PerStreamBufferLimitNotSetByDefault) {
@@ -742,7 +771,8 @@ protected:
   Http::AsyncClient::Stream*
   startStream(AsyncStreamCallbacks<helloworld::HelloReply>& grpc_callbacks,
               Http::AsyncClient::StreamCallbacks*& http_callbacks,
-              AsyncStream<helloworld::HelloRequest>& grpc_stream) {
+              AsyncStream<helloworld::HelloRequest>& grpc_stream,
+              const Http::AsyncClient::StreamOptions& options = {}) {
     ON_CALL(Const(http_stream_), streamInfo()).WillByDefault(ReturnRef(stream_info_));
     ON_CALL(http_stream_, streamInfo()).WillByDefault(ReturnRef(stream_info_));
     EXPECT_CALL(http_client_, start(_, _))
@@ -753,8 +783,7 @@ protected:
         });
     // sendHeaders succeeds (does not reset), so the stream stays open.
     EXPECT_CALL(http_stream_, sendHeaders(_, _));
-    grpc_stream = grpc_client_->start(*method_descriptor_, grpc_callbacks,
-                                      Http::AsyncClient::StreamOptions());
+    grpc_stream = grpc_client_->start(*method_descriptor_, grpc_callbacks, options);
     return &http_stream_;
   }
 
@@ -780,6 +809,33 @@ protected:
                                           StreamInfo::FilterState::LifeSpan::FilterChain};
   NiceMock<Http::MockAsyncClientStream> http_stream_;
 };
+
+// A local half-close may be followed by a remote close while the stream awaits deletion. The
+// tracing span must not be finished again when the remote close arrives.
+TEST_F(WaitForRemoteCloseTest, SpanFinishedOnceAfterLocalAndRemoteClose) {
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  Http::AsyncClient::StreamCallbacks* http_callbacks = nullptr;
+  AsyncStream<helloworld::HelloRequest> grpc_stream;
+  Tracing::MockSpan parent_span;
+  auto* child_span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(parent_span, spawnChild_(_, "async helloworld.Greeter.SayHello egress", _))
+      .WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, finishSpan());
+
+  Http::AsyncClient::StreamOptions options;
+  options.setParentSpan(parent_span);
+  startStream(grpc_callbacks, http_callbacks, grpc_stream, options);
+  ASSERT_NE(grpc_stream, nullptr);
+  ASSERT_NE(http_callbacks, nullptr);
+
+  EXPECT_CALL(http_stream_, sendData(_, true));
+  grpc_stream.closeStream();
+  grpc_stream.waitForRemoteCloseAndDelete();
+
+  EXPECT_CALL(http_stream_, reset());
+  http_callbacks->onTrailers(std::make_unique<Http::TestResponseTrailerMapImpl>(
+      Http::TestResponseTrailerMapImpl{{"grpc-status", "0"}}));
+}
 
 // After the owner detaches via waitForRemoteCloseAndDelete(), the underlying gRPC stream must not
 // deliver any further callbacks. This is the guard that makes the ext_proc "graceful gRPC close"

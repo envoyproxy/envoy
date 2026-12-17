@@ -1,0 +1,350 @@
+static_resources:
+  listeners:
+  - name: scrub_matchers
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: scrub_matchers
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                route:
+                  cluster: service
+          http_filters:
+          - name: envoy.filters.http.proto_api_scrubber
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.ProtoApiScrubberConfig
+              descriptor_set:
+                data_source:
+                  filename: protos/bank.pb
+              restrictions:
+                method_restrictions:
+                  "/bank.BankingService/GetTransaction":
+                    response_field_restrictions:
+                      "transaction_id":
+                        matcher:
+                          matcher_list:
+                            matchers:
+                            - predicate:
+                                single_predicate:
+                                  input:
+                                    name: envoy.matching.inputs.request_headers
+                                    typed_config:
+                                      "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                      header_name: "x-user-role"
+                                  value_match:
+                                    exact: "guest"
+                              on_match:
+                                action:
+                                  name: remove
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+                      "raw_credit_card_data":
+                        matcher:
+                          matcher_list:
+                            matchers:
+                            - predicate:
+                                single_predicate:
+                                  input:
+                                    name: envoy.matching.inputs.request_headers
+                                    typed_config:
+                                      "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                      header_name: "user-agent"
+                                  value_match:
+                                    safe_regex:
+                                      google_re2: {}
+                                      regex: ".*(Bot|Crawler).*"
+                              on_match:
+                                action:
+                                  name: remove
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+                      "details":
+                        matcher:
+                          matcher_list:
+                            matchers:
+                            - predicate:
+                                single_predicate:
+                                  input:
+                                    name: envoy.matching.inputs.cel_data_input
+                                    typed_config:
+                                      "@type": type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput
+                                  custom_match:
+                                    name: envoy.matching.matchers.cel_matcher
+                                    typed_config:
+                                      "@type": type.googleapis.com/xds.type.matcher.v3.CelMatcher
+                                      expr_match:
+                                        cel_expr_parsed:
+                                          expr:
+                                            id: 1
+                                            const_expr:
+                                              bool_value: true  # Example: Always match
+                              on_match:
+                                action:
+                                  name: remove
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  - name: scrub_header
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10001
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: scrub_header
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                route:
+                  cluster: service
+          http_filters:
+          - name: envoy.filters.http.proto_api_scrubber
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.ProtoApiScrubberConfig
+              descriptor_set:
+                data_source:
+                  filename: protos/bank.pb
+              filtering_mode: OVERRIDE
+              restrictions:
+                method_restrictions:
+                  # Key is the fully qualified method name
+                  "/bank.BankingService/GetTransaction":
+                    response_field_restrictions:
+                      # Key is the field path within the response message
+                      "raw_credit_card_data":
+                        matcher:
+                          matcher_list:
+                            matchers:
+                            - predicate:
+                                # This evaluates true if the role is NOT admin.
+                                not_matcher:
+                                  single_predicate:
+                                    input:
+                                      name: envoy.matching.inputs.request_headers
+                                      typed_config:
+                                        "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                        header_name: "x-user-role"
+                                    value_match:
+                                      exact: "admin"
+                              on_match:
+                                action:
+                                  name: remove
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  - name: scrub_enum
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10002
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: scrub_enum
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                route:
+                  cluster: service
+          http_filters:
+          - name: envoy.filters.http.proto_api_scrubber
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.ProtoApiScrubberConfig
+              descriptor_set:
+                data_source:
+                  filename: protos/bank.pb
+              restrictions:
+                method_restrictions:
+                  "/bank.BankingService/GetTransaction":
+                    response_field_restrictions:
+                      "category.INTERNAL":
+                        matcher:
+                          matcher_list:
+                            matchers:
+                            - predicate:
+                                single_predicate:
+                                  # Logic: true (always remove if value is INTERNAL)
+                                  input:
+                                    name: envoy.matching.inputs.cel_data_input
+                                    typed_config:
+                                      "@type": type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput
+                                  custom_match:
+                                    name: envoy.matching.matchers.cel_matcher
+                                    typed_config:
+                                      "@type": type.googleapis.com/xds.type.matcher.v3.CelMatcher
+                                      expr_match:
+                                        cel_expr_parsed:
+                                          expr:
+                                            id: 1
+                                            const_expr:
+                                              bool_value: true
+                              on_match:
+                                action:
+                                  name: remove
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  - name: scrub_message
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10003
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: scrub_message
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                route:
+                  cluster: service
+          http_filters:
+          - name: envoy.filters.http.proto_api_scrubber
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.ProtoApiScrubberConfig
+              descriptor_set:
+                data_source:
+                  filename: protos/bank.pb
+              restrictions:
+                message_restrictions:
+                  # Key is the fully qualified message type name
+                  "bank.SensitiveAuditLog":
+                    field_restrictions:
+                      "admin_user":
+                        matcher:
+                          matcher_list:
+                            matchers:
+                            - predicate:
+                                single_predicate:
+                                  # Logic: true (unconditionally scrub)
+                                  input:
+                                    name: envoy.matching.inputs.cel_data_input
+                                    typed_config:
+                                      "@type": type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput
+                                  custom_match:
+                                    name: envoy.matching.matchers.cel_matcher
+                                    typed_config:
+                                      "@type": type.googleapis.com/xds.type.matcher.v3.CelMatcher
+                                      expr_match:
+                                        cel_expr_parsed:
+                                          expr:
+                                            id: 1
+                                            const_expr:
+                                              bool_value: true
+                              on_match:
+                                action:
+                                  name: remove
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  - name: scrub_method
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10004
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: scrub_method
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                route:
+                  cluster: service
+          http_filters:
+          - name: envoy.filters.http.proto_api_scrubber
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.ProtoApiScrubberConfig
+              descriptor_set:
+                data_source:
+                  filename: protos/bank.pb
+              restrictions:
+                method_restrictions:
+                  "/bank.BankingService/GetTransaction":
+                    method_restriction:
+                      matcher:
+                        matcher_list:
+                          matchers:
+                          - predicate:
+                              single_predicate:
+                                input:
+                                  name: request-header-match
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                    header_name: "x-block-method"
+                                value_match:
+                                  exact: "true"
+                            on_match:
+                              action:
+                                name: remove
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+  - name: service
+    type: STRICT_DNS
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config:
+          http2_protocol_options: {}
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: service
+                port_value: 8080

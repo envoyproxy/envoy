@@ -33,6 +33,19 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "decoded_resource_cache_test",
+    srcs = ["decoded_resource_cache_test.cc"],
+    deps = [
+        "//source/common/config:decoded_resource_cache_lib",
+        "//test/common/stats:stat_test_utility_lib",
+        "//test/mocks/config:config_mocks",
+        "//test/test_common:utility_lib",
+        "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_test(
     name = "dependent_type_pausing_subscription_test",
     srcs = ["dependent_type_pausing_subscription_test.cc"],
     deps = [
@@ -359,6 +372,43 @@ envoy_cc_test(
     ],
 )
 
+# Delete this test when removing the envoy.reloadable_features.unified_mux feature flag
+envoy_cc_test(
+    name = "xds_manager_impl_legacy_test",
+    srcs = ["xds_manager_impl_test.cc"],
+    args = [
+        "--envoy_reloadable_features_unified_mux=false",
+    ],
+    rbe_pool = {
+        "default": {
+            "build": "linux_x64_small",
+            "test": "linux_x64_medium",
+        },
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+            "test": "linux_x64_medium",
+        },
+        "msan": {
+            "build": "linux_x64_small",
+            "test": "linux_x64_large",
+        },
+    },
+    deps = [
+        "//source/common/config:xds_manager_lib",
+        "//test/mocks/api:api_mocks",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/local_info:local_info_mocks",
+        "//test/mocks/protobuf:protobuf_mocks",
+        "//test/mocks/server:instance_mocks",
+        "//test/mocks/server:server_factory_context_mocks",
+        "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/test_common:registry_lib",
+        "//test/test_common:status_utility_lib",
+        "//test/test_common:test_runtime_lib",
+    ],
+)
+
 envoy_cc_test(
     name = "resource_type_helper_test",
     srcs = ["resource_type_helper_test.cc"],
@@ -399,4 +449,27 @@ envoy_cc_benchmark_binary(
 envoy_benchmark_test(
     name = "xds_resource_decoder_benchmark_test",
     benchmark_binary = "xds_resource_decoder_benchmark",
+)
+
+envoy_cc_test(
+    name = "worker_config_update_notifier_impl_test",
+    srcs = ["worker_config_update_notifier_impl_test.cc"],
+    deps = [
+        "//source/common/config:worker_config_update_notifier_lib",
+        "//source/common/singleton:manager_impl_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_test(
+    name = "worker_config_update_tracker_test",
+    srcs = ["worker_config_update_tracker_test.cc"],
+    deps = [
+        "//source/common/config:worker_config_update_notifier_lib",
+        "//source/common/config:worker_config_update_tracker_lib",
+        "//source/common/singleton:manager_impl_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+    ],
 )

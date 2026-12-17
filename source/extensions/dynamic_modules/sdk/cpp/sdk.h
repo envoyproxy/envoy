@@ -55,6 +55,10 @@ private:
 /**
  * HeaderView should have the same layout as envoy_dynamic_module_type_module_http_header
  * and envoy_dynamic_module_type_envoy_http_header.
+ *
+ * Envoy does not check the keys and values of the HeaderViews given to it, such as the headers of
+ * local replies, callouts and streams. Check any that come from request data or other untrusted
+ * input with Utility::isValidHeaderName() and Utility::isValidHeaderValue() first.
  */
 class HeaderView {
 public:
@@ -128,7 +132,13 @@ public:
   virtual void append(std::string_view data) = 0;
 };
 
-/** HeaderMap interface */
+/**
+ * HeaderMap interface.
+ *
+ * Envoy does not check the keys and values given to set() and add(). Check any that come from
+ * request data or other untrusted input with Utility::isValidHeaderName() and
+ * Utility::isValidHeaderValue() first.
+ */
 class HeaderMap {
 public:
   virtual ~HeaderMap();
@@ -415,6 +425,7 @@ public:
   virtual void setBaggage(std::string_view key, std::string_view value) = 0;
   virtual std::optional<std::string_view> getTraceID() = 0;
   virtual std::optional<std::string_view> getSpanID() = 0;
+  virtual bool isSampled() = 0;
   virtual std::unique_ptr<ChildSpan> spawnChild(std::string_view operation) = 0;
 };
 
@@ -759,12 +770,16 @@ public:
   virtual void addCustomFlag(std::string_view flag) = 0;
 
   /**
-   * Continues processing the current request.
+   * Continues processing the current request after a hook stopped it. A call while the request is
+   * iterating, such as one from inside the request headers hook, is ignored. To resume the request
+   * from inside a body or trailers hook, return a continue status from that hook instead.
    */
   virtual void continueRequest() = 0;
 
   /**
-   * Continues processing the current response.
+   * Continues processing the current response after a hook stopped it. A call while the response
+   * is iterating, such as one from inside the response headers hook, is ignored. To resume the
+   * response from inside a body or trailers hook, return a continue status from that hook instead.
    */
   virtual void continueResponse() = 0;
 
@@ -1399,6 +1414,14 @@ enum class LocalReplyStatus : uint32_t {
   ContinueAndResetStream = 1,
 };
 
+/**
+ * An HTTP filter instance, created for each stream. When a request, response or asynchronous hook
+ * throws, the SDK logs the exception and ends the stream, with a 500 from a request hook unless the
+ * filter sent its own local reply, and a reset otherwise. It never calls the filter again apart
+ * from onDestroy, so a resource that onStreamComplete or a callout callback releases is released in
+ * onDestroy or the destructor instead, which always run. An exception from a watermark or the local
+ * reply hook is only logged.
+ */
 class HttpFilter {
 public:
   virtual ~HttpFilter();
@@ -1452,7 +1475,7 @@ public:
   /**
    * Called when the stream processing is complete and before access logs are flushed.
    * This is a good place to do any final processing or cleanup before the request is fully
-   * completed.
+   * completed. It is not called after another hook of the filter threw.
    */
   virtual void onStreamComplete() = 0;
 
@@ -1538,6 +1561,33 @@ std::string readWholeRequestBody(HttpFilterHandle& handle);
  * @return The combined response body as a string.
  */
 std::string readWholeResponseBody(HttpFilterHandle& handle);
+
+/**
+ * Returns whether a name is a header name that Envoy accepts: a non-empty HTTP token, optionally
+ * prefixed with ':' for a pseudo-header. Upper case letters are allowed.
+ *
+ * Envoy does not check the header names that a module passes unless a callback's documentation
+ * says it does, so a module that builds a name from request data or other untrusted input should
+ * check it with this first. This checks syntax only: a pseudo-header such as ":authority", or
+ * "host" or "content-length", passes, so such a name may still need an allowlist.
+ * @param name The header name.
+ * @return Whether Envoy accepts the name.
+ */
+bool isValidHeaderName(std::string_view name);
+
+/**
+ * Returns whether a value is a header value that Envoy accepts: one without a control character
+ * other than horizontal tab. Bytes above 0x7f are allowed. An empty value passes, though the HTTP
+ * filter's HeaderMap::set() removes the header for one and its HeaderMap::add() rejects it.
+ *
+ * Envoy does not check the header values that a module passes unless a callback's documentation
+ * says it does. A CR or LF in a value can end the header and start another on an HTTP/1
+ * connection, so a module that copies request data or other untrusted input into a header should
+ * check it with this first.
+ * @param value The header value.
+ * @return Whether Envoy accepts the value.
+ */
+bool isValidHeaderValue(std::string_view value);
 
 } // namespace Utility
 

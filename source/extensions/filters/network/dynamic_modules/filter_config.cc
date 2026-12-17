@@ -30,6 +30,9 @@ void DynamicModuleNetworkFilterConfig::onScheduled(uint64_t event_id) {
 }
 
 DynamicModuleNetworkFilterConfig::~DynamicModuleNetworkFilterConfig() {
+  // Stop the schedulers before the destroy hook, which may join a module thread that is committing
+  // an event.
+  scheduler_target_->clear();
   if (in_module_config_ != nullptr && on_network_filter_config_destroy_ != nullptr) {
     on_network_filter_config_destroy_(in_module_config_);
   }
@@ -95,10 +98,15 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
   auto on_below_write_buffer_low_watermark =
       dynamic_module->getFunctionPointer<OnNetworkFilterBelowWriteBufferLowWatermarkType>(
           "envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark");
+  // Optional: only modules that enable write buffer drained events need it.
+  auto on_write_buffer_drained =
+      dynamic_module->getFunctionPointer<OnNetworkFilterWriteBufferDrainedType>(
+          "envoy_dynamic_module_on_network_filter_write_buffer_drained");
 
   auto config = std::make_shared<DynamicModuleNetworkFilterConfig>(
       filter_name, filter_config, metrics_namespace, std::move(dynamic_module), cluster_manager,
       stats_scope, main_thread_dispatcher, load_shed_point_provider);
+  config->scheduler_target_->initialize(main_thread_dispatcher, config);
 
   // Store the resolved function pointers.
   config->on_network_filter_config_destroy_ = on_config_destroy.value();
@@ -120,6 +128,8 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
   config->on_network_filter_below_write_buffer_low_watermark_ =
       on_below_write_buffer_low_watermark.ok() ? on_below_write_buffer_low_watermark.value()
                                                : nullptr;
+  config->on_network_filter_write_buffer_drained_ =
+      on_write_buffer_drained.ok() ? on_write_buffer_drained.value() : nullptr;
 
   // Create the in-module configuration.
   envoy_dynamic_module_type_envoy_buffer name_buffer = {const_cast<char*>(filter_name.data()),

@@ -100,30 +100,36 @@ def _build_apparent_name_lookup(metadata):
 
 
 def _build_implied_revmap(metadata):
-    """Reverse-map untracked transitive deps back to their tracking dep.
+    """Reverse-map untracked transitive deps back to their tracking deps.
 
     Keyed on the exact string declared in ``implied_untracked_deps``.  Those
     declarations must use the canonical bzlmod repo name (or the apparent_name
     spelling that the aspect emits) — there is no heuristic name translation.
+
+    An untracked repo may be declared by more than one dep, eg a prebuilt that
+    contains several of them, so each maps to the list of deps that declare it.
     """
     revmap = {}
     for name, meta in metadata.items():
         for untracked in meta.get("implied_untracked_deps", []):
-            revmap[untracked] = name
+            revmap.setdefault(untracked, []).append(name)
     return revmap
 
 
-def _resolve_dep_name(observed, apparent_lookup, revmap):
-    """Resolve an observed (canonical) repo name to its metadata key.
+def _resolve_dep_names(observed, apparent_lookup, revmap):
+    """Resolve an observed (canonical) repo name to its metadata keys.
 
     Resolution order:
     1. Translate the observed name to a metadata key via the apparent_name
        lookup (handles repos whose canonical name differs from their key).
     2. Apply the implied_untracked_deps reverse map so that transitive deps
-       that are not independently tracked are attributed to their parent dep.
+       that are not independently tracked are attributed to their parent deps.
+
+    There is one key, unless the repo is an untracked one that several deps
+    declare: it is then every one of them that is reached where the repo is.
     """
     key = apparent_lookup.get(observed, observed)
-    return revmap.get(key, key)
+    return revmap.get(key, [key])
 
 
 def _format_dep_name(observed, apparent_lookup):
@@ -212,8 +218,10 @@ def validate_dep_names_resolved(deps, metadata, apparent_lookup, revmap):
     unresolved = []
     for dep_data in deps.values():
         observed = dep_data["name"]
-        key = _resolve_dep_name(observed, apparent_lookup, revmap)
-        if key not in metadata:
+        if any(
+            key not in metadata
+            for key in _resolve_dep_names(observed, apparent_lookup, revmap)
+        ):
             unresolved.append(observed)
 
     if unresolved:
@@ -237,8 +245,8 @@ def validate_test_only_deps(deps, metadata, apparent_lookup, revmap):
 
     bad = []
     for dep_data in deps.values():
-        name = _resolve_dep_name(dep_data["name"], apparent_lookup, revmap)
-        if dep_data["production"] and name in test_only:
+        names = _resolve_dep_names(dep_data["name"], apparent_lookup, revmap)
+        if dep_data["production"] and any(name in test_only for name in names):
             bad.append(_format_dep_name(dep_data["name"], apparent_lookup))
 
     if bad:
@@ -257,13 +265,14 @@ def validate_data_plane_core_deps(deps, metadata, apparent_lookup, revmap):
     observed: dict = {}
     for dep_data in deps.values():
         observed_name = dep_data["name"]
-        key = _resolve_dep_name(observed_name, apparent_lookup, revmap)
+        keys = _resolve_dep_names(observed_name, apparent_lookup, revmap)
         for consumer in dep_data["consumers"]:
             if any(
                 _is_under_package(consumer["target"], pfx)
                 for pfx in DATAPLANE_PACKAGE_PREFIXES
             ):
-                observed[key] = observed_name
+                for key in keys:
+                    observed[key] = observed_name
                 break
 
     # boringssl_fips is the same library as boringssl; ignore it.
@@ -291,10 +300,11 @@ def validate_control_plane_deps(deps, metadata, apparent_lookup, revmap):
     observed: dict = {}
     for dep_data in deps.values():
         observed_name = dep_data["name"]
-        key = _resolve_dep_name(observed_name, apparent_lookup, revmap)
+        keys = _resolve_dep_names(observed_name, apparent_lookup, revmap)
         for consumer in dep_data["consumers"]:
             if _is_under_package(consumer["target"], CONTROLPLANE_PACKAGE_PREFIX):
-                observed[key] = observed_name
+                for key in keys:
+                    observed[key] = observed_name
                 break
 
     observed.pop("boringssl_fips", None)
@@ -369,7 +379,7 @@ def validate_extension_deps(deps, metadata, apparent_lookup, revmap, extensions_
     # The union of both gives the full attributed extension set.
     ext_pkg_deps: dict = {}
     for dep_data in deps.values():
-        key = _resolve_dep_name(dep_data["name"], apparent_lookup, revmap)
+        keys = _resolve_dep_names(dep_data["name"], apparent_lookup, revmap)
 
         # Collect packages attributed to this dep (direct and transitive).
         attributed_pkgs: set = set()
@@ -391,7 +401,7 @@ def validate_extension_deps(deps, metadata, apparent_lookup, revmap, extensions_
                     attributed_pkgs.add(pkg)
 
         for pkg in attributed_pkgs:
-            ext_pkg_deps.setdefault(pkg, set()).add(key)
+            ext_pkg_deps.setdefault(pkg, set()).update(keys)
 
     # Build the inverse: dep_key -> set of attributed extension names.
     dep_attributed_exts: dict = {}
@@ -442,8 +452,9 @@ def validate_extension_deps(deps, metadata, apparent_lookup, revmap, extensions_
     # are simply not analysed in this configuration (for example contrib-only
     # extension deps) — silence is correct for them.
     reachable_keys = {
-        _resolve_dep_name(dep_data["name"], apparent_lookup, revmap)
+        key
         for dep_data in deps.values()
+        for key in _resolve_dep_names(dep_data["name"], apparent_lookup, revmap)
     }
     for dep_key in reachable_keys:
         meta = metadata.get(dep_key)
@@ -500,8 +511,9 @@ class ValidateReachabilityTest(unittest.TestCase):
 
         # Resolved set of metadata keys reachable from the core root.
         cls.core_deps = {
-            _resolve_dep_name(d["name"], cls.apparent_lookup, cls.revmap)
+            key
             for d in core_raw["dependencies"].values()
+            for key in _resolve_dep_names(d["name"], cls.apparent_lookup, cls.revmap)
         }
 
     def test_apparent_name_uniqueness(self):
@@ -1129,6 +1141,69 @@ class ValidateExtensionDepsUnitTest(unittest.TestCase):
             },
         }
         self._run(deps, metadata)
+
+
+    _V8_EXT_CFG = {
+        "envoy.wasm.runtime.v8": "//source/extensions/wasm_runtime/v8:config",
+    }
+
+    def _prebuilt_deps(self):
+        return {
+            "wee8_prebuilt": {
+                "name": "wee8_prebuilt",
+                "consumers": [
+                    {"target": "@proxy-wasm-cpp-host//:v8_lib", "repo": "proxy-wasm-cpp-host"},
+                ],
+                "attributed_packages": [
+                    {
+                        "package": "//source/extensions/wasm_runtime/v8",
+                        "production": True,
+                        "roots": ["//source/exe:main_common_with_all_extensions_lib"],
+                    },
+                ],
+            },
+        }
+
+    def test_untracked_repo_implied_by_several_deps_attributes_all(self):
+        """Each dep that declares an untracked repo is reached where the repo is."""
+        metadata = {
+            "v8": {
+                "use_category": ["dataplane_ext"],
+                "extensions": ["envoy.wasm.runtime.v8"],
+                "implied_untracked_deps": ["wee8_prebuilt"],
+            },
+            "simdutf": {
+                "use_category": ["dataplane_ext"],
+                "extensions": ["envoy.wasm.runtime.v8"],
+                "implied_untracked_deps": ["wee8_prebuilt"],
+            },
+        }
+        revmap = _build_implied_revmap(metadata)
+        self.assertEqual(revmap, {"wee8_prebuilt": ["v8", "simdutf"]})
+        self.assertEqual(
+            _resolve_dep_names("wee8_prebuilt", {}, revmap), ["v8", "simdutf"])
+        self.assertEqual(_resolve_dep_names("other", {}, revmap), ["other"])
+        # Must not raise: both list the extension that the prebuilt is reached from.
+        self._run(self._prebuilt_deps(), metadata, ext_cfg=self._V8_EXT_CFG)
+
+    def test_untracked_repo_implied_by_several_deps_validates_each(self):
+        """A dep that declares an untracked repo is validated, whichever others declare it."""
+        metadata = {
+            "v8": {
+                "use_category": ["dataplane_ext"],
+                "extensions": ["envoy.wasm.runtime.v8"],
+                "implied_untracked_deps": ["wee8_prebuilt"],
+            },
+            "simdutf": {
+                "use_category": ["dataplane_ext"],
+                "extensions": [],
+                "implied_untracked_deps": ["wee8_prebuilt"],
+            },
+        }
+        for ordered in (metadata, dict(reversed(list(metadata.items())))):
+            with self.assertRaises(AssertionError) as ctx:
+                self._run(self._prebuilt_deps(), ordered, ext_cfg=self._V8_EXT_CFG)
+            self.assertIn("simdutf does not list envoy.wasm.runtime.v8", str(ctx.exception))
 
 
 if __name__ == "__main__":

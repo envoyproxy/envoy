@@ -11,7 +11,9 @@
 #include "test/integration/http_integration.h"
 #include "test/integration/integration.h"
 #include "test/integration/utility.h"
+#include "test/test_common/utility.h"
 
+#include "absl/synchronization/mutex.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/clients/grpc_client/grpc_client.pb.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/clients/grpc_client/stream_reverse_tunnels.grpc.pb.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/reporters/event_reporter.pb.h"
@@ -48,7 +50,8 @@ using envoy::extensions::reverse_tunnel_reporters::v3alpha::reporters::EventRepo
 using envoy::extensions::upstreams::http::v3::HttpProtocolOptions;
 
 class TestingService final : public ReverseTunnelReportingService::Service {
-  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> state_;
+  absl::Mutex lock_;
+  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> state_ ABSL_GUARDED_BY(lock_);
   std::atomic<std::size_t> num_events_{0};
   std::optional<std::chrono::milliseconds> newInterval;
 
@@ -87,6 +90,7 @@ public:
   }
 
   void process(StreamReverseTunnelsRequest& req) {
+    absl::MutexLock lock(lock_);
     for (auto& conn : req.added_tunnels()) {
       state_[conn.name()] =
           ReverseTunnelEvent::Connected{.node_id = conn.identity().node_id(),
@@ -102,7 +106,10 @@ public:
     num_events_ += 1;
   }
 
-  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> getState() { return state_; }
+  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> getState() {
+    absl::MutexLock lock(lock_);
+    return state_;
+  }
 
   std::size_t numEvents() { return num_events_.load(); }
 
@@ -227,17 +234,24 @@ protected:
     updateLds(new_config);
   }
 
+  // Waits for the reporting server to hold the `expected` tunnels. `ms` is how long the change is
+  // expected to take. The server is polled, and for longer than `ms`: a change is reported on the
+  // client's next send timer after it happens, so a fixed wait races with that timer (a listener
+  // removal takes the 1s drain plus up to one send interval, which is all of a 3 * sendInterval
+  // wait).
   void
   validateEqual(std::chrono::milliseconds ms,
                 const absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected>& expected) {
-    timeSystem().advanceTimeWait(ms);
-    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    const auto deadline = timeSystem().monotonicTime() + ms + TestUtility::DefaultTimeout;
+    std::size_t size = grpc_server_->service_.getState().size();
+    while (size != expected.size() && timeSystem().monotonicTime() < deadline) {
+      timeSystem().advanceTimeWait(std::chrono::milliseconds(10));
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+      size = grpc_server_->service_.getState().size();
+    }
 
-    // This is fine no concern about thread safety -> we have slept for some time and no extra
-    // events should be coming now.
-    auto state = grpc_server_->service_.getState();
     // EXPECT_THAT(state_, testing::ContainerEq(expected));
-    EXPECT_EQ(state.size(), expected.size());
+    EXPECT_EQ(size, expected.size());
   }
 
   // Waits until the event reporter observes `count` active reverse tunnels. A completed handshake
@@ -541,6 +555,9 @@ TEST_P(GrpcClientIntegrationTest, ManyTunnelsSingleListenerDrain) {
 
   removeListenerLds("node-1");
   validateEqual(std::chrono::milliseconds(sendInterval * 30), getConns({}));
+  // Close the client before it goes out of scope, here and in the tests below. Destroying a
+  // codec client whose connection is still open crashes when debug logging is enabled.
+  client->close();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrain) {
@@ -567,6 +584,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrain) {
   ASSERT_TRUE(
       resp->waitForEndStream(std::chrono::milliseconds((slowRouteDelay.count() + 1) * 1000)));
   EXPECT_EQ("200", resp->headers().getStatusValue());
+  client->close();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDuration) {
@@ -604,6 +622,8 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDuration) {
   completeReq(std::chrono::milliseconds(1000), direct_resp);
 
   completeReq(std::chrono::milliseconds((slowRouteDelay.count() + 1) * 1000), resp);
+  client->close();
+  direct_client->close();
 }
 
 // Three-phase metadata drain, validated as a gradual cutover: METADATA -> soft GOAWAY /
@@ -648,6 +668,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMetadataThreePhase) {
     auto client = makeHttpConnection(egressPort);
     auto resp = makeClientRequest("/direct", client);
     completeReq(std::chrono::milliseconds(1000), resp);
+    client->close();
   };
 
   // Convenience aliases for the long stat names.
@@ -700,6 +721,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMetadataThreePhase) {
 
   // The stream held across the drain finishes on the old tunnel after the final GOAWAY.
   completeReq(std::chrono::milliseconds((inFlightRequestDelay.count() + 1) * 1000), in_flight_resp);
+  in_flight_client->close();
 }
 
 // Upstream-initiated drain: the admin endpoint /reverse_tunnel/drain_clusters triggers the upstream
@@ -733,6 +755,7 @@ TEST_P(GrpcClientIntegrationTest, UpstreamAdminDrainMetadata) {
     auto client = makeHttpConnection(egressPort);
     auto resp = makeClientRequest("/direct", client);
     completeReq(std::chrono::milliseconds(1000), resp);
+    client->close();
   };
 
   // Convenience aliases for the long stat names.
@@ -784,6 +807,7 @@ TEST_P(GrpcClientIntegrationTest, UpstreamAdminDrainMetadata) {
   completeReq(std::chrono::milliseconds((inFlightRequestDelay.count() + 1) * 1000), in_flight_resp);
   test_server_->waitForCounter(closed_total, testing::Eq(1), std::chrono::milliseconds(10000));
   sendDirectRequest();
+  in_flight_client->close();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDurationNoActiveRequest) {
@@ -816,6 +840,8 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDurationNoActiveRequest) {
   auto new_client = makeHttpConnection(egressPort);
   auto new_resp = makeClientRequest("/direct", new_client);
   completeReq(std::chrono::milliseconds(1000), new_resp);
+  client->close();
+  new_client->close();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrainNoActiveRequest) {
@@ -833,6 +859,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainNoActiveRequest) {
   removeListenerLds("node-1");
   // shld send a drain in 1s and then some time for the data to get to our server.
   validateEqual(std::chrono::milliseconds(sendInterval * 3 + 1000), getConns({}));
+  client->close();
 }
 
 } // namespace ReverseConnection

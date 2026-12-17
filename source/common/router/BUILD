@@ -329,6 +329,8 @@ envoy_cc_library(
         "//envoy/router:scopes_interface",
         "//envoy/thread_local:thread_local_interface",
         "//source/common/protobuf:utility_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
         "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
@@ -356,6 +358,7 @@ envoy_cc_library(
         "//source/common/config:resource_type_helper_lib",
         "//source/common/config:well_known_names",
         "//source/common/config:xds_resource_lib",
+        "//source/common/event:deferred_task",
         "//source/common/init:manager_lib",
         "//source/common/init:watcher_lib",
         "//source/common/protobuf:utility_lib",
@@ -440,6 +443,7 @@ envoy_cc_library(
         "//envoy/server:filter_config_interface",
         "//envoy/stats:stats_interface",
         "//envoy/stats:stats_macros",
+        "//envoy/stream_info:filter_state_interface",
         "//envoy/upstream:cluster_manager_interface",
         "//envoy/upstream:upstream_interface",
         "//source/common/access_log:access_log_lib",
@@ -525,6 +529,7 @@ envoy_cc_library(
         "//envoy/router:router_ratelimit_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:empty_string",
+        "//source/common/common:logger_lib",
         "//source/common/config:metadata_lib",
         "//source/common/config:utility_lib",
         "//source/common/formatter:substitution_formatter_lib",
@@ -614,7 +619,10 @@ envoy_cc_library(
     hdrs = ["header_cluster_specifier.h"],
     deps = [
         ":delegating_route_lib",
+        "//envoy/http:header_map_interface",
         "//envoy/router:cluster_specifier_plugin_interface",
+        "//envoy/router:router_interface",
+        "//envoy/stream_info:stream_info_interface",
     ],
 )
 

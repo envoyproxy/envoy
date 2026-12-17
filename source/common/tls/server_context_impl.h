@@ -72,12 +72,20 @@ public:
 
   Ssl::CurveNIDVector getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client_hello) const;
 
+  // Returns the types of the keys other than ECDSA that the client supports, for which
+  // getClientEcdsaCapabilities() tells the curves instead. A client that uses TLS 1.3 tells them in
+  // the signature algorithms that it offers for TLS 1.3 handshake signatures. Any other client only
+  // supports RSA, if it offers an RSA cipher suite that this context enables, and an RSA signature
+  // algorithm or no signature_algorithms extension.
+  Ssl::PkeyTypeVector getClientKeyTypes(const SSL_CLIENT_HELLO& ssl_client_hello) const;
+
   int sessionTicketProcess(SSL* ssl, uint8_t* key_name, uint8_t* iv, EVP_CIPHER_CTX* ctx,
                            HMAC_CTX* hmac_ctx, int encrypt);
   bool hasSessionTicketKeys() const { return !session_ticket_keys_.empty(); }
 
   // The session context id that scopes session resumption to this configuration, or empty when it
-  // is not computed, for example when certificates are supplied dynamically by a selector.
+  // is not computed, for example when certificates are supplied dynamically by a selector, or when
+  // the certificate validator doesn't support session resumption.
   absl::Span<const uint8_t> sessionContextId() const {
     return session_context_id_.has_value() ? absl::MakeConstSpan(*session_context_id_)
                                            : absl::Span<const uint8_t>();
@@ -97,7 +105,7 @@ private:
                          unsigned int inlen);
 
   absl::StatusOr<SessionContextID>
-  generateHashForSessionContextId(const std::vector<std::string>& server_names);
+  generateHashForSessionContextId(const Envoy::Ssl::ServerContextConfig& config);
 
   Ssl::TlsCertificateSelectorPtr tls_certificate_selector_;
   const std::vector<Envoy::Ssl::ServerContextConfig::SessionTicketKey> session_ticket_keys_;
