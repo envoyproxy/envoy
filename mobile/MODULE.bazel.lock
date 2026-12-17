@@ -115,8 +115,8 @@
     "https://bcr.bazel.build/modules/bazel_features/1.51.0/MODULE.bazel": "8e1310d09db6ee2e4f19f9994e360aca941ddc32083edc8d9bdc19c83c94cee4",
     "https://bcr.bazel.build/modules/bazel_features/1.54.0/MODULE.bazel": "d66f1b55fb577dc6aa0775efdbac1a4561f9968d4fded09c6dbc8f1d4c95cfca",
     "https://bcr.bazel.build/modules/bazel_features/1.55.0/MODULE.bazel": "6cd2e9a25e1f28957c87c94ebf7a5a730d2312582d97c24ec1e1e9a5e6aca596",
-    "https://bcr.bazel.build/modules/bazel_features/1.56.0/MODULE.bazel": "a83cabda0468db282af50eae005d89b758c2d62e2ec1212f90cb86c1bfd3ddf5",
-    "https://bcr.bazel.build/modules/bazel_features/1.56.0/source.json": "54531fb7c61947c70d162979dfbb95e0ab42c0b25e9feab1218dac4730b03c60",
+    "https://bcr.bazel.build/modules/bazel_features/1.58.0/MODULE.bazel": "3b831c6cd20f8e5120447e074c2310a4e7930010b392401b4a537fa6a64bb94f",
+    "https://bcr.bazel.build/modules/bazel_features/1.58.0/source.json": "2bad6a438fc2fb09a164b72cf508a41acd6f2b1122409a821046540577be1117",
     "https://bcr.bazel.build/modules/bazel_features/1.9.0/MODULE.bazel": "885151d58d90d8d9c811eb75e3288c11f850e1d6b481a8c9f766adee4712358b",
     "https://bcr.bazel.build/modules/bazel_features/1.9.1/MODULE.bazel": "8f679097876a9b609ad1f60249c49d68bfab783dd9be012faf9d82547b14815a",
     "https://bcr.bazel.build/modules/bazel_lib/3.0.0-beta.1/MODULE.bazel": "407729e232f611c3270005b016b437005daa7b1505826798ea584169a476e878",
@@ -1092,7 +1092,7 @@
     },
     "@@aspect_rules_js+//npm:extensions.bzl%pnpm": {
       "general": {
-        "bzlTransitiveDigest": "pZegZr1yVMF5/r7cIIpGzbgEZ2nMqZXCFTkEvVWD590=",
+        "bzlTransitiveDigest": "igczMCArjw/UUJFxMDuXL4VSiL1NpRaZKR+AudE1+ww=",
         "usagesDigest": "kbjSw2REjlSC0HtTZDf2p+l/dmiMt3NHLoiWEXYAoQI=",
         "recordedInputs": [
           "REPO_MAPPING:aspect_bazel_lib+,bazel_lib bazel_lib+",
@@ -1223,7 +1223,7 @@
     },
     "@@emsdk+//:emscripten_deps.bzl%emscripten_deps": {
       "general": {
-        "bzlTransitiveDigest": "oX8AGgk2W5utFcbXvT/dMam2W+OGr9i3RSN9Wct+w1Y=",
+        "bzlTransitiveDigest": "VopZDLfBHGJhEnvhszZMuk4EI9dNxPpcsqdkClvUbj4=",
         "usagesDigest": "UkYjyEB96a8Qjbl+R4LBgwf+MLOeeletlxBF22hcn1c=",
         "recordedInputs": [
           "REPO_MAPPING:bazel_features+,bazel_features_globals bazel_features++version_extension+bazel_features_globals",
@@ -2674,7 +2674,7 @@
     },
     "@@rules_rust+//crate_universe:extensions.bzl%crate": {
       "general": {
-        "bzlTransitiveDigest": "yiHICs1NAqjrfKYduwpU8icDuzjFF8hKDHHnJpJSHqw=",
+        "bzlTransitiveDigest": "Rxlvd+/iHNdLBFXToFvbQq4vV2L3sBd+KhJwudLuLMQ=",
         "usagesDigest": "X4C+/g94ikrtHveNeb6JctpDqsyuuSyhQ7H0mLsl3Bg=",
         "recordedInputs": [
           "ENV:CARGO_BAZEL_DEBUG \\0",
@@ -6913,7 +6913,7 @@
     },
     "@@rules_rust+//crate_universe/private:internal_extensions.bzl%cu_nr": {
       "general": {
-        "bzlTransitiveDigest": "uTyKSTVXFYQvQ+mTTU3sxbINc/9Fk9SVjgYNMxSIUa4=",
+        "bzlTransitiveDigest": "JfHEwp+DiRSYU1aCeP3YiW6ZJZqXIsIToDnIOpRJGbU=",
         "usagesDigest": "gPzbCKgzyeBCRrzMjhv2cAe139IR1vfEaSyXWN7MHJM=",
         "recordedInputs": [
           "REPO_MAPPING:apple_support+,bazel_features bazel_features+",
