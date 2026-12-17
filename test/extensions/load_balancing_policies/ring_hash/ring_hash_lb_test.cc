@@ -1448,6 +1448,41 @@ TEST(ThreadAwareLbBatchRefreshTest, IndividualUpdateRefreshesFactoryWhenBothFlag
   EXPECT_EQ(2, lb.create_count_);
 }
 
+// A no-op batchHostUpdate() (such as an unchanged SOTW EDS push where
+// EdsClusterImpl::BatchUpdateHelper makes zero updateHosts() calls) must not
+// trigger a ThreadAwareLoadBalancerBase::refresh() rebuild.
+TEST(ThreadAwareLbBatchRefreshTest, NoOpBatchUpdateDoesNotRefreshFactory) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.coalesce_lb_rebuilds_on_batch_update", "true"},
+       {"envoy.reloadable_features.enable_batch_aware_update", "true"}});
+
+  Stats::IsolatedStoreImpl stats_store;
+  ClusterLbStatNames stat_names(stats_store.symbolTable());
+  ClusterLbStats stats(stat_names, *stats_store.rootScope());
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto info = std::make_shared<NiceMock<MockClusterInfo>>();
+
+  PrioritySetImpl priority_set;
+  setHostsForPriority(priority_set, info, 0, "tcp://127.0.0.1:80");
+  setHostsForPriority(priority_set, info, 1, "tcp://127.0.0.2:80");
+
+  RefreshCountingLoadBalancer lb(priority_set, stats, context.runtime_loader_,
+                                 context.api_.random_);
+  EXPECT_OK(lb.initialize());
+  EXPECT_EQ(2, lb.create_count_);
+
+  class NoOpBatchUpdateCb : public PrioritySet::BatchUpdateCb {
+  public:
+    void batchUpdate(PrioritySet::HostUpdateCb&) override {}
+  };
+
+  lb.create_count_ = 0;
+  NoOpBatchUpdateCb noop_batch;
+  priority_set.batchHostUpdate(noop_batch);
+  EXPECT_EQ(0, lb.create_count_);
+}
+
 // Regression test for https://github.com/envoyproxy/envoy/issues/44349.
 // Null entries in PriorityState (from non-contiguous priority levels) must not segfault.
 TEST_P(RingHashLoadBalancerTest, ValidateEndpointsSkipsNullPriorityEntries) {

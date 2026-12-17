@@ -877,6 +877,8 @@ private:
                      std::optional<uint32_t> overprovisioning_factor,
                      HostLookupMapConstSharedPtr cross_priority_host_map = nullptr) override;
 
+    bool hasUpdates() const { return !priorities_.empty(); }
+
     absl::node_hash_set<HostSharedPtr> all_hosts_added_;
     absl::node_hash_set<HostSharedPtr> all_hosts_removed_;
 
