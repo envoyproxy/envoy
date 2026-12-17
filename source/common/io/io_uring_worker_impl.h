@@ -308,7 +308,6 @@ protected:
   void onReadCompleted(int32_t result);
   void onWriteCompleted(int32_t result);
   void checkWriteWatermarks();
-  bool usesReceiveBackpressure() const;
 
 private:
   void armPausedCloseWatch();

@@ -807,17 +807,11 @@ TEST(IoUringWorkerImplTest, CloseDetected) {
   socket.enableRead();
   socket.disableRead();
 
-  // Consumes the first read request.
-  Request* read_req2 = nullptr;
-  EXPECT_CALL(mock_io_uring, prepareReadv(_, _, _, _, _))
-      .WillOnce(DoAll(SaveArg<4>(&read_req2), Return<IoUringResult>(IoUringResult::Ok)));
-  EXPECT_CALL(mock_io_uring, submit()).Times(1).RetiresOnSaturation();
-  socket.onRead(read_req, 1, false);
-  socket.onRead(nullptr, 0, false);
+  // EOF on the read already in flight is delivered even though the socket is disabled.
+  socket.onRead(read_req, 0, false);
 
   EXPECT_CALL(dispatcher, clearDeferredDeleteList());
   delete read_req;
-  delete read_req2;
 }
 
 TEST(IoUringWorkerImplTest, AvoidDuplicatedCloseRequest) {
@@ -1844,12 +1838,18 @@ TEST_F(IoUringReceiveBackpressureTest, ResourceStopDoesNotStartReadvWhileDisable
   EXPECT_EQ(2, reads_.size());
 }
 
-TEST_F(IoUringReceiveBackpressureTest, UnsupportedMultishotFallsBackToOrdinaryReadv) {
+TEST_F(IoUringReceiveBackpressureTest, UnsupportedMultishotDoesNotStartReadvWhilePaused) {
   socket_->disableRead();
   terminal(reads_.back(), -EINVAL);
-  ASSERT_EQ(1, readv_requests_.size());
+  EXPECT_TRUE(readv_requests_.empty());
   socket_->enableRead();
-  EXPECT_EQ(1, readv_requests_.size());
+  ASSERT_EQ(1, readv_requests_.size());
+  auto* request = static_cast<ReadRequest*>(readv_requests_.back());
+  memcpy(request->buf_.get(), "data", 4);
+  terminal(request, 4);
+  EXPECT_EQ("data", received_);
+  EXPECT_EQ(2, readv_requests_.size());
+  EXPECT_EQ(1, reads_.size());
 }
 
 TEST_F(IoUringReceiveBackpressureTest, ExplicitNotificationDoesNotOverwriteRetainedError) {

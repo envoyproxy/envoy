@@ -446,29 +446,21 @@ void IoUringServerSocket::cancelWriteOnWorkerShutdown() {
   }
 }
 
-bool IoUringServerSocket::usesReceiveBackpressure() const {
-  // A temporary readv fallback still belongs to the `multishot` path. A socket whose kernel
-  // rejected `multishot` uses the ordinary readv path for the rest of its lifetime.
-  return parent_.isMultishotEnabled() && !multishot_disabled_;
-}
-
 void IoUringServerSocket::enableRead() {
-  if (usesReceiveBackpressure()) {
-    if (status_ == Closed) {
-      return;
-    }
-    read_notifications_enabled_ = true;
-    disarmPausedCloseWatch();
-    if (status_ == RemoteClosed) {
-      // Draining before the final close must not rearm the terminal receive.
-      if (read_buf_.length() > 0) {
-        injectReadNotification();
-      }
-      return;
-    }
+  if (status_ == Closed) {
+    return;
   }
-  IoUringSocketEntry::enableRead();
+  read_notifications_enabled_ = true;
+  disarmPausedCloseWatch();
+  if (status_ == RemoteClosed) {
+    // Draining before the final close must not rearm the terminal receive.
+    if (read_buf_.length() > 0) {
+      injectReadNotification();
+    }
+    return;
+  }
 
+  IoUringSocketEntry::enableRead();
   if (read_buf_.length() > 0 || read_error_.has_value()) {
     injectReadNotification();
     return;
@@ -477,25 +469,19 @@ void IoUringServerSocket::enableRead() {
 }
 
 void IoUringServerSocket::disableRead() {
-  if (!usesReceiveBackpressure()) {
-    IoUringSocketEntry::disableRead();
-    return;
-  }
   read_notifications_enabled_ = false;
   explicit_read_pending_ = false;
   if (status_ == Closed || status_ == RemoteClosed) {
     return;
   }
   IoUringSocketEntry::disableRead();
-  // Leave an idle receive armed during a short disable/enable cycle. If a positive completion
-  // arrives while disabled, onRead cancels the receive and keeps the bytes for resume.
-  if (read_req_ == nullptr && read_cancel_req_ == nullptr) {
-    armPausedCloseWatch();
-  }
+  // Let an idle receive finish. The next positive `multishot` completion cancels the receive;
+  // a readv completes after one buffer and is not resubmitted until reads are enabled.
+  armPausedCloseWatch();
 }
 
 void IoUringServerSocket::injectCompletion(Request::RequestType type) {
-  if (type == Request::RequestType::Read && usesReceiveBackpressure()) {
+  if (type == Request::RequestType::Read) {
     explicit_read_pending_ = true;
   }
   IoUringSocketEntry::injectCompletion(type);
@@ -517,7 +503,7 @@ void IoUringServerSocket::enableCloseEvent(bool enable) {
   IoUringSocketEntry::enableCloseEvent(enable);
   if (!enable) {
     disarmPausedCloseWatch();
-  } else if (usesReceiveBackpressure()) {
+  } else {
     armPausedCloseWatch();
   }
 }
@@ -685,7 +671,6 @@ void IoUringServerSocket::onReadCompleted(int32_t result) {
 // performance in the next iteration.
 void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
   IoUringSocketEntry::onRead(req, result, injected);
-  const bool pause_enabled = usesReceiveBackpressure();
   const bool explicit_read = injected && std::exchange(explicit_read_pending_, false);
 
   ENVOY_LOG(trace,
@@ -741,19 +726,19 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
     multishot_fallback_ = true;
   } else if (read_is_multishot_ && (result == -EINVAL || result == -EOPNOTSUPP)) {
     multishot_disabled_ = true;
-  } else if (result != -ECANCELED && !(pause_enabled && injected && result == -EAGAIN)) {
-    // A synthetic resume notification must not overwrite a retained kernel error or EOF.
+  } else if (!injected && result != -ECANCELED && result != -EAGAIN && result != -EINTR) {
+    // A synthetic notification or retryable kernel result must not replace a retained EOF or error.
     read_error_ = result;
   }
 
-  if (pause_enabled && injected && std::exchange(early_close_pending_, false) &&
-      status_ == ReadDisabled && enable_close_event_) {
+  if (injected && std::exchange(early_close_pending_, false) && status_ == ReadDisabled &&
+      enable_close_event_) {
     status_ = RemoteClosed;
     IoUringSocketEntry::onRemoteClose();
     return;
   }
 
-  if (pause_enabled && injected && status_ == RemoteClosed) {
+  if (injected && status_ == RemoteClosed) {
     if (read_notifications_enabled_) {
       if (read_buf_.length() > 0) {
         onReadCompleted(static_cast<int32_t>(
@@ -770,7 +755,7 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
     return;
   }
 
-  if (pause_enabled && !injected && result > 0 && req->moreCompletions() &&
+  if (!injected && read_is_multishot_ && result > 0 && req->moreCompletions() &&
       status_ == ReadDisabled) {
     cancelReadRequest();
   }
@@ -786,100 +771,47 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
           std::min<uint64_t>(read_buf_.length(), std::numeric_limits<int32_t>::max())));
       made_read_progress = read_buf_.length() < previous_read_length;
     } else if (read_error_.has_value() && read_error_ < 0) {
-      if (pause_enabled) {
-        const int32_t error = read_error_.value();
-        read_error_.reset();
-        status_ = RemoteClosed;
-        onReadCompleted(error);
-        return;
-      }
-      onReadCompleted(read_error_.value());
+      const int32_t error = *read_error_;
       read_error_.reset();
-    } else if (pause_enabled && explicit_read && !read_error_.has_value()) {
+      status_ = RemoteClosed;
+      onReadCompleted(error);
+      return;
+    } else if (explicit_read && !read_error_.has_value()) {
       // Envoy can ask to process bytes already buffered above the socket.
       onReadCompleted(-EAGAIN);
     }
     if (status_ == Closed) {
       return;
     }
-    // Handle remote closed at last.
-    // Depending on the event listened to, calling different event back to handle remote closed.
-    // * events & (Read | Closed): Callback Closed,
-    // * events & (Read)         : Callback Read,
-    // * events & (Closed)       : Callback Closed,
-    // * ...else                 : Callback Write.
-    if (read_error_.has_value() && read_error_ == 0 && !enable_close_event_ &&
-        (!pause_enabled || (status_ == ReadEnabled && read_buf_.length() == 0))) {
-      ENVOY_LOG(trace, "read remote closed from socket, fd = {}", fd_);
-      if (pause_enabled) {
-        // EOF ends receive, but leaves writes available for TCP half-close. Set the terminal
-        // state before notifying the handler so a reentrant enable cannot re-arm receive.
-        status_ = RemoteClosed;
-        read_error_.reset();
-        onReadCompleted(0);
-      } else {
-        onReadCompleted(read_error_.value());
-        read_error_.reset();
-      }
-      return;
-    }
   }
 
-  if (pause_enabled && read_error_.has_value() && read_error_ == 0 && !enable_close_event_) {
-    // A disabled half-close connection does not listen for Closed. Keep EOF pending until read
-    // resumes and every preceding byte has been consumed. Converting it to Write(0) loses the
-    // read half-close and strands buffered payload behind RemoteClosed.
-    if (status_ == ReadEnabled && made_read_progress) {
-      injectReadNotification();
-    }
-    return;
-  }
-
-  // If `enable_close_event_` is true, then deliver the remote close as close event.
-  if (read_error_.has_value() && read_error_ == 0) {
+  if (read_error_.has_value() && *read_error_ == 0) {
     if (enable_close_event_) {
-      ENVOY_LOG(trace,
-                "remote closed and close event enabled, raise the close event, fd = "
-                "{}, result = {}",
-                fd_, read_error_.value());
+      // An early-close subscriber need not wait for buffered data to drain.
+      read_error_.reset();
       status_ = RemoteClosed;
       IoUringSocketEntry::onRemoteClose();
-      read_error_.reset();
       return;
-    } else {
-      // In this case, the closed event isn't listened and the status is disabled.
-      // It means we can't raise the closed or read event. So we only can raise the
-      // write event.
-      ENVOY_LOG(trace,
-                "remote closed and close event disabled, raise the write event, fd = "
-                "{}, result = {}",
-                fd_, read_error_.value());
-      status_ = RemoteClosed;
-      onWriteCompleted(0);
+    }
+    if (status_ == ReadEnabled && read_buf_.length() == 0) {
+      // EOF ends receive but leaves the write half available. Set the terminal state before
+      // invoking the callback so a reentrant enableRead() cannot start a new receive.
       read_error_.reset();
+      status_ = RemoteClosed;
+      onReadCompleted(0);
       return;
     }
   }
 
-  // The socket may be not readable during handler onRead callback, check it again here.
   if (status_ == ReadEnabled) {
-    if (pause_enabled && read_error_.has_value()) {
-      // Deliver a retained terminal result after the data preceding it has been consumed. A new
-      // receive can otherwise leave that result stranded when cancellation has paused the ring.
-      if (read_buf_.length() == 0 || made_read_progress) {
-        injectReadNotification();
-      }
-    } else if (!read_error_.has_value() || read_error_.value() != 0) {
+    if (!read_error_.has_value()) {
       submitReadRequest();
+    } else if (made_read_progress) {
+      // Deliver a retained error or EOF after the preceding bytes have drained.
+      injectReadNotification();
     }
   } else if (status_ == ReadDisabled) {
-    // Since error in a disabled socket will not be handled by the handler, stop submit read
-    // request if there is any error.
-    if (!read_error_.has_value()) {
-      // Submit a read request for monitoring the remote close event, otherwise there is no
-      // way to know the connection is closed by the remote.
-      submitReadRequest();
-    }
+    armPausedCloseWatch();
   }
 }
 
@@ -979,16 +911,10 @@ void IoUringServerSocket::closeInternal() {
 }
 
 void IoUringServerSocket::submitReadRequest() {
-  if (read_req_) {
+  if (read_req_ != nullptr || read_cancel_req_ != nullptr) {
     return;
   }
-  const bool pause_enabled = usesReceiveBackpressure();
-  if (read_cancel_req_ != nullptr) {
-    return;
-  }
-  if (pause_enabled && status_ == ReadDisabled) {
-    // Stop the readv fallback too: otherwise provided-buffer exhaustion defeats backpressure and
-    // keeps accumulating owned data. enableRead resumes after the two-`CQE` cancellation barrier.
+  if (status_ == ReadDisabled) {
     armPausedCloseWatch();
     return;
   }
@@ -1069,10 +995,12 @@ void IoUringClientSocket::onConnect(Request* req, int32_t result, bool injected)
     return;
   }
 
-  if (result == 0 && (status_ != ReadDisabled || !usesReceiveBackpressure())) {
-    enableRead();
-  } else if (result == 0) {
-    submitReadRequest();
+  if (result == 0) {
+    if (status_ == ReadDisabled) {
+      submitReadRequest();
+    } else {
+      enableRead();
+    }
   }
   // Calls parent injectCompletion() directly since we want to send connect result back to the IO
   // handle.

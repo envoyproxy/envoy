@@ -244,7 +244,8 @@ protected:
   std::unique_ptr<IoUringWorkerTestImpl> io_uring_worker_;
 };
 
-class IoUringReceiveBackpressureIntegrationTest : public IoUringWorkerIntegrationTest {
+class IoUringReceiveBackpressureIntegrationTest : public IoUringWorkerIntegrationTest,
+                                                  public testing::WithParamInterface<bool> {
 public:
   void SetUp() override {
     IoUringWorkerIntegrationTest::SetUp();
@@ -254,8 +255,8 @@ public:
     api_ = Api::createApiForTest(time_system_);
     dispatcher_ = api_->allocateDispatcher("receive_backpressure");
     io_uring_worker_ = std::make_unique<IoUringWorkerTestImpl>(
-        std::make_unique<IoUringImpl>(512, false, true, 64), *dispatcher_);
-    if (!io_uring_worker_->isMultishotEnabled()) {
+        std::make_unique<IoUringImpl>(512, false, GetParam(), 64), *dispatcher_);
+    if (GetParam() && !io_uring_worker_->isMultishotEnabled()) {
       GTEST_SKIP() << "Kernel lacks provided buffer rings";
     }
     createListenerAndConnectedSocketPair();
@@ -308,13 +309,13 @@ public:
   unsigned close_events_{0};
 };
 
-TEST_F(IoUringReceiveBackpressureIntegrationTest, PausedPayloadAndHalfCloseDrainAfterResume) {
+TEST_P(IoUringReceiveBackpressureIntegrationTest, PausedPayloadAndHalfCloseDrainAfterResume) {
   ASSERT_EQ(6, send(client_socket_, "before", 6, MSG_NOSIGNAL));
   ASSERT_TRUE(pumpUntil([this] { return received_ == "before"; }));
   socket_->disableRead();
   ASSERT_EQ(5, send(client_socket_, "after", 5, MSG_NOSIGNAL));
   ASSERT_TRUE(pumpUntil([this] { return socket_->receiveStopped(); }));
-  // The first completion triggered cancellation. Further bytes must stay in the kernel.
+  // The in-flight read finished. Further bytes must stay in the kernel until resume.
   EXPECT_EQ("after", socket_->getReadBuffer().toString());
   constexpr absl::string_view queued_payload = "queued";
   ASSERT_EQ(queued_payload.size(),
@@ -335,17 +336,23 @@ TEST_F(IoUringReceiveBackpressureIntegrationTest, PausedPayloadAndHalfCloseDrain
   EXPECT_EQ(0, close_events_);
 }
 
-TEST_F(IoUringReceiveBackpressureIntegrationTest, PausedPeerCloseNotifiesWithoutReadResume) {
-  socket_->enableCloseEvent(true);
+TEST_P(IoUringReceiveBackpressureIntegrationTest, PausedPeerCloseNotifiesWithoutReadResume) {
   socket_->disableRead();
   ASSERT_EQ(6, send(client_socket_, "unread", 6, MSG_NOSIGNAL));
   ASSERT_TRUE(pumpUntil([this] { return socket_->receiveStopped(); }));
+  // A socket that starts listening for early close after pausing must install the watch.
+  socket_->enableCloseEvent(true);
   ASSERT_EQ(0, shutdown(client_socket_, SHUT_WR));
   ASSERT_TRUE(pumpUntil([this] { return close_events_ != 0; }));
   EXPECT_EQ(1, close_events_);
   EXPECT_TRUE(received_.empty());
   EXPECT_EQ(0, eof_events_);
 }
+
+INSTANTIATE_TEST_SUITE_P(ReceiveModes, IoUringReceiveBackpressureIntegrationTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Multishot" : "Readv";
+                         });
 
 TEST_F(IoUringWorkerIntegrationTest, WorkerShutdownWithBlockedWrite) {
   initialize();
@@ -895,36 +902,6 @@ TEST_F(IoUringWorkerIntegrationTest, ServerSocketCloseWithoutEnableCloseEvent) {
       },
       false);
   EXPECT_EQ(io_uring_worker_->getSockets().size(), 1);
-
-  Api::OsSysCallsSingleton::get().close(client_socket_);
-
-  while (!is_closed) {
-    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-  }
-
-  cleanup();
-}
-
-// This tests the case the socket is disabled, and the close event isn't listened. Then
-// a remote close happened, then deliver the remote close by write event.
-TEST_F(IoUringWorkerIntegrationTest, ServerSocketCloseAfterDisabledWithoutEnableCloseEvent) {
-  initialize();
-  createListenerAndConnectedSocketPair();
-
-  bool is_closed = false;
-  OptRef<IoUringSocket> socket;
-  socket = io_uring_worker_->addServerSocket(
-      server_socket_,
-      [&socket, &is_closed](uint32_t events) {
-        ASSERT(events == Event::FileReadyType::Write);
-        EXPECT_NE(socket->getWriteParam(), std::nullopt);
-        EXPECT_EQ(socket->getWriteParam()->result_, 0);
-        is_closed = true;
-        return absl::OkStatus();
-      },
-      false);
-  EXPECT_EQ(io_uring_worker_->getSockets().size(), 1);
-  socket->disableRead();
 
   Api::OsSysCallsSingleton::get().close(client_socket_);
 

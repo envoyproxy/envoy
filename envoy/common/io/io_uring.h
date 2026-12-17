@@ -318,9 +318,9 @@ public:
   virtual void enableRead() PURE;
 
   /**
-   * Disable read notifications. An armed `multishot` receive may complete while reads are disabled.
-   * If it delivers data, the socket retains those bytes and cancels the receive if it is still
-   * armed. Reads resume after the receive and its cancellation have both completed.
+   * Disable read notifications. A pending read can still complete, and any received bytes are
+   * retained. A `multishot` receive that delivers data while disabled is canceled if still armed.
+   * No new receive is submitted until reads resume and any pending cancellation completes.
    */
   virtual void disableRead() PURE;
 
