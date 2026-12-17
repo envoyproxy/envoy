@@ -21,11 +21,7 @@ static_resources:
                   prefix: "/"
                 route:
                   cluster: service
-          # HTTP filter configuration - required for RTT measurement
           http_filters:
-          - name: envoy.filters.http.peak_ewma
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.peak_ewma.v3alpha.PeakEwmaConfig
           - name: envoy.filters.http.router
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

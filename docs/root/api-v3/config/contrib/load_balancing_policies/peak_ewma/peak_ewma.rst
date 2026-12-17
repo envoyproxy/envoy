@@ -1,5 +1,4 @@
 .. _extension_envoy.load_balancing_policies.peak_ewma:
-.. _extension_envoy.filters.http.peak_ewma:
 
 Peak EWMA Load Balancer
 ========================
@@ -27,22 +26,26 @@ slowdowns (and fails back when performance recovers).
 In scenarios where all upstream hosts have similar request latency, Peak EWMA behaves
 equivalently to equal-weighted least request load balancing (using P2C selection).
 
-.. note::
+The router records a round-trip time (RTT) sample for every attempt of an upstream HTTP request
+that it sends to a host. The sample runs from when the whole request was sent, or from the request
+headers when the response arrives first, until the host's response headers arrive. When no response
+headers arrive, it runs from when the whole request was sent until the attempt ends, such as on a
+timeout, a reset or a client cancel, and an attempt that ends before the whole request was sent
+records no sample. Retried attempts and cancelled hedges count too. Traffic that Envoy does
+not send as HTTP requests, such as plain TCP proxy connections, records no samples.
 
-  Peak EWMA requires both the load balancing policy AND the HTTP filter to function properly.
-  The HTTP filter (``envoy.filters.http.peak_ewma``) measures request RTT and provides timing
-  data to the load balancer. Without the HTTP filter, the load balancer cannot collect
-  latency measurements.
-
-  Note: This requirement may change if Peak EWMA becomes a core Envoy load balancing algorithm
-  in the future, which would require core changes to integrate RTT measurement functionality.
+The policy records samples only as a cluster's own load balancing policy. As the child of another
+policy, such as subset, override host, host allowlist or load-aware locality, it records none and
+balances on active requests alone.
 
 .. important::
 
   Peak EWMA considers latency and load when making routing decisions. It does **not** handle
   unhealthy hosts or error responses directly. This is especially critical because upstream hosts
   that fast-fail (return errors quickly) may appear to have low latency, causing Peak EWMA to send
-  them a greater proportion of traffic — exactly the opposite of what you want.
+  them a greater proportion of traffic — exactly the opposite of what you want. The same holds for
+  hosts that reset requests quickly, since an attempt without response headers records the time
+  until it ended.
 
   Always configure Envoy's :ref:`health checking <arch_overview_health_checking>` and
   :ref:`outlier detection <arch_overview_outlier_detection>` to automatically remove failing
@@ -79,14 +82,6 @@ For comprehensive host health management, configure Peak EWMA alongside:
        outlier_detection
        load_balancing_policy
 
-.. yamlinclude:: _include/peak-ewma.yaml
-    :path:
-       static_resources.listeners[name=listener_0]
-       filter_chains[0]
-       filters[name=envoy.filters.network.http_connection_manager]
-       typed_config.http_filters
-    :emphasize: [name=envoy.filters.http.peak_ewma]
-
 Configuration Parameters
 ------------------------
 
@@ -97,14 +92,14 @@ Peak EWMA supports the following configuration parameters:
   Shorter values adapt faster to performance changes, longer values provide more stability.
 
 **aggregation_interval** (``google.protobuf.Duration``, default: 100ms)
-  Frequency of EWMA data aggregation from worker threads. Lower values provide fresher
-  data but increase CPU overhead.
+  How often each worker folds the recorded RTT samples into the EWMA. Lower values provide
+  fresher data but increase CPU overhead.
 
 **max_samples_per_host** (``google.protobuf.UInt32Value``, default: 1,000)
-  Ring buffer size per host per worker thread for RTT samples. Larger values handle
-  traffic bursts better but consume more memory.
+  Ring buffer size per host for RTT samples, shared by every thread. Larger values handle
+  traffic bursts better but consume more memory. It must be greater than 0.
 
-  Buffer capacity = max_samples_per_host / aggregation_interval = RPS capacity per host per worker.
+  Buffer capacity = max_samples_per_host / aggregation_interval = RPS capacity per host.
 
 **default_rtt** (``google.protobuf.Duration``, default: 10ms)
   Baseline RTT for cost calculations when no measurements are available yet. Should
@@ -120,14 +115,6 @@ Example configuration
 
 .. yamlinclude:: _include/peak-ewma.yaml
     :path: static_resources.clusters[name=service_minimal].load_balancing_policy
-
-.. yamlinclude:: _include/peak-ewma.yaml
-    :path:
-       static_resources.listeners[name=listener_0]
-       filter_chains[0]
-       filters[name=envoy.filters.network.http_connection_manager]
-       typed_config.http_filters
-    :emphasize: [name=envoy.filters.http.peak_ewma]
 
 **Complete configuration** showing all available parameters:
 

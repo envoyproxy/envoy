@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "envoy/common/time.h"
 #include "envoy/upstream/load_balancer.h"
 
 namespace Envoy {
@@ -16,43 +17,49 @@ namespace PeakEwma {
  * Host-attached atomic ring buffer for RTT samples.
  *
  * Stores RTT samples and EWMA state directly in Host objects using atomic variables
- * for thread-safe access. Workers write samples, main thread processes them.
+ * for thread-safe access. The router records a sample for every upstream request attempt, and
+ * the load balancers fold the samples into the EWMA.
  */
 struct PeakEwmaHostLbPolicyData : public Upstream::HostLbPolicyData {
   bool receivesOrcaLoadReport() const override { return false; }
+  bool receivesUpstreamRequestOutcome() const override { return true; }
+  // Records the attempt's latency, whether or not response headers arrived, as an RTT sample.
+  void onUpstreamRequestOutcome(const Upstream::UpstreamRequestOutcome& outcome) override;
 
-  // Constructor that accepts configurable buffer size
-  explicit PeakEwmaHostLbPolicyData(size_t max_samples);
+  PeakEwmaHostLbPolicyData(size_t max_samples, TimeSource& time_source);
 
   // Configurable buffer size (replaces kMaxSamples constant)
   const size_t max_samples_;
 
-  // Atomic ring buffer for RTT samples (lock-free writes from workers)
+  // Atomic ring buffer for RTT samples (lock-free writes from the router on any thread)
   std::vector<std::atomic<double>> rtt_samples_;
   std::vector<std::atomic<uint64_t>> timestamps_;
 
   // Index management (atomic for thread safety)
-  std::atomic<size_t> write_index_{0};          // Workers increment atomically
-  std::atomic<size_t> last_processed_index_{0}; // Main thread tracks processed
+  std::atomic<size_t> write_index_{0};          // Recorders increment atomically
+  std::atomic<size_t> last_processed_index_{0}; // Load balancers track processed
 
-  // Current EWMA state (main thread writes, workers read)
+  // Current EWMA state (load balancers write and read)
   std::atomic<double> current_ewma_ms_{0.0};
   std::atomic<uint64_t> last_update_timestamp_{0};
 
-  // Lock-free sample recording (called from worker threads)
+  // Lock-free sample recording (called from the router on any thread)
   void recordRttSample(double rtt_ms, uint64_t timestamp_ns);
 
-  // Get range of new samples to process (main thread only)
+  // Get range of new samples to process (called during load balancer aggregation)
   std::pair<size_t, size_t> getNewSampleRange() const;
 
-  // Mark samples as processed (main thread only)
+  // Mark samples as processed (called during load balancer aggregation)
   void markSamplesProcessed(size_t processed_index);
 
-  // Update EWMA atomically (main thread only)
+  // Update EWMA atomically (called during load balancer aggregation)
   void updateEwma(double ewma_ms, uint64_t timestamp_ns);
 
   // Get current EWMA (workers read)
   double getEwmaRtt() const { return current_ewma_ms_.load(); }
+
+private:
+  TimeSource& time_source_;
 };
 
 } // namespace PeakEwma

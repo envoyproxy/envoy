@@ -8,6 +8,7 @@ import "google/protobuf/wrappers.proto";
 import "xds/annotations/v3/status.proto";
 
 import "udpa/annotations/status.proto";
+import "validate/validate.proto";
 
 option java_package = "io.envoyproxy.envoy.extensions.load_balancing_policies.peak_ewma.v3alpha";
 option java_outer_classname = "PeakEwmaProto";
@@ -55,25 +56,24 @@ message PeakEwma {
   // If not specified, defaults to 10 seconds (following Finagle's default).
   google.protobuf.Duration decay_time = 1;
 
-  // The interval at which EWMA data is aggregated from worker threads to the main thread.
-  // This controls the frequency of cross-thread synchronization for the per-thread aggregation model.
+  // The interval at which each worker's load balancer folds the RTT samples recorded for its hosts
+  // into their EWMA, which it does while selecting a host once the interval has elapsed.
   //
-  // A shorter interval provides more up-to-date cross-worker information but increases
-  // synchronization overhead. A longer interval reduces overhead but may cause workers
-  // to operate with staler information about other workers' latency observations.
+  // A shorter interval keeps the EWMA fresher but costs more CPU. A longer interval costs less
+  // but lets workers select hosts on staler latency.
   //
   // If not specified, defaults to 100 milliseconds.
   google.protobuf.Duration aggregation_interval = 2;
 
-  // Maximum RTT samples to buffer per host per worker thread before overwriting oldest samples.
-  // This bounds memory usage while allowing burst traffic handling.
+  // Maximum RTT samples to buffer per host before overwriting the oldest samples. Every thread
+  // records into the same buffer of a host. This bounds memory usage while allowing burst traffic
+  // handling.
   //
-  // Buffer capacity formula: max_samples_per_host / aggregation_interval = RPS capacity per host per worker
-  // Memory formula: max_samples_per_host × num_hosts × num_workers × 16 bytes
-  // Memory usage per worker = max_samples_per_host × num_hosts × 16 bytes
+  // Buffer capacity formula: max_samples_per_host / aggregation_interval = RPS capacity per host
+  // Memory formula: max_samples_per_host × num_hosts × 16 bytes
   //
-  // If not specified, defaults to 1,000 samples per host per worker.
-  google.protobuf.UInt32Value max_samples_per_host = 3;
+  // If not specified, defaults to 1,000 samples per host.
+  google.protobuf.UInt32Value max_samples_per_host = 3 [(validate.rules).uint32 = {gt: 0}];
 
   // Default RTT value to use for hosts that don't have measured RTT yet.
   // This provides a baseline for cost calculations until actual measurements are available.
