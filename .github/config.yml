@@ -477,6 +477,9 @@ run:
   check-runtime-bpf:
     paths:
     - .github/config.yml
+    - .github/workflows/_check_runtime.yml
+    - .github/workflows/_run.yml
+    - .github/workflows/envoy-checks.yml
     - ci/do_ci.sh
     - ci/docker-compose.yml
     - ci/run_envoy_docker.sh
