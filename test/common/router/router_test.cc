@@ -9504,6 +9504,294 @@ TEST_F(RouterTest, OrcaLoadReportSkipsEntriesNotInterestedInOrca) {
   response_decoder->decodeHeaders(std::move(response_headers), true);
 }
 
+// Verify that the response headers report the status and the time since the request was sent, only
+// to the host LB policy data that opts in, and only once.
+TEST_F(RouterTest, UpstreamRequestOutcomeOnResponseHeaders) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  auto other_data =
+      std::make_unique<Upstream::MockHostLbPolicyData>(/*receives_orca_load_report=*/false);
+  auto* other_data_raw_ptr = other_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(other_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(30));
+
+  EXPECT_CALL(*other_data_raw_ptr, onUpstreamRequestOutcome(_)).Times(0);
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::optional<uint64_t>(200), outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(30), outcome.latency);
+      });
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers), true);
+}
+
+// Verify that an attempt the router retries on its response headers is reported, and so is the
+// retry.
+TEST_F(RouterTest, UpstreamRequestOutcomeForEachRetriedAttempt) {
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+
+  router_->retry_state_->expectHeadersRetry();
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::optional<uint64_t>(503), outcome.response_code);
+      });
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::optional<uint64_t>(200), outcome.response_code);
+      });
+  Http::ResponseHeaderMapPtr response_headers2(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers2), true);
+}
+
+// Verify that an attempt that times out before its response headers reports no status and the time
+// since the request was sent.
+TEST_F(RouterTest, UpstreamRequestOutcomeOnPerTryTimeout) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "5"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(3));
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(5));
+
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::nullopt, outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(5), outcome.latency);
+      });
+  per_try_timeout_->invokeCallback();
+}
+
+// Verify that an attempt the host resets before its response headers reports no status and the
+// time since the request was sent.
+TEST_F(RouterTest, UpstreamRequestOutcomeOnUpstreamReset) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(10));
+
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::nullopt, outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(10), outcome.latency);
+      });
+  encoder.stream_.resetStream(Http::StreamResetReason::RemoteReset);
+}
+
+// Verify that the latency runs from the last request byte, so a slow upload does not count against
+// the host.
+TEST_F(RouterTest, UpstreamRequestOutcomeTimedFromTheWholeRequest) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(20));
+  expectResponseTimerCreate();
+  Buffer::OwnedImpl data("request body");
+  router_->decodeData(data, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(10));
+
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::optional<uint64_t>(200), outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(10), outcome.latency);
+      });
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers), true);
+}
+
+// Verify that a response that arrives before the whole request was sent is timed from the request
+// headers.
+TEST_F(RouterTest, UpstreamRequestOutcomeOnResponseBeforeRequestEnd) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(5));
+
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::optional<uint64_t>(200), outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(5), outcome.latency);
+      });
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers), false);
+  router_->onDestroy();
+}
+
+// Verify that a CONNECT the host resets before answering is reported, timed from the request
+// headers, since its body waits for the host's answer.
+TEST_F(RouterTest, UpstreamRequestOutcomeOnConnectReset) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setMethod("CONNECT");
+  headers.removePath();
+  router_->decodeHeaders(headers, false);
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(5));
+
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::nullopt, outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(5), outcome.latency);
+      });
+  encoder.stream_.resetStream(Http::StreamResetReason::RemoteReset);
+}
+
+// Verify that an attempt the client abandons during the upload is not reported, since the host
+// never had the whole request.
+TEST_F(RouterTest, UpstreamRequestOutcomeNotReportedForDisconnectDuringUpload) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_)).Times(0);
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(10));
+  router_->onDestroy();
+}
+
+// Verify that an attempt the client abandons after the whole request was sent reports no status and
+// the time since then.
+TEST_F(RouterTest, UpstreamRequestOutcomeOnDisconnectAfterRequest) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(7));
+
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::nullopt, outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(7), outcome.latency);
+      });
+  router_->onDestroy();
+}
+
+// Verify that an attempt that never sent a request byte to the host is not reported.
+TEST_F(RouterTest, UpstreamRequestOutcomeNotReportedWithoutRequestSent) {
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::StreamDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure, "",
+                                cm_.thread_local_cluster_.conn_pool_.host_);
+        return nullptr;
+      });
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_)).Times(0);
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+}
+
 // Verify that RemoteResetNoError after response headers have been sent downstream
 // (downstream_response_started_ = true) resets the downstream stream without error flags.
 TEST_F(RouterTest, RemoteResetNoErrorAfterResponseStarted) {

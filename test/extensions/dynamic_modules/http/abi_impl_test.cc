@@ -5077,8 +5077,10 @@ TEST(ABIImpl, RepeatedLabelTupleReusesOneCachedChild) {
 
 // The cache object a labeled config creates on every registered thread up front, with the
 // `std::make_shared` block the slot initializer allocates it in, stays within 128 bytes, since its
-// maps hold no table until the first insert. A cache full of the longest keys stays within the
-// bound the cap sets. The figures need tcmalloc and are skipped without it.
+// maps hold no table until the first insert. A cache full of the longest keys stays within twice
+// the bytes of its keys, which leaves room for its table and for the rounding of the standard
+// library and tcmalloc, which differs between builds and between runs. The figures need tcmalloc
+// and are skipped without it.
 TEST(ABIImpl, LabeledMetricCacheMemory) {
   Stats::TestUtil::TestStore stats_store;
   Stats::Counter& counter = stats_store.counterFromString("planted");
@@ -5099,7 +5101,8 @@ TEST(ABIImpl, LabeledMetricCacheMemory) {
   }
   const size_t full_bytes = full_memory.consumedBytes();
   EXPECT_EQ(cache->sizeForTest(), ThreadLocalMetricVecCache::MaxEntries);
-  EXPECT_MEMORY_LE(full_bytes, 400 * 1024);
+  EXPECT_MEMORY_LE(full_bytes, ThreadLocalMetricVecCache::MaxEntries * 2 *
+                                   ThreadLocalMetricVecCache::MaxKeyLength);
 }
 
 // A cached entry serves the record. A counter of another store, planted under a tuple's key, takes

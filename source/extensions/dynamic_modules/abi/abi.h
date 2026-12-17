@@ -14743,6 +14743,48 @@ void envoy_dynamic_module_on_lb_config_server_initialized(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr);
 
+/**
+ * envoy_dynamic_module_on_lb_config_upstream_request_outcome is called once for each attempt of an
+ * upstream HTTP request that Envoy sent to a host of the cluster, and only if on_lb_config_new
+ * called envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes. It is called
+ * when the host's response headers arrive, before upstream HTTP filters and the router see them, or
+ * when the attempt ends without response headers after the whole request was sent, such as on a
+ * timeout, a reset, a cancelled hedge or a downstream disconnect. An attempt that ends without
+ * response headers before the whole request was sent, such as on an upstream HTTP filter local
+ * reply or a client disconnect during the upload, is not reported, and neither is a response that
+ * Envoy synthesizes before the request headers are sent, as the TCP upstream does for CONNECT.
+ *
+ * Attempts are reported only when the configuration is the cluster's own load balancing policy. A
+ * configuration that is the child of another policy, such as subset, override host, host allowlist
+ * or load-aware locality, gets no reports. Attempts in
+ * flight when the cluster is updated or removed can still be reported until its hosts are
+ * destroyed.
+ *
+ * Runs on the thread that proxies the request, which can be the main thread, and concurrently on
+ * multiple threads; shared config state must be synchronized. The module may call the metrics
+ * callbacks of the configuration from this hook. The other configuration callbacks are for the main
+ * thread, so the module must not call them from this hook.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
+ * @param host_address is the current address of the host, in the form
+ * envoy_dynamic_module_callback_lb_get_host_address returns. It is owned by Envoy and valid until
+ * the end of this event hook.
+ * @param response_code is the status of the response headers the host sent, or 0 when the attempt
+ * ended before any arrived.
+ * @param latency_ns is the time in nanoseconds from when the whole request was sent to the host, or
+ * from when its headers were sent if the response headers arrived first, until the host's response
+ * headers arrived. When no response headers arrived, it is the time from when the whole request was
+ * sent until the attempt ended, which is only a lower bound of the host's latency. For a CONNECT or
+ * upgrade request, whose body waits for the host's answer, the request headers count as the whole
+ * request.
+ */
+void envoy_dynamic_module_on_lb_config_upstream_request_outcome(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer host_address, uint32_t response_code,
+    uint64_t latency_ns);
+
 // =============================================================================
 // Load Balancer Callbacks
 // =============================================================================
@@ -15552,6 +15594,23 @@ bool envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_config_signal_init_complete(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes is called by the module
+ * from envoy_dynamic_module_on_lb_config_new to opt into
+ * envoy_dynamic_module_on_lb_config_upstream_request_outcome. The opt-in spares a module that
+ * exports the hook without using it, as every Rust SDK module does, a call per request attempt.
+ * Must be called on the main thread; off the main thread a debug build aborts, and other builds
+ * return false.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @return true if enabled, or false if called after config creation, off the main thread in
+ * release builds, when the hook is not implemented, or when the configuration is the child of
+ * another policy, which gets no reports.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 // =============================================================================

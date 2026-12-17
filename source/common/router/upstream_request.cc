@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/timer.h"
@@ -38,6 +39,7 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/uint32_accessor_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
+#include "source/common/upstream/host_utility.h"
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
 
 namespace Envoy {
@@ -296,6 +298,8 @@ void UpstreamRequest::cleanUp() {
   }
 
   clearRequestEncoder();
+
+  reportOutcomeWithoutResponseToLbPolicyData();
 
   // If desired, fire the per-try histogram when the UpstreamRequest
   // completes. An upstream filter local reply never reached the upstream host,
@@ -731,6 +735,32 @@ void UpstreamRequest::onPerTryTimeout() {
 void UpstreamRequest::recordConnectionPoolCallbackLatency() {
   upstreamTiming().recordConnectionPoolCallbackLatency(
       start_time_, parent_.callbacks()->dispatcher().timeSource());
+}
+
+void UpstreamRequest::reportOutcomeWithoutResponseToLbPolicyData() {
+  // The host is null while the connection pool request is pending.
+  if (upstream_host_ == nullptr || upstream_host_->lbPolicyDataCount() == 0) {
+    return;
+  }
+  const StreamInfo::UpstreamTiming& timing =
+      std::as_const(stream_info_).upstreamInfo()->upstreamTiming();
+  // A CONNECT or upgrade request holds its body until the host answers, so its headers are the
+  // whole request the host can get before then.
+  const std::optional<MonotonicTime>& request_sent_time =
+      paused_for_connect_ || paused_for_websocket_ || paused_for_generic_upgrade_
+          ? timing.first_upstream_tx_byte_sent_
+          : timing.last_upstream_tx_byte_sent_;
+  // Response headers that reached the codec filter were reported or deliberately skipped there. An
+  // attempt that ended before the whole request was sent, such as on an upstream filter local
+  // reply or a client disconnect during the upload, says nothing about the host.
+  if (timing.first_upstream_rx_byte_received_.has_value() || !request_sent_time.has_value()) {
+    return;
+  }
+  Upstream::HostUtility::reportUpstreamRequestOutcome(
+      *upstream_host_,
+      {std::nullopt, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         parent_.callbacks()->dispatcher().timeSource().monotonicTime() -
+                         request_sent_time.value())});
 }
 
 void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,

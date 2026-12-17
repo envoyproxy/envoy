@@ -73,6 +73,13 @@ public:
                                              absl::FunctionRef<void(HostLbPolicyData&)> callback);
 
   /**
+   * Passes `outcome` to each load-balancing-policy data entry on `host` whose
+   * receivesUpstreamRequestOutcome() is true.
+   */
+  static void reportUpstreamRequestOutcome(const HostDescription& host,
+                                           const UpstreamRequestOutcome& outcome);
+
+  /**
    * Charges a request issued to a host for EDS load reporting: increments HostStats::rq_total_
    * and HostStats::rq_active_ and marks the host load updates of the host's cluster. rq_active_
    * is decremented directly when the request completes; that is not a host load update.

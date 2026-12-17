@@ -1,5 +1,7 @@
 #include "envoy/extensions/load_balancing_policies/dynamic_modules/v3/dynamic_modules.pb.h"
 
+#include "source/extensions/dynamic_modules/dynamic_modules.h"
+
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/integration/http_integration.h"
 #include "test/test_common/utility.h"
@@ -125,6 +127,27 @@ public:
 INSTANTIATE_TEST_SUITE_P(IpVersions, DynamicModulesLbIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
+
+// The router reports each attempt to a module that enabled upstream request outcomes as its
+// cluster's own policy.
+TEST_P(DynamicModulesLbIntegrationTest, UpstreamRequestOutcomeReachesTheModule) {
+  // The server loads the same shared object, so these read the counters it writes.
+  auto module = Extensions::DynamicModules::newDynamicModule(
+      Extensions::DynamicModules::testSharedObjectPath("lb_upstream_request_outcome", "c"), true);
+  ASSERT_TRUE(module.ok());
+  module.value()->getFunctionPointer<void (*)()>("lb_upstream_request_outcome_reset").value()();
+
+  initializeWithLbModule("lb_upstream_request_outcome");
+  verifyTrafficRoutes();
+
+  EXPECT_EQ(
+      1,
+      module.value()->getFunctionPointer<int (*)()>("lb_upstream_request_outcome_count").value()());
+  EXPECT_EQ(200, module.value()
+                     ->getFunctionPointer<uint32_t (*)()>(
+                         "lb_upstream_request_outcome_last_response_code")
+                     .value()());
+}
 
 // Verify that on_server_initialized and on_timer fire during server startup.
 TEST_P(DynamicModulesLbIntegrationTest, StartupLifecycleAndTimer) {

@@ -1180,6 +1180,8 @@ WEAK_STUB(LbConfigScheduleOnServerInitialized,
               nullptr, envoy_dynamic_module_type_lb_config_init_mode_AsyncPending))
 WEAK_STUB(LbConfigSignalInitComplete,
           envoy_dynamic_module_callback_lb_config_signal_init_complete(nullptr))
+WEAK_STUB(LbConfigEnableUpstreamRequestOutcomes,
+          envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes(nullptr))
 
 WEAK_STUB(MatcherGetHeadersSize,
           envoy_dynamic_module_callback_matcher_get_headers_size(

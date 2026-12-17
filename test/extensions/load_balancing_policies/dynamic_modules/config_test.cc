@@ -458,6 +458,26 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithStructConfig) {
 // Factory::create Tests
 // =============================================================================
 
+TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestOutcomesAfterCreationFails) {
+  NiceMock<Init::MockManager> cluster_init_manager;
+  auto lb_config_or_error =
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_upstream_request_outcome");
+  ASSERT_OK(lb_config_or_error);
+  DynamicModuleLbConfig* config = abiConfig(*lb_config_or_error.value());
+  EXPECT_TRUE(config->receivesUpstreamRequestOutcomes());
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes(config));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestOutcomesWithoutHookFails) {
+  auto module = newDynamicModule(testSharedObjectPath("lb_round_robin", "c"), false);
+  ASSERT_OK(module);
+  auto config = DynamicModuleLbConfig::create("test_lb", "", "test", std::move(module.value()),
+                                              factory_context_.serverScope());
+  ASSERT_OK(config);
+  EXPECT_FALSE(config.value()->enableUpstreamRequestOutcomes());
+  EXPECT_FALSE(config.value()->receivesUpstreamRequestOutcomes());
+}
+
 TEST_F(DynamicModulesLoadBalancerConfigTest, CreateThreadAwareLoadBalancer) {
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
       config;
@@ -528,12 +548,44 @@ protected:
         .WillByDefault(ReturnRef(priority_set_.host_sets_));
   }
 
+  // Builds the thread-aware load balancer for the module the way a cluster builds its own policy,
+  // or the way a composite policy such as subset builds its child.
+  Upstream::ThreadAwareLoadBalancerPtr createThreadAwareLb(const std::string& module_name,
+                                                           bool cluster_policy,
+                                                           const std::string& module_config = "") {
+    envoy::extensions::load_balancing_policies::dynamic_modules::v3::
+        DynamicModulesLoadBalancerConfig config;
+    config.mutable_dynamic_module_config()->set_name(module_name);
+    config.set_lb_policy_name("test_lb");
+    if (!module_config.empty()) {
+      Protobuf::StringValue module_config_value;
+      module_config_value.set_value(module_config);
+      std::ignore = config.mutable_lb_policy_config()->PackFrom(module_config_value);
+    }
+    Factory factory;
+    NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
+    ON_CALL(upstream_context, serverFactoryContext()).WillByDefault(ReturnRef(factory_context_));
+    ON_CALL(upstream_context, initManager()).WillByDefault(ReturnRef(cluster_init_manager_));
+    auto lb_config_or_error = cluster_policy
+                                  ? factory.createLoadBalancerConfig(upstream_context, config)
+                                  : factory.loadConfig(factory_context_, config);
+    EXPECT_OK(lb_config_or_error);
+    lb_configs_.push_back(std::move(lb_config_or_error.value()));
+    auto thread_aware_lb =
+        factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_configs_.back()),
+                       cluster_info_, priority_set_, runtime_, random_, time_source_);
+    EXPECT_OK(thread_aware_lb->initialize());
+    return thread_aware_lb;
+  }
+
   // Re-opens stat creation so tests can call `define_*` from the test thread.
   static void unfreezeStatCreation(DynamicModuleLbConfig& config) {
     config.stat_creation_frozen_ = false;
   }
 
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
+  NiceMock<Init::MockManager> cluster_init_manager_;
+  std::vector<Upstream::LoadBalancerConfigPtr> lb_configs_;
   NiceMock<Upstream::MockClusterInfo> cluster_info_;
   NiceMock<Upstream::MockPrioritySet> priority_set_;
   NiceMock<Runtime::MockLoader> runtime_;
@@ -546,6 +598,96 @@ protected:
   std::shared_ptr<NiceMock<Upstream::MockHost>> host2_;
   std::shared_ptr<NiceMock<Upstream::MockHost>> host3_;
 };
+
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesReachTheModule) {
+  auto module = newDynamicModule(testSharedObjectPath("lb_upstream_request_outcome", "c"), true);
+  ASSERT_OK(module);
+  auto& outcome_module = *module.value();
+  outcome_module.getFunctionPointer<void (*)()>("lb_upstream_request_outcome_reset").value()();
+  auto outcome_count =
+      outcome_module.getFunctionPointer<int (*)()>("lb_upstream_request_outcome_count").value();
+  auto last_host_address =
+      outcome_module
+          .getFunctionPointer<const char* (*)()>("lb_upstream_request_outcome_last_host_address")
+          .value();
+  auto last_response_code =
+      outcome_module
+          .getFunctionPointer<uint32_t (*)()>("lb_upstream_request_outcome_last_response_code")
+          .value();
+  auto last_latency_ns =
+      outcome_module
+          .getFunctionPointer<uint64_t (*)()>("lb_upstream_request_outcome_last_latency_ns")
+          .value();
+
+  auto thread_aware_lb =
+      createThreadAwareLb("lb_upstream_request_outcome", /*cluster_policy=*/true);
+  EXPECT_EQ(
+      1, outcome_module.getFunctionPointer<int (*)()>("lb_upstream_request_outcome_enable_result")
+             .value()());
+
+  Upstream::HostUtility::reportUpstreamRequestOutcome(*host2_,
+                                                      {200, std::chrono::microseconds(1500)});
+  EXPECT_EQ(1, outcome_count());
+  EXPECT_EQ("10.0.0.2:8080", std::string(last_host_address()));
+  EXPECT_EQ(200, last_response_code());
+  EXPECT_EQ(1500000, last_latency_ns());
+
+  Upstream::HostUtility::reportUpstreamRequestOutcome(
+      *host1_, {std::nullopt, std::chrono::milliseconds(30)});
+  EXPECT_EQ(2, outcome_count());
+  EXPECT_EQ("10.0.0.1:8080", std::string(last_host_address()));
+  EXPECT_EQ(0, last_response_code());
+  EXPECT_EQ(30000000, last_latency_ns());
+
+  // A host added later gets the data once, however many updates name it.
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  ON_CALL(*host4, address())
+      .WillByDefault(
+          Return(Network::Utility::parseInternetAddressNoThrow("10.0.0.4", 8080, false)));
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(1U, host4->lbPolicyDataCount());
+  Upstream::HostUtility::reportUpstreamRequestOutcome(*host4, {204, std::chrono::milliseconds(1)});
+  EXPECT_EQ(3, outcome_count());
+  EXPECT_EQ("10.0.0.4:8080", std::string(last_host_address()));
+
+  // The host's own reference keeps the module config alive, so a host still reports after the
+  // load balancer and the config object it was built from are gone.
+  thread_aware_lb.reset();
+  lb_configs_.clear();
+  Upstream::HostUtility::reportUpstreamRequestOutcome(*host4, {503, std::chrono::milliseconds(2)});
+  EXPECT_EQ(4, outcome_count());
+  EXPECT_EQ(503, last_response_code());
+}
+
+// A module that exports the hook without enabling it, as every Rust SDK module can, gets no host
+// data.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesNeedEnabling) {
+  auto thread_aware_lb =
+      createThreadAwareLb("lb_upstream_request_outcome", /*cluster_policy=*/true, "no_enable");
+
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(0U, host1_->lbPolicyDataCount());
+  EXPECT_EQ(0U, host4->lbPolicyDataCount());
+}
+
+// A composite policy such as subset builds its child inside every thread's load balancer, after
+// the hosts reached the workers, so a child cannot enable the outcomes and attaches no host data.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesOnlyForTheClusterPolicy) {
+  auto module = newDynamicModule(testSharedObjectPath("lb_upstream_request_outcome", "c"), true);
+  ASSERT_OK(module);
+  auto thread_aware_lb =
+      createThreadAwareLb("lb_upstream_request_outcome", /*cluster_policy=*/false);
+  EXPECT_EQ(0, module.value()
+                   ->getFunctionPointer<int (*)()>("lb_upstream_request_outcome_enable_result")
+                   .value()());
+
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(0U, host1_->lbPolicyDataCount());
+  EXPECT_EQ(0U, host4->lbPolicyDataCount());
+}
 
 TEST_F(DynamicModulesLoadBalancerTest, RoundRobinHostSelection) {
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
