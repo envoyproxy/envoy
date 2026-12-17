@@ -2087,6 +2087,19 @@ TEST_F(RouterRequestCompleteReportTest, NoCompleteReportWithGuardOff) {
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), true);
 }
 
+// The headers report has its own guard check, so cover a response that continues past its headers.
+TEST_F(RouterRequestCompleteReportTest, NoCompleteReportOnHeadersWithBodyWithGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.outlier_split_local_origin_request_failures", "false"}});
+  startRequest();
+  EXPECT_CALL(outlierDetector(),
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  response_decoder_->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+}
+
 TEST_F(RouterRequestCompleteReportTest, NoCompleteReportOnUpstreamReset) {
   startRequest();
   EXPECT_CALL(outlierDetector(),
@@ -2386,9 +2399,9 @@ TEST_F(RouterTest, AcceptedUpgradeOverHttp2ReportsRequestComplete) {
   router_->onDestroy();
 }
 
-// A plain 200 over HTTP/1.1 doesn't accept an upgrade, but the host did answer with response
-// headers, so it still clears the count.
-TEST_F(RouterTest, UpgradeAnswered200OverHttp11ReportsRequestComplete) {
+// A websocket 200 over HTTP/1.1 is a failed handshake. The upstream codec filter turns it into a
+// local reply, so the router never sees the response headers and reports no request complete.
+TEST_F(RouterTest, WebsocketAnswered200OverHttp11IsLocalReplyAndReportsNoRequestComplete) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http11);
@@ -2401,15 +2414,15 @@ TEST_F(RouterTest, UpgradeAnswered200OverHttp11ReportsRequestComplete) {
 
   auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
   EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
-  EXPECT_CALL(outlier_detector,
-              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
   response_decoder->decodeHeaders(
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
   router_->onDestroy();
 }
 
-// Same for a generic upgrade. A websocket 200 over HTTP/1.1 becomes a local reply before the router
-// sees it, so this case is the one that reaches the router.
+// A generic (non-websocket) upgrade answered with a 200 over HTTP/1.1 does reach the router, and
+// the host did answer, so it clears the count.
 TEST_F(RouterTest, GenericUpgradeAnswered200OverHttp11ReportsRequestComplete) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
@@ -2552,6 +2565,30 @@ TEST_F(RouterTest, RetriedResponseDoesNotReportRequestComplete) {
   Http::ResponseHeaderMapPtr response_headers(
       new Http::TestResponseHeaderMapImpl{{":status", "503"}});
   response_decoder->decodeHeaders(std::move(response_headers), true);
+  router_->onDestroy();
+}
+
+// Same, but the retried response continues past its headers. The headers report must come after the
+// retry checks, so a retried response reports no request complete either way.
+TEST_F(RouterTest, RetriedResponseWithBodyDoesNotReportRequestComplete) {
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  router_->retry_state_->expectHeadersRetry();
+  EXPECT_CALL(encoder1.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers), false);
   router_->onDestroy();
 }
 
@@ -3111,7 +3148,6 @@ TEST_F(RouterTest, GrpcDataEndStream) {
 // Validate gRPC response stats are sane when response is reset after initial
 // response HEADERS.
 TEST_F(RouterTest, GrpcReset) {
-  allowRequestCompleteReport();
   NiceMock<Http::MockRequestEncoder> encoder1;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
@@ -3124,6 +3160,7 @@ TEST_F(RouterTest, GrpcReset) {
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
 
+  allowRequestCompleteReport();
   Http::ResponseHeaderMapPtr response_headers(
       new Http::TestResponseHeaderMapImpl{{":status", "200"}});
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
@@ -5534,7 +5571,6 @@ TEST_F(RouterTest, DontResetStartedResponseOnUpstreamPerTryTimeout) {
 }
 
 TEST_F(RouterTest, RetryUpstreamResetResponseStarted) {
-  allowRequestCompleteReport();
   NiceMock<Http::MockRequestEncoder> encoder1;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
@@ -5544,6 +5580,7 @@ TEST_F(RouterTest, RetryUpstreamResetResponseStarted) {
   Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
   HttpTestUtility::addDefaultHeaders(headers);
   router_->decodeHeaders(headers, true);
+  allowRequestCompleteReport();
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
 

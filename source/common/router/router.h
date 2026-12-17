@@ -577,7 +577,7 @@ private:
   enum class TimeoutRetry { Yes, No };
 
   void onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Counter& error_counter,
-                             const std::string& response_code_details, bool idle_timeout);
+                             const std::string& response_code_details);
   Stats::StatName upstreamZone(Upstream::HostDescriptionOptConstRef upstream_host);
   void chargeUpstreamCode(uint64_t response_status_code,
                           const Http::ResponseHeaderMap& response_headers,
@@ -619,7 +619,7 @@ private:
   void onResponseTimeout();
   // Handle an upstream request aborted due to a local timeout.
   void onSoftPerTryTimeout();
-  void onSoftPerTryTimeout(UpstreamRequest& upstream_request, bool idle_timeout);
+  void onSoftPerTryTimeout(UpstreamRequest& upstream_request);
   void onUpstreamTimeoutAbort(StreamInfo::CoreResponseFlag response_flag,
                               absl::string_view details);
   // Handle an "aborted" upstream request, meaning we didn't see response
@@ -644,8 +644,8 @@ private:
                                                 uint64_t status_code);
   // Result to report when an upstream request times out. Only a timeout after the last request
   // byte was sent upstream (or, for CONNECT and upgrades, after the headers) and before the first
-  // response byte, and not an idle timeout after response headers, is request level.
-  Upstream::Outlier::Result timeoutResult(UpstreamRequest& upstream_request, bool idle_timeout);
+  // response byte is request level.
+  Upstream::Outlier::Result timeoutResult(UpstreamRequest& upstream_request);
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
   void completeRetry();

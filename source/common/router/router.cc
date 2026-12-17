@@ -1561,8 +1561,7 @@ void Filter::onResponseTimeout() {
         // If this upstream request already hit a "soft" timeout, then it
         // already recorded a timeout into outlier detection. Don't do it again.
         if (!upstream_request->outlierDetectionTimeoutRecorded()) {
-          updateOutlierDetection(timeoutResult(*upstream_request, /*idle_timeout=*/false),
-                                 *upstream_request,
+          updateOutlierDetection(timeoutResult(*upstream_request), *upstream_request,
                                  std::optional<uint64_t>(enumToInt(timeout_response_code_)));
         }
 
@@ -1578,11 +1577,11 @@ void Filter::onResponseTimeout() {
 
 // Called when the per try timeout is hit but we didn't reset the request
 // (hedge_on_per_try_timeout enabled).
-void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request, bool idle_timeout) {
+void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request) {
   ASSERT(!upstream_request.retried());
   // Track this as a timeout for outlier detection purposes even though we didn't
   // cancel the request yet and might get a 2xx later.
-  updateOutlierDetection(timeoutResult(upstream_request, idle_timeout), upstream_request,
+  updateOutlierDetection(timeoutResult(upstream_request), upstream_request,
                          std::optional<uint64_t>(enumToInt(timeout_response_code_)));
   upstream_request.outlierDetectionTimeoutRecorded(true);
 
@@ -1618,20 +1617,18 @@ void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request, bool idle_ti
 void Filter::onPerTryIdleTimeout(UpstreamRequest& upstream_request) {
   onPerTryTimeoutCommon(upstream_request,
                         cluster_->trafficStats()->upstream_rq_per_try_idle_timeout_,
-                        StreamInfo::ResponseCodeDetails::get().UpstreamPerTryIdleTimeout,
-                        /*idle_timeout=*/true);
+                        StreamInfo::ResponseCodeDetails::get().UpstreamPerTryIdleTimeout);
 }
 
 void Filter::onPerTryTimeout(UpstreamRequest& upstream_request) {
   onPerTryTimeoutCommon(upstream_request, cluster_->trafficStats()->upstream_rq_per_try_timeout_,
-                        StreamInfo::ResponseCodeDetails::get().UpstreamPerTryTimeout,
-                        /*idle_timeout=*/false);
+                        StreamInfo::ResponseCodeDetails::get().UpstreamPerTryTimeout);
 }
 
 void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Counter& error_counter,
-                                   const std::string& response_code_details, bool idle_timeout) {
+                                   const std::string& response_code_details) {
   if (hedging_params_.hedge_on_per_try_timeout_) {
-    onSoftPerTryTimeout(upstream_request, idle_timeout);
+    onSoftPerTryTimeout(upstream_request);
     return;
   }
 
@@ -1645,7 +1642,7 @@ void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Cou
 
   upstream_request.resetStream();
 
-  updateOutlierDetection(timeoutResult(upstream_request, idle_timeout), upstream_request,
+  updateOutlierDetection(timeoutResult(upstream_request), upstream_request,
                          std::optional<uint64_t>(enumToInt(timeout_response_code_)));
 
   if (maybeRetryReset(Http::StreamResetReason::LocalReset, upstream_request, TimeoutRetry::Yes)) {
@@ -1685,16 +1682,9 @@ void Filter::onStreamMaxDurationReached(UpstreamRequest& upstream_request) {
       StreamInfo::ResponseCodeDetails::get().UpstreamMaxStreamDurationReached);
 }
 
-Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_request,
-                                                bool idle_timeout) {
+Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_request) {
   if (!ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
-    return Upstream::Outlier::Result::LocalOriginTimeout;
-  }
-  // The per try idle timer keeps running after response headers, so it can fire because
-  // downstream backpressure paused upstream reads. That says nothing about the host, so count it
-  // as a connection level failure, which the next successful connection clears.
-  if (idle_timeout && !upstream_request.awaitingHeaders()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
   // A request level failure needs the host to have received the whole request and not yet
@@ -1703,11 +1693,7 @@ Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_reques
   // filter such as ext_proc still holds the request body), the host is still waiting on us. If the
   // first response byte already arrived (for example an upstream filter holds the response
   // headers), the host did answer. All of these count as connection level failures.
-  const auto upstream_info = upstream_request.streamInfo().upstreamInfo();
-  if (upstream_info == nullptr) {
-    return Upstream::Outlier::Result::LocalOriginTimeout;
-  }
-  const auto& timing = upstream_info->upstreamTiming();
+  const auto& timing = upstream_request.streamInfo().upstreamInfo()->upstreamTiming();
   if (!timing.first_upstream_tx_byte_sent_.has_value() ||
       timing.first_upstream_rx_byte_received_.has_value()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;

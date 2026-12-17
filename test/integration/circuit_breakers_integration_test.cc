@@ -235,6 +235,14 @@ public:
     done_notification.WaitForNotification();
   }
 
+  // Outlier detection posts ejections from the worker to the main thread. The main thread runs
+  // posted callbacks in order, so once this one runs, every ejection posted before it has landed.
+  void waitForMainThreadBarrier() {
+    absl::Notification barrier;
+    test_server_->server().dispatcher().post([&barrier] { barrier.Notify(); });
+    barrier.WaitForNotification();
+  }
+
   // Config for a split mode cluster that ejects after two consecutive local origin failures.
   void setUpSplitLocalOriginCluster(bool request_failures_guard) {
     config_helper_.addRuntimeOverride(
@@ -551,6 +559,8 @@ TEST_P(OutlierDetectionIntegrationTest, SplitModeDoesNotEjectHungHostWithGuardOf
 
   // Both timeouts must have been processed before checking that nothing was ejected.
   test_server_->waitForCounter("cluster.cluster_0.upstream_rq_timeout", Ge(2));
+  // An ejection is posted to the main thread, so flush it before reading the counter.
+  waitForMainThreadBarrier();
   EXPECT_EQ(test_server_->counter("cluster.cluster_0.outlier_detection.ejections_enforced_total")
                 ->value(),
             0);
