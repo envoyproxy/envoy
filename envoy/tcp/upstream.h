@@ -187,6 +187,27 @@ public:
    * @return the failure reason of the local close.
    */
   virtual absl::string_view localCloseReason() const { return ""; }
+
+  /**
+   * Called after onDownstreamEvent() to check whether that call left this upstream's stream (or
+   * connection) open so it can keep flushing already-buffered data, with the caller now
+   * responsible for draining and eventually tearing it down (e.g. via a drain manager).
+   *
+   * Only meaningful for upstream types that can be drain-worthy without handing back a
+   * ConnectionData* (e.g. HTTP CONNECT streams). The default implementation, used by upstreams
+   * that either don't support draining or that signal draining through the returned
+   * ConnectionData* instead (e.g. TcpUpstream), returns false.
+   *
+   * @return true if the caller now owns this upstream for draining purposes.
+   */
+  virtual bool isDraining() const { return false; }
+
+  /**
+   * Forcibly tears down the upstream stream/connection left open by a true return from
+   * isDraining(), e.g. because a drain timed out. Implementations that never report
+   * isDraining() == true do not need to override this; the default is a no-op.
+   */
+  virtual void resetStream() {}
 };
 
 using GenericConnPoolPtr = std::unique_ptr<GenericConnPool>;

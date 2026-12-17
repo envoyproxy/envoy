@@ -224,6 +224,8 @@ public:
   // HTTP upstream must not implement converting upstream transport
   // socket from non-secure to secure mode.
   bool startUpstreamSecureTransport() override { return false; }
+  bool isDraining() const override { return draining_; }
+  void resetStream() override;
 
   // Http::StreamCallbacks
   void onResetStream(Http::StreamResetReason reason,
@@ -241,6 +243,12 @@ public:
 
 protected:
   void resetEncoder(Network::ConnectionEvent event, bool inform_downstream = true);
+  // Returns true if, on a LocalClose/RemoteClose downstream event, the CONNECT stream should be
+  // left open to drain buffered request data instead of being reset immediately: the downstream
+  // side already encoded end_stream (write_half_closed_) but the upstream response is not done
+  // (!read_half_closed_), and the close was not a downstream RST that must be propagated upstream
+  // as an abort. H1 is excluded since it has no real half-close.
+  bool canDrain() const;
   // The encoder offered by the upstream http client.
   Http::RequestEncoder* request_encoder_{};
   // The config object that is owned by the downstream network filter chain factory.
@@ -283,8 +291,14 @@ private:
       }
     }
     void decodeTrailers(Http::ResponseTrailerMapPtr&& trailers) override {
-      parent_.config_.propagateResponseTrailers(std::move(trailers),
-                                                parent_.downstream_info_.filterState());
+      // While draining, downstream_info_ (and the downstream connection it references) may
+      // already be destroyed: the Filter that owned the downstream side is gone, and this
+      // HttpUpstream is now only kept alive by a drain manager independent of that lifetime. Skip
+      // touching it; the trailers themselves have no destination to propagate to anyway.
+      if (!parent_.draining_) {
+        parent_.config_.propagateResponseTrailers(std::move(trailers),
+                                                  parent_.downstream_info_.filterState());
+      }
       Buffer::OwnedImpl data;
       parent_.upstream_callbacks_.onUpstreamData(data, /* end_stream = */ true);
       parent_.doneReading();
@@ -302,6 +316,9 @@ private:
   const Http::CodecType type_;
   bool read_half_closed_{};
   bool write_half_closed_{};
+  // Set by onDownstreamEvent() when the CONNECT stream is left open for draining instead of
+  // being reset.
+  bool draining_{};
   uint64_t tunnel_response_status_{0};
 
   // Used to defer onGenericPoolReady and onGenericPoolFailure to the reception
