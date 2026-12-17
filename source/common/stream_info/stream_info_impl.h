@@ -2,8 +2,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <optional>
-#include <utility>
 
 #include "envoy/common/time.h"
 #include "envoy/config/core/v3/base.pb.h"
@@ -355,38 +353,16 @@ struct StreamInfoImpl : public StreamInfo {
   }
   Router::RouteConstSharedPtr routeSharedPtr() const override { return route_; }
 
-  envoy::config::core::v3::Metadata& dynamicMetadata() override {
-    if (dynamic_metadata_target_ != nullptr) {
-      return dynamic_metadata_target_->dynamicMetadata();
-    }
-    return metadata_;
-  }
-  const envoy::config::core::v3::Metadata& dynamicMetadata() const override {
-    if (dynamic_metadata_target_ != nullptr) {
-      return std::as_const(*dynamic_metadata_target_).dynamicMetadata();
-    }
-    return metadata_;
-  }
+  envoy::config::core::v3::Metadata& dynamicMetadata() override { return metadata_; };
+  const envoy::config::core::v3::Metadata& dynamicMetadata() const override { return metadata_; };
 
   void setDynamicMetadata(const std::string& name, const Protobuf::Struct& value) override {
-    if (dynamic_metadata_target_ != nullptr) {
-      dynamic_metadata_target_->setDynamicMetadata(name, value);
-      return;
-    }
     (*metadata_.mutable_filter_metadata())[name].MergeFrom(value);
-  }
+  };
 
   void setDynamicTypedMetadata(const std::string& name, const Protobuf::Any& value) override {
-    if (dynamic_metadata_target_ != nullptr) {
-      dynamic_metadata_target_->setDynamicTypedMetadata(name, value);
-      return;
-    }
     (*metadata_.mutable_typed_filter_metadata())[name].MergeFrom(value);
   }
-
-  // Delegates dynamicMetadata() and setDynamic*Metadata() directly to target (e.g. downstream
-  // StreamInfo on UpstreamRequest::stream_info_).
-  void setDynamicMetadataTarget(StreamInfo* target) { dynamic_metadata_target_ = target; }
 
   const FilterStateSharedPtr& filterState() override { return filter_state_; }
   const FilterState& filterState() const override { return *filter_state_; }
@@ -616,7 +592,6 @@ private:
   std::string downstream_local_close_reason_;
   DetectedCloseType downstream_detected_close_type_{DetectedCloseType::Normal};
   OptRef<const StreamInfo> parent_stream_info_;
-  StreamInfo* dynamic_metadata_target_{nullptr};
   uint64_t bytes_received_{};
   uint64_t bytes_retransmitted_{};
   uint64_t packets_retransmitted_{};

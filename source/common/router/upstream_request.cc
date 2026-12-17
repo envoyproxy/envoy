@@ -197,9 +197,7 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
               ? std::make_shared<UpstreamFilterState>(
                     parent_.callbacks()->streamInfo().filterState())
               : nullptr),
-      stream_info_(upstream_filter_state_ != nullptr ? parent_.callbacks()->streamInfo().protocol()
-                                                     : std::optional<Http::Protocol>{},
-                   parent_.callbacks()->dispatcher().timeSource(),
+      stream_info_(std::nullopt, parent_.callbacks()->dispatcher().timeSource(),
                    parent_.callbacks()->connection().has_value()
                        ? parent_.callbacks()->connection()->connectionInfoProviderSharedPtr()
                        : nullptr,
@@ -271,6 +269,8 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
   }
   if (upstream_filter_state_ != nullptr) {
     stream_info_.setParentStreamInfo(downstream_stream_info);
+    stream_info_.setDownstreamRemoteAddress(
+        downstream_stream_info.downstreamAddressProvider().remoteAddress());
     stream_info_.vhost_ = downstream_stream_info.virtualHostSharedPtr();
     stream_info_.setAttemptCount(parent_.attemptCount());
     if (const auto& vcn = downstream_stream_info.virtualClusterName(); vcn.has_value()) {
@@ -590,6 +590,10 @@ void UpstreamRequest::syncStreamInfoFieldsToDownstream() {
       downstream_stream_info.setTraceReason(trace_reason);
     }
     synced_trace_reason_ = trace_reason;
+  }
+
+  if (stream_info_.shouldDrainConnectionUponCompletion()) {
+    downstream_stream_info.setShouldDrainConnectionUponCompletion(true);
   }
 }
 

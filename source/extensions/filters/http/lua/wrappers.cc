@@ -187,9 +187,17 @@ absl::StatusOr<int> HeaderMapWrapper::luaSetHttp1ReasonPhrase(lua_State* state) 
 }
 
 absl::StatusOr<int> StreamInfoWrapper::luaProtocol(lua_State* state) {
-  const std::string& protocol =
-      Envoy::Http::Utility::getProtocolString(stream_info_.protocol().value());
-  lua_pushlstring(state, protocol.data(), protocol.size());
+  // Upstream HTTP filters receive the per-attempt UpstreamRequest::streamInfo(), whose protocol()
+  // is unset until onPoolReady() and then records the upstream connection protocol. Prefer
+  // parentStreamInfo() (the downstream StreamInfo) when present so streamInfo():protocol()
+  // consistently returns the downstream request protocol without racing onPoolReady().
+  const std::optional<Envoy::Http::Protocol> protocol =
+      (stream_info_.parentStreamInfo().has_value() &&
+       stream_info_.parentStreamInfo()->protocol().has_value())
+          ? stream_info_.parentStreamInfo()->protocol()
+          : stream_info_.protocol();
+  const std::string& protocol_str = Envoy::Http::Utility::getProtocolString(protocol.value());
+  lua_pushlstring(state, protocol_str.data(), protocol_str.size());
   return 1;
 }
 

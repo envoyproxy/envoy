@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "envoy/extensions/filters/http/upstream_codec/v3/upstream_codec.pb.h"
@@ -42,6 +43,53 @@ class UpstreamRequest;
 class UpstreamRequestFilterManagerCallbacks;
 class UpstreamFilterManager;
 class UpstreamCodecFilter;
+
+/**
+ * Per-attempt StreamInfo for UpstreamRequest. Inherits XFF-overridden downstream remote address
+ * support and delegates DynamicMetadata directly to the downstream StreamInfo without adding
+ * fields to StreamInfo::StreamInfoImpl.
+ */
+class UpstreamStreamInfo : public Http::OverridableRemoteConnectionInfoSetterStreamInfo {
+public:
+  using Http::OverridableRemoteConnectionInfoSetterStreamInfo::
+      OverridableRemoteConnectionInfoSetterStreamInfo;
+
+  envoy::config::core::v3::Metadata& dynamicMetadata() override {
+    if (dynamic_metadata_target_ != nullptr) {
+      return dynamic_metadata_target_->dynamicMetadata();
+    }
+    return StreamInfoImpl::dynamicMetadata();
+  }
+  const envoy::config::core::v3::Metadata& dynamicMetadata() const override {
+    if (dynamic_metadata_target_ != nullptr) {
+      return std::as_const(*dynamic_metadata_target_).dynamicMetadata();
+    }
+    return StreamInfoImpl::dynamicMetadata();
+  }
+
+  void setDynamicMetadata(const std::string& name, const Protobuf::Struct& value) override {
+    if (dynamic_metadata_target_ != nullptr) {
+      dynamic_metadata_target_->setDynamicMetadata(name, value);
+      return;
+    }
+    StreamInfoImpl::setDynamicMetadata(name, value);
+  }
+
+  void setDynamicTypedMetadata(const std::string& name, const Protobuf::Any& value) override {
+    if (dynamic_metadata_target_ != nullptr) {
+      dynamic_metadata_target_->setDynamicTypedMetadata(name, value);
+      return;
+    }
+    StreamInfoImpl::setDynamicTypedMetadata(name, value);
+  }
+
+  void setDynamicMetadataTarget(Envoy::StreamInfo::StreamInfo* target) {
+    dynamic_metadata_target_ = target;
+  }
+
+private:
+  Envoy::StreamInfo::StreamInfo* dynamic_metadata_target_{nullptr};
+};
 
 /* The Upstream request is the base class for forwarding HTTP upstream.
  *
@@ -241,7 +289,7 @@ private:
   std::optional<std::string> synced_response_code_details_;
   size_t synced_response_flags_count_{0};
   size_t synced_custom_flags_len_{0};
-  StreamInfo::StreamInfoImpl stream_info_;
+  UpstreamStreamInfo stream_info_;
   const MonotonicTime start_time_;
   // This is wrapped in an optional, since we want to avoid computing zero size headers when in
   // reality we just didn't get a response back.
