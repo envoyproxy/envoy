@@ -6,6 +6,8 @@
 
 #include "source/extensions/load_balancing_policies/common/factory_base.h"
 
+#include "absl/functional/function_ref.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace LoadBalancingPolicies {
@@ -30,6 +32,20 @@ public:
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
   loadConfig(Server::Configuration::ServerFactoryContext& context,
              const Protobuf::Message& config) override;
+
+  // Loads the child through createLoadBalancerConfig so a child that registers an init target
+  // (e.g. a dynamic module) holds cluster warming as it would at top level.
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  createLoadBalancerConfig(Server::Configuration::UpstreamFactoryContext& context,
+                           const Protobuf::Message& config) override;
+
+private:
+  using ChildConfigLoader = absl::FunctionRef<absl::StatusOr<Upstream::LoadBalancerConfigPtr>(
+      Upstream::TypedLoadBalancerFactory&, const Protobuf::Message&)>;
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  loadConfigImpl(Server::Configuration::ServerFactoryContext& context,
+                 const Protobuf::Message& config, ChildConfigLoader load_child);
 };
 
 DECLARE_FACTORY(Factory);

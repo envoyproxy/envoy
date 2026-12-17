@@ -22,6 +22,26 @@ Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
 absl::StatusOr<Upstream::LoadBalancerConfigPtr>
 Factory::loadConfig(Server::Configuration::ServerFactoryContext& context,
                     const Protobuf::Message& config) {
+  return loadConfigImpl(context, config,
+                        [&context](Upstream::TypedLoadBalancerFactory& child_factory,
+                                   const Protobuf::Message& child_config) {
+                          return child_factory.loadConfig(context, child_config);
+                        });
+}
+
+absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+Factory::createLoadBalancerConfig(Server::Configuration::UpstreamFactoryContext& context,
+                                  const Protobuf::Message& config) {
+  return loadConfigImpl(context.serverFactoryContext(), config,
+                        [&context](Upstream::TypedLoadBalancerFactory& child_factory,
+                                   const Protobuf::Message& child_config) {
+                          return child_factory.createLoadBalancerConfig(context, child_config);
+                        });
+}
+
+absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+Factory::loadConfigImpl(Server::Configuration::ServerFactoryContext& context,
+                        const Protobuf::Message& config, ChildConfigLoader load_child) {
   const auto& lb_config = Envoy::Protobuf::DynamicCastMessage<LoadAwareLocalityLbProto>(config);
 
   // Validate policy-level knobs before resolving the child policy so a config error is reported
@@ -87,8 +107,7 @@ Factory::loadConfig(Server::Configuration::ServerFactoryContext& context,
           endpoint_picking_policy.typed_extension_config().typed_config(),
           context.messageValidationVisitor(), *sub_lb_proto_message));
 
-      auto lb_config_or_error =
-          endpoint_picking_policy_factory->loadConfig(context, *sub_lb_proto_message);
+      auto lb_config_or_error = load_child(*endpoint_picking_policy_factory, *sub_lb_proto_message);
       RETURN_IF_NOT_OK(lb_config_or_error.status());
 
       return std::make_unique<LoadAwareLocalityLbConfig>(
