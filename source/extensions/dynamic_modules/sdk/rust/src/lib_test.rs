@@ -18632,7 +18632,7 @@ impl LoadBalancerConfig for RecordingLbConfig {
       .store(true, std::sync::atomic::Ordering::SeqCst);
   }
 
-  fn on_timer(&self, envoy_config: &dyn EnvoyLbConfig) {
+  fn on_timer_fired(&self, envoy_config: &dyn EnvoyLbConfig) {
     envoy_config.disable_timer();
     self.timer.store(true, std::sync::atomic::Ordering::SeqCst);
   }
@@ -18732,7 +18732,7 @@ fn test_lb_config_default_hooks_are_noops() {
     None,
     None,
   );
-  inner.on_timer(&dummy_envoy_config);
+  inner.on_timer_fired(&dummy_envoy_config);
   inner.on_server_initialized(&dummy_envoy_config);
 
   let module_ptr = Box::into_raw(Box::new(inner));

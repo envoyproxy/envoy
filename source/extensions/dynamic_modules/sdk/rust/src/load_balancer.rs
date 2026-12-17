@@ -932,12 +932,12 @@ pub trait EnvoyLbConfig: Send + Sync {
     timeout_milliseconds: u64,
   ) -> (abi::envoy_dynamic_module_type_http_callout_init_result, u64);
 
-  /// Arms a main-thread timer that calls [`LoadBalancerConfig::on_timer`] and re-arms until
+  /// Arms a main-thread timer that calls [`LoadBalancerConfig::on_timer_fired`] and re-arms until
   /// [`EnvoyLbConfig::disable_timer`]. Must be called on the main thread.
   /// Off the main thread a debug build aborts, and other builds do nothing.
   /// An interval of 0 re-arms at zero, firing on every main loop iteration.
   /// Timers outlive a cluster update until all in-flight connections and requests on that cluster
-  /// version end. Fires even when `on_timer` keeps its default empty implementation.
+  /// version end. Fires even when `on_timer_fired` keeps its default empty implementation.
   fn enable_timer(&self, interval_milliseconds: u64);
 
   /// Stops the timer. Main thread. Off the main thread a debug build aborts, and other builds do
@@ -1382,7 +1382,7 @@ pub trait LoadBalancerConfig: Sync {
   }
 
   /// Main-thread timer fire. Default is a no-op.
-  fn on_timer(&self, _envoy_config: &dyn EnvoyLbConfig) {}
+  fn on_timer_fired(&self, _envoy_config: &dyn EnvoyLbConfig) {}
 
   /// Called at most once on the main thread, and only if
   /// [`EnvoyLbConfig::schedule_on_server_initialized`] ran during config creation.
@@ -1639,7 +1639,7 @@ ffi_export! {
       &**raw
     };
     let envoy_config = EnvoyLbConfigImpl::new(lb_config_envoy_ptr);
-    lb_config.on_timer(&envoy_config);
+    lb_config.on_timer_fired(&envoy_config);
   }
 }
 
