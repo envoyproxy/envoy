@@ -68,12 +68,11 @@ envoy_extension_cc_benchmark_binary(
     external_deps = ["ssl"],
     rbe_pool = {"build": "linux_x64_small"},
     tags = ["skip_on_windows"],
-    deps = envoy_select_enable_http3([
+    deps = ["@benchmark"] + envoy_select_enable_http3([
         "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",
         "//source/common/quic:envoy_deterministic_connection_id_generator_lib",
         "//source/extensions/quic/connection_id_generator/listener_generation:listener_generation_lib",
-        "@benchmark",
         "@quiche//:quic_core_crypto_random_lib",
     ]),
 )
@@ -140,7 +139,7 @@ envoy_extension_cc_benchmark_binary(
         "no-sandbox",
         "skip_on_windows",
     ],
-    deps = envoy_select_enable_http3([
+    deps = ["@benchmark"] + envoy_select_enable_http3([
         "//bazel/deps:libbpf",
         "//envoy/common:exception_lib",
         "//source/common/common:assert_lib",
@@ -151,7 +150,6 @@ envoy_extension_cc_benchmark_binary(
         "//test/mocks/network:network_mocks",
         "//test/test_common:network_utility_lib",
         "@abseil-cpp//absl/strings",
-        "@benchmark",
     ]),
 )
 
