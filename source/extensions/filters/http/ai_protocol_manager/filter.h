@@ -97,8 +97,8 @@ public:
   // Fails on a binding that does not parse, or one on a side that names no API.
   static absl::StatusOr<std::unique_ptr<RouteConfig>> create(const PerRouteProto& proto);
 
-  // Whether the route hands its request payload to the filter to hold and
-  // validate.
+  // Whether the route opts its unframed HTTP JSON request payloads into filter
+  // inspection (strictly when an API is named, best-effort otherwise).
   bool hasRequest() const { return has_request_; }
   LLMProtocol requestProtocol() const { return request_protocol_; }
   LLMProtocol responseProtocol() const { return response_protocol_; }
@@ -164,19 +164,19 @@ private:
 // Feeding first also fails a malformed payload the moment the bad byte arrives,
 // not after the whole upload.
 //
-// A route carrying a per-route request declaration is a declared AI endpoint,
-// and its payload is the filter's to manage: parsed strictly, with a malformed
-// one rejected so Envoy and the backend cannot read the same body differently.
-// A filter ahead can declare the endpoint instead, by naming the client's API
-// in `envoy.ai.llm_protocol.request` filter state; such a request is held only
-// if it can be held to end of stream (see below), since the writer may not
-// have looked at its framing. A route without either is parsed only if the
-// filter opted into parse_unconfigured_routes -- offered for routes that
-// declare no API, where a parse failure is never a reason to fail a
-// request -- and is otherwise untouched. That opt-in covers routes that never
-// asked for it, so it takes only a request it can hold to end of stream
-// without stalling it, which rules out gRPC and Connect streaming, upgrades,
-// and CONNECT. A route-declared endpoint carries no such gate.
+// Request processing only holds unframed HTTP JSON payloads (`application/json`
+// or a `+json` suffix, excluding gRPC, gRPC-Web, Connect streaming, upgrades,
+// and CONNECT); all other requests pass through untouched on every route. Eligible
+// JSON requests run in one of three modes (RequestMode):
+// - Strict: a route naming a wire API (`request.llm_protocol`) or a filter
+//   ahead naming `envoy.ai.llm_protocol.request` in filter state. Malformed
+//   JSON is rejected with a 400 so Envoy and the backend cannot read the same
+//   body differently.
+// - BestEffort: an unnamed per-route `request {}` (`LLM_PROTOCOL_UNSPECIFIED`)
+//   with no API in filter state, or an unconfigured route when
+//   `parse_unconfigured_routes` is enabled. Malformed JSON is forwarded
+//   unchanged.
+// - Skip: everything else passes through untouched.
 //
 // At end of payload the configured AI filters run over the parsed document
 // (filter_manager.h); payload schema validation is one of them. Normalization
@@ -211,6 +211,15 @@ public:
   Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap& trailers) override;
 
 private:
+  // How decodeHeaders() classified this stream's request payload.
+  enum class RequestMode {
+    Skip,       // Pass through untouched.
+    BestEffort, // Hold JSON only; malformed JSON fails open; responses run AI filters only if
+                // an AI filter detects an API.
+    Strict,     // Hold and validate strictly; malformed JSON -> 400; responses run AI filters
+                // when any filter in the chain handles responses.
+  };
+
   // Feeds one body frame to the parser in place. Returns false only if the
   // payload was rejected, in which case the caller must not offload or replay
   // it; a best-effort parse that fails abandons parsing and returns true.
@@ -219,13 +228,8 @@ private:
   // Terminates the stream with a 400 for a payload that failed to parse.
   void rejectInvalidPayload(const absl::Status& status);
 
-  // Whether the request payload was handed to the filter -- by the route's
-  // declaration or by filter state naming the client's API -- which is also
-  // what makes a parse failure fatal.
-  bool isAiEndpoint() const { return route_has_request_; }
-
-  // The inline-string threshold for this stream: the route's payload schema
-  // when it pins one, otherwise the filter's configured default.
+  // The inline-string threshold for this stream: the declared API's payload
+  // schema when it pins one, otherwise the filter's configured default.
   uint32_t inlineStringThresholdBytes() const;
 
   // Publish the accumulated token usage as dynamic metadata and account stats.
@@ -257,7 +261,7 @@ private:
   // Copied out of the route configuration rather than held by pointer: the route
   // can be re-resolved mid-stream, which would leave a cached pointer dangling,
   // and these are scalars or shared.
-  bool route_has_request_{false};
+  RequestMode request_mode_{RequestMode::Skip};
   LLMProtocol request_protocol_{LLMProtocol::Unspecified};
   LLMProtocol route_response_protocol_{LLMProtocol::Unspecified};
   LlmBindingConstSharedPtr route_request_binding_;
