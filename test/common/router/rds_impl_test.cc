@@ -636,6 +636,94 @@ TEST_F(RdsImplTest, VHDSandRDSupdateTogether) {
                        ->clusterName());
 }
 
+// An RDS update that removes the VHDS configuration destroys the VHDS subscription.
+TEST_F(RdsImplTest, VhdsSubscriptionDestroyedWhenRdsUpdateRemovesVhds) {
+  setup();
+
+  const std::string response_json = R"EOF(
+{{
+  "version_info": "{}",
+  "resources": [
+    {{
+      "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+      "name": "foo_route_config",
+      "virtual_hosts": [
+        {{
+          "name": "foo",
+          "domains": [
+            "foo"
+          ],
+          "routes": [
+            {{
+              "match": {{
+                "prefix": "/foo"
+              }},
+              "route": {{
+                "cluster": "foo"
+              }}
+            }}
+          ]
+        }}
+      ]{}
+    }}
+  ]
+}}
+)EOF";
+  const std::string vhds_json = R"EOF(,
+      "vhds": {
+        "config_source": {
+          "resource_api_version": "V3",
+          "api_config_source": {
+            "api_type": "DELTA_GRPC",
+            "transport_api_version": "V3",
+            "grpc_services": {
+              "envoy_grpc": {
+                "cluster_name": "xds_cluster"
+              }
+            }
+          }
+        }
+      })EOF";
+
+  // Records when the VHDS subscription is destroyed.
+  struct TrackedSubscription : public NiceMock<Envoy::Config::MockSubscription> {
+    TrackedSubscription(bool& destroyed) : destroyed_(destroyed) {}
+    ~TrackedSubscription() override { destroyed_ = true; }
+    bool& destroyed_;
+  };
+  bool vhds_subscription_destroyed = false;
+  EXPECT_CALL(server_factory_context_.cluster_manager_.subscription_factory_,
+              subscriptionFromConfigSource(_, _, _, _, _, _))
+      .WillOnce(Invoke([&vhds_subscription_destroyed](const envoy::config::core::v3::ConfigSource&,
+                                                      absl::string_view, Stats::Scope&,
+                                                      Envoy::Config::SubscriptionCallbacks&,
+                                                      Envoy::Config::OpaqueResourceDecoderSharedPtr,
+                                                      const Envoy::Config::SubscriptionOptions&)
+                           -> absl::StatusOr<Envoy::Config::SubscriptionPtr> {
+        return std::make_unique<TrackedSubscription>(vhds_subscription_destroyed);
+      }));
+
+  auto response1 = TestUtility::parseYaml<envoy::service::discovery::v3::DiscoveryResponse>(
+      fmt::format(fmt::runtime(response_json), "1", vhds_json));
+  const auto decoded_resources1 =
+      TestUtility::decodeResources<envoy::config::route::v3::RouteConfiguration>(response1);
+  EXPECT_CALL(init_watcher_, ready());
+  EXPECT_TRUE(
+      rds_callbacks_->onConfigUpdate(decoded_resources1.refvec_, response1.version_info()).ok());
+  EXPECT_TRUE(rds_->configCast()->usesVhds());
+  EXPECT_FALSE(vhds_subscription_destroyed);
+
+  // The same route configuration without VHDS.
+  auto response2 = TestUtility::parseYaml<envoy::service::discovery::v3::DiscoveryResponse>(
+      fmt::format(fmt::runtime(response_json), "2", ""));
+  const auto decoded_resources2 =
+      TestUtility::decodeResources<envoy::config::route::v3::RouteConfiguration>(response2);
+  EXPECT_TRUE(
+      rds_callbacks_->onConfigUpdate(decoded_resources2.refvec_, response2.version_info()).ok());
+  EXPECT_FALSE(rds_->configCast()->usesVhds());
+  EXPECT_TRUE(vhds_subscription_destroyed);
+}
+
 // Validate behavior when the config fails delivery at the subscription level.
 TEST_F(RdsImplTest, FailureSubscription) {
   InSequence s;
