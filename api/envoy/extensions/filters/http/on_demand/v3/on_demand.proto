@@ -8,6 +8,7 @@ import "google/protobuf/duration.proto";
 
 import "udpa/annotations/status.proto";
 import "udpa/annotations/versioning.proto";
+import "validate/validate.proto";
 
 option java_package = "io.envoyproxy.envoy.extensions.filters.http.on_demand.v3";
 option java_outer_classname = "OnDemandProto";
@@ -49,6 +50,18 @@ message OnDemand {
   // process. When the discovery is finished (successfully or not), the
   // request will be resumed for further processing.
   OnDemandCds odcds = 1;
+
+  // The timeout for on demand route discovery (VHDS or S/RDS). If set, a request that is still waiting
+  // for the route configuration after this long is resumed as if the route was not found, which
+  // in practice means the router replies with a 404 (``NR`` response flag). The discovery itself is not
+  // cancelled: a late answer from the management server is still applied and serves later requests.
+  // The outcome is visible in the ``route_discovery_timeout`` statistic and in the ``route_status``
+  // field of the ``envoy.filters.http.on_demand.discovery`` filter state.
+  //
+  // If not set, there is no timeout and a request waits until the management server answers or the
+  // downstream gives up. This setting is only supported on the filter level, not per route, because
+  // the route is not known yet while the route discovery is in flight.
+  google.protobuf.Duration route_discovery_timeout = 2 [(validate.rules).duration = {gt {}}];
 }
 
 // Per-route configuration for On Demand Discovery.

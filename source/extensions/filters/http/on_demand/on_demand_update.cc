@@ -6,6 +6,7 @@
 #include "source/common/config/xds_resource.h"
 #include "source/common/http/codes.h"
 #include "source/common/http/utility.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/upstream/od_cds_api_impl.h"
 #include "source/extensions/filters/http/well_known_names.h"
@@ -143,6 +144,10 @@ OnDemandFilterConfig::OnDemandFilterConfig(
       createDecodeHeadersBehavior(getOdCdsConfig(proto_config), cm, validation_visitor);
   SET_AND_RETURN_IF_NOT_OK(behavior_or.status(), creation_status);
   behavior_ = std::move(behavior_or.value());
+  if (proto_config.has_route_discovery_timeout()) {
+    route_discovery_timeout_ = std::chrono::milliseconds(
+        DurationUtil::durationToMilliseconds(proto_config.route_discovery_timeout()));
+  }
 }
 
 OnDemandFilterConfig::OnDemandFilterConfig(
@@ -180,15 +185,21 @@ OptRef<const Router::Route> OnDemandRouteUpdate::handleMissingRoute() {
   decode_headers_active_ = true;
   route_update_completed_sync_ = false;
   const MonotonicTime start = now();
-  route_config_updated_callback_ =
-      std::make_shared<Http::RouteConfigUpdatedCallback>(Http::RouteConfigUpdatedCallback(
-          [this](bool route_exists) -> void { onRouteConfigUpdateCompletion(route_exists); }));
+  route_config_updated_callback_ = std::make_shared<Http::RouteConfigUpdatedCallback>(
+      Http::RouteConfigUpdatedCallback([this](Http::RouteConfigUpdateResult result) -> void {
+        onRouteConfigUpdateCompletion(result);
+      }));
   filter_iteration_state_ = Http::FilterHeadersStatus::StopIteration;
-  callbacks_->downstreamCallbacks()->requestRouteConfigUpdate(route_config_updated_callback_);
+  // The timeout is the filter's, not the route's: there is no route yet. Requests in flight
+  // together for the same virtual host (or scope) share the first one's deadline.
+  route_config_update_handle_ = callbacks_->downstreamCallbacks()->requestRouteConfigUpdate(
+      route_config_updated_callback_, config_->routeDiscoveryTimeout());
   // decodeHeaders() is completed.
   decode_headers_active_ = false;
   // A callback that already ran means there was nothing to discover.
-  if (!route_update_completed_sync_) {
+  if (route_update_completed_sync_) {
+    route_config_update_handle_.reset();
+  } else {
     startRouteDiscovery(start);
   }
   return callbacks_->route();
@@ -263,17 +274,18 @@ void OnDemandRouteUpdate::setDecoderFilterCallbacks(Http::StreamDecoderFilterCal
   callbacks_ = &callbacks;
 }
 
-// A weak_ptr copy of the route_config_updated_callback_ is kept by RdsRouteConfigProviderImpl in
-// config_update_callbacks_. Same about cluster_discovery_callback kept by ClusterDiscoveryManager
-// in pending_clusters_. By resetting the pointers in onDestroy() callback we ensure that this
-// filter/filter-chain will not be resumed if the corresponding has been closed.
+// The route config provider keeps a weak_ptr to route_config_updated_callback_, and
+// ClusterDiscoveryManager one to cluster_discovery_callback in pending_clusters_. Resetting them in
+// onDestroy() ensures a closed filter chain is not resumed. The request handle is reset with them.
 void OnDemandRouteUpdate::onDestroy() {
+  route_config_update_handle_.reset();
   route_config_updated_callback_.reset();
   cluster_discovery_handle_.reset();
 }
 
 // Runs before the access logs (onDestroy() does not), so they can show a cancelled discovery.
 void OnDemandRouteUpdate::onStreamComplete() {
+  route_config_update_handle_.reset();
   // Still in flight: the stream ended before the discovery did.
   if (route_discovery_in_flight_) {
     discoveryState().routeCancelled();
@@ -298,7 +310,8 @@ void OnDemandRouteUpdate::onStreamComplete() {
 // This is the callback which is called when an update requested in requestRouteConfigUpdate()
 // has been propagated to workers, at which point the request processing is restarted from the
 // beginning.
-void OnDemandRouteUpdate::onRouteConfigUpdateCompletion(bool route_exists) {
+void OnDemandRouteUpdate::onRouteConfigUpdateCompletion(Http::RouteConfigUpdateResult result) {
+  bool route_exists = result.exists_;
   filter_iteration_state_ = Http::FilterHeadersStatus::Continue;
 
   // Don't call continueDecoding in the middle of decodeHeaders()
@@ -307,7 +320,15 @@ void OnDemandRouteUpdate::onRouteConfigUpdateCompletion(bool route_exists) {
     return;
   }
 
-  finishRouteDiscovery(route_exists);
+  finishRouteDiscovery(result);
+  route_config_update_handle_.reset();
+
+  if (result.timed_out_) {
+    // Same as a route that was not found: the router replies with a 404. A late answer is still
+    // applied.
+    callbacks_->continueDecoding();
+    return;
+  }
 
   // VHDS only reports that the virtual host exists. If none of its routes match the request,
   // requesting the same virtual host again cannot resolve one, so let the router reply instead.
@@ -417,12 +438,21 @@ void OnDemandRouteUpdate::startRouteDiscovery(MonotonicTime start) {
   }
 }
 
-void OnDemandRouteUpdate::finishRouteDiscovery(bool route_exists) {
+void OnDemandRouteUpdate::finishRouteDiscovery(Http::RouteConfigUpdateResult result) {
   if (!route_discovery_in_flight_) {
     return;
   }
   route_discovery_in_flight_ = false;
   const auto elapsed = now() - route_discovery_start_;
+  if (result.timed_out_) {
+    discoveryState().routeTimedOut(microseconds(elapsed));
+    if (auto stats = config_->stats(); stats.has_value()) {
+      stats->route_discovery_timeout_.inc();
+      stats->route_discovery_pending_.dec();
+    }
+    return;
+  }
+  const bool route_exists = result.exists_;
   discoveryState().routeFinished(route_exists, microseconds(elapsed));
   if (auto stats = config_->stats(); stats.has_value()) {
     (route_exists ? stats->route_discovery_found_ : stats->route_discovery_not_found_).inc();

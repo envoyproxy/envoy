@@ -2114,16 +2114,18 @@ void ConnectionManagerImpl::ActiveStream::refreshTracing() {
 }
 
 // TODO(chaoqin-li1123): Make on demand vhds and on demand srds works at the same time.
-void ConnectionManagerImpl::ActiveStream::requestRouteConfigUpdate(
-    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) {
+Common::CallbackHandlePtr ConnectionManagerImpl::ActiveStream::requestRouteConfigUpdate(
+    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+    std::optional<std::chrono::milliseconds> timeout) {
   ENVOY_BUG(route_config_update_requester_.has_value(),
             "RouteConfigUpdate requested but RDS not compiled into the binary. Try linking "
             "//source/common/http:rds_lib");
   if (route_config_update_requester_.has_value()) {
-    (*route_config_update_requester_)
+    return (*route_config_update_requester_)
         ->requestRouteConfigUpdate(*this, route_config_updated_cb, routeConfig(),
-                                   *connection_manager_.dispatcher_, *request_headers_);
+                                   *connection_manager_.dispatcher_, *request_headers_, timeout);
   }
+  return nullptr;
 }
 
 std::optional<Router::ConfigConstSharedPtr> ConnectionManagerImpl::ActiveStream::routeConfig() {

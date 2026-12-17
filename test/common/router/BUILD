@@ -330,6 +330,7 @@ envoy_cc_test(
         "//envoy/init:manager_interface",
         "//source/common/config:api_version_lib",
         "//source/common/config:null_grpc_mux_lib",
+        "//source/common/config:on_demand_request_queue_lib",
         "//source/common/config:utility_lib",
         "//source/common/http:message_lib",
         "//source/common/http:rds_lib",

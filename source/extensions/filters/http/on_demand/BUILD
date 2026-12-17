@@ -16,6 +16,7 @@ envoy_cc_library(
     srcs = ["on_demand_update.cc"],
     hdrs = ["on_demand_update.h"],
     deps = [
+        "//envoy/common:callback",
         "//envoy/event:dispatcher_interface",
         "//envoy/http:filter_interface",
         "//envoy/server:filter_config_interface",
@@ -28,6 +29,7 @@ envoy_cc_library(
         "//source/common/config:xds_resource_lib",
         "//source/common/http:codes_lib",
         "//source/common/http:header_map_lib",
+        "//source/common/protobuf:utility_lib",
         "//source/common/upstream:od_cds_api_lib",
         "//source/extensions/filters/http:well_known_names",
         "@abseil-cpp//absl/container:flat_hash_map",
