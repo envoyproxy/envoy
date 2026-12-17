@@ -166,12 +166,23 @@ bool ActiveStreamFilterBase::observedEndStream() const {
   return parent_.per_filter_buffer_ ? observed_end_stream_ : streamObservedEndStream();
 }
 
+bool ActiveStreamFilterBase::endStreamHeldByEarlierFilter() const {
+  // Once the end of the stream has been delivered to this filter, no earlier filter holds it.
+  return !end_stream_ && !parent_.per_filter_buffer_ && earlierFilterHoldsEndStream() &&
+         Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.filter_manager_continue_without_held_end_stream");
+}
+
 void ActiveStreamFilterBase::commonContinue() {
   if (!canContinue()) {
     ENVOY_STREAM_LOG(trace, "cannot continue filter chain: filter={}", *this,
                      static_cast<const void*>(this));
     return;
   }
+
+  // A filter that resumes iteration sends on what it stopped, including the end of the stream if
+  // it was holding it.
+  holds_end_stream_ = false;
 
   // Set ScopeTrackerScopeState if there's no existing crash context.
   ScopeTrackedObjectStack encapsulated_object;
@@ -236,8 +247,18 @@ void ActiveStreamFilterBase::commonContinue() {
   // trailers prior to calling doData(). If we do, then we continue them here, otherwise we rely
   // on doData() to do so.
   const bool had_trailers_before_data = hasTrailers();
-  if (bufferedData()) {
-    doData(observedEndStream() && !had_trailers_before_data);
+  const bool end_stream = observedEndStream() && !had_trailers_before_data;
+  // Without per-filter buffer, observedEndStream() is the stream-level flag: it is set as soon as
+  // the filter manager has seen the end of the stream, even if the frame that carried it was taken
+  // by an earlier filter (StopIterationNoBuffer) that will inject the body later, e.g. ext_proc in
+  // STREAMED body mode, and has already sent the headers on to this filter. The end of the stream
+  // is then that filter's to send on: ending the stream from here would drop the body it injects
+  // afterwards. So this filter sends on the data that is buffered, but not as the end of the
+  // stream, and does not send on an empty buffer at all: that is only the placeholder created in
+  // commonHandleAfterDataCallback() for the holding filter to resume with.
+  const bool end_stream_held = end_stream && endStreamHeldByEarlierFilter();
+  if (bufferedData() && !(end_stream_held && bufferedData()->length() == 0)) {
+    doData(end_stream && !end_stream_held);
   }
 
   if (!canContinue()) {
@@ -367,6 +388,17 @@ bool ActiveStreamFilterBase::commonHandleAfterDataCallback(
       // its own buffer (after StopAll) keeps it: e.g. the router keeps the body there for retries.
       if (parent_.per_filter_buffer_ && &provided_data != bufferedData().get()) {
         provided_data.drain(provided_data.length());
+      }
+      // The filter took the frame that ended the stream, without leaving it to the filter
+      // manager: from now on the end of the stream is this filter's to send on, by resuming
+      // iteration or by injecting it. See holds_end_stream_. This is not the case if the filter
+      // added trailers, which carry the end of the stream instead and are forwarded by the filter
+      // manager, if it moved the frame into the filter manager's buffer with
+      // addDecodedData()/addEncodedData(), where a later filter that resumes sends it on as it
+      // does for StopIterationAndBuffer, or if it has already injected the end of the stream.
+      if (end_stream_ && !hasTrailers() && !parent_.state_.filter_added_data_in_data_callback_ &&
+          !end_stream_injected_) {
+        holds_end_stream_ = true;
       }
       if (observedEndStream() && !hasTrailers() && !bufferedData() &&
           // If the stream is destroyed, no need to handle the data buffer or trailers.
@@ -575,6 +607,15 @@ bool ActiveStreamDecoderFilter::streamObservedEndStream() const {
   return parent_.decoderObservedEndStream();
 }
 
+bool ActiveStreamDecoderFilter::earlierFilterHoldsEndStream() const {
+  for (auto entry = parent_.decoder_filters_.begin(); entry != entry_; entry++) {
+    if ((*entry)->holds_end_stream_) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void ActiveStreamDecoderFilter::doHeaders(bool end_stream) {
   parent_.decodeHeaders(this, *parent_.filter_manager_callbacks_.requestHeaders(), end_stream);
 }
@@ -641,6 +682,10 @@ void ActiveStreamDecoderFilter::injectDecodedDataToFilterChain(Buffer::Instance&
   injectDecodedHeadersToFilterChain(false);
   // The end-of-stream marker originates (or is retracted) at this filter's position.
   observed_end_stream_ = end_stream;
+  // A filter that injects the end of the stream no longer holds it. A non-terminal injection
+  // leaves it holding the rest.
+  holds_end_stream_ = holds_end_stream_ && !end_stream;
+  end_stream_injected_ = end_stream_injected_ || end_stream;
   // With per-filter buffer, the stream-level flag is left untouched: it records what the
   // downstream client actually sent. Pending injection is tracked separately, so the lifecycle
   // checks can still tell that the request body is not fully through.
@@ -660,6 +705,9 @@ void ActiveStreamDecoderFilter::injectDecodedHeadersToFilterChain(bool end_strea
     headers_continued_ = true;
     // Headers injected with end of stream carry the marker from this filter's position.
     observed_end_stream_ |= end_stream;
+    // As do they when this filter was holding the end of the stream: it has now sent it on.
+    holds_end_stream_ = holds_end_stream_ && !end_stream;
+    end_stream_injected_ = end_stream_injected_ || end_stream;
     doHeaders(end_stream);
   }
 }
@@ -2452,6 +2500,15 @@ Buffer::InstancePtr& ActiveStreamEncoderFilter::bufferedData() {
 bool ActiveStreamEncoderFilter::streamObservedEndStream() const {
   return parent_.state_.observed_encode_end_stream_;
 }
+bool ActiveStreamEncoderFilter::earlierFilterHoldsEndStream() const {
+  // Encoder filters iterate in reverse order, as entry_ does.
+  for (auto entry = parent_.encoder_filters_.begin(); entry != entry_; entry++) {
+    if ((*entry)->holds_end_stream_) {
+      return true;
+    }
+  }
+  return false;
+}
 bool ActiveStreamEncoderFilter::has1xxHeaders() {
   return parent_.state_.has_1xx_headers_ && !continued_1xx_headers_;
 }
@@ -2519,6 +2576,9 @@ void ActiveStreamEncoderFilter::injectEncodedDataToFilterChain(Buffer::Instance&
   injectEncodedHeadersToFilterChain(false);
   // The end-of-stream marker originates (or is retracted) at this filter's position.
   observed_end_stream_ = end_stream;
+  // See injectDecodedDataToFilterChain().
+  holds_end_stream_ = holds_end_stream_ && !end_stream;
+  end_stream_injected_ = end_stream_injected_ || end_stream;
   // With per-filter buffer, the stream-level flag is left untouched: it records what the
   // upstream actually sent.
   if (!parent_.per_filter_buffer_ && parent_.inject_data_with_state_update_) {
@@ -2535,6 +2595,9 @@ void ActiveStreamEncoderFilter::injectEncodedHeadersToFilterChain(bool end_strea
     headers_continued_ = true;
     // Headers injected with end of stream carry the marker from this filter's position.
     observed_end_stream_ |= end_stream;
+    // As do they when this filter was holding the end of the stream: it has now sent it on.
+    holds_end_stream_ = holds_end_stream_ && !end_stream;
+    end_stream_injected_ = end_stream_injected_ || end_stream;
     doHeaders(end_stream);
   }
 }

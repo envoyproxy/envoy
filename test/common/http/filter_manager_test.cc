@@ -6135,6 +6135,27 @@ public:
     filters_[1]->decoder_callbacks_->continueDecoding();
   }
 
+  // Filter 2, the first encoder filter, consumes the whole response and filter 1 resumes before
+  // filter 2 injects the body.
+  void resumeEncodingBeforeInjectedBody() {
+    filter_manager_->decodeHeaders(*request_headers_, true);
+    ON_CALL(*filters_[2], encodeData(_, _)).WillByDefault(Invoke([](Buffer::Instance& data, bool) {
+      data.drain(data.length());
+      return FilterDataStatus::StopIterationNoBuffer;
+    }));
+    ON_CALL(filter_manager_callbacks_, encodeData(_, _))
+        .WillByDefault(Invoke([this](Buffer::Instance& data, bool end_stream) {
+          sent_data_.emplace_back(data.toString(), end_stream);
+          data.drain(data.length());
+        }));
+    encode_headers_[1] = FilterHeadersStatus::StopIteration;
+    encodeHeaders(false);
+    Buffer::OwnedImpl response_body("aaa");
+    filters_[2]->decoder_callbacks_->encodeData(response_body, true);
+
+    filters_[1]->encoder_callbacks_->continueEncoding();
+  }
+
   TestScopedRuntime scoped_runtime_;
   std::array<std::shared_ptr<MockStreamFilter>, 3> filters_;
   std::array<FilterHeadersStatus, 3> decode_headers_{
@@ -6146,6 +6167,7 @@ public:
   RequestHeaderMapPtr request_headers_{
       new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "POST"}}};
   std::vector<bool> sent_headers_;
+  Chunks sent_data_;
 };
 
 TEST_F(FilterManagerObservedEndStreamTest, ResumedFilterDoesNotEndStreamBeforeInjectedBody) {
@@ -6162,7 +6184,23 @@ TEST_F(FilterManagerObservedEndStreamTest, ResumedFilterDoesNotEndStreamBeforeIn
   filter_manager_->destroyFilters();
 }
 
-TEST_F(FilterManagerObservedEndStreamTest, ResumedFilterEndsStreamEarlyWithoutGuard) {
+TEST_F(FilterManagerObservedEndStreamTest, ResumedFilterDoesNotEndStreamHeldByEarlierFilter) {
+  initializeChain(false);
+  resumeBeforeInjectedBody();
+  // Without per-filter buffer the stream-level flag is set, but filter 0 holds the end of stream.
+  EXPECT_EQ(std::vector<bool>{false}, decoded_headers_[2]);
+  EXPECT_TRUE(decoded_data_[2].empty());
+
+  Buffer::OwnedImpl body("aaa");
+  filters_[0]->decoder_callbacks_->injectDecodedDataToFilterChain(body, true);
+  EXPECT_EQ((Chunks{{"aaa", true}}), decoded_data_[2]);
+
+  filter_manager_->destroyFilters();
+}
+
+TEST_F(FilterManagerObservedEndStreamTest, ResumedFilterEndsStreamEarlyWithoutGuards) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_continue_without_held_end_stream", "false"}});
   initializeChain(false);
   resumeBeforeInjectedBody();
   // The stream-level flag ends the stream at filter 2 before filter 0 injects the body.
@@ -6314,6 +6352,33 @@ TEST_F(FilterManagerObservedEndStreamTest, ResumedEncoderFilterDoesNotEndStreamB
   Buffer::OwnedImpl body("aaa");
   filters_[2]->encoder_callbacks_->injectEncodedDataToFilterChain(body, true);
   EXPECT_EQ((Chunks{{"aaa", true}}), sent_data);
+
+  filter_manager_->destroyFilters();
+}
+
+TEST_F(FilterManagerObservedEndStreamTest,
+       ResumedEncoderFilterDoesNotEndStreamHeldByEarlierFilter) {
+  initializeChain(false);
+  resumeEncodingBeforeInjectedBody();
+  // Without per-filter buffer the stream-level flag is set, but filter 2 holds the end of stream.
+  EXPECT_EQ(std::vector<bool>{false}, sent_headers_);
+  EXPECT_TRUE(sent_data_.empty());
+
+  Buffer::OwnedImpl body("aaa");
+  filters_[2]->encoder_callbacks_->injectEncodedDataToFilterChain(body, true);
+  EXPECT_EQ((Chunks{{"aaa", true}}), sent_data_);
+
+  filter_manager_->destroyFilters();
+}
+
+TEST_F(FilterManagerObservedEndStreamTest, ResumedEncoderFilterEndsStreamEarlyWithoutGuards) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_continue_without_held_end_stream", "false"}});
+  initializeChain(false);
+  resumeEncodingBeforeInjectedBody();
+  // The stream-level flag ends the stream before filter 2 injects the body.
+  EXPECT_EQ(std::vector<bool>{false}, sent_headers_);
+  EXPECT_EQ((Chunks{{"", true}}), sent_data_);
 
   filter_manager_->destroyFilters();
 }

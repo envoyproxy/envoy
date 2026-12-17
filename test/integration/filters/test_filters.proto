@@ -40,6 +40,8 @@ message HoldEndStreamFilterConfig {
 }
 message UppercaseBufferFilterConfig {
 }
+message InjectHeldBodyFiltersConfig {
+}
 message ContinueHeadersOnlyInjectBodyFilterConfig {
 }
 message StopIterationHeadersInjectBodyFilterConfig {

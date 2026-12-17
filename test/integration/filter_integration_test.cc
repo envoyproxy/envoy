@@ -2064,6 +2064,95 @@ TEST_P(FilterIntegrationTest, PerFilterBufferResponseTrailersHeldByEarlierFilter
                         .getStringView());
 }
 
+// Adds, in the order of iteration of each direction, a filter that sends the headers on and holds
+// the body (StopIterationNoBuffer), followed by a filter that stops the headers. Once the stream
+// has ended, the second filter continues the headers and only then does the first one inject the
+// body as the end of the stream.
+static std::string inject_held_body_filters = R"EOF(
+name: inject-held-body-filters
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.InjectHeldBodyFiltersConfig
+)EOF";
+
+// The shape of a filter that streams the request body to another service (e.g. ext_proc in
+// STREAMED body mode) followed by a filter that makes a call out on the headers (e.g. ext_authz),
+// when the end of the request arrives before the call out completes. The filter that continues
+// the headers must not end the request: the upstream receives the whole body.
+TEST_P(FilterIntegrationTest, ContinueHeadersWhileEarlierFilterHoldsRequestBody) {
+  prependFilter(inject_held_body_filters);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  codec_client_->sendData(encoder_decoder.first, "hello", false);
+  codec_client_->sendData(encoder_decoder.first, "world", true);
+
+  waitForNextUpstreamRequest();
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("helloworld", upstream_request_->body().toString());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+TEST_P(FilterIntegrationTest, ContinueHeadersWhileEarlierFilterHoldsRequestBodyPerFilterBuffer) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_per_filter_buffer",
+                                    "true");
+  prependFilter(inject_held_body_filters);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  codec_client_->sendData(encoder_decoder.first, "hello", false);
+  codec_client_->sendData(encoder_decoder.first, "world", true);
+
+  waitForNextUpstreamRequest();
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("helloworld", upstream_request_->body().toString());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+// As above for the response: the downstream receives the whole body.
+TEST_P(FilterIntegrationTest, ContinueHeadersWhileEarlierFilterHoldsResponseBody) {
+  prependFilter(inject_held_body_filters);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  upstream_request_->encodeData("hello", false);
+  upstream_request_->encodeData("world", true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("helloworld", response->body());
+}
+
+TEST_P(FilterIntegrationTest, ContinueHeadersWhileEarlierFilterHoldsResponseBodyPerFilterBuffer) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_per_filter_buffer",
+                                    "true");
+  prependFilter(inject_held_body_filters);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  upstream_request_->encodeData("hello", false);
+  upstream_request_->encodeData("world", true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("helloworld", response->body());
+}
+
 TEST_P(MultiProtocolFilterIntegrationTest, AddedResponseTrailersReachLaterBufferingFilter) {
   // Encoding order: add-trailers-filter, wait-for-whole-request-and-response-filter.
   prependFilter(R"EOF(
