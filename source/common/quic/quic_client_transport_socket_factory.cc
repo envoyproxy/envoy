@@ -31,6 +31,19 @@ absl::Status validateClientCertificatesForQuic(const Ssl::ClientContextConfig& c
   return absl::OkStatus();
 }
 
+// Returns true if the server certificate is validated against a trusted CA but nothing checks its
+// identity: no SAN matchers, certificate pins or custom validator, and no
+// ``auto_sni_san_validation``. HTTP/3 used to check such certificates against the SNI anyway; the
+// TLS client on TCP does not.
+bool reliesOnImplicitHostnameCheck(const Ssl::CertificateValidationContextConfig& config) {
+  return !config.caCert().empty() &&
+         config.trustChainVerification() != envoy::extensions::transport_sockets::tls::v3::
+                                                CertificateValidationContext::ACCEPT_UNTRUSTED &&
+         !config.autoSniSanMatch() && config.subjectAltNameMatchers().empty() &&
+         config.verifyCertificateHashList().empty() && config.verifyCertificateSpkiList().empty() &&
+         !config.customValidatorConfig().has_value();
+}
+
 // Installs the configured client certificate chain and private key on the QUICHE client SSL
 // context so that upstream QUIC connections present a certificate when the peer requests one.
 // The QUICHE SSL context uses the CRYPTO_BUFFER-based method, so the chain is installed via
@@ -101,6 +114,19 @@ QuicClientTransportSocketFactory::create(
     // Reject incompatible client certificates at config load time.
     RETURN_IF_NOT_OK(validateClientCertificatesForQuic(*factory->clientContextConfig()));
   }
+  const Ssl::CertificateValidationContextConfig* validation_context =
+      factory->clientContextConfig()->certificateValidationContext();
+  if (validation_context != nullptr && reliesOnImplicitHostnameCheck(*validation_context) &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_upstream_hostname_check_matches_tcp")) {
+    ENVOY_LOG(warn,
+              "HTTP/3 upstream TLS context validates the server certificate against a trusted CA "
+              "but has no identity check. Like TLS over TCP, HTTP/3 no longer requires the "
+              "certificate to match the SNI. Set auto_sni_san_validation or "
+              "match_typed_subject_alt_names to check the server identity, or set the runtime "
+              "guard envoy.reloadable_features.quic_upstream_hostname_check_matches_tcp to false "
+              "to restore the previous behavior.");
+  }
   factory->initialize();
   return factory;
 }
@@ -169,21 +195,15 @@ std::shared_ptr<quic::QuicCryptoClientConfig> QuicClientTransportSocketFactory::
   ThreadLocalQuicConfig& tls_config = *tls_slot_;
 
   if (tls_config.client_context_ != context) {
-    const Ssl::CertificateValidationContextConfig* validation_context =
-        clientContextConfig() ? clientContextConfig()->certificateValidationContext() : nullptr;
-    const bool accept_untrusted =
-        validation_context != nullptr && validation_context->trustChainVerification() ==
-                                             envoy::extensions::transport_sockets::tls::v3::
-                                                 CertificateValidationContext::ACCEPT_UNTRUSTED;
-    const bool explicit_identity_check =
-        Quic::EnvoyQuicProofVerifier::hasExplicitIdentityCheck(validation_context);
-    const bool auto_sni_san_match =
-        validation_context != nullptr && validation_context->autoSniSanMatch();
+    bool accept_untrusted =
+        clientContextConfig() && clientContextConfig()->certificateValidationContext() &&
+        clientContextConfig()->certificateValidationContext()->trustChainVerification() ==
+            envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext::
+                ACCEPT_UNTRUSTED;
     // If the context has been updated, update the crypto config.
     tls_config.client_context_ = context;
     tls_config.crypto_config_ = std::make_shared<quic::QuicCryptoClientConfig>(
-        std::make_unique<Quic::EnvoyQuicProofVerifier>(std::move(context), accept_untrusted,
-                                                       explicit_identity_check, auto_sni_san_match),
+        std::make_unique<Quic::EnvoyQuicProofVerifier>(std::move(context), accept_untrusted),
         std::make_unique<quic::QuicClientSessionCache>());
 
     registerCertCompression(tls_config.crypto_config_->ssl_ctx());

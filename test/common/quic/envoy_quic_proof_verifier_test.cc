@@ -91,12 +91,7 @@ public:
     auto context_or_error = Extensions::TransportSockets::Tls::ClientContextImpl::create(
         *store_.rootScope(), client_context_config_, factory_context_);
     THROW_IF_NOT_OK_REF(context_or_error.status());
-    // Derive the explicit identity check flags from the validation context the same way
-    // QuicClientTransportSocketFactory does.
-    verifier_ = std::make_unique<EnvoyQuicProofVerifier>(
-        std::move(*context_or_error), /*accept_untrusted=*/false,
-        EnvoyQuicProofVerifier::hasExplicitIdentityCheck(&cert_validation_ctx_config_),
-        auto_sni_san_match_);
+    verifier_ = std::make_unique<EnvoyQuicProofVerifier>(std::move(*context_or_error));
   }
 
   // Adds a DNS SAN matcher for one of the SANs of the QUICHE test leaf certificate, so chain
@@ -272,7 +267,22 @@ TEST_F(EnvoyQuicProofVerifierTest, VerifyCertChainFailureLeafCertWithGarbage) {
   EXPECT_EQ("There is trailing garbage in DER.", error_details);
 }
 
+// Like the TLS client on TCP, a trusted CA alone does not check the server identity, so the leaf
+// certificate does not have to carry a DNS SAN matching the hostname.
+TEST_F(EnvoyQuicProofVerifierTest, VerifyCertChainHostnameNotChecked) {
+  configCertVerificationDetails(true);
+  std::string error_details;
+  std::unique_ptr<quic::ProofVerifyDetails> verify_details;
+  EXPECT_EQ(quic::QUIC_SUCCESS, verifySync("unknown.org", error_details, verify_details))
+      << error_details;
+  EXPECT_TRUE(static_cast<CertVerifyResult&>(*verify_details).isValid());
+}
+
+// The runtime guard restores the previous hostname check.
 TEST_F(EnvoyQuicProofVerifierTest, VerifyCertChainFailureInvalidHost) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.quic_upstream_hostname_check_matches_tcp", "false"}});
   configCertVerificationDetails(true);
   const std::string ocsp_response;
   const std::string cert_sct;
@@ -286,12 +296,11 @@ TEST_F(EnvoyQuicProofVerifierTest, VerifyCertChainFailureInvalidHost) {
   EXPECT_EQ("Leaf certificate doesn't match hostname: unknown.org", error_details);
 }
 
-// A custom validator is an explicit identity check, so the SNI-derived hostname check only runs
-// on the async path when the runtime guard deferring it is disabled.
+// The async path also checks the hostname when the runtime guard is disabled.
 TEST_F(EnvoyQuicProofVerifierTest, AsyncVerifyCertChainFailureInvalidHost) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.quic_hostname_check_deferred_to_explicit_san_match", "false"}});
+      {{"envoy.reloadable_features.quic_upstream_hostname_check_matches_tcp", "false"}});
   custom_validator_config_ = envoy::config::core::v3::TypedExtensionConfig();
   TestUtility::loadFromYaml(TestEnvironment::substitute(R"EOF(
 name: "envoy.tls.cert_validator.timed_cert_validator"
@@ -326,43 +335,6 @@ typed_config:
   verify_timer->invokeCallback();
 }
 
-TEST_F(EnvoyQuicProofVerifierTest, HasExplicitIdentityCheck) {
-  EXPECT_FALSE(EnvoyQuicProofVerifier::hasExplicitIdentityCheck(nullptr));
-
-  NiceMock<Ssl::MockCertificateValidationContextConfig> config;
-  std::vector<envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher> matchers;
-  std::vector<std::string> hashes;
-  std::vector<std::string> spkis;
-  std::optional<envoy::config::core::v3::TypedExtensionConfig> custom_validator;
-  ON_CALL(config, subjectAltNameMatchers()).WillByDefault(ReturnRef(matchers));
-  ON_CALL(config, verifyCertificateHashList()).WillByDefault(ReturnRef(hashes));
-  ON_CALL(config, verifyCertificateSpkiList()).WillByDefault(ReturnRef(spkis));
-  ON_CALL(config, customValidatorConfig()).WillByDefault(ReturnRef(custom_validator));
-  ON_CALL(config, autoSniSanMatch()).WillByDefault(Return(false));
-
-  // A bare trusted CA is not an identity check.
-  EXPECT_FALSE(EnvoyQuicProofVerifier::hasExplicitIdentityCheck(&config));
-
-  matchers.emplace_back();
-  EXPECT_TRUE(EnvoyQuicProofVerifier::hasExplicitIdentityCheck(&config));
-  // Requesting the SNI to be matched against a DNS SAN keeps the hostname check.
-  ON_CALL(config, autoSniSanMatch()).WillByDefault(Return(true));
-  EXPECT_FALSE(EnvoyQuicProofVerifier::hasExplicitIdentityCheck(&config));
-  ON_CALL(config, autoSniSanMatch()).WillByDefault(Return(false));
-  matchers.clear();
-
-  hashes.emplace_back("deadbeef");
-  EXPECT_TRUE(EnvoyQuicProofVerifier::hasExplicitIdentityCheck(&config));
-  hashes.clear();
-
-  spkis.emplace_back("deadbeef");
-  EXPECT_TRUE(EnvoyQuicProofVerifier::hasExplicitIdentityCheck(&config));
-  spkis.clear();
-
-  custom_validator = envoy::config::core::v3::TypedExtensionConfig();
-  EXPECT_TRUE(EnvoyQuicProofVerifier::hasExplicitIdentityCheck(&config));
-}
-
 // With a SAN matcher configured the leaf certificate does not additionally have to carry a DNS SAN
 // matching the hostname, mirroring the TLS client on TCP.
 TEST_F(EnvoyQuicProofVerifierTest, SanMatcherSkipsHostnameCheck) {
@@ -391,7 +363,7 @@ TEST_F(EnvoyQuicProofVerifierTest, SanMatcherMismatchFails) {
 TEST_F(EnvoyQuicProofVerifierTest, SanMatcherHostnameCheckWithRuntimeGuardDisabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.quic_hostname_check_deferred_to_explicit_san_match", "false"}});
+      {{"envoy.reloadable_features.quic_upstream_hostname_check_matches_tcp", "false"}});
   addMatchingDnsSanMatcher();
   configCertVerificationDetails(true);
   std::string error_details;
@@ -400,9 +372,8 @@ TEST_F(EnvoyQuicProofVerifierTest, SanMatcherHostnameCheckWithRuntimeGuardDisabl
   EXPECT_EQ("Leaf certificate doesn't match hostname: unknown.org", error_details);
 }
 
-// auto_sni_san_validation asks for the SNI to be matched against a DNS SAN, so a SAN matcher does
-// not lift the hostname requirement.
-TEST_F(EnvoyQuicProofVerifierTest, AutoSniSanMatchKeepsHostnameCheck) {
+// With auto_sni_san_validation the cert validator matches the SNI against a DNS SAN, as on TCP.
+TEST_F(EnvoyQuicProofVerifierTest, AutoSniSanMatchChecksHostname) {
   auto_sni_san_match_ = true;
   addMatchingDnsSanMatcher();
   configCertVerificationDetails(true);
@@ -425,7 +396,7 @@ TEST_F(EnvoyQuicProofVerifierTest, CertificateHashPinSkipsHostnameCheck) {
   EXPECT_TRUE(static_cast<CertVerifyResult&>(*verify_details).isValid());
 }
 
-// A per-connection SAN list override is an explicit identity check as well.
+// A per-connection SAN list override is checked by the cert validator in place of the hostname.
 TEST_F(EnvoyQuicProofVerifierTest, SubjectAltNameListOverrideSkipsHostnameCheck) {
   // NOLINTNEXTLINE(modernize-make-shared)
   transport_socket_options_.reset(new Network::TransportSocketOptionsImpl("", {"www.example.org"}));
@@ -437,33 +408,27 @@ TEST_F(EnvoyQuicProofVerifierTest, SubjectAltNameListOverrideSkipsHostnameCheck)
   EXPECT_TRUE(static_cast<CertVerifyResult&>(*verify_details).isValid());
 }
 
-// auto_sni_san_validation keeps the hostname check even when a per-connection SAN list override is
-// set, although the validator then matches the override in place of the SNI.
-TEST_F(EnvoyQuicProofVerifierTest, AutoSniSanMatchKeepsHostnameCheckWithSubjectAltNameOverride) {
+// As on TCP, a per-connection SAN list override replaces the SNI match that
+// auto_sni_san_validation asks for.
+TEST_F(EnvoyQuicProofVerifierTest, SubjectAltNameListOverrideReplacesAutoSniSanMatch) {
   auto_sni_san_match_ = true;
-  // NOLINTNEXTLINE(modernize-make-shared)
-  transport_socket_options_.reset(new Network::TransportSocketOptionsImpl("", {"www.example.org"}));
-  configCertVerificationDetails(true);
-  std::string error_details;
-  std::unique_ptr<quic::ProofVerifyDetails> verify_details;
-  EXPECT_EQ(quic::QUIC_FAILURE, verifySync("unknown.org", error_details, verify_details));
-  EXPECT_EQ("Leaf certificate doesn't match hostname: unknown.org", error_details);
-  EXPECT_EQ(quic::QUIC_SUCCESS, verifySync("www.example.org", error_details, verify_details))
-      << error_details;
-}
-
-// Without a trusted CA or any other validation configuration the validator does not run, so it does
-// not check a per-connection SAN list override either. The hostname check is kept in that case.
-TEST_F(EnvoyQuicProofVerifierTest, SubjectAltNameListOverrideWithoutValidationKeepsHostnameCheck) {
-  root_ca_cert_.clear();
   // NOLINTNEXTLINE(modernize-make-shared)
   transport_socket_options_.reset(new Network::TransportSocketOptionsImpl("", {"unknown.org"}));
   configCertVerificationDetails(true);
   std::string error_details;
   std::unique_ptr<quic::ProofVerifyDetails> verify_details;
-  EXPECT_EQ(quic::QUIC_FAILURE, verifySync("bad.example.com", error_details, verify_details));
-  EXPECT_EQ("Leaf certificate doesn't match hostname: bad.example.com", error_details);
-  EXPECT_EQ(quic::QUIC_SUCCESS, verifySync("www.example.org", error_details, verify_details))
+  // The certificate matches the hostname but not the override.
+  EXPECT_EQ(quic::QUIC_FAILURE, verifySync("www.example.org", error_details, verify_details));
+  EXPECT_THAT(error_details, testing::HasSubstr("verify cert failed: SAN matcher"));
+}
+
+// Without a trusted CA or any other validation configuration nothing is checked, as on TCP.
+TEST_F(EnvoyQuicProofVerifierTest, WithoutValidationHostnameNotChecked) {
+  root_ca_cert_.clear();
+  configCertVerificationDetails(true);
+  std::string error_details;
+  std::unique_ptr<quic::ProofVerifyDetails> verify_details;
+  EXPECT_EQ(quic::QUIC_SUCCESS, verifySync("bad.example.com", error_details, verify_details))
       << error_details;
 }
 
