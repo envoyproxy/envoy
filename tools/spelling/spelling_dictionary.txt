@@ -136,6 +136,7 @@ decrypted
 decrypts
 gperf
 gperftools
+gpt
 HEXDIG
 HEXDIGIT
 HPE
@@ -212,6 +213,7 @@ ECDHE
 ECDS
 ECDSA
 sigalgs
+ECONNABORTED
 ECONNREFUSED
 ECONNRESET
 EDESTRUCTION
@@ -287,6 +289,8 @@ HDS
 HEXPIRE
 HEXPIREAT
 HEXPIRETIME
+HGETDEL
+HGETEX
 HMAC
 HOL
 HPACK
@@ -295,6 +299,7 @@ HPEXPIRE
 HPEXPIREAT
 HPEXPIRETIME
 HPTTL
+HSETEX
 HTAB
 HTML
 HTTL
@@ -755,6 +760,7 @@ canonicalizer
 canonicalizes
 canonicalizing
 cardinality
+cartesian
 casted
 cfg
 charset
@@ -840,6 +846,7 @@ decrypt
 dedup
 dedupe
 deduplicate
+deduplicated
 deduplicates
 deduplication
 deflater
@@ -966,6 +973,7 @@ functors
 gRPC
 gateway
 gcov
+gemini
 genrule
 geolocation
 geo
@@ -1233,7 +1241,7 @@ oob
 opcode
 openid
 openssl
-OpenAI
+openai
 opentracing
 optimizations
 optname
@@ -1887,6 +1895,22 @@ vendored
 reparent
 reparents
 reparenting
+acyclic
+acyclicity
+al
+bijection
+Choudhury
+disjointness
+et
+evictor
+flooders
+Hahne
+livelocks
+Lyapunov
+monotonicity
+NSDI
+TTAS
+Zhang
 EMFILE
 lookahead
 linearizing

@@ -364,6 +364,7 @@ envoy_cc_test(
     deps = [
         ":http_integration_lib",
         "//source/common/upstream:load_balancer_context_base_lib",
+        "//source/extensions/load_balancing_policies/ring_hash:config",
         "//test/config:utility_lib",
         "//test/integration/filters:eds_ready_filter_config_lib",
         "//test/test_common:network_utility_lib",
@@ -1882,6 +1883,24 @@ envoy_cc_test_library(
     ]),
 )
 
+envoy_cc_test(
+    name = "fake_upstream_test",
+    srcs = ["fake_upstream_test.cc"],
+    deps = [
+        ":fake_upstream_lib",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/grpc:codec_lib",
+        "//source/common/grpc:common_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/http:http_mocks",
+        "//test/mocks/network:network_mocks",
+        "//test/proto:helloworld_proto_cc_proto",
+        "//test/test_common:environment_lib",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:utility_lib",
+    ],
+)
+
 envoy_cc_test_library(
     name = "common_extensions_lib",
     deps = [
@@ -2699,7 +2718,6 @@ envoy_cc_test(
         "sds_dynamic_integration_test.cc",
     ],
     data = [
-        "sds_dynamic_key_rotation_setup.sh",
         "//test/config/integration/certs",
     ],
     rbe_pool = {
@@ -2817,6 +2835,7 @@ envoy_cc_test(
     deps = [
         ":fake_access_log_lib",
         ":integration_lib",
+        ":socket_interface_swap_lib",
         ":tcp_proxy_integration_proto_cc_proto",
         ":tcp_proxy_integration_test_lib",
         "//source/common/config:api_version_lib",

@@ -2208,6 +2208,8 @@ WEAK_STUB(HttpFilterConfigRecordHistogramValue,
 WEAK_STUB(HttpFilterConfigGetLoadShedPoint,
           envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(nullptr,
                                                                                {nullptr, 0}))
+WEAK_STUB(HttpFilterConfigDisableHooks,
+          envoy_dynamic_module_callback_http_filter_config_disable_hooks(nullptr, 0))
 WEAK_STUB(HttpGetHeader, envoy_dynamic_module_callback_http_get_header(
                              nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader,
                              {nullptr, 0}, nullptr, 0, nullptr))
@@ -2313,6 +2315,12 @@ WEAK_STUB(HttpSetFilterStateTyped,
                                                                     {nullptr, 0}))
 WEAK_STUB(HttpGetFilterStateTyped,
           envoy_dynamic_module_callback_http_get_filter_state_typed(nullptr, {nullptr, 0}, nullptr))
+WEAK_STUB(HttpGetFilterStateFieldString,
+          envoy_dynamic_module_callback_http_get_filter_state_field_string(nullptr, {nullptr, 0},
+                                                                           {nullptr, 0}, nullptr))
+WEAK_STUB(HttpGetFilterStateFieldInt,
+          envoy_dynamic_module_callback_http_get_filter_state_field_int(nullptr, {nullptr, 0},
+                                                                        {nullptr, 0}, nullptr))
 WEAK_STUB(HttpSetFilterStateObject,
           envoy_dynamic_module_callback_http_set_filter_state_object(
               nullptr, {nullptr, 0}, nullptr, nullptr,

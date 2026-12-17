@@ -153,7 +153,8 @@ Certificate selection
 ---------------------
 
 :ref:`DownstreamTlsContexts <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>` support multiple TLS
-certificates. These may be a mix of RSA and ECDSA certificates for multiple server name patterns.
+certificates. These may be a mix of certificates with different types and sizes of keys, such as RSA and ECDSA, for
+multiple server name patterns.
 
 Certificate config/loading rules:
 
@@ -199,6 +200,37 @@ Certificate selection rules:
 
 Only a single TLS certificate is supported today for :ref:`UpstreamTlsContexts
 <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.UpstreamTlsContext>`.
+
+Key preference
+^^^^^^^^^^^^^^
+
+When the runtime guard ``envoy.reloadable_features.tls_certificate_key_preference`` is set to ``true``, certificates
+are selected by the type and size of their keys, rather than only preferring ECDSA over RSA:
+
+* A name or name pattern can have a certificate for each key type and size. If multiple certificates with the same key
+  type and size (for example RSA 2048 or ECDSA P-256) are specified for the same name or name pattern, the first one
+  loaded is used for that name.
+* Of the certificates for a name that adhere to the OCSP policy and have a key that the client supports, the one with
+  the most preferred key is selected. If the client supports none of the certificates for the exact or the wildcard
+  name, the most preferred certificate for the exact name, or else the wildcard name, that adheres to the OCSP policy
+  and is not ECDSA is selected, since the client's support for keys other than ECDSA is only inferred from the
+  ClientHello. Otherwise selection continues with the full scan or the first certificate, as described above. The full
+  scan also selects the certificate with the most preferred key.
+* The keys are preferred in this order:
+
+  * ECDSA with P-521, then P-384.
+  * RSA with 3072-bit or larger keys, larger keys first.
+  * ECDSA with P-256.
+  * Any other key type, such as Ed25519.
+  * RSA with smaller keys, larger keys first.
+
+  Certificates with the same key type and size are preferred in the order they are loaded.
+* The client supports an ECDSA key if it supports its curve. A client that uses TLS 1.3 supports an RSA key or a key of
+  another type if it offers a TLS 1.3 signature algorithm for it, for example ``rsa_pss_rsae_sha256`` for RSA. A client
+  that does not use TLS 1.3 supports an RSA key if it offers an RSA cipher suite that the listener enables, and an RSA
+  signature algorithm or no ``signature_algorithms`` extension. It supports no key type other than ECDSA and RSA.
+* For QUIC, which has no access to the ClientHello yet, the client is assumed to support RSA and the curves that QUIC
+  supports, but no key type other than ECDSA and RSA.
 
 Secret discovery service (SDS)
 ------------------------------
