@@ -170,6 +170,9 @@ ActiveQuicListener::~ActiveQuicListener() { onListenerShutdown(); }
 
 void ActiveQuicListener::onListenerShutdown() {
   ENVOY_LOG(info, "Quic listener {} shutdown.", config_->name());
+  // Other workers can redispatch packets to this one until it is unregistered, and post() uses
+  // udp_listener_.
+  unregisterFromWorkerRouter();
   quic_dispatcher_->Shutdown();
   udp_listener_.reset();
 }
@@ -264,10 +267,14 @@ uint32_t ActiveQuicListener::destination(const Network::UdpRecvData& data) const
     if (expected_worker_index != worker_index_) {
       ENVOY_LOG_EVERY_POW_2(error, "Mismatched worker index. expected {}, actual {}",
                             expected_worker_index, worker_index_);
+      // This happens while kernel worker routing is being set up, and for as long as a hot restart
+      // parent drains if the child runs a different number of workers: the routing program belongs
+      // to the sockets that both instances share, and the child replaces it with its own.
+      if (Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.quic_redispatch_misrouted_packets")) {
+        return expected_worker_index;
+      }
     }
-
-    // Any mismatch should only happen in the very short period when kernel worker routing is being
-    // setup. Make it stay on the current worker and ignore the edge case.
     return worker_index_;
   }
 
