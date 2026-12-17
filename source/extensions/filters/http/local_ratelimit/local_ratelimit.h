@@ -63,6 +63,7 @@ public:
       : rate_limiter_(fill_interval, max_tokens, tokens_per_fill, dispatcher, descriptor,
                       always_consume_default_token_bucket, nullptr, max_dynamic_descriptors) {}
   static const std::string& key();
+  static const std::string& upstreamKey();
   const Filters::Common::LocalRateLimit::LocalRateLimiterImpl& value() const {
     return rate_limiter_;
   }

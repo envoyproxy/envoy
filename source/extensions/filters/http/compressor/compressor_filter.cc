@@ -80,6 +80,9 @@ struct CompressorRegistry : public StreamInfo::FilterState::Object {
 
 // Key to per stream CompressorRegistry objects.
 const std::string& compressorRegistryKey() { CONSTRUCT_ON_FIRST_USE(std::string, "compressors"); }
+const std::string& upstreamCompressorRegistryKey() {
+  CONSTRUCT_ON_FIRST_USE(std::string, "upstream_compressors");
+}
 
 void compressAndUpdateStats(const Compression::Compressor::CompressorPtr& compressor,
                             const CompressorStats& stats, Buffer::Instance& data, bool end_stream) {
@@ -371,7 +374,9 @@ Http::FilterTrailersStatus CompressorFilter::decodeTrailers(Http::RequestTrailer
 void CompressorFilter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {
   decoder_callbacks_ = &callbacks;
 
-  absl::string_view key = compressorRegistryKey();
+  absl::string_view key = decoder_callbacks_->upstreamCallbacks().has_value()
+                              ? upstreamCompressorRegistryKey()
+                              : compressorRegistryKey();
   // To properly handle the cases where the decision on instantiating a compressor depends on
   // the presence of other compression filters in the chain the filters need to be aware of each
   // other. This is achieved by exploiting per-request data objects StreamInfo::FilterState: upon
@@ -615,8 +620,10 @@ CompressorFilter::chooseEncoding(const Http::ResponseHeaderMap& headers) const {
                         });
   };
 
-  auto typed_state =
-      streamInfo().filterState()->getDataReadOnly<CompressorRegistry>(compressorRegistryKey());
+  const std::string& key = decoder_callbacks_->upstreamCallbacks().has_value()
+                               ? upstreamCompressorRegistryKey()
+                               : compressorRegistryKey();
+  auto typed_state = streamInfo().filterState()->getDataReadOnly<CompressorRegistry>(key);
   ASSERT(typed_state != nullptr);
 
   for (const auto& filter_config : (*typed_state).filter_configs_) {
@@ -773,7 +780,9 @@ bool CompressorFilter::isAcceptEncodingAllowed(const Http::ResponseHeaderMap& he
     return false;
   }
 
-  const absl::string_view encoding_decision_key{"encoding_decision"};
+  const absl::string_view encoding_decision_key =
+      decoder_callbacks_->upstreamCallbacks().has_value() ? "upstream_encoding_decision"
+                                                          : "encoding_decision";
 
   // Check if we have already cached our decision on encoding.
   const StreamInfo::FilterStateSharedPtr& filter_state = streamInfo().filterState();
@@ -982,10 +991,10 @@ const std::string& CompressorFilter::getContentEncoding() const {
 }
 
 StreamInfo::StreamInfo& CompressorFilter::streamInfo() const {
-  if (decoder_callbacks_ != nullptr && decoder_callbacks_->upstreamCallbacks().has_value()) {
+  ASSERT(decoder_callbacks_ != nullptr);
+  if (decoder_callbacks_->upstreamCallbacks().has_value()) {
     return decoder_callbacks_->upstreamCallbacks()->upstreamStreamInfo();
   }
-  ASSERT(decoder_callbacks_ != nullptr);
   return decoder_callbacks_->streamInfo();
 }
 

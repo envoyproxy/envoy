@@ -618,8 +618,8 @@ void CombinedUpstream::onResetEncoder(Network::ConnectionEvent event, bool infor
 // Router::RouterFilterInterface
 void CombinedUpstream::onUpstreamHeaders([[maybe_unused]] uint64_t response_code,
                                          Http::ResponseHeaderMapPtr&& headers,
-                                         [[maybe_unused]] UpstreamRequest& upstream_request,
-                                         bool end_stream) {
+                                         UpstreamRequest& upstream_request, bool end_stream) {
+  upstream_request.commitStateToDownstream();
   responseDecoder().decodeHeaders(std::move(headers), end_stream);
 }
 
@@ -656,7 +656,8 @@ void CombinedUpstream::doneReading() {
 }
 
 void CombinedUpstream::onUpstreamReset(Http::StreamResetReason, absl::string_view,
-                                       UpstreamRequest&) {
+                                       UpstreamRequest& upstream_request) {
+  upstream_request.commitStateToDownstream();
   upstream_callbacks_.onEvent(Network::ConnectionEvent::RemoteClose);
 }
 

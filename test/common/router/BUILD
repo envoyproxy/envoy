@@ -679,13 +679,25 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//envoy/http:filter_interface",
+        "//envoy/http:header_map_interface",
+        "//envoy/http:metadata_interface",
+        "//envoy/router:retry_interface",
+        "//envoy/router:string_accessor_interface",
+        "//envoy/stream_info:filter_state_interface",
+        "//envoy/stream_info:stream_info_interface",
+        "//envoy/tracing:trace_reason_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:base64_lib",
         "//source/common/http:filter_chain_helper_lib",
+        "//source/common/http:filter_manager_lib",
         "//source/common/network:utility_lib",
+        "//source/common/protobuf",
         "//source/common/router:config_lib",
         "//source/common/router:router_lib",
+        "//source/common/router:string_accessor_lib",
         "//source/common/router:upstream_codec_filter_lib",
+        "//source/common/stream_info:filter_state_lib",
         "//source/common/upstream:upstream_includes",
         "//source/common/upstream:upstream_lib",
         "//source/extensions/access_loggers/file:config",
@@ -705,6 +717,7 @@ envoy_cc_test(
         "//test/test_common:registry_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/router/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/upstream_codec/v3:pkg_cc_proto",
@@ -790,6 +803,21 @@ envoy_cc_test(
     srcs = ["string_accessor_impl_test.cc"],
     deps = [
         "//source/common/router:string_accessor_lib",
+    ],
+)
+
+envoy_cc_test(
+    name = "upstream_filter_state_test",
+    srcs = ["upstream_filter_state_test.cc"],
+    deps = [
+        "//envoy/stream_info:filter_state_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/network:upstream_server_name_lib",
+        "//source/common/router:string_accessor_lib",
+        "//source/common/router:upstream_filter_state_lib",
+        "//source/common/stream_info:filter_state_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

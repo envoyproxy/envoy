@@ -317,7 +317,9 @@ TEST_F(UpstreamRequestTest, AcceptRouterHeaders) {
             &router_filter_interface_.callbacks_.tracingConfig().value().get());
   EXPECT_EQ(filter->callbacks_->clusterInfo(), router_filter_interface_.callbacks_.clusterInfo());
   EXPECT_EQ(&filter->callbacks_->activeSpan(), &router_filter_interface_.callbacks_.activeSpan());
-  EXPECT_EQ(&filter->callbacks_->streamInfo(), &router_filter_interface_.callbacks_.streamInfo());
+  EXPECT_EQ(&filter->callbacks_->streamInfo(), &upstream_request_->streamInfo());
+  EXPECT_EQ(&filter->callbacks_->upstreamCallbacks()->downstreamStreamInfo(),
+            &router_filter_interface_.callbacks_.streamInfo());
 
   EXPECT_CALL(*conn_pool_, newStream(_)).WillOnce([&](GenericConnectionPoolCallbacks* callbacks) {
     std::stringstream out;

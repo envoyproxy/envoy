@@ -319,6 +319,15 @@ public:
   streamResetReasonToResponseFlag(Http::StreamResetReason reset_reason);
 
   // Http::StreamFilterBase
+  void onStreamComplete() override {
+    // If the downstream stream ends before any upstream response headers reach the router (e.g.
+    // a client reset or downstream timeout while an upstream request is still pending), the
+    // downstream filter manager runs onStreamComplete() and flushes downstream access logs before
+    // onDestroy(). Commit the newest pending attempt here so downstream access logs see its state.
+    if (final_upstream_request_ == nullptr && !upstream_requests_.empty()) {
+      upstream_requests_.front()->commitStateToDownstream();
+    }
+  }
   void onDestroy() override;
 
   Http::LocalErrorStatus onLocalReply(const LocalReplyData&) override {
@@ -633,7 +642,7 @@ private:
   void resetOtherUpstreams(UpstreamRequest& upstream_request);
   void sendNoHealthyUpstreamResponse(absl::string_view details,
                                      std::optional<Http::Code> failure_status = std::nullopt);
-  bool setupRedirect(const Http::ResponseHeaderMap& headers);
+  bool setupRedirect(const Http::ResponseHeaderMap& headers, UpstreamRequest& upstream_request);
   bool convertRequestHeadersForInternalRedirect(Http::RequestHeaderMap& downstream_headers,
                                                 const Http::ResponseHeaderMap& upstream_headers,
                                                 const Http::HeaderEntry& internal_redirect,

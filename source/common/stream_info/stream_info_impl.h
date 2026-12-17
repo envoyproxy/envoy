@@ -370,6 +370,7 @@ struct StreamInfoImpl : public StreamInfo {
   void setRequestHeaders(const Http::RequestHeaderMap& headers) override {
     request_headers_ = &headers;
   }
+  void clearRequestHeaders() { request_headers_ = nullptr; }
 
   const Http::RequestHeaderMap* getRequestHeaders() const override { return request_headers_; }
 

@@ -1909,6 +1909,35 @@ TEST_F(RateLimitsOverrideOptionFilterTest, AllLevelsStreamDoneWithoutRequestHead
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_2_->decodeHeaders(request_headers, false));
 }
 
+// Verifies that downstream and upstream LocalRateLimit instances configured with
+// local_rate_limit_per_downstream_connection use distinct FilterState keys so an upstream
+// instance does not drain or reuse the downstream instance's per-connection token bucket.
+TEST_F(FilterTest, PerConnectionRateLimiterIsolatesDownstreamAndUpstreamKeys) {
+  setup(fmt::format(config_yaml, "false", "1", "true", "\"OFF\"", "false", "429"));
+
+  // Share a single Connection-lifespan FilterState between downstream (filter_) and upstream
+  // (filter_2_) callbacks, matching UpstreamFilterState write-through to downstream Connection.
+  decoder_callbacks_2_.stream_info_.filter_state_ = decoder_callbacks_.stream_info_.filter_state_;
+  NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
+  ON_CALL(decoder_callbacks_2_, upstreamCallbacks())
+      .WillByDefault(Return(OptRef<Http::UpstreamStreamFilterCallbacks>(upstream_callbacks)));
+
+  Http::TestRequestHeaderMapImpl request_headers;
+  // Request 1 passes both downstream and upstream 1-token per-connection buckets independently.
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_2_->decodeHeaders(request_headers, false));
+  EXPECT_TRUE(decoder_callbacks_.stream_info_.filterState()->hasData<PerConnectionRateLimiter>(
+      PerConnectionRateLimiter::key()));
+  EXPECT_TRUE(decoder_callbacks_.stream_info_.filterState()->hasData<PerConnectionRateLimiter>(
+      PerConnectionRateLimiter::upstreamKey()));
+
+  // Request 2 on the same connection is rate-limited independently by each instance.
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers, false));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_2_->decodeHeaders(request_headers, false));
+}
+
 } // namespace LocalRateLimitFilter
 } // namespace HttpFilters
 } // namespace Extensions

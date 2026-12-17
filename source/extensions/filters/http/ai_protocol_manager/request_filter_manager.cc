@@ -213,7 +213,7 @@ private:
       stream_info_.filterState()->setData(
           APMRequestPayloadIndex::kFilterStateKey,
           std::make_shared<APMRequestPayloadIndex>(std::move(index)),
-          StreamInfo::FilterState::LifeSpan::Request);
+          StreamInfo::FilterState::LifeSpan::FilterChain);
     }
   }
 
