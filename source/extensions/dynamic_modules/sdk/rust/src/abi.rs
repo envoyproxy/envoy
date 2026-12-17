@@ -931,6 +931,35 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_get_local_info_node_name may be called by the dynamic module to
+ get the id of the server's node: the bootstrap's node id, or the --service-node option.
+ NOTE: This function must be called on the main thread.
+
+ @param node_name_out is the output buffer where the node id owned by Envoy will be stored. It
+ lives as long as the server.
+ @return true if the node id was read, false if called off the main thread or before the server
+ context was initialized. On failure, node_name_out is set to an empty buffer.*/
+    pub fn envoy_dynamic_module_callback_get_local_info_node_name(
+        node_name_out: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_get_local_info_node_cluster_name may be called by the dynamic
+ module to get the cluster of the server's node: the bootstrap's node cluster, or the
+ --service-cluster option.
+ NOTE: This function must be called on the main thread.
+
+ @param cluster_name_out is the output buffer where the node's cluster name owned by Envoy will
+ be stored. It lives as long as the server.
+ @return true if the cluster name was read, false if called off the main thread or before the
+ server context was initialized. On failure, cluster_name_out is set to an empty buffer.*/
+    pub fn envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+        cluster_name_out: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_get_runtime_bool is called by the module to read a runtime value
  as a boolean.
 

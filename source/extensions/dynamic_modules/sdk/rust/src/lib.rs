@@ -212,6 +212,51 @@ pub unsafe fn is_validation_mode() -> bool {
   unsafe { abi::envoy_dynamic_module_callback_is_validation_mode() }
 }
 
+/// Get the id of the server's node: the bootstrap's node id, or the `--service-node` option.
+///
+/// Returns None if the server context is not initialized.
+///
+/// # Safety
+///
+/// This function must be called on the main thread.
+pub unsafe fn get_local_info_node_name() -> Option<String> {
+  let mut buf = abi::envoy_dynamic_module_type_envoy_buffer {
+    ptr: std::ptr::null(),
+    length: 0,
+  };
+  if !unsafe { abi::envoy_dynamic_module_callback_get_local_info_node_name(&mut buf) } {
+    return None;
+  }
+  if buf.ptr.is_null() || buf.length == 0 {
+    return Some(String::new());
+  }
+  let bytes = unsafe { std::slice::from_raw_parts(buf.ptr as *const u8, buf.length) };
+  Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Get the cluster of the server's node: the bootstrap's node cluster, or the `--service-cluster`
+/// option.
+///
+/// Returns None if the server context is not initialized.
+///
+/// # Safety
+///
+/// This function must be called on the main thread.
+pub unsafe fn get_local_info_node_cluster_name() -> Option<String> {
+  let mut buf = abi::envoy_dynamic_module_type_envoy_buffer {
+    ptr: std::ptr::null(),
+    length: 0,
+  };
+  if !unsafe { abi::envoy_dynamic_module_callback_get_local_info_node_cluster_name(&mut buf) } {
+    return None;
+  }
+  if buf.ptr.is_null() || buf.length == 0 {
+    return Some(String::new());
+  }
+  let bytes = unsafe { std::slice::from_raw_parts(buf.ptr as *const u8, buf.length) };
+  Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
 /// Read a runtime value as a boolean.
 ///
 /// The runtime is the layered key/value configuration described by the `layered_runtime` bootstrap
