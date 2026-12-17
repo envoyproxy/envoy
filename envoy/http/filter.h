@@ -258,6 +258,11 @@ public:
   // bridge the two. Defaults to an empty OptRef for non-WebTransport streams.
   virtual OptRef<WebTransportSession> downstreamWebTransportSession() { return {}; }
 
+  // Returns the router's selected cluster info for this upstream request, or nullptr if
+  // unavailable. Stays pinned to the router's cluster even if the downstream route cache is
+  // cleared or refreshed.
+  virtual Upstream::ClusterInfoConstSharedPtr upstreamClusterInfo() const PURE;
+
   // Returns a handle to the generic upstream.
   virtual OptRef<Router::GenericUpstream> upstream() PURE;
 
@@ -893,8 +898,13 @@ public:
    * This routine can be called by a filter to subscribe to watermark events on the downstream
    * stream and downstream connection.
    *
-   * Immediately after subscribing, the filter will get a high watermark callback for each
-   * outstanding backed up buffer.
+   * Immediately after subscribing (or after the active callback returns if called from inside a
+   * watermark callback), the filter will get a high watermark callback for each outstanding
+   * backed up buffer.
+   *
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
    */
   virtual void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
@@ -916,8 +926,13 @@ public:
    * encoder filter buffer fills up, because the encoder filter may be waiting on the side-stream
    * response to drain its buffer (which would cause a deadlock).
    *
-   * Immediately after subscribing, the side-stream will get a high watermark callback for each
-   * outstanding backed up downstream stream or connection buffer.
+   * Immediately after subscribing (or after the active callback returns if called from inside a
+   * watermark callback), the side-stream will get a high watermark callback for each outstanding
+   * backed up downstream stream or connection buffer.
+   *
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
    */
   virtual void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
@@ -945,8 +960,13 @@ public:
    * upstream is backed up, since the connection-manager's read-disable of the downstream codec does
    * not stop such a filter.
    *
-   * Immediately after subscribing, the filter will get a high watermark callback for each
-   * outstanding high watermark.
+   * Immediately after subscribing (or after the active callback returns if called from inside a
+   * watermark callback), the filter will get a high watermark callback for each outstanding high
+   * watermark.
+   *
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
    */
   virtual void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& callbacks) PURE;
 
