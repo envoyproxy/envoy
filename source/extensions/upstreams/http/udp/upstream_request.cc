@@ -121,34 +121,19 @@ void UdpUpstream::onSocketReadReady() {
       socket_->ioHandle(), *socket_->connectionInfoProvider().localAddress(), *this,
       dispatcher_.timeSource(), /*allow_gro=*/true, /*allow_mmsg=*/true, packets_dropped);
 
-  // Delivering a packet downstream may reset the stream, which closes the socket and may destroy
-  // this object, so the packets are only delivered after the socket read loop is done.
-  std::vector<Buffer::InstancePtr> packets;
-  packets.swap(received_packets_);
+  // Delivering data downstream may reset the stream, which closes the socket and may destroy this
+  // object, so the capsules are delivered in one batch after the socket read loop is done. They
+  // are moved to a local buffer first since this object may not outlive decodeData().
+  Buffer::OwnedImpl capsules;
+  capsules.move(pending_capsules_);
   const std::shared_ptr<bool> alive = alive_;
-  for (Buffer::InstancePtr& packet : packets) {
-    if (!*alive || upstream_to_downstream_ == nullptr) {
-      return;
-    }
-    Buffer::OwnedImpl capsule_data;
-    {
-      // The serialized capsule references this object's allocator, so it must be released before
-      // the data is delivered downstream.
-      std::string data = packet->toString();
-      quiche::ConnectUdpDatagramUdpPacketPayload payload(data);
-      quiche::QuicheBuffer serialized_capsule = SerializeCapsule(
-          quiche::Capsule::Datagram(payload.Serialize()), &capsule_buffer_allocator_);
-      capsule_data.add(serialized_capsule.AsStringView());
-    }
-    bytes_meter_->addWireBytesReceived(capsule_data.length());
-    upstream_to_downstream_->decodeData(capsule_data, /*end_stream=*/false);
+  if (capsules.length() > 0 && upstream_to_downstream_ != nullptr) {
+    bytes_meter_->addWireBytesReceived(capsules.length());
+    upstream_to_downstream_->decodeData(capsules, /*end_stream=*/false);
   }
   if (!*alive || upstream_to_downstream_ == nullptr) {
     return;
   }
-  // Reuses the allocated capacity for the next read event.
-  packets.clear();
-  received_packets_.swap(packets);
   if (result == nullptr) {
     socket_->ioHandle().activateFileEvents(Event::FileReadyType::Read);
   }
@@ -160,7 +145,13 @@ void UdpUpstream::processPacket(Network::Address::InstanceConstSharedPtr /*local
                                 Network::Address::InstanceConstSharedPtr /*peer_address*/,
                                 Buffer::InstancePtr buffer, MonotonicTime /*receive_time*/,
                                 uint8_t /*tos*/, Buffer::OwnedImpl /*saved_cmsg*/) {
-  received_packets_.push_back(std::move(buffer));
+  // Serializes right away so that only the payload bytes are kept until the delivery, rather than
+  // the whole receive buffer.
+  const std::string data = buffer->toString();
+  quiche::ConnectUdpDatagramUdpPacketPayload payload(data);
+  quiche::QuicheBuffer serialized_capsule =
+      SerializeCapsule(quiche::Capsule::Datagram(payload.Serialize()), &capsule_buffer_allocator_);
+  pending_capsules_.add(serialized_capsule.AsStringView());
 }
 
 bool UdpUpstream::OnCapsule(const quiche::Capsule& capsule) {

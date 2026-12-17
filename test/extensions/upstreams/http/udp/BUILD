@@ -35,6 +35,7 @@ envoy_extension_cc_test(
         "//source/extensions/upstreams/http/udp:upstream_request_lib",
         "//test/common/http:common_lib",
         "//test/mocks:common_lib",
+        "//test/mocks/api:api_mocks",
         "//test/mocks/network:network_mocks",
         "//test/mocks/router:router_filter_interface",
         "//test/mocks/router:router_mocks",

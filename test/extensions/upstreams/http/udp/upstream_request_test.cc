@@ -16,6 +16,7 @@
 #include "source/extensions/upstreams/http/udp/upstream_request.h"
 
 #include "test/common/http/common.h"
+#include "test/mocks/api/mocks.h"
 #include "test/mocks/common.h"
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/router/router_filter_interface.h"
@@ -62,18 +63,23 @@ public:
   }
 
 protected:
-  // Makes each recvmsg call return the next payload, followed by EAGAIN.
-  void expectRecvmsg(const std::vector<std::string>& payloads) {
-    EXPECT_CALL(*mock_socket_->io_handle_, supportsUdpGro()).WillOnce(Return(false));
-    EXPECT_CALL(*mock_socket_->io_handle_, supportsMmsg()).WillOnce(Return(false));
+  // Makes each recvmsg call return the next payload, followed by EAGAIN. With GRO, a non-zero
+  // gso_size makes the receive path split each payload into gso_size sized datagrams.
+  void expectRecvmsg(const std::vector<std::string>& payloads, bool gro = false,
+                     unsigned int gso_size = 0) {
+    EXPECT_CALL(*mock_socket_->io_handle_, supportsUdpGro()).WillOnce(Return(gro));
+    if (!gro) {
+      EXPECT_CALL(*mock_socket_->io_handle_, supportsMmsg()).WillOnce(Return(false));
+    }
     auto& recvmsg_call = EXPECT_CALL(*mock_socket_->io_handle_, recvmsg(_, 1, _, _, _));
     for (const std::string& payload : payloads) {
-      recvmsg_call.WillOnce([payload](Buffer::RawSlice* slices, const uint64_t, uint32_t,
-                                      const Network::IoHandle::UdpSaveCmsgConfig&,
-                                      Network::IoHandle::RecvMsgOutput& output) {
+      recvmsg_call.WillOnce([payload, gso_size](Buffer::RawSlice* slices, const uint64_t, uint32_t,
+                                                const Network::IoHandle::UdpSaveCmsgConfig&,
+                                                Network::IoHandle::RecvMsgOutput& output) {
         memcpy(slices[0].mem_, payload.data(), payload.size());
         output.msg_[0].peer_address_ =
             Network::Utility::parseInternetAddressAndPortNoThrow("127.0.0.1:80", false);
+        output.msg_[0].gso_size_ = gso_size;
         return Api::IoCallUint64Result(payload.size(), Api::IoError::none());
       });
     }
@@ -138,15 +144,34 @@ TEST_F(UdpUpstreamTest, ExchangeCapsules) {
   EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
 }
 
+TEST_F(UdpUpstreamTest, ReceivedPacketsDeliveredInOneBatch) {
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
+
+  expectRecvmsg({"ping", "pong"});
+  // DATAGRAM capsule type, capsule length, context ID, then the payload.
+  const std::string capsules =
+      absl::HexStringToBytes("000500") + "ping" + absl::HexStringToBytes("000500") + "pong";
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(BufferString(capsules), false));
+  EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
+  EXPECT_EQ(udp_upstream_->bytesMeter()->wireBytesReceived(), capsules.size());
+}
+
+TEST_F(UdpUpstreamTest, NoPacketReceived) {
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
+
+  expectRecvmsg({});
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData).Times(0);
+  EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
+}
+
 TEST_F(UdpUpstreamTest, DestroyedWhileDeliveringReceivedPackets) {
   EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
 
-  // Both packets are read before anything is delivered downstream.
   expectRecvmsg({"ping", "pong"});
-  // Delivering the first packet destroys the upstream, like the router does on a downstream
-  // reset. The second packet must be dropped without touching the destroyed upstream.
+  // Destroys the upstream like the router does on a downstream reset.
   EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, false))
       .WillOnce(InvokeWithoutArgs([this]() { udp_upstream_.reset(); }));
+  EXPECT_CALL(*mock_socket_->io_handle_, activateFileEvents).Times(0);
   EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
 }
 
@@ -154,20 +179,37 @@ TEST_F(UdpUpstreamTest, ResetWhileDeliveringReceivedPackets) {
   EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
 
   expectRecvmsg({"ping", "pong"});
-  // Delivering the first packet resets the upstream; the second packet must not be delivered.
   EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, false))
       .WillOnce(InvokeWithoutArgs([this]() { udp_upstream_->resetStream(); }));
+  // The closed socket must not be re-armed.
+  EXPECT_CALL(*mock_socket_->io_handle_, activateFileEvents).Times(0);
   EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
 }
 
-TEST_F(UdpUpstreamTest, ResetWhileDeliveringLastReceivedPacket) {
+TEST_F(UdpUpstreamTest, GroReceiveUncoalescedPackets) {
+  NiceMock<Api::MockOsSysCalls> mock_os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_sys_calls(&mock_os_sys_calls);
+  ON_CALL(mock_os_sys_calls, supportsUdpGro()).WillByDefault(Return(true));
   EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
 
-  expectRecvmsg({"ping"});
-  // Delivering the only packet resets the upstream; the closed socket must not be re-armed.
-  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, false))
-      .WillOnce(InvokeWithoutArgs([this]() { udp_upstream_->resetStream(); }));
-  EXPECT_CALL(*mock_socket_->io_handle_, activateFileEvents).Times(0);
+  expectRecvmsg({"ping", "pong"}, /*gro=*/true, /*gso_size=*/0);
+  const std::string capsules =
+      absl::HexStringToBytes("000500") + "ping" + absl::HexStringToBytes("000500") + "pong";
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(BufferString(capsules), false));
+  EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
+}
+
+TEST_F(UdpUpstreamTest, GroReceiveCoalescedPackets) {
+  NiceMock<Api::MockOsSysCalls> mock_os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_sys_calls(&mock_os_sys_calls);
+  ON_CALL(mock_os_sys_calls, supportsUdpGro()).WillByDefault(Return(true));
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
+
+  // A single recvmsg returns two coalesced 4-byte datagrams.
+  expectRecvmsg({"pingpong"}, /*gro=*/true, /*gso_size=*/4);
+  const std::string capsules =
+      absl::HexStringToBytes("000500") + "ping" + absl::HexStringToBytes("000500") + "pong";
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(BufferString(capsules), false));
   EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
 }
 
