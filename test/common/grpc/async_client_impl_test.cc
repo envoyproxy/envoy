@@ -371,7 +371,7 @@ TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64Es
 // Demonstrates https://github.com/envoyproxy/envoy/issues/49627. Despite
 // grpc-trace-bin header already containing a base64-encoded value, EnvoyGrpc
 // base64-encodes it a second time.
-TEST_F(EnvoyAsyncClientImplTest, TracerInjectedGrpcTraceBinNotDoubleEncoded) {
+TEST_F(EnvoyAsyncClientImplTest, TracerInjectedGrpcTraceBinIsDoubleEncoded) {
   const std::string raw_trace_bin("\0foo", 4);
   const std::string single_encoded = Base64::encode(raw_trace_bin.data(), raw_trace_bin.size());
 
