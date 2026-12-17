@@ -10,7 +10,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "envoy/common/callback.h"
 #include "envoy/event/dispatcher.h"
@@ -109,7 +108,7 @@ public:
 
   /** Resolves the requests of each key for which `decide` returns a result. */
   void resolveIf(const std::function<std::optional<Result>(const std::string& key)>& decide) {
-    std::vector<std::pair<Requests, Result>> resolved;
+    std::list<std::pair<Requests, Result>> resolved;
     for (auto it = groups_.begin(); it != groups_.end();) {
       std::optional<Result> result = decide(it->first);
       if (!result.has_value()) {
