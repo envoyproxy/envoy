@@ -3431,6 +3431,43 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** Read a string field from a stream filter state object without serializing the object.
+
+ @param filter_envoy_ptr is the pointer to the HTTP filter.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result must be non-null. It receives a borrowed string, valid until the object is
+ modified or replaced or the current event hook returns, whichever comes first. On failure it
+ receives an empty buffer.
+ @return true for a string field, including an empty string. False if stream info, the object or
+ the field is missing, the object does not support field access, or the field is not a string.*/
+    pub fn envoy_dynamic_module_callback_http_get_filter_state_field_string(
+        filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Read a signed integer field from a stream filter state object without serializing the object.
+
+ @param filter_envoy_ptr is the pointer to the HTTP filter.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result must be non-null. It receives the integer on success and is unchanged on failure.
+ @return true for an integer field, including zero. False in the same cases as
+ envoy_dynamic_module_callback_http_get_filter_state_field_string, except that an integer
+ field succeeds and a string field fails.*/
+    pub fn envoy_dynamic_module_callback_http_get_filter_state_field_int(
+        filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut i64,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_has_filter_state is called by the module to check whether a
  filter state entry with the given key exists, regardless of its type. Unlike the getter
  callbacks, this does not read or serialize the stored object.
@@ -4017,7 +4054,12 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_filter_continue_decoding is called by the module to continue
- decoding the HTTP request.
+ decoding the HTTP request after a request headers, body or trailers event hook stopped it. Call
+ it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ call is ignored while the request is iterating, which includes a call from inside the request
+ headers hook. To resume the request from inside a body or trailers hook, return Continue from
+ that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ is dropped too.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.*/
@@ -4028,7 +4070,12 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_filter_continue_encoding is called by the module to continue
- encoding the HTTP response.
+ encoding the HTTP response after a response headers, body or trailers event hook stopped it. Call
+ it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ call is ignored while the response is iterating, which includes a call from inside the response
+ headers hook. To resume the response from inside a body or trailers hook, return Continue from
+ that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ is dropped too.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.*/
@@ -4927,6 +4974,43 @@ unsafe extern "C" {
  @param filter_module_ptr is the pointer to the in-module network filter created by
  envoy_dynamic_module_on_network_filter_new.*/
     pub fn envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        filter_module_ptr: envoy_dynamic_module_type_network_filter_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_network_filter_write_buffer_drained is called after a write to the
+ transport socket leaves the connection's own write buffer empty, once the module has called
+ envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events. Bytes a write
+ filter is still holding are not in that buffer, so they don't hold the event back.
+
+ It is delivered on the connection's worker thread from the dispatcher, after the write and the
+ callbacks it ran inside have returned, so it never runs inside another event hook of the same
+ filter. That matters because Envoy's write path can run inside a hook: for example,
+ envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport flushes clear-text
+ bytes first when it is called from the read callback. Writes that empty the buffer before the
+ event is delivered raise it once.
+
+ When it is delivered, the event is raised only if the buffer is still empty and the connection
+ is still open. So it is not raised once the connection is closing or closed: during a FlushWrite
+ or FlushWriteAndDelay close, after a NoFlush close, when the transport socket closes or the peer
+ resets the connection, or once both directions have ended. Bytes written in the meantime also
+ hold it back, until a later write empties the buffer again. Closing is terminal: once the
+ connection has closed,
+ envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length returns false.
+
+ Whether both directions have ended is judged from the end of stream this filter sees in each
+ direction. If a read filter ahead of it stops iteration on the read that ends the stream, the
+ event can still be raised once just before the connection closes.
+
+ This is optional: a module that doesn't implement it never gets the event.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ corresponding network filter.
+ @param filter_module_ptr is the pointer to the in-module network filter created by
+ envoy_dynamic_module_on_network_filter_new.*/
+    pub fn envoy_dynamic_module_on_network_filter_write_buffer_drained(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
         filter_module_ptr: envoy_dynamic_module_type_network_filter_module_ptr,
     );
@@ -6373,6 +6457,46 @@ unsafe extern "C" {
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @return true if the connection is above the high watermark, false otherwise.*/
     pub fn envoy_dynamic_module_callback_network_filter_above_high_watermark(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length is called by the
+ module to get the number of bytes in the connection's own write buffer that it has not yet
+ handed to its transport socket. Unlike
+ envoy_dynamic_module_callback_network_filter_get_write_buffer_size, which is the data passing
+ through this filter's write callback, this is the connection's buffer. Bytes a write filter is
+ still holding, and the kernel's send buffer, are not counted. Before a happy eyeballs connection
+ picks its connection, this includes the writes it holds to replay on the winner, which haven't
+ been through the write filters yet.
+
+ Call it on the connection's worker thread, from within a network filter callback.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @param length is the pointer to receive the number of bytes.
+ @return true if *length was set. False if the connection does not report it, for example a QUIC
+ connection, or once the connection has closed, which discards whatever was unwritten.*/
+    pub fn envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        length: *mut u64,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events is called by the
+ module to receive envoy_dynamic_module_on_network_filter_write_buffer_drained after writes to the
+ transport socket leave the connection's write buffer empty; that event's comment says when it is
+ delivered. Filters that don't call it pay nothing per write. Calling it again has no further
+ effect. A buffer that is already empty when
+ this is called raises no event; use
+ envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length to check it.
+ Call it on the connection's worker thread, from within a network filter callback.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @return true if the events are enabled. False if the connection does not report its write
+ buffer, for example a QUIC connection, or has closed.*/
+    pub fn envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
 }
@@ -13150,6 +13274,12 @@ unsafe extern "C" {
  instance (i.e., per worker thread) and can be used to attach per-host state for load balancing
  decisions such as moving averages or request tracking.
 
+ The value stays with the host rather than its position, so it follows the host when a membership
+ update moves the host to another index. A membership update that removes the host drops the value
+ without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ such as by host address, to free it. A host added later starts with no value, even one that was
+ removed before, and a host that moves to another priority may lose its value.
+
  The data is only valid for the lifetime of the load balancer instance. It is not shared across
  worker threads. Callers are responsible for managing the memory pointed to by the stored value
  if it represents a pointer.
@@ -14751,6 +14881,12 @@ unsafe extern "C" {
  identified by priority and index within all hosts. This data is stored per load balancer instance
  (i.e., per worker thread) and can be used to attach per-host state for load balancing decisions
  such as moving averages or request tracking.
+
+ The value stays with the host rather than its position, so it follows the host when a membership
+ update moves the host to another index. A membership update that removes the host drops the value
+ without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ such as by host address, to free it. A host added later starts with no value, even one that was
+ removed before, and a host that moves to another priority may lose its value.
 
  The data is only valid for the lifetime of the load balancer instance. It is not shared across
  worker threads. Callers are responsible for managing the memory pointed to by the stored value

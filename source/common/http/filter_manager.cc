@@ -5,6 +5,7 @@
 #include <ranges>
 #include <utility>
 
+#include "envoy/http/codec.h"
 #include "envoy/http/header_map.h"
 #include "envoy/matcher/matcher.h"
 
@@ -2132,62 +2133,48 @@ bool FilterManager::handleDataIfStopAll(ActiveStreamFilterBase& filter, Buffer::
 }
 
 void FilterManager::callHighWatermarkCallbacks() {
-  ++downstream_high_watermark_count_;
-  for (auto watermark_callbacks : watermark_callbacks_) {
-    watermark_callbacks->onAboveWriteBufferHighWatermark();
-  }
-  for (auto watermark_callbacks : sidestream_watermark_callbacks_) {
-    watermark_callbacks->onAboveWriteBufferHighWatermark();
-  }
+  // Update both lists' target depths before fanning out so a reentrant callLowWatermarkCallbacks()
+  // from a subscriber in watermark_callbacks_ cannot observe an older depth on
+  // sidestream_watermark_callbacks_ or invert high/low ordering.
+  watermark_callbacks_.incrementDepth();
+  sidestream_watermark_callbacks_.incrementDepth();
+  watermark_callbacks_.sync();
+  sidestream_watermark_callbacks_.sync();
 }
 
 void FilterManager::callLowWatermarkCallbacks() {
-  if (downstream_high_watermark_count_ == 0) {
+  if (sidestream_watermark_callbacks_.depth() == 0) [[unlikely]] {
     IS_ENVOY_BUG("HTTP filter manager low watermark callback without a preceding high watermark "
                  "callback");
     return;
   }
-  --downstream_high_watermark_count_;
-  for (auto watermark_callbacks : watermark_callbacks_) {
-    watermark_callbacks->onBelowWriteBufferLowWatermark();
-  }
-  for (auto watermark_callbacks : sidestream_watermark_callbacks_) {
-    watermark_callbacks->onBelowWriteBufferLowWatermark();
-  }
+  watermark_callbacks_.decrementDepth();
+  sidestream_watermark_callbacks_.decrementDepth();
+  watermark_callbacks_.sync();
+  sidestream_watermark_callbacks_.sync();
 }
 
 void FilterManager::callEncoderFilterHighWatermarkCallbacks() {
   ++encoder_filter_high_watermark_count_;
-  for (auto watermark_callbacks : watermark_callbacks_) {
-    watermark_callbacks->onAboveWriteBufferHighWatermark();
-  }
+  watermark_callbacks_.onHighWatermark();
 }
 
 void FilterManager::callEncoderFilterLowWatermarkCallbacks() {
-  if (encoder_filter_high_watermark_count_ == 0) {
+  if (encoder_filter_high_watermark_count_ == 0) [[unlikely]] {
     IS_ENVOY_BUG("HTTP filter manager encoder filter low watermark callback without a preceding "
                  "high watermark callback");
     return;
   }
   --encoder_filter_high_watermark_count_;
-  for (auto watermark_callbacks : watermark_callbacks_) {
-    watermark_callbacks->onBelowWriteBufferLowWatermark();
-  }
+  watermark_callbacks_.onLowWatermark();
 }
 
 void FilterManager::callUpstreamHighWatermarkCallbacks() {
-  ++upstream_high_watermark_count_;
-  for (auto watermark_callbacks : upstream_watermark_callbacks_) {
-    watermark_callbacks->onAboveWriteBufferHighWatermark();
-  }
+  upstream_watermark_callbacks_.onHighWatermark();
 }
 
 void FilterManager::callUpstreamLowWatermarkCallbacks() {
-  ASSERT(upstream_high_watermark_count_ > 0);
-  --upstream_high_watermark_count_;
-  for (auto watermark_callbacks : upstream_watermark_callbacks_) {
-    watermark_callbacks->onBelowWriteBufferLowWatermark();
-  }
+  upstream_watermark_callbacks_.onLowWatermark();
 }
 
 void FilterManager::setBufferLimit(uint64_t new_limit) {
@@ -2317,47 +2304,24 @@ void ActiveStreamDecoderFilter::onDecoderFilterBelowWriteBufferLowWatermark() {
 
 void ActiveStreamDecoderFilter::addDownstreamWatermarkCallbacks(
     DownstreamWatermarkCallbacks& watermark_callbacks) {
-  // This is called exactly once per upstream-stream, by the router filter. Therefore, we
-  // expect the same callbacks to not be registered twice.
-  ASSERT(std::find(parent_.watermark_callbacks_.begin(), parent_.watermark_callbacks_.end(),
-                   &watermark_callbacks) == parent_.watermark_callbacks_.end());
-  parent_.watermark_callbacks_.emplace(parent_.watermark_callbacks_.end(), &watermark_callbacks);
-  const uint32_t total_high_watermarks =
-      parent_.downstream_high_watermark_count_ + parent_.encoder_filter_high_watermark_count_;
-  for (uint32_t i = 0; i < total_high_watermarks; ++i) {
-    watermark_callbacks.onAboveWriteBufferHighWatermark();
-  }
+  // This is called at most once per subscriber; expect the same callbacks not to be registered
+  // twice.
+  parent_.watermark_callbacks_.add(watermark_callbacks);
 }
 
 void ActiveStreamDecoderFilter::removeDownstreamWatermarkCallbacks(
     DownstreamWatermarkCallbacks& watermark_callbacks) {
-  if (std::find(parent_.watermark_callbacks_.begin(), parent_.watermark_callbacks_.end(),
-                &watermark_callbacks) != parent_.watermark_callbacks_.end()) {
-    parent_.watermark_callbacks_.remove(&watermark_callbacks);
-  } else {
-    // The watermark callbacks list should be empty at this point.
-    ASSERT(parent_.watermark_callbacks_.empty());
-  }
+  parent_.watermark_callbacks_.remove(watermark_callbacks, /*allow_empty=*/true);
 }
 
 void ActiveStreamDecoderFilter::addSidestreamWatermarkCallbacks(
     DownstreamWatermarkCallbacks& watermark_callbacks) {
-  ASSERT(std::find(parent_.sidestream_watermark_callbacks_.begin(),
-                   parent_.sidestream_watermark_callbacks_.end(),
-                   &watermark_callbacks) == parent_.sidestream_watermark_callbacks_.end());
-  parent_.sidestream_watermark_callbacks_.emplace(parent_.sidestream_watermark_callbacks_.end(),
-                                                  &watermark_callbacks);
-  for (uint32_t i = 0; i < parent_.downstream_high_watermark_count_; ++i) {
-    watermark_callbacks.onAboveWriteBufferHighWatermark();
-  }
+  parent_.sidestream_watermark_callbacks_.add(watermark_callbacks);
 }
 
 void ActiveStreamDecoderFilter::removeSidestreamWatermarkCallbacks(
     DownstreamWatermarkCallbacks& watermark_callbacks) {
-  ASSERT(std::find(parent_.sidestream_watermark_callbacks_.begin(),
-                   parent_.sidestream_watermark_callbacks_.end(),
-                   &watermark_callbacks) != parent_.sidestream_watermark_callbacks_.end());
-  parent_.sidestream_watermark_callbacks_.remove(&watermark_callbacks);
+  parent_.sidestream_watermark_callbacks_.remove(watermark_callbacks, /*allow_empty=*/false);
 }
 
 bool ActiveStreamDecoderFilter::downstreamAboveHighWatermark() const {
@@ -2366,23 +2330,12 @@ bool ActiveStreamDecoderFilter::downstreamAboveHighWatermark() const {
 
 void ActiveStreamDecoderFilter::addUpstreamWatermarkCallbacks(
     UpstreamWatermarkCallbacks& watermark_callbacks) {
-  ASSERT(std::find(parent_.upstream_watermark_callbacks_.begin(),
-                   parent_.upstream_watermark_callbacks_.end(),
-                   &watermark_callbacks) == parent_.upstream_watermark_callbacks_.end());
-  parent_.upstream_watermark_callbacks_.emplace(parent_.upstream_watermark_callbacks_.end(),
-                                                &watermark_callbacks);
-  // Bring a mid-stream subscriber up to the current back-pressure state.
-  for (uint32_t i = 0; i < parent_.upstream_high_watermark_count_; ++i) {
-    watermark_callbacks.onAboveWriteBufferHighWatermark();
-  }
+  parent_.upstream_watermark_callbacks_.add(watermark_callbacks);
 }
 
 void ActiveStreamDecoderFilter::removeUpstreamWatermarkCallbacks(
     UpstreamWatermarkCallbacks& watermark_callbacks) {
-  ASSERT(std::find(parent_.upstream_watermark_callbacks_.begin(),
-                   parent_.upstream_watermark_callbacks_.end(),
-                   &watermark_callbacks) != parent_.upstream_watermark_callbacks_.end());
-  parent_.upstream_watermark_callbacks_.remove(&watermark_callbacks);
+  parent_.upstream_watermark_callbacks_.remove(watermark_callbacks, /*allow_empty=*/false);
 }
 
 bool ActiveStreamDecoderFilter::recreateStream(const ResponseHeaderMap* headers) {
