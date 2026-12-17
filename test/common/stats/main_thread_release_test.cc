@@ -214,7 +214,7 @@ TEST_F(ReleaseOnMainThreadIfLastThreadsTest, NothingPostedWhileMainThreadCleanup
 // decrements interleave, exactly one worker holds the last reference and posts it, and the main
 // thread then destroys the stat.
 TEST_F(ReleaseOnMainThreadIfLastThreadsTest, LastReferenceIsPostedOnce) {
-  for (uint32_t i = 0; i < 1000 && elapsedTime() < std::chrono::seconds(5); ++i) {
+  for (uint32_t i = 0; i < 1000 && (i == 0 || elapsedTime() < std::chrono::seconds(5)); ++i) {
     std::vector<std::vector<CounterSharedPtr>> snapshots(NumThreads);
     runOnMainBlocking([this, &snapshots]() {
       ScopeSharedPtr scope = store_->createScope("scope.");

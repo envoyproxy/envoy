@@ -17,6 +17,15 @@ AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
 AdminResponse::~AdminResponse() {
   cancel();
   shared_response_set_->detachResponse(this);
+
+  // Ensure that the admin request is deleted on the main thread if the server
+  // is still running. Requests may contain stats, and stats should be deleted
+  // on the main thread, enforced by debug assert.
+  if (!terminated_ && request_ != nullptr) {
+    server_.dispatcher().post([req = std::move(request_)]() mutable {
+      req.reset();
+    });
+  }
 }
 
 void AdminResponse::getHeaders(HeadersFn fn) {
