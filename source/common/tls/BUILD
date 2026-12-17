@@ -236,8 +236,8 @@ envoy_cc_library(
         "server_context_impl.h",
     ],
     deps = [
+        ":cert_compression_lib",
         ":context_lib",
-        "//source/common/common:byte_order_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/tls/ocsp:ocsp_lib",
         "@abseil-cpp//absl/algorithm:container",
@@ -266,6 +266,33 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "ja3_fingerprint_lib",
+    srcs = ["ja3_fingerprint.cc"],
+    hdrs = ["ja3_fingerprint.h"],
+    external_deps = ["ssl"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":ja4_fingerprint_lib",
+        "//source/common/common:hex_lib",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+envoy_cc_library(
+    name = "ja4_fingerprint_lib",
+    srcs = ["ja4_fingerprint.cc"],
+    hdrs = ["ja4_fingerprint.h"],
+    external_deps = ["ssl"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//source/common/common:hex_lib",
+        "//source/common/runtime:runtime_features_lib",
+    ],
+)
+
+envoy_cc_library(
     name = "utility_lib",
     srcs = ["utility.cc"],
     hdrs = [
@@ -277,6 +304,7 @@ envoy_cc_library(
         "//envoy/singleton:manager_interface",
         "//envoy/ssl:tls_certificate_config_interface",
         "//source/common/common:assert_lib",
+        "//source/common/common:byte_order_lib",
         "//source/common/common:empty_string",
         "//source/common/common:fmt_lib",
         "//source/common/common:hex_lib",
@@ -306,10 +334,12 @@ envoy_cc_library(
         "//envoy/ssl:context_config_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:logger_lib",
+        "//source/common/runtime:runtime_features_lib",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/synchronization",
         "@brotli//:brotlidec",
         "@brotli//:brotlienc",
+        "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],
 )

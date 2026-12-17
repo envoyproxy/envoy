@@ -6,6 +6,7 @@
 #include "envoy/stats/stats_macros.h"
 
 #include "source/common/common/logger.h"
+#include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
 #include "source/extensions/http/ai_filters/common/sync_filter.h"
@@ -40,12 +41,15 @@ public:
   create(const envoy::extensions::http::ai_filters::model_router::v3::ModelRouter& proto,
          Api::Api& api, Stats::Scope& scope);
 
-  using ModelMap =
-      absl::flat_hash_map<std::string,
-                          HttpFilters::AiProtocolManager::LlmRoutesFilterStateObjectSharedPtr>;
+  struct ResolvedModel {
+    HttpFilters::AiProtocolManager::LlmRoutesFilterStateObjectSharedPtr routes;
+    Protobuf::Any routing_metadata;
+  };
+  using ModelMap = absl::flat_hash_map<std::string, ResolvedModel>;
 
-  ModelRouterFilterConfig(ModelMap&& routes, Stats::Scope& scope);
+  ModelRouterFilterConfig(ModelMap&& routes, std::string metadata_namespace, Stats::Scope& scope);
   const ModelMap& routes() const { return routes_; }
+  const std::string& metadataNamespace() const { return metadata_namespace_; }
   const ModelRouterFilterStats& stats() const { return stats_; }
 
 private:
@@ -54,6 +58,7 @@ private:
                 Api::Api& api);
 
   const ModelMap routes_;
+  const std::string metadata_namespace_;
   const ModelRouterFilterStats stats_;
 };
 using ModelRouterFilterConfigSharedPtr = std::shared_ptr<const ModelRouterFilterConfig>;

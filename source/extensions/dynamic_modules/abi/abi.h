@@ -1230,6 +1230,21 @@ typedef enum envoy_dynamic_module_type_http_filter_stream_reset_reason {
   envoy_dynamic_module_type_http_filter_stream_reset_reason_LocalRefusedStreamReset,
 } envoy_dynamic_module_type_http_filter_stream_reset_reason;
 
+/**
+ * envoy_dynamic_module_type_http_filter_skippable_hook names a per-stream HTTP filter event hook
+ * that an HTTP filter configuration can disable through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks. Each value is one bit, so a set
+ * of hooks is the bitwise OR of their values. The request headers hook cannot be disabled.
+ */
+typedef enum envoy_dynamic_module_type_http_filter_skippable_hook {
+  envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody = 0x1,
+  envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers = 0x2,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders = 0x4,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody = 0x8,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers = 0x10,
+  envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete = 0x20,
+} envoy_dynamic_module_type_http_filter_skippable_hook;
+
 // =============================================================================
 // HTTP Filter Event Hooks
 // =============================================================================
@@ -1323,7 +1338,8 @@ envoy_dynamic_module_on_http_filter_request_headers(
 
 /**
  * envoy_dynamic_module_on_http_filter_request_body is called when a new data frame of the HTTP
- * request body is received.
+ * request body is received. Envoy does not call it for a filter whose configuration disables it
+ * through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1339,7 +1355,8 @@ envoy_dynamic_module_on_http_filter_request_body(
 
 /**
  * envoy_dynamic_module_on_http_filter_request_trailers is called when the HTTP request trailers are
- * received.
+ * received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1355,7 +1372,8 @@ envoy_dynamic_module_on_http_filter_request_trailers(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_headers is called when the HTTP response headers are
- * received.
+ * received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1372,7 +1390,8 @@ envoy_dynamic_module_on_http_filter_response_headers(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_body is called when a new data frame of the HTTP
- * response body is received.
+ * response body is received. Envoy does not call it for a filter whose configuration disables it
+ * through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1389,7 +1408,8 @@ envoy_dynamic_module_on_http_filter_response_body(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_trailers is called when the HTTP response trailers
- * are received.
+ * are received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1406,6 +1426,8 @@ envoy_dynamic_module_on_http_filter_response_trailers(
 /**
  * envoy_dynamic_module_on_http_filter_stream_complete is called when the HTTP stream is complete.
  * This is called before envoy_dynamic_module_on_http_filter_destroy and access logs are flushed.
+ * Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  * same filter is on the stack, because a hook that ends the stream completes it inline.
@@ -2208,6 +2230,49 @@ envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name);
 
+// ------------------------- Disabling event hooks -----------------------------
+
+/**
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks is called by the module during
+ * envoy_dynamic_module_on_http_filter_config_new to tell Envoy not to call some per-stream event
+ * hooks for every HTTP filter created from that configuration. One module can serve many
+ * configurations, so each configuration disables its own hooks. A call adds its hooks to those
+ * that the configuration's earlier calls disabled.
+ *
+ * Envoy does not call a disabled hook. It goes on with the stream as if the hook had returned
+ * Continue, so a configuration may only disable a hook whose implementation always returns Continue
+ * and does nothing else. Disabling any other hook silently drops its work, such as changing the
+ * response headers, reading or buffering a body, or the end of stream that the response headers,
+ * request and response body and request and response trailers hooks report. A configuration that
+ * disables envoy_dynamic_module_on_http_filter_stream_complete learns that the stream ended only
+ * from envoy_dynamic_module_on_http_filter_destroy. The module still exports every hook it
+ * disables, since Envoy resolves them when it loads the configuration.
+ *
+ * A disabled hook continues its direction as a hook that returns Continue does, so a filter that
+ * can stop a direction, such as one whose request headers hook waits for a callout, must not
+ * disable that direction's later hooks. The hooks stay disabled for every filter of the
+ * configuration, whatever per-route configuration the filter resolves.
+ *
+ * This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ * A call at any other time disables nothing and returns false, and a call off the main thread also
+ * reports an Envoy bug. A call whose hooks hold a bit that this Envoy's
+ * envoy_dynamic_module_type_http_filter_skippable_hook does not define also disables nothing and
+ * returns false, and Envoy logs it, so a module built against a newer header learns that this
+ * Envoy keeps calling those hooks. A module that calls this needs an Envoy that defines it, as
+ * with every callback.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ * envoy_dynamic_module_on_http_filter_config_new received.
+ * @param hooks is the bitwise OR of the envoy_dynamic_module_type_http_filter_skippable_hook values
+ * of the hooks to disable.
+ * @return true if Envoy accepted the call, including for 0, and false if it refused the call and
+ * disabled none of the hooks, because envoy_dynamic_module_on_http_filter_config_new had returned,
+ * the call was made off the main thread or hooks holds a bit this Envoy does not define.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, uint64_t hooks);
+
 // ---------------------- HTTP Header/Trailer callbacks ------------------------
 
 /**
@@ -2527,14 +2592,17 @@ size_t envoy_dynamic_module_callback_http_get_body_chunks_size(
 
 /**
  * envoy_dynamic_module_callback_http_append_body is called by the module to append
- * the given data to the end of the body.
+ * the given data to the end of the body. Appending no data changes nothing, so it never creates a
+ * buffered body that does not exist yet.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param body_type is the type of the body to append to (request/response,
  * received/buffered body).
  * @param data is the body data to be appended.
- * @return true if the body is available, false otherwise.
+ * @return true if the body is available, false otherwise. An empty append to a buffered body
+ * returns true even when no body is buffered yet, and false, as any other append, once the stream
+ * completed, while the local reply hook runs or after the filter was destroyed.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_append_body(
@@ -3238,6 +3306,41 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
 
 /**
+ * Read a string field from a stream filter state object without serializing the object.
+ *
+ * @param filter_envoy_ptr is the pointer to the HTTP filter.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result must be non-null. It receives a borrowed string, valid until the object is
+ * modified or replaced or the current event hook returns, whichever comes first. On failure it
+ * receives an empty buffer.
+ * @return true for a string field, including an empty string. False if stream info, the object or
+ * the field is missing, the object does not support field access, or the field is not a string.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_filter_state_field_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * Read a signed integer field from a stream filter state object without serializing the object.
+ *
+ * @param filter_envoy_ptr is the pointer to the HTTP filter.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result must be non-null. It receives the integer on success and is unchanged on failure.
+ * @return true for an integer field, including zero. False in the same cases as
+ * envoy_dynamic_module_callback_http_get_filter_state_field_string, except that an integer
+ * field succeeds and a string field fails.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_filter_state_field_int(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result);
+
+/**
  * envoy_dynamic_module_callback_http_has_filter_state is called by the module to check whether a
  * filter state entry with the given key exists, regardless of its type. Unlike the getter
  * callbacks, this does not read or serialize the stored object.
@@ -3822,7 +3925,12 @@ bool envoy_dynamic_module_callback_http_filter_config_stream_send_trailers(
 
 /**
  * envoy_dynamic_module_callback_http_filter_continue_decoding is called by the module to continue
- * decoding the HTTP request.
+ * decoding the HTTP request after a request headers, body or trailers event hook stopped it. Call
+ * it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ * call is ignored while the request is iterating, which includes a call from inside the request
+ * headers hook. To resume the request from inside a body or trailers hook, return Continue from
+ * that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ * is dropped too.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -3833,7 +3941,12 @@ void envoy_dynamic_module_callback_http_filter_continue_decoding(
 
 /**
  * envoy_dynamic_module_callback_http_filter_continue_encoding is called by the module to continue
- * encoding the HTTP response.
+ * encoding the HTTP response after a response headers, body or trailers event hook stopped it. Call
+ * it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ * call is ignored while the response is iterating, which includes a call from inside the response
+ * headers hook. To resume the response from inside a body or trailers hook, return Continue from
+ * that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ * is dropped too.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -4766,6 +4879,42 @@ void envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark(
  * envoy_dynamic_module_on_network_filter_new.
  */
 void envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_network_filter_write_buffer_drained is called after a write to the
+ * transport socket leaves the connection's own write buffer empty, once the module has called
+ * envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events. Bytes a write
+ * filter is still holding are not in that buffer, so they don't hold the event back.
+ *
+ * It is delivered on the connection's worker thread from the dispatcher, after the write and the
+ * callbacks it ran inside have returned, so it never runs inside another event hook of the same
+ * filter. That matters because Envoy's write path can run inside a hook: for example,
+ * envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport flushes clear-text
+ * bytes first when it is called from the read callback. Writes that empty the buffer before the
+ * event is delivered raise it once.
+ *
+ * When it is delivered, the event is raised only if the buffer is still empty and the connection
+ * is still open. So it is not raised once the connection is closing or closed: during a FlushWrite
+ * or FlushWriteAndDelay close, after a NoFlush close, when the transport socket closes or the peer
+ * resets the connection, or once both directions have ended. Bytes written in the meantime also
+ * hold it back, until a later write empties the buffer again. Closing is terminal: once the
+ * connection has closed,
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length returns false.
+ *
+ * Whether both directions have ended is judged from the end of stream this filter sees in each
+ * direction. If a read filter ahead of it stops iteration on the read that ends the stream, the
+ * event can still be raised once just before the connection closes.
+ *
+ * This is optional: a module that doesn't implement it never gets the event.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ * corresponding network filter.
+ * @param filter_module_ptr is the pointer to the in-module network filter created by
+ * envoy_dynamic_module_on_network_filter_new.
+ */
+void envoy_dynamic_module_on_network_filter_write_buffer_drained(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr);
 
@@ -6197,6 +6346,45 @@ void envoy_dynamic_module_callback_network_filter_set_buffer_limits(
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length is called by the
+ * module to get the number of bytes in the connection's own write buffer that it has not yet
+ * handed to its transport socket. Unlike
+ * envoy_dynamic_module_callback_network_filter_get_write_buffer_size, which is the data passing
+ * through this filter's write callback, this is the connection's buffer. Bytes a write filter is
+ * still holding, and the kernel's send buffer, are not counted. Before a happy eyeballs connection
+ * picks its connection, this includes the writes it holds to replay on the winner, which haven't
+ * been through the write filters yet.
+ *
+ * Call it on the connection's worker thread, from within a network filter callback.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param length is the pointer to receive the number of bytes.
+ * @return true if *length was set. False if the connection does not report it, for example a QUIC
+ * connection, or once the connection has closed, which discards whatever was unwritten.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint64_t* length);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events is called by the
+ * module to receive envoy_dynamic_module_on_network_filter_write_buffer_drained after writes to the
+ * transport socket leave the connection's write buffer empty; that event's comment says when it is
+ * delivered. Filters that don't call it pay nothing per write. Calling it again has no further
+ * effect. A buffer that is already empty when
+ * this is called raises no event; use
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length to check it.
+ * Call it on the connection's worker thread, from within a network filter callback.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @return true if the events are enabled. False if the connection does not report its write
+ * buffer, for example a QUIC connection, or has closed.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
 // ---------------------- Network filter scheduler callbacks -------------------
@@ -13239,6 +13427,12 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_locality(
  * instance (i.e., per worker thread) and can be used to attach per-host state for load balancing
  * decisions such as moving averages or request tracking.
  *
+ * The value stays with the host rather than its position, so it follows the host when a membership
+ * update moves the host to another index. A membership update that removes the host drops the value
+ * without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ * such as by host address, to free it. A host added later starts with no value, even one that was
+ * removed before, and a host that moves to another priority may lose its value.
+ *
  * The data is only valid for the lifetime of the load balancer instance. It is not shared across
  * worker threads. Callers are responsible for managing the memory pointed to by the stored value
  * if it represents a pointer.
@@ -14200,8 +14394,8 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata
  * envoy_dynamic_module_on_cluster_lb_choose_host. Envoy delivers the result later on the thread
  * that called envoy_dynamic_module_on_cluster_lb_choose_host for this selection, never inside this
  * call. Envoy drops the result when that call answered synchronously and when the selection was
- * cancelled first. It also drops a result for a load balancer that is already gone, so the request
- * then waits for its own timeout, which is a known limitation. Envoy tells selections apart by
+ * cancelled first. When the load balancer is destroyed, Envoy fails every selection still in flight
+ * with no host and drops any result that arrives after that. Envoy tells selections apart by
  * ``context_envoy_ptr``, which every attempt of the same request shares and which a later request
  * can reuse once the earlier one is gone, so a result that arrives after another selection with the
  * same pointer has started on this load balancer counts as the result of that selection. A module
@@ -14799,6 +14993,12 @@ bool envoy_dynamic_module_callback_lb_get_host_locality(
  * identified by priority and index within all hosts. This data is stored per load balancer instance
  * (i.e., per worker thread) and can be used to attach per-host state for load balancing decisions
  * such as moving averages or request tracking.
+ *
+ * The value stays with the host rather than its position, so it follows the host when a membership
+ * update moves the host to another index. A membership update that removes the host drops the value
+ * without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ * such as by host address, to free it. A host added later starts with no value, even one that was
+ * removed before, and a host that moves to another priority may lose its value.
  *
  * The data is only valid for the lifetime of the load balancer instance. It is not shared across
  * worker threads. Callers are responsible for managing the memory pointed to by the stored value
