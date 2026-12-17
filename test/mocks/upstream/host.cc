@@ -31,8 +31,10 @@ MockDetector::~MockDetector() = default;
 MockHealthCheckHostMonitor::MockHealthCheckHostMonitor() = default;
 MockHealthCheckHostMonitor::~MockHealthCheckHostMonitor() = default;
 
-MockHostLbPolicyData::MockHostLbPolicyData(bool receives_orca_load_report)
-    : receives_orca_load_report_(receives_orca_load_report) {}
+MockHostLbPolicyData::MockHostLbPolicyData(bool receives_orca_load_report,
+                                           bool receives_upstream_request_outcome)
+    : receives_orca_load_report_(receives_orca_load_report),
+      receives_upstream_request_outcome_(receives_upstream_request_outcome) {}
 MockHostLbPolicyData::~MockHostLbPolicyData() = default;
 
 MockHostDescription::MockHostDescription()

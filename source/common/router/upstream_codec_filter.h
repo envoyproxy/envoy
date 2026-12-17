@@ -116,6 +116,9 @@ private:
   StreamInfo::UpstreamTiming& upstreamTiming() {
     return callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo()->upstreamTiming();
   }
+  // Reports the host's final response headers to the host's LB policy data before upstream HTTP
+  // filters can hold or replace them.
+  void reportResponseToLbPolicyData(const Http::ResponseHeaderMap& headers);
   bool maybeHandleDeferredReset();
   std::string deferredResetDetails() const;
 };
