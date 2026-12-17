@@ -236,6 +236,10 @@ build:coverage --test_env=LLVM_COV=external/envoy_toolshed+/coverage/llvm/llvm-c
 build:coverage --coverage_output_generator=@envoy_toolshed//coverage:lcov_merger
 build:coverage --collect_code_coverage
 build:coverage --instrumentation_filter="^//source(?!/common/quic/platform)[/:],^//envoy[/:],^//contrib(?!/.*/test)[/:]"
+# rules_cc 0.2.30+ only compiles targets matching --instrumentation_filter with coverage flags.
+# Disabling the feature restores instrumenting every translation unit (header code that only tests
+# call is otherwise not counted).
+build:coverage --features=-coverage_enabled
 build:coverage --remote_download_minimal
 build:coverage --define=tcmalloc=gperftools
 build:coverage --define=no_debug_info=1
