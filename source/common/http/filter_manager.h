@@ -1000,6 +1000,11 @@ public:
   }
 
   /**
+   * Whether the encoder filter chain has completed (i.e. end_stream has been encoded downstream).
+   */
+  bool encoderFilterChainComplete() const { return state_.encoder_filter_chain_complete_; }
+
+  /**
    * Whether the filters have been destroyed.
    */
   bool destroyed() const { return state_.destroyed_; }
