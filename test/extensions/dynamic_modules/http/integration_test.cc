@@ -341,18 +341,23 @@ void DynamicModulesIntegrationTest::expectCppRequestHookExceptionSendsA500(
     const std::string& hook) {
   initializeFilter("throw_in_hook", hook);
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  const Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "POST"}, {":path", "/"}, {":scheme", "http"}, {":authority", "host"}};
   IntegrationStreamDecoderPtr response;
   EXPECT_LOG_CONTAINS_ALL_OF(
       Envoy::ExpectedLogMessages({{"error", "caught exception at the ABI boundary"},
                                   {"debug", "dynamic_module_filter_exception"}}),
       {
-        auto encoder_decoder = codec_client_->startRequest(Http::TestRequestHeaderMapImpl{
-            {":method", "POST"}, {":path", "/"}, {":scheme", "http"}, {":authority", "host"}});
-        response = std::move(encoder_decoder.second);
-        codec_client_->sendData(encoder_decoder.first, 10, hook != "request_trailers");
         if (hook == "request_trailers") {
+          auto encoder_decoder = codec_client_->startRequest(request_headers);
+          response = std::move(encoder_decoder.second);
+          codec_client_->sendData(encoder_decoder.first, 10, false);
           codec_client_->sendTrailers(encoder_decoder.first,
                                       Http::TestRequestTrailerMapImpl{{"trailer", "value"}});
+        } else {
+          // The body goes out with the headers, since the 500 and the reset that answer a throw in
+          // the request headers hook can free the request encoder before a later sendData().
+          response = codec_client_->makeRequestWithBody(request_headers, 10);
         }
         ASSERT_TRUE(response->waitForEndStream());
       });
