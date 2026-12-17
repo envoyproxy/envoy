@@ -764,22 +764,32 @@ consumer needs to substitute its own implementation target.
 
 ### Check extensions for untrusted downstream traffic
 
-Run the report with the same `--override_repository` option as your build, or omit it
-to check the default configuration:
+Choose the report for the binary you ship. Pass the same `--override_repository`
+option you use for the build, if any.
+
+For `//source/exe:envoy-static`, check the configured extensions and the required
+core extensions, including any contrib entries selected in your override:
 
 ```console
 bazel build //tools/extensions:security_profile
 cat bazel-bin/tools/extensions/security_profile.json
 ```
 
-The report lists each configured extension whose posture requires trusted downstreams
-or is unknown, missing, or unrecognized. Review the names and Bazel targets before
-deploying to an edge that accepts untrusted traffic from clients and trusts its upstreams.
-Findings do not fail the build or change the configuration.
+For `//contrib/exe:envoy-static`, also include the extensions in `CONTRIB_EXTENSIONS`:
 
-The check includes required extensions and looks up contrib metadata for entries in
-your configuration. It checks names before platform exclusions. It does not inspect
-transitive dependencies, linked factories, dynamic modules, or runtime settings.
+```console
+bazel build //tools/extensions:security_profile_contrib
+cat bazel-bin/tools/extensions/security_profile_contrib.json
+```
+
+Both reports assume trusted upstreams. They list the name, Bazel target and security
+posture of each extension that requires trusted downstreams or has an unknown,
+missing or unrecognized posture. Findings do not fail the build or change the configuration.
+
+The reports check names before platform exclusions, including the architecture and SSL
+skip lists (`*_SKIP_CONTRIB_TARGETS`). They can therefore flag extensions that your
+platform omits. They do not inspect transitive dependencies, linked factories,
+dynamic modules or runtime settings.
 
 ## Extra extensions
 
