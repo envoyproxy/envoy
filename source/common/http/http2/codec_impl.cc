@@ -906,7 +906,7 @@ void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {
     parent_.pending_deferred_reset_streams_.emplace(stream_id_, this);
     deferred_reset_ = reason;
     // Discard any already-buffered inbound data/trailers and replenish its flow-control window so
-    // a backpressured stream cannot stall the connection receive window or block stream close.
+    // a read-disabled stream cannot stall the connection receive window or block stream close.
     stream_manager_.body_buffered_ = false;
     stream_manager_.trailers_buffered_ = false;
     process_buffered_data_callback_.reset();
@@ -1863,7 +1863,7 @@ Status ConnectionImpl::sendPendingFrames() {
   //       stream immediately (e.g., due to exhausted flow-control window), we reset it now and
   //       discard pending data frames. For clean RemoteResetNoError resets (when enabled by
   //       runtime guard), we keep the stream in pending_deferred_reset_streams_ across
-  //       WINDOW_UPDATEs until local END_STREAM is actually sent on the wire (bounded by
+  //       WINDOW_UPDATE frames until local END_STREAM is actually sent on the wire (bounded by
   //       stream_flush_timeout and OverloadManager).
   if (!pending_deferred_reset_streams_.empty()) {
     absl::InlinedVector<std::pair<StreamImpl*, StreamResetReason>, 4> ready_resets;
