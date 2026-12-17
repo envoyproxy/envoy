@@ -296,11 +296,11 @@ type NetworkFilterHandle interface {
 	AboveHighWatermark() bool
 
 	// GetConnectionWriteBufferLength returns the number of bytes in the connection's own write
-	// buffer: bytes that have passed the write filters but that the connection has not yet handed
-	// to its transport socket. Unlike the buffer NetworkFilter.OnWrite sees, this is the
-	// connection's buffer. Bytes a write filter is still holding, and the kernel's send buffer, are
-	// not counted. The bool is false if the connection doesn't report it, such as a QUIC
-	// connection, or once it has closed, which discards whatever was unwritten.
+	// buffer that it has not yet handed to its transport socket. Unlike the buffer
+	// NetworkFilter.OnWrite sees, this is the connection's buffer. Bytes a write filter is still
+	// holding, and the kernel's send buffer, are not counted. The bool is false if the connection
+	// doesn't report it, such as a QUIC connection, or once it has closed, which discards whatever
+	// was unwritten.
 	GetConnectionWriteBufferLength() (uint64, bool)
 
 	// EnableWriteBufferDrainedEvents asks Envoy to call NetworkFilter.OnWriteBufferDrained after

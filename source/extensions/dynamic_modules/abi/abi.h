@@ -6350,11 +6350,13 @@ bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
 
 /**
  * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length is called by the
- * module to get the number of bytes in the connection's own write buffer: bytes that have passed
- * the write filters but that the connection has not yet handed to its transport socket. Unlike
+ * module to get the number of bytes in the connection's own write buffer that it has not yet
+ * handed to its transport socket. Unlike
  * envoy_dynamic_module_callback_network_filter_get_write_buffer_size, which is the data passing
  * through this filter's write callback, this is the connection's buffer. Bytes a write filter is
- * still holding, and the kernel's send buffer, are not counted.
+ * still holding, and the kernel's send buffer, are not counted. Before a happy eyeballs connection
+ * picks its connection, this includes the writes it holds to replay on the winner, which haven't
+ * been through the write filters yet.
  *
  * Call it on the connection's worker thread, from within a network filter callback.
  *

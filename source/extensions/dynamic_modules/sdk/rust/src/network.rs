@@ -758,10 +758,10 @@ pub trait EnvoyNetworkFilter {
 
   /// Check if the connection is currently above the high watermark.
   fn above_high_watermark(&self) -> bool;
-  /// Get the number of bytes in the connection's own write buffer: bytes that have passed the
-  /// write filters but that the connection has not yet handed to its transport socket. Unlike the
-  /// write buffer this filter sees in [`NetworkFilter::on_write`], this is the connection's
-  /// buffer. Bytes a write filter is still holding, and the kernel's send buffer, are not counted.
+  /// Get the number of bytes in the connection's own write buffer that it has not yet handed to
+  /// its transport socket. Unlike the write buffer this filter sees in
+  /// [`NetworkFilter::on_write`], this is the connection's buffer. Bytes a write filter is still
+  /// holding, and the kernel's send buffer, are not counted.
   /// None if the connection doesn't report it, such as a QUIC connection, or once it has closed,
   /// which discards whatever was unwritten.
   fn get_connection_write_buffer_length(&self) -> Option<u64>;

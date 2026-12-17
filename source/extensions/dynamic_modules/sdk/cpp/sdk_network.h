@@ -297,12 +297,11 @@ public:
   virtual bool aboveHighWatermark() = 0;
 
   /**
-   * Returns the number of bytes in the connection's own write buffer: bytes that have passed the
-   * write filters but that the connection has not yet handed to its transport socket. Unlike the
-   * buffer NetworkFilter::onWrite sees, this is the connection's buffer. Bytes a write filter is
-   * still holding, and the kernel's send buffer, are not counted. Returns std::nullopt if the
-   * connection doesn't report it, such as a QUIC connection, or once it has closed, which discards
-   * whatever was unwritten.
+   * Returns the number of bytes in the connection's own write buffer that it has not yet handed
+   * to its transport socket. Unlike the buffer NetworkFilter::onWrite sees, this is the
+   * connection's buffer. Bytes a write filter is still holding, and the kernel's send buffer, are
+   * not counted. Returns std::nullopt if the connection doesn't report it, such as a QUIC
+   * connection, or once it has closed, which discards whatever was unwritten.
    */
   virtual std::optional<uint64_t> getConnectionWriteBufferLength() = 0;
 
