@@ -92,7 +92,8 @@ public:
 
   void setupFilter() { setupFilterBase<TestFilter>(); }
 
-  void setupGrpcStreamTest(Grpc::RawAsyncStreamCallbacks*& callbacks, std::string id);
+  void setupGrpcStreamTest(Grpc::RawAsyncStreamCallbacks*& callbacks, std::string id,
+                           bool emit_async_call_spans = true);
 
   TestRoot& rootContext() { return *static_cast<TestRoot*>(root_context_); }
   TestFilter& filter() { return *static_cast<TestFilter*>(context_.get()); }

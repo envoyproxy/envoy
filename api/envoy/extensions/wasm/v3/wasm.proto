@@ -215,7 +215,8 @@ message PluginConfig {
   // (``proxy_http_call``, ``proxy_grpc_call`` and ``proxy_grpc_stream``) made by an HTTP filter
   // while processing a request. The span is a child of the active span of the request, and the
   // trace context is propagated to the upstream of the call. Calls made outside of a request, for
-  // example from the root context, are never traced.
+  // example from the root context, are never traced. For traced calls, gRPC initial metadata
+  // supplied by the plugin does not override headers set by Envoy, including the trace context.
   //
   // Defaults to ``false``, in which case these calls do not create a span.
   bool emit_async_call_spans = 10;

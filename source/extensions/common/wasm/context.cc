@@ -998,6 +998,7 @@ WasmResult Context::grpcCall(std::string_view grpc_service, std::string_view ser
   // The gRPC async client spawns the child span from the span passed to sendRaw(), so the parent
   // span must not also be set in the options, otherwise two spans would be created.
   auto* parent_span = parentSpanForAsyncCall();
+  grpc_initial_metadata_traced_ = parent_span != nullptr;
   auto grpc_request = grpc_client->sendRaw(
       toAbslStringView(service_name), toAbslStringView(method_name),
       std::make_unique<::Envoy::Buffer::OwnedImpl>(toAbslStringView(request)), handler,
@@ -1046,7 +1047,10 @@ WasmResult Context::grpcStream(std::string_view grpc_service, std::string_view s
   options.setHashPolicy(hash_policy);
   options.setSendXff(false);
   if (auto* parent_span = parentSpanForAsyncCall(); parent_span != nullptr) {
-    options.setParentSpan(*parent_span);
+    options.setParentSpan(*parent_span).setSampled(std::nullopt);
+    grpc_initial_metadata_traced_ = true;
+  } else {
+    grpc_initial_metadata_traced_ = false;
   }
 
   auto grpc_stream = grpc_client->startRaw(toAbslStringView(service_name),
@@ -1066,9 +1070,23 @@ WasmResult Context::grpcStream(std::string_view grpc_service, std::string_view s
 void Context::onGrpcCreateInitialMetadata(uint32_t /* token */,
                                           Http::RequestHeaderMap& initial_metadata) {
   if (grpc_initial_metadata_) {
+    if (grpc_initial_metadata_traced_) {
+      // The gRPC client has already injected the trace context of the call span. Headers set by
+      // Envoy take precedence over the ones supplied by the plugin, so that forwarding e.g.
+      // ``traceparent`` does not result in duplicated propagation headers.
+      std::vector<Http::LowerCaseString> existing_keys;
+      initial_metadata.iterate([&existing_keys](const Http::HeaderEntry& header) {
+        existing_keys.emplace_back(std::string(header.key().getStringView()));
+        return Http::HeaderMap::Iterate::Continue;
+      });
+      for (const auto& key : existing_keys) {
+        grpc_initial_metadata_->remove(key);
+      }
+    }
     Http::HeaderMapImpl::copyFrom(initial_metadata, *grpc_initial_metadata_);
     grpc_initial_metadata_.reset();
   }
+  grpc_initial_metadata_traced_ = false;
 }
 
 // StreamInfo

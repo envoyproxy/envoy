@@ -437,6 +437,9 @@ protected:
 
   // Only available (non-nullptr) during grpcCall and grpcStream.
   Http::RequestHeaderMapPtr grpc_initial_metadata_;
+  // True if the pending gRPC call or stream creates a span, in which case the gRPC client injects
+  // the trace context in the initial metadata before it is merged with ``grpc_initial_metadata_``.
+  bool grpc_initial_metadata_traced_{false};
 
   // Access log state.
   bool access_log_phase_ = false;
