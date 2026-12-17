@@ -1,6 +1,6 @@
-// Time in the kernel's reuseport_select_sock() per datagram, from fentry to fexit, by the program
-// attached to the reuseport group. bpf_ns is the eBPF program's run time from the kernel's stats,
-// it needs kernel.bpf_stats_enabled=1.
+// Time in the kernel's reuseport_select_sock() per datagram, from `fentry` to `fexit`, by the
+// program attached to the reuseport group. bpf_ns is the eBPF program's run time from the kernel's
+// stats, it needs kernel.bpf_stats_enabled=1.
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -45,7 +45,7 @@ enum class Selection {
   // The deterministic connection id generator's classic BPF program.
   Deterministic,
   ListenerGeneration,
-  // An sk_reuseport program that only returns SK_PASS, the cost of running any program.
+  // An SK_REUSEPORT_reuseport program that only returns SK_PASS, the cost of running any program.
   EmptyProgram,
 };
 
@@ -281,7 +281,7 @@ void reuseportSelectSock(benchmark::State& state, Selection selection, Packet pa
     status = timer.attach();
   }
   if (!status.ok()) {
-    // Loading bpf programs needs CAP_BPF, tracing also CAP_PERFMON.
+    // Loading bpf programs needs `CAP_BPF`, tracing also `CAP_PERFMON`.
     RELEASE_ASSERT(absl::IsPermissionDenied(status), status.ToString());
     state.SkipWithError(status.ToString().c_str());
     return;

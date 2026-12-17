@@ -1,5 +1,5 @@
-// Runs route.bpf.c on a loopback reuseport group, as sk_reuseport programs don't support
-// BPF_PROG_TEST_RUN, see https://docs.ebpf.io/linux/syscall/BPF_PROG_TEST_RUN/.
+// Runs route.bpf.c on a loopback reuseport group, as `SK_REUSEPORT` programs don't support
+// `BPF_PROG_TEST_RUN`, see https://docs.ebpf.io/linux/syscall/BPF_PROG_TEST_RUN/.
 
 #include <netinet/in.h>
 #include <poll.h>

@@ -46,7 +46,7 @@ private:
 };
 
 // <dir>/<base_id>/net:[<network namespace inode>]/<address>
-// Dots in the address are replaced by underscores because bpffs rejects names containing dots, see
+// Dots in the address are replaced by underscores because bpf fs rejects names containing dots, see
 // bpf_lookup() in the kernel's kernel/bpf/inode.c.
 std::filesystem::path makePinPath(const std::filesystem::path& dir, uint64_t base_id,
                                   uint64_t network_namespace_inode,
