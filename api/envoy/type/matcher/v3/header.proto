@@ -18,8 +18,8 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // Specifies the way to match an HTTP header that may have multiple values.
 // RFC 9110 section 5.2 https://www.rfc-editor.org/info/rfc9110/#section-5.2
 // defines how header values are delimited and their order.
-// Individual header lines with the same name and values delimited by a comma ``,`` are
-// combined into the header value list, in the order they were observed.
+// Individual header lines with the same name and values delimited by a comma ``,`` produce
+// entries in the header value list, in the order they were observed.
 message HttpHeaderMatcher {
   enum MatchBehavior {
     // Envoy's default behavior is FULL_SET_MATCH.
@@ -46,6 +46,8 @@ message HttpHeaderMatcher {
   }
 
   // List of matchers for header values.
+  // Header values are produced from individual header lines with the same name and
+  // values delimited by a comma ``,``.
   // The outcome of the match is determined by the ``match_behavior``
   // and the ``order_must_match`` options.
   repeated StringMatcher values = 1 [(validate.rules).repeated = {min_items: 1}];
