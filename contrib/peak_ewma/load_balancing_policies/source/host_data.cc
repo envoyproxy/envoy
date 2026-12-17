@@ -5,9 +5,19 @@ namespace Extensions {
 namespace LoadBalancingPolicies {
 namespace PeakEwma {
 
-PeakEwmaHostLbPolicyData::PeakEwmaHostLbPolicyData(size_t max_samples)
-    : max_samples_(max_samples), rtt_samples_(max_samples), timestamps_(max_samples) {
+PeakEwmaHostLbPolicyData::PeakEwmaHostLbPolicyData(size_t max_samples, TimeSource& time_source)
+    : max_samples_(max_samples), rtt_samples_(max_samples), timestamps_(max_samples),
+      time_source_(time_source) {
   // Vectors are initialized with max_samples atomic elements, each default-initialized to 0
+}
+
+void PeakEwmaHostLbPolicyData::onUpstreamRequestOutcome(
+    const Upstream::UpstreamRequestOutcome& outcome) {
+  const double rtt_ms = std::chrono::duration<double, std::milli>(outcome.latency).count();
+  const uint64_t timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    time_source_.monotonicTime().time_since_epoch())
+                                    .count();
+  recordRttSample(rtt_ms, timestamp_ns);
 }
 
 void PeakEwmaHostLbPolicyData::recordRttSample(double rtt_ms, uint64_t timestamp_ns) {

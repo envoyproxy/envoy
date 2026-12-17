@@ -57,15 +57,50 @@ private:
 };
 
 /**
+ * @return the size of the RTT sample ring buffer per host that the config asks for.
+ */
+size_t maxSamplesPerHost(const Config& config);
+
+/**
+ * Attaches PeakEwmaHostLbPolicyData to each of the hosts that lacks it.
+ */
+void addPeakEwmaLbPolicyDataToHosts(const Upstream::HostVector& hosts, size_t max_samples,
+                                    TimeSource& time_source);
+
+/**
+ * Thread-aware load balancer of a cluster's own Peak EWMA policy. It attaches
+ * PeakEwmaHostLbPolicyData to the cluster's hosts on the main thread, before the hosts reach the
+ * workers, and otherwise delegates to the wrapped load balancer.
+ */
+class PeakEwmaThreadAwareLoadBalancer : public Upstream::ThreadAwareLoadBalancer {
+public:
+  PeakEwmaThreadAwareLoadBalancer(Upstream::ThreadAwareLoadBalancerPtr wrapped,
+                                  const Upstream::PrioritySet& priority_set, size_t max_samples,
+                                  TimeSource& time_source)
+      : wrapped_(std::move(wrapped)), priority_set_(priority_set), max_samples_(max_samples),
+        time_source_(time_source) {}
+
+  // Upstream::ThreadAwareLoadBalancer
+  Upstream::LoadBalancerFactorySharedPtr factory() override { return wrapped_->factory(); }
+  absl::Status initialize() override;
+
+private:
+  const Upstream::ThreadAwareLoadBalancerPtr wrapped_;
+  const Upstream::PrioritySet& priority_set_;
+  const size_t max_samples_;
+  TimeSource& time_source_;
+  ::Envoy::Common::CallbackHandlePtr priority_update_cb_;
+};
+
+/**
  * Peak EWMA Load Balancer Implementation.
  *
- * Uses host-attached atomic ring buffers for RTT sample storage. Worker threads
- * record RTT samples directly into host objects. Main thread periodically processes
- * these samples to update EWMA values. Load balancing uses Power of Two Choices
- * algorithm with latency-aware cost function.
+ * Uses host-attached atomic ring buffers for RTT sample storage. The router records an RTT
+ * sample for every upstream request attempt into its host. Load balancing uses Power of Two
+ * Choices algorithm with latency-aware cost function.
  *
  * Architecture:
- * - HTTP filter records RTT samples in host-attached ring buffers (lock-free)
+ * - The router records RTT samples in host-attached ring buffers (lock-free)
  * - Aggregation happens lazily inline in chooseHost() when the interval elapses
  * - P2C selection uses current EWMA + active requests for cost calculation
  */
@@ -85,8 +120,6 @@ public:
 private:
   friend struct GlobalHostStats;
 
-  // Host management - attach atomic data structures to each host.
-  void addPeakEwmaLbPolicyDataToHosts(const Upstream::HostVector& hosts);
   PeakEwmaHostLbPolicyData* getPeakEwmaData(Upstream::HostConstSharedPtr host);
 
   // Inline aggregation - processes host-attached sample data.
@@ -121,12 +154,11 @@ private:
   absl::flat_hash_map<Upstream::HostConstSharedPtr, std::unique_ptr<GlobalHostStats>>
       all_host_stats_;
 
-  // Priority set callback for adding atomic data to new hosts.
+  // Priority set callback for removing the stats of removed hosts.
   ::Envoy::Common::CallbackHandlePtr priority_update_cb_;
 
   // EWMA calculation constants.
-  const int64_t tau_nanos_;  // Decay time in nanoseconds.
-  const size_t max_samples_; // Configurable ring buffer size per host.
+  const int64_t tau_nanos_; // Decay time in nanoseconds.
 };
 
 } // namespace PeakEwma

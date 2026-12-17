@@ -22,12 +22,11 @@ envoy_cc_library(
         "peak_ewma_lb.h",
     ],
     visibility = [
-        "//contrib/peak_ewma/filters/http/source:__pkg__",
-        "//contrib/peak_ewma/filters/http/test:__pkg__",
         "//contrib/peak_ewma/load_balancing_policies/test:__pkg__",
         "//test/extensions/load_balancing_policies/peak_ewma:__pkg__",
     ],
     deps = [
+        "//source/common/common:thread_lib",
         "//source/common/common:utility_lib",
         "//source/common/config:utility_lib",
         "//source/common/runtime:runtime_lib",
