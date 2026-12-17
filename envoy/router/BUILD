@@ -21,6 +21,7 @@ envoy_cc_library(
     hdrs = ["rds.h"],
     deps = [
         ":router_interface",
+        "//envoy/common:callback",
         "//envoy/http:filter_interface",
         "//envoy/rds:rds_interface",
         "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
@@ -52,6 +53,7 @@ envoy_cc_library(
     hdrs = ["route_config_update_receiver.h"],
     deps = [
         ":rds_interface",
+        "//envoy/common:callback",
         "//envoy/common:time_interface",
         "//envoy/event:dispatcher_interface",
         "//envoy/http:filter_interface",

@@ -48,9 +48,10 @@ public:
   SystemTime lastUpdated() const override;
   absl::Status onConfigUpdate() override { return absl::OkStatus(); }
   ConfigConstSharedPtr configCast() const override;
-  void requestVirtualHostsUpdate(
-      const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-      std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) override;
+  Common::CallbackHandlePtr
+  requestVirtualHostsUpdate(const std::string& for_domain,
+                            Event::Dispatcher& thread_local_dispatcher,
+                            Http::RouteConfigUpdatedCallback route_config_updated_cb) override;
 
 private:
   // An internal struct that keeps the logic and objects required for VHDS

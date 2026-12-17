@@ -85,13 +85,13 @@ ConfigConstSharedPtr RdsRouteConfigProviderImpl::configCast() const {
   return std::static_pointer_cast<const Config>(RdsRouteConfigProviderImpl::config());
 }
 
-// Schedules a VHDS request on the main thread and queues up the callback to use when the VHDS
-// response has been propagated to the worker thread that was the request origin.
-void RdsRouteConfigProviderImpl::requestVirtualHostsUpdate(
-    const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-    std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) {
-  config_update_info_->requestVirtualHostsUpdate(for_domain, thread_local_dispatcher,
-                                                 route_config_updated_cb);
+// Queues up the callback on the worker thread that is the request origin, to be used when the VHDS
+// response has been propagated to it; the main thread is asked for the discovery.
+Common::CallbackHandlePtr RdsRouteConfigProviderImpl::requestVirtualHostsUpdate(
+    const std::string& for_domain, Event::Dispatcher&,
+    Http::RouteConfigUpdatedCallback route_config_updated_cb) {
+  return config_update_info_->requestVirtualHostsUpdate(for_domain,
+                                                        std::move(route_config_updated_cb));
 }
 RouteConfigProviderSharedPtr RdsFactoryImpl::createRdsRouteConfigProvider(
     const envoy::extensions::filters::network::http_connection_manager::v3::Rds& rds,

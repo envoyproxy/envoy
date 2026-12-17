@@ -29,6 +29,19 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "on_demand_waiters_lib",
+    hdrs = ["on_demand_waiters.h"],
+    deps = [
+        "//envoy/common:callback",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/thread_local:thread_local_interface",
+        "//source/common/common:assert_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_library(
     name = "config_provider_lib",
     srcs = ["config_provider_impl.cc"],
     hdrs = ["config_provider_impl.h"],

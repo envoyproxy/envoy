@@ -257,6 +257,23 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "on_demand_waiters_test",
+    srcs = ["on_demand_waiters_test.cc"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
+    deps = [
+        "//source/common/config:on_demand_waiters_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/thread_local:thread_local_mocks",
+    ],
+)
+
+envoy_cc_test(
     name = "datasource_test",
     srcs = ["datasource_test.cc"],
     rbe_pool = {

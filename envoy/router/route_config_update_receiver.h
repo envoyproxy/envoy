@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 
+#include "envoy/common/callback.h"
 #include "envoy/common/pure.h"
 #include "envoy/common/time.h"
 #include "envoy/config/route/v3/route.pb.h"
@@ -55,14 +56,16 @@ public:
 
   /**
    * Callback used to request an update to the route configuration from the management server.
+   * Must be called on a worker thread.
    * @param for_domain supplies the domain name that virtual hosts must match on
-   * @param thread_local_dispatcher thread-local dispatcher
-   * @param route_config_updated_cb callback to be called when the configuration update has been
-   * propagated to worker threads
+   * @param route_config_updated_cb callback to be called, on the calling thread, when the
+   * configuration update has been propagated to the worker threads
+   * @return a handle that cancels the request when destroyed; the callback is then not called. The
+   * request does not cancel the discovery itself.
    */
-  virtual void requestVirtualHostsUpdate(
-      const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-      std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) PURE;
+  virtual Common::CallbackHandlePtr
+  requestVirtualHostsUpdate(const std::string& for_domain,
+                            Http::RouteConfigUpdatedCallback route_config_updated_cb) PURE;
 
   /**
    * Notifies queued VHDS callbacks that the route configuration has been published.

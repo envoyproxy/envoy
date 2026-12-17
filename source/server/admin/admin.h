@@ -308,8 +308,10 @@ private:
     SystemTime lastUpdated() const override { return time_source_.systemTime(); }
     absl::Status onConfigUpdate() override { return absl::OkStatus(); }
     Router::ConfigConstSharedPtr configCast() const override { return config_; }
-    void requestVirtualHostsUpdate(const std::string&, Event::Dispatcher&,
-                                   std::weak_ptr<Http::RouteConfigUpdatedCallback>) override {}
+    Common::CallbackHandlePtr requestVirtualHostsUpdate(const std::string&, Event::Dispatcher&,
+                                                        Http::RouteConfigUpdatedCallback) override {
+      return nullptr;
+    }
 
     Router::ConfigConstSharedPtr config_;
     std::optional<ConfigInfo> config_info_;

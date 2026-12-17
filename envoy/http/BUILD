@@ -136,6 +136,7 @@ envoy_cc_library(
         ":filter_factory_interface",
         ":header_map_interface",
         "//envoy/access_log:access_log_interface",
+        "//envoy/common:callback",
         "//envoy/common:scope_tracker_interface",
         "//envoy/event:dispatcher_interface",
         "//envoy/grpc:status",
