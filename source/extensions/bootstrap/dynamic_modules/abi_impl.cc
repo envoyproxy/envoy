@@ -44,15 +44,14 @@ absl::string_view serializeMetricName(const Envoy::Stats::Metric& metric,
   return absl::string_view(buffer.data(), required);
 }
 
-// A module may iterate on any thread. Off the main thread, hands `snapshot` to the main thread to
-// destroy: it may hold the last references to stats whose scopes were removed during the
-// iteration, and stats are released on the main thread.
+// A module may iterate on any thread. Off the main thread, `snapshot` may hold the last references
+// to stats whose scopes were removed during the iteration, so `stat_releaser_` releases them on the
+// main thread.
 template <class StatSharedPtr>
 void releaseSnapshotOnMainThread(const DynamicModuleBootstrapExtension& extension,
                                  std::vector<StatSharedPtr>&& snapshot) {
   if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
-    extension.getExtensionConfig().main_thread_dispatcher_.post(
-        [snapshot = std::move(snapshot)]() mutable { snapshot.clear(); });
+    extension.getExtensionConfig().stat_releaser_->release(std::move(snapshot));
   }
 }
 

@@ -1045,9 +1045,10 @@ TEST_F(BootstrapAbiImplTest, IterateGauges) {
   EXPECT_EQ(data.count, 2);
 }
 
-// A module may iterate on any thread. Off the main thread, each snapshot is handed to the main
-// thread to destroy, since it may hold the last references to stats whose scopes were removed
-// during the iteration, and stats are released on the main thread.
+// A module may iterate on any thread. Off the main thread, the references that each snapshot holds
+// are released on the main thread, since they may be the last ones to stats whose scopes were
+// removed during the iteration. Until the main thread runs, the extension holds one reference per
+// stat, however many iterations have run, and posts a single release.
 TEST_F(BootstrapAbiImplTest, IterateOffMainThreadReleasesSnapshotsOnMainThread) {
   Stats::Counter& counter = context_.store_.counterFromString("counter.one");
   Stats::Gauge& gauge =
@@ -1066,7 +1067,7 @@ TEST_F(BootstrapAbiImplTest, IterateOffMainThreadReleasesSnapshotsOnMainThread) 
   const uint32_t counter_refs = counter.use_count();
   const uint32_t gauge_refs = gauge.use_count();
   std::vector<Event::PostCb> releases;
-  EXPECT_CALL(dispatcher_, post(_)).Times(2).WillRepeatedly([&](Event::PostCb cb) {
+  EXPECT_CALL(dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
     releases.push_back(std::move(cb));
   });
   auto count = [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
@@ -1077,21 +1078,22 @@ TEST_F(BootstrapAbiImplTest, IterateOffMainThreadReleasesSnapshotsOnMainThread) 
   int counters_seen = 0;
   int gauges_seen = 0;
   std::thread thread([&]() {
-    envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
-        static_cast<void*>(extension.get()), count, &counters_seen);
-    envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
-        static_cast<void*>(extension.get()), count, &gauges_seen);
+    for (int i = 0; i < 2; ++i) {
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+          static_cast<void*>(extension.get()), count, &counters_seen);
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+          static_cast<void*>(extension.get()), count, &gauges_seen);
+    }
   });
   thread.join();
-  EXPECT_EQ(1, counters_seen);
-  EXPECT_EQ(1, gauges_seen);
+  EXPECT_EQ(2, counters_seen);
+  EXPECT_EQ(2, gauges_seen);
 
-  // The posted callbacks own the snapshots until the main thread runs them.
+  // A single posted release holds one reference per stat until the main thread runs it.
+  ASSERT_EQ(1, releases.size());
   EXPECT_EQ(counter_refs + 1, counter.use_count());
   EXPECT_EQ(gauge_refs + 1, gauge.use_count());
-  for (Event::PostCb& release : releases) {
-    release();
-  }
+  releases[0]();
   EXPECT_EQ(counter_refs, counter.use_count());
   EXPECT_EQ(gauge_refs, gauge.use_count());
 }
