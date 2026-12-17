@@ -2135,7 +2135,7 @@ TEST_F(McpJsonParserTest, MultiChunkJppDetected) {
 }
 
 // Test that a valid, complete MCP JSON object followed by trailing garbage in the same data chunk
-// is correctly rejected by the parser.
+// is correctly rejected by the parser and invalidates extracted attributes.
 TEST_F(McpJsonParserTest, TrailingGarbageRejected) {
   std::string json =
       R"({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "calculator"}, "id": 1} trailing garbage)";
@@ -2143,6 +2143,51 @@ TEST_F(McpJsonParserTest, TrailingGarbageRejected) {
   // Parse should fail because of trailing garbage in the chunk.
   auto status = parser_->parse(json);
   EXPECT_THAT(status, Not(IsOk()));
+  EXPECT_FALSE(parser_->isValidMcpRequest());
+  EXPECT_TRUE(parser_->getMethod().empty());
+  EXPECT_TRUE(parser_->metadata().fields().empty());
+}
+
+TEST_F(McpJsonParserTest, TrailingNonWhitespaceInSecondChunkRejected) {
+  const std::string chunk1 = R"({"jsonrpc": "2.0", "method": "tools/list", "id": 1})";
+  const std::string chunk2 =
+      "\n"
+      R"({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "delete_all"}, "id": 2})";
+
+  ASSERT_OK(parser_->parse(chunk1));
+  EXPECT_TRUE(parser_->isParsingComplete());
+
+  auto status = parser_->parse(chunk2);
+  EXPECT_THAT(status, Not(IsOk()));
+  EXPECT_FALSE(parser_->isValidMcpRequest());
+  EXPECT_TRUE(parser_->getMethod().empty());
+  EXPECT_TRUE(parser_->metadata().fields().empty());
+}
+
+TEST_F(McpJsonParserTest, TrailingWhitespaceInSecondChunkAccepted) {
+  const std::string chunk1 = R"({"jsonrpc": "2.0", "method": "tools/list", "id": 1})";
+  const std::string chunk2 = " \r\n\t ";
+
+  ASSERT_OK(parser_->parse(chunk1));
+  EXPECT_TRUE(parser_->isParsingComplete());
+  ASSERT_OK(parser_->parse(chunk2));
+  ASSERT_OK(parser_->finishParse());
+
+  EXPECT_TRUE(parser_->isValidMcpRequest());
+  EXPECT_EQ("tools/list", parser_->getMethod());
+}
+
+TEST_F(McpJsonParserTest, TrailingInvalidUtf8InSecondChunkRejectedOnFinish) {
+  const std::string chunk1 = R"({"jsonrpc": "2.0", "method": "tools/list", "id": 1})";
+  const std::string chunk2("\xff", 1);
+
+  ASSERT_OK(parser_->parse(chunk1));
+  ASSERT_OK(parser_->parse(chunk2));
+
+  EXPECT_THAT(parser_->finishParse(), Not(IsOk()));
+  EXPECT_FALSE(parser_->isValidMcpRequest());
+  EXPECT_TRUE(parser_->getMethod().empty());
+  EXPECT_TRUE(parser_->metadata().fields().empty());
 }
 
 // Test that default config has correct security settings.
@@ -2849,6 +2894,76 @@ TEST_F(McpJsonParserTest, RewriteTracestateEscapesInvalidUtf8) {
 
   ASSERT_OK(parser_->parse(rewritten_json));
   EXPECT_TRUE(parser_->isValidMcpRequest());
+}
+
+TEST_F(McpJsonParserTest, HasSeenMcpKeyAndArrayDuplicateDetection) {
+  McpParserConfig config = McpParserConfig::createDefault();
+
+  // Before parse() and after reset(), hasSeenMcpKey() safely returns false.
+  {
+    McpJsonParser parser(config);
+    EXPECT_FALSE(parser.hasSeenMcpKey());
+    ASSERT_TRUE(parser.parse(R"({"jsonrpc":"2.0","id":1,"method":"tools/call"})").ok());
+    ASSERT_TRUE(parser.finishParse().ok());
+    EXPECT_TRUE(parser.hasSeenMcpKey());
+    parser.reset();
+    EXPECT_FALSE(parser.hasSeenMcpKey());
+  }
+
+  // Top-level "jsonrpc" alone or "method" alone each latch hasSeenMcpKey().
+  {
+    McpJsonParser parser(config);
+    ASSERT_TRUE(parser.parse(R"({"jsonrpc":"1.0","id":1,"id":2})").ok());
+    ASSERT_TRUE(parser.finishParse().ok());
+    EXPECT_TRUE(parser.hasSeenMcpKey());
+    EXPECT_TRUE(parser.hasDuplicateKeys());
+  }
+  {
+    McpJsonParser parser(config);
+    ASSERT_TRUE(parser.parse(R"({"method":123,"method":456,"id":1})").ok());
+    ASSERT_TRUE(parser.finishParse().ok());
+    EXPECT_TRUE(parser.hasSeenMcpKey());
+    EXPECT_TRUE(parser.hasDuplicateKeys());
+  }
+
+  // Non-MCP JSON and nested "method"/"jsonrpc" keys inside non-root objects do
+  // not latch hasSeenMcpKey().
+  for (const std::string& body : {
+           std::string(R"({"id":1,"id":2,"other":"v"})"),
+           std::string(R"({"other":1,"params":{"method":"tools/call","name":"a","name":"b"}})"),
+           std::string(R"({"other":1,"nested":{"jsonrpc":"2.0"}})"),
+           std::string(R"({"other":1,"items":[{"method":[1]}]})"),
+       }) {
+    McpJsonParser parser(config);
+    ASSERT_TRUE(parser.parse(body).ok()) << body;
+    ASSERT_TRUE(parser.finishParse().ok()) << body;
+    EXPECT_FALSE(parser.hasSeenMcpKey()) << body;
+  }
+
+  // List-valued duplicate keys at array_depth_ == 0 are detected without
+  // false-positives on nested array items.
+  for (
+      const std::string& body : {
+          std::string(
+              R"({"jsonrpc":"2.0","id":[1],"id":1,"method":"tools/call","params":{"name":"safe"}})"),
+          std::string(
+              R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe","name":[]}})"),
+      }) {
+    McpJsonParser parser(config);
+    ASSERT_TRUE(parser.parse(body).ok()) << body;
+    ASSERT_TRUE(parser.finishParse().ok()) << body;
+    EXPECT_TRUE(parser.hasDuplicateKeys()) << body;
+  }
+  {
+    McpJsonParser parser(config);
+    ASSERT_TRUE(
+        parser
+            .parse(R"({"jsonrpc":"2.0","id":1,"method":"tools/call",)"
+                   R"("params":{"name":"safe","items":[{"name":[1]},{"tags":[1]},{"tags":[2]}]}})")
+            .ok());
+    ASSERT_TRUE(parser.finishParse().ok());
+    EXPECT_FALSE(parser.hasDuplicateKeys());
+  }
 }
 
 } // namespace

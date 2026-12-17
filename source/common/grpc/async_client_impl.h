@@ -138,6 +138,7 @@ protected:
   Http::AsyncClient::StreamOptions options_;
   bool http_reset_{};
   bool waiting_to_delete_on_remote_close_{};
+  bool span_finished_{};
   Http::AsyncClient::Stream* stream_{};
   Decoder decoder_;
   // This is a member to avoid reallocation on every onData().

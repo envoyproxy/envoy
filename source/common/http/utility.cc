@@ -1195,6 +1195,27 @@ const std::string Utility::resetReasonToString(const Http::StreamResetReason res
   return "";
 }
 
+bool Utility::isConnectionResetReason(const Http::StreamResetReason reset_reason) {
+  return reset_reason == Http::StreamResetReason::LocalConnectionFailure ||
+         reset_reason == Http::StreamResetReason::RemoteConnectionFailure ||
+         reset_reason == Http::StreamResetReason::ConnectionTermination;
+}
+
+absl::string_view Utility::connectionResetDetails(const Network::Connection& connection,
+                                                  const Http::StreamResetReason reset_reason) {
+  // Only propagate for internal listener connections. Other connections (e.g. TLS) may or may not
+  // record a failure reason for the same close depending on whether the peer reset the TCP
+  // connection, which would make reset details nondeterministic.
+  const auto& remote_address = connection.connectionInfoProvider().remoteAddress();
+  if (isConnectionResetReason(reset_reason) && remote_address != nullptr &&
+      remote_address->type() == Network::Address::Type::EnvoyInternal &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.internal_listener_propagate_close_details")) {
+    return connection.transportFailureReason();
+  }
+  return {};
+}
+
 void Utility::transformUpgradeRequestFromH1toH2(RequestHeaderMap& headers) {
   ASSERT(Utility::isUpgrade(headers));
 

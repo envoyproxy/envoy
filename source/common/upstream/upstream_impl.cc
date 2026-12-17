@@ -56,6 +56,7 @@
 #include "source/common/network/resolver_impl.h"
 #include "source/common/network/socket_option_factory.h"
 #include "source/common/network/socket_option_impl.h"
+#include "source/common/network/transport_socket_options_impl.h"
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/protobuf/utility.h"
@@ -866,6 +867,23 @@ Host::CreateConnectionData HostImplBase::createConnection(
   std::optional<Network::Address::InstanceConstSharedPtr> proxy_address =
       maybeGetProxyRedirectAddress(transport_socket_options, host, socket_factory);
 
+  Network::TransportSocketOptionsConstSharedPtr connection_transport_socket_options =
+      transport_socket_options;
+  if (proxy_address.has_value() &&
+      (!transport_socket_options || !transport_socket_options->http11ProxyInfo()) &&
+      socket_factory.defaultHttp11ProxyInfo().has_value() &&
+      *proxy_address.value() == *socket_factory.defaultHttp11ProxyInfo()->proxy_address) {
+    const std::string hostname =
+        host->hostname().empty()
+            ? host->address()->asString()
+            : absl::StrCat(host->hostname(), ":", host->address()->ip()->port());
+    connection_transport_socket_options =
+        std::make_shared<Network::Http11ProxyDecoratingTransportSocketOptions>(
+            Network::TransportSocketOptions::Http11ProxyInfo(
+                hostname, socket_factory.defaultHttp11ProxyInfo()->proxy_address),
+            transport_socket_options);
+  }
+
   Network::ClientConnectionPtr connection;
   // If the transport socket options or endpoint/locality metadata indicate the connection should
   // be redirected to a proxy, create the TCP connection to the proxy's address not the host's
@@ -877,8 +895,8 @@ Host::CreateConnectionData HostImplBase::createConnection(
               proxy_address.value()->asString());
     connection = dispatcher.createClientConnection(
         proxy_address.value(), upstream_local_address.address_,
-        socket_factory.createTransportSocket(transport_socket_options, host),
-        upstream_local_address.socket_options_, transport_socket_options);
+        socket_factory.createTransportSocket(connection_transport_socket_options, host),
+        upstream_local_address.socket_options_, connection_transport_socket_options);
   } else if (sorted_address_list != nullptr && sorted_address_list->size() > 1) {
     ENVOY_LOG(debug, "Upstream using happy eyeballs config.");
     connection = std::make_unique<Network::HappyEyeballsConnectionImpl>(
@@ -913,7 +931,7 @@ Host::CreateConnectionData HostImplBase::createConnection(
     upstream_info->setUpstreamHost(host);
   }
   cluster.createNetworkFilterChain(*connection);
-  return {std::move(connection), std::move(host)};
+  return {std::move(connection), std::move(host), std::move(connection_transport_socket_options)};
 }
 
 void HostImplBase::weight(uint32_t new_weight) { weight_ = std::max(1U, new_weight); }
@@ -1527,11 +1545,18 @@ ClusterInfoImpl::ClusterInfoImpl(
             return runtime_val;
           }())),
       type_(config.type()),
-      drain_connections_on_host_removal_(config.ignore_health_on_host_removal()),
+      drain_connections_on_host_removal_(config.ignore_health_on_host_removal() ||
+                                         config.eds_cluster_config().graceful_host_removal()),
+      graceful_host_removal_(config.eds_cluster_config().graceful_host_removal()),
       connection_pool_per_downstream_connection_(
           config.connection_pool_per_downstream_connection()),
+      // With graceful host removal, when active health checking is configured, newly added hosts
+      // are excluded until their first active health check completes, so that hosts awaiting their
+      // first active health check do not count towards the panic threshold, priority and locality
+      // availability while the removed hosts they replace are retained.
       warm_hosts_(!config.health_checks().empty() &&
-                  common_lb_config_->ignore_new_hosts_until_first_hc()),
+                  (common_lb_config_->ignore_new_hosts_until_first_hc() ||
+                   config.eds_cluster_config().graceful_host_removal())),
       wait_for_warm_on_init_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, wait_for_warm_on_init, true)),
       set_local_interface_name_on_upstream_connections_(
           config.upstream_connection_options().set_local_interface_name_on_upstream_connections()),
@@ -1546,6 +1571,12 @@ ClusterInfoImpl::ClusterInfoImpl(
     return;
   }
 #endif
+
+  if (graceful_host_removal_ && common_lb_config_->close_connections_on_host_set_change()) {
+    creation_status = absl::InvalidArgumentError(
+        "graceful_host_removal cannot be combined with close_connections_on_host_set_change");
+    return;
+  }
 
   // Both LoadStatsReporter interface implementations and per_endpoint_stats need to `latch()` the
   // counters, so if both are
@@ -1994,22 +2025,7 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
         if (!hosts_added.empty() || !hosts_removed.empty()) {
           info_->endpointStats().membership_change_.inc();
         }
-
-        uint32_t healthy_hosts = 0;
-        uint32_t degraded_hosts = 0;
-        uint32_t excluded_hosts = 0;
-        uint32_t hosts = 0;
-        for (const auto& host_set : prioritySet().hostSetsPerPriority()) {
-          const HostCounts counts = host_set->hostCounts();
-          hosts += counts.hosts;
-          healthy_hosts += counts.healthy;
-          degraded_hosts += counts.degraded;
-          excluded_hosts += counts.excluded;
-        }
-        info_->endpointStats().membership_total_.set(hosts);
-        info_->endpointStats().membership_healthy_.set(healthy_hosts);
-        info_->endpointStats().membership_degraded_.set(degraded_hosts);
-        info_->endpointStats().membership_excluded_.set(excluded_hosts);
+        updateMembershipStats();
       });
   // Drop overload configuration parsing.
   SET_AND_RETURN_IF_NOT_OK(parseDropOverloadConfig(cluster.load_assignment()), creation_status);
@@ -2149,9 +2165,33 @@ void ClusterImplBase::finishInitialization() {
     reloadHealthyHosts(nullptr);
   }
 
+  // The membership gauges are shared with any earlier cluster of the same name and are only
+  // written when the host set changes. A replacement cluster whose host set never changed while
+  // warming (for example, still empty after a failed first DNS lookup) would otherwise keep
+  // reporting the old cluster's values. Write them now, right before this cluster goes active.
+  updateMembershipStats();
+
   if (snapped_callback != nullptr) {
     THROW_IF_NOT_OK(snapped_callback());
   }
+}
+
+void ClusterImplBase::updateMembershipStats() {
+  uint32_t healthy_hosts = 0;
+  uint32_t degraded_hosts = 0;
+  uint32_t excluded_hosts = 0;
+  uint32_t hosts = 0;
+  for (const auto& host_set : prioritySet().hostSetsPerPriority()) {
+    const HostCounts counts = host_set->hostCounts();
+    hosts += counts.hosts;
+    healthy_hosts += counts.healthy;
+    degraded_hosts += counts.degraded;
+    excluded_hosts += counts.excluded;
+  }
+  info_->endpointStats().membership_total_.set(hosts);
+  info_->endpointStats().membership_healthy_.set(healthy_hosts);
+  info_->endpointStats().membership_degraded_.set(degraded_hosts);
+  info_->endpointStats().membership_excluded_.set(excluded_hosts);
 }
 
 absl::Status ClusterImplBase::parseDropOverloadConfig(

@@ -25,6 +25,7 @@
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
 
+#include "absl/container/inlined_vector.h"
 #include "absl/synchronization/mutex.h"
 #include "openssl/ssl.h"
 #include "openssl/x509v3.h"
@@ -41,6 +42,9 @@ namespace Envoy {
 namespace Ssl {
 
 const int EC_CURVE_INVALID_NID = -1;
+
+// EVP_PKEY_* key types.
+using PkeyTypeVector = absl::InlinedVector<int, 4>;
 
 struct TlsContext {
   // Each certificate specified for the context has its own SSL_CTX. `SSL_CTXs`
@@ -63,6 +67,11 @@ struct TlsContext {
   // We initialize the curve name variable to EC_CURVE_INVALID_NID which is used as a sentinel value
   // for "not an ECDSA context".
   CurveNID ec_group_curve_name_ = EC_CURVE_INVALID_NID;
+  // The EVP_PKEY_* type of the certificate's public key.
+  int pkey_type_ = EVP_PKEY_NONE;
+  // The size of the certificate's public key in bits, as returned by EVP_PKEY_bits(): the modulus
+  // size for RSA and the curve size for ECDSA.
+  int pkey_bits_ = 0;
   bool is_must_staple_{};
   // The ssl.certificate.<cert_name>.selected counter of a server certificate, incremented each time
   // the certificate is selected for a connection. Null for client certificates. It belongs to the
@@ -81,7 +90,9 @@ struct TlsContext {
 #endif
 
   std::string getCertChainFileName() const { return cert_chain_file_path_; };
-  bool isCipherEnabled(uint16_t cipher_id, uint16_t client_version) const;
+  // Returns the cipher suite `cipher_id` if it is enabled and can be used by a client with the
+  // maximum version `client_version`, or else nullptr.
+  const SSL_CIPHER* getEnabledCipher(uint16_t cipher_id, uint16_t client_version) const;
   Envoy::Ssl::PrivateKeyMethodProviderSharedPtr getPrivateKeyMethodProvider() {
     return private_key_method_provider_;
   }

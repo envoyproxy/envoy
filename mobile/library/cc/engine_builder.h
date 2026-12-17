@@ -62,6 +62,11 @@ public:
   EngineBuilder& setStreamIdleTimeoutSeconds(int stream_idle_timeout_seconds);
   EngineBuilder& setPerTryIdleTimeoutSeconds(int per_try_idle_timeout_seconds);
   EngineBuilder& setRequestTimeoutMilliseconds(int request_timeout_ms);
+  // Sets the maximum number of request body bytes buffered per request for retries and internal
+  // redirects. A request with a larger body is not retried, and fails with a 507 if it exceeds
+  // the limit while a retry is pending. A limit above the stream buffer limit also raises the
+  // buffer limit for every request. Defaults to 4096.
+  EngineBuilder& setRequestBodyBufferLimitBytes(uint32_t request_body_buffer_limit_bytes);
   EngineBuilder& enableGzipDecompression(bool gzip_decompression_on);
   EngineBuilder& enableBrotliDecompression(bool brotli_decompression_on);
   EngineBuilder& enableSocketTagging(bool socket_tagging_on);
@@ -222,6 +227,7 @@ private:
   int stream_idle_timeout_seconds_ = 15;
   int per_try_idle_timeout_seconds_ = 15;
   int request_timeout_ms_ = 0;
+  uint32_t request_body_buffer_limit_bytes_ = 4096;
   bool gzip_decompression_filter_ = true;
   bool brotli_decompression_filter_ = false;
   bool socket_tagging_filter_ = false;

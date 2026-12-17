@@ -601,9 +601,16 @@ BaseIntegrationTest::waitForAccessLogEntries(const std::string& filename,
   std::string contents;
   std::vector<std::string> entries;
   const int num_iterations = TIMEOUT_FACTOR * 1000;
+  // not every access logger adds a newline, so we
+  // make sure not to break those
+  bool discarded_once = false;
   for (int i = 0; i < num_iterations; ++i) {
     contents = TestEnvironment::readFileToStringForTest(filename);
     entries = absl::StrSplit(contents, '\n', absl::SkipEmpty());
+    if (!discarded_once && !entries.empty() && contents.back() != '\n') {
+      discarded_once = true;
+      entries.pop_back();
+    }
     if (min_entries.has_value() && entries.size() >= min_entries.value()) {
       return entries;
     }

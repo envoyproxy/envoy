@@ -166,9 +166,10 @@ public:
   LogLevelSetter log_level_setter_{spdlog::level::trace};
 
   // A test wanting a different filter-level config calls this again first. A
-  // zero threshold leaves the field unset, so the default applies.
+  // zero inline string threshold leaves the field unset, so the default applies.
   void createFilter(bool parse_unconfigured_routes = false,
-                    uint32_t inline_string_threshold_bytes = 0) {
+                    uint32_t inline_string_threshold_bytes = 0,
+                    std::optional<uint32_t> max_in_memory_bytes = std::nullopt) {
     if (filter_ != nullptr) {
       filter_->onDestroy();
     }
@@ -179,6 +180,10 @@ public:
           ->mutable_limits()
           ->mutable_inline_string_threshold_bytes()
           ->set_value(inline_string_threshold_bytes);
+    }
+    if (max_in_memory_bytes.has_value()) {
+      proto.mutable_request_handling()->mutable_limits()->mutable_max_in_memory_bytes()->set_value(
+          *max_in_memory_bytes);
     }
     filter_ = std::make_unique<AiProtocolManagerFilter>(std::make_shared<const FilterConfig>(
         proto, *stats_store_.rootScope(), AiFilterFactories{}, factory_));
@@ -1464,6 +1469,8 @@ private:
 // Receives the request and passes it on without editing it.
 class PassThroughAiFilter : public AiFilter {
 public:
+  bool handlesResponse() const override { return false; }
+
   Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
                                        AiRequestPropagator propagate_request,
                                        LocalReplier) override {
@@ -2415,14 +2422,141 @@ TEST_F(AiProtocolManagerFilterTest, BestEffortSkipsMissingContentType) {
             Http::FilterHeadersStatus::Continue);
 }
 
-// The gate belongs to best effort alone; a declared endpoint is managed whatever
-// the content type says.
-TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointIgnoresGate) {
-  setRouteConfig();
-  Http::TestRequestHeaderMapImpl headers{
-      {":method", "POST"}, {":path", "/chat/completions"}, {"content-type", "text/plain"}};
-  EXPECT_EQ(filter_->decodeHeaders(headers, /*end_stream=*/false),
-            Http::FilterHeadersStatus::StopIteration);
+// Even on a declared endpoint naming a wire API, non-JSON payloads (such as
+// multipart/form-data uploads, form-encoded, or binary bodies) and full-duplex
+// or tunnel streams (gRPC, Connect streaming, upgrades, CONNECT) are never held
+// and do not populate request-API filter state.
+TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointSkipsNonJsonAndFullDuplexRequests) {
+  for (const Http::TestRequestHeaderMapImpl& headers :
+       {Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/v1/files"},
+                                       {"content-type", "multipart/form-data; boundary=----abc"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/login"},
+                                       {"content-type", "application/x-www-form-urlencoded"}},
+        Http::TestRequestHeaderMapImpl{
+            {":method", "POST"}, {":path", "/chat/completions"}, {"content-type", "text/plain"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/upload"},
+                                       {"content-type", "application/octet-stream"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"}, {":path", "/upload"}},
+        Http::TestRequestHeaderMapImpl{
+            {":method", "POST"}, {":path", "/pkg.Svc/Call"}, {"content-type", "application/grpc"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "application/grpc+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "Application/gRPC+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "application/grpc-web+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "application/connect+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "Application/Connect+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                       {":path", "/ws"},
+                                       {"content-type", "application/json"},
+                                       {"connection", "keep-alive, Upgrade"},
+                                       {"upgrade", "websocket"}},
+        Http::TestRequestHeaderMapImpl{
+            {":method", "CONNECT"}, {":path", "/"}, {"content-type", "application/json"}}}) {
+    createFilter(/*parse_unconfigured_routes=*/true);
+    setRouteConfig();
+    request_headers_ = headers;
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue)
+        << request_headers_.getPathValue();
+    EXPECT_EQ(RequestLlmProtocol::fromFilterState(*callbacks_.stream_info_.filterState()),
+              LLMProtocol::Unspecified)
+        << request_headers_.getPathValue();
+
+    Http::TestResponseHeaderMapImpl resp_headers{
+        {":status", "200"}, {"content-type", "application/json"}, {"content-length", "2"}};
+    EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(resp_headers.getContentLengthValue(), "2");
+  }
+}
+
+// An unnamed per-route `request {}` (LLM_PROTOCOL_UNSPECIFIED) with no API in
+// filter state has no wire contract to enforce: non-JSON HTTP POSTs (such as
+// form-encoded or binary bodies) pass through untouched, and malformed JSON
+// fails open rather than returning 400.
+TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteSkipsNonJsonAndFailsOpen) {
+  PerRouteProto unnamed;
+  unnamed.mutable_request();
+
+  for (const Http::TestRequestHeaderMapImpl& headers :
+       {Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/api/4.0/login"},
+                                       {"content-type", "application/x-www-form-urlencoded"}},
+        Http::TestRequestHeaderMapImpl{
+            {":method", "POST"}, {":path", "/upload"}, {"content-type", "text/plain"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/upload"},
+                                       {"content-type", "application/octet-stream"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"}, {":path", "/upload"}}}) {
+    createFilter(/*parse_unconfigured_routes=*/true);
+    setRouteConfig(unnamed);
+    request_headers_ = headers;
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue)
+        << request_headers_.getPathValue();
+  }
+
+  // With JSON Content-Type, an unnamed route parses best-effort and forwards malformed payloads.
+  createFilter(/*parse_unconfigured_routes=*/false);
+  setRouteConfig(unnamed);
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl bad_json(R"({"model" "gpt-4"})");
+  EXPECT_EQ(filter_->decodeData(bad_json, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(local_reply_calls_, 0);
+  EXPECT_EQ(injected_.toString(), R"({"model" "gpt-4"})");
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(counterValue("request_passthrough"), 1);
+  EXPECT_EQ(counterValue("request_parse_error"), 0);
+}
+
+// On an unnamed `request {}` route, filter state naming a wire API upgrades JSON requests to
+// strict parsing while still skipping non-JSON payloads.
+TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteWithFilterStateApiIsStrictOnJson) {
+  PerRouteProto unnamed;
+  unnamed.mutable_request();
+
+  // Non-JSON payload passes through even when filter state names an API.
+  createFilter(/*parse_unconfigured_routes=*/false);
+  setRouteConfig(unnamed);
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::LlmProtocolRequest,
+      std::make_shared<RequestLlmProtocol>(LLMProtocol::OpenAiChatCompletions),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+  Http::TestRequestHeaderMapImpl form_headers{
+      {":method", "POST"}, {":path", "/login"}, {"content-type", "text/plain"}};
+  EXPECT_EQ(filter_->decodeHeaders(form_headers, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+
+  // JSON payload is parsed strictly: malformed JSON is rejected with 400.
+  createFilter(/*parse_unconfigured_routes=*/false);
+  setRouteConfig(unnamed);
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::LlmProtocolRequest,
+      std::make_shared<RequestLlmProtocol>(LLMProtocol::OpenAiChatCompletions),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl bad_json(R"({"model":)");
+  EXPECT_EQ(filter_->decodeData(bad_json, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(local_reply_calls_, 1);
+  EXPECT_EQ(local_reply_code_, Http::Code::BadRequest);
+  EXPECT_EQ(counterValue("request_parse_error"), 1);
 }
 
 // A declared endpoint is strict regardless of the filter-level
@@ -2574,6 +2708,34 @@ TEST_F(AiProtocolManagerFilterTest, ResponseToUndetectedRequestPassesThrough) {
   EXPECT_EQ(encode_local_reply_calls_, 0);
 }
 
+// An unnamed `request {}` route acts as best-effort: when a JSON request parses cleanly but no AI
+// filter detects an API, the response passes through untouched even if a response-handling AI
+// filter is installed.
+TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteUndetectedResponsePassesThrough) {
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<SseTaggingAiFilter>("tagged");
+  }});
+  PerRouteProto unnamed;
+  unnamed.mutable_request();
+  setRouteConfig(unnamed);
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"hello":"world"})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{
+      {":status", "200"}, {"content-type", "application/json"}, {"content-length", "8"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(resp_headers.getContentLengthValue(), "8");
+
+  Buffer::OwnedImpl resp_body("not json");
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(resp_body.toString(), "not json");
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+}
+
 // Names the request's API, as schema validation does on detecting it.
 class ApiNamingAiFilter : public AiFilter {
 public:
@@ -2596,6 +2758,40 @@ TEST_F(AiProtocolManagerFilterTest, ResponseToDetectedRequestRunsAiFilters) {
                                return std::make_shared<SseTaggingAiFilter>("tagged");
                              }});
   // A stream has one StreamInfo; the mocks carry one each.
+  ON_CALL(encoder_callbacks_, streamInfo())
+      .WillByDefault(testing::ReturnRef(callbacks_.stream_info_));
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"claude"})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+  EXPECT_EQ(RequestLlmProtocol::fromFilterState(*callbacks_.stream_info_.filterState()),
+            LLMProtocol::AnthropicMessages);
+
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"},
+                                               {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  Buffer::OwnedImpl sse_chunk("data: {\"a\":1}\n\n");
+  EXPECT_EQ(filter_->encodeData(sse_chunk, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+  EXPECT_EQ(encoded_injected_.toString(), "data: {\"a\":1,\"tagged\":true}\n\n");
+}
+
+// On an unnamed `request {}` route, once an AI filter detects the request's API, response-capable
+// AI filters engage on the response just as on an unconfigured route with detection.
+TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteDetectedResponseRunsAiFilters) {
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+                               return std::make_shared<ApiNamingAiFilter>();
+                             },
+                             [](const AiFilterContext&) -> AiFilterSharedPtr {
+                               return std::make_shared<SseTaggingAiFilter>("tagged");
+                             }});
+  PerRouteProto unnamed;
+  unnamed.mutable_request();
+  setRouteConfig(unnamed);
   ON_CALL(encoder_callbacks_, streamInfo())
       .WillByDefault(testing::ReturnRef(callbacks_.stream_info_));
   EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
@@ -2806,18 +3002,18 @@ TEST_F(AiProtocolManagerFilterTest, UnaryJsonResponseEngagesOnStructuredSuffixAn
   drain();
   ASSERT_TRUE(injected_end_stream_);
 
-  // Framed RPC responses (`application/grpc+json`, `application/connect+json`) carry a 5-byte
-  // binary envelope and must pass through without starting the unary JSON pipeline.
-  Http::TestResponseHeaderMapImpl grpc_json_headers{
-      {":status", "200"}, {"content-type", "application/grpc+json"}, {"content-length", "50"}};
-  EXPECT_EQ(filter_->encodeHeaders(grpc_json_headers, false), Http::FilterHeadersStatus::Continue);
-  EXPECT_EQ(grpc_json_headers.getContentLengthValue(), "50");
-
-  Http::TestResponseHeaderMapImpl connect_json_headers{
-      {":status", "200"}, {"content-type", "application/connect+json"}, {"content-length", "50"}};
-  EXPECT_EQ(filter_->encodeHeaders(connect_json_headers, false),
-            Http::FilterHeadersStatus::Continue);
-  EXPECT_EQ(connect_json_headers.getContentLengthValue(), "50");
+  // Framed RPC responses (`application/grpc+json`, `application/grpc-web+json`,
+  // `application/connect+json`, case-insensitively) carry a 5-byte binary envelope and must pass
+  // through without starting the unary JSON pipeline.
+  for (const absl::string_view framed_ct :
+       {"application/grpc+json", "Application/gRPC+json", "application/grpc-web+json",
+        "application/connect+json", "Application/Connect+json"}) {
+    Http::TestResponseHeaderMapImpl framed_headers{
+        {":status", "200"}, {"content-type", std::string(framed_ct)}, {"content-length", "50"}};
+    EXPECT_EQ(filter_->encodeHeaders(framed_headers, false), Http::FilterHeadersStatus::Continue)
+        << framed_ct;
+    EXPECT_EQ(framed_headers.getContentLengthValue(), "50") << framed_ct;
+  }
 
   // A structured `+json` response suffix engages unary JSON filtering.
   Http::TestResponseHeaderMapImpl vendor_json_headers{
@@ -2882,6 +3078,413 @@ TEST_F(AiProtocolManagerFilterTest,
   EXPECT_EQ(
       encoded_injected_.toString(),
       R"({"model":"gpt-4","usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12},"tagged":true})");
+}
+
+// When max_in_memory_bytes is unset, the stream's decoderBufferLimit() remains the spill
+// threshold: payloads up to that limit stay in memory without touching the external buffer.
+TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesUnsetUsesDecoderBufferLimit) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(1024));
+
+  createFilter(/*parse_unconfigured_routes=*/true);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  const std::string at_limit(1024, 'a');
+  Buffer::OwnedImpl body_at_limit(at_limit);
+  EXPECT_EQ(filter_->decodeData(body_at_limit, true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_TRUE(recording->writes_.empty());
+  ASSERT_NE(replay_cb_, nullptr);
+  ASSERT_TRUE(replay_cb_->enabled());
+  replay_cb_->invokeCallback();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), at_limit);
+
+  // One byte over decoderBufferLimit() spills to the external buffer.
+  injected_.drain(injected_.length());
+  injected_end_stream_ = false;
+  createFilter(/*parse_unconfigured_routes=*/true);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  const std::string over_limit(1025, 'b');
+  Buffer::OwnedImpl body_over_limit(over_limit);
+  EXPECT_EQ(filter_->decodeData(body_over_limit, true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 1025);
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), over_limit);
+}
+
+// When max_in_memory_bytes is below decoderBufferLimit(), payloads spill once they exceed
+// max_in_memory_bytes and ingest back-pressure triggers at twice max_in_memory_bytes.
+TEST_F(AiProtocolManagerFilterTest,
+       MaxInMemoryBytesSpillsBelowDecoderBufferLimitAndCapsBridgeWatermark) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(1024));
+
+  int pause_calls = 0;
+  int resume_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+  ON_CALL(callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).WillByDefault([&]() {
+    ++resume_calls;
+  });
+
+  // A payload up to max_in_memory_bytes (64) stays in memory with zero external-buffer writes.
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  const std::string small(64, 'a');
+  Buffer::OwnedImpl small_body(small);
+  EXPECT_EQ(filter_->decodeData(small_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_TRUE(recording->writes_.empty());
+  ASSERT_NE(replay_cb_, nullptr);
+  ASSERT_TRUE(replay_cb_->enabled());
+  replay_cb_->invokeCallback();
+  EXPECT_EQ(injected_.toString(), small);
+  EXPECT_EQ(pause_calls, 0);
+
+  // A streaming payload over 64 spills, and crossing 2 * 64 = 128 unacked bytes trips ingest
+  // back-pressure well before decoderBufferLimit() (1024).
+  injected_.drain(injected_.length());
+  injected_end_stream_ = false;
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(64, 'x'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  // 128 bytes total: spills (> 64) and reaches high_watermark_ (128), not yet paused.
+  Buffer::OwnedImpl chunk2(std::string(64, 'y'));
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  // 129 bytes total: exceeds 2 * 64 = 128, tripping back-pressure and flushing the write.
+  Buffer::OwnedImpl chunk3("z");
+  EXPECT_EQ(filter_->decodeData(chunk3, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  EXPECT_EQ(resume_calls, 0);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 129);
+  EXPECT_FALSE(recording->writes_[0].end_stream);
+
+  // Completing the write releases all 129 unacked bytes (<= low_watermark_ 64) and resumes reads.
+  drain();
+  EXPECT_EQ(resume_calls, 1);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(64, 'x') + std::string(64, 'y') + "z");
+}
+
+// When 2 * max_in_memory_bytes exceeds decoderBufferLimit(), the ingest watermark stays capped at
+// decoderBufferLimit().
+TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesCapsDoubleWatermarkAtDecoderBufferLimit) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(1024));
+
+  int pause_calls = 0;
+  int resume_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+  ON_CALL(callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).WillByDefault([&]() {
+    ++resume_calls;
+  });
+
+  // Spill threshold = 768, bridge high watermark = min(2 * 768, 1024) = 1024.
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/768);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(768, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  // Spills at 1024 bytes (> 768), at high_watermark_ (1024), not yet paused.
+  Buffer::OwnedImpl chunk2(std::string(256, 'b'));
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  // Crossing 1024 bytes trips back-pressure at decoderBufferLimit(), not 1536.
+  Buffer::OwnedImpl chunk3("c");
+  EXPECT_EQ(filter_->decodeData(chunk3, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 1025);
+
+  drain();
+  EXPECT_EQ(resume_calls, 1);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(768, 'a') + std::string(256, 'b') + "c");
+}
+
+// When max_in_memory_bytes exceeds decoderBufferLimit(), both the spill threshold and ingest
+// watermark are capped at decoderBufferLimit().
+TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesExceedingDecoderBufferLimitIsCapped) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(256));
+
+  int pause_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/1024);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(256, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+  EXPECT_TRUE(recording->writes_.empty());
+
+  // 257 bytes crosses the capped 256-byte limit: spills and pauses immediately.
+  Buffer::OwnedImpl chunk2("b");
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 257);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(256, 'a') + "b");
+}
+
+// Setting max_in_memory_bytes to 0 offloads from the first byte while keeping ingest
+// back-pressure active at decoderBufferLimit() instead of disabling flow control.
+TEST_F(AiProtocolManagerFilterTest,
+       MaxInMemoryBytesZeroOffloadsImmediatelyAndPreservesIngestBackpressure) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(128));
+
+  int pause_calls = 0;
+  int resume_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+  ON_CALL(callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).WillByDefault([&]() {
+    ++resume_calls;
+  });
+
+  // Even a 10-byte payload (well below decoderBufferLimit() = 128) offloads immediately.
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/0);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl tiny("0123456789");
+  EXPECT_EQ(filter_->decodeData(tiny, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 10);
+  EXPECT_EQ(injected_.toString(), "0123456789");
+
+  // Streaming past decoderBufferLimit() (128) still pauses the source.
+  recording->writes_.clear();
+  injected_.drain(injected_.length());
+  injected_end_stream_ = false;
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/0);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(128, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  Buffer::OwnedImpl chunk2("b");
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 129);
+
+  drain();
+  EXPECT_EQ(resume_calls, 1);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(128, 'a') + "b");
+}
+
+// When the stream has no buffer limit (decoderBufferLimit() == 0), a configured
+// max_in_memory_bytes still sets both the spill threshold and the 2x ingest watermark.
+TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesAppliesWhenDecoderBufferLimitIsZero) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(0));
+
+  int pause_calls = 0;
+  int resume_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+  ON_CALL(callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).WillByDefault([&]() {
+    ++resume_calls;
+  });
+
+  // Up to 64 bytes stays in memory even though decoderBufferLimit() is 0.
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  const std::string small(64, 'a');
+  Buffer::OwnedImpl small_body(small);
+  EXPECT_EQ(filter_->decodeData(small_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_TRUE(recording->writes_.empty());
+  ASSERT_NE(replay_cb_, nullptr);
+  ASSERT_TRUE(replay_cb_->enabled());
+  replay_cb_->invokeCallback();
+  EXPECT_EQ(injected_.toString(), small);
+
+  // Over 64 bytes spills and trips ingest back-pressure above 2 * 64 = 128 bytes.
+  injected_.drain(injected_.length());
+  injected_end_stream_ = false;
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(128, 'x'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  Buffer::OwnedImpl chunk2("y");
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 129);
+
+  drain();
+  EXPECT_EQ(resume_calls, 1);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(128, 'x') + "y");
+}
+
+// When no AI filter in the chain handles responses (e.g. request_info / schema_validation only),
+// responses pass through untouched: Content-Length is preserved and non-JSON/malformed bodies
+// do not trigger a 502 Bad Gateway.
+TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersDoNotInterceptResponse) {
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<PassThroughAiFilter>();
+  }});
+  setRouteConfig();
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{
+      {":status", "200"}, {"content-type", "application/json"}, {"content-length", "8"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(resp_headers.getContentLengthValue(), "8");
+
+  Buffer::OwnedImpl resp_body("not json");
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(resp_body.toString(), "not json");
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+}
+
+// Request-only AI filters also leave SSE responses untouched.
+TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersDoNotInterceptSseResponse) {
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<PassThroughAiFilter>();
+  }});
+  setRouteConfig();
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{
+      {":status", "200"}, {"content-type", "text/event-stream"}, {"content-length", "14"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(resp_headers.getContentLengthValue(), "14");
+
+  Buffer::OwnedImpl resp_body("data: raw\n\n");
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(resp_body.toString(), "data: raw\n\n");
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+}
+
+// A request-only AI filter chain combined with `response_handling.token_usage` on the same HTTP
+// filter skips response filtering (preserving Content-Length and never mutating the body) while
+// still extracting and publishing `envoy.ai.token_usage` metadata.
+TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersPreserveTokenUsageExtraction) {
+  if (filter_ != nullptr) {
+    filter_->onDestroy();
+  }
+  envoy::extensions::filters::http::ai_protocol_manager::v3::AiProtocolManager proto;
+  proto.mutable_request_handling();
+  proto.mutable_response_handling()->mutable_token_usage();
+  filter_ = std::make_unique<AiProtocolManagerFilter>(std::make_shared<const FilterConfig>(
+      proto, *stats_store_.rootScope(),
+      AiFilterFactories{[](const AiFilterContext&) -> AiFilterSharedPtr {
+        return std::make_shared<PassThroughAiFilter>();
+      }},
+      factory_));
+  filter_->setDecoderFilterCallbacks(callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  setRouteConfig();
+  ON_CALL(encoder_callbacks_, streamInfo())
+      .WillByDefault(testing::ReturnRef(callbacks_.stream_info_));
+  std::string published_ns;
+  Protobuf::Any published_any;
+  ON_CALL(callbacks_.stream_info_, setDynamicTypedMetadata(_, _))
+      .WillByDefault(testing::Invoke([&](const std::string& ns, const Protobuf::Any& value) {
+        published_ns = ns;
+        published_any = value;
+      }));
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  const std::string usage_json =
+      R"({"id":"chatcmpl-1","model":"gpt-4o","usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})";
+  Http::TestResponseHeaderMapImpl resp_headers{
+      {":status", "200"},
+      {"content-type", "application/json"},
+      {"content-length", std::to_string(usage_json.size())}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(resp_headers.getContentLengthValue(), std::to_string(usage_json.size()));
+
+  Buffer::OwnedImpl resp_body(usage_json);
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(resp_body.toString(), usage_json);
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+  EXPECT_EQ(counterValue("token_usage_found"), 1);
+
+  EXPECT_EQ(published_ns, "envoy.ai.token_usage");
+  envoy::data::ai::v3::TokenUsage published;
+  ASSERT_TRUE(published_any.UnpackTo(&published));
+  EXPECT_EQ(published.input_tokens().value(), 10);
+  EXPECT_EQ(published.output_tokens().value(), 5);
+  EXPECT_EQ(published.total_tokens().value(), 15);
 }
 
 } // namespace
