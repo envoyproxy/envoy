@@ -16,12 +16,15 @@
 #include "source/extensions/dynamic_modules/scheduler.h"
 #include "source/extensions/filters/network/dynamic_modules/filter_config.h"
 
+#include "absl/container/flat_hash_set.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace DynamicModules {
 namespace NetworkFilters {
 
 class DynamicModuleNetworkFilter;
+class DynamicModuleNetworkFilterTimer;
 using DynamicModuleNetworkFilterSharedPtr = std::shared_ptr<DynamicModuleNetworkFilter>;
 using DynamicModuleNetworkFilterWeakPtr = std::weak_ptr<DynamicModuleNetworkFilter>;
 
@@ -113,6 +116,23 @@ public:
 
   // Depth of nested event hooks. The scratch is cleared when the outermost hook returns.
   uint32_t hook_depth_ = 0;
+
+  /**
+   * Creates a disarmed timer on the connection's worker dispatcher. The timer is owned by the
+   * module, which deletes it through envoy_dynamic_module_callback_network_filter_timer_delete.
+   * @return nullptr if the filter is destroyed or its read filter callbacks are not set yet.
+   */
+  DynamicModuleNetworkFilterTimer* createTimer();
+
+  /**
+   * Forgets a timer that the module deleted. Must be called on the worker thread.
+   */
+  void removeTimer(DynamicModuleNetworkFilterTimer* timer) { timers_.erase(timer); }
+
+  /**
+   * Runs from a timer that fired. Calls the module's timer fired event.
+   */
+  void onTimerFired(DynamicModuleNetworkFilterTimer& timer);
 
   // Test-only setter for callbacks.
   void setCallbacksForTest(Network::ReadFilterCallbacks* read_callbacks) {
@@ -304,6 +324,10 @@ private:
 
   Event::TimerPtr access_log_flush_timer_;
 
+  // The live timers that the module created. They are disarmed and detached when the filter is
+  // destroyed, since the module may delete them after the filter is gone. Worker-thread only.
+  absl::flat_hash_set<DynamicModuleNetworkFilterTimer*> timers_;
+
   // Delivers the write buffer drained event. Created when the module enables the event and reset
   // when the connection closes. Scheduling it again before it runs has no further effect, so the
   // writes before one delivery share it.
@@ -362,6 +386,40 @@ private:
   // A deque keeps element addresses stable as options are appended, so a byte value view handed to
   // a module stays valid until the filter is destroyed as the ABI promises.
   std::deque<StoredSocketOption> socket_options_;
+};
+
+/**
+ * Wraps an Envoy timer created by a module through
+ * envoy_dynamic_module_callback_network_filter_timer_new and deleted through
+ * envoy_dynamic_module_callback_network_filter_timer_delete.
+ *
+ * The timer, its fired callback and its deletion are all confined to the connection's worker
+ * thread, so no synchronization is needed. The filter detaches the timer when the filter is
+ * destroyed, so a timer that the module deletes later never touches the filter.
+ */
+class DynamicModuleNetworkFilterTimer {
+public:
+  explicit DynamicModuleNetworkFilterTimer(DynamicModuleNetworkFilter* filter) : filter_(filter) {}
+  ~DynamicModuleNetworkFilterTimer() {
+    if (filter_ != nullptr) {
+      filter_->removeTimer(this);
+    }
+  }
+
+  // Separated from construction so the timer callback can capture a stable pointer to this object.
+  void setTimer(Event::TimerPtr timer) { timer_ = std::move(timer); }
+  Event::Timer& timer() { return *timer_; }
+  DynamicModuleNetworkFilter* filter() const { return filter_; }
+
+  // Disarms the timer and stops it from reaching the filter. Called when the filter is destroyed.
+  void detach() {
+    filter_ = nullptr;
+    timer_->disableTimer();
+  }
+
+private:
+  DynamicModuleNetworkFilter* filter_;
+  Event::TimerPtr timer_;
 };
 
 /**

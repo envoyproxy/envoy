@@ -7,6 +7,7 @@
 #include "envoy/registry/registry.h"
 #include "envoy/router/string_accessor.h"
 
+#include "source/common/common/thread.h"
 #include "source/common/common/utility.h"
 #include "source/common/http/message_impl.h"
 #include "source/common/network/socket_option_impl.h"
@@ -40,6 +41,7 @@ using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFil
 using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterConfig;
 using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterConfigScheduler;
 using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterScheduler;
+using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterTimer;
 namespace Buffer = Envoy::Buffer;
 namespace Http = Envoy::Http;
 namespace Network = Envoy::Network;
@@ -1677,6 +1679,43 @@ void envoy_dynamic_module_callback_network_filter_scheduler_commit(
     uint64_t event_id) {
   auto* scheduler = static_cast<DynamicModuleNetworkFilterScheduler*>(scheduler_module_ptr);
   scheduler->commit(event_id);
+}
+
+envoy_dynamic_module_type_network_filter_timer_module_ptr
+envoy_dynamic_module_callback_network_filter_timer_new(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  return static_cast<void*>(filter->createTimer());
+}
+
+void envoy_dynamic_module_callback_network_filter_timer_enable(
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr,
+    uint64_t delay_milliseconds) {
+  static_cast<DynamicModuleNetworkFilterTimer*>(timer_ptr)->timer().enableTimer(
+      std::chrono::milliseconds(delay_milliseconds));
+}
+
+void envoy_dynamic_module_callback_network_filter_timer_disable(
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr) {
+  static_cast<DynamicModuleNetworkFilterTimer*>(timer_ptr)->timer().disableTimer();
+}
+
+bool envoy_dynamic_module_callback_network_filter_timer_enabled(
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr) {
+  return static_cast<DynamicModuleNetworkFilterTimer*>(timer_ptr)->timer().enabled();
+}
+
+void envoy_dynamic_module_callback_network_filter_timer_delete(
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr) {
+  // The underlying `Event::Timer` deregisters from the worker dispatcher in its destructor, which
+  // is only safe on that worker thread. Guard explicitly since the ASSERT-based thread check is
+  // compiled out under NDEBUG.
+  if (Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_network_filter_timer_delete must be called on a "
+                 "worker thread");
+    return;
+  }
+  delete static_cast<DynamicModuleNetworkFilterTimer*>(timer_ptr);
 }
 
 envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr

@@ -867,6 +867,111 @@ TEST_P(DynamicModuleNetworkFilterLanguageTest, DynamicMetadata) {
   EXPECT_EQ(std::string("\x01\x02", 2), typed_metadata.value());
 }
 
+namespace {
+struct TimerFiredCall {
+  void* filter_envoy_ptr;
+  const void* filter_module_ptr;
+  void* timer_ptr;
+};
+std::vector<TimerFiredCall> g_timer_fired_calls;
+
+void recordTimerFired(envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+                      envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr,
+                      envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr) {
+  g_timer_fired_calls.push_back({filter_envoy_ptr, filter_module_ptr, timer_ptr});
+}
+} // namespace
+
+TEST_F(DynamicModuleNetworkFilterTest, TimerFiresModuleHook) {
+  g_timer_fired_calls.clear();
+  filter_config_->on_network_filter_timer_fired_ = recordTimerFired;
+  auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+  filter->initializeReadFilterCallbacks(read_callbacks_);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter->onNewConnection());
+
+  auto* mock_timer = new NiceMock<Event::MockTimer>(&worker_thread_dispatcher_);
+  auto* timer = envoy_dynamic_module_callback_network_filter_timer_new(filter.get());
+  ASSERT_NE(nullptr, timer);
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_timer_enabled(timer));
+  EXPECT_CALL(*mock_timer, enableTimer(std::chrono::milliseconds(25), testing::_));
+  envoy_dynamic_module_callback_network_filter_timer_enable(timer, 25);
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_timer_enabled(timer));
+
+  mock_timer->invokeCallback();
+  ASSERT_EQ(1, g_timer_fired_calls.size());
+  EXPECT_EQ(filter.get(), g_timer_fired_calls[0].filter_envoy_ptr);
+  EXPECT_NE(nullptr, g_timer_fired_calls[0].filter_module_ptr);
+  EXPECT_EQ(timer, g_timer_fired_calls[0].timer_ptr);
+
+  // One-shot semantics: firing leaves the timer disarmed until the module re-arms it.
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_timer_enabled(timer));
+
+  EXPECT_CALL(*mock_timer, disableTimer());
+  envoy_dynamic_module_callback_network_filter_timer_disable(timer);
+
+  // The test thread is treated as the main thread, so release the wrapper directly.
+  delete static_cast<DynamicModuleNetworkFilterTimer*>(timer);
+}
+
+TEST_F(DynamicModuleNetworkFilterTest, TimerFiredWithoutModuleHookIsNoOp) {
+  g_timer_fired_calls.clear();
+  filter_config_->on_network_filter_timer_fired_ = nullptr;
+  auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+  filter->initializeReadFilterCallbacks(read_callbacks_);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter->onNewConnection());
+
+  auto* mock_timer = new NiceMock<Event::MockTimer>(&worker_thread_dispatcher_);
+  auto* timer = envoy_dynamic_module_callback_network_filter_timer_new(filter.get());
+  ASSERT_NE(nullptr, timer);
+  mock_timer->enabled_ = true;
+  mock_timer->invokeCallback();
+  EXPECT_TRUE(g_timer_fired_calls.empty());
+  delete static_cast<DynamicModuleNetworkFilterTimer*>(timer);
+}
+
+TEST_F(DynamicModuleNetworkFilterTest, TimerNewReturnsNullBeforeCallbacksAreSet) {
+  auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_network_filter_timer_new(filter.get()));
+}
+
+// A module may delete a timer after the filter is gone. The filter disarms and detaches it on
+// destruction so that neither the deletion nor a late fire touches the freed filter.
+TEST_F(DynamicModuleNetworkFilterTest, TimerOutlivingFilterIsDisarmedAndDetached) {
+  g_timer_fired_calls.clear();
+  filter_config_->on_network_filter_timer_fired_ = recordTimerFired;
+  auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+  filter->initializeReadFilterCallbacks(read_callbacks_);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter->onNewConnection());
+
+  auto* mock_timer = new NiceMock<Event::MockTimer>(&worker_thread_dispatcher_);
+  auto* timer = envoy_dynamic_module_callback_network_filter_timer_new(filter.get());
+  ASSERT_NE(nullptr, timer);
+  envoy_dynamic_module_callback_network_filter_timer_enable(timer, 25);
+
+  EXPECT_CALL(*mock_timer, disableTimer());
+  filter.reset();
+
+  // A fire that was already queued is dropped.
+  mock_timer->enabled_ = true;
+  mock_timer->invokeCallback();
+  EXPECT_TRUE(g_timer_fired_calls.empty());
+  delete static_cast<DynamicModuleNetworkFilterTimer*>(timer);
+}
+
+// Deleting a timer off a worker thread (here, the test thread) trips an Envoy bug and skips the
+// deletion, since the underlying timer may only be destroyed on its worker dispatcher thread.
+TEST_F(DynamicModuleNetworkFilterTest, TimerDeleteOffWorkerThreadIsEnvoyBug) {
+  auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+  filter->initializeReadFilterCallbacks(read_callbacks_);
+  new NiceMock<Event::MockTimer>(&worker_thread_dispatcher_);
+  auto* timer = envoy_dynamic_module_callback_network_filter_timer_new(filter.get());
+  ASSERT_NE(nullptr, timer);
+  EXPECT_ENVOY_BUG(envoy_dynamic_module_callback_network_filter_timer_delete(timer),
+                   "must be called on a worker thread");
+  delete static_cast<DynamicModuleNetworkFilterTimer*>(timer);
+}
+
 // Each SDK exports the optional drained hook from the modules it builds, so the loader finds it in
 // this test module. A wrong symbol name in the loader or an SDK would leave the pointer null.
 TEST_P(DynamicModuleNetworkFilterLanguageTest, LoaderFindsTheSdkWriteBufferDrainedHook) {
