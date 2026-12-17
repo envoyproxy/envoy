@@ -232,6 +232,10 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
   // been initialized, routeConfig() return a shared_ptr to NullConfigImpl. The name of
   // NullConfigImpl is an empty string.
   if (route_provider_ != nullptr && !routeConfig()->name().empty()) {
+    // Nothing is queued, so the handle has nothing to withdraw.
+    if (registration != nullptr) {
+      registration->done_ = true;
+    }
     worker.post(
         [callback = std::move(callback)] { callback(Http::RouteConfigUpdateResult(true)); });
     return;
@@ -703,6 +707,7 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
                                                 registration = std::move(registration), timeout]() {
     // If the subscription has been destroyed, return immediately.
     if (!weak_subscription.lock()) {
+      registration->done_ = true;
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
       return;
     }
@@ -711,6 +716,7 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
     // Return to filter chain if we can't find the scope.
     // The scope may have been destroyed when callback reach the main thread.
     if (iter == scope_name_by_hash_.end()) {
+      registration->done_ = true;
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
       return;
     }
@@ -729,6 +735,7 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
                 "srds: scope '{}' has no RDS provider (inline config), "
                 "returning false to on-demand callback",
                 scope_name);
+      registration->done_ = true;
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
       return;
     }

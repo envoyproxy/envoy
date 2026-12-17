@@ -321,6 +321,7 @@ Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpda
       [this, maybe_still_alive = std::weak_ptr<bool>(still_alive_), for_domain,
        &thread_local_dispatcher, route_config_updated_cb, timeout, registration]() -> void {
         if (!maybe_still_alive.lock()) {
+          registration->done_ = true;
           return;
         }
         const std::string& route_config_name = !base_.warming_state_.route_config_name_.empty()
@@ -334,6 +335,8 @@ Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpda
           // reflects that answer, so the request can be answered locally. The delta subscription
           // to the alias is persistent: if the virtual host appears or changes later, the server
           // pushes an update on its own.
+          // Nothing is queued, so the handle has nothing to withdraw.
+          registration->done_ = true;
           notifyCallback(thread_local_dispatcher, route_config_updated_cb,
                          virtualHostExists(alias));
           return;

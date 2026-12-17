@@ -1824,6 +1824,35 @@ TEST_F(RdsVhdsOnDemandTest, DestroyingTheHandleWithdrawsTheRequest) {
   EXPECT_TRUE(results.empty());
 }
 
+// A request answered locally from the answered alias cache is never queued, so dropping its handle
+// does not post to the main thread.
+TEST_F(RdsVhdsOnDemandTest, HandleOfLocallyAnsweredRequestDoesNotPost) {
+  Envoy::Config::SubscriptionCallbacks* vhds_callbacks = setupWithVhds();
+  ASSERT_NE(nullptr, vhds_callbacks);
+  const auto initial_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
+          vhdsResources("vhost_initial", "initial.com"));
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(initial_resources.refvec_, {}, "1"));
+
+  // The server answers 'bar.com' to a first request.
+  handles_.push_back(rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_,
+                                                     callback_holder_, std::nullopt));
+  EXPECT_CALL(mock_callback_, Call(true));
+  const auto decoded_vhds_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
+          aliasedVhdsResources("vhost_bar", "bar.com"));
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_vhds_resources.refvec_, {}, "2"));
+  ::testing::Mock::VerifyAndClearExpectations(&mock_callback_);
+
+  // The next request is answered locally.
+  EXPECT_CALL(mock_callback_, Call(true));
+  auto handle = rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_,
+                                                callback_holder_, std::nullopt);
+  ASSERT_NE(nullptr, handle);
+  EXPECT_CALL(server_factory_context_.dispatcher_, post(_)).Times(0);
+  handle.reset();
+}
+
 // A request with no timeout does not time out with the others.
 TEST_F(RdsVhdsOnDemandTest, RequestWithoutTimeoutKeepsWaiting) {
   Envoy::Config::SubscriptionCallbacks* vhds_callbacks = setupWithVhds();
