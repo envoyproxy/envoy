@@ -53,12 +53,12 @@ absl::StatusOr<VhdsSubscriptionPtr> VhdsSubscription::createVhdsSubscription(
     }
   }
 
-  if (route_config.vhds().has_on_demand_config()) {
-    const absl::Status validation_status = Envoy::Config::Utility::validateInitialResources(
-        route_config.vhds().on_demand_config().initial_resources());
+  if (route_config.vhds().has_discovery_config()) {
+    const absl::Status validation_status = Envoy::Config::Utility::validateDefaultResources(
+        route_config.vhds().discovery_config().default_resources());
     if (!validation_status.ok()) {
       return absl::InvalidArgumentError(
-          absl::StrCat("vhds: invalid on_demand_config: ", validation_status.message()));
+          absl::StrCat("vhds: invalid discovery_config: ", validation_status.message()));
     }
   }
 
@@ -97,9 +97,9 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
     : receiver_(receiver), route_config_name_(route_config.name()),
       wait_for_warm_on_init_(
           PROTOBUF_GET_WRAPPED_OR_DEFAULT(route_config.vhds(), wait_for_warm_on_init, true)),
-      initial_resources_([&route_config]() {
+      default_resources_([&route_config]() {
         absl::flat_hash_set<std::string> resources;
-        const auto& configured = route_config.vhds().on_demand_config().initial_resources();
+        const auto& configured = route_config.vhds().discovery_config().default_resources();
         resources.reserve(configured.size());
         for (const auto& name : configured) {
           resources.emplace(domainNameToAlias(route_config.name(), name));
@@ -110,13 +110,13 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
       stats_({ALL_VHDS_STATS(POOL_COUNTER(*scope_))}),
       init_target_(fmt::format("VhdsConfigSubscription {}", route_config_name_),
                    [this]() {
-                     // Start with the configured initial resources (none by default); other
+                     // Start with the configured default resources (none if unset); other
                      // virtual hosts are fetched on demand. Accept every resource under this
                      // route configuration's namespace, so that on-demand virtual hosts -- whose
                      // resource names are "<route_config_name>/<vhost>" -- are routed back to
                      // this subscription's watch without being subscribed on the wire.
                      subscription_->accept({route_config_name_ + "/*"});
-                     subscription_->start(initial_resources_);
+                     subscription_->start(default_resources_);
                      if (!wait_for_warm_on_init_) {
                        init_target_.ready();
                      }

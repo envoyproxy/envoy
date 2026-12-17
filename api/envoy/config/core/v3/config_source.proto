@@ -323,10 +323,11 @@ message ExtensionConfigSource {
   repeated string type_urls = 4 [(validate.rules).repeated = {min_items: 1}];
 }
 
-// Configuration for on-demand xDS subscription behavior.
-message OnDemandConfig {
-  // Initial resources to subscribe to when starting the xDS Delta subscription. Each element takes
-  // one of the following forms:
+// Configuration for xDS resource discovery behavior.
+message DiscoveryConfig {
+  // Resources that the xDS Delta subscription subscribes to by default, in addition to any
+  // resources that are subscribed to later (for example, on demand). Each element takes one of the
+  // following forms:
   //
   // * An ordinary resource name. How the name maps to the wire resource name (for example,
   //   whether a parent prefix is prepended) is defined by the enclosing xDS configuration.
@@ -338,7 +339,7 @@ message OnDemandConfig {
   //
   // Must contain at least one element when this configuration is set explicitly, to avoid
   // falling back to legacy empty-list wildcard semantics. Elements must be unique.
-  repeated string initial_resources = 1 [(validate.rules).repeated = {
+  repeated string default_resources = 1 [(validate.rules).repeated = {
     min_items: 1
     unique: true
     items {string {min_len: 1}}

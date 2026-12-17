@@ -219,13 +219,13 @@ message Vhds {
   google.protobuf.BoolValue wait_for_warm_on_init = 2
       [(xds.annotations.v3.field_status).work_in_progress = true];
 
-  // Optional configuration for on-demand VHDS subscription behavior.
+  // Optional configuration for VHDS resource discovery behavior.
   //
-  // For VHDS, all entries in :ref:`initial_resources
-  // <envoy_v3_api_field_config.core.v3.OnDemandConfig.initial_resources>` are specified without
+  // For VHDS, all entries in :ref:`default_resources
+  // <envoy_v3_api_field_config.core.v3.DiscoveryConfig.default_resources>` are specified without
   // the ``<route_config_name>/`` prefix; the data plane prepends ``<route_config_name>/`` before
-  // sending them in the initial ``DeltaDiscoveryRequest.resource_names_subscribe`` field (for
-  // example, ``example.com`` is sent as ``<route_config_name>/example.com``).
-  core.v3.OnDemandConfig on_demand_config = 3
+  // subscribing to them via ``DeltaDiscoveryRequest.resource_names_subscribe`` (for example,
+  // ``example.com`` is subscribed to as ``<route_config_name>/example.com``).
+  core.v3.DiscoveryConfig discovery_config = 3
       [(xds.annotations.v3.field_status).work_in_progress = true];
 }

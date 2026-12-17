@@ -84,8 +84,8 @@ private:
   VhdsConfigUpdateReceiver& receiver_;
   const std::string route_config_name_;
   const bool wait_for_warm_on_init_;
-  // Resource names subscribed to on the wire when the subscription starts.
-  const absl::flat_hash_set<std::string> initial_resources_;
+  // Resource names subscribed to by default on the wire when the subscription starts.
+  const absl::flat_hash_set<std::string> default_resources_;
   Stats::ScopeSharedPtr scope_;
   VhdsStats stats_;
   Envoy::Config::SubscriptionPtr subscription_;

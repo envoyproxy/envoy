@@ -268,22 +268,22 @@ TEST_P(VhdsWaitForWarmOnInitFalseIntegrationTest,
   ASSERT_TRUE(codec_client_->waitForDisconnect());
 }
 
-class VhdsOnDemandInitialResourcesIntegrationTest : public VhdsIntegrationTest {
+class VhdsDefaultResourcesIntegrationTest : public VhdsIntegrationTest {
 public:
-  VhdsOnDemandInitialResourcesIntegrationTest() {
+  VhdsDefaultResourcesIntegrationTest() {
     initial_vhds_subscribe_names_ = {"my_route/vhost_1", "my_route/vhost_missing"};
   }
 
   const envoy::config::route::v3::RouteConfiguration rdsConfig() const override {
     envoy::config::route::v3::RouteConfiguration config = VhdsIntegrationTest::rdsConfig();
-    auto* on_demand_config = config.mutable_vhds()->mutable_on_demand_config();
-    on_demand_config->add_initial_resources("vhost_1");
-    on_demand_config->add_initial_resources("vhost_missing");
+    auto* discovery_config = config.mutable_vhds()->mutable_discovery_config();
+    discovery_config->add_default_resources("vhost_1");
+    discovery_config->add_default_resources("vhost_missing");
     return config;
   }
 
   // Answers the initial request: vhost_1 exists, vhost_missing doesn't.
-  void initializeAndAnswerInitialResources() {
+  void initializeAndAnswerDefaultResources() {
     config_helper_.prependFilter(R"EOF(
     name: envoy.filters.http.on_demand
     typed_config:
@@ -302,11 +302,11 @@ public:
   }
 };
 
-INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, VhdsOnDemandInitialResourcesIntegrationTest,
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, VhdsDefaultResourcesIntegrationTest,
                          VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
 
-TEST_P(VhdsOnDemandInitialResourcesIntegrationTest, InitialResourcesWarmListenerAndAreRoutable) {
-  initializeAndAnswerInitialResources();
+TEST_P(VhdsDefaultResourcesIntegrationTest, DefaultResourcesWarmListenerAndAreRoutable) {
+  initializeAndAnswerDefaultResources();
 
   // vhost.first came with the initial response, so no on-demand request is needed.
   testRouterHeaderOnlyRequestAndResponse(nullptr, 1, "/", "vhost.first");
@@ -314,15 +314,15 @@ TEST_P(VhdsOnDemandInitialResourcesIntegrationTest, InitialResourcesWarmListener
   ASSERT_TRUE(codec_client_->waitForDisconnect());
 }
 
-TEST_P(VhdsOnDemandInitialResourcesIntegrationTest, OnDemandDiscoveryWorksAfterInitialResources) {
-  initializeAndAnswerInitialResources();
+TEST_P(VhdsDefaultResourcesIntegrationTest, OnDemandDiscoveryWorksAfterDefaultResources) {
+  initializeAndAnswerDefaultResources();
 
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   IntegrationStreamDecoderPtr response =
       codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
           {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "sni.lyft.com"}});
 
-  // Only the new alias is subscribed; the initial resources aren't re-sent.
+  // Only the new alias is subscribed; the default resources aren't re-sent.
   EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
                                            {vhdsRequestResourceName("sni.lyft.com")}, {},
                                            vhds_stream_.get()));
