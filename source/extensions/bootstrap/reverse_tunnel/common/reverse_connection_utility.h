@@ -151,9 +151,8 @@ inline const Http::LowerCaseString& reverseTunnelWorkerIdHeader() {
   return kHeader;
 }
 
-// The initiator's per-connection identifier (Envoy's monotonic connection id) for the outbound
-// handshake connection. Combined with the worker id, distinguishes individual tunnels from the
-// same initiator instance.
+// The initiator's per-connection identifier (UUID) for the outbound handshake connection.
+// Combined with the worker id, distinguishes individual tunnels from the same initiator instance.
 inline const Http::LowerCaseString& reverseTunnelConnectionIdHeader() {
   static const Http::LowerCaseString kHeader{
       absl::StrCat(Http::Headers::get().prefix(), "-reverse-tunnel-connection-id")};

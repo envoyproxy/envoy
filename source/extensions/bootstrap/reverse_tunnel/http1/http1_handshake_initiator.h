@@ -71,7 +71,7 @@ public:
                           Http1InitiatorFramingConstSharedPtr framing);
 
   // InitiatorHandshake overrides
-  HandshakeOutcome start(std::optional<int64_t> initiation_time_ms) override;
+  void start(std::optional<int64_t> initiation_time_ms) override;
   void onData(Buffer::Instance& buffer) override;
   void cancel() override;
   Buffer::InstancePtr takeResidual() override;

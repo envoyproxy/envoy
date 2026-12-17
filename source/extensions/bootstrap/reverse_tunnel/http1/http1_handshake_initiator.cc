@@ -26,19 +26,21 @@ Http1HandshakeInitiator::Http1HandshakeInitiator(InitiatorHandshakeCallbacks& ca
                                                  Http1InitiatorFramingConstSharedPtr framing)
     : callbacks_(callbacks), framing_(std::move(framing)) {}
 
-HandshakeOutcome Http1HandshakeInitiator::start(std::optional<int64_t> initiation_time_ms) {
+void Http1HandshakeInitiator::start(std::optional<int64_t> initiation_time_ms) {
   createCodec();
   const Http::RequestHeaderMapPtr headers = buildRequestHeaders(initiation_time_ms);
 
   // Encode via HTTP/1 codec.
   Http::RequestEncoder& request_encoder = http1_client_codec_->newStream(*this);
   const Http::Status encode_status = request_encoder.encodeHeaders(*headers, true);
-  if (!encode_status.ok()) {
-    ENVOY_LOG(error, "RCConnectionWrapper: encodeHeaders failed: {}", encode_status.message());
-    return HandshakeOutcome::failure(HandshakeFailureReason::encodeError());
+  if (encode_status.ok()) {
+    return;
   }
 
-  return HandshakeOutcome::success();
+  ENVOY_LOG(error, "RCConnectionWrapper: encodeHeaders failed: {}", encode_status.message());
+  cancel();
+  callbacks_.onHandshakeDone(HandshakeOutcome::failure(HandshakeFailureReason::encodeError()),
+                             std::nullopt);
 }
 
 void Http1HandshakeInitiator::createCodec() {

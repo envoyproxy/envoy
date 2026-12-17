@@ -83,16 +83,13 @@ void RCConnectionWrapper::connect(const std::string& src_tenant_id,
   // Feed every read into the handshake until it completes or is cancelled.
   connection_->addReadFilter(read_filter_);
 
-  handshake_ = configurator->createHandshake(*this);
-  HandshakeOutcome start_outcome = handshake_->start(initiation_time_ms);
-  if (!start_outcome.accepted) {
-    return finishAttempt(start_outcome, true, std::nullopt);
-  }
-
   // Arm the handshake response deadline so a peer that completes TCP and TLS but never answers
   // cannot hold the attempt open forever.
   handshake_timer_ = connection_->dispatcher().createTimer([this]() { onHandshakeTimeout(); });
   handshake_timer_->enableTimer(parent_.handshakeTimeout());
+
+  handshake_ = configurator->createHandshake(*this);
+  handshake_->start(initiation_time_ms);
 }
 
 void RCConnectionWrapper::onHandshakeTimeout() {
@@ -207,16 +204,12 @@ void RCConnectionWrapper::finishAttempt(HandshakeOutcome outcome, bool closed,
   handshake_terminal_ = true;
   disarmHandshakeTimer();
 
-  if (closed && handshake_) {
-    handshake_->cancel();
-  }
-
   if (outcome.accepted) {
     getDownstreamExtension().incrementHandshakeStats(cluster_name_, true, "");
   } else {
-    ASSERT(outcome.failure_reason.has_value());
-    getDownstreamExtension().incrementHandshakeStats(cluster_name_, false,
-                                                     outcome.failure_reason->getNameForStats());
+    const std::string failure_reason =
+        outcome.failure_reason.has_value() ? outcome.failure_reason->getNameForStats() : "unknown";
+    getDownstreamExtension().incrementHandshakeStats(cluster_name_, false, failure_reason);
   }
 
   parent_.onConnectionDone(std::move(reverse_connection_id_), outcome, this, closed, retry_after);

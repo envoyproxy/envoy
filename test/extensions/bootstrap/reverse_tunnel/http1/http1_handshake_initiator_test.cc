@@ -117,7 +117,8 @@ protected:
 
   // Runs start() and returns the captured request bytes.
   const std::string& start(std::optional<int64_t> initiation_time_ms = std::nullopt) {
-    EXPECT_TRUE(handshake().start(initiation_time_ms).accepted);
+    handshake().start(initiation_time_ms);
+    EXPECT_TRUE(outcomes_.empty());
     return written_;
   }
 
@@ -281,12 +282,12 @@ TEST_F(Http1HandshakeInitiatorTest, EncodeFailureReportsTerminal) {
       });
   additional_headers_ = *headers;
 
-  const HandshakeOutcome outcome = handshake().start(std::nullopt);
-  EXPECT_FALSE(outcome.accepted);
-  EXPECT_TRUE(outcomes_.empty());
-  ASSERT_TRUE(outcome.failure_reason.has_value());
-  EXPECT_EQ(outcome.failure_reason->getNameForStats(), "encode_error");
-  EXPECT_EQ(outcome.message, "HTTP handshake encode failed");
+  handshake().start(std::nullopt);
+  ASSERT_EQ(outcomes_.size(), 1);
+  EXPECT_FALSE(outcomes_[0].accepted);
+  ASSERT_TRUE(outcomes_[0].failure_reason.has_value());
+  EXPECT_EQ(outcomes_[0].failure_reason->getNameForStats(), "encode_error");
+  EXPECT_EQ(outcomes_[0].message, "HTTP handshake encode failed");
 }
 #endif
 

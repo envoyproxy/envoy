@@ -61,9 +61,9 @@ public:
   const Network::ConnectionSocket& getSocket() const { return *owned_socket_; }
 
   /**
-   * Key the parent IOHandle uses to track this tunnel (the local address of the outbound TCP
-   * socket at handoff time). Passed to the parent on drain/close so it can drop the tunnel from
-   * tracking and dial a replacement.
+   * Key the parent IOHandle uses to track this tunnel (the per-connection reverse tunnel UUID).
+   * Passed to the parent on drain/close so it can drop the tunnel from tracking and dial a
+   * replacement.
    */
   const std::string& connectionKey() const { return connection_key_; }
 

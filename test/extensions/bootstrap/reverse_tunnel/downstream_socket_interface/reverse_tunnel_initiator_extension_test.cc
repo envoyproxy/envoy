@@ -91,7 +91,7 @@ public:
   std::string send(const InitiatorHandshakeConfigurator& configurator) {
     written_.clear();
     auto handshake = configurator.createHandshake(*this);
-    EXPECT_TRUE(handshake->start(std::nullopt).accepted);
+    handshake->start(std::nullopt);
     handshake->cancel();
     return written_;
   }

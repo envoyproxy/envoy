@@ -3,4 +3,5 @@ now generates a per-connection UUID as each tunnel's correlation key instead of 
 socket's local address, advertises that UUID in the ``x-envoy-reverse-tunnel-connection-id``
 handshake header (replacing the numeric Envoy connection ID), and propagates it into accepted
 ``rc://`` listener connections via ``IoHandle::mergeStateInto`` under the
-``envoy.reverse_tunnel.initiator_connection_id`` filter-state key.
+``envoy.reverse_tunnel.initiator_connection_id`` filter-state key. Premature connection closes
+before handshake completion now also increment the ``connection_close`` handshake failure counter.

@@ -124,10 +124,10 @@ protected:
 
   // Connection Management Helpers.
 
-  bool initiateOneReverseConnection(const std::string& cluster_name,
+  void initiateOneReverseConnection(const std::string& cluster_name,
                                     const std::string& host_address,
                                     Upstream::HostConstSharedPtr host) {
-    return io_handle_->initiateOneReverseConnection(cluster_name, host_address, host);
+    io_handle_->initiateOneReverseConnection(cluster_name, host_address, host);
   }
 
   // Data Access Helpers.
@@ -174,7 +174,7 @@ protected:
     EXPECT_CALL(*dial_cluster_, tcpConn_(_)).WillOnce(Return(conn_data));
     connection.release();
 
-    EXPECT_TRUE(initiateOneReverseConnection("test-cluster", "192.168.1.1", dial_host_));
+    initiateOneReverseConnection("test-cluster", "192.168.1.1", dial_host_);
     EXPECT_NE(read_filter, nullptr);
     return read_filter;
   }
@@ -921,16 +921,17 @@ TEST_F(RCConnectionWrapperTest, ConnectIncludesWorkerAndConnectionIdHeaders) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
-                              "98765");
-  (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
+                              "550e8400-e29b-41d4-a716-446655440000");
+  wrapper.connect("test-tenant", "test-cluster", "test-node");
 
   const std::string encoded_request = captured_buffer.toString();
 
   // The worker id is the connection's dispatcher name ("worker_0" in this fixture).
   EXPECT_THAT(encoded_request, HasSubstr("x-envoy-reverse-tunnel-worker-id: worker_0"))
       << "worker-id header not found in handshake request: " << encoded_request;
-  // The connection id is the mocked connection id.
-  EXPECT_THAT(encoded_request, HasSubstr("x-envoy-reverse-tunnel-connection-id: 98765"))
+  // The connection id header must carry the reverse connection UUID, not the numeric connection id.
+  EXPECT_THAT(encoded_request, HasSubstr("x-envoy-reverse-tunnel-connection-id: "
+                                         "550e8400-e29b-41d4-a716-446655440000"))
       << "connection-id header not found in handshake request: " << encoded_request;
 }
 
@@ -1020,8 +1021,7 @@ TEST_F(RCConnectionWrapperTest, OnHandshakeSuccess) {
   mock_connection.release();
 
   // Call initiateOneReverseConnection to create the wrapper and add it to the map.
-  bool result = initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
-  EXPECT_TRUE(result);
+  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
 
   // Verify wrapper was created and mapped.
   const auto& connection_wrappers = getConnectionWrappers();
@@ -1116,8 +1116,7 @@ TEST_F(RCConnectionWrapperTest, OnHandshakeFailure) {
   mock_connection.release();
 
   // Call initiateOneReverseConnection to create the wrapper and add it to the map.
-  bool result = initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
-  EXPECT_TRUE(result);
+  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
 
   // Verify wrapper was created and mapped.
   const auto& connection_wrappers = getConnectionWrappers();
@@ -1216,8 +1215,7 @@ TEST_F(RCConnectionWrapperTest, OnHandshakeFailureEncodeError) {
   mock_connection.release();
 
   // Call initiateOneReverseConnection to create the wrapper and add it to the map.
-  bool result = initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
-  EXPECT_TRUE(result);
+  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
 
   // Verify wrapper was created and mapped.
   const auto& connection_wrappers = getConnectionWrappers();
@@ -1305,8 +1303,7 @@ TEST_F(RCConnectionWrapperTest, OnEventRemoteClose) {
   mock_connection.release();
 
   // Call initiateOneReverseConnection to create the wrapper and add it to the map.
-  bool result = initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
-  EXPECT_TRUE(result);
+  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
 
   // Verify wrapper was created and mapped.
   const auto& connection_wrappers = getConnectionWrappers();
@@ -1319,19 +1316,31 @@ TEST_F(RCConnectionWrapperTest, OnEventRemoteClose) {
   EXPECT_EQ(wrapper_to_host_map.at(wrapper_ptr), "192.168.1.1");
 
   // Get initial stats before onEvent.
-  auto initial_stats = extension_->getCrossWorkerStatMap();
-  std::string host_connected_stat_name =
-      "test_scope.reverse_connections.host.192.168.1.1.connected";
-  std::string cluster_connected_stat_name =
-      "test_scope.reverse_connections.cluster.test-cluster.connected";
+  auto& stats_scope = extension_->getStatsScope();
+  Stats::StatNameManagedStorage stat_storage("reverse_connections.handshake",
+                                             stats_scope.symbolTable());
+  Stats::StatNameTagVector tags;
+  Stats::StatNameManagedStorage worker_key("worker", stats_scope.symbolTable());
+  Stats::StatNameManagedStorage worker_val("worker_0", stats_scope.symbolTable());
+  tags.push_back({worker_key.statName(), worker_val.statName()});
+  Stats::StatNameManagedStorage cluster_key("cluster", stats_scope.symbolTable());
+  Stats::StatNameManagedStorage cluster_val("test-cluster", stats_scope.symbolTable());
+  tags.push_back({cluster_key.statName(), cluster_val.statName()});
+  Stats::StatNameManagedStorage result_key("result", stats_scope.symbolTable());
+  Stats::StatNameManagedStorage result_val("failed", stats_scope.symbolTable());
+  tags.push_back({result_key.statName(), result_val.statName()});
+  Stats::StatNameManagedStorage reason_key("failure_reason", stats_scope.symbolTable());
+  Stats::StatNameManagedStorage reason_val("connection_close", stats_scope.symbolTable());
+  tags.push_back({reason_key.statName(), reason_val.statName()});
+  auto& close_counter =
+      Stats::Utility::counterFromStatNames(stats_scope, {stat_storage.statName()}, tags);
+  const uint64_t initial_close_count = close_counter.value();
 
   // Call onEvent with RemoteClose event.
   wrapper_ptr->onEvent(Network::ConnectionEvent::RemoteClose);
 
-  // Get stats after onEvent.
-  auto final_stats = extension_->getCrossWorkerStatMap();
-
-  // Verify that the connection closure was handled gracefully.
+  // Premature closes before handshake completion increment the connection_close failure stat.
+  EXPECT_EQ(close_counter.value(), initial_close_count + 1);
 }
 
 // Test RCConnectionWrapper::onEvent method with Connected event (should be ignored)
@@ -1371,8 +1380,7 @@ TEST_F(RCConnectionWrapperTest, OnEventConnected) {
   mock_connection.release();
 
   // Call initiateOneReverseConnection to create the wrapper and add it to the map.
-  bool result = initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
-  EXPECT_TRUE(result);
+  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
 
   // Verify wrapper was created and mapped.
   const auto& connection_wrappers = getConnectionWrappers();
@@ -1435,8 +1443,7 @@ TEST_F(RCConnectionWrapperTest, OnEventWithNullConnection) {
   mock_connection.release();
 
   // Call initiateOneReverseConnection to create the wrapper and add it to the map.
-  bool result = initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
-  EXPECT_TRUE(result);
+  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
 
   // Verify wrapper was created and mapped.
   const auto& connection_wrappers = getConnectionWrappers();
@@ -1630,7 +1637,7 @@ TEST_F(RCConnectionWrapperTest, HandshakeTimeoutReleasesSlot) {
   auto* handshake_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
   EXPECT_CALL(*handshake_timer, enableTimer(std::chrono::milliseconds(15000), _));
 
-  EXPECT_TRUE(initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host));
+  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
   ASSERT_EQ(getConnectionWrappers().size(), 1);
 
   // Fire the deadline. The attempt fails and the wrapper is torn down.
@@ -2148,53 +2155,136 @@ struct HandshakeCallCounts {
   int reads{0};
 };
 
-class FailingStartHandshake : public InitiatorHandshake {
+class ScriptedStartHandshake : public InitiatorHandshake {
 public:
-  explicit FailingStartHandshake(HandshakeCallCounts& counts) : counts_(counts) {}
-  HandshakeOutcome start(std::optional<int64_t>) override {
-    return HandshakeOutcome::failure("start failed");
+  ScriptedStartHandshake(InitiatorHandshakeCallbacks& callbacks, HandshakeOutcome outcome,
+                         HandshakeCallCounts& counts)
+      : callbacks_(callbacks), outcome_(std::move(outcome)), counts_(counts) {}
+  void start(std::optional<int64_t>) override {
+    callbacks_.onHandshakeDone(outcome_, std::nullopt);
   }
   void onData(Buffer::Instance&) override { ++counts_.reads; }
   void cancel() override { ++counts_.cancels; }
   Buffer::InstancePtr takeResidual() override { return nullptr; }
 
 private:
+  InitiatorHandshakeCallbacks& callbacks_;
+  HandshakeOutcome outcome_;
   HandshakeCallCounts& counts_;
 };
 
-class FailingStartConfigurator : public InitiatorHandshakeConfigurator {
+class ScriptedStartConfigurator : public InitiatorHandshakeConfigurator {
 public:
-  explicit FailingStartConfigurator(HandshakeCallCounts& counts) : counts_(counts) {}
-  std::unique_ptr<InitiatorHandshake> createHandshake(InitiatorHandshakeCallbacks&) const override {
-    return std::make_unique<FailingStartHandshake>(counts_);
+  ScriptedStartConfigurator(HandshakeOutcome outcome, HandshakeCallCounts& counts)
+      : outcome_(std::move(outcome)), counts_(counts) {}
+  std::unique_ptr<InitiatorHandshake>
+  createHandshake(InitiatorHandshakeCallbacks& callbacks) const override {
+    return std::make_unique<ScriptedStartHandshake>(callbacks, outcome_, counts_);
   }
 
 private:
+  HandshakeOutcome outcome_;
   HandshakeCallCounts& counts_;
 };
 
 } // namespace
 
-// A synchronous failure returned by start() cancels the handshake, and later reads no longer reach
-// it.
+// A synchronous failure reported from start() disarms the handshake deadline, stops later reads
+// from reaching the handshake, and cancels the handshake on teardown.
 TEST_F(RCConnectionWrapperTest, FailureInsideStartCancelsAndStopsReads) {
   HandshakeCallCounts counts;
   ReverseConnectionSocketConfig config = createDefaultTestConfig();
-  config.handshake_configurator = std::make_shared<FailingStartConfigurator>(counts);
+  config.handshake_configurator = std::make_shared<ScriptedStartConfigurator>(
+      HandshakeOutcome::failure("start failed"), counts);
   auto handle = std::make_unique<ReverseConnectionIOHandle>(-1, config, cluster_manager_,
                                                             *extension_, *stats_scope_);
   auto mock_connection = getDeletableConn(dispatcher_);
-  EXPECT_CALL(dispatcher_, createTimer_(_)).Times(0);
+  auto* handshake_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*handshake_timer, disableTimer());
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
   RCConnectionWrapper wrapper(*handle, std::move(mock_connection), mock_host, "test-cluster",
                               "test-conn-id");
 
   wrapper.connect("test-tenant", "test-cluster", "test-node");
-  EXPECT_EQ(counts.cancels, 1);
 
   Buffer::OwnedImpl late("late bytes");
   wrapper.onHandshakeData(late);
   EXPECT_EQ(counts.reads, 0);
+
+  wrapper.shutdown();
+  EXPECT_EQ(counts.cancels, 1);
+}
+
+// A custom handshake reporting synchronous success inside start() releases the connection before
+// start() returns; connect() must not touch connection_ afterwards.
+TEST_F(RCConnectionWrapperTest, SuccessInsideStartReleasesConnectionWithoutCrash) {
+  setupThreadLocalSlot();
+  HandshakeCallCounts counts;
+  ReverseConnectionSocketConfig config = createDefaultTestConfig();
+  config.handshake_configurator =
+      std::make_shared<ScriptedStartConfigurator>(HandshakeOutcome::success(), counts);
+  io_handle_ = std::make_unique<ReverseConnectionIOHandle>(-1, config, cluster_manager_,
+                                                           *extension_, *stats_scope_);
+  addHostConnectionInfo("192.168.1.1", "test-cluster", 1);
+
+  auto mock_connection = setupMockConnection();
+  auto* handshake_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*handshake_timer, disableTimer()).Times(testing::AtLeast(1));
+  auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  auto wrapper = std::make_unique<RCConnectionWrapper>(*io_handle_, std::move(mock_connection),
+                                                       mock_host, "test-cluster", "test-conn-id");
+  RCConnectionWrapper* wrapper_ptr = wrapper.get();
+  addWrapperToHostMap(wrapper_ptr, "192.168.1.1");
+  pushConnectionWrapper(std::move(wrapper));
+
+  wrapper_ptr->connect("test-tenant", "test-cluster", "test-node");
+
+  EXPECT_TRUE(getConnectionWrappers().empty());
+  EXPECT_EQ(counts.cancels, 1);
+  while (!dispatcher_.to_delete_.empty()) {
+    dispatcher_.to_delete_.pop_front();
+  }
+}
+
+// A failure outcome with no failure_reason (e.g., default-constructed HandshakeOutcome{}) must
+// record the "unknown" failure stat rather than dereferencing an empty optional.
+TEST_F(RCConnectionWrapperTest, OnHandshakeDoneWithoutFailureReasonRecordsUnknownStat) {
+  setupThreadLocalSlot();
+  addHostConnectionInfo("192.168.1.1", "test-cluster", 1);
+
+  auto mock_connection = setupMockConnection();
+  auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  auto wrapper = std::make_unique<RCConnectionWrapper>(*io_handle_, std::move(mock_connection),
+                                                       mock_host, "test-cluster", "test-conn-id");
+  RCConnectionWrapper* wrapper_ptr = wrapper.get();
+  addWrapperToHostMap(wrapper_ptr, "192.168.1.1");
+  pushConnectionWrapper(std::move(wrapper));
+
+  auto& stats_scope = extension_->getStatsScope();
+  Stats::StatNameManagedStorage stat_storage("reverse_connections.handshake",
+                                             stats_scope.symbolTable());
+  Stats::StatNameTagVector tags;
+  Stats::StatNameManagedStorage worker_key("worker", stats_scope.symbolTable());
+  Stats::StatNameManagedStorage worker_val("worker_0", stats_scope.symbolTable());
+  tags.push_back({worker_key.statName(), worker_val.statName()});
+  Stats::StatNameManagedStorage cluster_key("cluster", stats_scope.symbolTable());
+  Stats::StatNameManagedStorage cluster_val("test-cluster", stats_scope.symbolTable());
+  tags.push_back({cluster_key.statName(), cluster_val.statName()});
+  Stats::StatNameManagedStorage result_key("result", stats_scope.symbolTable());
+  Stats::StatNameManagedStorage result_val("failed", stats_scope.symbolTable());
+  tags.push_back({result_key.statName(), result_val.statName()});
+  Stats::StatNameManagedStorage reason_key("failure_reason", stats_scope.symbolTable());
+  Stats::StatNameManagedStorage reason_val("unknown", stats_scope.symbolTable());
+  tags.push_back({reason_key.statName(), reason_val.statName()});
+  auto& unknown_counter =
+      Stats::Utility::counterFromStatNames(stats_scope, {stat_storage.statName()}, tags);
+  const uint64_t initial_unknown = unknown_counter.value();
+
+  wrapper_ptr->onHandshakeDone(HandshakeOutcome{}, std::nullopt);
+  EXPECT_EQ(unknown_counter.value(), initial_unknown + 1);
+  while (!dispatcher_.to_delete_.empty()) {
+    dispatcher_.to_delete_.pop_front();
+  }
 }
 
 } // namespace ReverseConnection

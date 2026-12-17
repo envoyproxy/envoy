@@ -466,9 +466,8 @@ private:
    * @param cluster_name the name of the cluster the host belongs to
    * @param host_address the address of the host to connect to
    * @param host the host object containing connection information
-   * @return true if connection initiation was successful, false otherwise
    */
-  bool initiateOneReverseConnection(const std::string& cluster_name,
+  void initiateOneReverseConnection(const std::string& cluster_name,
                                     const std::string& host_address,
                                     Upstream::HostConstSharedPtr host);
 

@@ -169,7 +169,8 @@ public:
   virtual void onHandshakeDone(HandshakeOutcome outcome,
                                std::optional<std::chrono::milliseconds> retry_after) = 0;
 
-  // The ID of the reverse connection.
+  // The per-connection reverse tunnel ID (UUID). Empty once the attempt reaches a terminal outcome
+  // and hands the ID to the parent IOHandle.
   virtual absl::string_view reverseConnectionId() const = 0;
 };
 
@@ -188,13 +189,12 @@ public:
 
   /**
    * Sends the handshake request on the connection. Called once, from the worker that owns the
-   * connection.
+   * connection. Terminal outcomes (including synchronous failures or immediate completion) are
+   * reported via ``callbacks_.onHandshakeDone()``.
    * @param initiation_time_ms epoch millis advertised as the tunnel's initiation time; absent
    *        means the current time.
-   * @return an accepted ``HandshakeOutcome`` when the request was dispatched and the attempt is
-   *         still in flight, or a failure ``HandshakeOutcome`` if dispatch failed synchronously.
    */
-  virtual HandshakeOutcome start(std::optional<int64_t> initiation_time_ms) = 0;
+  virtual void start(std::optional<int64_t> initiation_time_ms) = 0;
 
   /**
    * Feeds bytes received on the connection into the handshake. The owner delivers every read
