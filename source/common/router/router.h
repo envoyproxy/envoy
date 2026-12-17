@@ -311,11 +311,7 @@ class Filter : Logger::Loggable<Logger::Id::router>,
                public Upstream::LoadBalancerContextBase,
                public RouterFilterInterface {
 public:
-  Filter(const FilterConfigSharedPtr& config, FilterStats& stats)
-      : config_(config), stats_(stats),
-        reject_early_connect_data_enabled_(config->reject_connect_request_early_data_),
-        drop_kept_body_(ENVOY_RUNTIME_FEATURE_ENABLED(
-            "envoy.reloadable_features.filter_manager_per_filter_buffer")) {}
+  Filter(const FilterConfigSharedPtr& config, FilterStats& stats);
 
   ~Filter() override;
 
@@ -608,6 +604,12 @@ private:
   bool maybeRetryReset(Http::StreamResetReason reset_reason, UpstreamRequest& upstream_request,
                        TimeoutRetry is_timeout_retry);
   uint32_t numRequestsAwaitingHeaders();
+  // Returns true if the downstream response has started and no upstream request is left. This is
+  // the state after an upstream HTTP filter local reply that is not retried completes the response
+  // while the request is still being decoded. There is nothing left to proxy the request to.
+  bool responseCompletedWithoutUpstreamRequest() const {
+    return downstream_response_started_ && upstream_requests_.empty();
+  }
   void onGlobalTimeout();
   void onRequestComplete();
   void onResponseTimeout();
@@ -639,6 +641,8 @@ private:
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
   void completeRetry();
+  void clearRouterAutoSniAndSan();
+  void updateUpstreamTransportSocketOptions(const Http::RequestHeaderMap& headers);
   void doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry);
   void continueDoRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry,
                        GenericConnPoolPtr generic_conn_pool);
@@ -739,7 +743,11 @@ private:
   // dropped. See dropKeptBody().
   bool drop_kept_body_ : 1 = false;
   bool saw_local_reply_ : 1 = false;
+  bool auto_sni_applied_ : 1 = false;
+  bool auto_san_applied_ : 1 = false;
+  const bool refresh_transport_and_lb_on_retry_ : 1;
   bool retry_complete_ : 1 = false;
+  bool destroyed_ : 1 = false;
 };
 
 class ProdFilter : public Filter {

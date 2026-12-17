@@ -8,11 +8,16 @@
 #include <unordered_set>
 #include <vector>
 
+#include "envoy/buffer/buffer.h"
 #include "envoy/extensions/filters/http/mcp/v3/mcp.pb.h"
 
 #include "source/common/common/logger.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/common/mcp/constants.h"
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -53,10 +58,6 @@ public:
   // Get extraction policy for a specific method
   const std::vector<AttributeExtractionRule>& getFieldsForMethod(const std::string& method) const;
 
-  // Get the attribute path corresponding to Mcp-Name for a method.
-  // Returns empty when the method has no name-like attribute.
-  std::string getNameAttributePath(const std::string& method) const;
-
   // Get merged requirements for a specific method (global + method-specific).
   const FieldRequirements& getFieldRequirementsForMethod(const std::string& method) const;
 
@@ -85,6 +86,10 @@ public:
 
   // Create default config (minimal extraction)
   static McpParserConfig createDefault();
+
+  // Get the attribute path corresponding to Mcp-Name for a method.
+  // Returns empty when the method has no name-like attribute.
+  static absl::string_view getNameAttributePath(const absl::string_view method);
 
 private:
   void initializeDefaults();
@@ -142,8 +147,14 @@ public:
   // Check if duplicate keys were detected
   bool hasDuplicateKeys() const { return has_duplicate_keys_; }
 
+  // Check if a top-level MCP/JSON-RPC key ("jsonrpc" or "method") was seen
+  bool hasSeenMcpKey() const { return has_seen_mcp_key_; }
+
   // Finalize extraction after parsing complete
   void finalizeExtraction();
+
+  // Invalidate any extracted attributes after a parse error (e.g. trailing non-whitespace bytes).
+  void invalidate();
 
   // Check if optional fields are configured for the current method
   bool hasOptionalFields();
@@ -223,9 +234,11 @@ private:
 
   // Parsing completion state
   bool can_stop_parsing_{false};
+  bool finalized_{false};
 
   // Duplicate key detection
   bool has_duplicate_keys_{false};
+  bool has_seen_mcp_key_{false};
   std::vector<absl::flat_hash_set<std::string>> scope_key_sets_;
 
   // Validation
@@ -274,6 +287,9 @@ public:
   // Check if duplicate keys were detected
   bool hasDuplicateKeys() const;
 
+  // Check if a top-level MCP/JSON-RPC key ("jsonrpc" or "method") was seen
+  bool hasSeenMcpKey() const;
+
   // Check if all required fields have been collected
   bool hasAllRequiredFields();
 
@@ -291,6 +307,13 @@ public:
 
   // Reset parser for reuse
   void reset();
+
+  // Rewrites the MCP request body's `params._meta.traceparent` and
+  // `params._meta.tracestate` values with `new_parent_id` and `new_tracestate`
+  // respectively. No-op when either `new_parent_id` or `new_tracestate` is
+  // empty.
+  static absl::Status rewriteTraceContext(Buffer::Instance& body, absl::string_view new_parent_id,
+                                          std::string new_tracestate);
 
 private:
   McpParserConfig config_;

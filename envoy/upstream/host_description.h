@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -24,6 +25,8 @@ class StreamInfo;
 } // namespace StreamInfo
 namespace Upstream {
 
+class HostUtility;
+
 using OrcaLoadReport = xds::data::orca::v3::OrcaLoadReport;
 
 using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Metadata>;
@@ -35,34 +38,61 @@ using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Me
  * envoy.api.v2.endpoint.UpstreamLocalityStats for the definitions of success/error. These are
  * latched by LoadStatsReporter interface implementations, independent of the normal stats sink
  * flushing.
-
+ *
+ * The stats are split into public and private groups. Updates to `rq_error_`,
+ * `rq_success_` and `rq_total_` must be made using helper methods in
+ * Envoy::Upstream::HostUtility, to keep track of clusters that have load to
+ * report.
  */
-#define ALL_HOST_STATS(COUNTER, GAUGE)                                                             \
+#define ALL_PUBLIC_HOST_STATS_1(COUNTER, GAUGE)                                                    \
   COUNTER(cx_connect_fail)                                                                         \
-  COUNTER(cx_total)                                                                                \
+  COUNTER(cx_total)
+
+#define ALL_PRIVATE_HOST_STATS_1(COUNTER)                                                          \
   COUNTER(rq_error)                                                                                \
-  COUNTER(rq_success)                                                                              \
+  COUNTER(rq_success)
+
+#define ALL_PUBLIC_HOST_STATS_2(COUNTER, GAUGE)                                                    \
   COUNTER(rq_timeout)                                                                              \
-  COUNTER(rq_total)                                                                                \
   GAUGE(cx_active)                                                                                 \
   GAUGE(rq_active)                                                                                 \
   GAUGE(rq_pending_active)
+
+#define ALL_PRIVATE_HOST_STATS_2(COUNTER) COUNTER(rq_total)
 
 /**
  * All per host stats defined. @see stats_macros.h
  */
 struct HostStats {
-  ALL_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
-
-  // Provide access to name,counter pairs.
+  ALL_PUBLIC_HOST_STATS_1(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
+  ALL_PUBLIC_HOST_STATS_2(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
+  // Provide access to name,counter pairs, sorted by name.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>> counters() {
-    return {ALL_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)};
+    return std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>>{
+        ALL_PUBLIC_HOST_STATS_1(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+            ALL_PRIVATE_HOST_STATS_1(PRIMITIVE_COUNTER_NAME_AND_REFERENCE) ALL_PUBLIC_HOST_STATS_2(
+                PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+                ALL_PRIVATE_HOST_STATS_2(PRIMITIVE_COUNTER_NAME_AND_REFERENCE)};
   }
 
   // Provide access to name,gauge pairs.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveGaugeReference>> gauges() {
-    return {ALL_HOST_STATS(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
+    return {
+        ALL_PUBLIC_HOST_STATS_1(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)
+            ALL_PUBLIC_HOST_STATS_2(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
   }
+
+  // Read-only accessors for private load-reporting request counters. Mutations must go through
+  // Envoy::Upstream::HostUtility so ClusterInfo::hostLoadUpdates() stays consistent.
+  const Stats::PrimitiveCounter& rqError() const { return rq_error_; }
+  const Stats::PrimitiveCounter& rqSuccess() const { return rq_success_; }
+  const Stats::PrimitiveCounter& rqTotal() const { return rq_total_; }
+
+  friend class HostUtility;
+
+private:
+  ALL_PRIVATE_HOST_STATS_1(GENERATE_PRIMITIVE_COUNTER_STRUCT);
+  ALL_PRIVATE_HOST_STATS_2(GENERATE_PRIMITIVE_COUNTER_STRUCT);
 };
 
 /**

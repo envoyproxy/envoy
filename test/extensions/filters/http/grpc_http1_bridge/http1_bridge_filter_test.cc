@@ -156,6 +156,7 @@ TEST_F(GrpcHttp1BridgeFilterTest, NotHandlingHttp2) {
 
   Http::TestRequestHeaderMapImpl request_headers{{"content-type", "application/foo"}};
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  EXPECT_EQ("", request_headers.getTEValue());
   Buffer::OwnedImpl data("hello");
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data, false));
   Http::TestRequestTrailerMapImpl request_trailers{{"hello", "world"}};
@@ -173,6 +174,7 @@ TEST_F(GrpcHttp1BridgeFilterTest, NotHandlingHttp1) {
   initialize();
   Http::TestRequestHeaderMapImpl request_headers{{"content-type", "application/foo"}};
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  EXPECT_EQ("", request_headers.getTEValue());
   Buffer::OwnedImpl data("hello");
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data, false));
   Http::TestRequestTrailerMapImpl request_trailers{{"hello", "world"}};
@@ -192,6 +194,7 @@ TEST_F(GrpcHttp1BridgeFilterTest, HandlingNormalResponse) {
       {"content-type", "application/grpc"},
       {":path", "/lyft.users.BadCompanions/GetBadCompanions"}};
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  EXPECT_EQ(Http::Headers::get().TEValues.Trailers, request_headers.getTEValue());
   Buffer::OwnedImpl data("hello");
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data, false));
   Http::TestRequestTrailerMapImpl request_trailers{{"hello", "world"}};
@@ -217,6 +220,7 @@ TEST_F(GrpcHttp1BridgeFilterTest, HandlingBadGrpcStatus) {
       {"content-type", "application/grpc"},
       {":path", "/lyft.users.BadCompanions/GetBadCompanions"}};
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  EXPECT_EQ(Http::Headers::get().TEValues.Trailers, request_headers.getTEValue());
   Buffer::OwnedImpl data("hello");
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data, false));
   Http::TestRequestTrailerMapImpl request_trailers{{"hello", "world"}};
@@ -263,6 +267,7 @@ TEST_F(GrpcHttp1BridgeFilterTest, ProtobufUpgradedToGrpc) {
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
   EXPECT_EQ(Http::Headers::get().ContentTypeValues.Grpc, request_headers.getContentTypeValue());
+  EXPECT_EQ(Http::Headers::get().TEValues.Trailers, request_headers.getTEValue());
 
   // The whole body in one frame is framed in place.
   Buffer::OwnedImpl request_data("helloworld");
@@ -294,6 +299,7 @@ TEST_F(GrpcHttp1BridgeFilterTest, ProtobufUpgradedHeaderSanitized) {
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
   EXPECT_EQ(Http::Headers::get().ContentTypeValues.Grpc, request_headers.getContentTypeValue());
+  EXPECT_EQ(Http::Headers::get().TEValues.Trailers, request_headers.getTEValue());
   EXPECT_EQ("", request_headers.getContentLengthValue());
 }
 

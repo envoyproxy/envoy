@@ -26,24 +26,12 @@ Because of this ordering, ``%RESPONSE_CODE%`` can have different values in ``hea
 
 Example of a LocalReplyConfig
 
-.. code-block:: yaml
-
-  mappers:
-  - filter:
-      status_code_filter:
-        comparison:
-          op: EQ
-          value:
-            default_value: 400
-            runtime_key: key_b
-    headers_to_add:
-      - header:
-          key: "foo"
-          value: "bar"
-        append_action: OVERWRITE_IF_EXISTS_OR_ADD
-    status_code: 401
-    body:
-      inline_string: "not allowed"
+.. yamlinclude:: _include/local-reply-content.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.local_reply_config
 
 In above example, if the status_code is 400,  it will be rewritten to 401, the response body will be rewritten to as "not allowed".
 
@@ -60,29 +48,11 @@ Optionally, content-type can be modified further via :ref:`content_type <envoy_v
 
 Example of a LocalReplyConfig with ``body_format`` field.
 
-.. code-block:: yaml
-
-  mappers:
-  - filter:
-      status_code_filter:
-        comparison:
-          op: EQ
-          value:
-            default_value: 400
-            runtime_key: key_b
-    status_code: 401
-    body_format_override:
-      text_format: "<h1>%LOCAL_REPLY_BODY% %REQ(:path)%</h1>"
-      content_type: "text/html; charset=UTF-8"
-  - filter:
-      status_code_filter:
-        comparison:
-          op: EQ
-          value:
-            default_value: 500
-            runtime_key: key_b
-    status_code: 501
-  body_format:
-    text_format: "%LOCAL_REPLY_BODY% %RESPONSE_CODE%"
+.. yamlinclude:: _include/local-reply-format.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.local_reply_config
 
 In above example, there is a ``body_format_override`` inside the first ``mapper`` with a filter matching ``status_code == 400``. It generates the response body in plain text format by concatenating %LOCAL_REPLY_BODY% with the ``:path`` request header. It is only used when the first mapper is matched. There is a ``body_format`` at the bottom of the config and at the same level as field ``mappers``. It is used when non of the mappers is matched or the matched mapper doesn't have its own ``body_format_override`` specified.

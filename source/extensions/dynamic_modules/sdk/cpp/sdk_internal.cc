@@ -232,6 +232,10 @@ public:
     return bufferViewToOptionalStringView(value, found);
   }
 
+  bool isSampled() override {
+    return envoy_dynamic_module_callback_http_span_is_sampled(span_ptr_);
+  }
+
   std::unique_ptr<ChildSpan> spawnChild(std::string_view operation) override;
 
 protected:
@@ -304,6 +308,10 @@ public:
     const bool found = envoy_dynamic_module_callback_http_span_get_span_id(
         span_ptr_, reinterpret_cast<envoy_dynamic_module_type_envoy_buffer*>(&value));
     return bufferViewToOptionalStringView(value, found);
+  }
+
+  bool isSampled() override {
+    return envoy_dynamic_module_callback_http_span_is_sampled(span_ptr_);
   }
 
   std::unique_ptr<ChildSpan> spawnChild(std::string_view operation) override {
