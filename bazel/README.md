@@ -729,26 +729,6 @@ You can also use the following procedure to customize the extensions for your bu
   * A copy of [extensions_build_config.bzl](../source/extensions/extensions_build_config.bzl).
   * Comment out any extensions that you don't want to build in your file copy.
 
-Instead of editing the list by hand, generate an initial configuration from the
-checked-in extension security metadata. From the Envoy root, with Python 3 and
-PyYAML installed, run the following with a new output file:
-
-```console
-python3 tools/extensions/security_profile.py --profile downstream source/extensions /path/to/config/extensions_build_config.bzl
-```
-
-The `downstream` profile assumes trusted upstreams. It selects extensions marked
-robust to untrusted downstreams or to both directions, plus data-plane-agnostic
-extensions. The `both` profile requires robustness to both directions or a
-data-plane-agnostic rating. Unknown and missing ratings exclude a target, as
-does any incompatible name sharing that target. If a required extension is
-incompatible, generation stops. The current required XFF extension assumes
-trusted upstreams, so the stock tree cannot generate the `both` profile.
-
-Review the result against your deployment and regenerate after upgrading.
-This selection covers direct extension labels only. It does not check transitive
-dependencies, dynamic modules, or runtime configuration.
-
 To have your local build use your overridden configuration repository there are two options:
 
 1. Use the [`--override_repository`](https://bazel.build/reference/command-line-reference)
@@ -781,6 +761,25 @@ build --@envoy//bazel:test_pch=@your_repo//:custom_test_pch
 
 These replace the older `repository = "@envoy"` macro workaround and should be preferred when a
 consumer needs to substitute its own implementation target.
+
+### Check extensions for untrusted downstream traffic
+
+Run the report with the same `--override_repository` option as your build, or omit it
+to check the default configuration:
+
+```console
+bazel build //tools/extensions:security_profile
+cat bazel-bin/tools/extensions/security_profile.json
+```
+
+The report lists each configured extension whose posture requires trusted downstreams
+or is unknown, missing, or unrecognized. Review the names and Bazel targets before
+deploying to an edge that accepts untrusted traffic from clients and trusts its upstreams.
+Findings do not fail the build or change the configuration.
+
+The check includes required extensions and looks up contrib metadata for entries in
+your configuration. It checks names before platform exclusions. It does not inspect
+transitive dependencies, linked factories, dynamic modules, or runtime settings.
 
 ## Extra extensions
 
