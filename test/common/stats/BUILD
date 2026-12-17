@@ -189,6 +189,21 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "main_thread_release_test",
+    srcs = ["main_thread_release_test.cc"],
+    deps = [
+        ":real_thread_test_base",
+        "//source/common/stats:main_thread_release_lib",
+        "//source/common/stats:thread_local_store_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/test_common:test_time_lib",
+        "//test/test_common:thread_factory_for_test_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+envoy_cc_test(
     name = "refcount_ptr_test",
     srcs = ["refcount_ptr_test.cc"],
     deps = [

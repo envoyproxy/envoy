@@ -25,7 +25,6 @@
 #include "source/extensions/bootstrap/dynamic_modules/extension_config_subscription.h"
 #include "source/extensions/bootstrap/dynamic_modules/filter_chain_config_writer.h"
 #include "source/extensions/bootstrap/dynamic_modules/listener_writer.h"
-#include "source/extensions/bootstrap/dynamic_modules/main_thread_stat_releaser.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/dynamic_modules/metric_registry.h"
@@ -408,11 +407,6 @@ public:
 
   // The main thread dispatcher.
   Event::Dispatcher& main_thread_dispatcher_;
-
-  // Releases on the main thread the stat references of the stats iterations that the module runs
-  // on other threads.
-  const std::shared_ptr<MainThreadStatReleaser> stat_releaser_{
-      std::make_shared<MainThreadStatReleaser>(main_thread_dispatcher_)};
 
   // Shared with the schedulers of this config. Initialized once the config is held by a shared
   // pointer, before the module can create a scheduler, and cleared at the start of the destructor.

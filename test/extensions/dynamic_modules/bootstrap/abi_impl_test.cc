@@ -1045,11 +1045,11 @@ TEST_F(BootstrapAbiImplTest, IterateGauges) {
   EXPECT_EQ(data.count, 2);
 }
 
-// A module may iterate on any thread. Off the main thread, the references that each snapshot holds
-// are released on the main thread, since they may be the last ones to stats whose scopes were
-// removed during the iteration. Until the main thread runs, the extension holds one reference per
-// stat, however many iterations have run, and posts a single release.
-TEST_F(BootstrapAbiImplTest, IterateOffMainThreadReleasesSnapshotsOnMainThread) {
+// A module may iterate on any thread. Off the main thread, each snapshot reference that is not the
+// last one to its stat is dropped right away; only the last references, to stats whose scopes were
+// removed during the iteration, are released on the main thread. The store holds these stats, so
+// nothing is posted to the main thread, however many iterations run.
+TEST_F(BootstrapAbiImplTest, IterateOffMainThreadDropsSnapshotReferences) {
   Stats::Counter& counter = context_.store_.counterFromString("counter.one");
   Stats::Gauge& gauge =
       context_.store_.gaugeFromString("gauge.one", Stats::Gauge::ImportMode::Accumulate);
@@ -1066,10 +1066,7 @@ TEST_F(BootstrapAbiImplTest, IterateOffMainThreadReleasesSnapshotsOnMainThread) 
 
   const uint32_t counter_refs = counter.use_count();
   const uint32_t gauge_refs = gauge.use_count();
-  std::vector<Event::PostCb> releases;
-  EXPECT_CALL(dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
-    releases.push_back(std::move(cb));
-  });
+  EXPECT_CALL(dispatcher_, post(_)).Times(0);
   auto count = [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
                   void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
     ++*static_cast<int*>(user_data);
@@ -1088,12 +1085,6 @@ TEST_F(BootstrapAbiImplTest, IterateOffMainThreadReleasesSnapshotsOnMainThread) 
   thread.join();
   EXPECT_EQ(2, counters_seen);
   EXPECT_EQ(2, gauges_seen);
-
-  // A single posted release holds one reference per stat until the main thread runs it.
-  ASSERT_EQ(1, releases.size());
-  EXPECT_EQ(counter_refs + 1, counter.use_count());
-  EXPECT_EQ(gauge_refs + 1, gauge.use_count());
-  releases[0]();
   EXPECT_EQ(counter_refs, counter.use_count());
   EXPECT_EQ(gauge_refs, gauge.use_count());
 }

@@ -131,6 +131,7 @@ public:
     return !alloc.deferDeletion(*metric);
   }
   uint32_t use_count() const override { return ref_count_.load(std::memory_order_relaxed); }
+  bool decRefCountIfNotLast() override { return tryDecRefCountFastPath(ref_count_); }
 
   /**
    * We must atomically remove the counter/gauges from the allocator's sets when

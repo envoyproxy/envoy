@@ -8,6 +8,7 @@
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/thread.h"
+#include "source/common/stats/main_thread_release.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/common/stats/utility.h"
 #include "source/extensions/bootstrap/dynamic_modules/extension.h"
@@ -45,13 +46,14 @@ absl::string_view serializeMetricName(const Envoy::Stats::Metric& metric,
 }
 
 // A module may iterate on any thread. Off the main thread, `snapshot` may hold the last references
-// to stats whose scopes were removed during the iteration, so `stat_releaser_` releases them on the
-// main thread.
+// to stats whose scopes were removed during the iteration. Those are released on the main thread,
+// and the rest right here, so the main thread does no work for stats that stay alive.
 template <class StatSharedPtr>
 void releaseSnapshotOnMainThread(const DynamicModuleBootstrapExtension& extension,
                                  std::vector<StatSharedPtr>&& snapshot) {
   if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
-    extension.getExtensionConfig().stat_releaser_->release(std::move(snapshot));
+    Envoy::Stats::releaseOnMainThreadIfLast(std::move(snapshot),
+                                            extension.getExtensionConfig().main_thread_dispatcher_);
   }
 }
 

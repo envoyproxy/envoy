@@ -238,6 +238,7 @@ public:
   void incRefCount() override { inner_->incRefCount(); }
   bool decRefCount() override { return inner_->decRefCount(); }
   uint32_t use_count() const override { return inner_->use_count(); }
+  bool decRefCountIfNotLast() override { return inner_->decRefCountIfNotLast(); }
 
   // Counter
   void add(uint64_t amount) override { inner_->add(amount); }

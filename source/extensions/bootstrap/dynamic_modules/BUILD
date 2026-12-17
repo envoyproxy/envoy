@@ -165,20 +165,6 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
-    name = "main_thread_stat_releaser_lib",
-    hdrs = ["main_thread_stat_releaser.h"],
-    deps = [
-        "//envoy/event:dispatcher_interface",
-        "//envoy/stats:stats_interface",
-        "//source/common/common:lock_guard_lib",
-        "//source/common/common:thread_annotations",
-        "//source/common/common:thread_lib",
-        "@abseil-cpp//absl/container:flat_hash_set",
-        "@abseil-cpp//absl/hash",
-    ],
-)
-
-envoy_cc_library(
     name = "extension_config_lib",
     srcs = ["extension_config.cc"],
     hdrs = ["extension_config.h"],
@@ -188,7 +174,6 @@ envoy_cc_library(
         ":extension_config_subscription_lib",
         ":filter_chain_config_writer_lib",
         ":listener_writer_lib",
-        ":main_thread_stat_releaser_lib",
         "//envoy/common:callback",
         "//envoy/common:optref_lib",
         "//envoy/config:xds_config_tracker_interface",
@@ -247,6 +232,7 @@ envoy_cc_library(
         ":extension_lib",
         "//envoy/server:admin_interface",
         "//source/common/buffer:buffer_lib",
+        "//source/common/stats:main_thread_release_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",

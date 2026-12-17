@@ -185,19 +185,6 @@ envoy_extension_cc_test(
     ],
 )
 
-envoy_extension_cc_test(
-    name = "main_thread_stat_releaser_test",
-    srcs = ["main_thread_stat_releaser_test.cc"],
-    extension_names = ["envoy.bootstrap.dynamic_modules"],
-    deps = [
-        "//source/common/stats:symbol_table_lib",
-        "//source/extensions/bootstrap/dynamic_modules:main_thread_stat_releaser_lib",
-        "//test/common/stats:stat_test_utility_lib",
-        "//test/test_common:thread_factory_for_test_lib",
-        "//test/test_common:utility_lib",
-    ],
-)
-
 envoy_extension_cc_dyn_module_test(
     name = "abi_impl_test",
     srcs = ["abi_impl_test.cc"],

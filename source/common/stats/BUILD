@@ -122,6 +122,15 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "main_thread_release_lib",
+    hdrs = ["main_thread_release.h"],
+    deps = [
+        "//envoy/event:dispatcher_interface",
+        "//envoy/stats:refcount_ptr_interface",
+    ],
+)
+
+envoy_cc_library(
     name = "metric_impl_lib",
     srcs = ["metric_impl.cc"],
     hdrs = ["metric_impl.h"],
