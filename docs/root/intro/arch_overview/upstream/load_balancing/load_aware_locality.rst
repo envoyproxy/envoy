@@ -559,7 +559,13 @@ healthy hosts (the subset used outside degraded and panic routing), under
 They carry the ``envoy.priority`` and ``envoy.locality`` tags, so tag-aware
 sinks such as Prometheus see them as
 ``cluster.load_aware_locality.*`` with labels instead of a name per locality.
-They are released when the locality leaves the priority.
+This relies on explicit stat tags, which are on by default; with custom tag
+extraction rules configured, each locality appears as its own stat name. Each
+priority and locality adds three gauges, so clusters with many fine-grained
+localities add many stats. They are released when the locality leaves the
+priority or the priority empties. Values are rounded to whole percent, so a
+small share, such as a probe share split across many remote localities, can
+read 0.
 
 .. list-table::
    :header-rows: 1
@@ -568,9 +574,10 @@ They are released when the locality leaves the priority.
    * - Gauge
      - Value
    * - ``utilization``
-     - Smoothed utilization the policy routes on, in percent. A locality
-       without fresh data shows its last smoothed value, or 0 if it has never
-       reported.
+     - Smoothed utilization of the locality, in percent. A stale locality
+       shows its last smoothed value, which only feeds the local-preference
+       comparison while its weight falls back to host count. A locality that
+       has never reported shows 0.
    * - ``routing_share``
      - Share of the priority's traffic routed to the locality, in percent,
        after local preference, spill and probing.

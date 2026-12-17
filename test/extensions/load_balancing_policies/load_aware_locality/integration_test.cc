@@ -229,12 +229,6 @@ public:
                         zone, "/.", name);
   }
 
-  uint64_t localityGauge(const std::string& zone, const std::string& name) {
-    auto gauge = test_server_->gauge(localityGaugeName(zone, name));
-    EXPECT_NE(nullptr, gauge) << localityGaugeName(zone, name);
-    return gauge != nullptr ? gauge->value() : 0;
-  }
-
   uint64_t remoteTraffic(const std::vector<uint64_t>& usage) const {
     uint64_t total = 0;
     for (size_t zone = 1; zone < num_upstreams_ / endpoints_per_zone_; ++zone) {

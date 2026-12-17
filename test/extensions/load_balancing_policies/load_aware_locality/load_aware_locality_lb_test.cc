@@ -11,6 +11,8 @@
 
 #include "envoy/extensions/load_balancing_policies/round_robin/v3/round_robin.pb.h"
 
+#include "source/common/stats/allocator_impl.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/common/upstream/host_utility.h"
 #include "source/extensions/load_balancing_policies/common/orca_weight_manager.h"
 #include "source/extensions/load_balancing_policies/load_aware_locality/config.h"
@@ -511,6 +513,21 @@ protected:
     const auto* snapshot = routingSnapshot();
     ASSERT_NE(nullptr, snapshot);
     EXPECT_EQ(expected, snapshot->priority_weights[priority].allLocalFor(source));
+  }
+
+  // "<region>/<zone>/<sub_zone>" label of localityForIndex(i), as used in per-locality gauge names.
+  static std::string localityGaugeLabel(size_t i) {
+    const auto locality = localityForIndex(i);
+    return absl::StrCat(locality.region(), "/", locality.zone(), "/", locality.sub_zone());
+  }
+
+  // Value of a priority-0 per-locality gauge; fails the test if the gauge does not exist.
+  uint64_t localityGauge(size_t i, const std::string& name) {
+    const std::string full_name =
+        absl::StrCat("load_aware_locality.priority.0.locality.", localityGaugeLabel(i), ".", name);
+    auto gauge = cluster_info_.stats_store_.findGaugeByString(full_name);
+    EXPECT_TRUE(gauge.has_value()) << full_name;
+    return gauge.has_value() ? gauge->value() : 0;
   }
 
   void expectCounterIncrementsPerTick(const std::string& name, uint64_t delta) {
@@ -1395,13 +1412,9 @@ TEST_F(LoadAwareLocalityLbTest, LocalityGaugesTrackHealthyUtilizationShareAndRep
   setupLocalities({local, remote}, /*has_local_locality=*/true);
   createLb(/*variance_threshold=*/0.1, /*ewma_alpha=*/1.0, /*remote_probe_fraction=*/0.0);
 
-  const auto gauge = [this](size_t locality_index, const std::string& name) -> uint64_t {
-    const std::string full_name =
-        absl::StrCat("load_aware_locality.priority.0.locality.r0", locality_index, "/z/sz.", name);
-    auto g = cluster_info_.stats_store_.findGaugeByString(full_name);
-    EXPECT_TRUE(g.has_value()) << full_name;
-    return g.has_value() ? g->value() : 0;
-  };
+  // No data yet: local is preferred, so it carries the whole share.
+  EXPECT_EQ(100, localityGauge(0, "routing_share"));
+  EXPECT_EQ(0, localityGauge(1, "routing_share"));
 
   // One local host reports 0.9; remote reports 0.2 on both hosts. Local exceeds the remote average
   // by more than the threshold, so routing follows headroom {0.2, 1.6}.
@@ -1409,12 +1422,12 @@ TEST_F(LoadAwareLocalityLbTest, LocalityGaugesTrackHealthyUtilizationShareAndRep
   setUtilizationForHosts(remote, 0.2);
   recomputeWeights();
 
-  EXPECT_EQ(90, gauge(0, "utilization"));
-  EXPECT_EQ(20, gauge(1, "utilization"));
-  EXPECT_EQ(1, gauge(0, "reporting_hosts"));
-  EXPECT_EQ(2, gauge(1, "reporting_hosts"));
-  EXPECT_EQ(11, gauge(0, "routing_share"));
-  EXPECT_EQ(89, gauge(1, "routing_share"));
+  EXPECT_EQ(90, localityGauge(0, "utilization"));
+  EXPECT_EQ(20, localityGauge(1, "utilization"));
+  EXPECT_EQ(1, localityGauge(0, "reporting_hosts"));
+  EXPECT_EQ(2, localityGauge(1, "reporting_hosts"));
+  EXPECT_EQ(11, localityGauge(0, "routing_share"));
+  EXPECT_EQ(89, localityGauge(1, "routing_share"));
 }
 
 TEST_F(LoadAwareLocalityLbTest, LocalityGaugesShowZeroReportingHostsWithoutData) {
@@ -1426,14 +1439,32 @@ TEST_F(LoadAwareLocalityLbTest, LocalityGaugesShowZeroReportingHostsWithoutData)
   setUtilizationForHosts(locality_a, 0.5);
   recomputeWeights();
 
-  const auto gauge = [this](const std::string& name) -> uint64_t {
-    auto g = cluster_info_.stats_store_.findGaugeByString(
-        absl::StrCat("load_aware_locality.priority.0.locality.r01/z/sz.", name));
-    return g.has_value() ? g->value() : 0;
-  };
-  EXPECT_EQ(0, gauge("reporting_hosts"));
-  EXPECT_EQ(0, gauge("utilization"));
-  EXPECT_EQ(67, gauge("routing_share"));
+  EXPECT_EQ(0, localityGauge(1, "reporting_hosts"));
+  EXPECT_EQ(0, localityGauge(1, "utilization"));
+  EXPECT_EQ(67, localityGauge(1, "routing_share"));
+}
+
+// Uses a real stats store: the test store keeps stats after their scope is dropped.
+TEST_F(LoadAwareLocalityLbTest, LocalityGaugesReleasedWhenLocalityLeaves) {
+  Stats::AllocatorImpl alloc(cluster_info_.stats_store_.symbolTable());
+  Stats::ThreadLocalStoreImpl store(alloc);
+  ON_CALL(cluster_info_, statsScope()).WillByDefault(ReturnRef(*store.rootScope()));
+
+  auto locality_a = makeHosts(1);
+  auto locality_b = makeHosts(1);
+  setupLocalities({locality_a, locality_b});
+  createLb();
+  const std::string gauge_b = absl::StrCat("load_aware_locality.priority.0.locality.",
+                                           localityGaugeLabel(1), ".routing_share");
+  EXPECT_NE(nullptr, TestUtility::findGauge(store, gauge_b));
+
+  reshapeLocalities(0, {locality_a}, {}, locality_b);
+  timer_->invokeCallback();
+  EXPECT_EQ(nullptr, TestUtility::findGauge(store, gauge_b));
+
+  // The LB holds scopes in `store`; release them before it goes out of scope.
+  thread_aware_lb_.reset();
+  factory_.reset();
 }
 
 TEST_F(LoadAwareLocalityLbTest, RecomputeTotalIncrementsEveryTick) {

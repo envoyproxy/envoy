@@ -40,8 +40,8 @@ LoadAwareLocalityLoadBalancer::LoadAwareLocalityLoadBalancer(
     const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
     Envoy::Random::RandomGenerator& random, TimeSource& time_source)
     : priority_set_(priority_set), stats_scope_(cluster_info.statsScope()),
-      lb_stats_{ALL_LOAD_AWARE_LOCALITY_STATS(
-          POOL_COUNTER_PREFIX(cluster_info.statsScope(), "load_aware_locality"))},
+      lb_stats_{
+          ALL_LOAD_AWARE_LOCALITY_STATS(POOL_COUNTER_PREFIX(stats_scope_, "load_aware_locality"))},
       stat_name_pool_(cluster_info.statsScope().symbolTable()),
       utilization_stat_name_(stat_name_pool_.add("utilization")),
       routing_share_stat_name_(stat_name_pool_.add("routing_share")),
