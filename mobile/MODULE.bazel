@@ -23,7 +23,7 @@ bazel_dep(name = "hermetic-android-toolchains", version = "0.4.0.envoy", dev_dep
 
 bazel_dep(name = "librdkafka", version = "2.15.0.bcr.1")
 bazel_dep(name = "libsxg", version = "0.0.0-210708-beaa393.envoy")
-bazel_dep(name = "openssl", version = "3.5.7.envoy")
+bazel_dep(name = "openssl", version = "3.5.10.bcr.1")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "protobuf", version = "37.0-rc3.bcr.envoy")
 bazel_dep(name = "proxy-wasm-cpp-host", version = "0.0.0-260704-f2db56a.envoy.1")
@@ -104,7 +104,7 @@ local_path_override(
 
 single_version_override(
     module_name = "openssl",
-    version = "3.5.7.envoy",
+    version = "3.5.10.bcr.1",
 )
 
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
