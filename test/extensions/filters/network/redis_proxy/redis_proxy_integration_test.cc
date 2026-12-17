@@ -2108,7 +2108,7 @@ TEST_P(RedisProxyWithRedirectionAndDNSIntegrationTest, RedirectUsingHostname) {
 
 // This test closes the client connection while the proxy resolves the hostname in a MOVED
 // redirection error. The pending request is cancelled, and once the lookup completes the proxy
-// keeps serving other clients, including redirections to that hostname.
+// keeps serving other clients, including redirects to that hostname.
 TEST_P(RedisProxyWithRedirectionAndDNSIntegrationTest,
        ClientDisconnectWhileRedirectionDnsLookupIsPending) {
   // Hold DNS resolutions until Network::TestResolver::unblockResolve() is called.
