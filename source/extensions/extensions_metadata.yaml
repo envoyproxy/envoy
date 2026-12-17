@@ -1523,6 +1523,13 @@ envoy.quic.crypto_stream.server.quiche:
   status: stable
   type_urls:
   - envoy.extensions.quic.crypto_stream.v3.CryptoServerStreamConfig
+envoy.rate_limit_descriptors.ai_routes:
+  categories:
+  - envoy.rate_limit_descriptors
+  security_posture: unknown
+  status: alpha
+  type_urls:
+  - envoy.extensions.rate_limit_descriptors.ai_routes.v3.AiRoutesDescriptor
 envoy.rate_limit_descriptors.expr:
   categories:
   - envoy.rate_limit_descriptors
@@ -1537,6 +1544,13 @@ envoy.rate_limit_descriptors.jwt_claim:
   status: alpha
   type_urls:
   - envoy.extensions.rate_limit_descriptors.jwt_claim.v3.Descriptor
+envoy.rate_limit_response_consumers.ai_routes:
+  categories:
+  - envoy.rate_limit_response_consumers
+  security_posture: unknown
+  status: alpha
+  type_urls:
+  - envoy.extensions.rate_limit_response_consumers.ai_routes.v3.AiRoutesConsumer
 envoy.regex_engines.google_re2:
   categories:
   - envoy.regex_engines
