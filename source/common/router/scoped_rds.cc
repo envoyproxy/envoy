@@ -224,7 +224,7 @@ ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProvide
 // 4. After route provider has been initialized, if RouteConfiguration is null,
 // cache the callback and wait for RouteConfiguration to come.
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdateCallback(
-    RouteConfigRequestQueue::Callback callback,
+    Event::Dispatcher& worker, RouteConfigRequestQueue::Callback callback,
     RouteConfigRequestQueue::RegistrationSharedPtr registration,
     std::optional<std::chrono::milliseconds> timeout) {
   // If RouteConfiguration has been initialized, run the callback to continue in filter chain,
@@ -232,10 +232,12 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
   // been initialized, routeConfig() return a shared_ptr to NullConfigImpl. The name of
   // NullConfigImpl is an empty string.
   if (route_provider_ != nullptr && !routeConfig()->name().empty()) {
-    callback(Http::RouteConfigUpdateResult(true));
+    worker.post(
+        [callback = std::move(callback)] { callback(Http::RouteConfigUpdateResult(true)); });
     return;
   }
-  on_demand_requests_.add(scope_name_, std::move(callback), std::move(registration), timeout);
+  on_demand_requests_.add(scope_name_, &worker, std::move(callback), std::move(registration),
+                          timeout);
   // Initialize the rds provider if it has not been initialized. There is potential race here
   // because other worker threads may also post callback to on demand update the RouteConfiguration
   // associated with this scope. If rds provider has been initialized, just wait for
@@ -712,11 +714,10 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
       return;
     }
-    // Wrap the thread local dispatcher inside the callback.
+    // Runs on the worker.
     RouteConfigRequestQueue::Callback thread_local_updated_callback =
-        [route_config_updated_cb, &thread_local_dispatcher](Http::RouteConfigUpdateResult result) {
-          thread_local_dispatcher.post(
-              [route_config_updated_cb, result] { route_config_updated_cb(result); });
+        [route_config_updated_cb](Http::RouteConfigUpdateResult result) {
+          route_config_updated_cb(result);
         };
     const std::string& scope_name = iter->second;
     // Guard against scopes with inline route_configuration (e.g. default_routes)
@@ -732,8 +733,8 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
       return;
     }
     // On demand initialization inside main thread.
-    provider_iter->second->addOnDemandUpdateCallback(thread_local_updated_callback, registration,
-                                                     timeout);
+    provider_iter->second->addOnDemandUpdateCallback(
+        thread_local_dispatcher, thread_local_updated_callback, registration, timeout);
   });
   return handle;
 }

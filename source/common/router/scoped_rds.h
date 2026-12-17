@@ -173,7 +173,8 @@ private:
 
     // Callbacks queued together share the first one's `timeout`, after which they run with a timed
     // out result. The request is withdrawn when the handle of `registration` is destroyed.
-    void addOnDemandUpdateCallback(RouteConfigRequestQueue::Callback callback,
+    void addOnDemandUpdateCallback(Event::Dispatcher& worker,
+                                   RouteConfigRequestQueue::Callback callback,
                                    RouteConfigRequestQueue::RegistrationSharedPtr registration,
                                    std::optional<std::chrono::milliseconds> timeout);
 

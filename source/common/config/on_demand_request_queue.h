@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "envoy/common/callback.h"
 #include "envoy/event/dispatcher.h"
@@ -18,6 +19,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/event/deferred_task.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/node_hash_map.h"
 
 namespace Envoy {
@@ -35,7 +37,9 @@ namespace Config {
  *
  * Destroying the handle of a request, from any thread, withdraws the request at once.
  *
- * Used on the main thread; the callbacks are expected to post the result to the request's worker.
+ * Used on the main thread. A request names the worker it came from, and its callback runs there:
+ * the requests resolved together get one post per worker, not one per request. Without a worker
+ * the callback runs on the main thread.
  */
 template <class Result> class OnDemandRequestQueue {
 public:
@@ -76,13 +80,14 @@ public:
   }
 
   /**
-   * Queues a request for `key`, with the registration of its handle if it has one, and a timeout if
-   * it is bounded.
+   * Queues a request for `key` that comes from `worker`, with the registration of its handle if it
+   * has one, and a timeout if it is bounded.
    */
-  void add(const std::string& key, Callback callback, RegistrationSharedPtr registration,
-           std::optional<std::chrono::milliseconds> timeout) {
+  void add(const std::string& key, Event::Dispatcher* worker, Callback callback,
+           RegistrationSharedPtr registration, std::optional<std::chrono::milliseconds> timeout) {
     Group& group = groups_[key];
-    group.requests_.push_back({std::move(callback), timeout.has_value(), std::move(registration)});
+    group.requests_.push_back(
+        {worker, std::move(callback), timeout.has_value(), std::move(registration)});
     if (auto& registered = group.requests_.back().registration_; registered != nullptr) {
       registered->queue_ = this;
       registered->key_ = key;
@@ -103,12 +108,14 @@ public:
     Requests requests = std::move(it->second.requests_);
     size_ -= requests.size();
     eraseGroup(it);
-    run(requests, result);
+    Batch batch;
+    collect(requests, result, batch);
+    flush(batch);
   }
 
   /** Resolves the requests of each key for which `decide` returns a result. */
   void resolveIf(const std::function<std::optional<Result>(const std::string& key)>& decide) {
-    std::list<std::pair<Requests, Result>> resolved;
+    Batch batch;
     for (auto it = groups_.begin(); it != groups_.end();) {
       std::optional<Result> result = decide(it->first);
       if (!result.has_value()) {
@@ -116,14 +123,12 @@ public:
         continue;
       }
       size_ -= it->second.requests_.size();
-      resolved.emplace_back(std::move(it->second.requests_), std::move(*result));
+      collect(it->second.requests_, *result, batch);
       auto erased = it++;
       eraseGroup(erased);
     }
     // Run the callbacks once the queue is consistent.
-    for (auto& [requests, result] : resolved) {
-      run(requests, result);
-    }
+    flush(batch);
   }
 
   /** Resolves, and removes, all the requests. */
@@ -135,7 +140,9 @@ public:
       eraseGroup(erased);
     }
     size_ = 0;
-    run(requests, result);
+    Batch batch;
+    collect(requests, result, batch);
+    flush(batch);
   }
 
   /**
@@ -171,6 +178,8 @@ public:
 
 private:
   struct Request {
+    // The worker the request came from, which its callback runs on; null for the main thread.
+    Event::Dispatcher* worker_;
     Callback callback_;
     // Whether it times out with its group.
     bool bounded_;
@@ -249,7 +258,9 @@ private:
     if (it->second.requests_.empty()) {
       eraseGroup(it, true);
     }
-    run(timed_out, timeout_result_);
+    Batch batch;
+    collect(timed_out, timeout_result_, batch);
+    flush(batch);
   }
 
   // `from_timer`: called from the group's own timer, which is destroyed once it has returned.
@@ -262,10 +273,31 @@ private:
     groups_.erase(it);
   }
 
-  void run(Requests& requests, const Result& result) {
+  // The callbacks to run, with their results, by the worker they run on.
+  using Batch = absl::flat_hash_map<Event::Dispatcher*, std::vector<std::pair<Callback, Result>>>;
+
+  void collect(Requests& requests, const Result& result, Batch& batch) {
     for (auto& request : requests) {
       release(request);
-      request.callback_(result);
+      batch[request.worker_].emplace_back(std::move(request.callback_), result);
+    }
+  }
+
+  // Runs the callbacks of each worker in a single post.
+  void flush(Batch& batch) {
+    for (auto& [worker, callbacks] : batch) {
+      if (worker == nullptr) {
+        for (auto& [callback, result] : callbacks) {
+          callback(result);
+        }
+        continue;
+      }
+      worker->post([callbacks = std::make_shared<std::vector<std::pair<Callback, Result>>>(
+                        std::move(callbacks))] {
+        for (auto& [callback, result] : *callbacks) {
+          callback(result);
+        }
+      });
     }
   }
 

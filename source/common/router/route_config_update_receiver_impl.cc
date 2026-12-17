@@ -339,11 +339,13 @@ Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpda
           return;
         }
         updateOnDemand(alias);
+        // The callback runs on the worker, if the request is still waiting.
         on_demand_requests_.add(
-            alias,
-            [&thread_local_dispatcher,
-             route_config_updated_cb](Http::RouteConfigUpdateResult result) {
-              notifyCallback(thread_local_dispatcher, route_config_updated_cb, result);
+            alias, &thread_local_dispatcher,
+            [route_config_updated_cb](Http::RouteConfigUpdateResult result) {
+              if (auto callback = route_config_updated_cb.lock()) {
+                (*callback)(result);
+              }
             },
             std::move(registration), timeout);
       });

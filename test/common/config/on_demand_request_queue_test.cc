@@ -38,7 +38,7 @@ protected:
                                           std::optional<milliseconds> timeout = std::nullopt) {
     auto registration = std::make_shared<Queue::Registration>();
     auto handle = Queue::createHandle(dispatcher_, registration);
-    queue_.add(key, recorder(std::move(name)), std::move(registration), timeout);
+    queue_.add(key, nullptr, recorder(std::move(name)), std::move(registration), timeout);
     return handle;
   }
 
@@ -49,9 +49,9 @@ protected:
 };
 
 TEST_F(OnDemandRequestQueueTest, ResolveRunsTheRequestsOfTheKeyOnly) {
-  queue_.add("a", recorder("a1"), nullptr, std::nullopt);
-  queue_.add("a", recorder("a2"), nullptr, std::nullopt);
-  queue_.add("b", recorder("b1"), nullptr, std::nullopt);
+  queue_.add("a", nullptr, recorder("a1"), nullptr, std::nullopt);
+  queue_.add("a", nullptr, recorder("a2"), nullptr, std::nullopt);
+  queue_.add("b", nullptr, recorder("b1"), nullptr, std::nullopt);
   EXPECT_EQ(3U, queue_.size());
 
   queue_.resolve("a", "found");
@@ -67,9 +67,9 @@ TEST_F(OnDemandRequestQueueTest, ResolveRunsTheRequestsOfTheKeyOnly) {
 }
 
 TEST_F(OnDemandRequestQueueTest, ResolveIfDecidesPerKey) {
-  queue_.add("a", recorder("a"), nullptr, std::nullopt);
-  queue_.add("b", recorder("b"), nullptr, std::nullopt);
-  queue_.add("c", recorder("c"), nullptr, std::nullopt);
+  queue_.add("a", nullptr, recorder("a"), nullptr, std::nullopt);
+  queue_.add("b", nullptr, recorder("b"), nullptr, std::nullopt);
+  queue_.add("c", nullptr, recorder("c"), nullptr, std::nullopt);
 
   queue_.resolveIf([](const std::string& key) -> std::optional<std::string> {
     if (key == "a") {
@@ -89,21 +89,65 @@ TEST_F(OnDemandRequestQueueTest, ResolveIfDecidesPerKey) {
   EXPECT_TRUE(queue_.empty());
 }
 
+// Requests resolved together get one post per worker, in the order they were queued.
+TEST_F(OnDemandRequestQueueTest, ResolvedRequestsGetOnePostPerWorker) {
+  NiceMock<Event::MockDispatcher> worker_a;
+  NiceMock<Event::MockDispatcher> worker_b;
+  queue_.add("a", &worker_a, recorder("a1"), nullptr, std::nullopt);
+  queue_.add("a", &worker_b, recorder("b1"), nullptr, std::nullopt);
+  queue_.add("a", &worker_a, recorder("a2"), nullptr, std::nullopt);
+  queue_.add("b", &worker_a, recorder("a3"), nullptr, std::nullopt);
+
+  EXPECT_CALL(worker_a, post(_));
+  EXPECT_CALL(worker_b, post(_));
+  queue_.resolveAll("found");
+  EXPECT_THAT(resolved_,
+              testing::UnorderedElementsAre("a1:found", "b1:found", "a2:found", "a3:found"));
+  EXPECT_TRUE(queue_.empty());
+}
+
+TEST_F(OnDemandRequestQueueTest, ResolveIfPostsOncePerWorkerAcrossKeys) {
+  NiceMock<Event::MockDispatcher> worker;
+  queue_.add("a", &worker, recorder("a"), nullptr, std::nullopt);
+  queue_.add("b", &worker, recorder("b"), nullptr, std::nullopt);
+  queue_.add("c", &worker, recorder("c"), nullptr, std::nullopt);
+
+  EXPECT_CALL(worker, post(_));
+  queue_.resolveIf([](const std::string& key) -> std::optional<std::string> {
+    return key == "c" ? std::nullopt : std::optional<std::string>("found");
+  });
+  EXPECT_THAT(resolved_, testing::UnorderedElementsAre("a:found", "b:found"));
+  EXPECT_EQ(1U, queue_.size());
+}
+
+TEST_F(OnDemandRequestQueueTest, TimedOutRequestsGetOnePostPerWorker) {
+  NiceMock<Event::MockDispatcher> worker;
+  auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
+  EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
+  queue_.add("a", &worker, recorder("first"), nullptr, milliseconds(100));
+  queue_.add("a", &worker, recorder("second"), nullptr, milliseconds(100));
+
+  EXPECT_CALL(worker, post(_));
+  timer->invokeCallback();
+  EXPECT_THAT(resolved_, ElementsAre("first:timeout", "second:timeout"));
+}
+
 // Requests in flight share the first one's timer and time out together.
 TEST_F(OnDemandRequestQueueTest, RequestsInFlightShareTheTimeout) {
   auto* timer = new Event::MockTimer(&dispatcher_);
   EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
-  queue_.add("a", recorder("first"), nullptr, milliseconds(100));
+  queue_.add("a", nullptr, recorder("first"), nullptr, milliseconds(100));
 
   // A joiner does not start another timer, even with a longer timeout.
   time_system_.advanceTimeWait(milliseconds(60));
-  queue_.add("a", recorder("joiner"), nullptr, milliseconds(500));
+  queue_.add("a", nullptr, recorder("joiner"), nullptr, milliseconds(500));
   // Another key has its own timer.
   auto* other_timer = new Event::MockTimer(&dispatcher_);
   EXPECT_CALL(*other_timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*other_timer, enableTimer(milliseconds(500), _));
-  queue_.add("b", recorder("other"), nullptr, milliseconds(500));
+  queue_.add("b", nullptr, recorder("other"), nullptr, milliseconds(500));
 
   timer->invokeCallback();
   EXPECT_THAT(resolved_, ElementsAre("first:timeout", "joiner:timeout"));
@@ -115,7 +159,7 @@ TEST_F(OnDemandRequestQueueTest, RequestAfterTheTimeoutStartsANewOne) {
   auto* timer = new Event::MockTimer(&dispatcher_);
   EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
-  queue_.add("a", recorder("first"), nullptr, milliseconds(100));
+  queue_.add("a", nullptr, recorder("first"), nullptr, milliseconds(100));
   timer->invokeCallback();
   EXPECT_THAT(resolved_, ElementsAre("first:timeout"));
   EXPECT_TRUE(queue_.empty());
@@ -123,7 +167,7 @@ TEST_F(OnDemandRequestQueueTest, RequestAfterTheTimeoutStartsANewOne) {
   auto* next_timer = new Event::MockTimer(&dispatcher_);
   EXPECT_CALL(*next_timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*next_timer, enableTimer(milliseconds(100), _));
-  queue_.add("a", recorder("second"), nullptr, milliseconds(100));
+  queue_.add("a", nullptr, recorder("second"), nullptr, milliseconds(100));
   EXPECT_EQ(1U, queue_.size());
   next_timer->invokeCallback();
   EXPECT_THAT(resolved_, ElementsAre("first:timeout", "second:timeout"));
@@ -136,7 +180,7 @@ TEST_F(OnDemandRequestQueueTest, AnswerStopsTheTimer) {
   bool timer_destroyed = false;
   timer->timer_destroyed_ = &timer_destroyed;
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
-  queue_.add("a", recorder("first"), nullptr, milliseconds(100));
+  queue_.add("a", nullptr, recorder("first"), nullptr, milliseconds(100));
   EXPECT_FALSE(timer_destroyed);
 
   queue_.resolve("a", "found");
@@ -146,11 +190,11 @@ TEST_F(OnDemandRequestQueueTest, AnswerStopsTheTimer) {
 
 // Requests without a timeout keep waiting when the others time out.
 TEST_F(OnDemandRequestQueueTest, UnboundedRequestsOutliveTheTimeout) {
-  queue_.add("a", recorder("unbounded"), nullptr, std::nullopt);
+  queue_.add("a", nullptr, recorder("unbounded"), nullptr, std::nullopt);
   auto* timer = new Event::MockTimer(&dispatcher_);
   EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
-  queue_.add("a", recorder("bounded"), nullptr, milliseconds(100));
+  queue_.add("a", nullptr, recorder("bounded"), nullptr, milliseconds(100));
 
   timer->invokeCallback();
   EXPECT_THAT(resolved_, ElementsAre("bounded:timeout"));
@@ -196,7 +240,7 @@ TEST_F(OnDemandRequestQueueTest, HandleOutlivesTheQueue) {
     Queue short_lived(dispatcher_, "timeout");
     auto registration = std::make_shared<Queue::Registration>();
     handle = Queue::createHandle(dispatcher_, registration);
-    short_lived.add("a", recorder("a"), std::move(registration), std::nullopt);
+    short_lived.add("a", nullptr, recorder("a"), std::move(registration), std::nullopt);
   }
   handle.reset();
   EXPECT_TRUE(resolved_.empty());
@@ -251,12 +295,12 @@ TEST_F(OnDemandRequestQueueTest, TransferJoinsTheTimeoutOfTheSuccessor) {
   auto* successor_timer = new Event::MockTimer(&dispatcher_);
   EXPECT_CALL(*successor_timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*successor_timer, enableTimer(milliseconds(200), _));
-  successor.add("a", recorder("successor"), nullptr, milliseconds(200));
+  successor.add("a", nullptr, recorder("successor"), nullptr, milliseconds(200));
 
   auto* timer = new Event::MockTimer(&dispatcher_);
   EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
-  queue_.add("a", recorder("moved"), nullptr, milliseconds(100));
+  queue_.add("a", nullptr, recorder("moved"), nullptr, milliseconds(100));
   queue_.transferTo(successor);
 
   successor_timer->invokeCallback();
