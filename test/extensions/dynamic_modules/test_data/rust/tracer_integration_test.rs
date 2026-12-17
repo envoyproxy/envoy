@@ -27,8 +27,8 @@ fn init() -> bool {
   true
 }
 
-/// Tracer factory: selects the implementation by `tracer_name`. Returning `None` for an
-/// unknown name causes Envoy to reject the tracer configuration at config load time.
+/// Accepts only the tracer name `test_tracer`. Returning `None` for any other name causes Envoy
+/// to reject the tracer configuration at config load time.
 fn new_tracer_config_fn(
   ctx: TracerConfigContext,
   name: &str,
