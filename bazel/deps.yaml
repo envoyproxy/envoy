@@ -1034,7 +1034,7 @@ rules_apple:
   project_name: "Apple Rules for Bazel"
   project_desc: "Bazel rules for Apple platforms"
   project_url: "https://github.com/bazelbuild/rules_apple"
-  release_date: "2026-10-30"
+  release_date: "2026-12-10"
   use_category:
   - build
   license: "Apache-2.0"
