@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -124,6 +126,21 @@ public:
 };
 
 /**
+ * How one attempt of an upstream HTTP request to a host went, as Envoy observed it.
+ */
+struct UpstreamRequestOutcome {
+  // The status of the response headers the host sent, or empty when the attempt ended before any
+  // arrived, such as on a timeout, a reset, a cancelled hedge or a downstream disconnect.
+  std::optional<uint64_t> response_code;
+  // The time from when the whole request was sent to the host, or from when its headers were sent
+  // if the response headers arrived first, until the host's response headers arrived. When no
+  // response headers arrived, the time from when the whole request was sent until the attempt
+  // ended, which is only a lower bound of the host's latency. For a CONNECT or upgrade request,
+  // whose body waits for the host's answer, the request headers count as the whole request.
+  std::chrono::nanoseconds latency{0};
+};
+
+/**
  * Base interface for attaching LbPolicy-specific data to individual hosts.
  * This allows LbPolicy implementations to store per-host data that is used
  * to make load balancing decisions.
@@ -151,6 +168,28 @@ public:
                                         OptRef<const StreamInfo::StreamInfo> /*stream_info*/) {
     return absl::OkStatus();
   }
+
+  /**
+   * @return true if this host data wants onUpstreamRequestOutcome() callbacks.
+   */
+  virtual bool receivesUpstreamRequestOutcome() const { return false; }
+
+  /**
+   * Invoked at most once for each attempt of an upstream HTTP request that Envoy sent to this host.
+   * It is called when the host's response headers arrive, before upstream HTTP filters and the
+   * router see them, or when the attempt ends without response headers after the whole request was
+   * sent. Retried attempts and cancelled hedges are reported too. An attempt that ends without
+   * response headers before the whole request was sent, such as on an upstream HTTP filter local
+   * reply or a client disconnect during the upload, is not reported. A response that Envoy
+   * synthesizes before the request headers are sent, as the TCP and UDP upstreams do, is not
+   * reported.
+   * NOTE: this method may be called concurrently from multiple threads, including the main
+   * thread when an async client request runs there. Please ensure that the implementation is
+   * thread-safe.
+   *
+   * @param outcome supplies how the attempt ended.
+   */
+  virtual void onUpstreamRequestOutcome(const UpstreamRequestOutcome& /*outcome*/) {}
 };
 
 using HostLbPolicyDataPtr = std::unique_ptr<HostLbPolicyData>;

@@ -1,0 +1,5 @@
+Added ``HostLbPolicyData::onUpstreamRequestOutcome()``, which per-host data of a load balancing
+policy opts into with ``receivesUpstreamRequestOutcome()``. It reports each attempt of an upstream
+HTTP request to the host when the host's response headers arrive, with their status and latency, or
+when the attempt ends without them after the whole request was sent, so a latency-aware policy no
+longer needs a companion HTTP filter.

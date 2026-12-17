@@ -25,6 +25,7 @@
 #include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/upstream/host_utility.h"
 
 namespace Envoy {
 namespace Router {
@@ -186,6 +187,34 @@ Http::FilterMetadataStatus UpstreamCodecFilter::decodeMetadata(Http::MetadataMap
   return Http::FilterMetadataStatus::Continue;
 }
 
+void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeaderMap& headers) {
+  const StreamInfo::StreamInfo& stream_info = callbacks_->upstreamCallbacks()->upstreamStreamInfo();
+  const OptRef<const StreamInfo::UpstreamInfo> upstream_info = stream_info.upstreamInfo();
+  const Upstream::HostDescriptionConstSharedPtr host = upstream_info->upstreamHost();
+  if (host == nullptr || host->lbPolicyDataCount() == 0) {
+    return;
+  }
+  const uint64_t response_code = Http::Utility::getResponseStatus(headers);
+  if (Http::CodeUtility::is1xx(response_code) &&
+      response_code != enumToInt(Http::Code::SwitchingProtocols)) {
+    return;
+  }
+  const StreamInfo::UpstreamTiming& timing = upstream_info->upstreamTiming();
+  // The TCP and UDP upstreams synthesize their response before the codec sends the request headers,
+  // so that response is not the host's.
+  if (!timing.first_upstream_tx_byte_sent_.has_value()) {
+    return;
+  }
+  // Timing from the last request byte keeps a slow upload from counting against the host. A
+  // response that arrives before the whole request was sent is timed from the request headers.
+  const MonotonicTime request_sent_time =
+      timing.last_upstream_tx_byte_sent_.value_or(timing.first_upstream_tx_byte_sent_.value());
+  Upstream::HostUtility::reportUpstreamRequestOutcome(
+      *host,
+      {response_code, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          timing.first_upstream_rx_byte_received_.value() - request_sent_time)});
+}
+
 bool UpstreamCodecFilter::maybeHandleDeferredReset() {
   if (!deferred_reset_.has_value()) {
     return false;
@@ -237,6 +266,7 @@ void UpstreamCodecFilter::CodecBridge::decodeHeaders(Http::ResponseHeaderMapPtr&
   // byte.
   filter_.upstreamTiming().onFirstUpstreamRxByteReceived(
       filter_.callbacks_->dispatcher().timeSource());
+  filter_.reportResponseToLbPolicyData(*headers);
 
   if (filter_.callbacks_->upstreamCallbacks()->pausedForConnect() &&
       ((Http::CodeUtility::is2xx(Http::Utility::getResponseStatus(*headers))))) {
