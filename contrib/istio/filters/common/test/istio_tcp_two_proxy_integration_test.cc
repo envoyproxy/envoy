@@ -72,6 +72,23 @@ typed_config:
 )EOF";
   }
 
+  // A set_filter_state filter that sets one string filter state on new connections (e.g.
+  // io.istio.tls_group, as istiod does on a waypoint's HBONE listener).
+  static std::string setFilterStateYaml(absl::string_view key, absl::string_view value) {
+    return std::format(R"EOF(
+name: envoy.filters.network.set_filter_state
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
+  on_new_connection:
+  - object_key: {}
+    factory_key: envoy.string
+    format_string:
+      text_format_source:
+        inline_string: "{}"
+)EOF",
+                       key, value);
+  }
+
   std::string metadataExchangeYaml(const std::string& name, const std::string& protocol) const {
     envoy::tcp::metadataexchange::config::MetadataExchange config;
     config.set_protocol(protocol);
@@ -140,16 +157,21 @@ typed_config:
         filename: "{}/servercert.pem"
       private_key:
         filename: "{}/serverkey.pem"
+    tls_params:
+      ecdh_curves: [{}]
 )EOF",
-                                                   certs, certs);
-    const std::string upstream_tls = R"EOF(
+                                                   certs, certs, ecdh_curve_);
+    const std::string upstream_tls = std::format(R"EOF(
 name: envoy.transport_sockets.tls
 typed_config:
   "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
   common_tls_context:
     alpn_protocols:
     - istio2
-)EOF";
+    tls_params:
+      ecdh_curves: [{}]
+)EOF",
+                                                 ecdh_curve_);
 
     // 1. Raw TCP app the SERVER sidecar forwards to.
     setUpstreamCount(1);
@@ -213,14 +235,19 @@ typed_config:
     }
     const std::string upstream_mx =
         metadataExchangeYaml("envoy.filters.network.upstream.metadata_exchange", mx_protocol_);
+    const std::string client_stats = statsFilterYaml(client_stats_extra_);
     config_helper_.addConfigModifier(
-        [upstream_tls, upstream_mx](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+        [upstream_tls, upstream_mx, client_stats, client_filter_state = client_filter_state_yaml_](
+            envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
           auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
           listener->set_name("outbound");
           listener->set_traffic_direction(envoy::config::core::v3::OUTBOUND);
           auto* fc = listener->mutable_filter_chains(0);
           fc->clear_filters();
-          *fc->add_filters() = networkFilter(statsFilterYaml());
+          if (!client_filter_state.empty()) {
+            *fc->add_filters() = networkFilter(client_filter_state);
+          }
+          *fc->add_filters() = networkFilter(client_stats);
           *fc->add_filters() = networkFilter(tcpProxyFilterYaml());
 
           auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
@@ -288,12 +315,19 @@ typed_config:
   // negotiates ALPN "istio2"; setting this to something else makes the filter see
   // a mismatch (alpn_protocol_not_found, no peer exchanged).
   std::string mx_protocol_{"istio2"};
+  // The only ecdh_curves group on both ends of the TLS hop, so the negotiated group doesn't
+  // depend on Envoy's defaults (which differ for BoringSSL-FIPS).
+  std::string ecdh_curve_{"X25519MLKEM768"};
   // For TestTCPMXAdditionalLabels: node LABELS keys to carry as extra peer labels,
   // an extra istio.stats body (a `role` dimension) on the server, and the client's
   // `role` label value.
   std::vector<std::string> mx_additional_labels_;
   std::string server_stats_extra_;
   std::string client_role_;
+  // Extra istio.stats body on the CLIENT, and an optional set_filter_state filter
+  // (setFilterStateYaml) first on its listener.
+  std::string client_stats_extra_;
+  std::string client_filter_state_yaml_;
   // Raw version node label per side. Tests set it apart from the canonical revision
   // ("v1") to check which label a peer's version comes from.
   std::string client_version_{"v1"};
@@ -342,6 +376,7 @@ TEST_P(IstioTcpTwoProxyIntegrationTest, TcpStatsBothSidecars) {
   EXPECT_EQ("destination", tagValue(*server, "reporter").value_or(""));
   EXPECT_EQ("client-v1", tagValue(*server, "source_workload").value_or(""));
   EXPECT_EQ("server-v1", tagValue(*server, "destination_workload").value_or(""));
+  EXPECT_EQ("X25519MLKEM768", tagValue(*server, "connection_tls_group").value_or(""));
 
   // CLIENT sidecar (OUTBOUND): reporter=source, destination identity from the
   // upstream (server) MX peer, source identity from the client node.
@@ -351,6 +386,7 @@ TEST_P(IstioTcpTwoProxyIntegrationTest, TcpStatsBothSidecars) {
   EXPECT_EQ("source", tagValue(*client, "reporter").value_or(""));
   EXPECT_EQ("client-v1", tagValue(*client, "source_workload").value_or(""));
   EXPECT_EQ("server-v1", tagValue(*client, "destination_workload").value_or(""));
+  EXPECT_EQ("X25519MLKEM768", tagValue(*client, "connection_tls_group").value_or(""));
 
   // The connection closed cleanly through both sidecars (the exact teardown the
   // earlier single-Envoy self-chain could not drive), and bytes were counted on BOTH
@@ -366,6 +402,29 @@ TEST_P(IstioTcpTwoProxyIntegrationTest, TcpStatsBothSidecars) {
   EXPECT_NE(waitForIstioCounter(test_server_->statStore(), "istio_tcp_received_bytes_total"),
             nullptr);
   EXPECT_NE(waitForIstioCounter(test_server_->statStore(), "istio_tcp_sent_bytes_total"), nullptr);
+}
+
+// use the client Envoy as the waypoint because it has the TLS upstream
+TEST_P(IstioTcpTwoProxyIntegrationTest, WaypointUpstreamTlsGroup) {
+  client_stats_extra_ = "  reporter: SERVER_GATEWAY\n";
+  client_filter_state_yaml_ = setFilterStateYaml("io.istio.tls_group", "X25519MLKEM768");
+  ecdh_curve_ = "P-256";
+  initializeTcpProxies();
+  driveTcpConnection();
+
+  auto waypoint =
+      waitForIstioCounter(test_server_->statStore(), "istio_tcp_connections_opened_total");
+  ASSERT_NE(waypoint, nullptr);
+  EXPECT_EQ("waypoint", tagValue(*waypoint, "reporter").value_or(""));
+  EXPECT_EQ("X25519MLKEM768", tagValue(*waypoint, "connection_tls_group").value_or(""));
+  EXPECT_EQ("P-256", tagValue(*waypoint, "upstream_tls_group").value_or(""));
+
+  // a sidecar never fills upstream_tls_group
+  auto server =
+      waitForIstioCounter(server_sidecar_->statStore(), "istio_tcp_connections_opened_total");
+  ASSERT_NE(server, nullptr);
+  EXPECT_EQ("P-256", tagValue(*server, "connection_tls_group").value_or(""));
+  EXPECT_EQ("unknown", tagValue(*server, "upstream_tls_group").value_or(""));
 }
 
 // Related upstream e2e: tcp_metadata_exchange/TestTCPMetadataExchange (ALPN-found branch).
