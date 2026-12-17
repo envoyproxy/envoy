@@ -67,16 +67,16 @@
 namespace Envoy {
 namespace Router {
 
-const std::string& RouteConfigBuildContext::internClusterName(absl::string_view cluster_name) {
+const std::string& RouteConfigBuildContext::storeClusterName(absl::string_view cluster_name) {
   if (cluster_name.empty()) {
     return EMPTY_STRING;
   }
   if (const auto it = cluster_name_index_.find(cluster_name); it != cluster_name_index_.end()) {
     return *it->second;
   }
-  const std::string& interned = common_config_.addClusterNameToPool(cluster_name);
-  cluster_name_index_.emplace(interned, &interned);
-  return interned;
+  const std::string& stored = common_config_.addClusterNameToPool(cluster_name);
+  cluster_name_index_.emplace(stored, &stored);
+  return stored;
 }
 
 absl::StatusOr<RetryPolicyConstSharedPtr> RouteConfigBuildContext::getOrCreateRetryPolicy(
@@ -583,7 +583,7 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
                                        Init::Manager& init_manager,
                                        RouteConfigBuildContext& build_context,
                                        absl::Status& creation_status)
-    : vhost_(vhost), cluster_name_(build_context.internClusterName(route.route().cluster())),
+    : vhost_(vhost), cluster_name_(build_context.storeClusterName(route.route().cluster())),
       route_name_(route.name()),
       timeout_(PROTOBUF_GET_MS_OR_DEFAULT(route.route(), timeout, DEFAULT_ROUTE_TIMEOUT_MS)),
       idle_timeout_(PROTOBUF_GET_MS_OR_DEFAULT(route.route(), idle_timeout, 0)),

@@ -224,18 +224,19 @@ class CommonVirtualHostImpl;
 using CommonVirtualHostSharedPtr = std::shared_ptr<CommonVirtualHostImpl>;
 
 /**
- * Transient build-time context scoped to RouteMatcher construction. Interns route cluster names
- * into CommonConfigImpl's pointer-stable pool and deduplicates identical immutable RetryPolicyImpl
- * instances across virtual hosts and routes. Never stored on constructed routes or virtual hosts.
+ * Transient build-time context scoped to RouteMatcher construction. Stores deduplicated route
+ * cluster names in CommonConfigImpl's pointer-stable pool and deduplicates identical immutable
+ * RetryPolicyImpl instances across virtual hosts and routes. Never stored on constructed routes or
+ * virtual hosts.
  */
 class RouteConfigBuildContext {
 public:
   explicit RouteConfigBuildContext(CommonConfigImpl& common_config)
       : common_config_(common_config) {}
 
-  // Returns a reference to an interned copy of `cluster_name` owned by `common_config_`, or
+  // Returns a reference to a stored copy of `cluster_name` owned by `common_config_`, or
   // EMPTY_STRING when `cluster_name` is empty.
-  const std::string& internClusterName(absl::string_view cluster_name);
+  const std::string& storeClusterName(absl::string_view cluster_name);
 
   // Returns a shared immutable RetryPolicyImpl for `retry_policy`, reusing an existing instance
   // if an identical RetryPolicy proto was already built in this route configuration.
@@ -1160,7 +1161,7 @@ private:
   // Keep a copy of the shared pointer to the shared part of the virtual host. This is needed
   // to keep the shared part alive while the route is alive.
   const CommonVirtualHostSharedPtr vhost_;
-  // Interned in `vhost_->globalRouteConfig()` (or EMPTY_STRING when unset).
+  // Stored in `vhost_->globalRouteConfig()` (or EMPTY_STRING when unset).
   const std::string& cluster_name_;
   const std::string route_name_;
   RetryPolicyConstSharedPtr retry_policy_;
@@ -1399,7 +1400,7 @@ struct RouteActionContext {
   // Init manager that the routes created by the match tree should use to warm up their resources.
   // This is only valid while the route configuration is being constructed and must never be stored.
   Init::Manager& init_manager;
-  // Transient build-time context for cluster name interning and retry policy deduplication.
+  // Transient build-time context for cluster name storage and retry policy deduplication.
   // Only valid while the route configuration is being constructed and must never be stored.
   RouteConfigBuildContext& build_context;
 };
@@ -1599,7 +1600,10 @@ private:
   std::unique_ptr<PerFilterConfigs> per_filter_configs_;
   RouteMetadataPackPtr metadata_;
   RouteSpecifierList route_specifiers_;
-  // Pointer-stable pool of interned route cluster names kept alive as long as any route exists.
+  // Pointer-stable pool of deduplicated route cluster names scoped to this CommonConfigImpl.
+  // Populated only during RouteMatcher construction (ConfigImpl snapshots are immutable), and
+  // freed all at once when this CommonConfigImpl is destroyed after a new RDS/VHDS update replaces
+  // it and all in-flight routes (which retain CommonVirtualHostImpl -> CommonConfigImpl) finish.
   std::forward_list<std::string> cluster_name_pool_;
   // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
   const uint32_t max_direct_response_body_size_bytes_;

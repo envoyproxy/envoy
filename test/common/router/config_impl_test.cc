@@ -5507,7 +5507,7 @@ virtual_hosts:
                   .empty());
 }
 
-TEST_F(RouteMatcherTest, ClusterNameInterning) {
+TEST_F(RouteMatcherTest, ClusterNameDeduplication) {
   const std::string yaml = R"EOF(
 virtual_hosts:
 - name: vh1
@@ -5597,7 +5597,7 @@ virtual_hosts:
   ASSERT_NE(nullptr, r_direct2);
 
   // Routes referencing the same cluster across virtual hosts and match trees share the exact same
-  // interned std::string instance.
+  // stored std::string instance.
   EXPECT_EQ(&r_a->routeEntry()->clusterName(), &r_b->routeEntry()->clusterName());
   EXPECT_EQ(&r_a->routeEntry()->clusterName(), &r_c->routeEntry()->clusterName());
   EXPECT_EQ(&r_a->routeEntry()->clusterName(), &r_m->routeEntry()->clusterName());
@@ -5614,7 +5614,7 @@ virtual_hosts:
   EXPECT_TRUE(direct1_base->clusterName().empty());
   EXPECT_EQ(&direct1_base->clusterName(), &direct2_base->clusterName());
 
-  // Interned cluster names remain valid as long as any route is alive, even after ConfigImpl is
+  // Stored cluster names remain valid as long as any route is alive, even after ConfigImpl is
   // released, because each route retains CommonVirtualHostImpl -> CommonConfigImpl.
   config.reset();
   EXPECT_EQ("shared_long_cluster_name_exceeding_sso_threshold_1", r_a->routeEntry()->clusterName());
