@@ -1102,6 +1102,9 @@ void ConnectionImpl::onWriteReady() {
     // write callback. This can happen if we manage to complete the SSL handshake in the write
     // callback, raise a connected event, and close the connection.
     if (resetDrainRequested() && socket_->isOpen()) {
+      // A failed write other than ECONNRESET is recorded as a local reset. This includes a peer
+      // reset after the peer's FIN, because Linux fails the write with EPIPE and transport sockets
+      // do not report that as a reset.
       closeConnectionImmediately();
     } else {
       closeSocket(ConnectionEvent::RemoteClose);
