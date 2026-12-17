@@ -6,13 +6,14 @@
 #include <vector>
 
 #include "envoy/config/core/v3/grpc_service.pb.h"
-#include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/extensions/common/ratelimit/v3/ratelimit.pb.h"
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/common/macros.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/headers.h"
+#include "source/common/router/retry_policy_impl.h"
 #include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
@@ -20,6 +21,32 @@ namespace Extensions {
 namespace Filters {
 namespace Common {
 namespace RateLimit {
+namespace {
+
+// Shared zero-retry policy for non-idempotent CONSUME calls. Returning nullptr from
+// createRetryState() also blocks header-driven retries (such as x-envoy-retry-on in
+// GrpcService.initial_metadata) without constructing a RetryPolicyImpl per call.
+class NoRetryPolicy : public Router::RetryPolicyImpl {
+public:
+  uint32_t numRetries() const override { return 0; }
+  Router::RetryStatePtr createRetryState(Http::RequestHeaderMap&, const Upstream::ClusterInfo&,
+                                         Server::Configuration::CommonFactoryContext&,
+                                         Event::Dispatcher&, Upstream::ResourcePriority,
+                                         OptRef<StreamInfo::StreamInfo>) const override {
+    return nullptr;
+  }
+};
+
+const Router::RetryPolicyConstSharedPtr& noRetryPolicy() {
+  CONSTRUCT_ON_FIRST_USE(Router::RetryPolicyConstSharedPtr, std::make_shared<NoRetryPolicy>());
+}
+
+std::string formatQuotaMode(envoy::service::ratelimit::v3::QuotaMode mode) {
+  const std::string& name = envoy::service::ratelimit::v3::QuotaMode_Name(mode);
+  return name.empty() ? std::to_string(static_cast<int>(mode)) : name;
+}
+
+} // namespace
 
 GrpcClientImpl::GrpcClientImpl(const Grpc::RawAsyncClientSharedPtr& async_client,
                                const std::optional<std::chrono::milliseconds>& timeout)
@@ -113,9 +140,7 @@ void GrpcClientImpl::limit(RequestCallbacks& callbacks, const std::string& domai
   if (quota_mode == envoy::service::ratelimit::v3::QuotaMode::CONSUME) {
     // CONSUME is non-idempotent: override any GrpcService.retry_policy so transport errors or
     // resets cannot automatically replay a usage deduction.
-    envoy::config::route::v3::RetryPolicy no_retry_policy;
-    no_retry_policy.mutable_num_retries()->set_value(0);
-    options.setRetryPolicy(no_retry_policy);
+    options.setRetryPolicy(noRetryPolicy());
   }
   auto inflight_request =
       async_client_->send(service_method_, request, *this, parent_span, options);
@@ -137,8 +162,7 @@ void GrpcClientImpl::onSuccess(
     ENVOY_LOG_EVERY_POW_2_TO_LOGGER(
         Logger::Registry::getLog(Logger::Id::filter), warn,
         "rate limit response quota_mode mismatch: requested={} received={}",
-        envoy::service::ratelimit::v3::QuotaMode_Name(requested_quota_mode),
-        envoy::service::ratelimit::v3::QuotaMode_Name(response->quota_mode()));
+        formatQuotaMode(requested_quota_mode), formatQuotaMode(response->quota_mode()));
     auto call_backs = callbacks_;
     callbacks_ = nullptr;
     request_ = nullptr;

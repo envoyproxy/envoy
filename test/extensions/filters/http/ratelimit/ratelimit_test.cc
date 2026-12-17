@@ -4104,6 +4104,22 @@ rate_limits:
                                std::move(short_statuses), nullptr, nullptr, "", nullptr);
   ASSERT_EQ(calls->size(), 1);
   EXPECT_TRUE((*calls)[0].statuses.empty());
+
+  // Empty statuses list (non-null, size 0) also passes empty statuses span without warning.
+  calls->clear();
+  setUpTest(yaml);
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK,
+                               std::make_unique<Filters::Common::RateLimit::DescriptorStatusList>(),
+                               nullptr, nullptr, "", nullptr);
+  ASSERT_EQ(calls->size(), 1);
+  EXPECT_TRUE((*calls)[0].statuses.empty());
 }
 
 TEST_F(HttpRateLimitFilterTest, ResponseConsumerNullDownstreamCallbacks) {

@@ -245,7 +245,9 @@ requires the rate limit service to echo the requested ``quota_mode`` in ``RateLi
 treats any mismatch as a service error. Echo validation for ``DEFAULT`` requests can be temporarily
 disabled with ``envoy.reloadable_features.ratelimit_validate_default_quota_mode_echo``. The filter
 skips ``CONSUME`` when this filter rejects the request locally, and records stream-done failures in
-``stream_done_error``.
+``stream_done_error``. Because ``CONSUME`` is non-idempotent, Envoy disables retries on ``CONSUME``
+calls for ``envoy_grpc`` clients (overriding ``GrpcService.retry_policy``); ``google_grpc`` clients
+control retries separately through gRPC ``channel_args`` and ``service_config``.
 
 .. warning::
 

@@ -116,6 +116,18 @@ Envoy::RateLimit::DescriptorStatus convertDescriptorStatus(
   return result;
 }
 
+void callLimit(Filters::Common::RateLimit::Client& client,
+               Filters::Common::RateLimit::RequestCallbacks& callbacks, const std::string& domain,
+               const std::vector<Envoy::RateLimit::Descriptor>& descriptors,
+               Tracing::Span& parent_span, const StreamInfo::StreamInfo& stream_info,
+               uint32_t hits_addend, envoy::service::ratelimit::v3::QuotaMode quota_mode) {
+  if (quota_mode == envoy::service::ratelimit::v3::QuotaMode::DEFAULT) {
+    client.limit(callbacks, domain, descriptors, parent_span, stream_info, hits_addend);
+  } else {
+    client.limit(callbacks, domain, descriptors, parent_span, stream_info, hits_addend, quota_mode);
+  }
+}
+
 class HitsAddendObjectFactory : public StreamInfo::FilterState::ObjectFactory {
 public:
   std::string name() const override { return std::string(HitsAddendFilterStateKey); }
@@ -243,13 +255,8 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
   if (!descriptors_.empty()) {
     state_ = State::Calling;
     initiating_call_ = true;
-    if (config_->requestQuotaMode() == envoy::service::ratelimit::v3::QuotaMode::DEFAULT) {
-      client_->limit(*this, getDomain(), descriptors_, callbacks_->activeSpan(),
-                     callbacks_->streamInfo(), getHitAddend());
-    } else {
-      client_->limit(*this, getDomain(), descriptors_, callbacks_->activeSpan(),
-                     callbacks_->streamInfo(), getHitAddend(), config_->requestQuotaMode());
-    }
+    callLimit(*client_, *this, getDomain(), descriptors_, callbacks_->activeSpan(),
+              callbacks_->streamInfo(), getHitAddend(), config_->requestQuotaMode());
     initiating_call_ = false;
   }
 }
@@ -414,14 +421,9 @@ void Filter::onDestroy() {
       std::shared_ptr<OnStreamDoneCallBack> callback =
           std::make_shared<OnStreamDoneCallBack>(shared_client, cluster_, config_);
       callback->keepAlive();
-      if (config_->streamDoneQuotaMode() == envoy::service::ratelimit::v3::QuotaMode::DEFAULT) {
-        callback->client().limit(*callback, getDomain(), descriptors, Tracing::NullSpan::instance(),
-                                 callbacks_->streamInfo(), getHitAddend());
-      } else {
-        callback->client().limit(*callback, getDomain(), descriptors, Tracing::NullSpan::instance(),
-                                 callbacks_->streamInfo(), getHitAddend(),
-                                 config_->streamDoneQuotaMode());
-      }
+      callLimit(callback->client(), *callback, getDomain(), descriptors,
+                Tracing::NullSpan::instance(), callbacks_->streamInfo(), getHitAddend(),
+                config_->streamDoneQuotaMode());
       // If the limit() call fails directly then the detach() will be no-op.
       shared_client->detach();
     }
@@ -478,6 +480,12 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
         for (const auto& proto_status : *descriptor_statuses) {
           converted_statuses.push_back(convertDescriptorStatus(proto_status));
         }
+      } else if (!descriptor_statuses->empty()) {
+        ENVOY_LOG_EVERY_POW_2(
+            warn,
+            "rate limit response descriptor status count ({}) does not match descriptor count "
+            "({}); passing empty statuses to response_consumer",
+            descriptor_statuses->size(), descriptors_.size());
       } else {
         ENVOY_LOG(debug,
                   "rate limit response descriptor status count ({}) does not match descriptor "
@@ -570,6 +578,15 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
                                            *descriptor_statuses, *response_headers_to_add_);
   }
 
+  auto clear_route_cache_if_needed = [&]() {
+    if (clear_route_cache) {
+      if (auto downstream_cb = callbacks_->downstreamCallbacks(); downstream_cb.has_value()) {
+        downstream_cb->clearRouteCache();
+        route_cache_cleared_ = true;
+      }
+    }
+  };
+
   if (status == Filters::Common::RateLimit::LimitStatus::OverLimit && is_enforced()) {
     if (!skip_x_ratelimit_headers && descriptor_statuses != nullptr &&
         !descriptor_statuses->empty()) {
@@ -593,12 +610,7 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
   } else if (status == Filters::Common::RateLimit::LimitStatus::Error) {
     if (config_->failureModeAllow()) {
       cluster_->statsScope().counterFromStatName(stat_names.failure_mode_allowed_).inc();
-      if (clear_route_cache) {
-        if (auto downstream_cb = callbacks_->downstreamCallbacks(); downstream_cb.has_value()) {
-          downstream_cb->clearRouteCache();
-          route_cache_cleared_ = true;
-        }
-      }
+      clear_route_cache_if_needed();
       if (!initiating_call_) {
         appendRequestHeaders(req_headers_to_add);
         callbacks_->continueDecoding();
@@ -610,12 +622,7 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
                                  RcDetails::get().RateLimitError);
     }
   } else {
-    if (clear_route_cache) {
-      if (auto downstream_cb = callbacks_->downstreamCallbacks(); downstream_cb.has_value()) {
-        downstream_cb->clearRouteCache();
-        route_cache_cleared_ = true;
-      }
-    }
+    clear_route_cache_if_needed();
     if (!initiating_call_) {
       appendRequestHeaders(req_headers_to_add);
       callbacks_->continueDecoding();

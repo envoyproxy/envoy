@@ -11,9 +11,12 @@
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/extensions/filters/common/ratelimit/ratelimit_impl.h"
 
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/grpc/mocks.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/tracing/mocks.h"
+#include "test/mocks/upstream/cluster_info.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
@@ -344,23 +347,32 @@ TEST_F(RateLimitGrpcClientTest, QuotaModeRequestAndResponseEchoValidation) {
     EXPECT_EQ(request.quota_mode(), mode);
 
     EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(request), Ref(client_), _, _))
-        .WillOnce(
-            [this, mode](absl::string_view service_full_name, absl::string_view method_name,
+        .WillOnce([this,
+                   mode](absl::string_view service_full_name, absl::string_view method_name,
                          Buffer::InstancePtr&&, Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
                          const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
-              EXPECT_EQ("envoy.service.ratelimit.v3.RateLimitService", service_full_name);
-              EXPECT_EQ("ShouldRateLimit", method_name);
-              if (mode == QuotaMode::CONSUME) {
-                EXPECT_TRUE(options.retry_policy.has_value());
-                EXPECT_TRUE(options.retry_policy->retry_on().empty());
-                EXPECT_EQ(0U, options.retry_policy->num_retries().value());
-                EXPECT_EQ(nullptr, options.parsed_retry_policy);
-              } else {
-                EXPECT_FALSE(options.retry_policy.has_value());
-                EXPECT_EQ(nullptr, options.parsed_retry_policy);
-              }
-              return &async_request_;
-            });
+          EXPECT_EQ("envoy.service.ratelimit.v3.RateLimitService", service_full_name);
+          EXPECT_EQ("ShouldRateLimit", method_name);
+          if (mode == QuotaMode::CONSUME) {
+            EXPECT_FALSE(options.retry_policy.has_value());
+            EXPECT_NE(nullptr, options.parsed_retry_policy);
+            if (options.parsed_retry_policy != nullptr) {
+              EXPECT_EQ(0U, options.parsed_retry_policy->retryOn());
+              EXPECT_EQ(0U, options.parsed_retry_policy->numRetries());
+              Http::TestRequestHeaderMapImpl retry_headers{{"x-envoy-retry-on", "reset"}};
+              testing::NiceMock<Upstream::MockClusterInfo> cluster_info;
+              testing::NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
+              testing::NiceMock<Event::MockDispatcher> dispatcher;
+              EXPECT_EQ(nullptr, options.parsed_retry_policy->createRetryState(
+                                     retry_headers, cluster_info, factory_context, dispatcher,
+                                     Upstream::ResourcePriority::Default, std::nullopt));
+            }
+          } else {
+            EXPECT_FALSE(options.retry_policy.has_value());
+            EXPECT_EQ(nullptr, options.parsed_retry_policy);
+          }
+          return &async_request_;
+        });
 
     client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
                   stream_info_, 0, mode);
@@ -512,6 +524,24 @@ TEST_F(RateLimitGrpcClientTest, QuotaModeRequestAndResponseEchoValidation) {
     auto response = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
     response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
     // Unset quota_mode (DEFAULT != CONSUME).
+    EXPECT_CALL(request_callbacks_,
+                complete_(LimitStatus::Error, nullptr, nullptr, nullptr, "", nullptr));
+    client_.onSuccess(std::move(response), span_);
+  }
+
+  // 7) Unknown proto3 enum value in response quota_mode is treated as LimitStatus::Error and logs
+  // its integer value rather than an empty string.
+  {
+    envoy::service::ratelimit::v3::RateLimitRequest check_req;
+    GrpcClientImpl::createRequest(check_req, "foo", {{{{"foo", "bar"}}}}, 0, QuotaMode::CHECK);
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(check_req), Ref(client_), _, _))
+        .WillOnce(Return(&async_request_));
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0, QuotaMode::CHECK);
+
+    auto response = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
+    response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    response->set_quota_mode(static_cast<QuotaMode>(99));
     EXPECT_CALL(request_callbacks_,
                 complete_(LimitStatus::Error, nullptr, nullptr, nullptr, "", nullptr));
     client_.onSuccess(std::move(response), span_);
