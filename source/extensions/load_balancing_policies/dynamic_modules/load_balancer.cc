@@ -7,6 +7,17 @@ namespace Extensions {
 namespace LoadBalancingPolicies {
 namespace DynamicModules {
 
+void DynamicModuleHostLbPolicyData::onUpstreamRequestOutcome(
+    const Upstream::UpstreamRequestOutcome& outcome) {
+  // A logical DNS host replaces its address on re-resolution, so hold it for the call.
+  const Network::Address::InstanceConstSharedPtr address = host_.address();
+  const absl::string_view address_str = address->asStringView();
+  config_->on_upstream_request_outcome_(config_.get(), config_->in_module_config_,
+                                        {address_str.data(), address_str.size()},
+                                        static_cast<uint32_t>(outcome.response_code.value_or(0)),
+                                        static_cast<uint64_t>(outcome.latency.count()));
+}
+
 DynamicModuleLoadBalancer::DynamicModuleLoadBalancer(DynamicModuleLbConfigSharedPtr config,
                                                      const Upstream::PrioritySet& priority_set,
                                                      const std::string& cluster_name)

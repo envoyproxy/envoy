@@ -57,6 +57,8 @@ DynamicModuleLbConfig::create(const std::string& lb_policy_name, const std::stri
                           on_timer_);
   RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_server_initialized",
                           OnLbConfigServerInitializedType, on_server_initialized_);
+  RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_upstream_request_outcome",
+                          OnLbConfigUpstreamRequestOutcomeType, on_upstream_request_outcome_);
 
 #undef RESOLVE_OPTIONAL_SYMBOL
 
@@ -75,6 +77,7 @@ absl::Status DynamicModuleLbConfig::initializeInModuleConfig() {
   }
 
   stat_creation_frozen_ = true;
+  upstream_request_outcomes_frozen_ = true;
   return absl::OkStatus();
 }
 
@@ -137,6 +140,17 @@ bool DynamicModuleLbConfig::signalInitComplete() {
   return main_thread_state_->signalInitComplete();
 }
 
+bool DynamicModuleLbConfig::enableUpstreamRequestOutcomes() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // A child of another policy gets no host data, so it would never get a report.
+  if (upstream_request_outcomes_frozen_ || on_upstream_request_outcome_ == nullptr ||
+      main_thread_state_ == nullptr || !main_thread_state_->clusterPolicy()) {
+    return false;
+  }
+  receives_upstream_request_outcomes_ = true;
+  return true;
+}
+
 // =================================================================================================
 // TypedDynamicModuleLbConfig
 // =================================================================================================
@@ -144,10 +158,10 @@ bool DynamicModuleLbConfig::signalInitComplete() {
 absl::StatusOr<std::unique_ptr<TypedDynamicModuleLbConfig>>
 TypedDynamicModuleLbConfig::create(DynamicModuleLbConfigSharedPtr config,
                                    Server::Configuration::ServerFactoryContext& server_context,
-                                   Init::Manager& init_manager) {
+                                   Init::Manager& init_manager, bool cluster_policy) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
   auto typed_config = std::unique_ptr<TypedDynamicModuleLbConfig>(
-      new TypedDynamicModuleLbConfig(std::move(config), server_context));
+      new TypedDynamicModuleLbConfig(std::move(config), server_context, cluster_policy));
   RETURN_IF_NOT_OK(typed_config->config_->initializeInModuleConfig());
   typed_config->armServerInitializedHook(init_manager);
   return typed_config;
@@ -155,8 +169,8 @@ TypedDynamicModuleLbConfig::create(DynamicModuleLbConfigSharedPtr config,
 
 TypedDynamicModuleLbConfig::TypedDynamicModuleLbConfig(
     DynamicModuleLbConfigSharedPtr config,
-    Server::Configuration::ServerFactoryContext& server_context)
-    : config_(std::move(config)), server_context_(server_context),
+    Server::Configuration::ServerFactoryContext& server_context, bool cluster_policy)
+    : config_(std::move(config)), cluster_policy_(cluster_policy), server_context_(server_context),
       dispatcher_(server_context.mainThreadDispatcher()) {
   config_->setMainThreadState(this);
 }

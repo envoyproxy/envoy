@@ -777,6 +777,10 @@ TEST_F(DynamicModuleLbAbiTest, SignalInitCompleteNullConfigReturnsFalse) {
   EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(nullptr));
 }
 
+TEST_F(DynamicModuleLbAbiTest, EnableUpstreamRequestOutcomesNullConfigReturnsFalse) {
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes(nullptr));
+}
+
 TEST_F(DynamicModuleLbAbiTest, ScheduleNullConfigReturnsFalse) {
   EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
       nullptr, envoy_dynamic_module_type_lb_config_init_mode_AsyncPending));
@@ -822,6 +826,14 @@ TEST_F(DynamicModuleLbAbiTest, CalloutsAndTimersOffMainThreadTriggerBug) {
       run_off_main([&] { envoy_dynamic_module_callback_lb_config_signal_init_complete(nullptr); }),
       "envoy_dynamic_module_callback_lb_config_signal_init_complete must be called on "
       "the main thread");
+
+  EXPECT_ENVOY_BUG(
+      run_off_main([&] {
+        EXPECT_FALSE(
+            envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes(nullptr));
+      }),
+      "envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes must be "
+      "called on the main thread");
 }
 
 } // namespace

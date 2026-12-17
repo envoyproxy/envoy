@@ -47,6 +47,8 @@ using OnLbConfigHttpCalloutDoneType =
 using OnLbConfigTimerType = decltype(&envoy_dynamic_module_on_lb_config_timer);
 using OnLbConfigServerInitializedType =
     decltype(&envoy_dynamic_module_on_lb_config_server_initialized);
+using OnLbConfigUpstreamRequestOutcomeType =
+    decltype(&envoy_dynamic_module_on_lb_config_upstream_request_outcome);
 
 /**
  * Configuration for a dynamic module load balancer. This holds the loaded dynamic module and
@@ -88,9 +90,16 @@ public:
   OnLbConfigHttpCalloutDoneType on_http_callout_done_ = nullptr;
   OnLbConfigTimerType on_timer_ = nullptr;
   OnLbConfigServerInitializedType on_server_initialized_ = nullptr;
+  OnLbConfigUpstreamRequestOutcomeType on_upstream_request_outcome_ = nullptr;
 
   // The in-module configuration pointer.
   envoy_dynamic_module_type_lb_config_module_ptr in_module_config_{nullptr};
+
+  // Enables upstream request outcomes for the module. Only valid during on_lb_config_new of a
+  // cluster's own policy, since the load balancer reads it when it attaches its host data.
+  bool enableUpstreamRequestOutcomes();
+  // True once the module enabled upstream request outcomes.
+  bool receivesUpstreamRequestOutcomes() const { return receives_upstream_request_outcomes_; }
 
   // Main-thread HTTP callout and timer support.
   void setMainThreadState(TypedDynamicModuleLbConfig* main_thread_state) {
@@ -132,6 +141,10 @@ private:
 
   // Dereferenced only on the main thread, where the owner is alive.
   TypedDynamicModuleLbConfig* main_thread_state_ = nullptr;
+  bool receives_upstream_request_outcomes_ = false;
+  // Set once on_lb_config_new returns, after which upstream request outcomes can no longer be
+  // enabled.
+  bool upstream_request_outcomes_frozen_ = false;
 };
 
 /**
@@ -148,11 +161,14 @@ public:
    */
   static absl::StatusOr<std::unique_ptr<TypedDynamicModuleLbConfig>>
   create(DynamicModuleLbConfigSharedPtr config,
-         Server::Configuration::ServerFactoryContext& server_context, Init::Manager& init_manager);
+         Server::Configuration::ServerFactoryContext& server_context, Init::Manager& init_manager,
+         bool cluster_policy);
 
   ~TypedDynamicModuleLbConfig() override;
 
   const DynamicModuleLbConfigSharedPtr& config() const { return config_; }
+  // True when this is the cluster's own load balancing policy, not the child of another policy.
+  bool clusterPolicy() const { return cluster_policy_; }
   envoy_dynamic_module_type_http_callout_init_result
   sendHttpCallout(uint64_t* callout_id_out, absl::string_view cluster_name,
                   Http::RequestMessagePtr&& message, uint64_t timeout_milliseconds);
@@ -163,7 +179,8 @@ public:
 
 private:
   TypedDynamicModuleLbConfig(DynamicModuleLbConfigSharedPtr config,
-                             Server::Configuration::ServerFactoryContext& server_context);
+                             Server::Configuration::ServerFactoryContext& server_context,
+                             bool cluster_policy);
 
   uint64_t getNextCalloutId() { return next_callout_id_++; }
   void armServerInitializedHook(Init::Manager& init_manager);
@@ -202,6 +219,7 @@ private:
   };
 
   const DynamicModuleLbConfigSharedPtr config_;
+  const bool cluster_policy_;
   Server::Configuration::ServerFactoryContext& server_context_;
   Event::Dispatcher& dispatcher_;
   std::unique_ptr<Init::TargetImpl> init_target_;
