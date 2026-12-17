@@ -521,10 +521,15 @@ protected:
     return absl::StrCat(locality.region(), "/", locality.zone(), "/", locality.sub_zone());
   }
 
+  // Full name of a priority-0 per-locality gauge.
+  static std::string localityGaugeName(size_t i, const std::string& name) {
+    return absl::StrCat("load_aware_locality.priority.0.locality.", localityGaugeLabel(i), ".",
+                        name);
+  }
+
   // Value of a priority-0 per-locality gauge; fails the test if the gauge does not exist.
   uint64_t localityGauge(size_t i, const std::string& name) {
-    const std::string full_name =
-        absl::StrCat("load_aware_locality.priority.0.locality.", localityGaugeLabel(i), ".", name);
+    const std::string full_name = localityGaugeName(i, name);
     auto gauge = cluster_info_.stats_store_.findGaugeByString(full_name);
     EXPECT_TRUE(gauge.has_value()) << full_name;
     return gauge.has_value() ? gauge->value() : 0;
@@ -1454,8 +1459,7 @@ TEST_F(LoadAwareLocalityLbTest, LocalityGaugesReleasedWhenLocalityLeaves) {
   auto locality_b = makeHosts(1);
   setupLocalities({locality_a, locality_b});
   createLb();
-  const std::string gauge_b = absl::StrCat("load_aware_locality.priority.0.locality.",
-                                           localityGaugeLabel(1), ".routing_share");
+  const std::string gauge_b = localityGaugeName(1, "routing_share");
   EXPECT_NE(nullptr, TestUtility::findGauge(store, gauge_b));
 
   reshapeLocalities(0, {locality_a}, {}, locality_b);

@@ -42,7 +42,7 @@ LoadAwareLocalityLoadBalancer::LoadAwareLocalityLoadBalancer(
     : priority_set_(priority_set), stats_scope_(cluster_info.statsScope()),
       lb_stats_{
           ALL_LOAD_AWARE_LOCALITY_STATS(POOL_COUNTER_PREFIX(stats_scope_, "load_aware_locality"))},
-      stat_name_pool_(cluster_info.statsScope().symbolTable()),
+      stat_name_pool_(stats_scope_.symbolTable()),
       utilization_stat_name_(stat_name_pool_.add("utilization")),
       routing_share_stat_name_(stat_name_pool_.add("routing_share")),
       reporting_hosts_stat_name_(stat_name_pool_.add("reporting_hosts")),
