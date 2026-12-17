@@ -226,27 +226,18 @@ protected:
 class IoUringReceiveTuningIntegrationTest : public IoUringWorkerIntegrationTest,
                                             public testing::WithParamInterface<bool> {
 public:
+  static constexpr size_t ReceiveBufferSize = 64;
+
   void SetUp() override {
     IoUringWorkerIntegrationTest::SetUp();
     if (should_skip_) {
       return;
     }
-    if (GetParam()) {
-      io_uring probe{};
-      io_uring_params params{};
-      params.flags =
-          IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
-      const int result = io_uring_queue_init_params(2, &probe, &params);
-      if (result == -EINVAL) {
-        GTEST_SKIP() << "Kernel lacks deferred task work";
-      }
-      ASSERT_EQ(0, result);
-      io_uring_queue_exit(&probe);
-    }
     api_ = Api::createApiForTest(time_system_);
     dispatcher_ = api_->allocateDispatcher("receive_tuning");
     io_uring_worker_ = std::make_unique<IoUringWorkerTestImpl>(
-        std::make_unique<IoUringImpl>(512, false, true, 64, 128, GetParam(), true), *dispatcher_);
+        std::make_unique<IoUringImpl>(512, false, true, ReceiveBufferSize, 128, GetParam()),
+        *dispatcher_);
     if (!io_uring_worker_->isMultishotEnabled()) {
       GTEST_SKIP() << "Kernel lacks provided buffer rings";
     }
@@ -263,7 +254,11 @@ public:
               payload_at_eof_ = received_;
               ++eof_events_;
             } else {
+              ++read_callbacks_;
               EXPECT_GT(param.result_, 0);
+              if (!GetParam()) {
+                EXPECT_LE(param.buf_.length(), ReceiveBufferSize);
+              }
               received_.append(param.buf_.toString());
               param.buf_.drain(param.buf_.length());
             }
@@ -297,6 +292,7 @@ public:
   std::string payload_at_eof_;
   unsigned eof_events_{0};
   unsigned close_events_{0};
+  size_t read_callbacks_{0};
 };
 
 TEST_P(IoUringReceiveTuningIntegrationTest, ReceivesPayloadAcrossMultipleWrites) {
@@ -309,6 +305,10 @@ TEST_P(IoUringReceiveTuningIntegrationTest, ReceivesPayloadAcrossMultipleWrites)
   ASSERT_EQ(static_cast<ssize_t>(second.size()),
             send(client_socket_, second.data(), second.size(), MSG_NOSIGNAL));
   ASSERT_TRUE(pumpUntil([this, &first, &second] { return received_ == first + second; }));
+  EXPECT_GE(read_callbacks_, 2);
+  if (!GetParam()) {
+    EXPECT_GE(read_callbacks_, (first.size() + second.size()) / ReceiveBufferSize);
+  }
   EXPECT_EQ(0, eof_events_);
   EXPECT_EQ(0, close_events_);
 }
@@ -325,8 +325,10 @@ TEST_P(IoUringReceiveTuningIntegrationTest, DeliversPayloadBeforeHalfCloseEof) {
   EXPECT_EQ(0, close_events_);
 }
 
-INSTANTIATE_TEST_SUITE_P(ImmediateAndDeferred, IoUringReceiveTuningIntegrationTest,
-                         testing::Bool());
+INSTANTIATE_TEST_SUITE_P(Batching, IoUringReceiveTuningIntegrationTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Enabled" : "Disabled";
+                         });
 
 TEST_F(IoUringWorkerIntegrationTest, WorkerShutdownWithBlockedWrite) {
   initialize();

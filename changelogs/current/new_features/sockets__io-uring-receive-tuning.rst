@@ -1,2 +1,1 @@
-io_uring: added independent provided-buffer pool sizing, deferred task work, and receive
-batching options.
+io_uring: added independent provided-buffer pool sizing and receive batching options.

@@ -1,4 +1,3 @@
-#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -22,24 +21,7 @@ namespace Io {
 
 class IoUringImplTestPeer {
 public:
-  static int resetRing(IoUringImpl& instance, unsigned entries, unsigned flags) {
-    io_uring_queue_exit(&instance.ring_);
-    instance.ring_ = {};
-    io_uring_params params{};
-    params.flags = flags | IORING_SETUP_CQSIZE;
-    params.cq_entries = entries * 2;
-    const int result = io_uring_queue_init_params(entries, &instance.ring_, &params);
-    if (result != 0) {
-      // Leave a valid ring for fixture cleanup when the kernel cannot support these test flags.
-      RELEASE_ASSERT(io_uring_queue_init(entries, &instance.ring_, 0) == 0,
-                     "unable to restore test io_uring");
-    }
-    return result;
-  }
-
   static unsigned ready(const IoUringImpl& instance) { return io_uring_cq_ready(&instance.ring_); }
-
-  static unsigned setupFlags(const IoUringImpl& instance) { return instance.ring_.flags; }
 
   static std::array<unsigned, 2> queueEntries(const IoUringImpl& instance) {
     return {*instance.ring_.sq.kring_entries, *instance.ring_.cq.kring_entries};
@@ -61,10 +43,6 @@ public:
     io_uring_prep_nop(sqe);
     io_uring_sqe_set_data(sqe, request);
     return true;
-  }
-
-  static void setCompletionBudget(IoUringImpl& instance, unsigned count) {
-    instance.cqes_.resize(count, nullptr);
   }
 
   static void process(IoUringImpl& instance, std::vector<io_uring_cqe>& cqes,
@@ -150,7 +128,7 @@ class IoUringReceiveBatchTest : public IoUringImplTest {
 public:
   IoUringReceiveBatchTest() {
     if (!should_skip_) {
-      io_uring_ = std::make_unique<IoUringImpl>(8, false, false, 0, 0, false, true);
+      io_uring_ = std::make_unique<IoUringImpl>(8, false, false, 0, 0, true);
     }
   }
 
@@ -166,7 +144,7 @@ public:
   }
 };
 
-TEST_F(IoUringReceiveBatchTest, InterleavedReadsKeepCompletionOrderAndBatchSameRequest) {
+TEST_F(IoUringReceiveBatchTest, InterleavedReadsKeepCallbackOrderAcrossSockets) {
   int data_a = 0;
   int data_b = 0;
   TestRequest request_a(data_a);
@@ -185,16 +163,16 @@ TEST_F(IoUringReceiveBatchTest, InterleavedReadsKeepCompletionOrderAndBatchSameR
                                });
   EXPECT_EQ(std::vector<Request*>({&request_a, &request_b, &request_a}), order);
   EXPECT_EQ(std::vector<int32_t>({5, 3, 6}), results);
-  EXPECT_EQ(std::vector<bool>({true, false, false}), flags);
+  EXPECT_EQ(std::vector<bool>({false, false, false}), flags);
 }
 
-TEST_F(IoUringReceiveBatchTest, TerminalPositiveReadsFlushBeforeRequestsAreDeleted) {
+TEST_F(IoUringReceiveBatchTest, ConsecutiveTerminalPositiveReadFlushesBeforeRequestIsDeleted) {
   int data_a = 0;
   int data_b = 0;
   auto* request_a = new TestRequest(data_a);
   auto* request_b = new TestRequest(data_b);
-  std::vector<io_uring_cqe> cqes = {readBatchCqe(request_a, 5), readBatchCqe(request_b, 3, 0),
-                                    readBatchCqe(request_a, 6, 0)};
+  std::vector<io_uring_cqe> cqes = {readBatchCqe(request_a, 5), readBatchCqe(request_a, 6, 0),
+                                    readBatchCqe(request_b, 3, 0)};
   std::vector<bool> flags;
   IoUringImplTestPeer::process(*static_cast<IoUringImpl*>(io_uring_.get()), cqes,
                                [&](Request* request, int32_t, bool injected) {
@@ -243,8 +221,8 @@ TEST_F(IoUringReceiveBatchTest, BatchBoundaryFlushesAndMetadataDoesNotCarryIntoN
   int data_b = 0;
   TestRequest request_a(data_a);
   TestRequest request_b(data_b);
-  std::vector<io_uring_cqe> first = {readBatchCqe(&request_a, 5), readBatchCqe(&request_b, 3),
-                                     readBatchCqe(&request_a, 6)};
+  std::vector<io_uring_cqe> first = {readBatchCqe(&request_a, 5), readBatchCqe(&request_a, 6),
+                                     readBatchCqe(&request_b, 3)};
   EXPECT_EQ(std::vector<bool>({true, false, false}), process(first));
   std::vector<io_uring_cqe> second = {readBatchCqe(&request_a, 1)};
   EXPECT_EQ(std::vector<bool>({false}), process(second));
@@ -265,115 +243,6 @@ TEST_F(IoUringReceiveBatchTest, DisabledBatchingKeepsAllReadsImmediate) {
   });
 }
 
-class IoUringDeferredCompletionTest : public IoUringImplTest {
-public:
-  void SetUp() override {
-    IoUringImplTest::SetUp();
-    if (should_skip_) {
-      return;
-    }
-    const int result = IoUringImplTestPeer::resetRing(
-        impl(), 2,
-        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG);
-    if (result == -EINVAL) {
-      GTEST_SKIP() << "Kernel lacks deferred taskrun support";
-    }
-    ASSERT_EQ(0, result);
-    event_fd_ = impl().registerEventfd();
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sockets_));
-  }
-
-  void TearDown() override {
-    for (int fd : sockets_) {
-      if (fd != -1) {
-        close(fd);
-      }
-    }
-    IoUringImplTest::TearDown();
-    if (SOCKET_VALID(event_fd_)) {
-      close(event_fd_);
-    }
-  }
-
-  IoUringImpl& impl() { return *static_cast<IoUringImpl*>(io_uring_.get()); }
-
-  void wakePendingRead(Request& request, iovec& iov) {
-    ASSERT_EQ(IoUringResult::Ok, impl().prepareReadv(sockets_[0], &iov, 1, 0, &request));
-    ASSERT_EQ(IoUringResult::Ok, impl().submit());
-    eventfd_t previous;
-    while (eventfd_read(event_fd_, &previous) == 0) {
-    }
-    ASSERT_EQ(EAGAIN, errno);
-    ASSERT_EQ(3, write(sockets_[1], "abc", 3));
-    pollfd notified{event_fd_, POLLIN, 0};
-    ASSERT_EQ(1, poll(&notified, 1, 1000));
-    ASSERT_NE(0, notified.revents & POLLIN);
-    ASSERT_NE(0, IoUringImplTestPeer::pendingFlags(impl()) & IORING_SQ_TASKRUN);
-  }
-
-  int sockets_[2]{-1, -1};
-  os_fd_t event_fd_{INVALID_SOCKET};
-};
-
-TEST_F(IoUringDeferredCompletionTest, EmptyCqWithPendingWorkRearmsAfterNotificationIsDrained) {
-  int data = 0;
-  TestRequest request(data);
-  char buffer[3]{};
-  iovec iov{buffer, sizeof(buffer)};
-  ASSERT_NO_FATAL_FAILURE(wakePendingRead(request, iov));
-  ASSERT_EQ(0, IoUringImplTestPeer::ready(impl()));
-  eventfd_t notified;
-  ASSERT_EQ(0, eventfd_read(event_fd_, &notified));
-  ASSERT_EQ(-1, eventfd_read(event_fd_, &notified));
-  ASSERT_EQ(EAGAIN, errno);
-
-  // No new packet or eventfd edge is required to process the already-pending work.
-  EXPECT_TRUE(impl().hasReadyCompletions());
-  unsigned completions = 0;
-  impl().forEveryCompletion([&](Request* completed, int32_t result, bool injected) {
-    EXPECT_EQ(&request, completed);
-    EXPECT_EQ(3, result);
-    EXPECT_FALSE(injected);
-    ++completions;
-  });
-  EXPECT_EQ(1, completions);
-  EXPECT_EQ("abc", std::string(buffer, sizeof(buffer)));
-  EXPECT_FALSE(impl().hasReadyCompletions());
-}
-
-TEST_F(IoUringDeferredCompletionTest, PublishedCompletionsAreDrainedBeforeProducingDeferredOnes) {
-  int nop_data = 0;
-  int read_data = 0;
-  TestRequest nop_request(nop_data);
-  TestRequest read_request(read_data);
-  ASSERT_TRUE(IoUringImplTestPeer::prepareNop(impl(), &nop_request));
-  ASSERT_EQ(IoUringResult::Ok, impl().submit());
-  ASSERT_EQ(1, IoUringImplTestPeer::ready(impl()));
-
-  char buffer[3]{};
-  iovec iov{buffer, sizeof(buffer)};
-  ASSERT_NO_FATAL_FAILURE(wakePendingRead(read_request, iov));
-  ASSERT_EQ(1, IoUringImplTestPeer::ready(impl()));
-  std::vector<Request*> order;
-  impl().forEveryCompletion([&](Request* completed, int32_t result, bool injected) {
-    EXPECT_EQ(&nop_request, completed);
-    EXPECT_EQ(0, result);
-    EXPECT_FALSE(injected);
-    order.push_back(completed);
-  });
-  EXPECT_EQ(std::vector<Request*>({&nop_request}), order);
-  EXPECT_TRUE(impl().hasReadyCompletions());
-
-  impl().forEveryCompletion([&](Request* completed, int32_t result, bool injected) {
-    EXPECT_EQ(&read_request, completed);
-    EXPECT_EQ(3, result);
-    EXPECT_FALSE(injected);
-    order.push_back(completed);
-  });
-  EXPECT_EQ(std::vector<Request*>({&nop_request, &read_request}), order);
-  EXPECT_FALSE(impl().hasReadyCompletions());
-}
-
 TEST_F(IoUringImplTest, ProvidedBufferCountDoesNotReduceQueueCapacity) {
   IoUringImpl ring(512, false, true, 64, 128);
   if (!ring.isMultishotEnabled()) {
@@ -382,6 +251,52 @@ TEST_F(IoUringImplTest, ProvidedBufferCountDoesNotReduceQueueCapacity) {
   EXPECT_EQ((std::array<unsigned, 2>{512, 1024}), IoUringImplTestPeer::queueEntries(ring));
   ASSERT_NE(nullptr, ring.bufferPool());
   EXPECT_EQ(64, ring.bufferPool()->bufferSize());
+}
+
+TEST_F(IoUringImplTest, LargerProvidedBufferCountGrowsOnlyCompletionQueue) {
+  IoUringImpl ring(8, false, true, 64, 128);
+  if (!ring.isMultishotEnabled()) {
+    GTEST_SKIP() << "Kernel lacks provided buffer ring support";
+  }
+  EXPECT_EQ((std::array<unsigned, 2>{8, 128}), IoUringImplTestPeer::queueEntries(ring));
+}
+
+TEST_F(IoUringImplTest, PendingOverflowStaysReadyAfterVisibleCompletionQueueDrains) {
+  IoUringImpl ring(2, false, false, 0);
+  const os_fd_t event_fd = ring.registerEventfd();
+  struct Cleanup {
+    IoUringImpl& ring;
+    os_fd_t event_fd;
+    ~Cleanup() {
+      ring.unregisterEventfd();
+      close(event_fd);
+    }
+  } cleanup{ring, event_fd};
+  // Fill the four-entry CQ with synchronous completions, then produce two more without reaping.
+  int data = 0;
+  TestRequest request(data);
+  for (int batch = 0; batch < 3; ++batch) {
+    ASSERT_TRUE(IoUringImplTestPeer::prepareNop(ring, &request));
+    ASSERT_TRUE(IoUringImplTestPeer::prepareNop(ring, &request));
+    ASSERT_EQ(IoUringResult::Ok, ring.submit());
+  }
+  ASSERT_EQ(4, IoUringImplTestPeer::ready(ring));
+  ASSERT_NE(0, IoUringImplTestPeer::pendingFlags(ring) & IORING_SQ_CQ_OVERFLOW);
+  unsigned completed = 0;
+  const CompletionCb reap = [&](Request* completed_request, int32_t result, bool injected) {
+    EXPECT_EQ(&request, completed_request);
+    EXPECT_EQ(0, result);
+    EXPECT_FALSE(injected);
+    ++completed;
+  };
+  ring.forEveryCompletion(reap);
+  ring.forEveryCompletion(reap);
+  EXPECT_EQ(4, completed);
+  EXPECT_EQ(0, IoUringImplTestPeer::ready(ring));
+  EXPECT_TRUE(ring.hasReadyCompletions());
+  ring.forEveryCompletion(reap);
+  EXPECT_EQ(6, completed);
+  EXPECT_FALSE(ring.hasReadyCompletions());
 }
 
 TEST_F(IoUringImplTest, ConfiguredProvidedPoolExhaustsAndRecyclesWithoutReducingQueues) {
@@ -452,14 +367,6 @@ TEST_F(IoUringImplTest, ConfiguredProvidedPoolExhaustsAndRecyclesWithoutReducing
       EXPECT_TRUE(ring.isMultishotEnabled());
     }
   }
-}
-
-TEST_F(IoUringImplTest, DeferredTaskrunConfigurationUsesOwnerThread) {
-  IoUringImpl ring(8, false, false, 0, 0, true);
-  EXPECT_EQ((std::array<unsigned, 2>{8, 16}), IoUringImplTestPeer::queueEntries(ring));
-  const unsigned expected =
-      IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
-  EXPECT_EQ(expected, IoUringImplTestPeer::setupFlags(ring) & expected);
 }
 
 INSTANTIATE_TEST_SUITE_P(

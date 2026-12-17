@@ -59,30 +59,38 @@ TEST_F(IoUringWorkerFactoryImplTest, Basic) {
   EXPECT_TRUE(factory.getIoUringWorker().has_value());
 }
 
-TEST_F(IoUringWorkerFactoryImplTest, RejectsNonPowerOfTwoProvidedBufferCount) {
-  envoy::extensions::network::socket_interface::v3::DefaultSocketInterface config;
-  config.mutable_io_uring_options()->mutable_provided_buffer_count()->set_value(129);
-  Network::SocketInterfaceImpl socket_interface;
-  EXPECT_THAT(socket_interface.createBootstrapExtension(config, context_),
-              StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
-}
+class IoUringBootstrapValidationTest : public testing::Test {
+protected:
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+};
 
-TEST_F(IoUringWorkerFactoryImplTest, RejectsDeferredTaskrunWithSubmissionPolling) {
+TEST_F(IoUringBootstrapValidationTest, RejectsNonPowerOfTwoProvidedBufferCount) {
   envoy::extensions::network::socket_interface::v3::DefaultSocketInterface config;
   auto* options = config.mutable_io_uring_options();
-  options->set_enable_deferred_taskrun(true);
-  options->set_enable_submission_queue_polling(true);
+  options->set_enable_multishot_receive(true);
+  options->mutable_provided_buffer_count()->set_value(129);
   Network::SocketInterfaceImpl socket_interface;
-  EXPECT_THAT(socket_interface.createBootstrapExtension(config, context_),
-              StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
+  const auto extension = socket_interface.createBootstrapExtension(config, context_);
+  EXPECT_THAT(extension, StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(extension.status().message(), testing::HasSubstr("power of two"));
 }
 
-TEST_F(IoUringWorkerFactoryImplTest, RejectsBatchingWithoutMultishotReceive) {
+TEST_F(IoUringBootstrapValidationTest, RejectsBufferCountWithoutMultishotReceive) {
+  envoy::extensions::network::socket_interface::v3::DefaultSocketInterface config;
+  config.mutable_io_uring_options()->mutable_provided_buffer_count()->set_value(128);
+  Network::SocketInterfaceImpl socket_interface;
+  const auto extension = socket_interface.createBootstrapExtension(config, context_);
+  EXPECT_THAT(extension, StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(extension.status().message(), testing::HasSubstr("provided_buffer_count requires"));
+}
+
+TEST_F(IoUringBootstrapValidationTest, RejectsBatchingWithoutMultishotReceive) {
   envoy::extensions::network::socket_interface::v3::DefaultSocketInterface config;
   config.mutable_io_uring_options()->set_enable_receive_batching(true);
   Network::SocketInterfaceImpl socket_interface;
-  EXPECT_THAT(socket_interface.createBootstrapExtension(config, context_),
-              StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
+  const auto extension = socket_interface.createBootstrapExtension(config, context_);
+  EXPECT_THAT(extension, StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(extension.status().message(), testing::HasSubstr("batching requires"));
 }
 
 TEST_F(IoUringWorkerFactoryImplTest, InitializesWorkerWithReceiveTuningOptions) {
@@ -92,7 +100,6 @@ TEST_F(IoUringWorkerFactoryImplTest, InitializesWorkerWithReceiveTuningOptions) 
   options->mutable_read_buffer_size()->set_value(64);
   options->mutable_provided_buffer_count()->set_value(128);
   options->set_enable_multishot_receive(true);
-  options->set_enable_deferred_taskrun(true);
   options->set_enable_receive_batching(true);
   Network::SocketInterfaceImpl socket_interface;
   auto extension = socket_interface.createBootstrapExtension(config, context_);

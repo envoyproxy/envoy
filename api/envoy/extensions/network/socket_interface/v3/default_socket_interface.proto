@@ -43,8 +43,9 @@ message DefaultSocketInterface {
 // [#next-free-field: 11]
 message IoUringOptions {
   // The number of entries in the ``io_uring`` submission queue (SQ). Each in-flight I/O
-  // operation requires one SQE. The completion queue (CQ) is sized at ``2x`` this value
-  // to provide overflow headroom. If not specified, defaults to 1000.
+  // operation requires one SQE. The completion queue (CQ) is sized at least twice this
+  // value and can grow to accommodate an explicit ``provided_buffer_count``.
+  // If not specified, defaults to 1000.
   google.protobuf.UInt32Value io_uring_size = 1;
 
   // Enables ``io_uring`` submission queue polling (``SQPOLL``). When enabled, a dedicated
@@ -94,21 +95,16 @@ message IoUringOptions {
   // Envoy falls back to ``readv``-based reads. If not specified, defaults to false.
   bool enable_multishot_receive = 7;
 
-  // Number of kernel-provided receive buffers per ring, independent of SQ capacity.
-  // Must be a power of two between 128 and 4096. Only affects ``multishot`` reads.
+  // Number of kernel-provided receive buffers per ring. Requires
+  // ``enable_multishot_receive`` and must be a power of two between 128 and 4096.
+  // If this exceeds the default CQ capacity, Envoy increases that capacity.
   // If omitted, uses ``io_uring_size`` rounded up to a power of two and capped at 4096.
   google.protobuf.UInt32Value provided_buffer_count = 8
-      [(validate.rules).uint32 = {gte: 128, lte: 4096}];
+      [(validate.rules).uint32 = {lte: 4096 gte: 128}];
 
-  // Defer kernel task work until the worker explicitly reaps completions. This may
-  // improve batching for read-heavy workloads. Requires Linux 6.1 or later and cannot
-  // be combined with ``enable_submission_queue_polling``. Unsupported kernels reject
-  // ring initialization. If omitted, defaults to false.
-  bool enable_deferred_taskrun = 9;
-
-  // Accumulate positive completions for the same persistent receive into one connection
-  // read callback, including interleaved receives. Batches end at the current CQ snapshot
-  // and at error, EOF, or non-read completions; no wait for additional traffic is added.
+  // Accumulate consecutive positive completions for the same persistent receive into one
+  // connection read callback. A batch stops at any intervening completion or the end of
+  // the current CQ snapshot, without waiting for additional traffic.
   // Requires ``enable_multishot_receive``. If omitted, defaults to false.
   bool enable_receive_batching = 10;
 }
