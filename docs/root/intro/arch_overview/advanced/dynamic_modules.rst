@@ -181,6 +181,27 @@ called again, which includes its stream complete and callout callbacks, so a mod
 a resource in one of them cannot rely on it after a panic. A panic in a notification callback, such
 as a watermark or the local reply callback, is only logged, and the filter keeps running.
 
+Error handling (C++ SDK)
+--------------------------
+The C++ SDK catches every exception that a callback throws at the ABI boundary and logs it, so an
+exception never unwinds into Envoy. An HTTP filter fails closed much as the Rust SDK guard does.
+After a request-path, response-path or asynchronous callback throws, the SDK does not call the
+filter again and returns the stop status of each later callback that has one and that the
+configuration did not disable, and it ends the stream once. A request-path callback sends a 500
+response with the response code details ``dynamic_module_filter_exception``, unless the filter sent
+its own local reply, which it then keeps, and a response-path or asynchronous callback resets the
+stream. The SDK never calls the filter's stream complete or callout callbacks after an exception, so
+a resource that one of them releases is released in ``onDestroy`` or the filter's destructor
+instead, which still run. An exception in a notification callback, such as a watermark or the local
+reply callback, is only logged, and the filter keeps running.
+
+A callback that runs inside a notification callback, such as a callout stream callback when the
+module resets that stream from it, cannot end the stream from there when it throws. Inside a
+watermark callback of one of the module's filters, Envoy walks the stream's watermark callbacks, so
+the SDK ends the stream from a scheduled event instead. Inside the local reply callback, the dynamic
+modules filter drops a reset or a reply, so the SDK answers the local reply with a reset, unless the
+filter sent that reply itself and its local reply callback did not ask for a reset.
+
 Getting started
 --------------------------
 
