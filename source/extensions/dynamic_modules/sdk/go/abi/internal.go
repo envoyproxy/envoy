@@ -1058,6 +1058,29 @@ func (h *dymHttpFilterHandle) GetFilterStateTyped(key string) (shared.UnsafeEnvo
 	return envoyBufferToUnsafeEnvoyBuffer(valueView), true
 }
 
+func (h *dymHttpFilterHandle) GetFilterStateFieldString(key, field string) (shared.UnsafeEnvoyBuffer, bool) {
+	var result C.envoy_dynamic_module_type_envoy_buffer
+	ok := C.envoy_dynamic_module_callback_http_get_filter_state_field_string(
+		h.hostPluginPtr, stringToModuleBuffer(key), stringToModuleBuffer(field), &result,
+	)
+	runtime.KeepAlive(key)
+	runtime.KeepAlive(field)
+	if !bool(ok) || result.length == 0 {
+		return shared.UnsafeEnvoyBuffer{}, bool(ok)
+	}
+	return envoyBufferToUnsafeEnvoyBuffer(result), true
+}
+
+func (h *dymHttpFilterHandle) GetFilterStateFieldInt(key, field string) (int64, bool) {
+	var result C.int64_t
+	ok := C.envoy_dynamic_module_callback_http_get_filter_state_field_int(
+		h.hostPluginPtr, stringToModuleBuffer(key), stringToModuleBuffer(field), &result,
+	)
+	runtime.KeepAlive(key)
+	runtime.KeepAlive(field)
+	return int64(result), bool(ok)
+}
+
 func (h *dymHttpFilterHandle) GetFilterState(key string) (shared.UnsafeEnvoyBuffer, bool) {
 	var valueView C.envoy_dynamic_module_type_envoy_buffer
 
