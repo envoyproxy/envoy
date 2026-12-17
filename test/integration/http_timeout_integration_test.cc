@@ -704,4 +704,59 @@ TEST_P(HttpTimeoutIntegrationTest, OriginalRequestCompletesBeforeBackoffTimer) {
   EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
+// Verify that hedge_on_per_try_timeout respects retriable_request_headers and does not issue a
+// hedged retry for requests excluded by the retry policy (e.g. non-GET requests).
+TEST_P(HttpTimeoutIntegrationTest, HedgedPerTryTimeoutSkippedWhenRetriableRequestHeadersMismatch) {
+  auto host = config_helper_.createVirtualHost("example.com", "/test_hedge_get_only");
+  config_helper_.addVirtualHost(host);
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        auto* route_config = hcm.mutable_route_config();
+        auto* virtual_host = route_config->mutable_virtual_hosts(1);
+        auto* route = virtual_host->mutable_routes(0)->mutable_route();
+        auto* retry_policy = route->mutable_retry_policy();
+        retry_policy->set_retry_on("5xx");
+        retry_policy->mutable_num_retries()->set_value(2);
+        retry_policy->mutable_per_try_timeout()->set_seconds(0);
+        retry_policy->mutable_per_try_timeout()->set_nanos(400 * 1000 * 1000);
+        auto* matcher = retry_policy->add_retriable_request_headers();
+        matcher->set_name(":method");
+        matcher->mutable_string_match()->set_exact("GET");
+        route->mutable_hedge_policy()->set_hedge_on_per_try_timeout(true);
+      });
+  initialize();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto encoder_decoder = codec_client_->startRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/test_hedge_get_only"},
+                                     {":scheme", "http"},
+                                     {":authority", "example.com"},
+                                     {"x-forwarded-for", "10.0.0.1"},
+                                     {"x-envoy-upstream-rq-timeout-ms", "2000"}});
+  auto response = std::move(encoder_decoder.second);
+  request_encoder_ = &encoder_decoder.first;
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  codec_client_->sendData(*request_encoder_, "payload", true);
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+  // Trigger the 400ms per-try timeout, then advance past the 25ms retry backoff window; no hedged
+  // retry should be issued for POST.
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(400));
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(26));
+
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(1U, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+  EXPECT_EQ(0U, test_server_->counter("cluster.cluster_0.upstream_rq_retry")->value());
+
+  codec_client_->close();
+}
+
 } // namespace Envoy
