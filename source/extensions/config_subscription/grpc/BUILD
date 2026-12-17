@@ -243,5 +243,6 @@ envoy_cc_library(
         "//envoy/event:dispatcher_interface",
         "//source/common/common:minimal_logger_lib",
         "//source/common/protobuf:arena_wrapped_proto_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )

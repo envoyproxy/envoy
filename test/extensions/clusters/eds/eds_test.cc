@@ -363,15 +363,24 @@ TEST_F(EdsTest, UnchangedRawPayloadHashSkipsRebuild) {
   EXPECT_EQ(0UL,
             stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
 
-  // Identical payload hits the RawPayloadHash fast path and increments update_no_rebuild.
+  // With sotw_skip_unchanged_resources disabled (default), update() still runs normally.
   push_raw(make_cla(80), "v2");
   EXPECT_EQ(1UL,
             stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
   EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
 
+  // With sotw_skip_unchanged_resources enabled, identical payload hits the RawPayloadHash fast
+  // path and increments update_no_rebuild without re-running update().
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+  push_raw(make_cla(80), "v3");
+  EXPECT_EQ(2UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+
   // Mutated payload applies the update.
-  push_raw(make_cla(81), "v3");
-  EXPECT_EQ(1UL,
+  push_raw(make_cla(81), "v4");
+  EXPECT_EQ(2UL,
             stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
   EXPECT_EQ(81U,
             cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->ip()->port());

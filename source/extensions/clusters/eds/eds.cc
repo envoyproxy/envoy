@@ -432,7 +432,8 @@ EdsClusterImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& re
   }
 
   const std::optional<Config::RawPayloadHash> raw_hash = resources[0].get().rawPayloadHash();
-  if (!using_cached_resource_ && leds_localities_.empty() && raw_hash.has_value() &&
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.sotw_skip_unchanged_resources") &&
+      !using_cached_resource_ && leds_localities_.empty() && raw_hash.has_value() &&
       last_cla_raw_hash_.has_value() && *raw_hash == *last_cla_raw_hash_) {
     info_->configUpdateStats().update_no_rebuild_.inc();
     onPreInitComplete();

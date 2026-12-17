@@ -1,6 +1,7 @@
 #include "source/extensions/config_subscription/grpc/eds_resources_cache_impl.h"
 
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
@@ -362,13 +363,28 @@ TEST_F(EdsResourcesCacheImplTest, DisableExpiredCacheResource) {
 }
 
 // Validates that matching RawPayloadHash skips replacing the stored proto while
-// still clearing registered removal callbacks, and a different hash updates it.
+// still clearing registered removal callbacks when sotw_skip_unchanged_resources is enabled,
+// and falls back to replacing when disabled or when the hash differs.
 TEST_F(EdsResourcesCacheImplTest, RawPayloadHashSkipsCopyAndClearsRemovalCallbacks) {
   ResourceRemovalCallbackCounter callback;
 
   ClusterLoadAssignment resource1;
   resource1.set_cluster_name("foo");
   const RawPayloadHash hash1{10, 0x1111, 0x2222};
+  resources_cache_.setResource("foo_cla", resource1, hash1);
+
+  // With sotw_skip_unchanged_resources disabled (default), matching hash still replaces.
+  ClusterLoadAssignment replaced_when_disabled;
+  replaced_when_disabled.set_cluster_name("replaced_when_disabled");
+  resources_cache_.setResource("foo_cla", replaced_when_disabled, hash1);
+  const auto fetched_disabled = resources_cache_.getResource("foo_cla", nullptr);
+  ASSERT_TRUE(fetched_disabled.has_value());
+  EXPECT_EQ("replaced_when_disabled", fetched_disabled->cluster_name());
+
+  // Enable the runtime guard and re-seed with resource1.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+  resources_cache_.removeResource("foo_cla");
   resources_cache_.setResource("foo_cla", resource1, hash1);
 
   const auto fetched1 = resources_cache_.getResource("foo_cla", &callback);

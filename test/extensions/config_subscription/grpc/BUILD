@@ -283,6 +283,7 @@ envoy_extension_cc_test(
         "//source/extensions/config_subscription/grpc:eds_resources_cache_lib",
         "//test/mocks/event:event_mocks",
         "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
     ],
 )
