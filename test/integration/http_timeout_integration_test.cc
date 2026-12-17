@@ -704,4 +704,56 @@ TEST_P(HttpTimeoutIntegrationTest, OriginalRequestCompletesBeforeBackoffTimer) {
   EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
+// Verify that per_try_idle_timeout still fires and resets an idle streaming response after
+// headers have been forwarded downstream when hedge_on_per_try_timeout is enabled.
+TEST_P(HttpTimeoutIntegrationTest, HedgedPerTryIdleTimeoutAfterResponseHeaders) {
+  auto host = config_helper_.createVirtualHost("example.com", "/test_hedge_idle");
+  config_helper_.addVirtualHost(host);
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        auto* route_config = hcm.mutable_route_config();
+        auto* virtual_host = route_config->mutable_virtual_hosts(1);
+        auto* route = virtual_host->mutable_routes(0)->mutable_route();
+        auto* retry_policy = route->mutable_retry_policy();
+        retry_policy->mutable_per_try_idle_timeout()->set_seconds(0);
+        retry_policy->mutable_per_try_idle_timeout()->set_nanos(400 * 1000 * 1000);
+      });
+  initialize();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto encoder_decoder = codec_client_->startRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/test_hedge_idle"},
+                                     {":scheme", "http"},
+                                     {":authority", "example.com"},
+                                     {"x-forwarded-for", "10.0.0.1"},
+                                     {"x-envoy-retry-on", "5xx"},
+                                     {"x-envoy-hedge-on-per-try-timeout", "true"},
+                                     {"x-envoy-upstream-rq-timeout-ms", "5000"}});
+  auto response = std::move(encoder_decoder.second);
+  request_encoder_ = &encoder_decoder.first;
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  codec_client_->sendData(*request_encoder_, 0, true);
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+  // Send 200 response headers without ending the stream so the response stays open.
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  response->waitForHeaders();
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  // Advance past the 400ms per-try idle timeout, well before the 5000ms global route timeout.
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(401));
+
+  ASSERT_TRUE(upstream_request_->waitForReset(std::chrono::seconds(15)));
+  ASSERT_TRUE(response->waitForReset(std::chrono::seconds(15)));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_per_try_idle_timeout",
+                               testing::Eq(1));
+
+  codec_client_->close();
+}
+
 } // namespace Envoy
