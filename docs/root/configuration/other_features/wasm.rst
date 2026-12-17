@@ -58,5 +58,7 @@ is set, the HTTP and gRPC calls that an HTTP Wasm filter makes while processing 
 creates an egress span, named ``async <cluster> egress`` for HTTP calls and
 ``async <service>.<method> egress`` for gRPC calls, as a child of the active span of the request. The trace
 context is also injected in the headers of the call, so that the upstream can continue the trace. Calls made
-outside of a request, for example from the root context, are not traced.
+outside of a request, for example from the root context, are not traced. For traced gRPC calls and
+streams, the initial metadata supplied by the plugin does not override the headers set by Envoy,
+including the trace context.
 This is disabled by default.
