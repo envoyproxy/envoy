@@ -1193,6 +1193,10 @@ public:
     return shared_manager_->activeFilterChain(filter_chain_name_);
   }
 
+  std::vector<Network::DrainableFilterChainSharedPtr> retiredFilterChains() const override {
+    return shared_manager_->retiredFilterChains(filter_chain_name_);
+  }
+
   ~FcdsSubscriptionHandleImpl() override {
     shared_manager_->unsubscribe(filter_chain_name_, *this);
   }
@@ -1374,7 +1378,13 @@ void FcdsSharedFilterChainManager::onFilterChainWarmed(
   scheduleTlsUpdate();
 
   if (draining) {
-    drainOncePerListener(state, draining);
+    // The versions that no connection uses any more are dropped here, so the list stays as short
+    // as the number of versions in use.
+    std::erase_if(state.retired_filter_chains_,
+                  [](const auto& retired) { return retired.expired(); });
+    if (drainOncePerListener(state, draining, DrainingListeners::DrainOnUpdate)) {
+      state.retired_filter_chains_.push_back(draining);
+    }
   }
   state.warming_filter_chain_ = nullptr;
 }
@@ -1390,19 +1400,37 @@ void FcdsSharedFilterChainManager::onFilterChainRemoved(
 
   scheduleTlsUpdate();
 
-  drainOncePerListener(state, draining);
+  drainOncePerListener(state, draining, DrainingListeners::All);
+  // A removal also drains the connections that earlier updates kept on the previous versions.
+  for (const auto& weak_retired : std::exchange(state.retired_filter_chains_, {})) {
+    if (const auto retired = weak_retired.lock(); retired != nullptr) {
+      drainOncePerListener(state, retired, DrainingListeners::KeepOnUpdate);
+    }
+  }
 }
 
-void FcdsSharedFilterChainManager::drainOncePerListener(
-    SubscriptionState& state, const Network::DrainableFilterChainSharedPtr& draining) {
-  absl::flat_hash_set<uint64_t> drained_keys;
+bool FcdsSharedFilterChainManager::drainOncePerListener(
+    SubscriptionState& state, const Network::DrainableFilterChainSharedPtr& draining,
+    DrainingListeners listeners) {
+  bool left_out = false;
+  absl::flat_hash_set<uint64_t> visited_keys;
   for (auto* handle : state.handles_) {
-    if (const auto key = handle->callbacks().fcdsDrainKey();
-        key.has_value() && !drained_keys.insert(*key).second) {
+    FcdsClientCallbacks& callbacks = handle->callbacks();
+    if (const auto key = callbacks.fcdsDrainKey();
+        key.has_value() && !visited_keys.insert(*key).second) {
       continue;
     }
-    handle->callbacks().drainFilterChain(draining);
+    // A listener that drains marks the filter chain as draining for every listener that shares it.
+    // So when only some of the listeners keep their connections on an update, the filters that
+    // poll the drain decision of the filter chain see the drain on the kept connections too.
+    if (listeners == DrainingListeners::All || callbacks.keepsConnectionsOnFilterChainUpdate() ==
+                                                   (listeners == DrainingListeners::KeepOnUpdate)) {
+      callbacks.drainFilterChain(draining);
+    } else {
+      left_out = true;
+    }
   }
+  return left_out;
 }
 
 void FcdsSharedFilterChainManager::scheduleTlsUpdate() {
@@ -1445,6 +1473,19 @@ void FcdsSharedFilterChainManager::updateTlsState() {
       listener_manager_.notifyFilterChainUpdateCallbacks(name);
     }
   }
+}
+
+std::vector<Network::DrainableFilterChainSharedPtr>
+FcdsSharedFilterChainManager::retiredFilterChains(const std::string& filter_chain_name) const {
+  std::vector<Network::DrainableFilterChainSharedPtr> filter_chains;
+  if (auto it = subscriptions_.find(filter_chain_name); it != subscriptions_.end()) {
+    for (const auto& weak_retired : it->second->retired_filter_chains_) {
+      if (auto retired = weak_retired.lock(); retired != nullptr) {
+        filter_chains.push_back(std::move(retired));
+      }
+    }
+  }
+  return filter_chains;
 }
 
 bool FcdsSharedFilterChainManager::isFilterChainActive(const std::string& filter_chain_name) const {

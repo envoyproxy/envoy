@@ -321,8 +321,8 @@ public:
                        std::function<void(Network::DrainableFilterChain&)> callback);
 
   /**
-   * Run the callback on each active FCDS filter chain that this listener uses but the passed
-   * listener does not.
+   * Run the callback on each FCDS filter chain that this listener uses but the passed listener
+   * does not: the active version, and the previous versions whose connections updates kept.
    */
   void
   diffFcdsFilterChain(const ListenerImpl& another_listener,
@@ -455,6 +455,10 @@ public:
   // FilterChainUpdateCallbacks
   void drainFilterChain(Network::DrainableFilterChainSharedPtr draining) override;
   std::optional<uint64_t> fcdsDrainKey() const override { return listenerTag(); }
+  bool keepsConnectionsOnFilterChainUpdate() const override {
+    return config().fcds_config().update_mode() ==
+           envoy::config::listener::v3::Listener::FcdsConfig::KEEP_CONNECTIONS;
+  }
 
   void ensureSocketOptions(Network::Socket::OptionsSharedPtr& options) {
     if (options == nullptr) {

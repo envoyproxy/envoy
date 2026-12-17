@@ -1331,6 +1331,103 @@ TEST_P(FilterChainManagerImplTest, FcdsFilterChainIsOwnedByItsConnections) {
   EXPECT_TRUE(weak_filter_chain.expired());
 }
 
+// A listener that keeps its connections when a filter chain is updated.
+class KeepingFcdsClientCallbacks : public MockFcdsClientCallbacks {
+public:
+  bool keepsConnectionsOnFilterChainUpdate() const override { return true; }
+};
+
+// An update does not drain the replaced version for a listener that keeps its connections. The
+// version stays retired while connections own it, and a removal drains every version: the active
+// one for all listeners, and the retired ones for the listeners that kept them.
+TEST_P(FilterChainManagerImplTest, FcdsUpdateRetiresReplacedVersionForListenerThatKeeps) {
+  NiceMock<MockListenerComponentFactory> listener_component_factory;
+  auto fcds_shared_manager = createFcdsSharedManager(listener_component_factory);
+  setupFcdsUpdateMocks(listener_component_factory);
+  envoy::config::listener::v3::FilterChain filter_chain;
+  filter_chain.set_name("chain");
+  const FcdsLocalSubscriptionHandleSharedPtr local =
+      addLocalFilterChain(*fcds_shared_manager, filter_chain);
+  testing::StrictMock<KeepingFcdsClientCallbacks> keeping;
+  testing::StrictMock<MockFcdsClientCallbacks> draining;
+  auto keeping_handle =
+      fcds_shared_manager->subscribe(empty_config_source_, "chain", keeping, init_manager_);
+  ASSERT_TRUE(keeping_handle.ok());
+  auto draining_handle =
+      fcds_shared_manager->subscribe(empty_config_source_, "chain", draining, init_manager_);
+  ASSERT_TRUE(draining_handle.ok());
+  EXPECT_THAT((*keeping_handle)->retiredFilterChains(), testing::IsEmpty());
+
+  // The connections of a worker own the version that they use.
+  Network::DrainableFilterChainSharedPtr first_version = (*keeping_handle)->activeFilterChain();
+  std::shared_ptr<const void> first_version_owner = first_version->ownerForConnections();
+  ASSERT_NE(first_version_owner, nullptr);
+  const std::weak_ptr<Network::DrainableFilterChain> weak_first_version = first_version;
+  // The expectations match the versions by address, since a matcher would own a version.
+  const Network::DrainableFilterChain* const first_version_address = first_version.get();
+  first_version.reset();
+
+  // Only the listener that drains on an update drains the replaced version.
+  filter_chain.mutable_transport_socket_connect_timeout()->set_seconds(1);
+  EXPECT_CALL(draining, drainFilterChain(testing::Pointer(first_version_address)));
+  EXPECT_THAT(local->update(filter_chain), IsOkAndHolds(true));
+  flushFcdsTlsUpdate();
+  EXPECT_THAT((*keeping_handle)->retiredFilterChains(),
+              testing::ElementsAre(testing::Pointer(first_version_address)));
+  EXPECT_THAT((*draining_handle)->retiredFilterChains(),
+              testing::ElementsAre(testing::Pointer(first_version_address)));
+
+  // The second version has no connection, so it expires once the workers stop using it.
+  filter_chain.mutable_transport_socket_connect_timeout()->set_seconds(2);
+  EXPECT_CALL(draining,
+              drainFilterChain(testing::Pointer((*keeping_handle)->activeFilterChain().get())));
+  EXPECT_THAT(local->update(filter_chain), IsOkAndHolds(true));
+  flushFcdsTlsUpdate();
+  EXPECT_THAT((*keeping_handle)->retiredFilterChains(),
+              testing::ElementsAre(testing::Pointer(first_version_address)));
+
+  // The removal drains the active version for both listeners, and the retired version for the
+  // listener that kept it.
+  const Network::DrainableFilterChain* const third_version_address =
+      (*keeping_handle)->activeFilterChain().get();
+  EXPECT_CALL(keeping, drainFilterChain(testing::Pointer(third_version_address)));
+  EXPECT_CALL(draining, drainFilterChain(testing::Pointer(third_version_address)));
+  EXPECT_CALL(keeping, drainFilterChain(testing::Pointer(first_version_address)));
+  local->remove();
+  EXPECT_THAT((*keeping_handle)->retiredFilterChains(), testing::IsEmpty());
+
+  // The version is destroyed once its connections are.
+  first_version_owner.reset();
+  EXPECT_TRUE(weak_first_version.expired());
+}
+
+// A retired version expires once no connection uses it, so a removal only drains the active one.
+TEST_P(FilterChainManagerImplTest, FcdsRetiredVersionExpiresWithoutConnections) {
+  NiceMock<MockListenerComponentFactory> listener_component_factory;
+  auto fcds_shared_manager = createFcdsSharedManager(listener_component_factory);
+  setupFcdsUpdateMocks(listener_component_factory);
+  envoy::config::listener::v3::FilterChain filter_chain;
+  filter_chain.set_name("chain");
+  const FcdsLocalSubscriptionHandleSharedPtr local =
+      addLocalFilterChain(*fcds_shared_manager, filter_chain);
+  flushFcdsTlsUpdate();
+  testing::StrictMock<KeepingFcdsClientCallbacks> keeping;
+  auto handle =
+      fcds_shared_manager->subscribe(empty_config_source_, "chain", keeping, init_manager_);
+  ASSERT_TRUE(handle.ok());
+  EXPECT_THAT(fcds_shared_manager->retiredFilterChains("unknown"), testing::IsEmpty());
+
+  // The workers use the replaced version until the update is published to them.
+  filter_chain.mutable_transport_socket_connect_timeout()->set_seconds(1);
+  EXPECT_THAT(local->update(filter_chain), IsOkAndHolds(true));
+  EXPECT_EQ(1, (*handle)->retiredFilterChains().size());
+  flushFcdsTlsUpdate();
+  EXPECT_THAT((*handle)->retiredFilterChains(), testing::IsEmpty());
+
+  EXPECT_CALL(keeping, drainFilterChain(testing::Pointer((*handle)->activeFilterChain().get())));
+  local->remove();
+}
+
 // The subscription of a local caller keeps its filter chain once no listener uses it, and a removal
 // drains the listeners that do. A listener that uses the name after the removal waits for the next
 // write.
