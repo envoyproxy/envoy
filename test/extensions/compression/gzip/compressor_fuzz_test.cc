@@ -32,7 +32,10 @@ DEFINE_PROTO_FUZZER(
 
   ZlibCompressorImpl compressor;
   Stats::IsolatedStoreImpl stats_store;
-  Decompressor::ZlibDecompressorImpl decompressor{*stats_store.rootScope(), "test", 4096, 100};
+  // Deflate can't reach this ratio, so that no valid output is taken for a compression bomb.
+  constexpr uint64_t max_inflate_ratio = 2000;
+  Decompressor::ZlibDecompressorImpl decompressor{*stats_store.rootScope(), "test", 4096,
+                                                  max_inflate_ratio};
 
   ZlibCompressorImpl::CompressionLevel target_compression_level;
   switch (input.compression_level()) {
@@ -84,12 +87,15 @@ DEFINE_PROTO_FUZZER(
     const bool last_chunk = i == input.data_chunks_size() - 1;
     compressor.compress(buffer, last_chunk ? Envoy::Compression::Compressor::State::Finish
                                            : Envoy::Compression::Compressor::State::Flush);
-    decompressor.decompress(buffer, full_output);
+    // The decompressor limits the size of the output buffer relative to this input, so it needs to
+    // be given an empty one each time.
+    Buffer::OwnedImpl output;
+    decompressor.decompress(buffer, output);
+    full_output.move(output);
   }
-  if (stats_store.counterFromString("test.zlib_data_error").value() == 0) {
-    RELEASE_ASSERT(full_input.toString() == full_output.toString(), "");
-    RELEASE_ASSERT(compressor.checksum() == decompressor.checksum(), "");
-  }
+  RELEASE_ASSERT(stats_store.counterFromString("test.zlib_data_error").value() == 0, "");
+  RELEASE_ASSERT(full_input.toString() == full_output.toString(), "");
+  RELEASE_ASSERT(compressor.checksum() == decompressor.checksum(), "");
 }
 
 } // namespace Fuzz

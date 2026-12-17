@@ -3571,6 +3571,14 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_typed, false
           envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
           envoy_dynamic_module_type_envoy_buffer*)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_field_string, false,
+          envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_field_int, false,
+          envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, int64_t*)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_has_filter_state, false,
           envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer)
 

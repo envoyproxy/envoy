@@ -35,6 +35,7 @@
 #include "test/test_common/logging.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
@@ -161,8 +162,43 @@ TEST_F(RdsConfigUpdateReceiverTest, OnRdsUpdate) {
   EXPECT_TRUE(config_update_->configInfo().has_value());
   EXPECT_EQ("2", config_update_->configInfo().value().version_);
   EXPECT_EQ(time2, config_update_->lastUpdated());
+  EXPECT_EQ(MessageUtil::serializeDeterministically(response2),
+            config_update_->configInfo().value().config_.value());
+  envoy::config::route::v3::RouteConfiguration unpacked_response2;
+  EXPECT_OK(
+      MessageUtil::unpackTo(config_update_->configInfo().value().config_, unpacked_response2));
+  EXPECT_TRUE(TestUtility::protoEqual(response2, unpacked_response2));
 
   EXPECT_EQ(1, config.use_count());
+}
+
+TEST_F(RdsConfigUpdateReceiverTest, OnRdsUpdateWithReuseSerializedGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.rds_reuse_serialized_route_config", "false"}});
+  setup();
+
+  const std::string response_json = R"EOF(
+{
+  "name": "foo_route_config",
+  "virtual_hosts": [
+    {
+      "name": "foo",
+      "domains": ["*"]
+    }
+  ]
+}
+)EOF";
+  auto response =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(response_json);
+
+  EXPECT_OK(config_update_->onRdsUpdate(response, "1"));
+  EXPECT_EQ("foo", *route("foo"));
+  ASSERT_TRUE(config_update_->configInfo().has_value());
+  EXPECT_EQ("1", config_update_->configInfo().value().version_);
+  envoy::config::route::v3::RouteConfiguration unpacked;
+  EXPECT_OK(MessageUtil::unpackTo(config_update_->configInfo().value().config_, unpacked));
+  EXPECT_TRUE(TestUtility::protoEqual(response, unpacked));
 }
 
 TEST_F(RdsConfigUpdateReceiverTest, EmptyRouteConfig) {
@@ -782,18 +818,24 @@ public:
 
   static constexpr absl::string_view RouteConfigType = "envoy.config.route.v3.RouteConfiguration";
 
-  // Watches the named resource, recording notified updates in updates_.
-  Envoy::Common::CallbackHandlePtr subscribe(absl::string_view route_config_name = "test_route",
-                                             absl::string_view resource_type = RouteConfigType) {
-    return Envoy::Config::WorkerConfigUpdateNotifierImpl::get(
-               server_factory_context_.singletonManager())
-        ->addCallback(resource_type, route_config_name,
-                      [this](const Envoy::Config::WorkerConfigUpdate& update) {
-                        EXPECT_EQ(RouteConfigType, update.resource_type_);
-                        NotifiedUpdate& notified = updates_.emplace_back(NotifiedUpdate{
-                            std::string(update.resource_name_), std::string(update.version_), {}});
-                        ASSERT_TRUE(update.resource_.UnpackTo(&notified.route_config_));
-                      });
+  // Watches the named resource, recording notified updates in updates_. Like a subscriber that
+  // wants the latest version, it also has what is already installed reported.
+  Envoy::Config::WorkerConfigUpdateNotifier::CallbackHandlePtr
+  subscribe(absl::string_view route_config_name = "test_route",
+            absl::string_view resource_type = RouteConfigType) {
+    auto handle =
+        Envoy::Config::WorkerConfigUpdateNotifierImpl::get(
+            server_factory_context_.singletonManager())
+            ->addCallback(
+                resource_type, route_config_name,
+                [this](const Envoy::Config::WorkerConfigUpdate& update) {
+                  EXPECT_EQ(RouteConfigType, update.resource_type_);
+                  NotifiedUpdate& notified = updates_.emplace_back(NotifiedUpdate{
+                      std::string(update.resource_name_), std::string(update.version_), {}});
+                  ASSERT_TRUE(update.resource_.UnpackTo(&notified.route_config_));
+                });
+    handle->reportInstalled();
+    return handle;
   }
 
   // Holds back the completion of updates that are posted to all threads, as if the workers hadn't
@@ -1003,7 +1045,7 @@ TEST_F(RdsWorkerConfigUpdateTest, CallbacksAreScopedToRouteConfigAndHandle) {
   EXPECT_EQ(1, workerUpdates());
   EXPECT_TRUE(updates_.empty());
 
-  // Subscribing late reports the installed route configuration right away.
+  // Subscribing late reports the installed route configuration.
   auto handle = subscribe();
   ASSERT_EQ(1, updates_.size());
   expectRouteConfig(updates_[0], "1", "foo");
@@ -1048,7 +1090,7 @@ TEST_F(RdsWorkerConfigUpdateTest, NoSubscribers) {
 }
 
 // A callback that is added after the latest route configuration has been installed on every worker
-// is invoked with it right away, before the handle is returned, and then with later updates.
+// is invoked with it when what is installed is reported, and then with later updates.
 TEST_F(RdsWorkerConfigUpdateTest, LateSubscriberIsNotifiedOfInstalledRouteConfig) {
   config_traits_.warming_ = false;
   createProvider();
@@ -1179,12 +1221,12 @@ TEST_F(RdsWorkerConfigUpdateTest, DestroyingSubscriptionWhileInvokedIsFatal) {
   EXPECT_TRUE(pushUpdate(routeConfig("1", "foo")).ok());
   EXPECT_DEATH(completeWorkerUpdates(), "source was destroyed while callbacks were being invoked");
 
-  // While being caught up.
+  // While being reported to. The update is installed without the callback first.
   handle.reset();
   completeWorkerUpdates();
-  EXPECT_DEATH(
-      { auto caught_up = notifier.addCallback(RouteConfigType, "test_route", destroy_provider); },
-      "source was destroyed while callbacks were being invoked");
+  handle = notifier.addCallback(RouteConfigType, "test_route", destroy_provider);
+  EXPECT_DEATH(handle->reportInstalled(),
+               "source was destroyed while callbacks were being invoked");
 }
 
 // RDS route configurations of a type other than the HTTP one, here Thrift's, are notified with
@@ -1249,17 +1291,21 @@ resources:
   }
 
   // Watches the test route configuration of the given proto type, recording "<type>@<version>"
-  // for each notified update in updates_.
-  template <class RouteConfigProto> Envoy::Common::CallbackHandlePtr subscribe() {
-    return Envoy::Config::WorkerConfigUpdateNotifierImpl::get(
-               server_factory_context_.singletonManager())
-        ->addCallback<RouteConfigProto>(
-            "test_route", [this](const RouteConfigProto& route_config,
-                                 const Envoy::Config::WorkerConfigUpdate& update) {
-              EXPECT_EQ("test_route", route_config.name());
-              EXPECT_EQ("test_route", update.resource_name_);
-              updates_.push_back(absl::StrCat(update.resource_type_, "@", update.version_));
-            });
+  // for each notified update in updates_, including what is already installed.
+  template <class RouteConfigProto>
+  Envoy::Config::WorkerConfigUpdateNotifier::CallbackHandlePtr subscribe() {
+    auto handle =
+        Envoy::Config::WorkerConfigUpdateNotifierImpl::get(
+            server_factory_context_.singletonManager())
+            ->addCallback<RouteConfigProto>(
+                "test_route", [this](const RouteConfigProto& route_config,
+                                     const Envoy::Config::WorkerConfigUpdate& update) {
+                  EXPECT_EQ("test_route", route_config.name());
+                  EXPECT_EQ("test_route", update.resource_name_);
+                  updates_.push_back(absl::StrCat(update.resource_type_, "@", update.version_));
+                });
+    handle->reportInstalled();
+    return handle;
   }
 
   Common::ProtoTraitsImpl<ThriftRouteConfiguration, 1> proto_traits_;

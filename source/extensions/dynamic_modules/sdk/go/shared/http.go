@@ -319,6 +319,15 @@ type HttpFilterHandle interface {
 	// need to keep it past the current callback.
 	GetFilterStateTyped(key string) (UnsafeEnvoyBuffer, bool)
 
+	// GetFilterStateFieldString reads a string field without serializing the stream filter state
+	// object. It returns false if the field is unavailable or not a string. Copy the value before
+	// modifying or replacing the object or retaining the value beyond this callback.
+	GetFilterStateFieldString(key, field string) (UnsafeEnvoyBuffer, bool)
+
+	// GetFilterStateFieldInt reads a signed integer field without serializing the stream filter
+	// state object. It returns false if the field is unavailable or not an integer.
+	GetFilterStateFieldInt(key, field string) (int64, bool)
+
 	// HasFilterState checks whether a filter state entry with the given key exists, regardless of
 	// its type. Unlike the getter methods, this does not read or serialize the stored object.
 	HasFilterState(key string) bool
@@ -361,12 +370,16 @@ type HttpFilterHandle interface {
 
 	// ContinueRequest continues the request stream processing.
 	// NOTE: This function should only be called when the plugin chains are hung up because
-	// of asynchronous operations.
+	// of asynchronous operations. A call while the request is iterating, such as one from inside
+	// the request headers hook, is ignored. To resume the request from inside a body or trailers
+	// hook, return BodyStatusContinue or TrailersStatusContinue from that hook instead.
 	ContinueRequest()
 
 	// ContinueResponse continues the response stream processing.
 	// NOTE: This function should only be called when the plugin chains are hung up because
-	// of asynchronous operations.
+	// of asynchronous operations. A call while the response is iterating, such as one from inside
+	// the response headers hook, is ignored. To resume the response from inside a body or trailers
+	// hook, return BodyStatusContinue or TrailersStatusContinue from that hook instead.
 	ContinueResponse()
 
 	// ClearRouteCache clears the cached route for the stream.
