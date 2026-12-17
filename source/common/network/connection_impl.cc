@@ -358,8 +358,11 @@ void ConnectionImpl::checkResetDrain() {
       if (error != SOCKET_ERROR_AGAIN && IoSocketError::create(error)->getErrorCode() ==
                                              Api::IoError::IoErrorCode::ConnectionReset) {
         setDetectedCloseType(StreamInfo::DetectedCloseType::RemoteReset);
+        closeSocket(ConnectionEvent::RemoteClose);
+      } else {
+        // The connection may still be alive, so a FIN would look like a clean end of the stream.
+        closeConnectionImmediately();
       }
-      closeSocket(ConnectionEvent::RemoteClose);
       return;
     }
   }
@@ -1098,7 +1101,11 @@ void ConnectionImpl::onWriteReady() {
     // It is possible (though unlikely) for the connection to have already been closed during the
     // write callback. This can happen if we manage to complete the SSL handshake in the write
     // callback, raise a connected event, and close the connection.
-    closeSocket(ConnectionEvent::RemoteClose);
+    if (resetDrainRequested() && socket_->isOpen()) {
+      closeConnectionImmediately();
+    } else {
+      closeSocket(ConnectionEvent::RemoteClose);
+    }
   } else if (drainingForReset()) {
     if (socket_->isOpen() && new_buffer_size == 0) {
       updateResetDrainFileEvents();
