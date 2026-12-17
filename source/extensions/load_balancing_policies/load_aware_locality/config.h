@@ -2,6 +2,7 @@
 
 #include "envoy/extensions/load_balancing_policies/load_aware_locality/v3/load_aware_locality.pb.h"
 #include "envoy/server/factory_context.h"
+#include "envoy/server/upstream_factory_context.h"
 #include "envoy/upstream/load_balancer.h"
 
 #include "source/extensions/load_balancing_policies/common/factory_base.h"
