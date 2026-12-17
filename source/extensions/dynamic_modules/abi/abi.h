@@ -4882,6 +4882,42 @@ void envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr);
 
+/**
+ * envoy_dynamic_module_on_network_filter_write_buffer_drained is called after a write to the
+ * transport socket leaves the connection's own write buffer empty, once the module has called
+ * envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events. Bytes a write
+ * filter is still holding are not in that buffer, so they don't hold the event back.
+ *
+ * It is delivered on the connection's worker thread from the dispatcher, after the write and the
+ * callbacks it ran inside have returned, so it never runs inside another event hook of the same
+ * filter. That matters because Envoy's write path can run inside a hook: for example,
+ * envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport flushes clear-text
+ * bytes first when it is called from the read callback. Writes that empty the buffer before the
+ * event is delivered raise it once.
+ *
+ * When it is delivered, the event is raised only if the buffer is still empty and the connection
+ * is still open. So it is not raised once the connection is closing or closed: during a FlushWrite
+ * or FlushWriteAndDelay close, after a NoFlush close, when the transport socket closes or the peer
+ * resets the connection, or once both directions have ended. Bytes written in the meantime also
+ * hold it back, until a later write empties the buffer again. Closing is terminal: once the
+ * connection has closed,
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length returns false.
+ *
+ * Whether both directions have ended is judged from the end of stream this filter sees in each
+ * direction. If a read filter ahead of it stops iteration on the read that ends the stream, the
+ * event can still be raised once just before the connection closes.
+ *
+ * This is optional: a module that doesn't implement it never gets the event.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ * corresponding network filter.
+ * @param filter_module_ptr is the pointer to the in-module network filter created by
+ * envoy_dynamic_module_on_network_filter_new.
+ */
+void envoy_dynamic_module_on_network_filter_write_buffer_drained(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr);
+
 // =============================================================================
 // Network Filter Callbacks
 // =============================================================================
@@ -6310,6 +6346,45 @@ void envoy_dynamic_module_callback_network_filter_set_buffer_limits(
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length is called by the
+ * module to get the number of bytes in the connection's own write buffer that it has not yet
+ * handed to its transport socket. Unlike
+ * envoy_dynamic_module_callback_network_filter_get_write_buffer_size, which is the data passing
+ * through this filter's write callback, this is the connection's buffer. Bytes a write filter is
+ * still holding, and the kernel's send buffer, are not counted. Before a happy eyeballs connection
+ * picks its connection, this includes the writes it holds to replay on the winner, which haven't
+ * been through the write filters yet.
+ *
+ * Call it on the connection's worker thread, from within a network filter callback.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param length is the pointer to receive the number of bytes.
+ * @return true if *length was set. False if the connection does not report it, for example a QUIC
+ * connection, or once the connection has closed, which discards whatever was unwritten.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint64_t* length);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events is called by the
+ * module to receive envoy_dynamic_module_on_network_filter_write_buffer_drained after writes to the
+ * transport socket leave the connection's write buffer empty; that event's comment says when it is
+ * delivered. Filters that don't call it pay nothing per write. Calling it again has no further
+ * effect. A buffer that is already empty when
+ * this is called raises no event; use
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length to check it.
+ * Call it on the connection's worker thread, from within a network filter callback.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @return true if the events are enabled. False if the connection does not report its write
+ * buffer, for example a QUIC connection, or has closed.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
 // ---------------------- Network filter scheduler callbacks -------------------

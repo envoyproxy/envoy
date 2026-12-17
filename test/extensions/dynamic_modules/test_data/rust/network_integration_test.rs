@@ -39,6 +39,9 @@ fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkF
         .get_load_shed_point(std::str::from_utf8(config).unwrap()),
     })),
     "access_log_reporter" => Some(Box::new(AccessLogReporterFilterConfig)),
+    "write_buffer_drained" => Some(Box::new(WriteBufferDrainedFilterConfig::new(
+      envoy_filter_config,
+    ))),
     _ => panic!("unknown filter name: {name}"),
   }
 }
@@ -526,6 +529,52 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HttpCalloutReentrancyProbeF
     _body_chunks: Vec<EnvoyBuffer>,
   ) {
     let _ = envoy_filter.increment_counter(self.callout_done_total, 1);
+  }
+}
+
+// =============================================================================
+// Write Buffer Drained Test Filter
+// =============================================================================
+
+// Enables the write buffer drained event on new connection and counts each event that finds the
+// connection's write buffer empty.
+struct WriteBufferDrainedFilterConfig {
+  write_buffer_drained_total: EnvoyCounterId,
+}
+
+impl WriteBufferDrainedFilterConfig {
+  fn new<EC: EnvoyNetworkFilterConfig>(config: &mut EC) -> Self {
+    Self {
+      write_buffer_drained_total: config.define_counter("write_buffer_drained_total").unwrap(),
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for WriteBufferDrainedFilterConfig {
+  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+    Box::new(WriteBufferDrainedFilter {
+      write_buffer_drained_total: self.write_buffer_drained_total,
+    })
+  }
+}
+
+struct WriteBufferDrainedFilter {
+  write_buffer_drained_total: EnvoyCounterId,
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for WriteBufferDrainedFilter {
+  fn on_new_connection(
+    &mut self,
+    envoy_filter: &mut ENF,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+    assert!(envoy_filter.enable_write_buffer_drained_events());
+    abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+  }
+
+  fn on_write_buffer_drained(&mut self, envoy_filter: &mut ENF) {
+    if envoy_filter.get_connection_write_buffer_length() == Some(0) {
+      let _ = envoy_filter.increment_counter(self.write_buffer_drained_total, 1);
+    }
   }
 }
 

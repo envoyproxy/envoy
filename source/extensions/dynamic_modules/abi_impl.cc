@@ -1570,6 +1570,12 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_set_buffer_limits,
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_above_high_watermark, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length,
+          false, envoy_dynamic_module_type_network_filter_envoy_ptr, uint64_t*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events,
+          false, envoy_dynamic_module_type_network_filter_envoy_ptr)
+
 WEAK_STUB(envoy_dynamic_module_type_network_filter_scheduler_module_ptr,
           envoy_dynamic_module_callback_network_filter_scheduler_new, nullptr,
           envoy_dynamic_module_type_network_filter_envoy_ptr)
