@@ -1332,13 +1332,13 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
 
   fn enable_timer(&self, interval_milliseconds: u64) {
     unsafe {
-      abi::envoy_dynamic_module_callback_lb_config_enable_timer(self.raw, interval_milliseconds);
+      abi::envoy_dynamic_module_callback_lb_config_timer_enable(self.raw, interval_milliseconds);
     }
   }
 
   fn disable_timer(&self) {
     unsafe {
-      abi::envoy_dynamic_module_callback_lb_config_disable_timer(self.raw);
+      abi::envoy_dynamic_module_callback_lb_config_timer_disable(self.raw);
     }
   }
 
@@ -1630,7 +1630,7 @@ ffi_export! {
   ///
   /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
   /// by the Envoy dynamic module ABI.
-  unsafe fn envoy_dynamic_module_on_lb_config_timer(
+  unsafe fn envoy_dynamic_module_on_lb_config_timer_fired(
     lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
     lb_config_module_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
   ) {

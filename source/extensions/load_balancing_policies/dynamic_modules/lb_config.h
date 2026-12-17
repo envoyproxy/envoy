@@ -44,7 +44,7 @@ using OnLbOnHostMembershipUpdateType =
 using OnLbDestroyType = decltype(&envoy_dynamic_module_on_lb_destroy);
 using OnLbConfigHttpCalloutDoneType =
     decltype(&envoy_dynamic_module_on_lb_config_http_callout_done);
-using OnLbConfigTimerType = decltype(&envoy_dynamic_module_on_lb_config_timer);
+using OnLbConfigTimerType = decltype(&envoy_dynamic_module_on_lb_config_timer_fired);
 using OnLbConfigServerInitializedType =
     decltype(&envoy_dynamic_module_on_lb_config_server_initialized);
 

@@ -53,7 +53,7 @@ DynamicModuleLbConfig::create(const std::string& lb_policy_name, const std::stri
 
   RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_http_callout_done",
                           OnLbConfigHttpCalloutDoneType, on_http_callout_done_);
-  RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_timer", OnLbConfigTimerType,
+  RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_timer_fired", OnLbConfigTimerType,
                           on_timer_);
   RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_server_initialized",
                           OnLbConfigServerInitializedType, on_server_initialized_);
@@ -377,8 +377,9 @@ void TypedDynamicModuleLbConfig::HttpCalloutCallback::onFailure(
 void TypedDynamicModuleLbConfig::enableTimer(uint64_t interval_milliseconds) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
   if (config_->on_timer_ == nullptr) {
-    ENVOY_LOG(debug, "dynamic module lb config: timer requested but on_lb_config_timer is not "
-                     "implemented.");
+    ENVOY_LOG(debug,
+              "dynamic module lb config: timer requested but on_lb_config_timer_fired is not "
+              "implemented.");
     return;
   }
   timer_interval_ = std::chrono::milliseconds(interval_milliseconds);
