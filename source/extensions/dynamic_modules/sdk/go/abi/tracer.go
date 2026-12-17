@@ -31,11 +31,10 @@ type tracerConfigWrapper struct {
 // why.
 type tracerSpanWrapper struct {
 	span shared.TracerSpan
-	// traceIDScratch and spanIDScratch keep GetTraceID/GetSpanID's returned bytes reachable from
-	// the Go heap until the span is destroyed, per the ABI contract, even if the module computes a
-	// fresh value on every call. GetBaggage has no such contract and needs no equivalent field.
-	traceIDScratch string
-	spanIDScratch  string
+	// scratch keeps GetBaggage/GetTraceID/GetSpanID's returned bytes reachable from the Go heap
+	// after the call returns, even if the module computes a fresh value every time. Safe to share
+	// one field across all three: only one of their results is ever unread by Envoy at a time.
+	scratch string
 }
 
 // tracerConfigManager keeps each tracerConfigWrapper alive for as long as Envoy holds the
@@ -411,10 +410,8 @@ func envoy_dynamic_module_on_tracer_span_get_baggage(
 	if !ok {
 		return C.bool(false)
 	}
-	// GetBaggage's contract only requires the value to stay valid for the duration of this call,
-	// so handing Envoy the string's own bytes directly, without retaining them on the wrapper, is
-	// enough.
-	*valueOut = stringToModuleBuffer(value)
+	wrapper.scratch = value
+	*valueOut = stringToModuleBuffer(wrapper.scratch)
 	return C.bool(true)
 }
 
@@ -445,8 +442,8 @@ func envoy_dynamic_module_on_tracer_span_get_trace_id(
 	if !ok {
 		return C.bool(false)
 	}
-	wrapper.traceIDScratch = traceID
-	*valueOut = stringToModuleBuffer(wrapper.traceIDScratch)
+	wrapper.scratch = traceID
+	*valueOut = stringToModuleBuffer(wrapper.scratch)
 	return C.bool(true)
 }
 
@@ -464,8 +461,8 @@ func envoy_dynamic_module_on_tracer_span_get_span_id(
 	if !ok {
 		return C.bool(false)
 	}
-	wrapper.spanIDScratch = spanID
-	*valueOut = stringToModuleBuffer(wrapper.spanIDScratch)
+	wrapper.scratch = spanID
+	*valueOut = stringToModuleBuffer(wrapper.scratch)
 	return C.bool(true)
 }
 
