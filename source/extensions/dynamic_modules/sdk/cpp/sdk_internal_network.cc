@@ -497,6 +497,20 @@ public:
     return envoy_dynamic_module_callback_network_filter_above_high_watermark(host_plugin_ptr_);
   }
 
+  std::optional<uint64_t> getConnectionWriteBufferLength() override {
+    uint64_t length = 0;
+    if (!envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+            host_plugin_ptr_, &length)) {
+      return std::nullopt;
+    }
+    return length;
+  }
+
+  bool enableWriteBufferDrainedEvents() override {
+    return envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+        host_plugin_ptr_);
+  }
+
   std::shared_ptr<Scheduler> getScheduler() override {
     if (!scheduler_) {
       scheduler_ = std::make_shared<NetworkSchedulerImpl>(host_plugin_ptr_);
@@ -867,6 +881,19 @@ void envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
       return;
     }
     plugin_handle->plugin_->onBelowWriteBufferLowWatermark();
+  });
+}
+
+void envoy_dynamic_module_on_network_filter_write_buffer_drained(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr) {
+  failClosedVoid("envoy_dynamic_module_on_network_filter_write_buffer_drained", [&]() {
+    static_cast<void>(filter_envoy_ptr);
+    auto* plugin_handle = unwrapPointer<NetworkFilterHandleImpl>(filter_module_ptr);
+    if (!plugin_handle) {
+      return;
+    }
+    plugin_handle->plugin_->onWriteBufferDrained();
   });
 }
 

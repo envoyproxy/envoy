@@ -161,7 +161,7 @@ def envoy_cmake(
         }),
         lib_source = lib_source,
         postfix_script = pf,
-        **kwargs
+        **kwargs,
     )
 
 # Used to select a dependency that has different implementations on POSIX vs Windows.

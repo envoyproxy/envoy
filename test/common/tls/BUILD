@@ -196,6 +196,7 @@ envoy_cc_test(
         "//source/common/tls:server_context_config_lib",
         "//source/common/tls:server_context_lib",
         "//source/extensions/transport_sockets/tls/cert_selectors/default_selector:config",
+        "//test/common/tls/cert_validator:timed_cert_validator",
         "//test/common/tls/ocsp/test_data:ocsp_resp_infos",
         "//test/common/tls/test_data:cert_infos",
         "//test/mocks/init:init_mocks",

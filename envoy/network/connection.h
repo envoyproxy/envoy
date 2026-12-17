@@ -485,6 +485,18 @@ public:
    * return value is cwnd(in packets) times the connection's MSS.
    */
   virtual std::optional<uint64_t> congestionWindowInBytes() const PURE;
+
+  /**
+   * @return the number of bytes in this connection's own write buffer that it has not yet handed to
+   * the transport socket. Bytes a write filter is still holding, and the kernel's send buffer, are
+   * not counted. Before a happy eyeballs connection picks its connection, this is the writes it
+   * holds to replay on the winner, which haven't been through the write filters yet. Unset if the
+   * connection does not buffer writes itself, such as a QUIC connection, or once it has closed,
+   * since closing discards whatever was left unwritten. A connection that reports a length must
+   * also support addBytesSentCallback(), since callers treat a reported length as proof of that.
+   * QUIC and the API listener's connections support neither and use the default.
+   */
+  virtual std::optional<uint64_t> writeBufferLength() const { return {}; }
 };
 
 using ConnectionPtr = std::unique_ptr<Connection>;
