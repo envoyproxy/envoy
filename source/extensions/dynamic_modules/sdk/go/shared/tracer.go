@@ -1,11 +1,9 @@
 //go:generate mockgen -source=tracer.go -destination=mocks/mock_tracer.go -package=mocks
 package shared
 
-// TracerConfigHandle exposes host services while a tracer configuration is being created, and is
-// retained by the TracerConfig for as long as it lives: the module defines its metrics once while
-// Create is running (defining a metric afterwards returns MetricsFrozen), then is expected to
-// keep the handle so that spans can increment/set/record metrics for as long as the tracer
-// configuration exists.
+// TracerConfigHandle exposes host services while a tracer configuration is being created. The
+// TracerConfig is expected to retain it afterward, so spans can increment/set/record metrics for
+// as long as the tracer configuration exists.
 type TracerConfigHandle interface {
 	// Log writes a message to Envoy's logger at the given level.
 	Log(level LogLevel, format string, args ...any)

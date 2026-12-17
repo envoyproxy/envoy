@@ -49,8 +49,10 @@ envoy_extension_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:tracer_no_op",
         "//test/extensions/dynamic_modules/test_data/c:tracer_no_op_no_reserve_tags",
         "//test/extensions/dynamic_modules/test_data/c:tracer_with_values",
+        "//test/extensions/dynamic_modules/test_data/go:tracer_integration_test",
         "//test/extensions/dynamic_modules/test_data/rust:tracer_integration_test",
     ],
+    env = {"GODEBUG": "cgocheck=0"},
     extension_names = ["envoy.tracers.dynamic_modules"],
     rbe_pool = {
         "gcc": {"build": "linux_x64_small"},

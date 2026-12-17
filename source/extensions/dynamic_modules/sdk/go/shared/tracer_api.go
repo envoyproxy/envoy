@@ -1,8 +1,7 @@
 //go:generate mockgen -source=tracer_api.go -destination=mocks/mock_tracer_api.go -package=mocks
 package shared
 
-// TraceReason is the reason Envoy decided to trace, or not trace, a request. It corresponds to
-// envoy_dynamic_module_type_trace_reason. The values match the ABI's enum order.
+// TraceReason is the reason Envoy decided to trace, or not trace, a request.
 type TraceReason uint32
 
 const (
@@ -13,10 +12,9 @@ const (
 	TraceReasonClientForced
 )
 
-// TracerSpan is a single trace span. One is created per StartSpan or SpawnChild call and lives
-// until Envoy destroys it, so it may keep mutable per-span state without synchronization: every
-// method is called by the single Envoy worker thread (or the main thread, for a root span created
-// outside a request) that owns it.
+// TracerSpan is a single trace span, created per StartSpan or SpawnChild call and alive until
+// Envoy destroys it. Every method is called by the single thread that owns it, so it may keep
+// mutable per-span state without synchronization.
 type TracerSpan interface {
 	// SetOperation updates the span's operation name.
 	//
@@ -42,9 +40,6 @@ type TracerSpan interface {
 
 	// InjectContext is called when Envoy needs to propagate trace context to an upstream
 	// request. Use envoySpan's Set/Remove methods to write propagation headers.
-	//
-	// envoySpan is a call parameter, not a stored handle: the ABI only supplies it for the
-	// duration of this call, so do not retain it past this call.
 	InjectContext(envoySpan TracerSpanHandle)
 
 	// SpawnChild creates a child span. Returning nil results in a NullSpan being used for the
@@ -116,9 +111,7 @@ func (s *EmptyTracerSpan) GetSpanID() (string, bool) { return "", false }
 type TracerConfig interface {
 	// StartSpan starts a new span. Returning nil results in a NullSpan being used.
 	//
-	// handle is a call parameter, not a stored handle: the ABI only supplies it for the duration
-	// of this call, so do not retain it past this call. operationName aliases Envoy-owned memory
-	// valid only for the duration of this call.
+	// operationName aliases Envoy-owned memory valid only for the duration of this call.
 	StartSpan(handle TracerSpanHandle, operationName UnsafeEnvoyBuffer, traced bool,
 		reason TraceReason) TracerSpan
 
@@ -136,18 +129,12 @@ type EmptyTracerConfig struct{}
 func (c *EmptyTracerConfig) OnDestroy() {}
 
 // TracerConfigFactory parses the configuration for one tracer entry and builds the TracerConfig
-// that produces its spans. It runs once per configured tracer on the main thread.
+// that produces its spans.
 type TracerConfigFactory interface {
 	// Create parses unparsedConfig and returns the tracer configuration, or an error if the
-	// configuration is invalid. Returning a nil TracerConfig with no error is also treated as a
-	// failure, and either way Envoy rejects the configuration.
+	// configuration is invalid. A nil TracerConfig with no error is also a failure; either way,
+	// Envoy rejects the configuration.
 	//
-	// handle belongs to the configuration being created and stays valid until that configuration
-	// is destroyed, so the returned value may keep it, for example in a struct shared with every
-	// span it creates, in order to report metrics from spans later.
-	// DefineCounter/DefineGauge/DefineHistogram may only be called while this method is running.
-	//
-	// unparsedConfig aliases Envoy-owned memory and is only valid for the duration of this call,
-	// so copy it with ToString or ToBytes to keep it.
+	// unparsedConfig aliases Envoy-owned memory valid only for the duration of this call.
 	Create(handle TracerConfigHandle, unparsedConfig UnsafeEnvoyBuffer) (TracerConfig, error)
 }
