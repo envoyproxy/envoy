@@ -35,6 +35,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "gmock/gmock.h"
@@ -2578,7 +2579,7 @@ key:
         [&results](Http::RouteConfigUpdateResult result) { results.push_back(result); }, timeout));
   };
 
-  auto* timer = new Event::MockTimer(&event_dispatcher_);
+  auto* timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
   EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
   request(std::chrono::milliseconds(100));
@@ -2603,6 +2604,84 @@ key:
   ASSERT_EQ(1U, results.size());
   EXPECT_TRUE(results[0].exists_);
   EXPECT_FALSE(results[0].timed_out_);
+}
+
+// A scope that is updated while requests wait for it hands them over to its new state, with their
+// handles and what remains of their timeout, instead of resuming them.
+class OnDemandScopeReplacementTest : public ScopedRdsTest {
+protected:
+  static std::string scope(const std::string& route_configuration_name) {
+    return absl::StrCat(R"EOF(
+name: foo_scope
+route_configuration_name: )EOF",
+                        route_configuration_name, R"EOF(
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF");
+  }
+
+  Common::CallbackHandlePtr request(std::optional<std::chrono::milliseconds> timeout) {
+    return getScopedRdsProvider()->onDemandRdsUpdate(
+        scope_key_builder_->computeScopeKey(
+            TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+        event_dispatcher_,
+        [this](Http::RouteConfigUpdateResult result) { results_.push_back(result); }, timeout);
+  }
+
+  Event::MockTimer* newTimer() {
+    auto* timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
+    EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
+    return timer;
+  }
+
+  std::vector<Http::RouteConfigUpdateResult> results_;
+};
+
+TEST_F(OnDemandScopeReplacementTest, RequestsAreHandedOver) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  srdsUpdateWithYaml({scope("foo_routes")}, "1");
+
+  auto kept = request(std::nullopt);
+  auto withdrawn = request(std::nullopt);
+
+  // The scope now points at another route table. The requests are not resumed.
+  srdsUpdateWithYaml({scope("bar_routes")}, "2");
+  EXPECT_TRUE(results_.empty());
+
+  // The handles work on the new state: a withdrawn request is not resumed, the other one is when
+  // the new route table comes.
+  withdrawn.reset();
+  pushRdsConfig({"bar_routes"}, "111");
+  ASSERT_EQ(1U, results_.size());
+  EXPECT_TRUE(results_[0].exists_);
+  EXPECT_FALSE(results_[0].timed_out_);
+}
+
+TEST_F(OnDemandScopeReplacementTest, TimeoutKeepsRunning) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  srdsUpdateWithYaml({scope("foo_routes")}, "1");
+
+  auto* timer = newTimer();
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
+  auto waiting = request(std::chrono::milliseconds(100));
+  time_system_.advanceTimeWait(std::chrono::milliseconds(30));
+
+  // The new state gets a timer for what remains of the timeout.
+  auto* successor_timer = newTimer();
+  EXPECT_CALL(*successor_timer, enableTimer(std::chrono::milliseconds(70), _));
+  srdsUpdateWithYaml({scope("bar_routes")}, "2");
+  EXPECT_TRUE(results_.empty());
+
+  successor_timer->invokeCallback();
+  ASSERT_EQ(1U, results_.size());
+  EXPECT_TRUE(results_[0].timed_out_);
+  EXPECT_FALSE(results_[0].exists_);
 }
 
 // A delta RDS removal of a route table fetched on demand unloads it: the scope
