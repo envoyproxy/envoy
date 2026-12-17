@@ -304,71 +304,6 @@ fast_float:
   - wee8_prebuilt_x86_64
   - wee8_prebuilt_x86_64_libstdcxx
 
-fips_cmake_linux_aarch64:
-  project_name: "CMake (Linux aarch64)"
-  project_desc: "Cross-platform family of tools designed to build, test and package software"
-  project_url: "https://cmake.org/"
-  release_date: "2026-04-20"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:kitware:cmake:*"
-  license: "BSD-3-Clause"
-  license_url: "https://github.com/Kitware/CMake/blob/v{version}/Copyright.txt"
-
-fips_cmake_linux_x86_64:
-  project_name: "CMake (Linux x86_64)"
-  project_desc: "Cross-platform family of tools designed to build, test and package software"
-  project_url: "https://cmake.org/"
-  release_date: "2026-04-20"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:kitware:cmake:*"
-  license: "BSD-3-Clause"
-  license_url: "https://github.com/Kitware/CMake/blob/v{version}/Copyright.txt"
-
-fips_go_linux_amd64:
-  project_name: "Go (Linux amd64)"
-  project_desc: "Go programming language (Linux amd64)"
-  project_url: "https://golang.org/"
-  release_date: "2026-09-01"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:golang:go:*"
-  license: "BSD-3-Clause"
-  license_url: "https://golang.org/LICENSE"
-
-fips_go_linux_arm64:
-  project_name: "Go (Linux arm64)"
-  project_desc: "Go programming language (Linux arm64)"
-  project_url: "https://golang.org/"
-  release_date: "2026-09-01"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:golang:go:*"
-  license: "BSD-3-Clause"
-  license_url: "https://golang.org/LICENSE"
-
-fips_ninja:
-  project_name: "Ninja"
-  project_desc: "Small build system with a focus on speed"
-  project_url: "https://ninja-build.org/"
-  release_date: "2025-11-20"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:ninja-build:ninja:*"
-  license: "Apache-2.0"
-  license_url: "https://github.com/ninja-build/ninja/blob/v{version}/COPYING"
-
 flatbuffers:
   project_name: "FlatBuffers"
   project_desc: "FlatBuffers is a cross platform serialization library architected for maximum memory efficiency"
@@ -1063,18 +998,6 @@ rules_distroless:
   - build
   license: "Apache-2.0"
   license_url: "https://github.com/GoogleContainerTools/rules_distroless/blob/v{version}/LICENSE"
-
-rules_foreign_cc:
-  project_name: "Rules for using foreign build systems in Bazel"
-  project_desc: "Rules for using foreign build systems in Bazel"
-  project_url: "https://github.com/bazelbuild/rules_foreign_cc"
-  release_date: "2026-10-25"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  license: "Apache-2.0"
-  license_url: "https://github.com/bazelbuild/rules_foreign_cc/blob/{version}/LICENSE"
 
 rules_fuzzing:
   project_name: "Fuzzing Rules for Bazel"
