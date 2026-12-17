@@ -52,4 +52,5 @@ envoy_cc_test(
         "@envoy//test/mocks/server:factory_context_mocks",
         "@envoy//test/test_common:utility_lib",
     ],
+    coverage = False,
 )

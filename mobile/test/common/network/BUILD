@@ -58,4 +58,5 @@ envoy_cc_test(
         ],
         "//conditions:default": [],
     }),
+    coverage = False,
 )
