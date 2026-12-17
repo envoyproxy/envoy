@@ -409,7 +409,7 @@ public:
    * Validates and creates a load balancer config from typed proto config and upstream factory
    * context. An init target added to the cluster's init manager holds its warming. Composite
    * policies that do not override this load their child through loadConfig, so a child's init
-   * target is not registered.
+   * target is registered with the server's init manager and does not hold cluster warming.
    *
    * @param factory_context supplies the cluster's upstream factory context.
    * @param config supplies the typed proto config of the load balancer.

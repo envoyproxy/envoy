@@ -18,7 +18,6 @@ envoy_cc_extension(
         "//envoy/server:upstream_factory_context_interface",
         "//source/common/config:utility_lib",
         "//source/extensions/load_balancing_policies/common:factory_base",
-        "@abseil-cpp//absl/functional:function_ref",
         "@envoy_api//envoy/extensions/load_balancing_policies/load_aware_locality/v3:pkg_cc_proto",
     ],
 )

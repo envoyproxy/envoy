@@ -6,8 +6,6 @@
 
 #include "source/extensions/load_balancing_policies/common/factory_base.h"
 
-#include "absl/functional/function_ref.h"
-
 namespace Envoy {
 namespace Extensions {
 namespace LoadBalancingPolicies {
@@ -40,12 +38,12 @@ public:
                            const Protobuf::Message& config) override;
 
 private:
-  using ChildConfigLoader = absl::FunctionRef<absl::StatusOr<Upstream::LoadBalancerConfigPtr>(
-      Upstream::TypedLoadBalancerFactory&, const Protobuf::Message&)>;
-
+  // The child is loaded through createLoadBalancerConfig when upstream_context is set, otherwise
+  // through loadConfig.
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
-  loadConfigImpl(Server::Configuration::ServerFactoryContext& context,
-                 const Protobuf::Message& config, ChildConfigLoader load_child);
+  createConfigInternal(Server::Configuration::ServerFactoryContext& context,
+                       OptRef<Server::Configuration::UpstreamFactoryContext> upstream_context,
+                       const Protobuf::Message& config);
 };
 
 DECLARE_FACTORY(Factory);
