@@ -127,6 +127,13 @@ public:
     }
   }
 
+  void markResponseComplete() {
+    if (!stream_->streamInfo().requestComplete().has_value()) {
+      stream_->streamInfo().onRequestComplete();
+    }
+    response_complete_ = true;
+  }
+
   // Envoy::Http::AsyncClient::StreamCallbacks
   void onHeaders(Envoy::Http::ResponseHeaderMapPtr&& headers, bool end_stream) override {
     ASSERT(!reset_ && !completed_);
@@ -138,7 +145,7 @@ public:
       }
     }
     if (end_stream) {
-      response_complete_ = true;
+      markResponseComplete();
     }
     if (headers_waiter_) {
       auto cb = std::move(headers_waiter_);
@@ -153,7 +160,7 @@ public:
     ASSERT(!reset_ && !completed_);
     if (discarding_response_body_) {
       if (end_stream) {
-        response_complete_ = true;
+        markResponseComplete();
       }
       data.drain(data.length());
       if (end_stream && trailers_waiter_) {
@@ -166,7 +173,7 @@ public:
 
     const uint64_t chunk_len = data.length();
     if (end_stream) {
-      response_complete_ = true;
+      markResponseComplete();
     }
 
     if (chunk_len > 0) {
@@ -189,7 +196,7 @@ public:
 
   void onTrailers(Envoy::Http::ResponseTrailerMapPtr&& trailers) override {
     ASSERT(!reset_ && !completed_);
-    response_complete_ = true;
+    markResponseComplete();
     response_trailers_ = std::move(trailers);
 
     if (data_waiter_) {
@@ -208,12 +215,9 @@ public:
     ASSERT(!reset_ && !completed_);
     ASSERT(!headers_waiter_ && !data_waiter_ && !trailers_waiter_);
     ASSERT(stream_ != nullptr);
-    if (!stream_->streamInfo().requestComplete().has_value()) {
-      stream_->streamInfo().onRequestComplete();
-    }
+    markResponseComplete();
     completed_ = true;
     local_closed_ = true;
-    response_complete_ = true;
 
     if (write_waiter_) {
       auto cb = std::move(write_waiter_);

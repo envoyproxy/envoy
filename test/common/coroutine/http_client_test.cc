@@ -1711,6 +1711,141 @@ TEST_F(HttpClientCoroutineTest, StreamInfoLiveAndCopiedAfterStreamDestruction) {
   EXPECT_EQ("/info-path", info_copy.streamInfo().getRequestHeaders()->getPathValue());
 }
 
+TEST_F(HttpClientCoroutineTest, StreamInfoRequestCompletePopulatedBeforeOnComplete) {
+  // 1. Header-only response: requestComplete() is populated when getFullResponse() finishes
+  //    synchronously inside onHeaders(..., end_stream=true), before onComplete() runs.
+  {
+    auto holder = expectStartStream();
+    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
+
+    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
+    ASSERT_OK(stream_or);
+    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
+
+    StreamInfoHandle info = stream_or->stream_info;
+    std::optional<std::chrono::nanoseconds> duration_in_done;
+    auto h = launch(
+        getFullResponse(std::move(stream_or->reader)), executor_,
+        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) {
+          ASSERT_OK(r);
+          duration_in_done = info.streamInfo().requestComplete();
+        },
+        StartMode::Inline);
+    EXPECT_FALSE(duration_in_done.has_value());
+
+    time_system_.advanceTimeWait(std::chrono::milliseconds(25));
+    holder->deliverHeaders("200", /*end_stream=*/true);
+    ASSERT_TRUE(duration_in_done.has_value());
+    EXPECT_GE(*duration_in_done, std::chrono::milliseconds(25));
+
+    // Later onComplete() must preserve the original completion timestamp.
+    time_system_.advanceTimeWait(std::chrono::seconds(5));
+    holder->deliverComplete();
+    EXPECT_EQ(duration_in_done, info.streamInfo().requestComplete());
+    holder->destroyStream();
+  }
+
+  // 2. Body response ending on onData(..., end_stream=true).
+  {
+    auto holder = expectStartStream();
+    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
+
+    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
+    ASSERT_OK(stream_or);
+    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
+
+    StreamInfoHandle info = stream_or->stream_info;
+    std::optional<std::chrono::nanoseconds> duration_in_done;
+    auto h = launch(
+        getFullResponse(std::move(stream_or->reader)), executor_,
+        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) {
+          ASSERT_OK(r);
+          duration_in_done = info.streamInfo().requestComplete();
+        },
+        StartMode::Inline);
+
+    holder->deliverHeaders("200", /*end_stream=*/false);
+    EXPECT_FALSE(info.streamInfo().requestComplete().has_value());
+    time_system_.advanceTimeWait(std::chrono::milliseconds(15));
+    holder->deliverData("done", /*end_stream=*/true);
+    ASSERT_TRUE(duration_in_done.has_value());
+    EXPECT_GE(*duration_in_done, std::chrono::milliseconds(15));
+
+    holder->deliverComplete();
+    EXPECT_EQ(duration_in_done, info.streamInfo().requestComplete());
+    holder->destroyStream();
+  }
+
+  // 3. Response ending on onTrailers().
+  {
+    auto holder = expectStartStream();
+    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
+
+    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
+    ASSERT_OK(stream_or);
+    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
+
+    StreamInfoHandle info = stream_or->stream_info;
+    std::optional<std::chrono::nanoseconds> duration_in_done;
+    auto h = launch(
+        getFullResponse(std::move(stream_or->reader)), executor_,
+        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) {
+          ASSERT_OK(r);
+          duration_in_done = info.streamInfo().requestComplete();
+        },
+        StartMode::Inline);
+
+    holder->deliverHeaders("200", /*end_stream=*/false);
+    holder->deliverData("chunk", /*end_stream=*/false);
+    EXPECT_FALSE(info.streamInfo().requestComplete().has_value());
+    time_system_.advanceTimeWait(std::chrono::milliseconds(20));
+    holder->deliverTrailers("x-done", "true");
+    ASSERT_TRUE(duration_in_done.has_value());
+    EXPECT_GE(*duration_in_done, std::chrono::milliseconds(20));
+
+    holder->deliverComplete();
+    EXPECT_EQ(duration_in_done, info.streamInfo().requestComplete());
+    holder->destroyStream();
+  }
+
+  // 4. Discarding response body via getTrailers() ending on onData(..., end_stream=true).
+  {
+    auto holder = expectStartStream();
+    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
+
+    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
+    ASSERT_OK(stream_or);
+    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
+    holder->deliverHeaders("200", /*end_stream=*/false);
+
+    StreamInfoHandle info = stream_or->stream_info;
+    std::optional<std::chrono::nanoseconds> duration_in_done;
+    auto task = [](ResponseHeadersReader reader)
+        -> Task<absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr>> {
+      ASSIGN_OR_CO_RETURN(auto hdrs, co_await std::move(reader).getHeaders());
+      co_return co_await std::move(hdrs.reader).getTrailers();
+    };
+    auto h = launch(
+        task(std::move(stream_or->reader)), executor_,
+        [&](absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr> r) {
+          ASSERT_OK(r);
+          EXPECT_EQ(*r, nullptr);
+          duration_in_done = info.streamInfo().requestComplete();
+        },
+        StartMode::Inline);
+    EXPECT_FALSE(duration_in_done.has_value());
+
+    time_system_.advanceTimeWait(std::chrono::milliseconds(10));
+    holder->deliverData("discard", /*end_stream=*/true);
+    ASSERT_TRUE(duration_in_done.has_value());
+    EXPECT_GE(*duration_in_done, std::chrono::milliseconds(10));
+
+    holder->deliverComplete();
+    EXPECT_EQ(duration_in_done, info.streamInfo().requestComplete());
+    holder->destroyStream();
+  }
+}
+
 TEST_F(HttpClientCoroutineTest, StreamInfoNotCopiedWhenOnlySenderOrReaderSurvives) {
   auto holder = expectStartStream();
   EXPECT_CALL(*holder->stream, sendHeaders(_, true));
