@@ -953,7 +953,7 @@ proxy-wasm-rust-sdk:
   project_desc: "WebAssembly for Proxies (Rust SDK)"
   project_url: "https://github.com/proxy-wasm/proxy-wasm-rust-sdk"
   apparent_name: proxy-wasm-rust-sdk
-  release_date: "2026-05-20"
+  release_date: "2026-12-14"
   use_category:
   - test_only
   license: "Apache-2.0"
