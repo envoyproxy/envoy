@@ -1,6 +1,7 @@
 #include "source/extensions/common/wasm/wasm.h"
 
 #include "test/extensions/common/wasm/wasm_runtime.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stats/mocks.h"
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/wasm_base.h"
@@ -100,6 +101,43 @@ TEST_P(WasmFilterStatSinkIntegrationTest, PluginSetsGlobalTagsAndFiltersMetrics)
   EXPECT_CALL(rootContext(), log_(spdlog::level::info, Eq("StatsFilterTestPlugin: emit complete")));
 
   rootContext().onStatsUpdate(snapshot_);
+}
+
+TEST_P(WasmFilterStatSinkIntegrationTest, SinkFlushPassesFixedTagsToInnerSink) {
+  std::string code;
+  if (std::get<0>(GetParam()) != "null") {
+    code = TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+        absl::StrCat("{{ test_rundir "
+                     "}}/contrib/stat_sinks/wasm_filter/test/test_data/stats_filter_plugin.wasm")));
+  } else {
+    code = "StatsFilterTestPlugin";
+  }
+  EXPECT_FALSE(code.empty());
+  setupSnapshot();
+
+  envoy::extensions::wasm::v3::PluginConfig proto_config;
+  proto_config.set_name("wasm_filter_fixed_tags");
+  auto* vm_config = proto_config.mutable_vm_config();
+  vm_config->set_runtime(absl::StrCat("envoy.wasm.runtime.", std::get<0>(GetParam())));
+  vm_config->set_allow_precompiled(true);
+  vm_config->mutable_code()->mutable_local()->set_inline_bytes(code);
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto plugin_config = std::make_unique<Common::Wasm::PluginConfig>(
+      proto_config, context, context.scope(), context.initManager(), true);
+  ASSERT_NE(nullptr, plugin_config->wasm());
+
+  auto inner_sink = std::make_unique<NiceMock<Stats::MockSink>>();
+  auto* inner_sink_ptr = inner_sink.get();
+  WasmFilterStatsSink sink(std::move(plugin_config), std::move(inner_sink),
+                           kept_counter_.symbolTable());
+
+  const Stats::TagVector fixed_tags{{"zone", "a"}};
+  EXPECT_CALL(*inner_sink_ptr, flush(testing::_, testing::ElementsAre(Stats::Tag{"zone", "a"})))
+      .WillOnce([](Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
+        // The plugin drops the excluded counter and injects a synthetic one.
+        EXPECT_EQ(2, snapshot.counters().size());
+      });
+  sink.flush(snapshot_, fixed_tags);
 }
 
 } // namespace WasmFilter

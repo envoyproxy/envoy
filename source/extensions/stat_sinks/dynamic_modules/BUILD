@@ -28,6 +28,7 @@ envoy_cc_library(
         "//source/common/stats:symbol_table_lib",
         "//source/extensions/dynamic_modules:abi_impl",
         "//source/extensions/dynamic_modules/abi",
+        "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/types:span",
     ],

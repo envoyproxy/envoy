@@ -561,6 +561,13 @@ XdsManagerImpl::replaceAdsMux(const envoy::config::core::v3::ApiConfigSource& ad
         envoy::config::core::v3::ApiConfigSource::ApiType_Name(bootstrap_ads_config.api_type())));
   }
 
+  // The mux reads reuse_unchanged_resources once, when it is created.
+  if (ads_config.reuse_unchanged_resources() != bootstrap_ads_config.reuse_unchanged_resources()) {
+    return absl::InternalError(fmt::format(
+        "Cannot replace an ADS config with a different reuse_unchanged_resources (expected: {})",
+        bootstrap_ads_config.reuse_unchanged_resources()));
+  }
+
   // There is no support for using a different config validator. Note that if
   // this is mainly because the validator could be stateful and if the delta-xDS
   // protocol is used, then the new validator will not have the context of the

@@ -425,6 +425,7 @@ public:
   virtual void setBaggage(std::string_view key, std::string_view value) = 0;
   virtual std::optional<std::string_view> getTraceID() = 0;
   virtual std::optional<std::string_view> getSpanID() = 0;
+  virtual bool isSampled() = 0;
   virtual std::unique_ptr<ChildSpan> spawnChild(std::string_view operation) = 0;
 };
 
@@ -769,12 +770,16 @@ public:
   virtual void addCustomFlag(std::string_view flag) = 0;
 
   /**
-   * Continues processing the current request.
+   * Continues processing the current request after a hook stopped it. A call while the request is
+   * iterating, such as one from inside the request headers hook, is ignored. To resume the request
+   * from inside a body or trailers hook, return a continue status from that hook instead.
    */
   virtual void continueRequest() = 0;
 
   /**
-   * Continues processing the current response.
+   * Continues processing the current response after a hook stopped it. A call while the response
+   * is iterating, such as one from inside the response headers hook, is ignored. To resume the
+   * response from inside a body or trailers hook, return a continue status from that hook instead.
    */
   virtual void continueResponse() = 0;
 

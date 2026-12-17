@@ -338,6 +338,8 @@ GrpcStatsFilterConfigFactory::createHttpFilterFactoryFromProtoTyped(
  * Static registration for the gRPC stats filter. @see RegisterFactory.
  */
 REGISTER_FACTORY(GrpcStatsFilterConfigFactory, Server::Configuration::NamedHttpFilterConfigFactory);
+REGISTER_FACTORY(UpstreamGrpcStatsFilterConfigFactory,
+                 Server::Configuration::UpstreamHttpFilterConfigFactory);
 
 } // namespace GrpcStats
 } // namespace HttpFilters

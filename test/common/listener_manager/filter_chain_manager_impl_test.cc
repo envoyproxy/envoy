@@ -689,6 +689,81 @@ public:
   Init::TargetImpl init_target_{"transport socket", [] {}};
 };
 
+class KeyedFcdsClientCallbacks : public MockFcdsClientCallbacks {
+public:
+  explicit KeyedFcdsClientCallbacks(uint64_t key) : key_(key) {}
+  std::optional<uint64_t> fcdsDrainKey() const override { return key_; }
+
+private:
+  const uint64_t key_;
+};
+
+// Versions of one in-place updated listener share its tag. A replaced or removed chain drains once
+// per tag, not once per live listener version, so draining chains don't grow with update count.
+TEST_P(FilterChainManagerImplTest, FcdsDrainsOncePerListenerTag) {
+  NiceMock<MockListenerComponentFactory> listener_component_factory;
+  auto fcds_shared_manager = createFcdsSharedManager(listener_component_factory);
+
+  envoy::config::core::v3::ConfigSource config_source;
+  config_source.mutable_api_config_source()->set_api_type(
+      envoy::config::core::v3::ApiConfigSource::GRPC);
+  config_source.mutable_api_config_source()->set_transport_api_version(
+      envoy::config::core::v3::ApiVersion::V3);
+  const std::string name = "dynamic_chain";
+
+  Config::SubscriptionCallbacks* fcds_callbacks = nullptr;
+  auto subscription = std::make_unique<NiceMock<Config::MockSubscription>>();
+  EXPECT_CALL(parent_context_.server_factory_context_.cluster_manager_.subscription_factory_,
+              subscriptionFromConfigSource(_, _, _, _, _, _))
+      .WillOnce(Invoke([&fcds_callbacks, &subscription](
+                           const envoy::config::core::v3::ConfigSource&, absl::string_view,
+                           Stats::Scope&, Config::SubscriptionCallbacks& callbacks,
+                           Config::OpaqueResourceDecoderSharedPtr,
+                           const Config::SubscriptionOptions&) mutable
+                           -> absl::StatusOr<Config::SubscriptionPtr> {
+        fcds_callbacks = &callbacks;
+        return std::move(subscription);
+      }));
+
+  // Three versions of listener 7 and one of listener 8.
+  KeyedFcdsClientCallbacks v1(7), v2(7), v3(7), other(8);
+  std::vector<FcdsSubscriptionHandleSharedPtr> handles;
+  for (FcdsClientCallbacks* cb : std::vector<FcdsClientCallbacks*>{&v1, &v2, &v3, &other}) {
+    auto handle_or = fcds_shared_manager->subscribe(config_source, name, *cb, init_manager_);
+    ASSERT_TRUE(handle_or.ok());
+    handles.push_back(std::move(handle_or).value());
+  }
+  Init::ExpectableWatcherImpl init_watcher;
+  EXPECT_CALL(init_watcher, ready());
+  init_manager_.initialize(init_watcher);
+  ASSERT_NE(fcds_callbacks, nullptr);
+
+  EXPECT_CALL(listener_component_factory, createNetworkFilterFactoryList(_, _))
+      .WillRepeatedly(Invoke([](auto&, auto&) { return Filter::NetworkFilterFactoriesList{}; }));
+  Protobuf::RepeatedPtrField<std::string> removed;
+  envoy::config::listener::v3::FilterChain fc;
+  fc.set_name(name);
+  EXPECT_OK(
+      fcds_callbacks->onConfigUpdate(TestUtility::decodeResources({fc}).refvec_, removed, "v1"));
+  flushFcdsTlsUpdate();
+
+  int listener7_drains = 0;
+  for (auto* cb : {&v1, &v2, &v3}) {
+    EXPECT_CALL(*cb, drainFilterChain(_)).WillRepeatedly(Invoke([&](auto) { ++listener7_drains; }));
+  }
+  EXPECT_CALL(other, drainFilterChain(_)).Times(2);
+
+  // Replace, then remove: each drains the old chain once on listener 7 and once on listener 8.
+  fc.add_filters()->set_name("dummy_filter");
+  EXPECT_OK(
+      fcds_callbacks->onConfigUpdate(TestUtility::decodeResources({fc}).refvec_, removed, "v2"));
+  flushFcdsTlsUpdate();
+  removed.Add(std::string(name));
+  EXPECT_OK(fcds_callbacks->onConfigUpdate({}, removed, "v3"));
+  EXPECT_EQ(listener7_drains, 2);
+  handles.clear();
+}
+
 TEST_P(FilterChainManagerImplTest, FcdsSharedFilterChainManagerBasic) {
   NiceMock<MockListenerComponentFactory> listener_component_factory;
 
@@ -963,10 +1038,120 @@ TEST_P(FilterChainManagerImplTest, FcdsCoalescesThreadLocalUpdates) {
   EXPECT_EQ(fcds_shared_manager->findThreadLocalFilterChain(names[0]), nullptr);
   EXPECT_EQ(fcds_shared_manager->findThreadLocalFilterChain(names[1]), nullptr);
   EXPECT_NE(fcds_shared_manager->findThreadLocalFilterChain(names[2]), nullptr);
+  testing::Mock::VerifyAndClearExpectations(fcds_tls_update_cb_);
 
+  // Dropping the last active handle schedules one coalesced publish to drop it from workers.
+  EXPECT_CALL(*fcds_tls_update_cb_, scheduleCallbackCurrentIteration());
   for (auto& handle : handles) {
     handle.reset();
   }
+  EXPECT_TRUE(fcds_xds_paused_);
+  EXPECT_EQ(fcds_pause_count_, 3);
+  fcds_tls_update_cb_->invokeCallback();
+  EXPECT_FALSE(fcds_xds_paused_);
+  EXPECT_EQ(fcds_shared_manager->findThreadLocalFilterChain(names[2]), nullptr);
+}
+
+// Releasing the last subscription handle for an active FCDS filter chain publishes an updated
+// thread-local snapshot so workers release their reference to the chain.
+TEST_P(FilterChainManagerImplTest, FcdsUnsubscribeLastHandleClearsThreadLocalFilterChain) {
+  NiceMock<MockListenerComponentFactory> listener_component_factory;
+  auto fcds_shared_manager = createFcdsSharedManager(listener_component_factory);
+  setupFcdsUpdateMocks(listener_component_factory);
+
+  const std::string filter_chain_name = "dynamic_chain";
+  auto handle1_or_status = fcds_shared_manager->subscribe(fcds_config_source_, filter_chain_name,
+                                                          dummy_fcds_callbacks_, init_manager_);
+  ASSERT_TRUE(handle1_or_status.ok());
+  auto handle1 = std::move(handle1_or_status).value();
+
+  auto handle2_or_status = fcds_shared_manager->subscribe(fcds_config_source_, filter_chain_name,
+                                                          dummy_fcds_callbacks_, init_manager_);
+  ASSERT_TRUE(handle2_or_status.ok());
+  auto handle2 = std::move(handle2_or_status).value();
+  ASSERT_EQ(fcds_subscription_callbacks_.size(), 1);
+
+  Init::ExpectableWatcherImpl init_watcher;
+  EXPECT_CALL(init_watcher, ready());
+  init_manager_.initialize(init_watcher);
+
+  envoy::config::listener::v3::FilterChain filter_chain;
+  filter_chain.set_name(filter_chain_name);
+  const auto decoded_resources = TestUtility::decodeResources({filter_chain});
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(fcds_subscription_callbacks_[0]->onConfigUpdate(decoded_resources.refvec_,
+                                                            removed_resources, "v1"));
+  flushFcdsTlsUpdate();
+
+  const std::weak_ptr<Network::DrainableFilterChain> weak_chain =
+      fcds_shared_manager->activeFilterChain(filter_chain_name);
+  ASSERT_FALSE(weak_chain.expired());
+  ASSERT_NE(fcds_shared_manager->findThreadLocalFilterChain(filter_chain_name), nullptr);
+
+  // Releasing one handle while another subscriber remains keeps the chain published to workers.
+  handle1.reset();
+  EXPECT_TRUE(fcds_shared_manager->isFilterChainActive(filter_chain_name));
+  EXPECT_FALSE(fcds_tls_update_cb_->enabled_);
+  EXPECT_FALSE(weak_chain.expired());
+  EXPECT_NE(fcds_shared_manager->findThreadLocalFilterChain(filter_chain_name), nullptr);
+
+  // Releasing the last handle schedules a thread-local update that drops the chain from workers.
+  handle2.reset();
+  EXPECT_FALSE(fcds_shared_manager->isFilterChainActive(filter_chain_name));
+  EXPECT_TRUE(fcds_tls_update_cb_->enabled_);
+  flushFcdsTlsUpdate();
+  EXPECT_EQ(fcds_shared_manager->findThreadLocalFilterChain(filter_chain_name), nullptr);
+  EXPECT_TRUE(weak_chain.expired());
+}
+
+// Releasing the last subscription handle for a chain that was never active does not schedule a
+// thread-local update.
+TEST_P(FilterChainManagerImplTest, FcdsUnsubscribeInactiveHandleDoesNotScheduleTlsUpdate) {
+  NiceMock<MockListenerComponentFactory> listener_component_factory;
+  auto fcds_shared_manager = createFcdsSharedManager(listener_component_factory);
+  setupFcdsUpdateMocks(listener_component_factory);
+
+  auto handle_or_status = fcds_shared_manager->subscribe(fcds_config_source_, "never_delivered",
+                                                         dummy_fcds_callbacks_, init_manager_);
+  ASSERT_TRUE(handle_or_status.ok());
+  auto handle = std::move(handle_or_status).value();
+
+  EXPECT_CALL(*fcds_tls_update_cb_, scheduleCallbackCurrentIteration()).Times(0);
+  handle.reset();
+  EXPECT_FALSE(fcds_tls_update_cb_->enabled_);
+  EXPECT_FALSE(fcds_xds_paused_);
+}
+
+// Releasing the last active handle after thread-local shutdown does not pause xDS or schedule a
+// thread-local update.
+TEST_P(FilterChainManagerImplTest, FcdsUnsubscribeAfterThreadLocalShutdownDoesNotScheduleUpdate) {
+  NiceMock<MockListenerComponentFactory> listener_component_factory;
+  auto fcds_shared_manager = createFcdsSharedManager(listener_component_factory);
+  setupFcdsUpdateMocks(listener_component_factory);
+
+  const std::string filter_chain_name = "dynamic_chain";
+  auto handle_or_status = fcds_shared_manager->subscribe(fcds_config_source_, filter_chain_name,
+                                                         dummy_fcds_callbacks_, init_manager_);
+  ASSERT_TRUE(handle_or_status.ok());
+  auto handle = std::move(handle_or_status).value();
+
+  Init::ExpectableWatcherImpl init_watcher;
+  EXPECT_CALL(init_watcher, ready());
+  init_manager_.initialize(init_watcher);
+
+  envoy::config::listener::v3::FilterChain filter_chain;
+  filter_chain.set_name(filter_chain_name);
+  const auto decoded_resources = TestUtility::decodeResources({filter_chain});
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(fcds_subscription_callbacks_[0]->onConfigUpdate(decoded_resources.refvec_,
+                                                            removed_resources, "v1"));
+  flushFcdsTlsUpdate();
+
+  parent_context_.server_factory_context_.thread_local_.shutdownGlobalThreading();
+  EXPECT_CALL(*fcds_tls_update_cb_, scheduleCallbackCurrentIteration()).Times(0);
+  handle.reset();
+  EXPECT_FALSE(fcds_tls_update_cb_->enabled_);
+  EXPECT_FALSE(fcds_xds_paused_);
 }
 
 // Destroying the manager with a publish pending releases the xDS pause.
