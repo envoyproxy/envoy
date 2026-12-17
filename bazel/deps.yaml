@@ -1145,7 +1145,7 @@ rules_pkg:
   project_name: "Packaging rules for Bazel"
   project_desc: "Bazel rules for the packaging distributions"
   project_url: "https://github.com/bazelbuild/rules_pkg"
-  release_date: "2026-05-05"
+  release_date: "2026-11-25"
   use_category:
   - build
   - test_only
