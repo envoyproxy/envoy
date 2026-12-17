@@ -44,8 +44,7 @@ var traceReasonStrings = map[shared.TraceReason]string{
 }
 
 // tracerMetrics is shared by every span created from a config, so each lifecycle hook can report
-// metrics back to Envoy's stats tree through the retained handle. It also owns the id generator
-// shared by every span.
+// metrics back to Envoy's stats tree.
 type tracerMetrics struct {
 	handle          shared.TracerConfigHandle
 	spansStarted    shared.MetricID

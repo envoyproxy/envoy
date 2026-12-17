@@ -26,8 +26,7 @@ type TracerSpan interface {
 	// key and value alias Envoy-owned memory valid only for the duration of this call.
 	SetTag(key, value UnsafeEnvoyBuffer)
 
-	// ReserveTags reserves capacity for tags that will be set via SetTag. Embed EmptyTracerSpan to
-	// get a no-op default.
+	// ReserveTags reserves capacity for tags that will be set via SetTag.
 	ReserveTags(tagsSize uint64)
 
 	// Log records a log event on the span.
@@ -52,55 +51,44 @@ type TracerSpan interface {
 	SetSampled(sampled bool)
 
 	// UseLocalDecision reports whether Envoy's own sampling decision should be used (true) or the
-	// module's own (false). Embed EmptyTracerSpan to get a default of true.
+	// module's own (false).
 	UseLocalDecision() bool
 
-	// GetBaggage returns a baggage value by key. Embed EmptyTracerSpan to get a default of
-	// ("", false).
+	// GetBaggage returns a baggage value by key.
 	//
 	// key aliases Envoy-owned memory valid only for the duration of this call. The returned
 	// string need only stay reachable until this call returns.
 	GetBaggage(key UnsafeEnvoyBuffer) (string, bool)
 
-	// SetBaggage sets a baggage key/value pair. Embed EmptyTracerSpan to get a no-op default.
+	// SetBaggage sets a baggage key/value pair.
 	//
 	// key and value alias Envoy-owned memory valid only for the duration of this call.
 	SetBaggage(key, value UnsafeEnvoyBuffer)
 
-	// GetTraceID returns the trace ID. Embed EmptyTracerSpan to get a default of ("", false).
+	// GetTraceID returns the trace ID.
 	//
-	// Unlike GetBaggage, Envoy may hold on to the returned bytes rather than copying them
-	// immediately: the ABI requires the underlying memory to stay valid until the span is
-	// destroyed. The SDK keeps the returned string reachable for that long, so it is fine to
-	// compute a fresh value on every call.
+	// Unlike GetBaggage, the returned bytes must stay valid until the span is destroyed, per the
+	// ABI. The SDK keeps them reachable that long, so a fresh value on every call is fine.
 	GetTraceID() (string, bool)
 
-	// GetSpanID returns the span ID. Same lifetime requirement as GetTraceID. Embed
-	// EmptyTracerSpan to get a default of ("", false).
+	// GetSpanID returns the span ID. Same lifetime requirement as GetTraceID.
 	GetSpanID() (string, bool)
 }
 
 // EmptyTracerSpan is a no-op TracerSpan. Embed it to get forward-compatible defaults for the
-// optional methods, mirroring the Rust SDK's TracerSpan trait defaults: ReserveTags is a no-op,
-// UseLocalDecision returns true, and the baggage/trace-id/span-id getters report not-found.
+// optional methods.
 type EmptyTracerSpan struct{}
 
-// ReserveTags implements TracerSpan.
 func (s *EmptyTracerSpan) ReserveTags(uint64) {}
 
-// UseLocalDecision implements TracerSpan.
 func (s *EmptyTracerSpan) UseLocalDecision() bool { return true }
 
-// GetBaggage implements TracerSpan.
 func (s *EmptyTracerSpan) GetBaggage(UnsafeEnvoyBuffer) (string, bool) { return "", false }
 
-// SetBaggage implements TracerSpan.
 func (s *EmptyTracerSpan) SetBaggage(UnsafeEnvoyBuffer, UnsafeEnvoyBuffer) {}
 
-// GetTraceID implements TracerSpan.
 func (s *EmptyTracerSpan) GetTraceID() (string, bool) { return "", false }
 
-// GetSpanID implements TracerSpan.
 func (s *EmptyTracerSpan) GetSpanID() (string, bool) { return "", false }
 
 // TracerConfig produces spans for one tracer entry.
@@ -116,8 +104,7 @@ type TracerConfig interface {
 		reason TraceReason) TracerSpan
 
 	// OnDestroy is called when Envoy destroys the tracer configuration. Every span this
-	// configuration produced has already been destroyed by then. Embed EmptyTracerConfig to get a
-	// no-op default.
+	// configuration produced has already been destroyed by then.
 	OnDestroy()
 }
 

@@ -2,8 +2,8 @@
 package shared
 
 // TracerConfigHandle exposes host services while a tracer configuration is being created. The
-// TracerConfig is expected to retain it afterward, so spans can increment/set/record metrics for
-// as long as the tracer configuration exists.
+// TracerConfig is expected to retain it afterward, so spans can update metrics for as long as the
+// tracer configuration exists.
 type TracerConfigHandle interface {
 	// Log writes a message to Envoy's logger at the given level.
 	Log(level LogLevel, format string, args ...any)
@@ -40,9 +40,9 @@ type TracerConfigHandle interface {
 // TracerSpanHandle reads and writes the trace context (propagation headers) and stream metadata
 // of the request a span belongs to.
 //
-// This is handed to TracerConfig.StartSpan and TracerSpan.InjectContext as a call parameter, not
-// stored: the ABI only supplies a trace-context pointer for the duration of those two calls, so a
-// TracerSpan must not keep the reference past the call that gave it one.
+// It is handed to TracerConfig.StartSpan and TracerSpan.InjectContext as a call parameter: the
+// ABI only supplies the underlying pointer for the duration of those two calls, so a TracerSpan
+// must not retain it.
 type TracerSpanHandle interface {
 	// Log writes a message to Envoy's logger at the given level.
 	Log(level LogLevel, format string, args ...any)

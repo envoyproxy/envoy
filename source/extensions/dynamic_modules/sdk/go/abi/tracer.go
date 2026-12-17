@@ -27,9 +27,8 @@ type tracerConfigWrapper struct {
 	config shared.TracerConfig
 }
 
-// tracerSpanWrapper holds the per-span state. There is no handle field: shared.TracerSpanHandle is
-// only ever constructed fresh as a call parameter to StartSpan/InjectContext (see
-// dymTracerSpanHandle below), never stored.
+// tracerSpanWrapper holds the per-span state. It has no handle field; see dymTracerSpanHandle for
+// why.
 type tracerSpanWrapper struct {
 	span shared.TracerSpan
 	// traceIDScratch and spanIDScratch keep GetTraceID/GetSpanID's returned bytes reachable from
@@ -137,9 +136,8 @@ func (h *dymTracerConfigHandle) IncrementCounterValue(id shared.MetricID, value 
 	return shared.MetricsResult(result)
 }
 
-// dymTracerSpanHandle implements shared.TracerSpanHandle. It is constructed fresh, as a local
-// variable, only inside the start_span and span_inject_context glue below, never stored on
-// tracerSpanWrapper: the ABI only supplies a span_envoy_ptr for the duration of those two calls.
+// dymTracerSpanHandle implements shared.TracerSpanHandle. One is constructed per StartSpan or
+// InjectContext call because the hostSpanPtr it wraps is only valid for that call's duration.
 type dymTracerSpanHandle struct {
 	hostSpanPtr C.envoy_dynamic_module_type_tracer_span_envoy_ptr
 }
