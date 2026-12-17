@@ -44,9 +44,11 @@ envoy_cc_library(
         "//envoy/stats:stats_macros",
         "//source/common/common:assert_lib",
         "//source/common/common:empty_string",
+        "//source/common/common:macros",
         "//source/common/common:minimal_logger_lib",
         "//source/common/common:thread_annotations",
         "//source/common/http:headers_lib",
+        "@abseil-cpp//absl/status:statusor",
     ],
 )
 
@@ -226,6 +228,19 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "session_ticket_codec_lib",
+    srcs = ["session_ticket_codec.cc"],
+    hdrs = ["session_ticket_codec.h"],
+    external_deps = ["ssl"],
+    deps = [
+        ":context_lib",
+        ":ssl_handshaker_lib",
+        "//envoy/ssl:context_config_interface",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
+envoy_cc_library(
     name = "server_context_lib",
     srcs = [
         "default_tls_certificate_selector.cc",
@@ -237,6 +252,8 @@ envoy_cc_library(
     ],
     deps = [
         ":context_lib",
+        ":session_ticket_codec_lib",
+        ":ssl_handshaker_lib",
         "//source/common/common:byte_order_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/tls/ocsp:ocsp_lib",

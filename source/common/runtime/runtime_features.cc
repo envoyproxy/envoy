@@ -348,6 +348,11 @@ RUNTIME_GUARD(envoy_restart_features_xds_explicit_wildcard_interest);
 // TODO: flip to true after operators have validated the new drain behavior.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_reverse_tunnel_listener_drain);
 // Sentinel and test flag.
+// TODO: Enable after the experimental verified-chain ticket format has been reviewed.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_preserve_verified_peer_chain_in_session_ticket);
+// TODO: Enable after verified-chain stateful session storage has been reviewed.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_preserve_verified_peer_chain_in_session_cache);
+
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_test_feature_false);
 // Test flag.
 FALSE_RUNTIME_GUARD(envoy_restart_features_test_feature);
