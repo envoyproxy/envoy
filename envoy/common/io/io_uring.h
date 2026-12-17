@@ -318,9 +318,9 @@ public:
   virtual void enableRead() PURE;
 
   /**
-   * Disable the read on the socket. The socket stops to submit the read request, although the
-   * existing read request won't be canceled and no read event will be delivered. This is used when
-   * the socket isn't listening on the file read event.
+   * Disable read notifications. An armed `multishot` receive may complete while reads are disabled.
+   * If it delivers data, the socket retains those bytes and cancels the receive if it is still
+   * armed. Reads resume after the receive and its cancellation have both completed.
    */
   virtual void disableRead() PURE;
 

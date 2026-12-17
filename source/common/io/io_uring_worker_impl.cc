@@ -1,6 +1,9 @@
 #include "source/common/io/io_uring_worker_impl.h"
 
 #include <algorithm>
+#include <limits>
+#include <memory>
+#include <utility>
 
 namespace Envoy {
 namespace Io {
@@ -176,8 +179,8 @@ IoUringWorkerImpl::submitConnectRequest(IoUringSocket& socket,
 
   auto res = io_uring_->prepareConnect(socket.fd(), address, req);
   if (res == IoUringResult::Failed) {
-    // TODO(rojkov): handle `EBUSY` in case the completion queue is never reaped.
-    submit();
+    // Flush the full SQ even when normal submits are deferred inside a CQ callback.
+    io_uring_->submit();
     res = io_uring_->prepareConnect(socket.fd(), address, req);
     RELEASE_ASSERT(res == IoUringResult::Ok, "unable to prepare connect");
   }
@@ -196,8 +199,8 @@ Request* IoUringWorkerImpl::submitReadRequest(IoUringSocket& socket, uint32_t re
 
   auto res = io_uring_->prepareReadv(socket.fd(), &req->iov_, 1, 0, req);
   if (res == IoUringResult::Failed) {
-    // TODO(rojkov): handle `EBUSY` in case the completion queue is never reaped.
-    submit();
+    // Flush the full SQ even when normal submits are deferred inside a CQ callback.
+    io_uring_->submit();
     res = io_uring_->prepareReadv(socket.fd(), &req->iov_, 1, 0, req);
     RELEASE_ASSERT(res == IoUringResult::Ok, "unable to prepare readv");
   }
@@ -212,8 +215,8 @@ Request* IoUringWorkerImpl::submitReadMultishotRequest(IoUringSocket& socket) {
 
   auto res = io_uring_->prepareReadMultishot(socket.fd(), req);
   if (res == IoUringResult::Failed) {
-    // TODO(rojkov): handle `EBUSY` in case the completion queue is never reaped.
-    submit();
+    // Flush the full SQ even when normal submits are deferred inside a CQ callback.
+    io_uring_->submit();
     res = io_uring_->prepareReadMultishot(socket.fd(), req);
     RELEASE_ASSERT(res == IoUringResult::Ok, "unable to prepare read multishot");
   }
@@ -229,8 +232,8 @@ Request* IoUringWorkerImpl::submitWriteRequest(IoUringSocket& socket,
 
   auto res = io_uring_->prepareWritev(socket.fd(), req->iov_.data(), slices.size(), 0, req);
   if (res == IoUringResult::Failed) {
-    // TODO(rojkov): handle `EBUSY` in case the completion queue is never reaped.
-    submit();
+    // Flush the full SQ even when normal submits are deferred inside a CQ callback.
+    io_uring_->submit();
     res = io_uring_->prepareWritev(socket.fd(), req->iov_.data(), slices.size(), 0, req);
     RELEASE_ASSERT(res == IoUringResult::Ok, "unable to prepare writev");
   }
@@ -245,8 +248,8 @@ Request* IoUringWorkerImpl::submitCloseRequest(IoUringSocket& socket) {
 
   auto res = io_uring_->prepareClose(socket.fd(), req);
   if (res == IoUringResult::Failed) {
-    // TODO(rojkov): handle `EBUSY` in case the completion queue is never reaped.
-    submit();
+    // Flush the full SQ even when normal submits are deferred inside a CQ callback.
+    io_uring_->submit();
     res = io_uring_->prepareClose(socket.fd(), req);
     RELEASE_ASSERT(res == IoUringResult::Ok, "unable to prepare close");
   }
@@ -262,8 +265,8 @@ Request* IoUringWorkerImpl::submitCancelRequest(IoUringSocket& socket, Request* 
 
   auto res = io_uring_->prepareCancel(request_to_cancel, req);
   if (res == IoUringResult::Failed) {
-    // TODO(rojkov): handle `EBUSY` in case the completion queue is never reaped.
-    submit();
+    // Flush the full SQ even when normal submits are deferred inside a CQ callback.
+    io_uring_->submit();
     res = io_uring_->prepareCancel(request_to_cancel, req);
     RELEASE_ASSERT(res == IoUringResult::Ok, "unable to prepare cancel");
   }
@@ -279,8 +282,8 @@ Request* IoUringWorkerImpl::submitShutdownRequest(IoUringSocket& socket, int how
 
   auto res = io_uring_->prepareShutdown(socket.fd(), how, req);
   if (res == IoUringResult::Failed) {
-    // TODO(rojkov): handle `EBUSY` in case the completion queue is never reaped.
-    submit();
+    // Flush the full SQ even when normal submits are deferred inside a CQ callback.
+    io_uring_->submit();
     res = io_uring_->prepareShutdown(socket.fd(), how, req);
     RELEASE_ASSERT(res == IoUringResult::Ok, "unable to prepare shutdown");
   }
@@ -401,25 +404,27 @@ IoUringServerSocket::~IoUringServerSocket() {
 void IoUringServerSocket::close(bool keep_fd_open, IoUringSocketOnClosedCb cb) {
   ENVOY_LOG(trace, "close the socket, fd = {}, status = {}", fd_, static_cast<int>(status_));
 
+  disarmPausedCloseWatch();
+  paused_close_event_.reset();
   IoUringSocketEntry::close(keep_fd_open, cb);
   keep_fd_open_ = keep_fd_open;
+  const bool pause_enabled = parent_.isMultishotEnabled();
 
   // Delay close until read request and write (or shutdown) request are drained.
-  if (read_req_ == nullptr && write_or_shutdown_req_ == nullptr) {
+  if (read_req_ == nullptr && write_or_shutdown_req_ == nullptr && read_cancel_req_ == nullptr &&
+      write_or_shutdown_cancel_req_ == nullptr) {
     closeInternal();
     return;
   }
 
-  if (read_req_ != nullptr) {
-    ENVOY_LOG(trace, "cancel the read request, fd = {}", fd_);
-    read_cancel_req_ = parent_.submitCancelRequest(*this, read_req_);
-  }
+  cancelReadRequest();
 
   if (write_or_shutdown_req_ != nullptr) {
     ENVOY_LOG(trace, "delay cancel the write request, fd = {}", fd_);
     if (write_timeout_ms_ > 0) {
-      write_timeout_timer_ = parent_.dispatcher().createTimer([this]() {
-        if (write_or_shutdown_req_ != nullptr) {
+      write_timeout_timer_ = parent_.dispatcher().createTimer([this, pause_enabled]() {
+        if (write_or_shutdown_req_ != nullptr &&
+            (!pause_enabled || write_or_shutdown_cancel_req_ == nullptr)) {
           ENVOY_LOG(trace, "cancel the write or shutdown request, fd = {}", fd_);
           write_cancellation_requested_ = true;
           write_or_shutdown_cancel_req_ =
@@ -441,21 +446,117 @@ void IoUringServerSocket::cancelWriteOnWorkerShutdown() {
   }
 }
 
-void IoUringServerSocket::enableRead() {
-  IoUringSocketEntry::enableRead();
-  ENVOY_LOG(trace, "enable read, fd = {}", fd_);
+bool IoUringServerSocket::usesReceiveBackpressure() const {
+  // A temporary readv fallback still belongs to the `multishot` path. A socket whose kernel
+  // rejected `multishot` uses the ordinary readv path for the rest of its lifetime.
+  return parent_.isMultishotEnabled() && !multishot_disabled_;
+}
 
-  // Continue processing read buffer remained by the previous read.
+void IoUringServerSocket::enableRead() {
+  if (usesReceiveBackpressure()) {
+    if (status_ == Closed) {
+      return;
+    }
+    read_notifications_enabled_ = true;
+    disarmPausedCloseWatch();
+    if (status_ == RemoteClosed) {
+      // Draining before the final close must not rearm the terminal receive.
+      if (read_buf_.length() > 0) {
+        injectReadNotification();
+      }
+      return;
+    }
+  }
+  IoUringSocketEntry::enableRead();
+
   if (read_buf_.length() > 0 || read_error_.has_value()) {
-    ENVOY_LOG(trace, "continue reading from socket, fd = {}, size = {}", fd_, read_buf_.length());
-    injectCompletion(Request::RequestType::Read);
+    injectReadNotification();
     return;
   }
-
   submitReadRequest();
 }
 
-void IoUringServerSocket::disableRead() { IoUringSocketEntry::disableRead(); }
+void IoUringServerSocket::disableRead() {
+  if (!usesReceiveBackpressure()) {
+    IoUringSocketEntry::disableRead();
+    return;
+  }
+  read_notifications_enabled_ = false;
+  explicit_read_pending_ = false;
+  if (status_ == Closed || status_ == RemoteClosed) {
+    return;
+  }
+  IoUringSocketEntry::disableRead();
+  // Leave an idle receive armed during a short disable/enable cycle. If a positive completion
+  // arrives while disabled, onRead cancels the receive and keeps the bytes for resume.
+  if (read_req_ == nullptr && read_cancel_req_ == nullptr) {
+    armPausedCloseWatch();
+  }
+}
+
+void IoUringServerSocket::injectCompletion(Request::RequestType type) {
+  if (type == Request::RequestType::Read && usesReceiveBackpressure()) {
+    explicit_read_pending_ = true;
+  }
+  IoUringSocketEntry::injectCompletion(type);
+}
+
+void IoUringServerSocket::injectReadNotification() {
+  IoUringSocketEntry::injectCompletion(Request::RequestType::Read);
+}
+
+void IoUringServerSocket::cancelReadRequest() {
+  if (read_req_ == nullptr || read_cancel_req_ != nullptr || read_cancellation_requested_) {
+    return;
+  }
+  read_cancellation_requested_ = true;
+  read_cancel_req_ = parent_.submitCancelRequest(*this, read_req_);
+}
+
+void IoUringServerSocket::enableCloseEvent(bool enable) {
+  IoUringSocketEntry::enableCloseEvent(enable);
+  if (!enable) {
+    disarmPausedCloseWatch();
+  } else if (usesReceiveBackpressure()) {
+    armPausedCloseWatch();
+  }
+}
+
+void IoUringServerSocket::disarmPausedCloseWatch() {
+  early_close_pending_ = false;
+  if (paused_close_watch_enabled_) {
+    paused_close_watch_enabled_ = false;
+    paused_close_event_->setEnabled(0);
+  }
+}
+
+void IoUringServerSocket::armPausedCloseWatch() {
+  if (paused_close_watch_enabled_ || early_close_pending_ || !enable_close_event_ ||
+      read_error_.has_value() || status_ != ReadDisabled || read_req_ != nullptr ||
+      read_cancel_req_ != nullptr) {
+    return;
+  }
+
+  paused_close_watch_enabled_ = true;
+  if (paused_close_event_) {
+    paused_close_event_->setEnabled(Event::FileReadyType::Closed);
+    return;
+  }
+
+  // The dispatcher owns activation while the event exists. Destroying the event on close cancels
+  // any pending activation. Half-close consumers observe EOF through receive after reads resume.
+  paused_close_event_ = parent_.dispatcher().createFileEvent(
+      fd_,
+      [this](uint32_t events) {
+        if (paused_close_watch_enabled_ && (events & Event::FileReadyType::Closed)) {
+          disarmPausedCloseWatch();
+          early_close_pending_ = true;
+          injectReadNotification();
+        }
+        return absl::OkStatus();
+      },
+      Event::PlatformDefaultTriggerType, Event::FileReadyType::Closed);
+}
 
 void IoUringServerSocket::write(Buffer::Instance& data) {
   ENVOY_LOG(trace, "write, buffer size = {}, fd = {}", data.length(), fd_);
@@ -511,13 +612,35 @@ void IoUringServerSocket::onClose(Request* req, int32_t result, bool injected) {
 void IoUringServerSocket::onCancel(Request* req, int32_t result, bool injected) {
   IoUringSocketEntry::onCancel(req, result, injected);
   ASSERT(!injected);
-  if (read_cancel_req_ == req) {
+  const bool canceled_read = read_cancel_req_ == req;
+  if (canceled_read) {
     read_cancel_req_ = nullptr;
+    if (result != 0 && result != -ENOENT) {
+      read_cancellation_requested_ = false;
+      if (result == -EALREADY && status_ == Closed) {
+        // The target may still be armed. Retry even if the peer sends no more data.
+        cancelReadRequest();
+      } else if (result != -EALREADY) {
+        ENVOY_LOG(warn, "unable to cancel read request, fd = {}, result = {}", fd_, result);
+      }
+    }
   }
   if (write_or_shutdown_cancel_req_ == req) {
     write_or_shutdown_cancel_req_ = nullptr;
   }
-  maybeCloseIfReady();
+  if (status_ == Closed) {
+    maybeCloseIfReady();
+    return;
+  }
+  // The target may finish before the cancel acknowledgment, or vice versa. Re-enable buffered
+  // delivery/re-arm only after both have completed, and only if the handler has resumed reading.
+  if (canceled_read && read_req_ == nullptr) {
+    if (status_ == ReadEnabled) {
+      enableRead();
+    } else if (status_ == ReadDisabled) {
+      submitReadRequest();
+    }
+  }
 }
 
 void IoUringServerSocket::moveReadDataToBuffer(Request* req, size_t data_length) {
@@ -562,6 +685,8 @@ void IoUringServerSocket::onReadCompleted(int32_t result) {
 // performance in the next iteration.
 void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
   IoUringSocketEntry::onRead(req, result, injected);
+  const bool pause_enabled = usesReceiveBackpressure();
+  const bool explicit_read = injected && std::exchange(explicit_read_pending_, false);
 
   ENVOY_LOG(trace,
             "onRead with result {}, fd = {}, injected = {}, status_ = {}, enable_close_event = {}",
@@ -612,15 +737,32 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
       }
     }
   } else if (result == -ENOBUFS) {
-    // The provided buffer pool is exhausted, which ends the `multishot` read. Fall back to a readv
-    // for the next read so progress continues until buffers are recycled.
+    // Provided buffer pool exhaustion can temporarily use a readv until buffers are recycled.
     multishot_fallback_ = true;
   } else if (read_is_multishot_ && (result == -EINVAL || result == -EOPNOTSUPP)) {
-    // The kernel registered the provided buffer ring but does not support `multishot` recv, which
-    // needs Linux 6.0. Disable `multishot` for this socket and use readv from now on.
     multishot_disabled_ = true;
-  } else if (result != -ECANCELED) {
+  } else if (result != -ECANCELED && !(pause_enabled && injected && result == -EAGAIN)) {
+    // A synthetic resume notification must not overwrite a retained kernel error or EOF.
     read_error_ = result;
+  }
+
+  if (pause_enabled && injected && std::exchange(early_close_pending_, false) &&
+      status_ == ReadDisabled && enable_close_event_) {
+    status_ = RemoteClosed;
+    IoUringSocketEntry::onRemoteClose();
+    return;
+  }
+
+  if (pause_enabled && injected && status_ == RemoteClosed) {
+    if (read_notifications_enabled_) {
+      if (read_buf_.length() > 0) {
+        onReadCompleted(static_cast<int32_t>(
+            std::min<uint64_t>(read_buf_.length(), std::numeric_limits<int32_t>::max())));
+      } else if (explicit_read) {
+        onReadCompleted(-EAGAIN);
+      }
+    }
+    return;
   }
 
   // Discard calling back since the socket is not ready or closed.
@@ -628,13 +770,37 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
     return;
   }
 
+  if (pause_enabled && !injected && result > 0 && req->moreCompletions() &&
+      status_ == ReadDisabled) {
+    cancelReadRequest();
+  }
+
   // If the socket is enabled and there are bytes to read, notify the handler.
+  bool made_read_progress = false;
   if (status_ == ReadEnabled) {
     if (read_buf_.length() > 0) {
-      onReadCompleted(static_cast<int32_t>(read_buf_.length()));
+      const uint64_t previous_read_length = read_buf_.length();
+      // Reads may remain buffered while the handler is disabled. Keep a large aggregate length
+      // positive rather than wrapping it into the negative range reserved for kernel errors.
+      onReadCompleted(static_cast<int32_t>(
+          std::min<uint64_t>(read_buf_.length(), std::numeric_limits<int32_t>::max())));
+      made_read_progress = read_buf_.length() < previous_read_length;
     } else if (read_error_.has_value() && read_error_ < 0) {
+      if (pause_enabled) {
+        const int32_t error = read_error_.value();
+        read_error_.reset();
+        status_ = RemoteClosed;
+        onReadCompleted(error);
+        return;
+      }
       onReadCompleted(read_error_.value());
       read_error_.reset();
+    } else if (pause_enabled && explicit_read && !read_error_.has_value()) {
+      // Envoy can ask to process bytes already buffered above the socket.
+      onReadCompleted(-EAGAIN);
+    }
+    if (status_ == Closed) {
+      return;
     }
     // Handle remote closed at last.
     // Depending on the event listened to, calling different event back to handle remote closed.
@@ -642,12 +808,31 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
     // * events & (Read)         : Callback Read,
     // * events & (Closed)       : Callback Closed,
     // * ...else                 : Callback Write.
-    if (read_error_.has_value() && read_error_ == 0 && !enable_close_event_) {
+    if (read_error_.has_value() && read_error_ == 0 && !enable_close_event_ &&
+        (!pause_enabled || (status_ == ReadEnabled && read_buf_.length() == 0))) {
       ENVOY_LOG(trace, "read remote closed from socket, fd = {}", fd_);
-      onReadCompleted(read_error_.value());
-      read_error_.reset();
+      if (pause_enabled) {
+        // EOF ends receive, but leaves writes available for TCP half-close. Set the terminal
+        // state before notifying the handler so a reentrant enable cannot re-arm receive.
+        status_ = RemoteClosed;
+        read_error_.reset();
+        onReadCompleted(0);
+      } else {
+        onReadCompleted(read_error_.value());
+        read_error_.reset();
+      }
       return;
     }
+  }
+
+  if (pause_enabled && read_error_.has_value() && read_error_ == 0 && !enable_close_event_) {
+    // A disabled half-close connection does not listen for Closed. Keep EOF pending until read
+    // resumes and every preceding byte has been consumed. Converting it to Write(0) loses the
+    // read half-close and strands buffered payload behind RemoteClosed.
+    if (status_ == ReadEnabled && made_read_progress) {
+      injectReadNotification();
+    }
+    return;
   }
 
   // If `enable_close_event_` is true, then deliver the remote close as close event.
@@ -678,9 +863,13 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
 
   // The socket may be not readable during handler onRead callback, check it again here.
   if (status_ == ReadEnabled) {
-    // If the read error is zero, it means remote close, then needn't new request.
-    if (!read_error_.has_value() || read_error_.value() != 0) {
-      // Submit a read request for the next read.
+    if (pause_enabled && read_error_.has_value()) {
+      // Deliver a retained terminal result after the data preceding it has been consumed. A new
+      // receive can otherwise leave that result stranded when cancellation has paused the ring.
+      if (read_buf_.length() == 0 || made_read_progress) {
+        injectReadNotification();
+      }
+    } else if (!read_error_.has_value() || read_error_.value() != 0) {
       submitReadRequest();
     }
   } else if (status_ == ReadDisabled) {
@@ -793,6 +982,17 @@ void IoUringServerSocket::submitReadRequest() {
   if (read_req_) {
     return;
   }
+  const bool pause_enabled = usesReceiveBackpressure();
+  if (read_cancel_req_ != nullptr) {
+    return;
+  }
+  if (pause_enabled && status_ == ReadDisabled) {
+    // Stop the readv fallback too: otherwise provided-buffer exhaustion defeats backpressure and
+    // keeps accumulating owned data. enableRead resumes after the two-`CQE` cancellation barrier.
+    armPausedCloseWatch();
+    return;
+  }
+  read_cancellation_requested_ = false;
   // Prefer a `multishot` read when available so the kernel keeps delivering data without a new
   // submission per read. After a buffer pool exhaustion fall back to a single readv, then re-arm
   // `multishot` on the following read.
@@ -851,6 +1051,7 @@ IoUringClientSocket::IoUringClientSocket(os_fd_t fd, IoUringWorkerImpl& parent,
 void IoUringClientSocket::connect(const Network::Address::InstanceConstSharedPtr& address) {
   // Reuse read request since there is no read on connecting and connect is cancellable.
   ASSERT(read_req_ == nullptr);
+  read_cancellation_requested_ = false;
   read_req_ = parent_.submitConnectRequest(*this, address);
 }
 
@@ -868,8 +1069,10 @@ void IoUringClientSocket::onConnect(Request* req, int32_t result, bool injected)
     return;
   }
 
-  if (result == 0) {
+  if (result == 0 && (status_ != ReadDisabled || !usesReceiveBackpressure())) {
     enableRead();
+  } else if (result == 0) {
+    submitReadRequest();
   }
   // Calls parent injectCompletion() directly since we want to send connect result back to the IO
   // handle.
