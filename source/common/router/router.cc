@@ -2235,31 +2235,21 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
     return;
   }
 
-  // An HTTP upstream that accepts a CONNECT or an upgrade has answered the request, but an
-  // upgraded stream never ends with a normal completed response (an HTTP/1 one always ends in a
-  // reset). Report LocalOriginRequestComplete here, past the retry checks, which resets both the
-  // connection level and the request level failure counts, so pre-accept timeouts don't pile up on
-  // a host that keeps accepting. Require an HTTP upstream: a TCP upstream that terminates a CONNECT
-  // reports no protocol, and its 200 is Envoy's own, so the host never answered.
-  if (!upstream_filter_local_reply && downstream_headers_ != nullptr &&
+  // An HTTP upstream that forwards response headers has answered the request, so report
+  // LocalOriginRequestComplete here, past the retry checks. It resets both the connection level and
+  // the request level failure counts, so pre-header timeouts don't pile up on a host that keeps
+  // answering. Waiting for end_stream isn't enough: an upgraded stream never ends with a normal
+  // completed response (an HTTP/1 one always ends in a reset), and a streaming response the client
+  // cancels or the host resets never reaches it. A response that ends on these headers is reported
+  // by onUpstreamComplete() instead. Require an HTTP upstream: a TCP or UDP upstream that
+  // terminates the stream reports no protocol, and its response headers are Envoy's own, so the
+  // host never answered.
+  if (!end_stream && !upstream_filter_local_reply &&
       upstream_request.streamInfo().protocol().has_value() &&
       ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
-    const bool is_connect = Http::HeaderUtility::isConnect(*downstream_headers_);
-    const bool is_upgrade = Http::Utility::isUpgrade(*downstream_headers_);
-    bool accepted = false;
-    if (is_connect) {
-      accepted = Http::CodeUtility::is2xx(response_code);
-    } else if (is_upgrade) {
-      // HTTP/1 accepts with a 101. Over HTTP/2 and HTTP/3 a 2xx accepts it.
-      accepted = response_code == enumToInt(Http::Code::SwitchingProtocols) ||
-                 (*upstream_request.streamInfo().protocol() > Http::Protocol::Http11 &&
-                  Http::CodeUtility::is2xx(response_code));
-    }
-    if (accepted) {
-      updateOutlierDetection(Upstream::Outlier::Result::LocalOriginRequestComplete,
-                             upstream_request, std::nullopt);
-    }
+    updateOutlierDetection(Upstream::Outlier::Result::LocalOriginRequestComplete, upstream_request,
+                           std::nullopt);
   }
 
   // Only send upstream service time if we received the complete request and this is not a

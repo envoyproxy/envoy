@@ -208,7 +208,8 @@ private:
   std::atomic<uint32_t> consecutive_gateway_failure_{0};
 
   // counters for local origin failures, split by level: connection level failures are reset by a
-  // successful connection, request level failures only by a completed upstream response.
+  // successful connection, request level failures only by a completed upstream response or by
+  // response headers an HTTP upstream forwarded (see Result::LocalOriginRequestComplete).
   std::atomic<uint32_t> consecutive_local_origin_failure_{0};
   std::atomic<uint32_t> consecutive_local_origin_request_failure_{0};
 

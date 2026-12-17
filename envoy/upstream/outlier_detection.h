@@ -52,8 +52,8 @@ enum class Result {
                                   // counted as a request level failure, which a successful
                                   // connection does not reset.
   LocalOriginRequestComplete,     // The upstream response finished (end_stream was received, with
-                                  // any status), or an HTTP upstream accepted a CONNECT or an
-                                  // upgrade. With split_external_local_origin_errors this resets
+                                  // any status), or an HTTP upstream forwarded its response
+                                  // headers. With split_external_local_origin_errors this resets
                                   // both the connection level and the request level consecutive
                                   // local origin failure counts. It does not count towards success
                                   // rate, so also report the response result as usual.

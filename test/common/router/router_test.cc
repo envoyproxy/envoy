@@ -1985,7 +1985,8 @@ TEST_F(RouterTest, PerTryTimeoutReportsLocalOriginTimeoutWithGuardOff) {
   per_try_timeout_->invokeCallback();
 }
 
-// The end of the upstream response is reported once, for any status.
+// An HTTP upstream's response headers are reported when they don't end the stream, and the end of
+// the response is reported again, for any status.
 TEST_F(RouterTest, UpstreamResponseEndStreamReportsRequestComplete) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
@@ -1996,11 +1997,11 @@ TEST_F(RouterTest, UpstreamResponseEndStreamReportsRequestComplete) {
   HttpTestUtility::addDefaultHeaders(headers);
   router_->decodeHeaders(headers, true);
 
-  // Headers without end_stream do not complete the request.
+  // Headers without end_stream report once, since the host has started answering.
   auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
   EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
-  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
-      .Times(0);
+  EXPECT_CALL(outlier_detector,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
   Http::ResponseHeaderMapPtr response_headers(
       new Http::TestResponseHeaderMapImpl{{":status", "500"}});
   response_decoder->decodeHeaders(std::move(response_headers), false);
@@ -2045,12 +2046,33 @@ TEST_F(RouterRequestCompleteReportTest, ResponseEndingOnHeadersReportsCompleteOn
 
 TEST_F(RouterRequestCompleteReportTest, ResponseEndingOnTrailersReportsCompleteOnce) {
   startRequest();
+  // The headers report once, and the trailers end the response with one more report.
+  EXPECT_CALL(outlierDetector(),
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
   response_decoder_->decodeHeaders(
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  testing::Mock::VerifyAndClearExpectations(&outlierDetector());
+  EXPECT_CALL(outlierDetector(), putResult(_, _)).Times(testing::AnyNumber());
   EXPECT_CALL(outlierDetector(),
               putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
   response_decoder_->decodeTrailers(
       Http::ResponseTrailerMapPtr(new Http::TestResponseTrailerMapImpl{{"some", "trailer"}}));
+}
+
+// A streaming response the client cancels never reaches end_stream, so the headers are what clear
+// the request level count.
+TEST_F(RouterRequestCompleteReportTest, ResponseHeadersReportCompleteWhenStreamIsCancelled) {
+  startRequest();
+  EXPECT_CALL(outlierDetector(),
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
+  response_decoder_->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  testing::Mock::VerifyAndClearExpectations(&outlierDetector());
+  EXPECT_CALL(outlierDetector(), putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlierDetector(),
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  router_->onDestroy();
 }
 
 TEST_F(RouterRequestCompleteReportTest, NoCompleteReportWithGuardOff) {
@@ -2364,8 +2386,9 @@ TEST_F(RouterTest, AcceptedUpgradeOverHttp2ReportsRequestComplete) {
   router_->onDestroy();
 }
 
-// Over HTTP/1.1 only a 101 accepts an upgrade, so a plain 200 doesn't clear the count.
-TEST_F(RouterTest, UpgradeAnswered200OverHttp11DoesNotReportRequestComplete) {
+// A plain 200 over HTTP/1.1 doesn't accept an upgrade, but the host did answer with response
+// headers, so it still clears the count.
+TEST_F(RouterTest, UpgradeAnswered200OverHttp11ReportsRequestComplete) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http11);
@@ -2378,16 +2401,16 @@ TEST_F(RouterTest, UpgradeAnswered200OverHttp11DoesNotReportRequestComplete) {
 
   auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
   EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
-  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
-      .Times(0);
+  EXPECT_CALL(outlier_detector,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
   response_decoder->decodeHeaders(
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
   router_->onDestroy();
 }
 
 // Same for a generic upgrade. A websocket 200 over HTTP/1.1 becomes a local reply before the router
-// sees it, so this case is what pins the protocol check for the router itself.
-TEST_F(RouterTest, GenericUpgradeAnswered200OverHttp11DoesNotReportRequestComplete) {
+// sees it, so this case is the one that reaches the router.
+TEST_F(RouterTest, GenericUpgradeAnswered200OverHttp11ReportsRequestComplete) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http11);
@@ -2399,15 +2422,15 @@ TEST_F(RouterTest, GenericUpgradeAnswered200OverHttp11DoesNotReportRequestComple
 
   auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
   EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
-  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
-      .Times(0);
+  EXPECT_CALL(outlier_detector,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
   response_decoder->decodeHeaders(
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
   router_->onDestroy();
 }
 
 // A pool that reports no protocol is a raw TCP upstream. When it terminates a CONNECT, the 200 is
-// Envoy's own and the host never answered, so it must not clear the failure counts.
+// Envoy's own and the host never answered, so the accept must not clear the failure counts.
 TEST_F(RouterTest, ConnectWithoutUpstreamProtocolDoesNotReportRequestComplete) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
@@ -2436,9 +2459,9 @@ TEST_F(RouterTest, ConnectWithoutUpstreamProtocolDoesNotReportRequestComplete) {
   router_->onDestroy();
 }
 
-// A CONNECT rejected with a non-2xx status is not an accepted tunnel, and the response doesn't end
-// the stream, so nothing clears the request level count.
-TEST_F(RouterTest, RejectedConnectDoesNotReportRequestComplete) {
+// A CONNECT rejected with a non-2xx status is not an accepted tunnel, but the host did answer with
+// response headers, so it still clears the request level count.
+TEST_F(RouterTest, RejectedConnectReportsRequestComplete) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
@@ -2451,8 +2474,8 @@ TEST_F(RouterTest, RejectedConnectDoesNotReportRequestComplete) {
 
   auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
   EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
-  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
-      .Times(0);
+  EXPECT_CALL(outlier_detector,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
   response_decoder->decodeHeaders(
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "403"}}), false);
   router_->onDestroy();
@@ -3088,6 +3111,7 @@ TEST_F(RouterTest, GrpcDataEndStream) {
 // Validate gRPC response stats are sane when response is reset after initial
 // response HEADERS.
 TEST_F(RouterTest, GrpcReset) {
+  allowRequestCompleteReport();
   NiceMock<Http::MockRequestEncoder> encoder1;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
@@ -5510,6 +5534,7 @@ TEST_F(RouterTest, DontResetStartedResponseOnUpstreamPerTryTimeout) {
 }
 
 TEST_F(RouterTest, RetryUpstreamResetResponseStarted) {
+  allowRequestCompleteReport();
   NiceMock<Http::MockRequestEncoder> encoder1;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
@@ -10189,6 +10214,7 @@ TEST_F(RouterTest, OrcaLoadReportSkipsEntriesNotInterestedInOrca) {
 // Verify that RemoteResetNoError after response headers have been sent downstream
 // (downstream_response_started_ = true) resets the downstream stream without error flags.
 TEST_F(RouterTest, RemoteResetNoErrorAfterResponseStarted) {
+  allowRequestCompleteReport();
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
