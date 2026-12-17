@@ -35,9 +35,6 @@ envoy_extension_cc_dyn_module_test(
         },
     },
     deps = [
-        "//source/common/buffer:buffer_lib",
-        "//source/common/common:hex_lib",
-        "//source/common/crypto:utility_lib",
         "//source/common/router:string_accessor_lib",
         "//source/extensions/transport_sockets/tls/cert_validator/dynamic_modules:config",
         "//test/common/tls:ssl_test_utils",

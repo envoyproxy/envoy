@@ -840,10 +840,14 @@ TEST_F(NewDynamicModuleByConfigTest, LocalFileRecordsTheConfiguredName) {
   EXPECT_FALSE(findLoadedModule("program_memory_usage").has_value());
 }
 
-// A load with a server factory context starts the memory statistics at the stats flush interval of
-// the bootstrap configuration, without reading the stats configuration of the server.
+// A load with a factory context starts the memory statistics at the stats flush interval of the
+// bootstrap configuration, which it reads through the API of the context, so that an extension
+// that has only a CommonFactoryContext, such as a TLS certificate validator, starts them too. It
+// does not read the stats configuration of the server.
 TEST_F(NewDynamicModuleByConfigTest, LoadWithContextStartsMemoryStatsReporter) {
-  context_.bootstrap_.mutable_stats_flush_interval()->set_seconds(2);
+  envoy::config::bootstrap::v3::Bootstrap bootstrap;
+  bootstrap.mutable_stats_flush_interval()->set_seconds(2);
+  ON_CALL(context_.api_, bootstrap()).WillByDefault(testing::ReturnRef(bootstrap));
   EXPECT_CALL(context_, statsConfig()).Times(0);
   auto* timer = new NiceMock<Event::MockTimer>(&context_.dispatcher_);
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(2000), testing::_));
@@ -1287,8 +1291,8 @@ TEST(MemoryStatsReporter, ReportsWhileHoldersReleaseOnOtherThreads) {
             memoryRefusedAllocations(scope, "concurrent_module"));
 }
 
-// A load without a server factory context starts the reporter from the server context of the
-// process, as the loads of a resource monitor do.
+// A load without a factory context starts the reporter from the server context of the process, as
+// the loads of a resource monitor do.
 TEST(MemoryStatsReporter, LoadWithoutContextStartsFromTheServerContextOfTheProcess) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
   ScopedThreadLocalServerContextSetter server_context_setter(context);

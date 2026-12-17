@@ -228,7 +228,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleByNameImpl(const absl::string_v
 
 absl::StatusOr<DynamicModulePtr> newDynamicModuleByName(
     const absl::string_view module_name, const bool do_not_close, const bool load_globally,
-    OptRef<Server::Configuration::ServerFactoryContext> context, absl::string_view stat_name) {
+    OptRef<Server::Configuration::CommonFactoryContext> context, absl::string_view stat_name) {
   MemoryStatsReporter::startIfNeeded(context);
   absl::StatusOr<DynamicModulePtr> result =
       newDynamicModuleByNameImpl(module_name, do_not_close, load_globally);
@@ -412,7 +412,7 @@ absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_
 
 absl::StatusOr<DynamicModuleLoadResult>
 newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_view stat_name,
-                         OptRef<Server::Configuration::ServerFactoryContext> context,
+                         OptRef<Server::Configuration::CommonFactoryContext> context,
                          OptRef<Init::Manager> init_manager,
                          std::function<void(DynamicModulePtr)> on_loaded) {
   MemoryStatsReporter::startIfNeeded(context);
@@ -539,8 +539,7 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
       context->clusterManager(), *init_manager, config.module().remote(),
       context->mainThreadDispatcher(), context->api().randomGenerator(),
       /*allow_empty=*/true,
-      [stat_name = std::string(stat_name), sha256 = std::string(sha256), weak_state,
-       context = OptRef<Server::Configuration::CommonFactoryContext>(context),
+      [stat_name = std::string(stat_name), sha256 = std::string(sha256), weak_state, context,
        do_not_close = config.do_not_close(), load_globally = config.load_globally(),
        name = config.name()](const std::string& data) {
         auto state = weak_state.lock();

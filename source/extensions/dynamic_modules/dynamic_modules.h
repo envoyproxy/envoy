@@ -162,7 +162,7 @@ std::string moduleNameFromPath(const std::filesystem::path& object_file_path);
 absl::StatusOr<DynamicModulePtr>
 newDynamicModuleByName(const absl::string_view module_name, const bool do_not_close,
                        const bool load_globally = false,
-                       OptRef<Server::Configuration::ServerFactoryContext> context = {},
+                       OptRef<Server::Configuration::CommonFactoryContext> context = {},
                        absl::string_view stat_name = {});
 
 /**
@@ -274,11 +274,12 @@ struct DynamicModuleLoadResult {
  * @param stat_name the configured name of the extension instance using the module (e.g.
  * ``filter_name``, ``transport_socket_name``, ``lb_policy_name``). Falls back to ``default`` if
  * empty.
- * @param context the server factory context, used to access the singleton, cluster, dispatcher and
- * random generator needed for remote fetches and background caching, to count load failures and to
- * start the dynamic_modules.memory statistics. May be absent; in that case a remote source is
- * rejected with an error while local-file and by-name sources still load, and a load on the main
- * thread starts the statistics from the server factory context of the process.
+ * @param context the factory context, used to access the singleton, cluster, dispatcher and random
+ * generator needed for remote fetches and background caching, to count load failures and to start
+ * the dynamic_modules.memory statistics. Only the members shared by all extension points
+ * (CommonFactoryContext) are required. May be absent; in that case a remote source is rejected
+ * with an error while local-file and by-name sources still load, and a load on the main thread
+ * starts the statistics from the server factory context of the process.
  * @param init_manager the init manager used to register the asynchronous remote fetch target. May
  * be absent; in that case a remote source that is not already cached is rejected with an error.
  * @param on_loaded invoked on the main thread with the loaded module once an asynchronous remote
@@ -290,7 +291,7 @@ struct DynamicModuleLoadResult {
  */
 absl::StatusOr<DynamicModuleLoadResult>
 newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_view stat_name,
-                         OptRef<Server::Configuration::ServerFactoryContext> context = {},
+                         OptRef<Server::Configuration::CommonFactoryContext> context = {},
                          OptRef<Init::Manager> init_manager = {},
                          std::function<void(DynamicModulePtr)> on_loaded = nullptr);
 
