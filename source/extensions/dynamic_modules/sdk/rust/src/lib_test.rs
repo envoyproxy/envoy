@@ -3944,7 +3944,6 @@ thread_local! {
   static MOCK_BUFFER_LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
   static MOCK_ABOVE_HIGH_WATERMARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-}
 
 fn set_mock_connection_state(state: abi::envoy_dynamic_module_type_network_connection_state) {
   MOCK_CONNECTION_STATE.set(state);
