@@ -313,8 +313,7 @@ Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpda
   // execute the callback. still_alive shared_ptr will be deallocated when the current instance of
   // the RouteConfigUpdateReceiverImpl is deallocated; we rely on a weak_ptr to still_alive flag to
   // determine if the RouteConfigUpdateReceiverImpl instance is still valid.
-  // The handle withdraws the request from the queue when the stream is gone. It is posted to the
-  // main thread after the request, which is queued by then.
+  // The handle withdraws the request. Its post comes after the request's, so it is queued by then.
   auto registration = std::make_shared<RouteConfigRequestQueue::Registration>();
   auto handle =
       RouteConfigRequestQueue::createHandle(factory_context_.mainThreadDispatcher(), registration);
@@ -365,11 +364,9 @@ void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {
     return;
   }
 
-  // Notifies connections that RouteConfiguration update has been propagated. A request is answered
-  // by this update if the update carries its alias, or by any earlier published update that did:
-  // the request was then queued while that update was still warming, or the update that carried
-  // the alias was superseded before it was published and this update is the one delivering its
-  // merged result. The others keep waiting.
+  // A request is answered by this update if it carries its alias, or if an earlier published one
+  // did: the request was queued while that one was warming, or it was superseded before being
+  // published and this update delivers its merged result. The others keep waiting.
   on_demand_requests_.resolveIf(
       [&](const std::string& alias) -> std::optional<Http::RouteConfigUpdateResult> {
         if (aliases.contains(alias) || (check_answered_ids && vhdsResourceIdAnswered(alias))) {

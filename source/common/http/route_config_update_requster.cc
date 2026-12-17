@@ -62,8 +62,6 @@ Common::CallbackHandlePtr RdsRouteConfigUpdateRequester::requestSrdsUpdate(
               (*cb)(scope_exist&& route_cache.hasCachedRoute());
             }
           });
-  // The handle tells the provider when the request stopped waiting (the stream ended), so it can
-  // drop the queued request.
   return scoped_route_config_provider_->onDemandRdsUpdate(
       std::move(scope_key), thread_local_dispatcher, std::move(scoped_route_config_updated_cb),
       timeout);

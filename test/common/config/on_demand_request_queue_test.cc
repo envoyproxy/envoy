@@ -21,20 +21,19 @@ namespace {
 
 using std::chrono::milliseconds;
 
-// The results are plain strings, to show that the queue does not depend on what a request is
-// resolved with.
+// Plain strings as results: the queue does not depend on what a request is resolved with.
 using Queue = OnDemandRequestQueue<std::string>;
 
 class OnDemandRequestQueueTest : public testing::Test {
 protected:
   OnDemandRequestQueueTest() : queue_(dispatcher_, "timeout") {}
 
-  // Records what each request was resolved with, in the order of the resolutions.
+  // Records how each request was resolved.
   Queue::Callback recorder(std::string name) {
     return [this, name](std::string result) { resolved_.push_back(name + ":" + result); };
   }
 
-  // Queues a request with a handle, which the test keeps to withdraw it.
+  // Queues a request and returns its handle.
   Common::CallbackHandlePtr addWithHandle(const std::string& key, std::string name,
                                           std::optional<milliseconds> timeout = std::nullopt) {
     auto registration = std::make_shared<Queue::Registration>();
@@ -90,10 +89,10 @@ TEST_F(OnDemandRequestQueueTest, ResolveIfDecidesPerKey) {
   EXPECT_TRUE(queue_.empty());
 }
 
-// The first request starts the timer, the requests that join it wait for what remains of it, and
-// all of them time out together.
+// Requests in flight share the first one's timer and time out together.
 TEST_F(OnDemandRequestQueueTest, RequestsInFlightShareTheTimeout) {
   auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
   queue_.add("a", recorder("first"), nullptr, milliseconds(100));
 
@@ -102,6 +101,7 @@ TEST_F(OnDemandRequestQueueTest, RequestsInFlightShareTheTimeout) {
   queue_.add("a", recorder("joiner"), nullptr, milliseconds(500));
   // Another key has its own timer.
   auto* other_timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*other_timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*other_timer, enableTimer(milliseconds(500), _));
   queue_.add("b", recorder("other"), nullptr, milliseconds(500));
 
@@ -110,9 +110,10 @@ TEST_F(OnDemandRequestQueueTest, RequestsInFlightShareTheTimeout) {
   EXPECT_EQ(1U, queue_.size());
 }
 
-// After the timeout the next request waits for a whole new one.
+// A request after the timeout starts a new one.
 TEST_F(OnDemandRequestQueueTest, RequestAfterTheTimeoutStartsANewOne) {
   auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
   queue_.add("a", recorder("first"), nullptr, milliseconds(100));
   timer->invokeCallback();
@@ -120,6 +121,7 @@ TEST_F(OnDemandRequestQueueTest, RequestAfterTheTimeoutStartsANewOne) {
   EXPECT_TRUE(queue_.empty());
 
   auto* next_timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*next_timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*next_timer, enableTimer(milliseconds(100), _));
   queue_.add("a", recorder("second"), nullptr, milliseconds(100));
   EXPECT_EQ(1U, queue_.size());
@@ -127,9 +129,10 @@ TEST_F(OnDemandRequestQueueTest, RequestAfterTheTimeoutStartsANewOne) {
   EXPECT_THAT(resolved_, ElementsAre("first:timeout", "second:timeout"));
 }
 
-// An answer in time resolves the requests normally and stops the timer.
+// An answer stops the timer.
 TEST_F(OnDemandRequestQueueTest, AnswerStopsTheTimer) {
   auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   bool timer_destroyed = false;
   timer->timer_destroyed_ = &timer_destroyed;
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
@@ -141,10 +144,11 @@ TEST_F(OnDemandRequestQueueTest, AnswerStopsTheTimer) {
   EXPECT_TRUE(timer_destroyed);
 }
 
-// Requests without a timeout keep waiting when the timeout of the others expires.
+// Requests without a timeout keep waiting when the others time out.
 TEST_F(OnDemandRequestQueueTest, UnboundedRequestsOutliveTheTimeout) {
   queue_.add("a", recorder("unbounded"), nullptr, std::nullopt);
   auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
   queue_.add("a", recorder("bounded"), nullptr, milliseconds(100));
 
@@ -156,7 +160,7 @@ TEST_F(OnDemandRequestQueueTest, UnboundedRequestsOutliveTheTimeout) {
   EXPECT_THAT(resolved_, ElementsAre("bounded:timeout", "unbounded:found"));
 }
 
-// A request whose handle is destroyed is removed at once, and is not resolved by anything later.
+// Destroying the handle removes the request at once.
 TEST_F(OnDemandRequestQueueTest, DestroyingTheHandleWithdrawsTheRequest) {
   auto withdrawn = addWithHandle("a", "withdrawn");
   auto waiting = addWithHandle("a", "waiting");
@@ -175,7 +179,7 @@ TEST_F(OnDemandRequestQueueTest, DestroyingTheHandleWithdrawsTheRequest) {
   EXPECT_THAT(resolved_, ElementsAre("waiting:found"));
 }
 
-// The handle of a request that was resolved has nothing left to withdraw, and does not post.
+// The handle of a resolved request does not post.
 TEST_F(OnDemandRequestQueueTest, HandleOfResolvedRequestDoesNothing) {
   auto handle = addWithHandle("a", "resolved");
   queue_.resolve("a", "found");
@@ -185,7 +189,7 @@ TEST_F(OnDemandRequestQueueTest, HandleOfResolvedRequestDoesNothing) {
   handle.reset();
 }
 
-// A handle that outlives the queue does nothing either.
+// A handle that outlives the queue does nothing.
 TEST_F(OnDemandRequestQueueTest, HandleOutlivesTheQueue) {
   Common::CallbackHandlePtr handle;
   {
@@ -198,9 +202,10 @@ TEST_F(OnDemandRequestQueueTest, HandleOutlivesTheQueue) {
   EXPECT_TRUE(resolved_.empty());
 }
 
-// A withdrawn request does not time out with the others, and the last one stops the timer.
+// Withdrawn requests do not time out, and the last one stops the timer.
 TEST_F(OnDemandRequestQueueTest, WithdrawnRequestsDoNotTimeOut) {
   auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   bool timer_destroyed = false;
   timer->timer_destroyed_ = &timer_destroyed;
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
@@ -215,9 +220,10 @@ TEST_F(OnDemandRequestQueueTest, WithdrawnRequestsDoNotTimeOut) {
   EXPECT_TRUE(resolved_.empty());
 }
 
-// The requests a replaced scope hands over keep the remainder of their timeout, and their handles.
+// Transferred requests keep the rest of their timeout and their handles.
 TEST_F(OnDemandRequestQueueTest, TransferKeepsTheRemainingTimeoutAndTheHandles) {
   auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
   auto bounded = addWithHandle("a", "bounded", milliseconds(100));
   auto unbounded = addWithHandle("a", "unbounded");
@@ -225,6 +231,7 @@ TEST_F(OnDemandRequestQueueTest, TransferKeepsTheRemainingTimeoutAndTheHandles) 
 
   Queue successor(dispatcher_, "timeout");
   auto* successor_timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*successor_timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*successor_timer, enableTimer(milliseconds(70), _));
   queue_.transferTo(successor);
   EXPECT_TRUE(queue_.empty());
@@ -238,14 +245,16 @@ TEST_F(OnDemandRequestQueueTest, TransferKeepsTheRemainingTimeoutAndTheHandles) 
   EXPECT_THAT(resolved_, ElementsAre("bounded:timeout"));
 }
 
-// A successor that already waits for the key keeps its own timeout.
+// A successor that already waits for the key keeps its timeout.
 TEST_F(OnDemandRequestQueueTest, TransferJoinsTheTimeoutOfTheSuccessor) {
   Queue successor(dispatcher_, "timeout");
   auto* successor_timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*successor_timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*successor_timer, enableTimer(milliseconds(200), _));
   successor.add("a", recorder("successor"), nullptr, milliseconds(200));
 
   auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(milliseconds(100), _));
   queue_.add("a", recorder("moved"), nullptr, milliseconds(100));
   queue_.transferTo(successor);

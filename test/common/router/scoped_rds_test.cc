@@ -121,7 +121,7 @@ protected:
   Event::SimulatedTimeSystem time_system_;
 
   NiceMock<Event::MockDispatcher> event_dispatcher_;
-  // The handles of the on-demand requests, which are withdrawn when their handle is destroyed.
+  // Destroying a handle withdraws its request.
   std::vector<Common::CallbackHandlePtr> handles_;
 };
 
@@ -2516,8 +2516,7 @@ key:
   EXPECT_EQ(1UL, on_demand_scopes_.value());
 }
 
-// A request that stopped waiting (its stream ended, so its handle is gone) is not kept for a route
-// table that may never come, and is not resumed when it does.
+// A request whose handle is destroyed is withdrawn, and not resumed when the route table comes.
 TEST_F(ScopedRdsTest, OnDemandUpdateWithdrawnRequestsAreDropped) {
   setup();
   init_watcher_.expectReady();
@@ -2541,7 +2540,7 @@ key:
         std::move(scope_key), event_dispatcher_,
         [&resumed](Http::RouteConfigUpdateResult) { resumed++; }));
   }
-  // Two out of three give up before the route table comes, which removes their requests at once.
+  // Two out of three give up.
   for (size_t i = 0; i < requests.size(); i++) {
     if (i % 3 != 0) {
       requests[i].reset();
@@ -2554,9 +2553,8 @@ key:
   EXPECT_EQ(34U, resumed);
 }
 
-// Requests for the same scope that are in flight together share the timeout of the first one, which
-// resolves all of them as timed out. The scope keeps loading, so a late route table is applied and
-// serves the requests that come after it.
+// Requests for the same scope in flight together share the first one's timeout, and a late route
+// table is still applied.
 TEST_F(ScopedRdsTest, OnDemandUpdateRequestsInFlightShareTheTimeout) {
   setup();
   init_watcher_.expectReady();
@@ -2577,11 +2575,11 @@ key:
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
     handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
         std::move(scope_key), event_dispatcher_,
-        [&results](Http::RouteConfigUpdateResult result) { results.push_back(result); },
-        std::nullopt, timeout));
+        [&results](Http::RouteConfigUpdateResult result) { results.push_back(result); }, timeout));
   };
 
   auto* timer = new Event::MockTimer(&event_dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
   request(std::chrono::milliseconds(100));
   // The joiner waits for what remains of the first request's timeout, not for its own.

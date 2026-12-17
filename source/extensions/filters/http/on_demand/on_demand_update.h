@@ -266,8 +266,7 @@ private:
   OnDemandFilterConfigSharedPtr config_;
   Http::StreamDecoderFilterCallbacks* callbacks_{};
   Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_callback_;
-  // Withdraws the request for the route config update when the stream stops waiting for it, so it
-  // does not stay queued until the management server answers, which may be never.
+  // Withdraws the route config update request when the stream stops waiting for it.
   Envoy::Common::CallbackHandlePtr route_config_update_handle_;
   Upstream::ClusterDiscoveryCallbackHandlePtr cluster_discovery_handle_;
   Envoy::Http::FilterHeadersStatus filter_iteration_state_{Http::FilterHeadersStatus::Continue};

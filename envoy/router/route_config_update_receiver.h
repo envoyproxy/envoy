@@ -61,10 +61,9 @@ public:
    * @param thread_local_dispatcher thread-local dispatcher
    * @param route_config_updated_cb callback to be called when the configuration update has been
    * propagated to worker threads, or with a timed out result when `timeout` expired
-   * @param timeout how long the request may wait, if it is bounded. Requests for the same domain
-   * that are in flight at the same time share the deadline of the first one.
-   * @return a handle, which may be null, that withdraws the request when it is destroyed, so a
-   * request whose stream is gone does not stay queued.
+   * @param timeout how long the request may wait, if bounded. Requests for the same domain in
+   * flight together share the first one's timeout.
+   * @return a handle, which may be null, that withdraws the request when destroyed.
    */
   virtual Common::CallbackHandlePtr
   requestVirtualHostsUpdate(const std::string& for_domain,

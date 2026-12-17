@@ -25,23 +25,18 @@ namespace Envoy {
 namespace Config {
 
 /**
- * The requests that wait on the main thread for an on-demand discovery (a virtual host over VHDS, a
- * scope's route configuration over SRDS, a cluster, ...) to be answered by the management server,
- * each resolved with a `Result`.
+ * The main thread queue of the requests waiting for an on-demand discovery (a virtual host, a
+ * scope's route configuration, a cluster, ...), each resolved with a `Result`.
  *
- * The requests are grouped by a key, the resource they wait for. Requests for the same resource
- * that arrive while the first is in flight join it and share its timeout, like the clusters
- * on-demand discovery does: the timer is started by the first request that has a timeout, joiners
- * only wait for what remains of it, and when it expires every request with a timeout is resolved
- * with the timeout result of the queue. A request that arrives after that starts a new timeout. The
- * discovery itself is not cancelled: the subscription is kept, so a late answer is still applied.
+ * Requests are grouped by the resource they wait for, and requests for the same resource share the
+ * timeout of the first one, like on-demand CDS: the first request with a timeout starts the timer,
+ * joiners wait for what remains of it, and on expiry the requests with a timeout are resolved with
+ * the timeout result. A request after that starts a new timeout. The discovery is not cancelled, so
+ * a late answer is still applied.
  *
- * A request that stopped waiting, e.g. because the stream that asked for it is gone, is removed
- * from the queue right away: the requester holds the handle that goes with its request, and
- * destroying it, from any thread, withdraws the request.
+ * Destroying the handle of a request, from any thread, withdraws the request at once.
  *
- * The queue lives on the main thread, and so do the callbacks, which are expected to post the
- * result to the worker the request came from.
+ * Used on the main thread; the callbacks are expected to post the result to the request's worker.
  */
 template <class Result> class OnDemandRequestQueue {
 public:
@@ -52,33 +47,24 @@ private:
   using Requests = std::list<Request>;
 
 public:
-  // The link between a request and its handle, which is created on the thread of the requester
-  // while the request is queued on the main thread. Only the queue uses what is in it, on the main
-  // thread.
+  // Links a request to its handle. Only used by the queue, on the main thread.
   struct Registration {
     OnDemandRequestQueue* queue_{nullptr};
-    // Set once the request left the queue, so that its handle does not have to be posted to the
-    // main thread to withdraw it.
+    // Set once the request left the queue, so its handle has nothing to post.
     std::atomic<bool> done_{false};
-    // The group of the request, and the request within it.
+    // Where the request is.
     std::string key_;
     typename Requests::iterator request_;
   };
   using RegistrationSharedPtr = std::shared_ptr<Registration>;
 
-  /**
-   * @return the handle for a request that will be queued with `registration`. Destroying it
-   * withdraws the request, or does nothing once the request was resolved. It can be destroyed on
-   * any thread.
-   */
+  /** @return the handle of the request that will be queued with `registration`. */
   static Common::CallbackHandlePtr createHandle(Event::Dispatcher& main_thread_dispatcher,
                                                 RegistrationSharedPtr registration) {
     return std::make_unique<Handle>(main_thread_dispatcher, std::move(registration));
   }
 
-  /**
-   * @param timeout_result what the requests that have a timeout are resolved with when it expires.
-   */
+  /** @param timeout_result what the requests with a timeout are resolved with on expiry. */
   OnDemandRequestQueue(Event::Dispatcher& main_thread_dispatcher, Result timeout_result)
       : dispatcher_(main_thread_dispatcher), timeout_result_(std::move(timeout_result)) {}
 
@@ -91,9 +77,8 @@ public:
   }
 
   /**
-   * Queues a request for `key`.
-   * @param registration the registration of the request's handle, if it has one.
-   * @param timeout how long the request may wait for the key to be answered, if it is bounded.
+   * Queues a request for `key`, with the registration of its handle if it has one, and a timeout if
+   * it is bounded.
    */
   void add(const std::string& key, Callback callback, RegistrationSharedPtr registration,
            std::optional<std::chrono::milliseconds> timeout) {
@@ -122,10 +107,7 @@ public:
     run(requests, result);
   }
 
-  /**
-   * Resolves, and removes, the requests of each key for which `decide` returns a result. The
-   * requests of the other keys keep waiting.
-   */
+  /** Resolves the requests of each key for which `decide` returns a result. */
   void resolveIf(const std::function<std::optional<Result>(const std::string& key)>& decide) {
     std::vector<std::pair<Requests, Result>> resolved;
     for (auto it = groups_.begin(); it != groups_.end();) {
@@ -139,7 +121,7 @@ public:
       auto erased = it++;
       eraseGroup(erased);
     }
-    // The callbacks run once the queue is consistent again.
+    // Run the callbacks once the queue is consistent.
     for (auto& [requests, result] : resolved) {
       run(requests, result);
     }
@@ -158,9 +140,8 @@ public:
   }
 
   /**
-   * Hands all the requests over to `successor`, which takes over their keys and handles. A request
-   * that has a timeout keeps the remainder of it if `successor` has not started one for the same
-   * key.
+   * Hands all the requests over to `successor`, with their handles. Their timeout keeps running
+   * unless `successor` already has one for the key.
    */
   void transferTo(OnDemandRequestQueue& successor) {
     for (auto it = groups_.begin(); it != groups_.end();) {
@@ -170,7 +151,7 @@ public:
       const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
           from.deadline_ - dispatcher_.timeSource().monotonicTime());
       while (!from.requests_.empty()) {
-        // Splicing keeps the position of the request valid, which its handle refers to.
+        // Splicing keeps the position the handle refers to valid.
         to.requests_.splice(to.requests_.end(), from.requests_, from.requests_.begin());
         if (auto& registration = to.requests_.back().registration_; registration != nullptr) {
           registration->queue_ = &successor;
@@ -192,13 +173,13 @@ public:
 private:
   struct Request {
     Callback callback_;
-    // Whether the request has a timeout, and is resolved as timed out when its group's expires.
+    // Whether it times out with its group.
     bool bounded_;
     RegistrationSharedPtr registration_;
   };
   struct Group {
     Requests requests_;
-    // Created with the first timeout, and reused for the next ones.
+    // Created with the first timeout, then reused.
     Event::TimerPtr timer_;
     std::chrono::steady_clock::time_point deadline_;
   };
@@ -212,7 +193,7 @@ private:
       if (registration_->done_) {
         return;
       }
-      // The request was queued by a task posted earlier, so it is there by the time this runs.
+      // The request was queued by an earlier post, so it is there when this runs.
       dispatcher_.post([registration = std::move(registration_)] {
         if (registration->queue_ != nullptr) {
           registration->queue_->cancel(*registration);
@@ -272,11 +253,10 @@ private:
     run(timed_out, timeout_result_);
   }
 
-  // Removes the group. `from_timer` is whether it is the group's own timer that is running, which
-  // is then destroyed once it has returned.
+  // `from_timer`: called from the group's own timer, which is destroyed once it has returned.
   void eraseGroup(typename Groups::iterator it, bool from_timer = false) {
     if (from_timer && it->second.timer_ != nullptr) {
-      // The task is a std::function, which needs a copyable target.
+      // std::function needs a copyable target.
       Event::DeferredTaskUtil::deferredRun(
           dispatcher_, [timer = std::shared_ptr<Event::Timer>(std::move(it->second.timer_))] {});
     }

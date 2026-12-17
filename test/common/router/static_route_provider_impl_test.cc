@@ -57,7 +57,7 @@ public:
   ProtoTraitsImpl proto_traits_;
   ConfigTraitsImpl config_traits_{validation_visitor_};
   Rds::RouteConfigProviderManager rds_manager_;
-  // The handles of the on-demand requests, which are withdrawn when their handle is destroyed.
+  // Destroying a handle withdraws its request.
   std::vector<Common::CallbackHandlePtr> handles_;
 };
 

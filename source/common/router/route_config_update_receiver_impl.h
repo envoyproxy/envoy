@@ -24,7 +24,7 @@
 namespace Envoy {
 namespace Router {
 
-// The requests waiting for an on-demand route discovery, by the resource they wait for.
+// The requests waiting for an on-demand route discovery.
 using RouteConfigRequestQueue = Envoy::Config::OnDemandRequestQueue<Http::RouteConfigUpdateResult>;
 
 class ConfigTraitsImpl : public Rds::ConfigTraits {
@@ -112,7 +112,7 @@ public:
   void onVhdsConfigPublished() override;
 
 private:
-  // Posts the result to the worker the request came from, if the request is still waiting.
+  // Posts the result to the request's worker, if it is still waiting.
   static void notifyCallback(Event::Dispatcher& thread_local_dispatcher,
                              std::weak_ptr<Http::RouteConfigUpdatedCallback> cb,
                              Http::RouteConfigUpdateResult result);
@@ -151,7 +151,7 @@ private:
   // The resource IDs explicitly requested on demand from the current subscription, and whether
   // the server has answered each of them in a published update.
   absl::flat_hash_map<std::string, bool> requested_vhds_resource_ids_;
-  // The requests waiting for an alias to be answered, by alias.
+  // The requests waiting for an alias, by alias.
   RouteConfigRequestQueue on_demand_requests_;
   // A flag used to determine if this instance of RouteConfigUpdateReceiverImpl hasn't been
   // deallocated. Please also see a comment in requestVirtualHostsUpdate() method implementation.

@@ -525,7 +525,7 @@ public:
     return !absl::holds_alternative<absl::monostate>(field(name));
   }
 
-  // The handle of the route config update request, which tells when it is destroyed.
+  // The request handle, which records its destruction.
   class TrackedHandle : public Envoy::Common::CallbackHandle {
   public:
     explicit TrackedHandle(bool* destroyed) : destroyed_(destroyed) {}
@@ -700,8 +700,7 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryRecordsVirtualHost) {
   expectField("host", "foo.example.com");
 }
 
-// The route discovery timeout is handed to the route config provider, which owns the timer and
-// shares it between the requests for the same virtual host.
+// The timeout is handed to the route config provider, which shares it between requests.
 TEST_F(OnDemandFilterStatsTest, RouteDiscoveryTimeoutIsRequested) {
   setupWithRouteDiscoveryTimeout(50);
   auto callback = startRouteDiscovery();
@@ -780,8 +779,7 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryWithoutTimeoutIsUnbounded) {
   EXPECT_EQ(0UL, counter("route_discovery_timeout"));
 }
 
-// The filter holds the handle of the request while it waits, and drops it, which withdraws the
-// request, as soon as it stops waiting.
+// The filter holds the request handle while it waits, and drops it when it stops.
 TEST_F(OnDemandFilterStatsTest, RouteDiscoveryHandleIsHeldWhileWaiting) {
   setupWithStats(false);
   auto callback = startRouteDiscovery();

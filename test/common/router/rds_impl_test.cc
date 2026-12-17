@@ -84,7 +84,7 @@ public:
   Init::TargetHandlePtr init_target_handle_;
   Envoy::Config::SubscriptionCallbacks* rds_callbacks_{};
   NiceMock<Stats::MockIsolatedStatsStore> scope_;
-  // The handles of the on-demand requests, which are withdrawn when their handle is destroyed.
+  // Destroying a handle withdraws its request.
   std::vector<Common::CallbackHandlePtr> handles_;
 };
 
@@ -1738,9 +1738,8 @@ TEST_F(RdsVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPublish)
   EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_other_resources.refvec_, {}, "3"));
 }
 
-// Requests for the same alias that are in flight together share the timeout of the first one, like
-// the requests for the same cluster do: they time out together, the subscription is kept so a late
-// answer is applied, and the next request waits for a whole new timeout.
+// Requests for the same alias in flight together share the first one's timeout, and a late answer
+// is still applied.
 TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
   Envoy::Config::SubscriptionCallbacks* vhds_callbacks = setupWithVhds();
   ASSERT_NE(nullptr, vhds_callbacks);
@@ -1758,6 +1757,7 @@ TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
   auto joiner = make_callback();
 
   auto* timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}))
@@ -1779,6 +1779,7 @@ TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
   // A request after the timeout waits for a new one.
   results.clear();
   auto* next_timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
+  EXPECT_CALL(*next_timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*next_timer, enableTimer(std::chrono::milliseconds(100), _));
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
@@ -1797,8 +1798,7 @@ TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
   EXPECT_FALSE(results[0].timed_out_);
 }
 
-// A request whose stream is gone (its handle destroyed) leaves the queue at once, so it neither
-// stays queued for an alias that may never be answered nor is resumed when it is.
+// Destroying the handle of a request withdraws it, so a later answer resumes nobody.
 TEST_F(RdsVhdsOnDemandTest, DestroyingTheHandleWithdrawsTheRequest) {
   Envoy::Config::SubscriptionCallbacks* vhds_callbacks = setupWithVhds();
   ASSERT_NE(nullptr, vhds_callbacks);
@@ -1835,6 +1835,7 @@ TEST_F(RdsVhdsOnDemandTest, RequestWithoutTimeoutKeepsWaiting) {
 
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(2);
   auto* timer = new Event::MockTimer(&server_factory_context_.dispatcher_);
+  EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
   EXPECT_CALL(mock_callback_, Call(true));
   handles_.push_back(rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_,

@@ -308,10 +308,9 @@ public:
 };
 
 /**
- * The outcome of an on-demand route configuration update, for RouteConfigUpdatedCallback.
- *
- * It converts to and from bool, which is whether the virtual host (VHDS) or the scope (S/RDS) was
- * found, so that a callback that only cares about that can take a bool.
+ * The outcome of an on-demand route configuration update. It converts to and from the bool of
+ * whether the virtual host (VHDS) or scope (S/RDS) was found, and adds whether the request timed
+ * out.
  */
 struct RouteConfigUpdateResult {
   // NOLINTNEXTLINE(google-explicit-constructor)
@@ -320,7 +319,7 @@ struct RouteConfigUpdateResult {
   // NOLINTNEXTLINE(google-explicit-constructor)
   operator bool() const { return exists_; }
 
-  // The update did not complete before the timeout of the request; nothing was found.
+  // The request timed out; nothing was found.
   static RouteConfigUpdateResult timedOut() { return {false, true}; }
 
   bool exists_;
@@ -359,10 +358,8 @@ class RouteConfigUpdateRequester {
 public:
   virtual ~RouteConfigUpdateRequester() = default;
 
-  // `timeout` is how long the request may wait, if it is bounded. Requests for the same virtual
-  // host (or scope) that are in flight at the same time share the deadline of the first one.
-  // The returned handle, which may be null, withdraws the request when it is destroyed, so a
-  // request whose stream is gone does not stay queued.
+  // Requests for the same virtual host (or scope) in flight together share the first one's
+  // `timeout`. Destroying the returned handle, which may be null, withdraws the request.
   virtual Common::CallbackHandlePtr requestRouteConfigUpdate(
       RouteCache& route_cache, Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
       std::optional<Router::ConfigConstSharedPtr> route_config, Event::Dispatcher& dispatcher,
@@ -474,10 +471,9 @@ public:
    * Schedules a request for a RouteConfiguration update from the management server.
    * @param route_config_updated_cb callback to be called when the configuration update has been
    * propagated to the worker thread, or with a timed out result when `timeout` expired.
-   * @param timeout how long the request may wait, if it is bounded. Requests for the same virtual
-   * host (or scope) that are in flight at the same time share the deadline of the first one.
-   * @return a handle, which may be null, that withdraws the request when it is destroyed, so a
-   * request whose stream is gone does not stay queued.
+   * @param timeout how long the request may wait, if bounded. Requests for the same virtual host
+   * (or scope) in flight together share the first one's timeout.
+   * @return a handle, which may be null, that withdraws the request when destroyed.
    */
   virtual Common::CallbackHandlePtr
   requestRouteConfigUpdate(RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,

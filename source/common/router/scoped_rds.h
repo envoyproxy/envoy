@@ -28,7 +28,7 @@
 namespace Envoy {
 namespace Router {
 
-// The requests waiting for an on-demand route discovery, by the resource they wait for.
+// The requests waiting for an on-demand route discovery.
 using RouteConfigRequestQueue = Envoy::Config::OnDemandRequestQueue<Http::RouteConfigUpdateResult>;
 
 // Scoped routing configuration utilities.
@@ -135,10 +135,8 @@ public:
 
   const ScopedRouteMap& scopedRouteMap() const { return scoped_route_map_; }
 
-  // The returned handle withdraws the request from the queue when it is destroyed, e.g. because
-  // the stream that asked for it is gone, instead of leaving it queued until the route
-  // configuration arrives, which may be never. Requests for the same scope that are in flight
-  // together share the `timeout` of the first one.
+  // Destroying the returned handle withdraws the request. Requests for the same scope in flight
+  // together share the first one's `timeout`.
   Common::CallbackHandlePtr
   onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
                     Event::Dispatcher& thread_local_dispatcher,
@@ -173,8 +171,8 @@ private:
     }
     ConfigConstSharedPtr routeConfig() { return route_provider_->configCast(); }
 
-    // Callbacks queued while another one is waiting share its `timeout`, after which they run with
-    // a timed out result. The request is withdrawn when the handle of `registration` is destroyed.
+    // Callbacks queued together share the first one's `timeout`, after which they run with a timed
+    // out result. The request is withdrawn when the handle of `registration` is destroyed.
     void addOnDemandUpdateCallback(RouteConfigRequestQueue::Callback callback,
                                    RouteConfigRequestQueue::RegistrationSharedPtr registration,
                                    std::optional<std::chrono::milliseconds> timeout);
@@ -212,7 +210,7 @@ private:
     // destructs, the handle is deleted as well.
     Common::CallbackHandlePtr rds_update_callback_handle_;
     Common::CallbackHandlePtr rds_removal_callback_handle_;
-    // The requests waiting for the scope's route configuration, under the scope's name.
+    // The requests waiting for the scope's route configuration.
     RouteConfigRequestQueue on_demand_requests_;
   };
 

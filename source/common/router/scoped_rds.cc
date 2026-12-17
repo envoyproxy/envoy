@@ -258,7 +258,6 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::transferOnDemand
     on_demand_requests_.resolveAll(Http::RouteConfigUpdateResult(true));
     return;
   }
-  // The requests keep the remainder of their timeout.
   on_demand_requests_.transferTo(successor.on_demand_requests_);
   successor.maybeInitRdsConfigProvider();
 }
@@ -693,8 +692,7 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
     Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
     std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription,
     std::optional<std::chrono::milliseconds> timeout) {
-  // The handle withdraws the request from the queue when the stream is gone. It is posted to the
-  // main thread after the request, which is queued by then.
+  // The handle withdraws the request. Its post comes after the request's, so it is queued by then.
   auto registration = std::make_shared<RouteConfigRequestQueue::Registration>();
   auto handle =
       RouteConfigRequestQueue::createHandle(factory_context_.mainThreadDispatcher(), registration);

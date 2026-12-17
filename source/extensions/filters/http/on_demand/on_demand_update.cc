@@ -190,8 +190,8 @@ OptRef<const Router::Route> OnDemandRouteUpdate::handleMissingRoute() {
         onRouteConfigUpdateCompletion(result);
       }));
   filter_iteration_state_ = Http::FilterHeadersStatus::StopIteration;
-  // The timeout is a property of the filter, not of the route: there is no route yet. Requests for
-  // the same virtual host (or scope) that are in flight together share the first one's deadline.
+  // The timeout is the filter's, not the route's: there is no route yet. Requests in flight
+  // together for the same virtual host (or scope) share the first one's deadline.
   route_config_update_handle_ = callbacks_->downstreamCallbacks()->requestRouteConfigUpdate(
       route_config_updated_callback_, config_->routeDiscoveryTimeout());
   // decodeHeaders() is completed.
@@ -274,11 +274,9 @@ void OnDemandRouteUpdate::setDecoderFilterCallbacks(Http::StreamDecoderFilterCal
   callbacks_ = &callbacks;
 }
 
-// A weak_ptr copy of the route_config_updated_callback_ is kept by the route config provider's
-// queue of on-demand requests. Same about cluster_discovery_callback kept by
-// ClusterDiscoveryManager in pending_clusters_. By resetting the pointers in onDestroy() callback
-// we ensure that this filter/filter-chain will not be resumed if the corresponding has been closed.
-// The handle of the request, which also withdraws it from the queue, is reset with them.
+// The route config provider keeps a weak_ptr to route_config_updated_callback_, and
+// ClusterDiscoveryManager one to cluster_discovery_callback in pending_clusters_. Resetting them in
+// onDestroy() ensures a closed filter chain is not resumed. The request handle is reset with them.
 void OnDemandRouteUpdate::onDestroy() {
   route_config_update_handle_.reset();
   route_config_updated_callback_.reset();
@@ -323,12 +321,11 @@ void OnDemandRouteUpdate::onRouteConfigUpdateCompletion(Http::RouteConfigUpdateR
   }
 
   finishRouteDiscovery(result);
-  // Nothing is waiting anymore.
   route_config_update_handle_.reset();
 
   if (result.timed_out_) {
-    // Same as a route that was not found: the router replies with a 404. The subscription is kept,
-    // so a late answer is still applied and serves later requests.
+    // Same as a route that was not found: the router replies with a 404. A late answer is still
+    // applied.
     callbacks_->continueDecoding();
     return;
   }
