@@ -14656,8 +14656,8 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** envoy_dynamic_module_on_lb_config_timer_fired is called on the main thread when the periodic timer
- fires. If the module does not implement this,
+    /** envoy_dynamic_module_on_lb_config_timer_fired is called on the main thread when the periodic
+ timer fires. If the module does not implement this,
  envoy_dynamic_module_callback_lb_config_timer_enable does nothing.
 
  Runs on the main thread concurrently with workers; shared config state must be synchronized.
@@ -15458,10 +15458,10 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_lb_config_timer_enable is called by the module to arm a periodic
- timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer_fired and re-arms
- until disable. In C, this is a no-op when the module does not implement
- envoy_dynamic_module_on_lb_config_timer_fired. Rust SDK modules always export this symbol. Must be
- called on the main thread. Off the main thread a debug build aborts, and other builds do
+ timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer_fired and
+ re-arms until disable. In C, this is a no-op when the module does not implement
+ envoy_dynamic_module_on_lb_config_timer_fired. Rust SDK modules always export this symbol. Must
+ be called on the main thread. Off the main thread a debug build aborts, and other builds do
  nothing. An interval of 0 re-arms at 0 and runs on every main-thread event loop iteration.
 
  Envoy stops the timer on its own only when it destroys the load balancer configuration, after
