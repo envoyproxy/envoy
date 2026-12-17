@@ -306,7 +306,7 @@ message RateLimit {
   // Requesting a route-cache clear applies only when the request continues. The filter does not
   // re-evaluate the new route on the request path, but it refreshes the route context before
   // ``apply_on_stream_done`` runs.
-  // [#comment: add extension-category envoy.rate_limit_response_consumers when there are built-in extensions]
+  // [#extension-category: envoy.rate_limit_response_consumers]
   config.core.v3.TypedExtensionConfig response_consumer = 23;
 }
 
