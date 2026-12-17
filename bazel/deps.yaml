@@ -475,10 +475,12 @@ grpc:
   project_name: "gRPC"
   project_desc: "gRPC C core library"
   project_url: "https://grpc.io"
-  release_date: "2026-07-22"
+  release_date: "2026-09-11"
   use_category:
   - dataplane_core
   - controlplane
+  implied_untracked_deps:
+  - grpc-proto
   cpe: "cpe:2.3:a:grpc:grpc:*"
   license: "Apache-2.0"
   license_url: "https://github.com/grpc/grpc/blob/v{version}/LICENSE"
