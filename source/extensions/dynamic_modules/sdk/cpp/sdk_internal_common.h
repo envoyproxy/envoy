@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <map>
@@ -33,14 +36,31 @@ static_assert(__is_layout_compatible(HeaderView, envoy_dynamic_module_type_modul
 #endif
 
 // Logs an exception caught at the ABI boundary at error level so a failure inside a module hook
-// stays visible.
+// stays visible. The exception can be a refused allocation, so the message is formatted on the
+// stack, and a message too long for it in memory from malloc, which a memory limit does not count.
+// The message is truncated only when malloc fails too.
 inline void logAbiException(const char* function_name, const char* what) {
-  std::string message(function_name);
-  message += ": caught exception at the ABI boundary: ";
-  message += what;
+  const auto format = [function_name, what](char* buffer, size_t size) {
+    return std::snprintf(buffer, size, "%s: caught exception at the ABI boundary: %s",
+                         function_name, what);
+  };
+  char stack_message[512];
+  const int length = format(stack_message, sizeof(stack_message));
+  const char* message = stack_message;
+  size_t message_length =
+      static_cast<size_t>(std::clamp<int>(length, 0, sizeof(stack_message) - 1));
+  std::unique_ptr<char, decltype(&std::free)> long_message(nullptr, &std::free);
+  if (length >= static_cast<int>(sizeof(stack_message))) {
+    long_message.reset(static_cast<char*>(std::malloc(static_cast<size_t>(length) + 1)));
+    if (long_message != nullptr) {
+      format(long_message.get(), static_cast<size_t>(length) + 1);
+      message = long_message.get();
+      message_length = static_cast<size_t>(length);
+    }
+  }
   envoy_dynamic_module_callback_log_v2(
       envoy_dynamic_module_type_log_level_Error,
-      envoy_dynamic_module_type_module_buffer{message.data(), message.size()},
+      envoy_dynamic_module_type_module_buffer{message, message_length},
       envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
 }
 

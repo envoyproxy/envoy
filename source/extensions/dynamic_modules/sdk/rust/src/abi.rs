@@ -831,6 +831,31 @@ pub enum envoy_dynamic_module_type_upstream_timing_event {
  hook of the configuration or on threads of its own, since Envoy can destroy the overload manager
  before the configuration when it shuts down.*/
 pub type envoy_dynamic_module_type_load_shed_point_envoy_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_memory_usage is the memory that a module reports through
+ envoy_dynamic_module_on_program_get_memory_usage.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_memory_usage {
+    pub reserved_bytes: u64,
+    pub refused_allocations: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_memory_usage",
+    ][::std::mem::size_of::<envoy_dynamic_module_type_memory_usage>() - 16usize];
+    [
+        "Alignment of envoy_dynamic_module_type_memory_usage",
+    ][::std::mem::align_of::<envoy_dynamic_module_type_memory_usage>() - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_memory_usage::reserved_bytes",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_memory_usage, reserved_bytes)
+        - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_memory_usage::refused_allocations",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_memory_usage, refused_allocations)
+        - 8usize];
+};
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_program_init is called by the main thread exactly when the module is
@@ -851,6 +876,58 @@ unsafe extern "C" {
  @return envoy_dynamic_module_type_abi_version_module_ptr is the ABI version the dynamic module
  was built against. Null means the error and the load fails.*/
     pub fn envoy_dynamic_module_on_program_init() -> envoy_dynamic_module_type_abi_version_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
+ module uses, which Envoy reports in the dynamic_modules.memory statistics.
+
+ Optional. Returns false when the module does not track its memory. Envoy calls it only after
+ envoy_dynamic_module_on_program_init succeeded, from any thread. Envoy calls it while it holds a
+ process-wide lock that loading and unloading any module waits on, so it must return promptly and
+ must not call back into Envoy.
+
+ @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
+ until this function returns.
+ @return true if the module wrote its memory usage to usage, false if it does not track its
+ memory.*/
+    pub fn envoy_dynamic_module_on_program_get_memory_usage(
+        usage: *mut envoy_dynamic_module_type_memory_usage,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_program_set_memory_limit is called by Envoy to set or remove the memory
+ limit that the module enforces, which the memory_limit_bytes field of DynamicModuleConfig
+ configures.
+
+ Each configuration that loads the module requests the limit that its memory_limit_bytes holds,
+ for as long as Envoy keeps that configuration, and the module enforces the strictest limit that
+ the configurations Envoy keeps request. Envoy calls this function when that limit changes: with a
+ stricter limit when it loads a configuration that requests one, before it creates any extension
+ configuration of that load, with a looser limit when it releases the configuration that
+ requested the strictest one, and with 0 when it releases the last configuration that requests a
+ limit. Envoy passes 0 only after the module accepted a limit from it. A module that also sets a
+ limit of its own on the same allocator has it overwritten when Envoy sets one and cleared when
+ Envoy removes it, so a module does not set its own limit when its configurations set
+ memory_limit_bytes.
+
+ Optional. Envoy calls it only after envoy_dynamic_module_on_program_init succeeded, from the
+ thread that loads or releases a configuration of the module, which can be any thread, while
+ other threads of the module may allocate and free memory. Envoy calls it while it holds a
+ process-wide lock that loading and unloading any module waits on, so it must return promptly and
+ must not call back into Envoy. A load whose configuration requests a stricter limit fails when
+ the module does not export this function or this function returns false.
+
+ @param limit_bytes is the memory limit in bytes, or 0 to remove the limit that Envoy set. Under a
+ limit, the module refuses any allocation that would make the bytes it counts against the limit
+ exceed it.
+ @return true if the module enforces the limit or removed it, false if it does not support memory
+ limits or rejects this one, for example because it already holds more memory than the limit. A
+ module that returns false keeps the limit it enforced before. Envoy logs a looser limit or a
+ removal that the module refuses and keeps treating the previous limit as applied, also for the
+ next load of a module that stays loaded after Envoy released its last configuration.*/
+    pub fn envoy_dynamic_module_on_program_set_memory_limit(limit_bytes: u64) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {

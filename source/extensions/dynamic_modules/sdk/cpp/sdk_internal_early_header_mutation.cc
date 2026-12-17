@@ -276,14 +276,15 @@ envoy_dynamic_module_on_early_header_mutation_config_new(
 void envoy_dynamic_module_on_early_header_mutation_config_destroy(
     envoy_dynamic_module_type_early_header_mutation_config_module_ptr config_module_ptr) {
   failClosedVoid("envoy_dynamic_module_on_early_header_mutation_config_destroy", [&]() {
-    auto* wrapper = unwrapPointer<EarlyHeaderMutationWrapper>(config_module_ptr);
+    // Owned before the module runs, so that the wrapper is freed even if onDestroy throws.
+    std::unique_ptr<EarlyHeaderMutationWrapper> wrapper(
+        unwrapPointer<EarlyHeaderMutationWrapper>(config_module_ptr));
     if (wrapper == nullptr) {
       return;
     }
     if (wrapper->mutation_) {
       wrapper->mutation_->onDestroy();
     }
-    delete wrapper;
   });
 }
 

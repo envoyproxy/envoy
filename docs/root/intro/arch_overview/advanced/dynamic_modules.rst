@@ -187,6 +187,8 @@ Getting started
 We have a dedicated repository for the dynamic module examples to help you get started.
 The repository is available at `envoyproxy/dynamic-modules-examples <https://github.com/envoyproxy/dynamic-modules-examples>`_
 
+.. _arch_overview_dynamic_modules_stats:
+
 Statistics
 ---------------------------
 
@@ -207,12 +209,95 @@ load-balancing policy, ``tracer_name`` for the tracer or ``cluster_name`` for th
   module_load_error, Counter, "Total dynamic modules that could not be loaded (missing or invalid module source, ``dlopen`` failure, by-name lookup miss, or a required ABI symbol could not be resolved)."
   config_init_error, Counter, "Total configurations that failed to initialize after the module loaded successfully (the module rejected or failed to parse the supplied configuration)."
   remote_fetch_error, Counter, "Total failures fetching or loading a remote module source, including rejected cache misses when ``nack_on_cache_miss`` is set. Only the HTTP filter supports remote module sources."
-  per_route_config_error, Counter, "Total per-route configurations that failed to load or initialize. Only emitted by the HTTP filter."
+  per_route_config_error, Counter, "Total per-route configurations that failed to load or initialize, except for a memory limit that the module does not accept, which ``memory_limit_error`` counts. Only emitted by the HTTP filter."
+  memory_limit_error, Counter, "Total loads that failed because the module does not support the memory limit that the :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` of their configuration requests, or rejected it. Extensions without a factory context, such as config validators, resource monitors, TLS handshakers and data inputs, do not count it."
 
 In addition to the counters above, a module can define its own custom metrics when its extension
 type receives a factory context. These are emitted under the configurable :ref:`metrics_namespace
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.metrics_namespace>`
 (``dynamicmodulescustom`` by default), separately from the ``dynamic_modules.`` namespace above.
+
+A module that reports its memory through the optional
+``envoy_dynamic_module_on_program_get_memory_usage`` event hook also emits the following statistics
+in the ``dynamic_modules.memory.`` namespace, whichever extension loads the module, including one
+created without a factory context, such as a resource monitor. They start with the first module load
+attempt of the server. From then on, Envoy polls every loaded module on a timer of its own at the
+:ref:`stats_flush_interval
+<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_flush_interval>` of the bootstrap
+configuration, 5 seconds by default, also when stats are flushed on admin requests.
+
+Each statistic is tagged with ``module_name``, which the first load of a module sets to its
+configured :ref:`name <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>`,
+or else to its file name without the ``lib`` prefix and its extension, and sums the loaded
+modules whose names give the same tag. Setting ``name`` keeps the series stable when the module
+file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
+file is named after it. A module built with the Rust SDK reports these statistics once it passes a
+``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``. A
+``TrackingAllocator`` reports after its first allocation.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. This includes the memory that its allocator holds in reserve, such as the idle credit of each thread in the Rust SDK's ``TrackingAllocator``, up to two batches of 64 KiB per active thread without a limit. It returns to 0 when no loaded object holds the module, even if the module stays resident."
+  refused_allocations, Counter, "Total allocations that the module refused under its memory limit since the process first loaded it."
+  limit_bytes, Gauge, "The memory limit that Envoy applied to the module from :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when Envoy applied none. A limit that the module sets by itself is not reflected. Modules whose names give the same tag report the sum of their limits, or 0 when any of them has none. It is reported for a module that reports its memory or that Envoy applied a limit to."
+
+The :ref:`memory_limit_bytes
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` field
+requests a memory limit that the allocator of the module enforces. Each configuration that loads a
+module requests its own limit for as long as Envoy keeps it, and the module enforces the strictest
+limit that these configurations request, which Envoy passes through the optional
+``envoy_dynamic_module_on_program_set_memory_limit`` event hook whenever it changes. A configuration
+that requests a stricter limit applies it before its extension uses the module, so a valid update
+that lowers the limit takes effect while the old configuration drains. A configuration that Envoy
+rejects or removes takes its request with it, so the limit returns to the strictest remaining
+request, and Envoy removes the limit when no configuration requests one. Envoy passes the removal
+only after it set a limit. A module that also sets a limit of its own on the same allocator has it
+overwritten when Envoy sets one and cleared when Envoy removes it, so a module does not set its own
+limit when its configurations set ``memory_limit_bytes``.
+
+A load whose configuration requests a stricter limit fails, and ``memory_limit_error`` above counts
+it, when the module does not implement the hook or rejects the limit, for example because it already
+holds more memory. A synchronous load, including from a cached remote module, then rejects the
+configuration. A module fetched asynchronously instead leaves its extension uninstalled like a failed
+fetch, which counts only ``memory_limit_error`` and not ``remote_fetch_error``. A configuration
+applies a stricter limit when Envoy creates it, so a configuration that is still warming, or that
+Envoy rejects later for another reason, enforces its limit on live traffic until Envoy destroys it.
+A module built with the Rust SDK enforces the limit once it passes its ``TrackingAllocator``
+to ``memory::report_memory_usage``. The idle credit of its threads counts against the limit, so set
+the limit with headroom above the memory that the module uses. A refused allocation aborts the
+process unless the module allocates with a fallible API such as ``Vec::try_reserve``, so shed load
+before the module reaches its limit.
+
+A module built with the C++ SDK reports these statistics and enforces the limit when it links
+``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
+``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
+that does not link it implements neither. The module must reach that ``operator new`` even when
+Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic-functions``. A module
+that reaches another ``operator new`` reports no memory and rejects every limit, since nothing would
+enforce it, and logs an error saying so when it loads. The library also needs the module to link the C++ standard library statically and not to
+be :ref:`loaded globally
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`, works only on
+Linux, and keeps the module loaded as if :ref:`do_not_close
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` were set, since
+exiting threads run its code.
+
+The library counts the usable size of every allocation made through ``operator new``, and
+``reserved_bytes`` also counts the credit that the threads of the module hold in reserve, at most two
+batches of up to 64 KiB per thread slot, including the slots of exited threads until a limit is
+next set, since the limit is checked against that sum. It does not count
+memory that C libraries allocate with ``malloc``, memory that the module maps with ``mmap``, or
+memory that Envoy holds for the module. It accepts a limit at or above the current one and the
+removal of the limit. While a stricter limit takes effect, an allocation made under the previous one
+can hold the reserved bytes above it for a moment, which can refuse an allocation that fits.
+
+A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
+event hook that does not catch the exception fails as it does on any other exception, and the SDK
+logs it. A request headers hook that fails stops iteration without a reply, so the stream waits for
+a timeout. A refused allocation in a destructor, in a ``noexcept`` function or on a thread that the
+module owns terminates the process, so such code allocates with the ``std::nothrow`` forms. The
+library logs the first refusal under each limit.
 
 Logging
 ---------------------------

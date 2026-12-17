@@ -1,0 +1,510 @@
+#include <dlfcn.h>
+#include <malloc.h>
+#include <pthread.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <utility>
+
+#include "source/extensions/dynamic_modules/abi/abi.h"
+
+#ifdef ENVOY_DYNAMIC_MODULES_MEMORY_TRACKING_TEST_HOOKS
+#include "source/extensions/dynamic_modules/sdk/cpp/memory_tracking_test_hooks.h"
+#define MEMORY_TRACKING_TEST_HOOK(point) memoryTrackingTestHook(MemoryTrackingTestHookPoint::point)
+#else
+#define MEMORY_TRACKING_TEST_HOOK(point)
+#endif
+
+// Replaces the global operator new and delete of a module to count the heap memory that the module
+// allocates, report it to Envoy, and enforce the memory limit that Envoy sets. A module that links
+// this library exports envoy_dynamic_module_on_program_get_memory_usage and
+// envoy_dynamic_module_on_program_set_memory_limit. A module that does not link it exports neither,
+// so Envoy reports no memory for it and fails every load whose configuration requests a limit.
+//
+// The module must reach this operator new, and Envoy may export its own. The library therefore
+// links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new elsewhere
+// reports no memory and rejects every limit, since nothing would enforce it. The module must also
+// link the C++ standard library statically and must not be loaded globally, so that exactly its own
+// allocations go through this operator new. The library works only on Linux, and it keeps the
+// module loaded as if do_not_close were set, since exiting threads run its code.
+//
+// Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
+// slot that only it writes, with a plain load and store, so counting costs no atomic
+// read-modify-write in the common case. A batch is 1/8192 of the limit, between 1 KiB and 64 KiB. A
+// slot holds at most two batches of credit, which keeps the credit idle in the slots small when
+// memory is freed by another thread than the one that allocated it. Credit is only reserved within
+// the limit, so the bytes allocated never exceed it, but the credit that other threads hold can
+// make an allocation be refused before the limit, by up to two batches per slot. A thread that
+// exits hands its slot over to the next thread, and a thread that finds every slot taken counts
+// every allocation in the pool.
+//
+// The get hook reports as reserved_bytes the usable size of the live allocations made through
+// operator new plus the idle credit of the slots, which is the number that the limit is checked
+// against, and as refused_allocations the allocations that a limit refused since the module was
+// loaded. It returns false until the module first allocates through this operator new. Envoy calls
+// it only after program init succeeded, from any thread, while it holds the process-wide lock that
+// the set hook also runs under. It answers with three atomic loads, without blocking, allocating or
+// calling back into Envoy.
+//
+// The module enforces the strictest limit that the configurations Envoy keeps request. Envoy calls
+// the set hook only after program init succeeded, when that limit changes. It passes a stricter
+// limit when it loads a configuration that requests one, before it creates any extension
+// configuration of that load, a looser limit when it releases the configuration that requested the
+// strictest one, and 0 when it releases the last configuration that requests a limit. It calls the
+// hook from the thread that loads or releases a configuration, which can be any thread, while the
+// threads of the module allocate, and while it holds a process-wide lock that loading and unloading
+// any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
+// is always accepted, and 0 removes the limit and returns true. A stricter limit is rejected when
+// the module reserves more than it once the idle credit of the calling thread and of exited threads
+// returns to the pool, and the module then keeps its previous limit and Envoy fails the load. While
+// a stricter limit lands, a reservation made under the previous limit can hold the reserved bytes
+// above it for a moment, which can refuse an allocation that fits.
+//
+// A refused allocation runs the new handler as the default operator new does, and then throws
+// std::bad_alloc, or returns nullptr from a `std::nothrow` form. An event hook that lets the
+// exception escape fails as it does on any other exception. The SDK logs the exception at error
+// level and returns the result of the hook on failure, so a request headers hook stops iteration
+// without a reply and the stream waits for a timeout. A refused allocation in a destructor, in a
+// `noexcept` function or on a thread that the module owns terminates the process, so such code
+// allocates with the `std::nothrow` forms. The first refusal under each accepted limit is logged.
+//
+// The usable size of every allocation is counted, since a delete is not always given the size.
+// Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy
+// holds for the module are not counted.
+
+namespace Envoy {
+namespace DynamicModules {
+namespace {
+
+// The largest memory limit, which keeps the arithmetic of the counters within int64_t.
+constexpr int64_t MaxLimitBytes = int64_t{1} << 62;
+
+// The number of threads that count their allocations in a slot of their own.
+constexpr size_t ThreadSlots = 256;
+constexpr size_t UnassignedSlot = SIZE_MAX;
+constexpr size_t NoSlot = SIZE_MAX - 1;
+
+// The largest credit that a slot reserves from the pool at once.
+constexpr int64_t CreditBatch = 64 << 10;
+
+// A counter on a cache line of its own, so that threads counting in different slots never contend.
+struct alignas(128) Counter {
+  std::atomic<int64_t> value{0};
+};
+
+// The bytes allocated plus the credit held by the slots, which reservations keep within the limit.
+constinit Counter reserved;
+// Written only under limit_update_mutex.
+constinit std::atomic<int64_t> limit{MaxLimitBytes};
+constinit std::atomic<int64_t> batch{CreditBatch};
+// The credit of each slot, reserved but not yet allocated.
+constinit Counter credits[ThreadSlots];
+constinit std::atomic<bool> slot_in_use[ThreadSlots];
+constinit std::atomic<bool> limit_reached{false};
+// Set by the first reservation, so that the module reports no memory before it counted any.
+constinit std::atomic<bool> counted_allocation{false};
+// On a cache line of its own, so that a flood of refusals does not slow down counting.
+constinit Counter refused_allocations;
+// Serializes the changes of the limit, which a refusal waits for. It is on a cache line of its own,
+// so that the refusals that take it do not slow down counting.
+struct alignas(128) LimitUpdateMutex {
+  std::mutex value;
+};
+constinit LimitUpdateMutex limit_update_mutex;
+
+// Has no destructor, so that reading it needs no initialization.
+constinit thread_local size_t thread_slot = UnassignedSlot;
+
+// The key whose destructor hands the slot of an exiting thread over to the next thread. A
+// thread-local destructor would take the lock of the dynamic loader when it is registered, which a
+// thread that loads a module holds while the module waits for another thread. Threads that exit
+// after the module is closed still run the destructor, so the module is linked with -z nodelete.
+pthread_key_t slot_releaser_key;
+bool slot_releaser_key_created = false;
+constinit pthread_once_t slot_releaser_key_once = PTHREAD_ONCE_INIT;
+
+// The slot keeps its credit, which the next owner keeps using, so the total stays exact.
+void releaseThreadSlot(void* slot_plus_one) {
+  thread_slot = NoSlot;
+  slot_in_use[reinterpret_cast<uintptr_t>(slot_plus_one) - 1].store(false,
+                                                                    std::memory_order_release);
+}
+
+[[gnu::cold, gnu::noinline]] size_t acquireThreadSlot() {
+  // A thread that finds every slot taken does not look again.
+  thread_slot = NoSlot;
+  pthread_once(&slot_releaser_key_once, [] {
+    slot_releaser_key_created = pthread_key_create(&slot_releaser_key, releaseThreadSlot) == 0;
+  });
+  if (!slot_releaser_key_created) {
+    return NoSlot;
+  }
+  for (size_t slot = 0; slot < ThreadSlots; ++slot) {
+    bool in_use = false;
+    if (!slot_in_use[slot].load(std::memory_order_relaxed) &&
+        slot_in_use[slot].compare_exchange_strong(in_use, true, std::memory_order_acquire,
+                                                  std::memory_order_relaxed)) {
+      if (pthread_setspecific(slot_releaser_key, reinterpret_cast<void*>(slot + 1)) != 0) {
+        slot_in_use[slot].store(false, std::memory_order_release);
+        return NoSlot;
+      }
+      thread_slot = slot;
+      return slot;
+    }
+  }
+  return NoSlot;
+}
+
+// Returns the slot owned by the calling thread, or NoSlot.
+inline size_t threadSlot() {
+  const size_t slot = thread_slot;
+  return slot != UnassignedSlot ? slot : acquireThreadSlot();
+}
+
+// The credit that a slot reserves at once under the given limit, a small fraction of the limit so
+// that the credit idle in the slots matters little.
+int64_t creditBatch(int64_t limit_bytes) {
+  return std::clamp<int64_t>(limit_bytes / 8192, 1 << 10, CreditBatch);
+}
+
+// Writes the bytes that the limit is checked against and the refused allocations to usage, or
+// returns false if no allocation was counted yet.
+bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage);
+
+// Whether the module reaches the operator new of this library. Written once while the module loads,
+// before Envoy calls any hook.
+bool operator_new_is_own = false;
+
+[[gnu::constructor]] void findOperatorNew() {
+  Dl_info own;
+  Dl_info used;
+  operator_new_is_own =
+      dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) != 0 &&
+      dladdr(reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new)), &used) !=
+          0 &&
+      own.dli_fbase == used.dli_fbase;
+  if (!operator_new_is_own) {
+    static constexpr char Message[] =
+        "dynamic module memory tracking is off: the module reaches an operator new outside the "
+        "memory tracking library, so it reports no memory usage and rejects every memory limit. "
+        "Link the module with -Wl,-Bsymbolic-functions.";
+    envoy_dynamic_module_callback_log_v2(
+        envoy_dynamic_module_type_log_level_Error,
+        envoy_dynamic_module_type_module_buffer{Message, sizeof(Message) - 1},
+        envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
+  }
+}
+
+bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage) {
+  if (!operator_new_is_own || !counted_allocation.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  usage.reserved_bytes =
+      static_cast<uint64_t>(std::max<int64_t>(reserved.value.load(std::memory_order_relaxed), 0));
+  usage.refused_allocations =
+      static_cast<uint64_t>(refused_allocations.value.load(std::memory_order_relaxed));
+  return true;
+}
+
+// Returns the credit of the calling thread and of the free slots to the pool, so that it does not
+// count against a new limit.
+void reclaimIdleCredit() {
+  const size_t own_slot = thread_slot;
+  for (size_t slot = 0; slot < ThreadSlots; ++slot) {
+    const bool owned = slot == own_slot;
+    bool in_use = false;
+    // A free slot is held while its credit is taken, so that no thread acquires it meanwhile.
+    if (owned || (!slot_in_use[slot].load(std::memory_order_relaxed) &&
+                  slot_in_use[slot].compare_exchange_strong(in_use, true, std::memory_order_acquire,
+                                                            std::memory_order_relaxed))) {
+      reserved.value.fetch_sub(credits[slot].value.exchange(0, std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+      if (!owned) {
+        slot_in_use[slot].store(false, std::memory_order_release);
+      }
+    }
+  }
+}
+
+// Applies an accepted limit. Called under limit_update_mutex.
+void acceptLimit(int64_t new_limit) {
+  batch.store(creditBatch(new_limit), std::memory_order_relaxed);
+  // The first refusal under the new limit is logged.
+  limit_reached.store(false, std::memory_order_relaxed);
+}
+
+// Sets the limit, or removes it when limit_bytes is 0.
+bool setLimit(uint64_t limit_bytes) {
+  if (limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
+    return false;
+  }
+  const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);
+  std::lock_guard<std::mutex> lock(limit_update_mutex.value);
+  if (!operator_new_is_own) {
+    return false;
+  }
+  reclaimIdleCredit();
+  // The reserved bytes stay within the current limit, apart from reservations that are given back,
+  // so a limit at least as high needs no check.
+  if (new_limit >= limit.load(std::memory_order_relaxed)) {
+    limit.store(new_limit, std::memory_order_seq_cst);
+    acceptLimit(new_limit);
+    return true;
+  }
+  // The limit is stored before the reserved bytes are checked, so that a reservation made meanwhile
+  // either sees the new limit or is seen by the check.
+  const int64_t previous_limit = limit.exchange(new_limit, std::memory_order_seq_cst);
+  MEMORY_TRACKING_TEST_HOOK(LimitStored);
+  if (reserved.value.load(std::memory_order_seq_cst) > new_limit) {
+    limit.store(previous_limit, std::memory_order_seq_cst);
+    return false;
+  }
+  acceptLimit(new_limit);
+  return true;
+}
+
+// Counts an allocation of the given bytes that the given limit refused and logs the first one under
+// that limit, without allocating.
+[[gnu::cold, gnu::noinline]] void recordRefusal(size_t bytes, int64_t limit_bytes) {
+  // Without a limit, only an allocation larger than any limit is refused.
+  if (limit_bytes == MaxLimitBytes) {
+    return;
+  }
+  refused_allocations.value.fetch_add(1, std::memory_order_relaxed);
+  if (limit_reached.load(std::memory_order_relaxed) ||
+      limit_reached.exchange(true, std::memory_order_relaxed)) {
+    return;
+  }
+  char message[160];
+  const int length = std::snprintf(message, sizeof(message),
+                                   "dynamic module reached its memory limit of %" PRId64
+                                   " bytes and refused to allocate %zu bytes",
+                                   limit_bytes, bytes);
+  envoy_dynamic_module_callback_log_v2(
+      envoy_dynamic_module_type_log_level_Error,
+      envoy_dynamic_module_type_module_buffer{
+          message, static_cast<size_t>(std::clamp<int>(length, 0, sizeof(message) - 1))},
+      envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
+}
+
+// Reserves the needed bytes and up to extra more within the limit and returns the bytes reserved,
+// or returns nullopt and sets refusing_limit to the limit that refused them.
+std::optional<int64_t> tryReserve(int64_t needed, int64_t extra, int64_t& refusing_limit) {
+  int64_t current = reserved.value.load(std::memory_order_relaxed);
+  while (true) {
+    const int64_t limit_bytes = limit.load(std::memory_order_relaxed);
+    const int64_t room = limit_bytes - current;
+    if (room < needed) {
+      refusing_limit = limit_bytes;
+      return std::nullopt;
+    }
+    const int64_t take = std::min(needed + extra, room);
+    MEMORY_TRACKING_TEST_HOOK(BeforeReservation);
+    if (!reserved.value.compare_exchange_weak(current, current + take, std::memory_order_seq_cst,
+                                              std::memory_order_relaxed)) {
+      continue;
+    }
+    MEMORY_TRACKING_TEST_HOOK(AfterReservation);
+    // A limit lowered while the reservation was made applies to it as well.
+    if (current + take > limit.load(std::memory_order_seq_cst)) {
+      current = reserved.value.fetch_sub(take, std::memory_order_relaxed) - take;
+      continue;
+    }
+    return take;
+  }
+}
+
+// Reserves the needed bytes and up to extra more within the limit and returns the bytes reserved,
+// or returns nullopt and sets refusing_limit to the accepted limit that refused them.
+[[gnu::cold, gnu::noinline]] std::optional<int64_t> reserve(int64_t needed, int64_t extra,
+                                                            int64_t& refusing_limit) {
+  std::optional<int64_t> take = tryReserve(needed, extra, refusing_limit);
+  if (!take.has_value()) {
+    MEMORY_TRACKING_TEST_HOOK(BeforeLockedRetry);
+    // A limit being set is stored before it is checked and can still be rejected, so a refusal is
+    // only final once no limit is being set.
+    std::lock_guard<std::mutex> lock(limit_update_mutex.value);
+    take = tryReserve(needed, extra, refusing_limit);
+  }
+  if (take.has_value() && !counted_allocation.load(std::memory_order_relaxed)) {
+    counted_allocation.store(true, std::memory_order_relaxed);
+  }
+  return take;
+}
+
+inline bool charge(size_t slot, int64_t bytes, int64_t& refusing_limit) {
+  if (slot >= ThreadSlots) {
+    return reserve(bytes, 0, refusing_limit).has_value();
+  }
+  // Only the owning thread writes its credit, so the load and the store cannot lose an update.
+  std::atomic<int64_t>& credit = credits[slot].value;
+  const int64_t available = credit.load(std::memory_order_relaxed);
+  if (available >= bytes) {
+    credit.store(available - bytes, std::memory_order_relaxed);
+    return true;
+  }
+  const std::optional<int64_t> reserved_bytes =
+      reserve(bytes - available, batch.load(std::memory_order_relaxed), refusing_limit);
+  if (!reserved_bytes.has_value()) {
+    return false;
+  }
+  credit.store(available + *reserved_bytes - bytes, std::memory_order_relaxed);
+  return true;
+}
+
+inline void uncharge(size_t slot, int64_t bytes) {
+  if (slot >= ThreadSlots) {
+    reserved.value.fetch_sub(bytes, std::memory_order_relaxed);
+    return;
+  }
+  std::atomic<int64_t>& credit = credits[slot].value;
+  const int64_t available = credit.load(std::memory_order_relaxed) + bytes;
+  const int64_t batch_bytes = batch.load(std::memory_order_relaxed);
+  if (available > 2 * batch_bytes) {
+    // Return the credit beyond one batch to the pool, so that idle slots hold little of it.
+    credit.store(batch_bytes, std::memory_order_relaxed);
+    reserved.value.fetch_sub(available - batch_bytes, std::memory_order_relaxed);
+  } else {
+    credit.store(available, std::memory_order_relaxed);
+  }
+}
+
+// Allocates the given bytes if they fit within the limit, or returns nullptr.
+inline void* allocate(size_t size, size_t alignment) {
+  if (size > static_cast<size_t>(MaxLimitBytes)) {
+    return nullptr;
+  }
+  const size_t slot = threadSlot();
+  int64_t refusing_limit = 0;
+  if (!charge(slot, static_cast<int64_t>(size), refusing_limit)) {
+    recordRefusal(size, refusing_limit);
+    return nullptr;
+  }
+  const size_t allocation_size = std::max<size_t>(size, 1);
+  void* memory = nullptr;
+  if (alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+    if (posix_memalign(&memory, alignment, allocation_size) != 0) {
+      memory = nullptr;
+    }
+  } else {
+    memory = std::malloc(allocation_size);
+  }
+  if (memory == nullptr) {
+    uncharge(slot, static_cast<int64_t>(size));
+    return nullptr;
+  }
+  // The allocator rounds the size up, and the rounded size is what the module holds.
+  const auto rounding = static_cast<int64_t>(malloc_usable_size(memory) - size);
+  if (rounding > 0 && !charge(slot, rounding, refusing_limit)) {
+    std::free(memory);
+    uncharge(slot, static_cast<int64_t>(size));
+    recordRefusal(size, refusing_limit);
+    return nullptr;
+  }
+  return memory;
+}
+
+inline void deallocate(void* memory) {
+  if (memory == nullptr) {
+    return;
+  }
+  const auto usable_size = static_cast<int64_t>(malloc_usable_size(memory));
+  std::free(memory);
+  uncharge(threadSlot(), usable_size);
+}
+
+// Runs the new handler until the allocation succeeds, as the default operator new does.
+[[gnu::cold, gnu::noinline]] void* allocateWithNewHandler(size_t size, size_t alignment) {
+  while (true) {
+    const std::new_handler handler = std::get_new_handler();
+    if (handler == nullptr) {
+      throw std::bad_alloc();
+    }
+    handler();
+    if (void* memory = allocate(size, alignment); memory != nullptr) {
+      return memory;
+    }
+  }
+}
+
+inline void* allocateOrThrow(size_t size, size_t alignment) {
+  void* memory = allocate(size, alignment);
+  return memory != nullptr ? memory : allocateWithNewHandler(size, alignment);
+}
+
+void* allocateOrNull(size_t size, size_t alignment) noexcept {
+  void* memory = allocate(size, alignment);
+  // Without a new handler a refusal is final, so it returns null without throwing.
+  if (memory != nullptr || std::get_new_handler() == nullptr) {
+    return memory;
+  }
+  try {
+    return allocateWithNewHandler(size, alignment);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+} // namespace
+} // namespace DynamicModules
+} // namespace Envoy
+
+using Envoy::DynamicModules::allocateOrNull;
+using Envoy::DynamicModules::allocateOrThrow;
+using Envoy::DynamicModules::deallocate;
+
+void* operator new(size_t size) { return allocateOrThrow(size, 0); }
+void* operator new[](size_t size) { return allocateOrThrow(size, 0); }
+void* operator new(size_t size, const std::nothrow_t&) noexcept { return allocateOrNull(size, 0); }
+void* operator new[](size_t size, const std::nothrow_t&) noexcept {
+  return allocateOrNull(size, 0);
+}
+void* operator new(size_t size, std::align_val_t alignment) {
+  return allocateOrThrow(size, static_cast<size_t>(alignment));
+}
+void* operator new[](size_t size, std::align_val_t alignment) {
+  return allocateOrThrow(size, static_cast<size_t>(alignment));
+}
+void* operator new(size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+  return allocateOrNull(size, static_cast<size_t>(alignment));
+}
+void* operator new[](size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+  return allocateOrNull(size, static_cast<size_t>(alignment));
+}
+
+void operator delete(void* memory) noexcept { deallocate(memory); }
+void operator delete[](void* memory) noexcept { deallocate(memory); }
+void operator delete(void* memory, const std::nothrow_t&) noexcept { deallocate(memory); }
+void operator delete[](void* memory, const std::nothrow_t&) noexcept { deallocate(memory); }
+void operator delete(void* memory, size_t) noexcept { deallocate(memory); }
+void operator delete[](void* memory, size_t) noexcept { deallocate(memory); }
+void operator delete(void* memory, std::align_val_t) noexcept { deallocate(memory); }
+void operator delete[](void* memory, std::align_val_t) noexcept { deallocate(memory); }
+void operator delete(void* memory, std::align_val_t, const std::nothrow_t&) noexcept {
+  deallocate(memory);
+}
+void operator delete[](void* memory, std::align_val_t, const std::nothrow_t&) noexcept {
+  deallocate(memory);
+}
+void operator delete(void* memory, size_t, std::align_val_t) noexcept { deallocate(memory); }
+void operator delete[](void* memory, size_t, std::align_val_t) noexcept { deallocate(memory); }
+
+extern "C" {
+
+bool envoy_dynamic_module_on_program_get_memory_usage(
+    envoy_dynamic_module_type_memory_usage* usage) {
+  return Envoy::DynamicModules::readMemoryUsage(*usage);
+}
+
+bool envoy_dynamic_module_on_program_set_memory_limit(uint64_t limit_bytes) {
+  return Envoy::DynamicModules::setLimit(limit_bytes);
+}
+}

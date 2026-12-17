@@ -65,7 +65,12 @@ envoy_extension_cc_dyn_module_test(
     data = [
         "//test/extensions/dynamic_modules/test_data/rust:memory_tracking_integration_test",
         "//test/extensions/dynamic_modules/test_data/rust:resource_monitor_test",
-    ],
+    ] + select({
+        "//bazel:asan_build": [],
+        "//conditions:default": [
+            "//test/extensions/dynamic_modules/test_data/cpp:memory_tracking_integration_test_on_linux",
+        ],
+    }),
     extension_names = [
         "envoy.filters.http.dynamic_modules",
         "envoy.resource_monitors.dynamic_modules",
@@ -85,5 +90,6 @@ envoy_extension_cc_dyn_module_test(
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/overload/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
     ],
 )
