@@ -155,6 +155,8 @@ struct LlmRoute {
   std::string host_and_port;
   LlmBindingConstSharedPtr binding;
   std::string api_key;
+  // Unique Model.name from ModelRouter config (canonical target identity for quota decisions).
+  std::string target_name;
 };
 
 // An ordered list of candidate routes stored at `FilterStateKeys::ResolvedRoutes`.

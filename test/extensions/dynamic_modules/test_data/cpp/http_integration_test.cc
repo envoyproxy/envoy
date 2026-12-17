@@ -192,6 +192,189 @@ public:
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowOnNewConfigFactory, "throw_on_filter_new");
 
+struct ThrowInHookMetrics {
+  MetricID after_throw = 0;
+  MetricID destroyed = 0;
+};
+
+// Throws from the hook that the configuration names, so the tests can check how the SDK ends the
+// stream. Each hook that runs after the throw increments throw_in_hook_after_throw_total, and each
+// onDestroy increments throw_in_hook_destroyed_total, which the tests read once the stream is gone.
+// A few configurations set up the hook that throws first:
+// - scheduled and http_callout_done stop the request headers and throw from the event.
+// - request_headers_after_local_reply sends a 403 from the request headers hook and then throws.
+// - local_reply sends a 403 from the request headers hook, whose local reply hook throws.
+// - http_stream_reset_in_local_reply starts a callout stream that the local reply hook of the
+//   route's direct response resets, and the stream's reset hook throws.
+// - http_stream_reset_in_own_local_reply does the same from the local reply hook of the 403 that
+//   the request headers hook sends, and http_stream_reset_in_own_local_reply_and_reset also asks
+//   for a reset from that hook.
+// - http_stream_reset_in_request_headers starts a callout stream and resets it from the request
+//   headers hook, and the stream's reset hook throws.
+// - http_stream_headers starts a callout stream, stops the request headers and throws when the
+//   callout's response headers arrive.
+// - downstream_watermark throws from the high watermark hook.
+// - http_stream_reset_in_watermark starts a callout stream that the high watermark hook resets,
+//   and the stream's reset hook throws.
+class ThrowInHookFilter : public HttpFilter,
+                          public HttpCalloutCallback,
+                          public HttpStreamCallback,
+                          public DownstreamWatermarkCallbacks {
+public:
+  ThrowInHookFilter(HttpFilterHandle& handle, std::string hook, ThrowInHookMetrics metrics)
+      : handle_(handle), hook_(std::move(hook)), metrics_(metrics) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override {
+    reached("request_headers");
+    if (hook_ == "scheduled") {
+      handle_.getScheduler()->schedule([this]() { reached("scheduled"); });
+      return HeadersStatus::Stop;
+    }
+    if (hook_ == "http_callout_done") {
+      const HeaderView headers[] = {
+          {":method", "GET"}, {":path", "/callout"}, {":authority", "callout"}};
+      handle_.httpCallout("cluster_0", headers, "", 5000, *this);
+      return HeadersStatus::Stop;
+    }
+    if (hook_.starts_with("http_stream_")) {
+      const HeaderView headers[] = {
+          {":method", "POST"}, {":path", "/stream"}, {":authority", "callout"}};
+      stream_id_ = handle_
+                       .startHttpStream(hook_ == "http_stream_reset_in_watermark" ? "cluster_1"
+                                                                                  : "cluster_0",
+                                        headers, "", hook_ == "http_stream_headers", 5000, *this)
+                       .second;
+    }
+    if (hook_ == "http_stream_reset_in_request_headers") {
+      resetCalloutStream();
+    }
+    if (hook_ == "http_stream_headers") {
+      return HeadersStatus::Stop;
+    }
+    if (hook_ == "downstream_watermark" || hook_ == "http_stream_reset_in_watermark") {
+      handle_.setDownstreamWatermarkCallbacks(*this);
+    }
+    if (hook_ == "request_headers_after_local_reply" || hook_ == "local_reply" ||
+        hook_.starts_with("http_stream_reset_in_own_local_reply")) {
+      handle_.sendLocalResponse(403, {}, "denied", "throw_in_hook_denied");
+      reached("request_headers_after_local_reply");
+    }
+    return HeadersStatus::Continue;
+  }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override {
+    reached("request_body");
+    return BodyStatus::Continue;
+  }
+  TrailersStatus onRequestTrailers(HeaderMap&) override {
+    reached("request_trailers");
+    return TrailersStatus::Continue;
+  }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override {
+    reached("response_headers");
+    return HeadersStatus::Continue;
+  }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override {
+    reached("response_body");
+    return BodyStatus::Continue;
+  }
+  TrailersStatus onResponseTrailers(HeaderMap&) override {
+    reached("response_trailers");
+    return TrailersStatus::Continue;
+  }
+  LocalReplyStatus onLocalReply(uint32_t, std::string_view, bool) override {
+    reached("local_reply");
+    if (hook_ == "http_stream_reset_in_local_reply" ||
+        hook_.starts_with("http_stream_reset_in_own_local_reply")) {
+      resetCalloutStream();
+    }
+    if (hook_ == "http_stream_reset_in_own_local_reply_and_reset") {
+      return LocalReplyStatus::ContinueAndResetStream;
+    }
+    return LocalReplyStatus::Continue;
+  }
+  void onAboveWriteBufferHighWatermark() override {
+    reached("downstream_watermark");
+    if (hook_ == "http_stream_reset_in_watermark") {
+      resetCalloutStream();
+    }
+  }
+  void onBelowWriteBufferLowWatermark() override {}
+  void onHttpCalloutDone(HttpCalloutResult, std::span<const HeaderView>,
+                         std::span<const BufferView>) override {
+    reached("http_callout_done");
+  }
+  void onHttpStreamHeaders(uint64_t, std::span<const HeaderView>, bool) override {
+    reached("http_stream_headers");
+  }
+  void onHttpStreamData(uint64_t, std::span<const BufferView>, bool) override {
+    reached("http_stream_data");
+  }
+  void onHttpStreamTrailers(uint64_t, std::span<const HeaderView>) override {
+    reached("http_stream_trailers");
+  }
+  void onHttpStreamComplete(uint64_t) override { reached("http_stream_complete"); }
+  void onHttpStreamReset(uint64_t, HttpStreamResetReason) override {
+    stream_id_ = 0;
+    // The hooks that reset the stream name where they do it, and the reset hook throws for both.
+    reached(hook_.starts_with("http_stream_reset_in_") ? hook_ : "http_stream_reset");
+  }
+  void onStreamComplete() override { reached("stream_complete"); }
+  void onDestroy() override { handle_.incrementCounterValue(metrics_.destroyed, 1); }
+
+private:
+  void resetCalloutStream() {
+    if (stream_id_ != 0) {
+      handle_.resetHttpStream(stream_id_);
+    }
+  }
+
+  void reached(std::string_view hook) {
+    if (threw_) {
+      handle_.incrementCounterValue(metrics_.after_throw, 1);
+    }
+    if (hook == hook_) {
+      threw_ = true;
+      throw std::runtime_error("throw_in_hook: thrown on purpose");
+    }
+  }
+
+  HttpFilterHandle& handle_;
+  const std::string hook_;
+  const ThrowInHookMetrics metrics_;
+  bool threw_ = false;
+  uint64_t stream_id_ = 0;
+};
+
+class ThrowInHookFilterFactory : public HttpFilterFactory {
+public:
+  ThrowInHookFilterFactory(std::string hook, ThrowInHookMetrics metrics)
+      : hook_(std::move(hook)), metrics_(metrics) {}
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
+    return std::make_unique<ThrowInHookFilter>(handle, hook_, metrics_);
+  }
+
+private:
+  const std::string hook_;
+  const ThrowInHookMetrics metrics_;
+};
+
+class ThrowInHookConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle& handle,
+                                            std::string_view config) override {
+    ThrowInHookMetrics metrics;
+    auto res = handle.defineCounter("throw_in_hook_after_throw_total");
+    assertEq((uint32_t)res.second, (uint32_t)MetricsResult::Success, "after_throw");
+    metrics.after_throw = res.first;
+    res = handle.defineCounter("throw_in_hook_destroyed_total");
+    assertEq((uint32_t)res.second, (uint32_t)MetricsResult::Success, "destroyed");
+    metrics.destroyed = res.first;
+    return std::make_unique<ThrowInHookFilterFactory>(std::string(config), metrics);
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowInHookConfigFactory, "throw_in_hook");
+
 // Only records that its response-headers callback ran. Used to check that the callback still fires
 // when the response is a local reply the module did not send, such as a `direct_response` route.
 class LocalReplyResponseHeadersFilter : public HttpFilter {

@@ -1570,6 +1570,12 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_set_buffer_limits,
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_above_high_watermark, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length,
+          false, envoy_dynamic_module_type_network_filter_envoy_ptr, uint64_t*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events,
+          false, envoy_dynamic_module_type_network_filter_envoy_ptr)
+
 WEAK_STUB(envoy_dynamic_module_type_network_filter_scheduler_module_ptr,
           envoy_dynamic_module_callback_network_filter_scheduler_new, nullptr,
           envoy_dynamic_module_type_network_filter_envoy_ptr)
@@ -3565,6 +3571,14 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_typed, false
           envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
           envoy_dynamic_module_type_envoy_buffer*)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_field_string, false,
+          envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_field_int, false,
+          envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, int64_t*)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_has_filter_state, false,
           envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer)
 
@@ -3849,6 +3863,9 @@ WEAK_STUB(envoy_dynamic_module_type_load_shed_point_envoy_ptr,
           envoy_dynamic_module_callback_http_filter_config_get_load_shed_point, nullptr,
           envoy_dynamic_module_type_http_filter_config_envoy_ptr,
           envoy_dynamic_module_type_module_buffer)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_disable_hooks, false,
+          envoy_dynamic_module_type_http_filter_config_envoy_ptr, uint64_t)
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_listener_filter_set_detected_transport_protocol,
                envoy_dynamic_module_type_listener_filter_envoy_ptr,

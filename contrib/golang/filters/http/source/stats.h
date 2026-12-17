@@ -13,7 +13,9 @@ namespace Golang {
 /**
  * All golang filter stats. @see stats_macros.h
  */
-#define ALL_GOLANG_FILTER_STATS(COUNTER, GAUGE, HISTOGRAM) COUNTER(panic_error)
+#define ALL_GOLANG_FILTER_STATS(COUNTER, GAUGE, HISTOGRAM)                                         \
+  COUNTER(panic_continued)                                                                         \
+  COUNTER(panic_error)
 
 /**
  * Struct definition for all golang proxy stats. @see stats_macros.h
