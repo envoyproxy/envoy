@@ -2,6 +2,7 @@
 #include <optional>
 #include <vector>
 
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -560,11 +561,14 @@ TEST(CreateDynamicModulesByName, RegistryRecordsTheModuleName) {
   TestEnvironment::unsetEnvVar("ENVOY_DYNAMIC_MODULES_SEARCH_PATH");
 }
 
-// A load reads the reporting interval from the bootstrap configuration, since a bootstrap extension
-// loads its module before the server creates its stats configuration.
+// A load reads the reporting interval from the bootstrap configuration through the API of its
+// context, since a bootstrap extension loads its module before the server creates its stats
+// configuration.
 TEST(CreateDynamicModulesByName, LoadWithContextStartsMemoryStatsReporter) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  context.bootstrap_.mutable_stats_flush_interval()->set_seconds(3);
+  envoy::config::bootstrap::v3::Bootstrap bootstrap;
+  bootstrap.mutable_stats_flush_interval()->set_seconds(3);
+  ON_CALL(context.api_, bootstrap()).WillByDefault(testing::ReturnRef(bootstrap));
   EXPECT_CALL(context, statsConfig()).Times(0);
   auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(3000), testing::_));
