@@ -18,10 +18,8 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // Specifies the way to match an HTTP header that may have multiple values.
 // RFC 9110 section 5.2 https://www.rfc-editor.org/info/rfc9110/#section-5.2
 // defines how header values are delimited and their order.
-// Individual header lines with the same name and values delmited by a comma ``,`` are
+// Individual header lines with the same name and values delimited by a comma ``,`` are
 // combined into the header value list, in the order they were observed.
-// Note that the semicolon ``;`` is used as the value delimiter for the ``Cookie`` and ``Set-Cookie``
-// headers.
 message HttpHeaderMatcher {
   enum MatchBehavior {
     // Envoy's default behavior is FULL_SET_MATCH.
@@ -32,16 +30,23 @@ message HttpHeaderMatcher {
     FULL_SET_MATCH = 1;
 
     // Every matcher in the ``values`` option must match. The number
-    // of matchers must less or equal to the number of values in the multivalue header.
+    // of matchers must be less or equal to the number of values in the multivalue header.
     SUBSET_MATCH = 2;
 
     // At least one matcher in the ``values`` option must match. The number
     // of matchers can be different than the number of values in the multivalue header.
     INTERSECTION_MATCH = 3;
+
+    // The ``values`` list must contain a single matcher that is matched to
+    // header value. If there are more than 1 header with the same name, the match
+    // will evaluate to FALSE.
+    // This option is useful for matching single value headers that may contain a comma,
+    // such as user-agent.
+    SINGLE_VALUE_HEADER_MATCH = 4;
   }
 
-  // List of matchers for header values. Depending on the 
-  // The outcome of the match is also determined by the ``match_behavior``
+  // List of matchers for header values.
+  // The outcome of the match is determined by the ``match_behavior``
   // and the ``order_must_match`` options.
   repeated StringMatcher values = 1 [(validate.rules).repeated = {min_items: 1}];
 
