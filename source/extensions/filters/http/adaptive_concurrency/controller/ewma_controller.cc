@@ -15,7 +15,7 @@ namespace {
 
 constexpr double FastDecayRateMultiplier = 30.0;
 constexpr uint64_t MinRttSamples = 10;
-constexpr auto PendingBaselineLifetime = std::chrono::seconds(30);
+constexpr auto PendingBatchLifetime = std::chrono::seconds(30);
 
 uint32_t currentInflight(uint64_t state) { return static_cast<uint32_t>(state); }
 
@@ -59,9 +59,8 @@ EwmaController::EwmaController(const Config& config, Event::Dispatcher& dispatch
                   100.0),
       relative_buffer_(PROTOBUF_PERCENT_TO_DOUBLE_OR_DEFAULT(config, buffer, 25) / 100.0),
       minimum_(minimum), maximum_(maximum), limit_(initial), samples_(hist_fast_alloc(), hist_free),
-      pending_baseline_samples_(hist_fast_alloc(), hist_free),
-      window_start_(time_source.monotonicTime()), estimated_limit_(initial),
-      timer_(dispatcher.createTimer([this]() {
+      pending_samples_(hist_fast_alloc(), hist_free), window_start_(time_source.monotonicTime()),
+      estimated_limit_(initial), timer_(dispatcher.createTimer([this]() {
         updateWindow();
         timer_->enableTimer(interval_);
       })) {
@@ -118,16 +117,15 @@ void EwmaController::updateWindow() {
   auto baseline_elapsed = elapsed;
   double sample;
   uint32_t peak;
-  bool enough_window_samples;
   {
     absl::MutexLock lock(mutex_);
     // Close the histogram and the load observation together, even when no requests completed.
     peak = takeInflightPeak();
     const auto sample_count = hist_sample_count(samples_.get());
-    enough_window_samples = sample_count >= MinRttSamples;
-    if (enough_window_samples || now - pending_baseline_since_ >= PendingBaselineLifetime) {
-      hist_clear(pending_baseline_samples_.get());
-      pending_baseline_elapsed_ = {};
+    const bool enough_window_samples = sample_count >= MinRttSamples;
+    if (enough_window_samples || now - pending_since_ >= PendingBatchLifetime) {
+      hist_clear(pending_samples_.get());
+      pending_elapsed_ = {};
     }
     if (sample_count == 0) {
       return;
@@ -135,18 +133,18 @@ void EwmaController::updateWindow() {
 
     auto* observation = samples_.get();
     if (!enough_window_samples) {
-      if (hist_sample_count(pending_baseline_samples_.get()) == 0) {
-        pending_baseline_since_ = now;
+      if (hist_sample_count(pending_samples_.get()) == 0) {
+        pending_since_ = now;
       }
-      hist_accumulate(pending_baseline_samples_.get(), &observation, 1);
+      hist_accumulate(pending_samples_.get(), &observation, 1);
       hist_clear(observation);
-      pending_baseline_elapsed_ += elapsed;
-      observation = pending_baseline_samples_.get();
+      pending_elapsed_ += elapsed;
+      observation = pending_samples_.get();
       if (hist_sample_count(observation) < MinRttSamples) {
         return;
       }
-      baseline_elapsed = pending_baseline_elapsed_;
-      pending_baseline_elapsed_ = {};
+      baseline_elapsed = pending_elapsed_;
+      pending_elapsed_ = {};
     }
     hist_approx_quantile(observation, &percentile_, 1, &sample);
     hist_clear(observation);
@@ -160,8 +158,9 @@ void EwmaController::updateWindow() {
   const double gradient = std::clamp((baseline_us_ + buffer) / sample, 0.5, 1.0);
   stats_.gradient_.set(gradient * 1000);
 
-  // Admission needs both enough completions and enough demand in this window.
-  if (!enough_window_samples || peak < estimated_limit_ / 2.0) {
+  // A low limit can prevent a slow upstream from completing MinRttSamples in one window.
+  // Use the same RTT batch as the baseline, but require demand in the current window.
+  if (peak < estimated_limit_ / 2.0) {
     return;
   }
   // Keep the queue allowance below the 50% reduction available at the minimum gradient,

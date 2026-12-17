@@ -103,8 +103,8 @@ message GradientControllerConfig {
 // requests contribute a percentile to a long-term exponentially weighted moving average (EWMA).
 // [#next-free-field: 9]
 message EwmaControllerConfig {
-  // Sampling interval for limit updates. Defaults to 1s. Only windows with at least ten completed
-  // requests can change the limit.
+  // Sampling interval for limit updates. Defaults to 1s. Each update requires at least ten
+  // completed requests, which may be collected across several windows.
   google.protobuf.Duration concurrency_update_interval = 1
       [(validate.rules).duration = {gte {nanos: 1000000}}];
 

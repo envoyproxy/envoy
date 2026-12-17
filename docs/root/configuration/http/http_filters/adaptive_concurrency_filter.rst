@@ -120,11 +120,11 @@ healthy traffic during a probe or replacing the baseline with the result of a si
     to ``max_concurrency_limit`` while the upstream is still overloaded. If the upstream is
     already at capacity, admitting more requests can increase latency without improving throughput.
 
-The controller summarizes RTT with a percentile (p50 by default) once it has at least ten
-completed requests. A window with ten or more completions supplies the RTT for both the limit and
-the baseline. When completions are sparse, the controller combines samples across windows for
-the baseline and uses one percentile over the combined samples. It discards the partial batch
-after 30s from the close of its first window or when a window supplies enough samples on its own.
+The controller uses the same RTT percentile (p50 by default) for the baseline and the concurrency
+limit. If fewer than ten requests complete in a window, the controller pools samples across
+windows until it has at least ten completions. This lets the limit grow even when a slow upstream
+cannot complete ten requests per window at the initial limit. The controller discards a partial
+batch 30s after its first window closes or when a window supplies enough samples on its own.
 
 The baseline starts as the mean of the first ``warmup_windows`` qualifying percentiles (default
 10). Subsequent observations move it towards the sample with weight :math:`1 - 2^{-\Delta t / H}`,
@@ -142,10 +142,10 @@ The limit update adapts the stabilizing mechanisms from
   remaining time covered by that observation.
 * Add the relative buffer to the baseline and divide by the sample
   RTT. Clamp this gradient to [0.5, 1.0].
-* The limit updates only if the current window has at least ten completed requests and its peak
-  in-flight count reaches half the estimated limit. Admissions update the peak, and each window
-  starts with the in-flight requests carried over from the previous window.
-* Otherwise, the target is the current estimate times the gradient plus headroom. Headroom is
+* For each qualifying RTT observation, update the limit only if the peak in-flight count in the
+  current window reaches half the estimated limit. Even when RTT samples span multiple windows,
+  only the latest window's peak counts. Each window starts with the requests still in flight.
+* The target is the current estimate times the gradient plus headroom. Headroom is
   25% of the current estimate, up to four requests. For example, at a limit of 4 and a gradient
   of 0.5, the target is 3 rather than 6, so the controller can reduce a small limit under load.
   Move 20% of the way towards the target and clamp to the configured concurrency bounds. Keep the

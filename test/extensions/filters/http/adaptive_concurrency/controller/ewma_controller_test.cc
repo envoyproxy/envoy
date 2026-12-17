@@ -244,8 +244,64 @@ TEST_F(EwmaControllerTest, ClearsCancelledPeakAtEmptyWindowBoundary) {
   EXPECT_EQ(100, controller_->concurrencyLimit());
 }
 
-TEST_F(EwmaControllerTest, SparseBatchUpdatesBaselineButDoesNotChangeLimit) {
-  start("initial_concurrency: 100\nwarmup_windows: 2");
+TEST_F(EwmaControllerTest, SlowHealthyBackendLeavesDefaultLimit) {
+  // Offer 45 requests per round trip to an upstream with spare capacity and constant RTT.
+  // With three slots, at most six requests can complete in a one-second window.
+  constexpr uint32_t Demand = 45;
+  for (const auto latency : {500ms, 1000ms}) {
+    SCOPED_TRACE(latency.count());
+    start("{}");
+    ASSERT_EQ(3, controller_->concurrencyLimit());
+    uint32_t rejected = 0;
+    for (auto elapsed = 0ms; elapsed < 30min; elapsed += latency) {
+      const auto sent = time_.monotonicTime();
+      uint32_t admitted = 0;
+      for (uint32_t i = 0; i < Demand; ++i) {
+        if (controller_->forwardingDecision() == RequestForwardingAction::Forward) {
+          ++admitted;
+        }
+      }
+      // Admit a fourth request within 15s at 500ms RTT or 30s at 1s RTT.
+      if (elapsed == 30 * latency) {
+        EXPECT_GT(admitted, 3);
+      }
+      if (elapsed >= 20min) {
+        rejected += Demand - admitted;
+      }
+      tick(latency);
+      for (uint32_t i = 0; i < admitted; ++i) {
+        controller_->recordLatencySample(sent);
+      }
+    }
+    EXPECT_EQ(0, rejected);
+    controller_.reset();
+  }
+}
+
+TEST_F(EwmaControllerTest, SparseBatchUsesPooledPercentileOnce) {
+  start("initial_concurrency: 8\nwarmup_windows: 1");
+  recordWindow(10ms);
+  tick();
+  record(100ms, 6);
+  tick();
+  EXPECT_EQ(8, controller_->concurrencyLimit());
+
+  // The last four requests are fast, but the median of all ten samples is slow.
+  record(10ms, 4);
+  tick();
+  EXPECT_NEAR(100, gauge("sample_rtt_msecs"), 6);
+  EXPECT_EQ(500, gauge("gradient"));
+  EXPECT_EQ(7, controller_->concurrencyLimit());
+
+  // The previous batch has been consumed. Six new samples alone cannot trigger an update.
+  record(10ms, 6);
+  tick();
+  EXPECT_NEAR(100, gauge("sample_rtt_msecs"), 6);
+  EXPECT_EQ(7, controller_->concurrencyLimit());
+}
+
+TEST_F(EwmaControllerTest, SparseBatchDoesNotCarryOverEarlierDemand) {
+  start("initial_concurrency: 10\nwarmup_windows: 2");
   recordWindow(10ms);
   tick();
   const auto initial_baseline = gauge("baseline_rtt_msecs");
@@ -253,12 +309,11 @@ TEST_F(EwmaControllerTest, SparseBatchUpdatesBaselineButDoesNotChangeLimit) {
   tick();
   EXPECT_EQ(initial_baseline, gauge("baseline_rtt_msecs"));
 
-  admit(50);
-  cancel(49);
-  controller_->recordLatencySample(time_.monotonicTime() - 100ms);
+  // Only the first window reached half the limit. The batch can still update the baseline.
+  record(100ms);
   tick();
   EXPECT_GT(gauge("baseline_rtt_msecs"), initial_baseline);
-  EXPECT_EQ(100, controller_->concurrencyLimit());
+  EXPECT_EQ(10, controller_->concurrencyLimit());
 }
 
 TEST_F(EwmaControllerTest, SparseLatencyMixtureDoesNotTriggerFastDecayOnIsolatedFastRequests) {

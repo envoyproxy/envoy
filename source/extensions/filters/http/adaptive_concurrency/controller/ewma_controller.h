@@ -73,10 +73,10 @@ private:
   absl::Mutex mutex_;
   std::unique_ptr<histogram_t, decltype(&hist_free)> samples_ ABSL_GUARDED_BY(mutex_);
 
-  // Only the window timer uses the pending baseline samples.
-  std::unique_ptr<histogram_t, decltype(&hist_free)> pending_baseline_samples_;
-  MonotonicTime pending_baseline_since_{};
-  std::chrono::duration<double> pending_baseline_elapsed_{0};
+  // Only the window timer uses the pending RTT batch shared by the baseline and limit.
+  std::unique_ptr<histogram_t, decltype(&hist_free)> pending_samples_;
+  MonotonicTime pending_since_{};
+  std::chrono::duration<double> pending_elapsed_{0};
   MonotonicTime window_start_;
   uint32_t warmup_count_ = 0;
   double baseline_us_ = 0;
