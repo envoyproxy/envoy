@@ -553,6 +553,31 @@ every priority and each of the three host subsets (healthy, degraded,
 all-hosts) the policy weighs independently; ``stale_locality_total`` is
 derived from the all-hosts subset.
 
+Per-locality gauges are emitted for each priority and locality, computed over
+healthy hosts (the subset used outside degraded and panic routing), under
+``cluster.<cluster_name>.load_aware_locality.priority.<priority>.locality.<region>/<zone>/<sub_zone>.*``.
+They carry the ``envoy.priority`` and ``envoy.locality`` tags, so tag-aware
+sinks such as Prometheus see them as
+``cluster.load_aware_locality.*`` with labels instead of a name per locality.
+They are released when the locality leaves the priority.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Gauge
+     - Value
+   * - ``utilization``
+     - Smoothed utilization the policy routes on, in percent. A locality
+       without fresh data shows its last smoothed value, or 0 if it has never
+       reported.
+   * - ``routing_share``
+     - Share of the priority's traffic routed to the locality, in percent,
+       after local preference, spill and probing.
+   * - ``reporting_hosts``
+     - Hosts whose ORCA sample is fresh this tick. 0 means the locality has
+       no fresh data.
+
 When ``enable_oob_load_report`` is set -- on this policy, its CSWRR child, or
 both -- the OOB manager additionally emits stats under
 ``cluster.<cluster_name>.lb_orca_oob.*``:

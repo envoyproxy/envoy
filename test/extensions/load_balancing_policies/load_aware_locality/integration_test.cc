@@ -224,6 +224,17 @@ public:
 
   uint64_t localTraffic(const std::vector<uint64_t>& usage) const { return zoneTraffic(usage, 0); }
 
+  static std::string localityGaugeName(const std::string& zone, const std::string& name) {
+    return absl::StrCat("cluster.cluster_0.load_aware_locality.priority.0.locality.test-region/",
+                        zone, "/.", name);
+  }
+
+  uint64_t localityGauge(const std::string& zone, const std::string& name) {
+    auto gauge = test_server_->gauge(localityGaugeName(zone, name));
+    EXPECT_NE(nullptr, gauge) << localityGaugeName(zone, name);
+    return gauge != nullptr ? gauge->value() : 0;
+  }
+
   uint64_t remoteTraffic(const std::vector<uint64_t>& usage) const {
     uint64_t total = 0;
     for (size_t zone = 1; zone < num_upstreams_ / endpoints_per_zone_; ++zone) {
@@ -329,6 +340,25 @@ TEST_P(LoadAwareLocalityIntegrationTest, EwmaDampensSpike) {
   const auto usage = sendRequestsAndTrack(1, spiked_local);
   EXPECT_EQ(1u, localTraffic(usage));
   EXPECT_EQ(0u, remoteTraffic(usage));
+}
+
+TEST_P(LoadAwareLocalityIntegrationTest, LocalityGaugesCarryPriorityAndLocalityTags) {
+  initializeConfig();
+  seedAllUpstreams({0.3, 0.3, 0.3, 0.3});
+  advanceWeightTick("local_preferred_total");
+
+  auto gauge = test_server_->gauge(localityGaugeName("zone-b", "reporting_hosts"));
+  ASSERT_NE(nullptr, gauge);
+  EXPECT_EQ(2u, gauge->value());
+  EXPECT_EQ("cluster.load_aware_locality.reporting_hosts", gauge->tagExtractedName());
+  std::vector<std::pair<std::string, std::string>> tags;
+  for (const auto& tag : gauge->tags()) {
+    tags.emplace_back(tag.name_, tag.value_);
+  }
+  EXPECT_THAT(
+      tags, testing::UnorderedElementsAre(testing::Pair("envoy.cluster_name", "cluster_0"),
+                                          testing::Pair("envoy.priority", "0"),
+                                          testing::Pair("envoy.locality", "test-region/zone-b/")));
 }
 
 TEST_P(LoadAwareLocalityIntegrationTest, ThreeLocalityDistribution) {

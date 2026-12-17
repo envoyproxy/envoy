@@ -1389,6 +1389,53 @@ TEST_F(LoadAwareLocalityLbTest, PeekLookaheadCountsPeeksNotDraws) {
   EXPECT_EQ(nullptr, worker_lb->peekAnotherHost(nullptr));
 }
 
+TEST_F(LoadAwareLocalityLbTest, LocalityGaugesTrackHealthyUtilizationShareAndReporters) {
+  auto local = makeHosts(2);
+  auto remote = makeHosts(2);
+  setupLocalities({local, remote}, /*has_local_locality=*/true);
+  createLb(/*variance_threshold=*/0.1, /*ewma_alpha=*/1.0, /*remote_probe_fraction=*/0.0);
+
+  const auto gauge = [this](size_t locality_index, const std::string& name) -> uint64_t {
+    const std::string full_name =
+        absl::StrCat("load_aware_locality.priority.0.locality.r0", locality_index, "/z/sz.", name);
+    auto g = cluster_info_.stats_store_.findGaugeByString(full_name);
+    EXPECT_TRUE(g.has_value()) << full_name;
+    return g.has_value() ? g->value() : 0;
+  };
+
+  // One local host reports 0.9; remote reports 0.2 on both hosts. Local exceeds the remote average
+  // by more than the threshold, so routing follows headroom {0.2, 1.6}.
+  setHostUtilization(local[0], 0.9);
+  setUtilizationForHosts(remote, 0.2);
+  recomputeWeights();
+
+  EXPECT_EQ(90, gauge(0, "utilization"));
+  EXPECT_EQ(20, gauge(1, "utilization"));
+  EXPECT_EQ(1, gauge(0, "reporting_hosts"));
+  EXPECT_EQ(2, gauge(1, "reporting_hosts"));
+  EXPECT_EQ(11, gauge(0, "routing_share"));
+  EXPECT_EQ(89, gauge(1, "routing_share"));
+}
+
+TEST_F(LoadAwareLocalityLbTest, LocalityGaugesShowZeroReportingHostsWithoutData) {
+  auto locality_a = makeHosts(1);
+  auto locality_b = makeHosts(1);
+  setupLocalities({locality_a, locality_b});
+  createLb();
+
+  setUtilizationForHosts(locality_a, 0.5);
+  recomputeWeights();
+
+  const auto gauge = [this](const std::string& name) -> uint64_t {
+    auto g = cluster_info_.stats_store_.findGaugeByString(
+        absl::StrCat("load_aware_locality.priority.0.locality.r01/z/sz.", name));
+    return g.has_value() ? g->value() : 0;
+  };
+  EXPECT_EQ(0, gauge("reporting_hosts"));
+  EXPECT_EQ(0, gauge("utilization"));
+  EXPECT_EQ(67, gauge("routing_share"));
+}
+
 TEST_F(LoadAwareLocalityLbTest, RecomputeTotalIncrementsEveryTick) {
   auto h = makeWeightTrackingMockHost();
   setupLocalities({{h}});

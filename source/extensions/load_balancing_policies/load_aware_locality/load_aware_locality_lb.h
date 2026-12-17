@@ -12,6 +12,7 @@
 #include "envoy/common/random_generator.h"
 #include "envoy/common/time.h"
 #include "envoy/event/dispatcher.h"
+#include "envoy/stats/scope.h"
 #include "envoy/stats/stats_macros.h"
 #include "envoy/thread_local/thread_local.h"
 #include "envoy/thread_local/thread_local_object.h"
@@ -20,6 +21,7 @@
 #include "envoy/upstream/upstream.h"
 
 #include "source/common/common/logger.h"
+#include "source/common/stats/symbol_table.h"
 #include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/load_balancing_policies/common/load_balancer_impl.h"
 #include "source/extensions/load_balancing_policies/common/orca_oob_manager.h"
@@ -374,7 +376,28 @@ private:
     bool probe_active{false};
     bool spill_active{false};
     uint32_t stale_localities{0};
+    // Index-aligned with the HostsPerLocality the weights were computed over; feed the
+    // per-locality gauges.
+    std::vector<double> utilizations;
+    std::vector<uint32_t> reporting_hosts;
+    std::vector<double> weights;
   };
+
+  // Per-locality gauges, tagged by priority and locality, under a child scope that is dropped
+  // (releasing the gauges) when the locality leaves the priority.
+  struct LocalityGauges {
+    Stats::ScopeSharedPtr scope;
+    Stats::Gauge* utilization;
+    Stats::Gauge* routing_share;
+    Stats::Gauge* reporting_hosts;
+  };
+  using LocalityGaugesMap = absl::flat_hash_map<envoy::config::core::v3::Locality, LocalityGauges,
+                                                Upstream::LocalityHash, Upstream::LocalityEqualTo>;
+
+  void updateLocalityGauges(uint32_t priority, const Upstream::HostsPerLocality& hosts_per_locality,
+                            const SourceComputeResult& healthy_result);
+  LocalityGauges makeLocalityGauges(uint32_t priority,
+                                    const envoy::config::core::v3::Locality& locality);
 
   SourceComputeResult
   computeSourceWeights(const Upstream::HostsPerLocality& all_hosts_per_locality,
@@ -383,7 +406,14 @@ private:
                        LocalityEwmaMap& ewma_state);
 
   const Upstream::PrioritySet& priority_set_;
+  Stats::Scope& stats_scope_;
   LoadAwareLocalityStats lb_stats_;
+  Stats::StatNamePool stat_name_pool_;
+  const Stats::StatName utilization_stat_name_;
+  const Stats::StatName routing_share_stat_name_;
+  const Stats::StatName reporting_hosts_stat_name_;
+  // Main thread only; indexed by priority.
+  std::vector<LocalityGaugesMap> locality_gauges_;
   TimeSource& time_source_;
   double utilization_variance_threshold_;
   double ewma_alpha_;
