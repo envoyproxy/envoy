@@ -349,6 +349,27 @@ TEST_P(IoUringReceiveBackpressureIntegrationTest, PausedPeerCloseNotifiesWithout
   EXPECT_EQ(0, eof_events_);
 }
 
+TEST_P(IoUringReceiveBackpressureIntegrationTest, PausedReceiveLeavesExcessInKernel) {
+  socket_->disableRead();
+  // Larger than both the 8 KiB readv buffer and the 32 KiB provided buffer pool.
+  const std::string payload(64 * 1024, 'x');
+  ASSERT_EQ(payload.size(), send(client_socket_, payload.data(), payload.size(), MSG_NOSIGNAL));
+  int queued_bytes = 0;
+  ASSERT_TRUE(pumpUntil([this, &payload, &queued_bytes] {
+    if (!socket_->receiveStopped() || ioctl(server_socket_, FIONREAD, &queued_bytes) != 0) {
+      return false;
+    }
+    return socket_->getReadBuffer().length() + queued_bytes == payload.size();
+  }));
+  // The receive stopped within one readv buffer or the provided buffer pool.
+  EXPECT_GT(queued_bytes, 0);
+  EXPECT_TRUE(received_.empty());
+
+  socket_->enableRead();
+  ASSERT_TRUE(pumpUntil([this, &payload] { return received_.size() == payload.size(); }));
+  EXPECT_EQ(payload, received_);
+}
+
 INSTANTIATE_TEST_SUITE_P(ReceiveModes, IoUringReceiveBackpressureIntegrationTest, testing::Bool(),
                          [](const testing::TestParamInfo<bool>& info) {
                            return info.param ? "Multishot" : "Readv";

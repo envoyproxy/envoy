@@ -218,6 +218,7 @@ void IoUringImpl::forEveryCompletion(const CompletionCb& completion_cb) {
   for (unsigned i = 0; i < count; ++i) {
     struct io_uring_cqe* cqe = cqes_[i];
     auto* req = reinterpret_cast<Request*>(cqe->user_data);
+    const int32_t result = cqe->res;
     if (req != nullptr) {
       // Surface the `multishot` completion metadata so the read path can recycle the provided
       // buffer and keep the request alive while the operation stays armed.
@@ -226,9 +227,11 @@ void IoUringImpl::forEveryCompletion(const CompletionCb& completion_cb) {
                            ? static_cast<int32_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT)
                            : -1);
     }
-    completion_cb(req, cqe->res, false);
+    // Release the entry before the callback runs. The callback may flush a full submission queue,
+    // which fails with `EBUSY` on some kernels while overflowed completions have no free entry.
+    io_uring_cq_advance(&ring_, 1);
+    completion_cb(req, result, false);
   }
-  io_uring_cq_advance(&ring_, count);
 
   ENVOY_LOG(trace, "the num of injected completion is {}", injected_completions_.size());
   // TODO(soulxu): Add bound here to avoid too many completion to stuck the thread too

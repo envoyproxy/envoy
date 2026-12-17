@@ -408,7 +408,6 @@ void IoUringServerSocket::close(bool keep_fd_open, IoUringSocketOnClosedCb cb) {
   paused_close_event_.reset();
   IoUringSocketEntry::close(keep_fd_open, cb);
   keep_fd_open_ = keep_fd_open;
-  const bool pause_enabled = parent_.isMultishotEnabled();
 
   // Delay close until read request and write (or shutdown) request are drained.
   if (read_req_ == nullptr && write_or_shutdown_req_ == nullptr && read_cancel_req_ == nullptr &&
@@ -422,9 +421,8 @@ void IoUringServerSocket::close(bool keep_fd_open, IoUringSocketOnClosedCb cb) {
   if (write_or_shutdown_req_ != nullptr) {
     ENVOY_LOG(trace, "delay cancel the write request, fd = {}", fd_);
     if (write_timeout_ms_ > 0) {
-      write_timeout_timer_ = parent_.dispatcher().createTimer([this, pause_enabled]() {
-        if (write_or_shutdown_req_ != nullptr &&
-            (!pause_enabled || write_or_shutdown_cancel_req_ == nullptr)) {
+      write_timeout_timer_ = parent_.dispatcher().createTimer([this]() {
+        if (write_or_shutdown_req_ != nullptr && write_or_shutdown_cancel_req_ == nullptr) {
           ENVOY_LOG(trace, "cancel the write or shutdown request, fd = {}", fd_);
           write_cancellation_requested_ = true;
           write_or_shutdown_cancel_req_ =
@@ -531,6 +529,8 @@ void IoUringServerSocket::armPausedCloseWatch() {
 
   // The dispatcher owns activation while the event exists. Destroying the event on close cancels
   // any pending activation. Half-close consumers observe EOF through receive after reads resume.
+  // A peer FIN raises the close event. A reset without FIN reports `EPOLLERR`, which libevent maps
+  // to read and write rather than close, so it is surfaced on resume or by the next write.
   paused_close_event_ = parent_.dispatcher().createFileEvent(
       fd_,
       [this](uint32_t events) {

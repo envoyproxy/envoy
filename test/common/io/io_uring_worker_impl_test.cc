@@ -2034,7 +2034,8 @@ TEST(IoUringWorkerImplTest, ServerSocketLargeBufferedReadHasPositiveResult) {
   // The sparse mapping is never read or written; suppress trace formatting that copies buffers.
   LogLevelSetter log_level(spdlog::level::warn);
   const uint64_t length = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1;
-  void* memory = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void* memory = mmap(nullptr, length, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   ASSERT_NE(MAP_FAILED, memory);
 
   Event::MockDispatcher dispatcher;
