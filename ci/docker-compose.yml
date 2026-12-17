@@ -44,6 +44,7 @@ x-envoy-build-base: &envoy-build-base
   - ENVOY_DEFLAKE_RUNS
   - ENVOY_DEFLAKE_TARGET
   - ENVOY_DEFLAKE_TEST
+  - ENVOY_DEFLAKE_TRACE
 
   # Build configuration
   - NUM_CPUS
