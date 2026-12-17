@@ -419,7 +419,7 @@ TEST_F(EnvoyQuicProofVerifierTest, SubjectAltNameListOverrideReplacesAutoSniSanM
   std::unique_ptr<quic::ProofVerifyDetails> verify_details;
   // The certificate matches the hostname but not the override.
   EXPECT_EQ(quic::QUIC_FAILURE, verifySync("www.example.org", error_details, verify_details));
-  EXPECT_THAT(error_details, testing::HasSubstr("verify cert failed: SAN matcher"));
+  EXPECT_THAT(error_details, testing::HasSubstr("verify cert failed: verify SAN list"));
 }
 
 // Without a trusted CA or any other validation configuration nothing is checked, as on TCP.

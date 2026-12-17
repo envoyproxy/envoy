@@ -2882,6 +2882,8 @@ public:
           envoy::extensions::transport_sockets::quic::v3::QuicUpstreamTransport>(
           transport_socket->typed_config());
       quic_transport.mutable_upstream_tls_context()->set_auto_host_sni(true);
+      quic_transport.mutable_upstream_tls_context()->set_auto_sni_san_validation(
+          auto_sni_san_validation_);
       std::ignore = transport_socket->mutable_typed_config()->PackFrom(quic_transport);
     });
     QuicHttpIntegrationTest::initialize();
@@ -2903,6 +2905,7 @@ public:
   }
 
   std::string upstream_hostname_{"upstream.lyft.com"};
+  bool auto_sni_san_validation_{false};
 };
 
 INSTANTIATE_TEST_SUITE_P(QuicHttpIntegrationTests, QuicUpstreamAutoHostSniIntegrationTest,
@@ -2915,9 +2918,11 @@ TEST_P(QuicUpstreamAutoHostSniIntegrationTest, UsesHostname) {
   expectUpstreamSni("upstream.lyft.com");
 }
 
-// The server certificate is validated against the upstream host's hostname.
+// With auto_sni_san_validation the server certificate is validated against the upstream host's
+// hostname.
 TEST_P(QuicUpstreamAutoHostSniIntegrationTest, FailsWhenCertificateDoesNotMatchHostname) {
   upstream_hostname_ = "upstream.example.com";
+  auto_sni_san_validation_ = true;
   initialize();
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
