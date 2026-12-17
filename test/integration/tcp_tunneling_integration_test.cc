@@ -2194,6 +2194,38 @@ TEST_P(TcpTunnelingIntegrationTest, TcpProxyDownstreamFlush) {
   }
 }
 
+// Verifies that post-header downstream backpressure actually pauses reads from the upstream HTTP/2
+// tunnel stream rather than buffering the entire upstream payload in Envoy (including when
+// upstream_http_filters_with_tcp_proxy is enabled).
+TEST_P(TcpTunnelingIntegrationTest, TcpProxyDownstreamBackpressurePausesUpstream) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  const uint32_t buffer_limit = 64 * 1024;
+  const uint32_t size = 32 * 1024 * 1024;
+  config_helper_.setBufferLimits(buffer_limit, buffer_limit);
+  config_helper_.setUpstreamHttp2WindowSize(buffer_limit, buffer_limit);
+  initialize();
+
+  setUpConnection(fake_upstream_connection_);
+
+  tcp_client_->readDisable(true);
+  ASSERT_TRUE(tcp_client_->write("", true));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+  std::string data(size, 'a');
+  upstream_request_->encodeData(data, true);
+
+  test_server_->waitForCounter("cluster.cluster_0.upstream_flow_control_paused_reading_total",
+                               Ge(1));
+  absl::SleepFor(absl::Milliseconds(200));
+  EXPECT_LT(test_server_->counter("cluster.cluster_0.upstream_cx_rx_bytes_total")->value(), size);
+
+  tcp_client_->readDisable(false);
+  tcp_client_->waitForData(data);
+  tcp_client_->waitForHalfClose();
+}
+
 // Test that an upstream flush works correctly (all data is flushed)
 TEST_P(TcpTunnelingIntegrationTest, TcpProxyUpstreamFlush) {
   if (upstreamProtocol() == Http::CodecType::HTTP3) {
