@@ -6024,18 +6024,16 @@ TEST_F(HttpConnectionManagerImplTest, FindRouteWithScopedRoutes) {
         EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(
                                missing_scope_headers));
 
-        // Updating the provider's ScopedConfig leaves findRoute on the snapped config while
-        // envoy.reloadable_features.srds_update_on_main_thread is disabled (default).
+        // Updating the provider's ScopedConfig leaves findRoute on the snapped config until
+        // refreshRouteConfigSnapshot() is called.
         ON_CALL(scoped_route_config_provider_, getConfig())
             .WillByDefault(Return(updated_scoped_config));
         EXPECT_EQ(route2,
                   decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(bar_headers));
 
-        // With envoy.reloadable_features.srds_update_on_main_thread enabled, findRoute observes
-        // the updated ScopedConfig without mutating the stream's cached route.
-        TestScopedRuntime scoped_runtime;
-        scoped_runtime.mergeValues(
-            {{"envoy.reloadable_features.srds_update_on_main_thread", "true"}});
+        // After refreshRouteConfigSnapshot(), findRoute observes the updated ScopedConfig without
+        // mutating the stream's cached route.
+        decoder_filters_[0]->callbacks_->downstreamCallbacks()->refreshRouteConfigSnapshot();
         EXPECT_EQ(route_updated,
                   decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(bar_headers));
 
