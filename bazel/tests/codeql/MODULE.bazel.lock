@@ -374,7 +374,7 @@
     "https://bcr.bazel.build/modules/opencensus-proto/0.4.1.bcr.2/source.json": "aadf3f53e08b72376506b7c4ea3d167010c9efb160d7d6e1e304ed646bac1b36",
     "https://bcr.bazel.build/modules/opencensus-proto/0.4.1/MODULE.bazel": "4a2e8b4d0b544002502474d611a5a183aa282251e14f6a01afe841c0c1b10372",
     "https://bcr.bazel.build/modules/openssl/3.3.1.bcr.1/MODULE.bazel": "49c0c07e8fb87b480bccb842cfee1b32617f11dac590f732573c69058699a3d1",
-    "https://bcr.bazel.build/modules/openssl/3.5.9.bcr.1/MODULE.bazel": "5eea1d820e2f9f070f8b5686520ebd451a7ed98e8dea67bddd1453abd62e6383",
+    "https://bcr.bazel.build/modules/openssl/3.5.10.bcr.1/MODULE.bazel": "c855f8f3224227bf217f9b28fb7afba8c0ab809a7e361dd3f9b5bb02c0da9b16",
     "https://bcr.bazel.build/modules/openssl/4.0.1.bcr.0/MODULE.bazel": "e8191f8fbe7c8d2c5bfcdfa3c8cd5d99ad30ae086eaaa1fabbe2427c2fe599ee",
     "https://bcr.bazel.build/modules/openssl/4.0.1.bcr.0/source.json": "e2689ff963fd358f0f7db300f41cc684e5fb596972f2508030338efea1e298e9",
     "https://bcr.bazel.build/modules/opentelemetry-cpp/1.14.2/MODULE.bazel": "089a5613c2a159c7dfde098dabfc61e966889c7d6a81a98422a84c51535ed17d",
