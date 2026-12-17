@@ -431,7 +431,20 @@ EdsClusterImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& re
     }
   }
 
+  const std::optional<Config::RawPayloadHash> raw_hash = resources[0].get().rawPayloadHash();
+  if (!using_cached_resource_ && leds_localities_.empty() && raw_hash.has_value() &&
+      last_cla_raw_hash_.has_value() && *raw_hash == *last_cla_raw_hash_) {
+    info_->configUpdateStats().update_no_rebuild_.inc();
+    onPreInitComplete();
+    return absl::OkStatus();
+  }
+
   update(cluster_load_assignment);
+  if (leds_localities_.empty()) {
+    last_cla_raw_hash_ = raw_hash;
+  } else {
+    last_cla_raw_hash_.reset();
+  }
   // If previously used a cached version, remove the subscription from the cache's
   // callbacks.
   if (using_cached_resource_) {
@@ -512,6 +525,7 @@ EdsClusterImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& ad
 }
 
 void EdsClusterImpl::onAssignmentTimeout() {
+  last_cla_raw_hash_.reset();
   // We can no longer use the assignments, remove them.
   // TODO(vishalpowar) This is not going to work for incremental updates, and we
   // need to instead change the health status to indicate the assignments are
@@ -530,6 +544,7 @@ void EdsClusterImpl::onAssignmentTimeout() {
 }
 
 void EdsClusterImpl::onCachedResourceRemoved(absl::string_view resource_name) {
+  last_cla_raw_hash_.reset();
   ASSERT(resource_name == edsServiceName());
   // Disable the timer if previously started.
   if (assignment_timeout_->enabled()) {
@@ -575,6 +590,7 @@ void EdsClusterImpl::reloadHealthyHostsHelper(const HostSharedPtr& host) {
     if (hosts_copy->size() != host_set->hosts().size()) {
       ASSERT(hosts_copy->size() == host_set->hosts().size() - 1);
       hosts_to_remove.emplace_back(host_to_exclude);
+      last_cla_raw_hash_.reset();
     }
 
     // Filter hosts per locality in case we need to exclude a host.
@@ -1055,6 +1071,7 @@ void EdsClusterImpl::onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReas
           edsServiceName());
       info_->configUpdateStats().assignment_use_cached_.inc();
       using_cached_resource_ = true;
+      last_cla_raw_hash_.reset();
       update(*cached_resource);
       return;
     }

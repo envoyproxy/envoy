@@ -131,6 +131,7 @@ public:
                const std::string& system_version_info));
   MOCK_METHOD(void, onConfigUpdateFailed,
               (Envoy::Config::ConfigUpdateFailureReason reason, const EnvoyException* e));
+  MOCK_METHOD(bool, canSkipUnchangedResource, (absl::string_view resource_name), (const, override));
 };
 
 class MockSubscription : public Subscription {

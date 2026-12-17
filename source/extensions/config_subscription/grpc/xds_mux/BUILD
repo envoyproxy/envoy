@@ -36,7 +36,9 @@ envoy_cc_library(
         "//source/common/config:utility_lib",
         "//source/common/grpc:common_lib",
         "//source/common/protobuf",
+        "//source/common/runtime:runtime_features_lib",
         "//source/extensions/config_subscription/grpc:xds_source_id_lib",
+        "@envoy_api//envoy/config/endpoint/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
     ],
 )

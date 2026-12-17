@@ -323,6 +323,45 @@ absl::flat_hash_set<Watch*> WatchMap::watchesInterestedIn(const std::string& res
   return ret;
 }
 
+bool WatchMap::canSkipUnchangedResource(absl::string_view name) const {
+  if (watches_.empty() || replay_enabled_) {
+    return false;
+  }
+  if (config_validators_ != nullptr && config_validators_->hasValidatorsForType(type_url_)) {
+    return false;
+  }
+  if (!accept_wildcard_watches_.empty() || !accept_prefix_watches_.empty()) {
+    return false;
+  }
+  if (!wildcard_watches_.empty()) {
+    // Only CDS (CdsApiImpl / CdsApiHelper) currently handles DecodedResource::isUnchanged()
+    // while preserving SOTW cluster presence.
+    static constexpr absl::string_view kClusterTypeUrl =
+        "type.googleapis.com/envoy.config.cluster.v3.Cluster";
+    if (type_url_ != kClusterTypeUrl || watches_.size() != 1 || wildcard_watches_.size() != 1) {
+      return false;
+    }
+    return (*wildcard_watches_.begin())->notified_;
+  }
+  if (XdsResourceIdentifier::hasXdsTpScheme(name)) {
+    return false;
+  }
+  const auto it = watch_interest_.find(name);
+  if (it == watch_interest_.end()) {
+    // No watch is interested in this resource; safe to skip decoding it.
+    return true;
+  }
+  for (const Watch* watch : it->second) {
+    // For EDS, empty SOTW notifications do not evict existing endpoints on the watch, so any
+    // previously notified watch still holds the last accepted ClusterLoadAssignment.
+    if (!watch->notified_ ||
+        (!eds_resources_cache_.has_value() && watch->state_of_the_world_empty_)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
                               const std::string& version_info) {
   if (watches_.empty()) {
@@ -341,7 +380,37 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
   // entry in the map is then a nice little bundle that can be fed directly into the individual
   // onConfigUpdate()s.
   absl::flat_hash_map<Watch*, std::vector<DecodedResourceRef>> per_watch_updates;
+  absl::flat_hash_set<Watch*> unchanged_present_watches;
+  const bool fast_named_lookup = wildcard_watches_.empty() && accept_wildcard_watches_.empty() &&
+                                 accept_prefix_watches_.empty();
   for (const auto& r : resources) {
+    if (r->isUnchanged()) {
+      if (fast_named_lookup) {
+        if (const auto it = watch_interest_.find(r->name()); it != watch_interest_.end()) {
+          for (Watch* interested_watch : it->second) {
+            unchanged_present_watches.insert(interested_watch);
+          }
+        }
+      } else {
+        for (Watch* wildcard_watch : wildcard_watches_) {
+          per_watch_updates[wildcard_watch].emplace_back(*r);
+        }
+      }
+      // Unchanged resources are already stored in eds_resources_cache_ and do not need re-copying.
+      interesting_resources.emplace_back(false);
+      continue;
+    }
+    if (fast_named_lookup && !XdsResourceIdentifier::hasXdsTpScheme(r->name())) {
+      const auto it = watch_interest_.find(r->name());
+      const bool has_interest = (it != watch_interest_.end() && !it->second.empty());
+      if (has_interest) {
+        for (Watch* interested_watch : it->second) {
+          per_watch_updates[interested_watch].emplace_back(*r);
+        }
+      }
+      interesting_resources.emplace_back(has_interest);
+      continue;
+    }
     const absl::flat_hash_set<Watch*>& interested_in_r = watchesInterestedIn(r->name());
     for (const auto& interested_watch : interested_in_r) {
       per_watch_updates[interested_watch].emplace_back(*r);
@@ -363,6 +432,10 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
     }
     const auto this_watch_updates = per_watch_updates.find(watch);
     if (this_watch_updates == per_watch_updates.end()) {
+      if (unchanged_present_watches.contains(watch.get())) {
+        watch->state_of_the_world_empty_ = false;
+        continue;
+      }
       // This update included no resources this watch cares about.
       // 1) If there is only a single, wildcard watch (i.e. Cluster or Listener), always call
       //    its onConfigUpdate even if just a no-op, to properly maintain state-of-the-world
@@ -406,7 +479,8 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
         const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment =
             Envoy::Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
                 resource.get()->resource());
-        eds_resources_cache_->setResource(resource.get()->name(), cluster_load_assignment);
+        eds_resources_cache_->setResource(resource.get()->name(), cluster_load_assignment,
+                                          resource.get()->rawPayloadHash());
       }
     }
     // Note: No need to remove resources from the cache, as currently only non-collection

@@ -359,6 +359,9 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_test_feature_false);
 // Test flag.
 FALSE_RUNTIME_GUARD(envoy_restart_features_test_feature);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_srds_partial_acceptance);
+// Skip decoding and downstream rebuilds for unchanged SOTW xDS resources.
+// TODO: flip to true after production validation.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_sotw_skip_unchanged_resources);
 // TODO: Flip to true after sufficient testing to enable formatter support for rate limit action
 // descriptor_value fields by default.
 FALSE_RUNTIME_GUARD(

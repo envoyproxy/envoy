@@ -44,7 +44,11 @@ public:
   void handleEstablishmentFailure() override;
 
   // A type without watches keeps no decodes.
-  void onAllWatchesRemoved() override { decode_cache_.clear(); }
+  void onAllWatchesRemoved() override {
+    decode_cache_.clear();
+    last_accepted_by_fingerprint_.clear();
+    last_accepted_name_to_fingerprint_.clear();
+  }
 
   SotwSubscriptionState(const SotwSubscriptionState&) = delete;
   SotwSubscriptionState& operator=(const SotwSubscriptionState&) = delete;
@@ -84,6 +88,15 @@ private:
   // is implied by not naming it.
   absl::flat_hash_set<std::string> names_tracked_;
   const bool explicit_wildcard_interest_{false};
+
+  struct CachedResourceInfo {
+    std::string name;
+    std::vector<std::string> aliases;
+    bool has_endpoint_stale_after{false};
+  };
+  void forgetCachedResource(absl::string_view name);
+  absl::flat_hash_map<RawPayloadHash, CachedResourceInfo> last_accepted_by_fingerprint_;
+  absl::flat_hash_map<std::string, RawPayloadHash> last_accepted_name_to_fingerprint_;
 };
 
 class SotwSubscriptionStateFactory : public SubscriptionStateFactory<SotwSubscriptionState> {

@@ -47,6 +47,11 @@ public:
   executeValidators(absl::string_view type_url,
                     const std::vector<DecodedResourcePtr>& added_resources,
                     const Protobuf::RepeatedPtrField<std::string>& removed_resources) PURE;
+
+  /**
+   * @return true if any custom config validators are registered for `type_url`.
+   */
+  virtual bool hasValidatorsForType(absl::string_view /*type_url*/) const { return false; }
 };
 
 using CustomConfigValidatorsPtr = std::unique_ptr<CustomConfigValidators>;

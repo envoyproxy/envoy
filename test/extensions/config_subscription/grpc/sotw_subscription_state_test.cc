@@ -11,6 +11,7 @@
 #include "test/mocks/event/mocks.h"
 #include "test/test_common/enum_test_utils.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/test_runtime.h"
 
 #include "absl/container/flat_hash_set.h"
 #include "gmock/gmock.h"
@@ -21,6 +22,7 @@ using testing::An;
 using testing::Contains;
 using testing::IsSubstring;
 using testing::NiceMock;
+using testing::Return;
 using testing::SizeIs;
 using testing::Throw;
 using testing::UnorderedElementsAre;
@@ -664,6 +666,192 @@ TEST_F(SotwSubscriptionStateTest, ResponseErrorNacksAndNotifiesAllWatches) {
   UpdateAck ack = state_->handleResponse(response);
   EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
   EXPECT_EQ("validator failed", ack.error_detail_.message());
+}
+
+TEST_F(SotwSubscriptionStateTest, SkipUnchangedWrappedResourcesPreservesVolatileMetadata) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+
+  auto* local_ttl_timer = new Event::MockTimer(&dispatcher_);
+  XdsMux::SotwSubscriptionState wildcard_state(
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
+      dispatcher_, resource_decoder_, /*xds_config_tracker=*/XdsConfigTrackerOptRef(),
+      /*xds_resources_delegate=*/XdsResourcesDelegateOptRef(),
+      /*target_xds_authority=*/"some_random_xds_server", /*use_namespace_matching=*/false);
+  wildcard_state.updateSubscriptionInterest({}, {});
+
+  auto make_wrapped_response = [&](const std::string& version, const std::string& nonce,
+                                   const std::string& trace_id) {
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    response.set_nonce(nonce);
+    response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+    envoy::service::discovery::v3::Resource wrapped;
+    wrapped.set_name("name1");
+    wrapped.set_version(version);
+    EXPECT_TRUE(wrapped.mutable_resource()->PackFrom(resource("name1")));
+    Protobuf::Struct meta_struct;
+    (*meta_struct.mutable_fields())["trace"].set_string_value(trace_id);
+    (*wrapped.mutable_metadata()->mutable_filter_metadata())["envoy.xds_trace"] = meta_struct;
+    EXPECT_TRUE(response.add_resources()->PackFrom(wrapped));
+    return response;
+  };
+
+  // First push decodes normally and populates the fingerprint cache.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v1"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_EQ("name1", resources[0]->name());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp1 = make_wrapped_response("v1", "n1", "trace-1");
+  wildcard_state.handleResponse(resp1);
+
+  // Second push has identical inner CLA bytes but different outer metadata/version:
+  // when callbacks allow skipping, resource is marked unchanged while carrying fresh metadata.
+  ON_CALL(callbacks_, canSkipUnchangedResource("name1")).WillByDefault(Return(true));
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v2"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_TRUE(resources[0]->isUnchanged());
+        EXPECT_EQ("name1", resources[0]->name());
+        ASSERT_TRUE(resources[0]->metadata().has_value());
+        EXPECT_EQ("trace-2", resources[0]
+                                 ->metadata()
+                                 ->filter_metadata()
+                                 .at("envoy.xds_trace")
+                                 .fields()
+                                 .at("trace")
+                                 .string_value());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp2 = make_wrapped_response("v2", "n2", "trace-2");
+  wildcard_state.handleResponse(resp2);
+
+  // Third push removes "name1" on a wildcard subscription, evicting its cached fingerprint.
+  envoy::service::discovery::v3::DiscoveryResponse empty_resp;
+  empty_resp.set_version_info("v3");
+  empty_resp.set_nonce("n3");
+  empty_resp.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v3"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        EXPECT_TRUE(resources.empty());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  wildcard_state.handleResponse(empty_resp);
+
+  // Fourth push re-adds "name1" with identical bytes: must NOT be skipped because it was removed.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v4"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp4 = make_wrapped_response("v4", "n4", "trace-4");
+  wildcard_state.handleResponse(resp4);
+}
+
+TEST_F(SotwSubscriptionStateTest, SkipUnchangedUnwrappedAndCacheEviction) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+
+  auto* local_ttl_timer = new Event::MockTimer(&dispatcher_);
+  XdsMux::SotwSubscriptionState state(
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
+      dispatcher_, resource_decoder_, /*xds_config_tracker=*/XdsConfigTrackerOptRef(),
+      /*xds_resources_delegate=*/XdsResourcesDelegateOptRef(),
+      /*target_xds_authority=*/"some_random_xds_server", /*use_namespace_matching=*/false);
+  state.updateSubscriptionInterest({"name1"}, {});
+
+  auto make_unwrapped_response = [&](const std::string& version, const std::string& nonce,
+                                     bool set_stale_after = false) {
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    response.set_nonce(nonce);
+    response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+    auto cla = resource("name1");
+    if (set_stale_after) {
+      cla.mutable_policy()->mutable_endpoint_stale_after()->set_seconds(10);
+    }
+    EXPECT_TRUE(response.add_resources()->PackFrom(cla));
+    return response;
+  };
+
+  // First unwrapped push populates the cache.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v1"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp1 = make_unwrapped_response("v1", "n1");
+  state.handleResponse(resp1);
+
+  // Second identical unwrapped push is skipped when callback permits.
+  ON_CALL(callbacks_, canSkipUnchangedResource("name1")).WillByDefault(Return(true));
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v2"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_TRUE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp2 = make_unwrapped_response("v2", "n2");
+  state.handleResponse(resp2);
+
+  // Removing subscription interest evicts the cached fingerprint.
+  state.updateSubscriptionInterest({}, {"name1"});
+  state.updateSubscriptionInterest({"name1"}, {});
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v3"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp3 = make_unwrapped_response("v3", "n3");
+  state.handleResponse(resp3);
+
+  // TTL expiry evicts the cached fingerprint.
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, ""));
+  state.ttlExpiryCallback({"name1"});
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v4"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp4 = make_unwrapped_response("v4", "n4");
+  state.handleResponse(resp4);
+
+  // onAllWatchesRemoved() clears the cache.
+  state.onAllWatchesRemoved();
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v5"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp5 = make_unwrapped_response("v5", "n5");
+  state.handleResponse(resp5);
+
+  // Resources with endpoint_stale_after are never skipped.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v6"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp6 = make_unwrapped_response("v6", "n6", /*set_stale_after=*/true);
+  state.handleResponse(resp6);
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v7"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp7 = make_unwrapped_response("v7", "n7", /*set_stale_after=*/true);
+  state.handleResponse(resp7);
 }
 
 } // namespace

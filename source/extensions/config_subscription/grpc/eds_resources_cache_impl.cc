@@ -10,7 +10,22 @@ namespace Config {
 void EdsResourcesCacheImpl::setResource(
     absl::string_view resource_name,
     const envoy::config::endpoint::v3::ClusterLoadAssignment& resource) {
-  resources_map_.insert_or_assign(resource_name, ResourceData(resource));
+  setResource(resource_name, resource, std::nullopt);
+}
+
+void EdsResourcesCacheImpl::setResource(
+    absl::string_view resource_name,
+    const envoy::config::endpoint::v3::ClusterLoadAssignment& resource,
+    std::optional<RawPayloadHash> raw_hash) {
+  if (raw_hash.has_value()) {
+    if (auto it = resources_map_.find(resource_name); it != resources_map_.end() &&
+                                                      it->second.raw_hash_.has_value() &&
+                                                      *it->second.raw_hash_ == *raw_hash) {
+      it->second.removal_cbs_.clear();
+      return;
+    }
+  }
+  resources_map_.insert_or_assign(resource_name, ResourceData(resource, raw_hash));
 }
 
 void EdsResourcesCacheImpl::removeResource(absl::string_view resource_name) {

@@ -335,6 +335,48 @@ TEST_F(EdsTest, OnConfigUpdateSuccess) {
             stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
 }
 
+// Validate that identical RawPayloadHash short-circuits EdsClusterImpl::onConfigUpdate() and
+// that a changed payload updates hosts normally.
+TEST_F(EdsTest, UnchangedRawPayloadHashSkipsRebuild) {
+  initialize();
+  auto make_cla = [](uint32_t port) {
+    envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+    cla.set_cluster_name("fare");
+    auto* ep = cla.add_endpoints()->add_lb_endpoints()->mutable_endpoint()->mutable_address();
+    ep->mutable_socket_address()->set_address("127.0.0.1");
+    ep->mutable_socket_address()->set_port_value(port);
+    return cla;
+  };
+  auto push_raw = [this](const envoy::config::endpoint::v3::ClusterLoadAssignment& cla,
+                         const std::string& version) {
+    Protobuf::RepeatedPtrField<Protobuf::Any> resources;
+    std::ignore = resources.Add()->PackFrom(cla);
+    const auto decoded =
+        TestUtility::decodeResources<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+            resources, version, "cluster_name");
+    ASSERT_TRUE(decoded.refvec_[0].get().rawPayloadHash().has_value());
+    EXPECT_OK(eds_callbacks_->onConfigUpdate(decoded.refvec_, version));
+  };
+
+  push_raw(make_cla(80), "v1");
+  EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(0UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+
+  // Identical payload hits the RawPayloadHash fast path and increments update_no_rebuild.
+  push_raw(make_cla(80), "v2");
+  EXPECT_EQ(1UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+
+  // Mutated payload applies the update.
+  push_raw(make_cla(81), "v3");
+  EXPECT_EQ(1UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  EXPECT_EQ(81U,
+            cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->ip()->port());
+}
+
 // Validate that delta-style onConfigUpdate() with the expected cluster accepts config.
 TEST_F(EdsTest, DeltaOnConfigUpdateSuccess) {
   envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;

@@ -2,8 +2,11 @@
 
 #include <algorithm>
 
+#include "envoy/config/endpoint/v3/endpoint.pb.h"
+
 #include "source/common/common/cleanup.h"
 #include "source/common/config/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/config_subscription/grpc/xds_source_id.h"
 
 namespace Envoy {
@@ -31,6 +34,7 @@ void SotwSubscriptionState::updateSubscriptionInterest(
   }
   for (const auto& r : cur_removed) {
     names_tracked_.erase(r);
+    forgetCachedResource(r);
   }
   // Only a change in the names that are sent changes the request.
   if (std::any_of(cur_added.begin(), cur_added.end(),
@@ -75,10 +79,37 @@ void SotwSubscriptionState::markStreamFresh(bool) {
   clearDynamicContextChanged();
 }
 
+void SotwSubscriptionState::forgetCachedResource(absl::string_view name) {
+  auto it = last_accepted_name_to_fingerprint_.find(name);
+  if (it == last_accepted_name_to_fingerprint_.end()) {
+    return;
+  }
+  last_accepted_by_fingerprint_.erase(it->second);
+  last_accepted_name_to_fingerprint_.erase(it);
+}
+
 void SotwSubscriptionState::handleGoodResponse(
     envoy::service::discovery::v3::DiscoveryResponse& message) {
   Protobuf::Arena batch_arena(resource_decoder_->arenaOptions());
   std::vector<DecodedResourcePtr> non_heartbeat_resources;
+  non_heartbeat_resources.reserve(message.resources().size());
+
+  const bool skip_unchanged =
+      !xds_resources_delegate_.has_value() && !reuse_unchanged_resources_ &&
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.sotw_skip_unchanged_resources");
+  static constexpr absl::string_view kClaTypeUrl =
+      "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment";
+  const bool is_eds = (message.type_url() == kClaTypeUrl);
+
+  struct PendingAcceptedEntry {
+    RawPayloadHash fp;
+    CachedResourceInfo info;
+  };
+  std::vector<PendingAcceptedEntry> pending_accepted;
+  if (skip_unchanged) {
+    pending_accepted.reserve(message.resources().size());
+  }
+
   // A rejected response must not become the cache's reference.
   bool decoded_all = false;
   Cleanup abort_cache_update([this, &decoded_all]() {
@@ -96,6 +127,85 @@ void SotwSubscriptionState::handleGoodResponse(
             fmt::format("type URL {} embedded in an individual Any does not match "
                         "the message-wide type URL {} in DiscoveryResponse {}",
                         any.type_url(), message.type_url(), message.DebugString()));
+      }
+
+      if (skip_unchanged) {
+        envoy::service::discovery::v3::Resource wrapped;
+        const bool is_wrapped = any.Is<envoy::service::discovery::v3::Resource>();
+        const Protobuf::Any* inner_any = &any;
+        bool has_resource = true;
+        if (is_wrapped) {
+          THROW_IF_NOT_OK(MessageUtil::unpackTo(any, wrapped));
+          has_resource = wrapped.has_resource();
+          inner_any = &wrapped.resource();
+        }
+        if (has_resource && !last_accepted_by_fingerprint_.empty()) {
+          const RawPayloadHash fp = computeRawPayloadHash(*inner_any);
+          if (const auto it = last_accepted_by_fingerprint_.find(fp);
+              it != last_accepted_by_fingerprint_.end() && !it->second.has_endpoint_stale_after) {
+            const CachedResourceInfo& cached = it->second;
+            bool wrapper_matches = true;
+            if (is_wrapped) {
+              if (wrapped.name() != cached.name ||
+                  static_cast<size_t>(wrapped.aliases_size()) != cached.aliases.size()) {
+                wrapper_matches = false;
+              } else {
+                for (int i = 0; i < wrapped.aliases_size(); ++i) {
+                  if (wrapped.aliases(i) != cached.aliases[i]) {
+                    wrapper_matches = false;
+                    break;
+                  }
+                }
+              }
+            }
+            if (wrapper_matches && callbacks().canSkipUnchangedResource(cached.name)) {
+              std::optional<std::chrono::milliseconds> ttl =
+                  (is_wrapped && wrapped.has_ttl())
+                      ? std::make_optional(std::chrono::milliseconds(
+                            DurationUtil::durationToMilliseconds(wrapped.ttl())))
+                      : std::nullopt;
+              std::optional<envoy::config::core::v3::Metadata> metadata =
+                  (is_wrapped && wrapped.has_metadata()) ? std::make_optional(wrapped.metadata())
+                                                         : std::nullopt;
+              auto unchanged = DecodedResourceImpl::unchanged(cached.name, cached.aliases,
+                                                              message.version_info(), ttl,
+                                                              std::move(metadata), fp);
+              setResourceTtl(*unchanged);
+              non_heartbeat_resources.push_back(std::move(unchanged));
+              continue;
+            }
+          }
+        }
+        // Cache miss: decode using the already-unpacked Resource wrapper when wrapped.
+        DecodedResourceImplPtr decoded_resource;
+        if (is_wrapped) {
+          wrapped.set_version(message.version_info());
+          decoded_resource =
+              DecodedResourceImpl::fromResource(*resource_decoder_, wrapped, batch_arena);
+        } else {
+          decoded_resource = THROW_OR_RETURN_VALUE(
+              DecodedResourceImpl::fromResource(*resource_decoder_, any, message.version_info(),
+                                                batch_arena),
+              DecodedResourceImplPtr);
+        }
+        setResourceTtl(*decoded_resource);
+        if (isHeartbeatResource(*decoded_resource, message.version_info())) {
+          continue;
+        }
+        if (const auto fp = decoded_resource->rawPayloadHash(); fp.has_value()) {
+          bool has_stale_after = false;
+          if (is_eds && decoded_resource->hasResource()) {
+            const auto& cla =
+                Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+                    decoded_resource->resource());
+            has_stale_after = PROTOBUF_GET_MS_OR_DEFAULT(cla.policy(), endpoint_stale_after, 0) > 0;
+          }
+          pending_accepted.push_back(PendingAcceptedEntry{
+              *fp, CachedResourceInfo{decoded_resource->name(), decoded_resource->aliases(),
+                                      has_stale_after}});
+        }
+        non_heartbeat_resources.push_back(std::move(decoded_resource));
+        continue;
       }
 
       DecodedResourcePtr decoded_resource;
@@ -128,6 +238,32 @@ void SotwSubscriptionState::handleGoodResponse(
   // Now that we're passed onConfigUpdate() without an exception thrown, we know we're good.
   last_good_version_info_ = message.version_info();
   last_good_nonce_ = message.nonce();
+
+  if (skip_unchanged) {
+    const bool is_wildcard =
+        names_tracked_.empty() || names_tracked_.contains(Envoy::Config::Wildcard);
+    if (is_wildcard && !last_accepted_name_to_fingerprint_.empty()) {
+      absl::flat_hash_set<absl::string_view> present_names;
+      present_names.reserve(non_heartbeat_resources.size());
+      for (const auto& r : non_heartbeat_resources) {
+        present_names.insert(r->name());
+      }
+      std::vector<std::string> removed_names;
+      for (const auto& [cached_name, _] : last_accepted_name_to_fingerprint_) {
+        if (!present_names.contains(cached_name)) {
+          removed_names.push_back(cached_name);
+        }
+      }
+      for (const auto& removed_name : removed_names) {
+        forgetCachedResource(removed_name);
+      }
+    }
+    for (auto& entry : pending_accepted) {
+      forgetCachedResource(entry.info.name);
+      last_accepted_name_to_fingerprint_[entry.info.name] = entry.fp;
+      last_accepted_by_fingerprint_[entry.fp] = std::move(entry.info);
+    }
+  }
 
   // Processing point when resources are successfully ingested.
   if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
@@ -235,6 +371,7 @@ SotwSubscriptionState::getNextRequestInternal() {
 void SotwSubscriptionState::ttlExpiryCallback(const std::vector<std::string>& expired) {
   Protobuf::RepeatedPtrField<std::string> removed_resources;
   for (const auto& resource : expired) {
+    forgetCachedResource(resource);
     removed_resources.Add(std::string(resource));
   }
   callbacks().onConfigUpdate({}, removed_resources, "");

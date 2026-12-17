@@ -199,6 +199,7 @@ envoy_cc_library(
     name = "eds_resources_cache_interface",
     hdrs = ["eds_resources_cache.h"],
     deps = [
+        ":subscription_interface",
         "//envoy/common:optref_lib",
         "//envoy/common:pure_lib",
         "@abseil-cpp//absl/strings",

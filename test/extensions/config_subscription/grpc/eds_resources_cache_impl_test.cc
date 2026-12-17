@@ -361,5 +361,43 @@ TEST_F(EdsResourcesCacheImplTest, DisableExpiredCacheResource) {
   EXPECT_EQ(0, callback.calls_counter_map_["foo_cla"]);
 }
 
+// Validates that matching RawPayloadHash skips replacing the stored proto while
+// still clearing registered removal callbacks, and a different hash updates it.
+TEST_F(EdsResourcesCacheImplTest, RawPayloadHashSkipsCopyAndClearsRemovalCallbacks) {
+  ResourceRemovalCallbackCounter callback;
+
+  ClusterLoadAssignment resource1;
+  resource1.set_cluster_name("foo");
+  const RawPayloadHash hash1{10, 0x1111, 0x2222};
+  resources_cache_.setResource("foo_cla", resource1, hash1);
+
+  const auto fetched1 = resources_cache_.getResource("foo_cla", &callback);
+  ASSERT_TRUE(fetched1.has_value());
+  const ClusterLoadAssignment* stored_ptr1 = &fetched1.ref();
+
+  // Same hash skips replacing the stored proto instance, but clears removal callbacks.
+  ClusterLoadAssignment same_hash_payload;
+  same_hash_payload.set_cluster_name("should_not_replace");
+  resources_cache_.setResource("foo_cla", same_hash_payload, hash1);
+  const auto fetched2 = resources_cache_.getResource("foo_cla", nullptr);
+  ASSERT_TRUE(fetched2.has_value());
+  EXPECT_EQ(stored_ptr1, &fetched2.ref());
+  EXPECT_EQ("foo", fetched2->cluster_name());
+
+  // Removing the resource now should NOT fire the earlier callback.
+  resources_cache_.removeResource("foo_cla");
+  EXPECT_EQ(0, callback.calls_counter_map_["foo_cla"]);
+
+  // Re-adding and updating with a different hash replaces the stored proto.
+  resources_cache_.setResource("foo_cla", resource1, hash1);
+  ClusterLoadAssignment resource2;
+  resource2.set_cluster_name("foo_updated");
+  const RawPayloadHash hash2{12, 0x3333, 0x4444};
+  resources_cache_.setResource("foo_cla", resource2, hash2);
+  const auto fetched3 = resources_cache_.getResource("foo_cla", nullptr);
+  ASSERT_TRUE(fetched3.has_value());
+  EXPECT_EQ("foo_updated", fetched3->cluster_name());
+}
+
 } // namespace Config
 } // namespace Envoy
