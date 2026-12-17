@@ -2044,7 +2044,7 @@ TEST_F(RouterRequestCompleteReportTest, ResponseEndingOnHeadersReportsCompleteOn
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), true);
 }
 
-TEST_F(RouterRequestCompleteReportTest, ResponseEndingOnTrailersReportsCompleteOnce) {
+TEST_F(RouterRequestCompleteReportTest, ResponseEndingOnTrailersReportsHeadersAndComplete) {
   startRequest();
   // The headers report once, and the trailers end the response with one more report.
   EXPECT_CALL(outlierDetector(),
