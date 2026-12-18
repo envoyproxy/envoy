@@ -35,7 +35,7 @@ protected:
     uint64_t chunks_remaining_{NumChunks};
     std::function<void()>& get_headers_hook_;
     std::function<void()>& next_chunk_hook_;
-    std::function<void()>& destroy_hook_;
+    std::function<void()> destroy_hook_;
   };
 
   AdminStreamingTest() : AdminRequestTestBase(Network::Address::IpVersion::v4) {
