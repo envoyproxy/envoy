@@ -24,9 +24,9 @@ check_removed_fips_define = rule(
 
 # define name -> replacement guidance
 _REMOVED_DEFINES = {
-    "engine": "--@proxy-wasm-cpp-host//bazel:engine=<engine>",
-    "wasm": "--@proxy-wasm-cpp-host//bazel:engine=<engine> (eg =disabled, =v8, =wasmtime)",
-    "sockmap": "--//bazel:enable_sockmap=True",
+    "engine": "--@proxy-wasm-cpp-host//bazel:engine=<engine> (see bazel/README.md)",
+    "wasm": "--@proxy-wasm-cpp-host//bazel:engine=<engine> (eg =disabled, =v8, =wasmtime, see bazel/README.md)",
+    "sockmap": "--//bazel:enable_sockmap=True (see docs/root/configuration/other_features/sockmap.rst)",
 }
 
 def _check_removed_defines_impl(ctx):
