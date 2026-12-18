@@ -84,8 +84,16 @@ void SotwSubscriptionState::forgetCachedResource(absl::string_view name) {
   if (it == last_accepted_name_to_fingerprint_.end()) {
     return;
   }
-  last_accepted_by_fingerprint_.erase(it->second);
+  if (auto fp_it = last_accepted_by_fingerprint_.find(it->second);
+      fp_it != last_accepted_by_fingerprint_.end() && fp_it->second.name == name) {
+    last_accepted_by_fingerprint_.erase(fp_it);
+  }
   last_accepted_name_to_fingerprint_.erase(it);
+}
+
+void SotwSubscriptionState::clearCachedResources() {
+  last_accepted_by_fingerprint_.clear();
+  last_accepted_name_to_fingerprint_.clear();
 }
 
 void SotwSubscriptionState::handleGoodResponse(
@@ -93,34 +101,73 @@ void SotwSubscriptionState::handleGoodResponse(
   Protobuf::Arena batch_arena(resource_decoder_->arenaOptions());
   std::vector<DecodedResourcePtr> non_heartbeat_resources;
   non_heartbeat_resources.reserve(message.resources().size());
+  // Keeps replaced unchanged resources alive so absl::string_view keys in seen_names stay valid.
+  std::vector<DecodedResourcePtr> replaced_unchanged;
 
+  const bool xds_config_tracker_enabled =
+      xds_config_tracker_.has_value() && xds_config_tracker_->enabled();
   const bool skip_unchanged =
       !xds_resources_delegate_.has_value() && !reuse_unchanged_resources_ &&
+      !xds_config_tracker_enabled && resource_decoder_->isDeterministic() &&
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.sotw_skip_unchanged_resources");
+  if (!skip_unchanged) {
+    clearCachedResources();
+  }
   static constexpr absl::string_view kClaTypeUrl =
       "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment";
   const bool is_eds = (message.type_url() == kClaTypeUrl);
 
+  struct SeenResource {
+    size_t non_heartbeat_idx;
+    int msg_idx;
+    bool is_unchanged;
+  };
+  absl::flat_hash_map<absl::string_view, SeenResource> seen_names;
   struct PendingAcceptedEntry {
-    RawPayloadHash fp;
+    std::string name;
+    std::optional<RawPayloadHash> fp;
     CachedResourceInfo info;
   };
   std::vector<PendingAcceptedEntry> pending_accepted;
   if (skip_unchanged) {
+    seen_names.reserve(message.resources().size());
     pending_accepted.reserve(message.resources().size());
   }
 
-  // A rejected response must not become the cache's reference.
+  // A rejected response must not become the cache's reference. For the fingerprint cache, a
+  // partially applied and then rejected response may have mutated consumer state, so clear both
+  // maps unless this response is accepted and committed below.
   bool decoded_all = false;
-  Cleanup abort_cache_update([this, &decoded_all]() {
+  bool fingerprint_update_committed = false;
+  Cleanup abort_cache_update([this, skip_unchanged, &decoded_all, &fingerprint_update_committed]() {
     if (reuse_unchanged_resources_ && !decoded_all) {
       decode_cache_.abortUpdate();
     }
+    if (skip_unchanged && !fingerprint_update_committed) {
+      clearCachedResources();
+    }
   });
+
+  auto redecode_unchanged = [&](SeenResource& seen) {
+    if (!seen.is_unchanged) {
+      return;
+    }
+    const Protobuf::Any& prev_any = message.resources(seen.msg_idx);
+    const std::optional<RawPayloadHash> prev_fp =
+        non_heartbeat_resources[seen.non_heartbeat_idx]->rawPayloadHash();
+    DecodedResourceImplPtr redecoded = THROW_OR_RETURN_VALUE(
+        DecodedResourceImpl::fromResource(*resource_decoder_, prev_any, message.version_info(),
+                                          batch_arena, prev_fp),
+        DecodedResourceImplPtr);
+    replaced_unchanged.push_back(std::move(non_heartbeat_resources[seen.non_heartbeat_idx]));
+    non_heartbeat_resources[seen.non_heartbeat_idx] = std::move(redecoded);
+    seen.is_unchanged = false;
+  };
 
   {
     const auto scoped_update = ttl_.scopedTtlUpdate();
-    for (const auto& any : message.resources()) {
+    for (int msg_idx = 0; msg_idx < message.resources_size(); ++msg_idx) {
+      const auto& any = message.resources(msg_idx);
       if (!any.Is<envoy::service::discovery::v3::Resource>() &&
           any.type_url() != message.type_url()) {
         throwEnvoyExceptionOrPanic(
@@ -139,13 +186,14 @@ void SotwSubscriptionState::handleGoodResponse(
           has_resource = wrapped.has_resource();
           inner_any = &wrapped.resource();
         }
-        if (has_resource && !last_accepted_by_fingerprint_.empty()) {
-          const RawPayloadHash fp = computeRawPayloadHash(*inner_any);
-          if (const auto it = last_accepted_by_fingerprint_.find(fp);
-              it != last_accepted_by_fingerprint_.end() && !it->second.has_endpoint_stale_after) {
+        const std::optional<RawPayloadHash> fp =
+            has_resource ? std::make_optional(computeRawPayloadHash(*inner_any)) : std::nullopt;
+        if (fp.has_value() && !last_accepted_by_fingerprint_.empty()) {
+          if (const auto it = last_accepted_by_fingerprint_.find(*fp);
+              it != last_accepted_by_fingerprint_.end()) {
             const CachedResourceInfo& cached = it->second;
-            bool wrapper_matches = true;
-            if (is_wrapped) {
+            bool wrapper_matches = (is_wrapped == cached.is_wrapped);
+            if (wrapper_matches && is_wrapped) {
               if (wrapped.name() != cached.name ||
                   static_cast<size_t>(wrapped.aliases_size()) != cached.aliases.size()) {
                 wrapper_matches = false;
@@ -159,52 +207,69 @@ void SotwSubscriptionState::handleGoodResponse(
               }
             }
             if (wrapper_matches && callbacks().canSkipUnchangedResource(cached.name)) {
-              std::optional<std::chrono::milliseconds> ttl =
-                  (is_wrapped && wrapped.has_ttl())
-                      ? std::make_optional(std::chrono::milliseconds(
-                            DurationUtil::durationToMilliseconds(wrapped.ttl())))
-                      : std::nullopt;
-              std::optional<envoy::config::core::v3::Metadata> metadata =
-                  (is_wrapped && wrapped.has_metadata()) ? std::make_optional(wrapped.metadata())
-                                                         : std::nullopt;
-              auto unchanged = DecodedResourceImpl::unchanged(cached.name, cached.aliases,
-                                                              message.version_info(), ttl,
-                                                              std::move(metadata), fp);
-              setResourceTtl(*unchanged);
-              non_heartbeat_resources.push_back(std::move(unchanged));
-              continue;
+              if (auto seen_it = seen_names.find(cached.name); seen_it != seen_names.end()) {
+                // Duplicate resource name in one response: decode both on the slow path so
+                // consumers still observe and reject duplicates.
+                redecode_unchanged(seen_it->second);
+              } else {
+                std::optional<std::chrono::milliseconds> ttl =
+                    (is_wrapped && wrapped.has_ttl())
+                        ? std::make_optional(std::chrono::milliseconds(
+                              DurationUtil::durationToMilliseconds(wrapped.ttl())))
+                        : std::nullopt;
+                std::optional<envoy::config::core::v3::Metadata> metadata =
+                    (is_wrapped && wrapped.has_metadata()) ? std::make_optional(wrapped.metadata())
+                                                           : std::nullopt;
+                auto unchanged = DecodedResourceImpl::unchanged(cached.name, cached.aliases,
+                                                                message.version_info(), ttl,
+                                                                std::move(metadata), *fp);
+                setResourceTtl(*unchanged);
+                const size_t nh_idx = non_heartbeat_resources.size();
+                non_heartbeat_resources.push_back(std::move(unchanged));
+                seen_names.emplace(non_heartbeat_resources.back()->name(),
+                                   SeenResource{nh_idx, msg_idx, /*is_unchanged=*/true});
+                continue;
+              }
             }
           }
         }
-        // Cache miss: decode using the already-unpacked Resource wrapper when wrapped.
+        // Cache miss or duplicate: decode using the already-unpacked Resource wrapper when wrapped,
+        // passing the already-computed fingerprint.
         DecodedResourceImplPtr decoded_resource;
         if (is_wrapped) {
           wrapped.set_version(message.version_info());
           decoded_resource =
-              DecodedResourceImpl::fromResource(*resource_decoder_, wrapped, batch_arena);
+              DecodedResourceImpl::fromResource(*resource_decoder_, wrapped, batch_arena, fp);
         } else {
           decoded_resource = THROW_OR_RETURN_VALUE(
               DecodedResourceImpl::fromResource(*resource_decoder_, any, message.version_info(),
-                                                batch_arena),
+                                                batch_arena, fp),
               DecodedResourceImplPtr);
         }
         setResourceTtl(*decoded_resource);
         if (isHeartbeatResource(*decoded_resource, message.version_info())) {
           continue;
         }
-        if (const auto fp = decoded_resource->rawPayloadHash(); fp.has_value()) {
-          bool has_stale_after = false;
-          if (is_eds && decoded_resource->hasResource()) {
-            const auto& cla =
-                Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
-                    decoded_resource->resource());
-            has_stale_after = PROTOBUF_GET_MS_OR_DEFAULT(cla.policy(), endpoint_stale_after, 0) > 0;
-          }
-          pending_accepted.push_back(PendingAcceptedEntry{
-              *fp, CachedResourceInfo{decoded_resource->name(), decoded_resource->aliases(),
-                                      has_stale_after}});
+        if (auto seen_it = seen_names.find(decoded_resource->name()); seen_it != seen_names.end()) {
+          redecode_unchanged(seen_it->second);
         }
+        bool cacheable = fp.has_value() && decoded_resource->hasResource();
+        if (cacheable && is_eds) {
+          const auto& cla =
+              Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+                  decoded_resource->resource());
+          if (PROTOBUF_GET_MS_OR_DEFAULT(cla.policy(), endpoint_stale_after, 0) > 0 ||
+              !cla.policy().drop_overloads().empty()) {
+            cacheable = false;
+          }
+        }
+        pending_accepted.push_back(PendingAcceptedEntry{
+            decoded_resource->name(), cacheable ? fp : std::nullopt,
+            CachedResourceInfo{decoded_resource->name(), decoded_resource->aliases(), is_wrapped}});
+        const size_t nh_idx = non_heartbeat_resources.size();
         non_heartbeat_resources.push_back(std::move(decoded_resource));
+        seen_names.emplace(non_heartbeat_resources.back()->name(),
+                           SeenResource{nh_idx, msg_idx, /*is_unchanged=*/false});
         continue;
       }
 
@@ -243,14 +308,9 @@ void SotwSubscriptionState::handleGoodResponse(
     const bool is_wildcard =
         names_tracked_.empty() || names_tracked_.contains(Envoy::Config::Wildcard);
     if (is_wildcard && !last_accepted_name_to_fingerprint_.empty()) {
-      absl::flat_hash_set<absl::string_view> present_names;
-      present_names.reserve(non_heartbeat_resources.size());
-      for (const auto& r : non_heartbeat_resources) {
-        present_names.insert(r->name());
-      }
       std::vector<std::string> removed_names;
       for (const auto& [cached_name, _] : last_accepted_name_to_fingerprint_) {
-        if (!present_names.contains(cached_name)) {
+        if (!seen_names.contains(cached_name)) {
           removed_names.push_back(cached_name);
         }
       }
@@ -259,14 +319,17 @@ void SotwSubscriptionState::handleGoodResponse(
       }
     }
     for (auto& entry : pending_accepted) {
-      forgetCachedResource(entry.info.name);
-      last_accepted_name_to_fingerprint_[entry.info.name] = entry.fp;
-      last_accepted_by_fingerprint_[entry.fp] = std::move(entry.info);
+      forgetCachedResource(entry.name);
+      if (entry.fp.has_value()) {
+        last_accepted_name_to_fingerprint_[entry.name] = *entry.fp;
+        last_accepted_by_fingerprint_[*entry.fp] = std::move(entry.info);
+      }
     }
+    fingerprint_update_committed = true;
   }
 
   // Processing point when resources are successfully ingested.
-  if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
+  if (xds_config_tracker_enabled) {
     xds_config_tracker_->onConfigAcceptedWithResponse(message, non_heartbeat_resources);
   }
 

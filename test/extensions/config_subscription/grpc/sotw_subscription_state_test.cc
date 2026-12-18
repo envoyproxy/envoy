@@ -839,6 +839,7 @@ TEST_F(SotwSubscriptionStateTest, SkipUnchangedUnwrappedAndCacheEviction) {
       .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
         ASSERT_EQ(1, resources.size());
         EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_TRUE(resources[0]->rawPayloadHash().has_value());
       });
   EXPECT_CALL(*local_ttl_timer, disableTimer());
   auto resp6 = make_unwrapped_response("v6", "n6", /*set_stale_after=*/true);
@@ -848,10 +849,254 @@ TEST_F(SotwSubscriptionStateTest, SkipUnchangedUnwrappedAndCacheEviction) {
       .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
         ASSERT_EQ(1, resources.size());
         EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_TRUE(resources[0]->rawPayloadHash().has_value());
       });
   EXPECT_CALL(*local_ttl_timer, disableTimer());
   auto resp7 = make_unwrapped_response("v7", "n7", /*set_stale_after=*/true);
   state.handleResponse(resp7);
+}
+
+TEST_F(SotwSubscriptionStateTest, SkipUnchangedClearedOnRejectAndGuardToggle) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+
+  auto* local_ttl_timer = new Event::MockTimer(&dispatcher_);
+  XdsMux::SotwSubscriptionState state(
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
+      dispatcher_, resource_decoder_, /*xds_config_tracker=*/XdsConfigTrackerOptRef(),
+      /*xds_resources_delegate=*/XdsResourcesDelegateOptRef(),
+      /*target_xds_authority=*/"some_random_xds_server", /*use_namespace_matching=*/false);
+  state.updateSubscriptionInterest({"name1", "name2"}, {});
+  ON_CALL(callbacks_, canSkipUnchangedResource(_)).WillByDefault(Return(true));
+
+  auto make_response = [](const std::string& version, const std::string& nonce,
+                          const std::vector<std::pair<std::string, uint32_t>>& items) {
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    response.set_nonce(nonce);
+    response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+    for (const auto& [name, overprovisioning] : items) {
+      envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+      cla.set_cluster_name(name);
+      cla.mutable_policy()->mutable_overprovisioning_factor()->set_value(overprovisioning);
+      EXPECT_TRUE(response.add_resources()->PackFrom(cla));
+    }
+    return response;
+  };
+
+  // Accept v1: both resources cached.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v1"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(2, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_FALSE(resources[1]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp1 = make_response("v1", "n1", {{"name1", 140}, {"name2", 140}});
+  state.handleResponse(resp1);
+
+  // Partially-applied then rejected v2 clears the fingerprint cache so a rollback to v1 is NOT
+  // skipped.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v2"))
+      .WillOnce(Throw(EnvoyException("partial apply then reject")));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, _));
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp2 = make_response("v2", "n2", {{"name1", 200}, {"name2", 300}});
+  state.handleResponse(resp2);
+
+  // Rollback to v1 bytes must decode fresh rather than hitting stale fingerprints.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v3"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(2, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_FALSE(resources[1]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp3 = make_response("v3", "n3", {{"name1", 140}, {"name2", 140}});
+  state.handleResponse(resp3);
+
+  // Toggling the reloadable guard OFF clears the fingerprint cache and computes no hashes.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.sotw_skip_unchanged_resources", "false"}});
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v4"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(2, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_FALSE(resources[0]->rawPayloadHash().has_value());
+        EXPECT_FALSE(resources[1]->rawPayloadHash().has_value());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp4 = make_response("v4", "n4", {{"name1", 200}, {"name2", 200}});
+  state.handleResponse(resp4);
+
+  // Toggling the guard back ON and sending v1 bytes must NOT falsely match pre-toggle cache.
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v5"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(2, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_FALSE(resources[1]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp5 = make_response("v5", "n5", {{"name1", 140}, {"name2", 140}});
+  state.handleResponse(resp5);
+}
+
+TEST_F(SotwSubscriptionStateTest, SkipUnchangedGuardrails) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+
+  NiceMock<MockXdsConfigTracker> config_tracker;
+  config_tracker.enabled_ = true;
+  auto* local_ttl_timer = new Event::MockTimer(&dispatcher_);
+  XdsMux::SotwSubscriptionState state(
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
+      dispatcher_, resource_decoder_, makeOptRef<XdsConfigTracker>(config_tracker),
+      /*xds_resources_delegate=*/XdsResourcesDelegateOptRef(),
+      /*target_xds_authority=*/"some_random_xds_server", /*use_namespace_matching=*/false);
+  state.updateSubscriptionInterest({"name1"}, {});
+  ON_CALL(callbacks_, canSkipUnchangedResource("name1")).WillByDefault(Return(true));
+
+  auto make_cla_response =
+      [](const std::string& version, const std::string& nonce,
+         const std::vector<envoy::config::endpoint::v3::ClusterLoadAssignment>& clas) {
+        envoy::service::discovery::v3::DiscoveryResponse response;
+        response.set_version_info(version);
+        response.set_nonce(nonce);
+        response.set_type_url(
+            Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+        for (const auto& cla : clas) {
+          EXPECT_TRUE(response.add_resources()->PackFrom(cla));
+        }
+        return response;
+      };
+
+  auto base_cla = resource("name1");
+
+  // Active XdsConfigTracker disables skipping so tracker never dereferences a null resource.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v1"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(config_tracker, onConfigAccepted(_, _))
+      .WillOnce([](absl::string_view, const std::vector<DecodedResourcePtr>& resources) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_TRUE(resources[0]->hasResource());
+        EXPECT_EQ("name1",
+                  Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+                      resources[0]->resource())
+                      .cluster_name());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp1 = make_cla_response("v1", "n1", {base_cla});
+  state.handleResponse(resp1);
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v2"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(config_tracker, onConfigAccepted(_, _));
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp2 = make_cla_response("v2", "n2", {base_cla});
+  state.handleResponse(resp2);
+
+  // Disable tracker: first push populates cache, second skips.
+  config_tracker.enabled_ = false;
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v3"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp3 = make_cla_response("v3", "n3", {base_cla});
+  state.handleResponse(resp3);
+
+  // Duplicate unchanged resource names in one response take the slow path for both copies.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v4"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(2, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_FALSE(resources[1]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp4 = make_cla_response("v4", "n4", {base_cla, base_cla});
+  state.handleResponse(resp4);
+
+  // Duplicate [unchanged, mutated] in one response also decodes both copies.
+  auto mutated_cla = base_cla;
+  mutated_cla.mutable_policy()->mutable_overprovisioning_factor()->set_value(200);
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v5"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(2, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_FALSE(resources[1]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp5 = make_cla_response("v5", "n5", {base_cla, mutated_cla});
+  state.handleResponse(resp5);
+
+  // EDS assignment with drop_overloads is never cached/skipped so runtime drop limits apply.
+  auto drop_cla = base_cla;
+  auto* drop = drop_cla.mutable_policy()->add_drop_overloads();
+  drop->set_category("throttle");
+  drop->mutable_drop_percentage()->set_numerator(50);
+  drop->mutable_drop_percentage()->set_denominator(envoy::type::v3::FractionalPercent::HUNDRED);
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v6"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp6 = make_cla_response("v6", "n6", {drop_cla});
+  state.handleResponse(resp6);
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v7"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp7 = make_cla_response("v7", "n7", {drop_cla});
+  state.handleResponse(resp7);
+
+  // Non-deterministic decoder disables skipping.
+  auto non_deterministic_decoder = std::make_shared<NiceMock<MockOpaqueResourceDecoder>>();
+  ON_CALL(*non_deterministic_decoder, isDeterministic()).WillByDefault(Return(false));
+  ON_CALL(*non_deterministic_decoder, decodeResource(_, _))
+      .WillByDefault([&](const Protobuf::Any& any, Protobuf::Arena& arena) {
+        return resource_decoder_->decodeResource(any, arena);
+      });
+  ON_CALL(*non_deterministic_decoder, resourceName(_))
+      .WillByDefault(
+          [&](const Protobuf::Message& msg) { return resource_decoder_->resourceName(msg); });
+  auto* nd_ttl_timer = new Event::MockTimer(&dispatcher_);
+  XdsMux::SotwSubscriptionState nd_state(
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
+      dispatcher_, non_deterministic_decoder, /*xds_config_tracker=*/XdsConfigTrackerOptRef(),
+      /*xds_resources_delegate=*/XdsResourcesDelegateOptRef(),
+      /*target_xds_authority=*/"some_random_xds_server", /*use_namespace_matching=*/false);
+  nd_state.updateSubscriptionInterest({"name1"}, {});
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v8"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*nd_ttl_timer, disableTimer());
+  auto resp8 = make_cla_response("v8", "n8", {base_cla});
+  nd_state.handleResponse(resp8);
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v9"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(*nd_ttl_timer, disableTimer());
+  auto resp9 = make_cla_response("v9", "n9", {base_cla});
+  nd_state.handleResponse(resp9);
 }
 
 } // namespace

@@ -9,6 +9,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/base64.h"
+#include "source/common/config/decoded_resource_impl.h"
 #include "source/common/config/utility.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/singleton/manager_impl.h"
@@ -335,8 +336,9 @@ TEST_F(EdsTest, OnConfigUpdateSuccess) {
             stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
 }
 
-// Validate that identical RawPayloadHash short-circuits EdsClusterImpl::onConfigUpdate() and
-// that a changed payload updates hosts normally.
+// Validate that identical RawPayloadHash short-circuits EdsClusterImpl::onConfigUpdate() when
+// sotw_skip_unchanged_resources is enabled, and that throwing update() or drop_overloads bypass
+// or clear the cached hash.
 TEST_F(EdsTest, UnchangedRawPayloadHashSkipsRebuild) {
   initialize();
   auto make_cla = [](uint32_t port) {
@@ -347,43 +349,89 @@ TEST_F(EdsTest, UnchangedRawPayloadHashSkipsRebuild) {
     ep->mutable_socket_address()->set_port_value(port);
     return cla;
   };
-  auto push_raw = [this](const envoy::config::endpoint::v3::ClusterLoadAssignment& cla,
-                         const std::string& version) {
-    Protobuf::RepeatedPtrField<Protobuf::Any> resources;
-    std::ignore = resources.Add()->PackFrom(cla);
-    const auto decoded =
-        TestUtility::decodeResources<envoy::config::endpoint::v3::ClusterLoadAssignment>(
-            resources, version, "cluster_name");
-    ASSERT_TRUE(decoded.refvec_[0].get().rawPayloadHash().has_value());
-    EXPECT_OK(eds_callbacks_->onConfigUpdate(decoded.refvec_, version));
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      decoder("cluster_name");
+  auto push_with_hash = [&](const envoy::config::endpoint::v3::ClusterLoadAssignment& cla,
+                            const std::string& version,
+                            std::optional<Config::RawPayloadHash> raw_hash) {
+    Protobuf::Any any;
+    std::ignore = any.PackFrom(cla);
+    Protobuf::Arena arena;
+    auto decoded =
+        *Config::DecodedResourceImpl::fromResource(decoder, any, version, arena, raw_hash);
+    std::vector<Config::DecodedResourceRef> refs{*decoded};
+    return eds_callbacks_->onConfigUpdate(refs, version);
   };
 
-  push_raw(make_cla(80), "v1");
-  EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  const Config::RawPayloadHash hash1{16, 0x1111, 0x2222};
+  const Config::RawPayloadHash hash2{16, 0x3333, 0x4444};
+
+  EXPECT_OK(push_with_hash(make_cla(80), "v1", hash1));
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(80U,
+            cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->ip()->port());
   EXPECT_EQ(0UL,
             stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
 
-  // With sotw_skip_unchanged_resources disabled (default), update() still runs normally.
-  push_raw(make_cla(80), "v2");
-  EXPECT_EQ(1UL,
-            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
-  EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
-
-  // With sotw_skip_unchanged_resources enabled, identical payload hits the RawPayloadHash fast
-  // path and increments update_no_rebuild without re-running update().
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
-  push_raw(make_cla(80), "v3");
-  EXPECT_EQ(2UL,
-            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
-  EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
-
-  // Mutated payload applies the update.
-  push_raw(make_cla(81), "v4");
-  EXPECT_EQ(2UL,
+  // With sotw_skip_unchanged_resources disabled (default), even an identical RawPayloadHash runs
+  // update() and applies the new endpoints.
+  EXPECT_OK(push_with_hash(make_cla(81), "v2", hash1));
+  EXPECT_EQ(0UL,
             stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
   EXPECT_EQ(81U,
             cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->ip()->port());
+
+  // With sotw_skip_unchanged_resources enabled, feeding the same RawPayloadHash with different
+  // endpoints proves the early return runs: hosts stay at port 81 and update_no_rebuild increments.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+  EXPECT_OK(push_with_hash(make_cla(82), "v3", hash1));
+  EXPECT_EQ(1UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  EXPECT_EQ(81U,
+            cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->ip()->port());
+
+  // A different hash runs update() and applies port 82.
+  EXPECT_OK(push_with_hash(make_cla(82), "v4", hash2));
+  EXPECT_EQ(1UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  EXPECT_EQ(82U,
+            cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->ip()->port());
+
+  // If update() throws, last_cla_raw_hash_ was cleared beforehand so reverting to hash2 runs
+  // update() rather than taking the early return.
+  envoy::config::endpoint::v3::ClusterLoadAssignment bad_cla = make_cla(83);
+  bad_cla.mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_address()
+      ->mutable_socket_address()
+      ->set_address("not-an-ip");
+  EXPECT_THROW(std::ignore = push_with_hash(bad_cla, "v5", Config::RawPayloadHash{20, 0x5, 0x6}),
+               EnvoyException);
+  EXPECT_OK(push_with_hash(make_cla(84), "v6", hash2));
+  EXPECT_EQ(1UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  EXPECT_EQ(84U,
+            cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->ip()->port());
+
+  // Assignments with drop_overloads stay off the RawPayloadHash fast path so lowering
+  // load_balancing_policy.drop_overload_limit takes effect without waiting for new bytes.
+  envoy::config::endpoint::v3::ClusterLoadAssignment drop_cla = make_cla(84);
+  auto* drop = drop_cla.mutable_policy()->add_drop_overloads();
+  drop->set_category("throttle");
+  drop->mutable_drop_percentage()->set_numerator(50);
+  drop->mutable_drop_percentage()->set_denominator(envoy::type::v3::FractionalPercent::HUNDRED);
+  const Config::RawPayloadHash drop_hash{32, 0x7777, 0x8888};
+  EXPECT_CALL(server_context_.runtime_loader_.snapshot_,
+              getInteger("load_balancing_policy.drop_overload_limit", 100))
+      .WillOnce(Return(100))
+      .WillOnce(Return(25));
+  EXPECT_OK(push_with_hash(drop_cla, "v7", drop_hash));
+  EXPECT_FLOAT_EQ(0.5f, cluster_->dropOverload().value());
+
+  EXPECT_OK(push_with_hash(drop_cla, "v8", drop_hash));
+  EXPECT_FLOAT_EQ(0.25f, cluster_->dropOverload().value());
 }
 
 // Validate that delta-style onConfigUpdate() with the expected cluster accepts config.

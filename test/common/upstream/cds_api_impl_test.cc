@@ -567,6 +567,7 @@ TEST_F(CdsApiImplTest, UnchangedResourceSkipsAddAndRejectsDuplicate) {
   InSequence s;
   setSotwTracking(true);
   setup(false);
+  EXPECT_TRUE(cds_callbacks_->supportsUnchangedResources());
 
   expectAdd("sotw_cluster_1", "0");
   EXPECT_CALL(initialized_, ready());

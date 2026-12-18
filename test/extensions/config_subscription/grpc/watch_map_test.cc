@@ -1706,17 +1706,24 @@ TEST(WatchMapTest, CanSkipUnchangedResourceAndUnchangedDispatch) {
   watch_map.onConfigUpdate(Protobuf::RepeatedPtrField<Protobuf::Any>(), "v2");
   EXPECT_TRUE(watch_map.canSkipUnchangedResource("alice"));
 
-  // Unchanged resource does not invoke watch callbacks or cache writes, and clears
-  // state_of_the_world_empty_ so a subsequent empty update notifies the watch again.
+  // Unchanged resource does not invoke onConfigUpdate or cache writes, calls
+  // onConfigUpdateUnchanged so subscription stats refresh, and clears state_of_the_world_empty_
+  // so a subsequent empty update notifies the watch again.
   std::vector<DecodedResourcePtr> unchanged_resources;
   unchanged_resources.push_back(DecodedResourceImpl::unchanged(
       "alice", {}, "v3", std::nullopt, std::nullopt, RawPayloadHash{10, 1, 2}));
   EXPECT_CALL(callbacks, onConfigUpdate(_, _)).Times(0);
+  EXPECT_CALL(callbacks, onConfigUpdateUnchanged("v3"));
   EXPECT_CALL(eds_cache, setResource(_, _)).Times(0);
   watch_map.onConfigUpdate(unchanged_resources, "v3");
 
   EXPECT_CALL(callbacks, onConfigUpdate(_, "v4"));
   watch_map.onConfigUpdate(Protobuf::RepeatedPtrField<Protobuf::Any>(), "v4");
+
+  // Multi-resource named watch cannot skip to avoid delivering partial SOTW subsets.
+  watch_map.updateWatchInterest(watch, {"alice", "bob"});
+  EXPECT_FALSE(watch_map.canSkipUnchangedResource("alice"));
+  watch_map.updateWatchInterest(watch, {"alice"});
 
   // Glob/wildcard accept() disables skipping.
   watch_map.accept(watch, {"prefix/*"});
@@ -1734,7 +1741,8 @@ TEST(WatchMapTest, CanSkipUnchangedResourceAndUnchangedDispatch) {
   no_cache_map.onConfigUpdate(Protobuf::RepeatedPtrField<Protobuf::Any>(), "v2");
   EXPECT_FALSE(no_cache_map.canSkipUnchangedResource("alice"));
 
-  // Wildcard CDS watch can skip once notified and receives unchanged resources in onConfigUpdate.
+  // Wildcard watch can only skip when the consumer explicitly opts in via
+  // supportsUnchangedResources() (even for Cluster type URL).
   WatchMap cds_map("type.googleapis.com/envoy.config.cluster.v3.Cluster", &config_validators, {},
                    dispatcher, /*is_delta=*/false);
   Watch* cds_watch = cds_map.addWatch(callbacks, resource_decoder);
@@ -1742,6 +1750,13 @@ TEST(WatchMapTest, CanSkipUnchangedResourceAndUnchangedDispatch) {
   EXPECT_FALSE(cds_map.canSkipUnchangedResource("c1"));
   EXPECT_CALL(callbacks, onConfigUpdate(_, "v1"));
   cds_map.onConfigUpdate(Protobuf::RepeatedPtrField<Protobuf::Any>(), "v1");
+  // Default supportsUnchangedResources() is false -> still cannot skip.
+  EXPECT_CALL(callbacks, supportsUnchangedResources()).WillOnce(Return(false));
+  EXPECT_FALSE(cds_map.canSkipUnchangedResource("c1"));
+
+  // Once the consumer declares supportsUnchangedResources() == true, it can skip and receives
+  // unchanged resources in onConfigUpdate.
+  EXPECT_CALL(callbacks, supportsUnchangedResources()).WillOnce(Return(true));
   EXPECT_TRUE(cds_map.canSkipUnchangedResource("c1"));
 
   std::vector<DecodedResourcePtr> cds_unchanged;
@@ -1756,13 +1771,14 @@ TEST(WatchMapTest, CanSkipUnchangedResourceAndUnchangedDispatch) {
       });
   cds_map.onConfigUpdate(cds_unchanged, "v2");
 
-  // Non-CDS wildcard watch cannot skip.
+  // Non-opting-in wildcard watch of another type also cannot skip.
   WatchMap lds_map("type.googleapis.com/envoy.config.listener.v3.Listener", &config_validators, {},
                    dispatcher, /*is_delta=*/false);
   Watch* lds_watch = lds_map.addWatch(callbacks, resource_decoder);
   lds_map.updateWatchInterest(lds_watch, {});
   EXPECT_CALL(callbacks, onConfigUpdate(_, "v1"));
   lds_map.onConfigUpdate(Protobuf::RepeatedPtrField<Protobuf::Any>(), "v1");
+  EXPECT_CALL(callbacks, supportsUnchangedResources()).WillOnce(Return(false));
   EXPECT_FALSE(lds_map.canSkipUnchangedResource("l1"));
 }
 

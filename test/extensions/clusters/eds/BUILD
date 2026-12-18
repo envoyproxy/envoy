@@ -26,6 +26,7 @@ envoy_extension_cc_test(
     },
     deps = [
         "//source/common/common:base64_lib",
+        "//source/common/config:decoded_resource_lib",
         "//source/common/config:utility_lib",
         "//source/common/network:address_lib",
         "//source/extensions/clusters/eds:eds_lib",

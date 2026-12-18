@@ -432,19 +432,19 @@ EdsClusterImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& re
   }
 
   const std::optional<Config::RawPayloadHash> raw_hash = resources[0].get().rawPayloadHash();
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.sotw_skip_unchanged_resources") &&
-      !using_cached_resource_ && leds_localities_.empty() && raw_hash.has_value() &&
-      last_cla_raw_hash_.has_value() && *raw_hash == *last_cla_raw_hash_) {
+  const bool has_drop_overloads = !cluster_load_assignment.policy().drop_overloads().empty();
+  if (raw_hash.has_value() && last_cla_raw_hash_.has_value() && *raw_hash == *last_cla_raw_hash_ &&
+      !using_cached_resource_ && leds_localities_.empty() && !has_drop_overloads &&
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.sotw_skip_unchanged_resources")) {
     info_->configUpdateStats().update_no_rebuild_.inc();
     onPreInitComplete();
     return absl::OkStatus();
   }
 
+  last_cla_raw_hash_.reset();
   update(cluster_load_assignment);
-  if (leds_localities_.empty()) {
+  if (leds_localities_.empty() && !has_drop_overloads) {
     last_cla_raw_hash_ = raw_hash;
-  } else {
-    last_cla_raw_hash_.reset();
   }
   // If previously used a cached version, remove the subscription from the cache's
   // callbacks.

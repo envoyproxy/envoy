@@ -35,9 +35,10 @@ enum class ConfigUpdateFailureReason {
 };
 
 /**
- * Collision-resistant 128-bit fingerprint plus byte length of a serialized inner
- * Protobuf::Any payload (type_url + wire bytes), excluding any outer
- * discovery.v3.Resource wrapper metadata.
+ * Non-cryptographic 128-bit fingerprint (two independently seeded xxHash64 digests plus payload
+ * byte length) of a serialized inner Protobuf::Any payload (type_url + wire bytes), excluding any
+ * outer discovery.v3.Resource wrapper metadata. Intended for fast equality checks on trusted
+ * control-plane payloads; not cryptographically collision-resistant against adversarial inputs.
  */
 struct RawPayloadHash {
   size_t size{0};
@@ -192,6 +193,20 @@ public:
    * @param e supplies any exception data on why the fetch failed. May be nullptr.
    */
   virtual void onConfigUpdateFailed(ConfigUpdateFailureReason reason, const EnvoyException* e) PURE;
+
+  /**
+   * Called when a state-of-the-world update contained only unchanged resources for this watch, so
+   * resource delivery was skipped but subscription-level metadata (such as update_success,
+   * update_time, version, and version_text stats) should still be refreshed.
+   */
+  virtual void onConfigUpdateUnchanged(const std::string& /*version_info*/) {}
+
+  /**
+   * @return true if onConfigUpdate() handles DecodedResource entries where isUnchanged() is true
+   *         (whose resource() must not be invoked), while preserving state-of-the-world presence
+   *         semantics.
+   */
+  virtual bool supportsUnchangedResources() const { return false; }
 };
 
 /**

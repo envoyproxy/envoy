@@ -46,8 +46,7 @@ public:
   // A type without watches keeps no decodes.
   void onAllWatchesRemoved() override {
     decode_cache_.clear();
-    last_accepted_by_fingerprint_.clear();
-    last_accepted_name_to_fingerprint_.clear();
+    clearCachedResources();
   }
 
   SotwSubscriptionState(const SotwSubscriptionState&) = delete;
@@ -92,9 +91,10 @@ private:
   struct CachedResourceInfo {
     std::string name;
     std::vector<std::string> aliases;
-    bool has_endpoint_stale_after{false};
+    bool is_wrapped{false};
   };
   void forgetCachedResource(absl::string_view name);
+  void clearCachedResources();
   absl::flat_hash_map<RawPayloadHash, CachedResourceInfo> last_accepted_by_fingerprint_;
   absl::flat_hash_map<std::string, RawPayloadHash> last_accepted_name_to_fingerprint_;
 };

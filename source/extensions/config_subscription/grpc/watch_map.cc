@@ -334,14 +334,18 @@ bool WatchMap::canSkipUnchangedResource(absl::string_view name) const {
     return false;
   }
   if (!wildcard_watches_.empty()) {
-    // Only CDS (CdsApiImpl / CdsApiHelper) currently handles DecodedResource::isUnchanged()
-    // while preserving SOTW cluster presence.
-    static constexpr absl::string_view kClusterTypeUrl =
-        "type.googleapis.com/envoy.config.cluster.v3.Cluster";
-    if (type_url_ != kClusterTypeUrl || watches_.size() != 1 || wildcard_watches_.size() != 1) {
+    // Only allow skipping unchanged resources for wildcard watches when every watch explicitly
+    // declares that onConfigUpdate() handles DecodedResource::isUnchanged() while preserving
+    // SOTW presence semantics (e.g. CdsApiImpl).
+    if (watches_.size() != wildcard_watches_.size()) {
       return false;
     }
-    return (*wildcard_watches_.begin())->notified_;
+    for (const Watch* watch : wildcard_watches_) {
+      if (!watch->notified_ || !watch->callbacks_.supportsUnchangedResources()) {
+        return false;
+      }
+    }
+    return true;
   }
   if (XdsResourceIdentifier::hasXdsTpScheme(name)) {
     return false;
@@ -352,9 +356,11 @@ bool WatchMap::canSkipUnchangedResource(absl::string_view name) const {
     return true;
   }
   for (const Watch* watch : it->second) {
-    // For EDS, empty SOTW notifications do not evict existing endpoints on the watch, so any
-    // previously notified watch still holds the last accepted ClusterLoadAssignment.
-    if (!watch->notified_ ||
+    // Only skip for single-resource named watches so partial multi-resource SOTW subsets are
+    // never delivered without omitted unchanged names. For EDS, empty SOTW notifications do not
+    // evict existing endpoints on the watch, so any previously notified watch still holds the
+    // last accepted ClusterLoadAssignment.
+    if (!watch->notified_ || watch->resource_names_.size() != 1 ||
         (!eds_resources_cache_.has_value() && watch->state_of_the_world_empty_)) {
       return false;
     }
@@ -434,6 +440,7 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
     if (this_watch_updates == per_watch_updates.end()) {
       if (unchanged_present_watches.contains(watch.get())) {
         watch->state_of_the_world_empty_ = false;
+        watch->callbacks_.onConfigUpdateUnchanged(version_info);
         continue;
       }
       // This update included no resources this watch cares about.

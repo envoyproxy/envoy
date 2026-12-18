@@ -35,6 +35,8 @@ public:
                const std::string& system_version_info));
   MOCK_METHOD(void, onConfigUpdateFailed,
               (Envoy::Config::ConfigUpdateFailureReason reason, const EnvoyException* e));
+  MOCK_METHOD(void, onConfigUpdateUnchanged, (const std::string& version_info), (override));
+  MOCK_METHOD(bool, supportsUnchangedResources, (), (const, override));
 };
 
 class MockXdsConfigTracker : public XdsConfigTracker {

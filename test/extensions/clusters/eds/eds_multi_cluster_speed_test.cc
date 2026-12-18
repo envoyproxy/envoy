@@ -115,14 +115,14 @@ makeClusterLoadAssignment(const std::string& cluster_name, size_t cluster_idx,
   return cla;
 }
 
-envoy::service::discovery::v3::Resource makeWrappedResource(const std::string& name,
-                                                            const std::string& version,
-                                                            const Protobuf::Message& payload,
-                                                            uint64_t trace_id) {
+envoy::service::discovery::v3::Resource makeWrappedAnyResource(const std::string& name,
+                                                               const std::string& version,
+                                                               const Protobuf::Any& inner_any,
+                                                               uint64_t trace_id) {
   envoy::service::discovery::v3::Resource resource;
   resource.set_name(name);
   resource.set_version(version);
-  std::ignore = resource.mutable_resource()->PackFrom(payload);
+  resource.mutable_resource()->CopyFrom(inner_any);
 
   // Volatile per-push metadata (e.g. xDS config tracker tracing metadata).
   Protobuf::Struct trace_struct;
@@ -133,11 +133,26 @@ envoy::service::discovery::v3::Resource makeWrappedResource(const std::string& n
   return resource;
 }
 
+envoy::service::discovery::v3::Resource makeWrappedResource(const std::string& name,
+                                                            const std::string& version,
+                                                            const Protobuf::Message& payload,
+                                                            uint64_t trace_id) {
+  Protobuf::Any inner_any;
+  std::ignore = inner_any.PackFrom(payload);
+  return makeWrappedAnyResource(name, version, inner_any, trace_id);
+}
+
 enum class LbMode : int64_t {
   kNone = 0,
   kRingHash1024 = 1,
   kRingHash4096 = 2,
   kMaglev65537 = 3,
+};
+
+enum class SotwOptMode : int64_t {
+  kBaseline = 0,
+  kReuseUnchanged = 1,
+  kSkipUnchanged = 2,
 };
 
 // Lightweight ThreadAwareLoadBalancerBase subclass that counts refresh() calls.
@@ -160,7 +175,8 @@ private:
 class MultiClusterEdsHarness {
 public:
   MultiClusterEdsHarness(size_t num_clusters, size_t endpoints_per_cluster, bool use_delta_mux,
-                         LbMode lb_mode, bool ignore_unknown_dynamic_fields, bool wrap_in_resource)
+                         LbMode lb_mode, bool ignore_unknown_dynamic_fields, bool wrap_in_resource,
+                         bool reuse_unchanged_resources = false)
       : num_clusters_(num_clusters), endpoints_per_cluster_(endpoints_per_cluster),
         use_delta_mux_(use_delta_mux), lb_mode_(lb_mode), wrap_in_resource_(wrap_in_resource),
         validation_visitor_(
@@ -206,7 +222,9 @@ public:
         /*backoff_strategy_=*/std::move(backoff_strategy),
         /*target_xds_authority_=*/"",
         /*eds_resources_cache_=*/std::move(eds_cache),
-        /*skip_subsequent_node_=*/true};
+        /*skip_subsequent_node_=*/true,
+        /*load_stats_reporter_factory_=*/nullptr,
+        /*reuse_unchanged_resources_=*/reuse_unchanged_resources};
 
     if (use_delta_mux_) {
       delta_mux_ = std::make_shared<Config::XdsMux::GrpcMuxDelta>(grpc_mux_context);
@@ -289,10 +307,15 @@ public:
     }
     grpc_mux_->start();
 
-    // Pre-build steady-state ClusterLoadAssignments for all clusters.
+    // Pre-build steady-state ClusterLoadAssignments and deterministic packed Any payloads.
     base_clas_.reserve(num_clusters_);
+    packed_base_clas_.reserve(num_clusters_);
     for (size_t i = 0; i < num_clusters_; ++i) {
       base_clas_.push_back(makeClusterLoadAssignment(cluster_names_[i], i, endpoints_per_cluster_));
+      Protobuf::Any packed;
+      packed.set_type_url(std::string(kClaTypeUrl));
+      packed.set_value(MessageUtil::serializeDeterministically(base_clas_.back()));
+      packed_base_clas_.push_back(std::move(packed));
     }
   }
 
@@ -307,10 +330,11 @@ public:
     for (size_t i = 0; i < num_clusters_; ++i) {
       auto* any = response->add_resources();
       if (wrap_in_resource_) {
-        auto wrapped = makeWrappedResource(cluster_names_[i], version, base_clas_[i], version_num);
+        auto wrapped =
+            makeWrappedAnyResource(cluster_names_[i], version, packed_base_clas_[i], version_num);
         std::ignore = any->PackFrom(wrapped);
       } else {
-        std::ignore = any->PackFrom(base_clas_[i]);
+        any->CopyFrom(packed_base_clas_[i]);
       }
     }
     return response;
@@ -441,6 +465,7 @@ private:
 
   std::vector<std::string> cluster_names_;
   std::vector<envoy::config::endpoint::v3::ClusterLoadAssignment> base_clas_;
+  std::vector<Protobuf::Any> packed_base_clas_;
   std::vector<EdsClusterImplSharedPtr> clusters_;
   std::vector<Config::GrpcSubscriptionImplPtr> subscriptions_;
   std::vector<std::unique_ptr<ThreadAwareLoadBalancerBase>> thread_aware_lbs_;
@@ -448,9 +473,10 @@ private:
 };
 
 // 1. Full SOTW EDS push (unchanged): measures a single full snapshot over K
-// clusters x 18 endpoints.
+// clusters x 18 endpoints across optimization modes and wrapped vs unwrapped payloads.
 // Args: {num_clusters, lb_mode (0=None,1=RingHash1024,2=RingHash4096,3=Maglev65537),
-//        ignore_unknown_dynamic_fields}
+//        ignore_unknown_dynamic_fields, opt_mode (0=Baseline,1=ReuseUnchanged,2=SkipUnchanged),
+//        wrap_in_resource (0=unwrapped,1=wrapped)}
 static void BM_SotwFullPushUnchanged(State& state) {
   Thread::MutexBasicLockable lock;
   Logger::Context logging_state(spdlog::level::warn, Logger::Logger::DEFAULT_LOG_FORMAT, lock,
@@ -458,11 +484,18 @@ static void BM_SotwFullPushUnchanged(State& state) {
   const size_t num_clusters = skipExpensiveBenchmarks() ? 2 : state.range(0);
   const LbMode lb_mode = static_cast<LbMode>(state.range(1));
   const bool ignore_unknown_dynamic_fields = state.range(2) != 0;
+  const SotwOptMode opt_mode = static_cast<SotwOptMode>(state.range(3));
+  const bool wrap_in_resource = state.range(4) != 0;
   constexpr size_t kEndpointsPerCluster = 18;
 
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources",
+                               opt_mode == SotwOptMode::kSkipUnchanged ? "true" : "false"}});
+
   MultiClusterEdsHarness harness(num_clusters, kEndpointsPerCluster, /*use_delta_mux=*/false,
-                                 lb_mode, ignore_unknown_dynamic_fields,
-                                 /*wrap_in_resource=*/true);
+                                 lb_mode, ignore_unknown_dynamic_fields, wrap_in_resource,
+                                 /*reuse_unchanged_resources=*/opt_mode ==
+                                     SotwOptMode::kReuseUnchanged);
 
   uint64_t version = 1;
   // Seed initial endpoints before timing steady-state unchanged SOTW pushes.
@@ -497,12 +530,18 @@ static void BM_SotwFullPushUnchanged(State& state) {
 }
 
 BENCHMARK(BM_SotwFullPushUnchanged)
-    ->Args({500, 0, 0}) // RoundRobin,      default validation
-    ->Args({500, 0, 1}) // RoundRobin,      --ignore-unknown-dynamic-fields
-    ->Args({500, 1, 0}) // RingHash(1024),  default validation
-    ->Args({500, 2, 0}) // RingHash(4096),  default validation
-    ->Args({500, 3, 0}) // Maglev(65537),   default validation
-    ->Args({500, 3, 1}) // Maglev(65537),   --ignore-unknown-dynamic-fields
+    ->Args({500, 0, 0, 0, 1}) // RoundRobin,     default val, baseline,        wrapped
+    ->Args({500, 0, 0, 1, 1}) // RoundRobin,     default val, reuse_unchanged, wrapped
+    ->Args({500, 0, 0, 2, 1}) // RoundRobin,     default val, skip_unchanged,  wrapped
+    ->Args({500, 0, 0, 0, 0}) // RoundRobin,     default val, baseline,        unwrapped
+    ->Args({500, 0, 0, 1, 0}) // RoundRobin,     default val, reuse_unchanged, unwrapped
+    ->Args({500, 0, 0, 2, 0}) // RoundRobin,     default val, skip_unchanged,  unwrapped
+    ->Args({500, 0, 1, 0, 1}) // RoundRobin,     ignore unk,  baseline,        wrapped
+    ->Args({500, 0, 1, 2, 1}) // RoundRobin,     ignore unk,  skip_unchanged,  wrapped
+    ->Args({500, 1, 0, 0, 1}) // RingHash(1024), default val, baseline,        wrapped
+    ->Args({500, 1, 0, 2, 1}) // RingHash(1024), default val, skip_unchanged,  wrapped
+    ->Args({500, 3, 0, 0, 1}) // Maglev(65537),  default val, baseline,        wrapped
+    ->Args({500, 3, 0, 2, 1}) // Maglev(65537),  default val, skip_unchanged,  wrapped
     ->Unit(::benchmark::kMillisecond);
 
 // 2. Full push followed by a single-cluster partial push, exercising WatchMap empty-update
@@ -702,15 +741,23 @@ BENCHMARK(BM_SotwCdsUnchangedDecodeAndHash)
     ->Unit(::benchmark::kMillisecond);
 
 // 5b. Full SOTW CDS push through GrpcMuxSotw + SotwSubscriptionState + WatchMap
-//     (499 unchanged clusters + 1 mutated cluster, wrapped with volatile trace metadata).
-//     Directly compares sotw_skip_unchanged_resources ON vs OFF on CDS churn.
-//     Args: {num_clusters, ignore_unknown_dynamic_fields}
+//     (499 unchanged clusters + 1 mutated cluster, wrapped or unwrapped).
+//     Compares baseline, reuse_unchanged_resources, and sotw_skip_unchanged_resources.
+//     Args: {num_clusters, ignore_unknown_dynamic_fields,
+//            opt_mode (0=Baseline,1=ReuseUnchanged,2=SkipUnchanged),
+//            wrap_in_resource (0=unwrapped,1=wrapped)}
 static void BM_SotwCdsMuxOneClusterChanged(State& state) {
   Thread::MutexBasicLockable lock;
   Logger::Context logging_state(spdlog::level::warn, Logger::Logger::DEFAULT_LOG_FORMAT, lock,
                                 false);
   const size_t num_clusters = skipExpensiveBenchmarks() ? 2 : state.range(0);
   const bool ignore_unknown_dynamic_fields = state.range(1) != 0;
+  const SotwOptMode opt_mode = static_cast<SotwOptMode>(state.range(2));
+  const bool wrap_in_resource = state.range(3) != 0;
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources",
+                               opt_mode == SotwOptMode::kSkipUnchanged ? "true" : "false"}});
 
   NiceMock<Server::Configuration::MockServerFactoryContext> server_context;
   Stats::Scope& scope = *server_context.store_.rootScope();
@@ -747,7 +794,9 @@ static void BM_SotwCdsMuxOneClusterChanged(State& state) {
       /*backoff_strategy_=*/std::move(backoff),
       /*target_xds_authority_=*/"",
       /*eds_resources_cache_=*/nullptr,
-      /*skip_subsequent_node_=*/true};
+      /*skip_subsequent_node_=*/true,
+      /*load_stats_reporter_factory_=*/nullptr,
+      /*reuse_unchanged_resources_=*/opt_mode == SotwOptMode::kReuseUnchanged};
   auto mux = std::make_shared<Config::XdsMux::GrpcMuxSotw>(ctx);
 
   // Minimal CDS-style callback matching CdsApiHelper + ClusterManagerImpl::addOrUpdateCluster
@@ -773,6 +822,7 @@ static void BM_SotwCdsMuxOneClusterChanged(State& state) {
       return absl::OkStatus();
     }
     void onConfigUpdateFailed(Config::ConfigUpdateFailureReason, const EnvoyException*) override {}
+    bool supportsUnchangedResources() const override { return true; }
     uint64_t skipped_unchanged_{0};
     uint64_t decoded_and_hashed_{0};
     uint64_t hash_acc_{0};
@@ -787,7 +837,9 @@ static void BM_SotwCdsMuxOneClusterChanged(State& state) {
   sub.start({});
 
   std::vector<envoy::config::cluster::v3::Cluster> clusters;
+  std::vector<Protobuf::Any> packed_clusters;
   clusters.reserve(num_clusters);
+  packed_clusters.reserve(num_clusters);
   for (size_t i = 0; i < num_clusters; ++i) {
     envoy::config::cluster::v3::Cluster c;
     c.set_name(absl::StrCat("backend-service-", i));
@@ -804,6 +856,10 @@ static void BM_SotwCdsMuxOneClusterChanged(State& state) {
         .set_string_value(c.name());
     Config::Metadata::mutableMetadataValue(*c.mutable_metadata(), "envoy.lb", "region")
         .set_string_value("us-east5");
+    Protobuf::Any packed;
+    packed.set_type_url(std::string(kClusterTypeUrl));
+    packed.set_value(MessageUtil::serializeDeterministically(c));
+    packed_clusters.push_back(std::move(packed));
     clusters.push_back(std::move(c));
   }
 
@@ -814,12 +870,25 @@ static void BM_SotwCdsMuxOneClusterChanged(State& state) {
     resp->set_version_info(ver);
     resp->set_nonce(absl::StrCat("n-", version_num));
     for (size_t i = 0; i < num_clusters; ++i) {
-      envoy::config::cluster::v3::Cluster c = clusters[i];
       if (i == mutated_idx) {
+        envoy::config::cluster::v3::Cluster c = clusters[i];
         c.mutable_connect_timeout()->set_seconds(30 + (version_num % 100));
+        Protobuf::Any packed;
+        packed.set_type_url(std::string(kClusterTypeUrl));
+        packed.set_value(MessageUtil::serializeDeterministically(c));
+        if (wrap_in_resource) {
+          auto wrapped = makeWrappedAnyResource(c.name(), ver, packed, version_num);
+          std::ignore = resp->add_resources()->PackFrom(wrapped);
+        } else {
+          resp->add_resources()->CopyFrom(packed);
+        }
+      } else if (wrap_in_resource) {
+        auto wrapped =
+            makeWrappedAnyResource(clusters[i].name(), ver, packed_clusters[i], version_num);
+        std::ignore = resp->add_resources()->PackFrom(wrapped);
+      } else {
+        resp->add_resources()->CopyFrom(packed_clusters[i]);
       }
-      auto wrapped = makeWrappedResource(c.name(), ver, c, version_num);
-      std::ignore = resp->add_resources()->PackFrom(wrapped);
     }
     return resp;
   };
@@ -848,8 +917,14 @@ static void BM_SotwCdsMuxOneClusterChanged(State& state) {
 }
 
 BENCHMARK(BM_SotwCdsMuxOneClusterChanged)
-    ->Args({500, 0})
-    ->Args({500, 1})
+    ->Args({500, 0, 0, 1}) // default val, baseline,        wrapped
+    ->Args({500, 0, 1, 1}) // default val, reuse_unchanged, wrapped
+    ->Args({500, 0, 2, 1}) // default val, skip_unchanged,  wrapped
+    ->Args({500, 0, 0, 0}) // default val, baseline,        unwrapped
+    ->Args({500, 0, 1, 0}) // default val, reuse_unchanged, unwrapped
+    ->Args({500, 0, 2, 0}) // default val, skip_unchanged,  unwrapped
+    ->Args({500, 1, 0, 1}) // ignore unk,  baseline,        wrapped
+    ->Args({500, 1, 2, 1}) // ignore unk,  skip_unchanged,  wrapped
     ->Unit(::benchmark::kMillisecond);
 
 // 6. SOTW RDS unchanged-RouteConfiguration decode + serializeDeterministically.
