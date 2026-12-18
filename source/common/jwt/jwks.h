@@ -6,11 +6,14 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "source/common/jwt/status.h"
 
+#include "absl/strings/string_view.h"
+#include "absl/types/variant.h"
 #include "openssl/ec.h"
 #include "openssl/evp.h"
 #include "openssl/pem.h"
@@ -21,6 +24,22 @@
 
 namespace Envoy {
 namespace JwtVerify {
+
+// The ML-DSA "alg" values, defined for JOSE by RFC 9964. Each is verified only with an "AKP" key.
+inline constexpr absl::string_view MlDsa44Alg = "ML-DSA-44";
+inline constexpr absl::string_view MlDsa65Alg = "ML-DSA-65";
+inline constexpr absl::string_view MlDsa87Alg = "ML-DSA-87";
+
+inline bool isMlDsaAlg(absl::string_view alg) {
+  return alg == MlDsa44Alg || alg == MlDsa65Alg || alg == MlDsa87Alg;
+}
+
+#ifndef ENVOY_SSL_OPENSSL
+// The parsed public key of an "AKP" key. Its type is the ML-DSA parameter set of the key's alg.
+using MlDsaPublicKey =
+    absl::variant<std::unique_ptr<MLDSA44_public_key>, std::unique_ptr<MLDSA65_public_key>,
+                  std::unique_ptr<MLDSA87_public_key>>;
+#endif
 
 /**
  *  Class to parse and a hold JSON Web Key Set.
@@ -57,10 +76,7 @@ public:
     bssl::UniquePtr<EC_KEY> ec_key_;
     std::string okp_key_raw_;
 #ifndef ENVOY_SSL_OPENSSL
-    // The parsed public key of an "AKP" (ML-DSA) key. Only the one matching alg_ is set.
-    std::unique_ptr<MLDSA44_public_key> mldsa44_key_;
-    std::unique_ptr<MLDSA65_public_key> mldsa65_key_;
-    std::unique_ptr<MLDSA87_public_key> mldsa87_key_;
+    MlDsaPublicKey mldsa_key_;
 #endif
     bssl::UniquePtr<BIO> bio_;
     bssl::UniquePtr<X509> x509_;

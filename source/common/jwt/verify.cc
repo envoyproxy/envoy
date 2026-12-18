@@ -191,54 +191,52 @@ Status verifySignatureEd25519(absl::string_view key, absl::string_view signature
   return Status::JwtVerificationFail;
 }
 
-bool isMlDsaAlg(absl::string_view alg) {
-  return alg == "ML-DSA-44" || alg == "ML-DSA-65" || alg == "ML-DSA-87";
-}
-
 #ifndef ENVOY_SSL_OPENSSL
 // Verifies an ML-DSA signature as RFC 9964 defines it: pure ML-DSA over the JWS signing input,
 // with an empty context string.
 template <size_t SigLen, typename Key>
-Status verifySignatureMlDsa(const Key* key,
-                            int (*verify)(const Key*, const uint8_t*, size_t, const uint8_t*,
-                                          size_t, const uint8_t*, size_t),
-                            absl::string_view signature, absl::string_view signed_data) {
-  if (key == nullptr) {
-    return Status::JwtVerificationFail;
-  }
+Status verifySignatureMlDsaImpl(const Key& key,
+                                int (*verify)(const Key*, const uint8_t*, size_t, const uint8_t*,
+                                              size_t, const uint8_t*, size_t),
+                                absl::string_view signature, absl::string_view signed_data) {
   if (signature.length() != SigLen) {
     return Status::JwtMlDsaSignatureWrongLength;
   }
-  if (verify(key, castToUChar(signature), signature.length(), castToUChar(signed_data),
+  if (verify(&key, castToUChar(signature), signature.length(), castToUChar(signed_data),
              signed_data.length(), /*context=*/nullptr, /*context_len=*/0) == 1) {
     return Status::Ok;
   }
   ERR_clear_error();
   return Status::JwtVerificationFail;
 }
-#endif
 
-Status verifySignatureAKP([[maybe_unused]] const Jwks::Pubkey& jwk,
-                          [[maybe_unused]] absl::string_view alg,
-                          [[maybe_unused]] absl::string_view signature,
-                          [[maybe_unused]] absl::string_view signed_data) {
-#ifndef ENVOY_SSL_OPENSSL
-  if (alg == "ML-DSA-44") {
-    return verifySignatureMlDsa<MLDSA44_SIGNATURE_BYTES>(jwk.mldsa44_key_.get(), MLDSA44_verify,
-                                                         signature, signed_data);
-  }
-  if (alg == "ML-DSA-65") {
-    return verifySignatureMlDsa<MLDSA65_SIGNATURE_BYTES>(jwk.mldsa65_key_.get(), MLDSA65_verify,
-                                                         signature, signed_data);
-  }
-  if (alg == "ML-DSA-87") {
-    return verifySignatureMlDsa<MLDSA87_SIGNATURE_BYTES>(jwk.mldsa87_key_.get(), MLDSA87_verify,
-                                                         signature, signed_data);
-  }
-#endif
-  // OpenSSL builds parse no AKP keys, so they never get here.
-  return Status::JwtVerificationFail;
+Status verifySignatureMlDsa(const MLDSA44_public_key& key, absl::string_view signature,
+                            absl::string_view signed_data) {
+  return verifySignatureMlDsaImpl<MLDSA44_SIGNATURE_BYTES>(key, MLDSA44_verify, signature,
+                                                           signed_data);
 }
+
+Status verifySignatureMlDsa(const MLDSA65_public_key& key, absl::string_view signature,
+                            absl::string_view signed_data) {
+  return verifySignatureMlDsaImpl<MLDSA65_SIGNATURE_BYTES>(key, MLDSA65_verify, signature,
+                                                           signed_data);
+}
+
+Status verifySignatureMlDsa(const MLDSA87_public_key& key, absl::string_view signature,
+                            absl::string_view signed_data) {
+  return verifySignatureMlDsaImpl<MLDSA87_SIGNATURE_BYTES>(key, MLDSA87_verify, signature,
+                                                           signed_data);
+}
+
+// The key's alg is the token's: an AKP key always has an alg, and only a key whose alg matches the
+// token's is tried. So the parameter set comes from the key alone.
+Status verifySignatureAKP(const Jwks::Pubkey& jwk, absl::string_view signature,
+                          absl::string_view signed_data) {
+  return absl::visit(
+      [&](const auto& key) { return verifySignatureMlDsa(*key, signature, signed_data); },
+      jwk.mldsa_key_);
+}
+#endif
 
 bool thumbprintMismatch(const Jwt& jwt, const Jwks::Pubkey& jwk) {
   if (!jwt.x5t_s256_.empty() && !jwk.x5t_s256_.empty()) {
@@ -340,13 +338,17 @@ Status verifyJwtWithoutTimeChecking(const Jwt& jwt, const Jwks& jwks) {
       if (status == Status::Ok || status == Status::JwtEd25519SignatureWrongLength) {
         return status;
       }
-    } else if (jwk->kty_ == "AKP") {
-      Status status = verifySignatureAKP(*jwk, jwt.alg_, jwt.signature_, signed_data);
+    }
+#ifndef ENVOY_SSL_OPENSSL
+    // OpenSSL builds parse no AKP keys.
+    if (jwk->kty_ == "AKP") {
+      Status status = verifySignatureAKP(*jwk, jwt.signature_, signed_data);
       // As for Ed25519, a wrong length is an error with the JWT itself.
       if (status == Status::Ok || status == Status::JwtMlDsaSignatureWrongLength) {
         return status;
       }
     }
+#endif
   }
 
   // Verification failed.

@@ -312,8 +312,7 @@ Status extractJwkFromJwkOKP(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
 #ifndef ENVOY_SSL_OPENSSL
 // Parses a raw ML-DSA public key, as carried in the "pub" field of an AKP key.
 template <size_t KeyLen, typename Key>
-Status parseMlDsaPublicKey(const std::string& pub, int (*parse)(Key*, CBS*),
-                           std::unique_ptr<Key>& out) {
+Status parseMlDsaPublicKey(const std::string& pub, int (*parse)(Key*, CBS*), MlDsaPublicKey& out) {
   if (pub.length() != KeyLen) {
     return Status::JwksAKPPubWrongLength;
   }
@@ -344,8 +343,7 @@ Status extractJwkFromJwkAKP(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
   if (code == StructUtils::MISSING) {
     return Status::JwksAKPKeyMissingAlg;
   }
-  if (code == StructUtils::WRONG_TYPE ||
-      (jwk->alg_ != "ML-DSA-44" && jwk->alg_ != "ML-DSA-65" && jwk->alg_ != "ML-DSA-87")) {
+  if (code == StructUtils::WRONG_TYPE || !isMlDsaAlg(jwk->alg_)) {
     return Status::JwksAKPKeyBadAlg;
   }
 
@@ -369,16 +367,16 @@ Status extractJwkFromJwkAKP(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
   if (absl::StrContains(pub_str, '=') || !absl::WebSafeBase64Unescape(pub_str, &pub)) {
     return Status::JwksAKPPubBadBase64;
   }
-  if (jwk->alg_ == "ML-DSA-44") {
+  if (jwk->alg_ == MlDsa44Alg) {
     return parseMlDsaPublicKey<MLDSA44_PUBLIC_KEY_BYTES>(pub, MLDSA44_parse_public_key,
-                                                         jwk->mldsa44_key_);
+                                                         jwk->mldsa_key_);
   }
-  if (jwk->alg_ == "ML-DSA-65") {
+  if (jwk->alg_ == MlDsa65Alg) {
     return parseMlDsaPublicKey<MLDSA65_PUBLIC_KEY_BYTES>(pub, MLDSA65_parse_public_key,
-                                                         jwk->mldsa65_key_);
+                                                         jwk->mldsa_key_);
   }
   return parseMlDsaPublicKey<MLDSA87_PUBLIC_KEY_BYTES>(pub, MLDSA87_parse_public_key,
-                                                       jwk->mldsa87_key_);
+                                                       jwk->mldsa_key_);
 #endif
 }
 

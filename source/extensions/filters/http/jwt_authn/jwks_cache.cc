@@ -41,11 +41,11 @@ std::string jwtAlgName(JwtProvider::Algorithm alg) {
   case JwtProvider::EDDSA:
     return "EdDSA";
   case JwtProvider::ML_DSA_44:
-    return "ML-DSA-44";
+    return std::string(JwtVerify::MlDsa44Alg);
   case JwtProvider::ML_DSA_65:
-    return "ML-DSA-65";
+    return std::string(JwtVerify::MlDsa65Alg);
   case JwtProvider::ML_DSA_87:
-    return "ML-DSA-87";
+    return std::string(JwtVerify::MlDsa87Alg);
   default:
     return JwtProvider::Algorithm_Name(alg);
   }
