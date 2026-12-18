@@ -94,6 +94,85 @@ pub extern "C" fn envoy_dynamic_module_callback_socket_interface_io_ready_delete
     .push(handle as usize);
 }
 
+thread_local! {
+  static MOCK_LOCAL_INFO_NODE_NAME: std::cell::Cell<Option<&'static [u8]>> = const {
+    std::cell::Cell::new(None)
+  };
+  static MOCK_LOCAL_INFO_NODE_CLUSTER_NAME: std::cell::Cell<Option<&'static [u8]>> = const {
+    std::cell::Cell::new(None)
+  };
+}
+
+fn write_local_info_result(
+  value: Option<&'static [u8]>,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    if let Some(value) = value {
+      if !value.is_empty() {
+        (*result).ptr = value.as_ptr() as *const _;
+        (*result).length = value.len();
+      }
+    }
+  }
+  value.is_some()
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_local_info_node_name(
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  write_local_info_result(MOCK_LOCAL_INFO_NODE_NAME.get(), result)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  write_local_info_result(MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.get(), result)
+}
+
+#[test]
+fn test_local_info_node_name_callback() {
+  MOCK_LOCAL_INFO_NODE_NAME.set(None);
+  assert_eq!(unsafe { get_local_info_node_name() }, None);
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b""));
+  assert_eq!(unsafe { get_local_info_node_name() }.as_deref(), Some(""));
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b"node-1"));
+  let name = unsafe { get_local_info_node_name() }.unwrap();
+  assert_eq!(name, "node-1");
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b"node\0\xff"));
+  assert_eq!(
+    unsafe { get_local_info_node_name() }.as_deref(),
+    Some("node\0\u{fffd}")
+  );
+  assert_eq!(name, "node-1");
+}
+
+#[test]
+fn test_local_info_node_cluster_name_callback() {
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(None);
+  assert_eq!(unsafe { get_local_info_node_cluster_name() }, None);
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b""));
+  assert_eq!(
+    unsafe { get_local_info_node_cluster_name() }.as_deref(),
+    Some("")
+  );
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b"cluster-1"));
+  let cluster = unsafe { get_local_info_node_cluster_name() }.unwrap();
+  assert_eq!(cluster, "cluster-1");
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b"cluster\0\xff"));
+  assert_eq!(
+    unsafe { get_local_info_node_cluster_name() }.as_deref(),
+    Some("cluster\0\u{fffd}")
+  );
+  assert_eq!(cluster, "cluster-1");
+}
+
 // Mock runtime backing the runtime callbacks so the unit tests can exercise the SDK wrappers
 // without the Envoy host symbols. Keys absent from the map fall back to the caller's default,
 // mirroring the host behavior for an unknown key or an unreachable runtime.
@@ -4218,6 +4297,195 @@ fn test_enable_write_buffer_drained_events() {
   reset_write_buffer_mocks();
 }
 
+// Recorded state of the network filter timer stubs. A non-null `timer_new` result is a fixed
+// address that the stubs never dereference.
+static MOCK_NETWORK_TIMER_AVAILABLE: AtomicBool = AtomicBool::new(true);
+static MOCK_NETWORK_TIMER_DELAY_MS: std::sync::atomic::AtomicU64 =
+  std::sync::atomic::AtomicU64::new(0);
+static MOCK_NETWORK_TIMER_ENABLED: AtomicBool = AtomicBool::new(false);
+static MOCK_NETWORK_TIMER_DELETED: AtomicBool = AtomicBool::new(false);
+static MOCK_NETWORK_TIMER_BYTE: u8 = 0;
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_timer_new(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+) -> abi::envoy_dynamic_module_type_network_filter_timer_module_ptr {
+  if !MOCK_NETWORK_TIMER_AVAILABLE.load(std::sync::atomic::Ordering::SeqCst) {
+    return std::ptr::null_mut();
+  }
+  &MOCK_NETWORK_TIMER_BYTE as *const u8 as *mut std::ffi::c_void
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_timer_enable(
+  _timer_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
+  delay_milliseconds: u64,
+) {
+  MOCK_NETWORK_TIMER_DELAY_MS.store(delay_milliseconds, std::sync::atomic::Ordering::SeqCst);
+  MOCK_NETWORK_TIMER_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_timer_disable(
+  _timer_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
+) {
+  MOCK_NETWORK_TIMER_ENABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_timer_enabled(
+  _timer_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
+) -> bool {
+  MOCK_NETWORK_TIMER_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_timer_delete(
+  _timer_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
+) {
+  MOCK_NETWORK_TIMER_DELETED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+// The timer stubs share global state, so the tests that use them run one at a time.
+static NETWORK_TIMER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn reset_network_timer_mocks() {
+  MOCK_NETWORK_TIMER_AVAILABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+  MOCK_NETWORK_TIMER_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+  MOCK_NETWORK_TIMER_ENABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  MOCK_NETWORK_TIMER_DELETED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn test_network_filter_new_timer_enable_disable_drop() {
+  let _guard = NETWORK_TIMER_TEST_LOCK
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  reset_network_timer_mocks();
+  let filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let timer = filter.new_timer().expect("timer should be created");
+  assert_ne!(timer.id(), 0);
+  assert!(!timer.enabled());
+  timer.enable(std::time::Duration::from_millis(250));
+  assert!(timer.enabled());
+  assert_eq!(
+    MOCK_NETWORK_TIMER_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    250
+  );
+  timer.disable();
+  assert!(!timer.enabled());
+  assert!(!MOCK_NETWORK_TIMER_DELETED.load(std::sync::atomic::Ordering::SeqCst));
+  drop(timer);
+  assert!(MOCK_NETWORK_TIMER_DELETED.load(std::sync::atomic::Ordering::SeqCst));
+  reset_network_timer_mocks();
+}
+
+#[test]
+fn test_network_filter_timer_enable_saturates_huge_delay() {
+  let _guard = NETWORK_TIMER_TEST_LOCK
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  reset_network_timer_mocks();
+  let filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let timer = filter.new_timer().expect("timer should be created");
+  timer.enable(std::time::Duration::from_secs(u64::MAX));
+  assert_eq!(
+    MOCK_NETWORK_TIMER_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    u64::MAX
+  );
+  drop(timer);
+  reset_network_timer_mocks();
+}
+
+#[test]
+fn test_network_filter_new_timer_returns_none_when_unavailable() {
+  let _guard = NETWORK_TIMER_TEST_LOCK
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  reset_network_timer_mocks();
+  MOCK_NETWORK_TIMER_AVAILABLE.store(false, std::sync::atomic::Ordering::SeqCst);
+  let filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  assert!(filter.new_timer().is_none());
+  assert!(!MOCK_NETWORK_TIMER_DELETED.load(std::sync::atomic::Ordering::SeqCst));
+  reset_network_timer_mocks();
+}
+
+#[test]
+fn test_network_filter_timer_fired_callback() {
+  let _guard = NETWORK_TIMER_TEST_LOCK
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  reset_network_timer_mocks();
+  struct TestNetworkFilterConfig;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TestNetworkFilterConfig {
+    fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+      Box::new(TestNetworkFilter)
+    }
+  }
+  static FIRED_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+  struct TestNetworkFilter;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {
+    fn on_timer_fired(&mut self, _envoy_filter: &mut ENF, timer: &dyn EnvoyNetworkFilterTimer) {
+      FIRED_TIMER_ID.store(timer.id(), std::sync::atomic::Ordering::SeqCst);
+      // Re-arming through the non-owning reference keeps the timer periodic.
+      timer.enable(std::time::Duration::from_millis(40));
+    }
+  }
+  let mut filter_config = TestNetworkFilterConfig;
+  let filter = network::envoy_dynamic_module_on_network_filter_new_impl(
+    &mut EnvoyNetworkFilterImpl {
+      raw: std::ptr::null_mut(),
+    },
+    &mut filter_config,
+  );
+  let timer_ptr = &MOCK_NETWORK_TIMER_BYTE as *const u8 as *mut std::ffi::c_void;
+  envoy_dynamic_module_on_network_filter_timer_fired(std::ptr::null_mut(), filter, timer_ptr);
+  assert_eq!(
+    FIRED_TIMER_ID.load(std::sync::atomic::Ordering::SeqCst),
+    timer_ptr as usize
+  );
+  assert!(MOCK_NETWORK_TIMER_ENABLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert_eq!(
+    MOCK_NETWORK_TIMER_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    40
+  );
+  // The non-owning reference must not delete the timer.
+  assert!(!MOCK_NETWORK_TIMER_DELETED.load(std::sync::atomic::Ordering::SeqCst));
+  envoy_dynamic_module_on_network_filter_destroy(filter);
+  reset_network_timer_mocks();
+}
+
+#[test]
+fn test_network_filter_timer_fired_default_is_noop() {
+  struct TestNetworkFilterConfig;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TestNetworkFilterConfig {
+    fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+      Box::new(TestNetworkFilter)
+    }
+  }
+  struct TestNetworkFilter;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {}
+  let mut filter_config = TestNetworkFilterConfig;
+  let filter = network::envoy_dynamic_module_on_network_filter_new_impl(
+    &mut EnvoyNetworkFilterImpl {
+      raw: std::ptr::null_mut(),
+    },
+    &mut filter_config,
+  );
+  envoy_dynamic_module_on_network_filter_timer_fired(
+    std::ptr::null_mut(),
+    filter,
+    std::ptr::null_mut(),
+  );
+  envoy_dynamic_module_on_network_filter_destroy(filter);
+}
+
 #[test]
 fn test_network_filter_write_buffer_drained_callback() {
   struct TestNetworkFilterConfig;
@@ -7790,6 +8058,45 @@ fn test_catch_unwind_network_write_buffer_drained() {
 }
 
 #[test]
+fn test_catch_unwind_network_timer_fired() {
+  thread_local! {
+    static TIMER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+  }
+  struct TimerFilter {
+    panic: bool,
+  }
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
+    fn on_timer_fired(&mut self, _envoy_filter: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {
+      TIMER_CALLS.with(|calls| calls.set(calls.get() + 1));
+      if self.panic {
+        panic!("intentional panic in on_timer_fired");
+      }
+    }
+  }
+
+  let mut envoy_filter = network::EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let timer = network::MockEnvoyNetworkFilterTimer::new();
+
+  // The wrapper passes the event on to the filter it wraps.
+  TIMER_CALLS.with(|calls| calls.set(0));
+  let mut wrapper = CatchUnwind::new(TimerFilter { panic: false });
+  NetworkFilter::on_timer_fired(&mut wrapper, &mut envoy_filter, &timer);
+  NetworkFilter::on_timer_fired(&mut wrapper, &mut envoy_filter, &timer);
+  assert_eq!(TIMER_CALLS.with(std::cell::Cell::get), 2);
+
+  // A panic in the event is caught and closes the connection, and the filter isn't called again.
+  TIMER_CALLS.with(|calls| calls.set(0));
+  NETWORK_CLOSE_CALLED.set(false);
+  let mut wrapper = CatchUnwind::new(TimerFilter { panic: true });
+  NetworkFilter::on_timer_fired(&mut wrapper, &mut envoy_filter, &timer);
+  assert!(NETWORK_CLOSE_CALLED.get());
+  NetworkFilter::on_timer_fired(&mut wrapper, &mut envoy_filter, &timer);
+  assert_eq!(TIMER_CALLS.with(std::cell::Cell::get), 1);
+}
+
+#[test]
 fn test_catch_unwind_listener_on_data_panic() {
   struct PanicFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for PanicFilter {
@@ -9508,7 +9815,7 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_http_callout(
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_timer_enable(
   _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
   interval_milliseconds: u64,
 ) {
@@ -9516,7 +9823,7 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_lb_config_disable_timer(
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_timer_disable(
   lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
 ) {
   LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
@@ -18632,7 +18939,7 @@ impl LoadBalancerConfig for RecordingLbConfig {
       .store(true, std::sync::atomic::Ordering::SeqCst);
   }
 
-  fn on_timer(&self, envoy_config: &dyn EnvoyLbConfig) {
+  fn on_timer_fired(&self, envoy_config: &dyn EnvoyLbConfig) {
     envoy_config.disable_timer();
     self.timer.store(true, std::sync::atomic::Ordering::SeqCst);
   }
@@ -18691,7 +18998,7 @@ fn test_lb_config_hooks_dispatch_to_the_trait() {
     assert!(!server_initialized.load(std::sync::atomic::Ordering::SeqCst));
 
     LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(0));
-    envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_on_lb_config_timer_fired(
       dummy_config_ptr,
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
     );
@@ -18732,7 +19039,7 @@ fn test_lb_config_default_hooks_are_noops() {
     None,
     None,
   );
-  inner.on_timer(&dummy_envoy_config);
+  inner.on_timer_fired(&dummy_envoy_config);
   inner.on_server_initialized(&dummy_envoy_config);
 
   let module_ptr = Box::into_raw(Box::new(inner));
@@ -18747,7 +19054,7 @@ fn test_lb_config_default_hooks_are_noops() {
       std::ptr::null(),
       0,
     );
-    envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_on_lb_config_timer_fired(
       std::ptr::null_mut(),
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
     );

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include <string>
+
 #include "envoy/server/overload/overload_manager.h"
 
 #include "source/common/http/conn_pool_base.h"
@@ -167,8 +170,19 @@ public:
     bool has_tried_http3_alternate_address_ = false;
     // True if the HTTP/3 attempt failed.
     bool http3_attempt_failed_{};
+    // True if an HTTP/3 attempt ended with a pending timeout, which does not show that HTTP/3 fails
+    // to connect, so no HTTP/3 connect failure of this request marks it broken.
+    bool http3_attempt_pending_timeout_{};
     // True if the TCP attempt succeeded.
     bool tcp_attempt_succeeded_{};
+    // The latest attempt that failed to connect, which a pending timeout of another attempt does
+    // not replace when the grid reports the failure.
+    struct ConnectFailure {
+      ConnectionPool::PoolFailureReason reason;
+      std::string details;
+      Upstream::HostDescriptionConstSharedPtr host;
+    };
+    std::optional<ConnectFailure> last_connect_failure_;
     // Latch the passed-in stream options.
     const Instance::StreamOptions stream_options_{};
     std::optional<ConnectionPool::PoolFailureReason> prev_pool_failure_reason_;
