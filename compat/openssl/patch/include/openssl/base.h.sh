@@ -22,6 +22,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-typedef CRYPTO_BUFFER_POOL \
   --uncomment-typedef CRYPTO_BUFFER \
   --uncomment-typedef SSL_CLIENT_HELLO \
+  --uncomment-typedef SSL_CREDENTIAL \
   --uncomment-typedef SSL_PRIVATE_KEY_METHOD \
   --uncomment-typedef ossl_ssize_t \
   --uncomment-typedef CBS_ASN1_TAG \

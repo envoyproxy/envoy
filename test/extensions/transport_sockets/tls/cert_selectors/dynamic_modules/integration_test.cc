@@ -108,15 +108,22 @@ void expectResumableSession(const SSL_SESSION* session) {
   EXPECT_TRUE(SSL_SESSION_is_resumable(session));
 }
 
+// The parameters are the IP version and whether
+// envoy.reloadable_features.tls_certificate_selection_v2 is enabled.
 class DynamicModuleTlsCertificateSelectorIntegrationTest
-    : public testing::TestWithParam<Network::Address::IpVersion>,
+    : public testing::TestWithParam<std::tuple<Network::Address::IpVersion, bool>>,
       public SslIntegrationTestBase {
 public:
-  DynamicModuleTlsCertificateSelectorIntegrationTest() : SslIntegrationTestBase(GetParam()) {}
+  DynamicModuleTlsCertificateSelectorIntegrationTest()
+      : SslIntegrationTestBase(std::get<0>(GetParam())) {}
   void TearDown() override { SslIntegrationTestBase::TearDown(); }
 
   void initialize() override {
     setModulesSearchPath();
+    if (std::get<1>(GetParam())) {
+      config_helper_.addRuntimeOverride("envoy.reloadable_features.tls_certificate_selection_v2",
+                                        "true");
+    }
     // The listener has an RSA certificate followed by an ECDSA certificate.
     server_ecdsa_cert_ = true;
     SslIntegrationTestBase::initialize();
@@ -301,9 +308,13 @@ resources:
   }
 };
 
-INSTANTIATE_TEST_SUITE_P(IpVersions, DynamicModuleTlsCertificateSelectorIntegrationTest,
-                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
-                         TestUtility::ipTestParamsToString);
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsSelectionV2, DynamicModuleTlsCertificateSelectorIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()), testing::Bool()),
+    [](const testing::TestParamInfo<std::tuple<Network::Address::IpVersion, bool>>& info) {
+      return absl::StrCat(TestUtility::ipVersionToString(std::get<0>(info.param)),
+                          std::get<1>(info.param) ? "_SelectionV2" : "");
+    });
 
 TEST_P(DynamicModuleTlsCertificateSelectorIntegrationTest, SelectsCertificateForServerName) {
   tls_cert_selector_yaml_ = selectorConfig("downstream", "www.lyft.com");

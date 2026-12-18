@@ -211,11 +211,26 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl d2i_SSL_SESSION \
   --uncomment-func-decl SSL_CTX_set1_sigalgs_list \
   --uncomment-func-decl SSL_CTX_set_tlsext_status_cb \
+  --uncomment-func-decl SSL_get_tlsext_status_type \
+  --uncomment-func-decl SSL_CREDENTIAL_new_x509 \
+  --uncomment-func-decl SSL_CREDENTIAL_free \
+  --uncomment-func-decl SSL_CREDENTIAL_set1_cert_chain \
+  --uncomment-func-decl SSL_CREDENTIAL_set1_private_key \
+  --uncomment-func-decl SSL_CREDENTIAL_set_private_key_method \
+  --uncomment-func-decl SSL_CREDENTIAL_set1_ocsp_response \
+  --uncomment-func-decl SSL_CREDENTIAL_get_ex_new_index \
+  --uncomment-func-decl SSL_CREDENTIAL_set_ex_data \
+  --uncomment-func-decl SSL_CREDENTIAL_get_ex_data \
+  --uncomment-func-decl SSL_add1_credential \
+  --uncomment-func-decl SSL_certs_clear \
+  --uncomment-func-decl SSL_get0_selected_credential \
   --uncomment-macro-redef 'SSL_R_[[:alnum:]_]*' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(SSL,' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(SSL_CTX,' \
+  --uncomment-regex 'BORINGSSL_MAKE_DELETER(SSL_CREDENTIAL,' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(SSL_SESSION,' \
   --uncomment-macro-redef SSL_CB_LOOP \
+  --uncomment-macro-redef SSL_CB_ACCEPT_LOOP \
   --uncomment-macro-redef SSL_CB_HANDSHAKE_START \
   --uncomment-macro-redef SSL_CB_HANDSHAKE_DONE \
   --uncomment-macro-redef SSL_MAX_SSL_SESSION_ID_LENGTH \

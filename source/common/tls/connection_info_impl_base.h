@@ -81,6 +81,10 @@ protected:
   // method and override this accordingly.
   virtual bssl::UniquePtr<X509> peerCertificate() const;
 
+  // Returns the certificate that this side of the connection presented, or nullptr if there's
+  // none. The returned certificate isn't owned by the caller.
+  virtual X509* localCertificate() const { return SSL_get_certificate(ssl()); }
+
   // Returns the full peer certificate chain including the leaf, or nullptr if not presented.
   // This is the list of certificates as presented by the peer, NOT the chain built during
   // validation; see validatedPeerCertChain() for the latter. The returned stack is not owned by

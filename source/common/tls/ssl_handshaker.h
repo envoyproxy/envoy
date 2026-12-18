@@ -18,6 +18,7 @@
 
 #include "source/common/common/logger.h"
 #include "source/common/tls/connection_info_impl_base.h"
+#include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
 
 #include "absl/container/node_hash_map.h"
@@ -59,8 +60,8 @@ public:
 
   Event::Dispatcher& dispatcher() override { return dispatcher_; }
 
-  void onCertificateSelectionResult(OptRef<const Ssl::TlsContext> selected_ctx,
-                                    bool staple) override;
+  void
+  onCertificateSelectionResult(absl::Span<const Ssl::SelectedCertificate> certificates) override;
 
   void onSslHandshakeCancelled();
 
@@ -91,8 +92,12 @@ public:
     ASSERT(cert_selection_handle_ == nullptr);
     cert_selection_handle_ = std::move(cert_selection_handle);
   }
-  void onCertificateSelectionCompleted(OptRef<const Ssl::TlsContext> selected_ctx, bool staple,
+  void onCertificateSelectionCompleted(absl::Span<const Ssl::SelectedCertificate> certificates,
                                        bool async) override;
+  void onServerHandshakeProgress() override;
+  // Returns the certificate that the TLS library selected from credentials, or nullptr if it
+  // didn't select one.
+  X509* credentialCertificate() const { return credential_certificate_.get(); }
   Ssl::CertificateSelectionStatus certificateSelectionResult() const override {
     return cert_selection_result_;
   }
@@ -108,6 +113,20 @@ public:
   uint16_t localSignatureAlgorithm() const override { return local_signature_algorithm_; }
 
 private:
+  // What remains to be counted for the certificates applied to the connection, once the TLS
+  // library has parsed the ClientHello's extensions and, for credentials, selected one.
+  enum class PendingCount {
+    None,
+    // The selection of the credential that the TLS library selects, and whether its OCSP response
+    // is stapled.
+    Credential,
+    // Whether the OCSP response of the certificate whose SSL_CTX was applied is stapled.
+    SslCtx,
+  };
+
+  // Applies the selected certificates to the connection. Returns false if that fails.
+  bool applySelectedCertificates(absl::Span<const Ssl::SelectedCertificate> certificates);
+
   Envoy::Ssl::ClientValidationStatus certificate_validation_status_{
       Envoy::Ssl::ClientValidationStatus::NotValidated};
   SslHandshakerImpl& ssl_handshaker_;
@@ -126,6 +145,15 @@ private:
   // NotStarted if no cert selection has ever been kicked off.
   Ssl::CertificateSelectionStatus cert_selection_result_{
       Ssl::CertificateSelectionStatus::NotStarted};
+  // The certificate that the TLS library selected from credentials, once it has.
+  bssl::UniquePtr<X509> credential_certificate_;
+  PendingCount pending_count_{PendingCount::None};
+  // Whether the OCSP response is stapled, for PendingCount::SslCtx.
+  bool ssl_ctx_staple_{false};
+  // With envoy.reloadable_features.tls_certificate_selection_v2, the stats of the context that the
+  // connection was created from, which selected the certificates, where whether the OCSP response
+  // is stapled is counted. Null otherwise.
+  SslStats* ocsp_stats_{};
   // Stores the detailed certificate validation error message.
   std::string cert_validation_error_;
   // Stores additional per-connection data needed by the certificate selector.
@@ -169,6 +197,15 @@ public:
   }
 
   bssl::UniquePtr<SSL> ssl_;
+
+protected:
+  // ConnectionInfoImplBase
+  // The TLS library forgets the certificate that it selected from credentials after the handshake,
+  // and the connection has no certificate of its own then.
+  X509* localCertificate() const override {
+    X509* cert = extended_socket_info_.credentialCertificate();
+    return cert != nullptr ? cert : ConnectionInfoImplBase::localCertificate();
+  }
 
 private:
   Ssl::HandshakeCallbacks* handshake_callbacks_;

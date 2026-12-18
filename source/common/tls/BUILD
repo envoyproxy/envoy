@@ -33,6 +33,7 @@ envoy_cc_library(
     deps = [
         ":connection_info_impl_base_lib",
         ":context_lib",
+        ":stats_lib",
         ":utility_lib",
         "//envoy/network:connection_interface",
         "//envoy/network:transport_socket_interface",
@@ -47,6 +48,7 @@ envoy_cc_library(
         "//source/common/common:minimal_logger_lib",
         "//source/common/common:thread_annotations",
         "//source/common/http:headers_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 
@@ -241,6 +243,7 @@ envoy_cc_library(
         "//source/common/runtime:runtime_features_lib",
         "//source/common/tls/ocsp:ocsp_lib",
         "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/matcher/v3:pkg_cc_proto",

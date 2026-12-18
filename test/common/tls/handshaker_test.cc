@@ -12,6 +12,7 @@
 #include "test/common/tls/ssl_certs_test.h"
 #include "test/mocks/network/connection.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -332,7 +333,8 @@ class CertSelectionTlsParamsTest : public HandshakerTest {
 protected:
   Ssl::CertificateSelectionStatus selectCertificate(const Ssl::TlsParams& params,
                                                     bool provides_ciphers_and_curves = false,
-                                                    bool provides_sigalgs = false) {
+                                                    bool provides_sigalgs = false,
+                                                    bool staple = false) {
     ON_CALL(handshake_callbacks_, connection()).WillByDefault(ReturnRef(mock_connection_));
     // Selection completes at most once per connection, so each call needs its own SSL.
     selection_callback_.reset();
@@ -347,9 +349,8 @@ protected:
     auto* extended_info =
         reinterpret_cast<Ssl::SslExtendedSocketInfo*>(SSL_get_ex_data(handshaker_->ssl(), 0));
     selection_callback_ = extended_info->createCertificateSelectionCallback();
-    extended_info->onCertificateSelectionCompleted(
-        makeOptRef<const Ssl::TlsContext>(*selected_ctx_),
-        /*staple=*/false, /*async=*/false);
+    extended_info->onCertificateSelectionCompleted({{selected_ctx_.get(), staple}},
+                                                   /*async=*/false);
     return extended_info->certificateSelectionResult();
   }
 
@@ -394,22 +395,32 @@ TEST_F(CertSelectionTlsParamsTest, HandshakerOwnedParamsSkipped) {
 }
 
 // Params that BoringSSL rejects fail selection instead of leaving the connection with the settings
-// it inherited from the context it was created from.
+// it inherited from the context it was created from. The server context rejects them at config
+// load, so reaching this is a bug.
 TEST_F(CertSelectionTlsParamsTest, UnsupportedParamsFailSelection) {
-  EXPECT_LOG_CONTAINS("warn", "Failed to set cipher suites",
-                      EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
-                                selectCertificate({.cipher_suites = "not-a-cipher"})));
-  EXPECT_LOG_CONTAINS("warn", "Failed to set ECDH curves",
-                      EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
-                                selectCertificate({.ecdh_curves = "not-a-curve"})));
-  EXPECT_LOG_CONTAINS("warn", "Failed to set signature algorithms",
-                      EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
-                                selectCertificate({.signature_algorithms = "not-a-sigalg"})));
-  EXPECT_LOG_CONTAINS(
-      "warn", "Unknown compliance policy: 1234",
+  EXPECT_ENVOY_BUG(EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
+                             selectCertificate({.cipher_suites = "not-a-cipher"})),
+                   "Failed to set cipher suites");
+  EXPECT_ENVOY_BUG(EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
+                             selectCertificate({.ecdh_curves = "not-a-curve"})),
+                   "Failed to set ECDH curves");
+  EXPECT_ENVOY_BUG(EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
+                             selectCertificate({.signature_algorithms = "not-a-sigalg"})),
+                   "Failed to set signature algorithms");
+  EXPECT_ENVOY_BUG(
       EXPECT_EQ(
           Ssl::CertificateSelectionStatus::Failed,
-          selectCertificate({.compliance_policy = static_cast<TlsProto::CompliancePolicy>(1234)})));
+          selectCertificate({.compliance_policy = static_cast<TlsProto::CompliancePolicy>(1234)})),
+      "Unknown compliance policy: 1234");
+}
+
+// Stapling the OCSP response of a certificate that has none is a bug of the selector, which fails
+// selection.
+TEST_F(CertSelectionTlsParamsTest, StapleWithoutOcspResponseFailsSelection) {
+  EXPECT_ENVOY_BUG(EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
+                             selectCertificate({}, /*provides_ciphers_and_curves=*/false,
+                                               /*provides_sigalgs=*/false, /*staple=*/true)),
+                   "A TLS certificate without an OCSP response was selected to staple one");
 }
 
 } // namespace

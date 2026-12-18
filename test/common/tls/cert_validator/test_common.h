@@ -39,11 +39,12 @@ public:
     return nullptr;
   }
   void setCertSelectionHandle(Ssl::SelectionHandleConstSharedPtr) override {}
-  void onCertificateSelectionCompleted(OptRef<const Ssl::TlsContext> selected_ctx, bool,
+  void onCertificateSelectionCompleted(absl::Span<const Ssl::SelectedCertificate> certificates,
                                        bool) override {
-    cert_selection_result_ = selected_ctx.has_value() ? Ssl::CertificateSelectionStatus::Successful
-                                                      : Ssl::CertificateSelectionStatus::Failed;
+    cert_selection_result_ = !certificates.empty() ? Ssl::CertificateSelectionStatus::Successful
+                                                   : Ssl::CertificateSelectionStatus::Failed;
   }
+  void onServerHandshakeProgress() override {}
   Ssl::CertificateSelectionStatus certificateSelectionResult() const override {
     return cert_selection_result_;
   }

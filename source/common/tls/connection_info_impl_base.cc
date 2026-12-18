@@ -91,9 +91,9 @@ bool ConnectionInfoImplBase::peerCertificatePresented() const {
 
 absl::Span<const std::string> ConnectionInfoImplBase::uriSanLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
-      CachedValueTag::UriSanLocalCertificate, [](SSL* ssl) {
+      CachedValueTag::UriSanLocalCertificate, [this](SSL*) {
         // The cert object is not owned.
-        X509* cert = SSL_get_certificate(ssl);
+        X509* cert = localCertificate();
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -103,8 +103,8 @@ absl::Span<const std::string> ConnectionInfoImplBase::uriSanLocalCertificate() c
 
 absl::Span<const std::string> ConnectionInfoImplBase::dnsSansLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
-      CachedValueTag::DnsSansLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+      CachedValueTag::DnsSansLocalCertificate, [this](SSL*) {
+        X509* cert = localCertificate();
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -114,8 +114,8 @@ absl::Span<const std::string> ConnectionInfoImplBase::dnsSansLocalCertificate() 
 
 absl::Span<const std::string> ConnectionInfoImplBase::ipSansLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
-      CachedValueTag::IpSansLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+      CachedValueTag::IpSansLocalCertificate, [this](SSL*) {
+        X509* cert = localCertificate();
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -125,8 +125,8 @@ absl::Span<const std::string> ConnectionInfoImplBase::ipSansLocalCertificate() c
 
 absl::Span<const std::string> ConnectionInfoImplBase::emailSansLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
-      CachedValueTag::EmailSansLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+      CachedValueTag::EmailSansLocalCertificate, [this](SSL*) {
+        X509* cert = localCertificate();
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -136,8 +136,8 @@ absl::Span<const std::string> ConnectionInfoImplBase::emailSansLocalCertificate(
 
 absl::Span<const std::string> ConnectionInfoImplBase::othernameSansLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
-      CachedValueTag::OthernameSansLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+      CachedValueTag::OthernameSansLocalCertificate, [this](SSL*) {
+        X509* cert = localCertificate();
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -345,8 +345,8 @@ absl::Span<const std::string> ConnectionInfoImplBase::oidsPeerCertificate() cons
 
 absl::Span<const std::string> ConnectionInfoImplBase::oidsLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
-      CachedValueTag::OidsLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+      CachedValueTag::OidsLocalCertificate, [this](SSL*) {
+        X509* cert = localCertificate();
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -497,8 +497,8 @@ Ssl::ParsedX509NameOptConstRef ConnectionInfoImplBase::parsedSubjectPeerCertific
 }
 
 const std::string& ConnectionInfoImplBase::subjectLocalCertificate() const {
-  return getCachedValueOrCreate<std::string>(CachedValueTag::SubjectLocalCertificate, [](SSL* ssl) {
-    X509* cert = SSL_get_certificate(ssl);
+  return getCachedValueOrCreate<std::string>(CachedValueTag::SubjectLocalCertificate, [this](SSL*) {
+    X509* cert = localCertificate();
     if (!cert) {
       return std::string{};
     }

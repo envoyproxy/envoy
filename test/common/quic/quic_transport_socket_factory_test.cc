@@ -536,8 +536,7 @@ downstream_tls_context:
 // client supports RSA and the curves that QUIC supports.
 TEST_F(QuicServerTransportSocketFactoryConfigTest, CertificateKeyPreference) {
   TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_selection_v2", "true"}});
   const std::string rsa_and_p256_certs = R"EOF(
 downstream_tls_context:
   common_tls_context:
@@ -600,11 +599,9 @@ downstream_tls_context:
 
   // Without the key preference, ECDSA is preferred. The runtime guard is read for each selection,
   // so flipping it applies to an existing context, both ways.
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_selection_v2", "false"}});
   EXPECT_EQ(cert("san_dns_ecdsa_1"), selected_cert(*factory));
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_selection_v2", "true"}});
   EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(*factory));
 }
 

@@ -21,6 +21,8 @@ struct TlsParams {
   std::string signature_algorithms;
   std::optional<envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy>
       compliance_policy;
+
+  bool operator==(const TlsParams& other) const = default;
 };
 
 class TlsCertificateConfig {

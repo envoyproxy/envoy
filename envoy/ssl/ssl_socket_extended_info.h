@@ -10,6 +10,7 @@
 #include "envoy/ssl/handshaker.h"
 
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "openssl/ssl.h"
 #include "openssl/x509.h"
 
@@ -111,12 +112,18 @@ public:
 
   /**
    * Called after the cert selection completes either synchronously or asynchronously.
-   * @param selected_ctx selected Ssl::TlsContext, it's empty when selection failed.
-   * @param async true if the validation is completed asynchronously.
-   * @param staple true when need to set OCSP response.
+   * @param certificates the selected certificates, in decreasing order of preference. It's empty
+   * when selection failed.
+   * @param async true if the selection is completed asynchronously.
    */
-  virtual void onCertificateSelectionCompleted(OptRef<const Ssl::TlsContext> selected_ctx,
-                                               bool staple, bool async) PURE;
+  virtual void onCertificateSelectionCompleted(absl::Span<const SelectedCertificate> certificates,
+                                               bool async) PURE;
+
+  /**
+   * Called on each state change of a server handshake, so that what's only known once the TLS
+   * library has parsed the ClientHello and selected a certificate can be recorded.
+   */
+  virtual void onServerHandshakeProgress() PURE;
 
   /**
    * @return CertificateSelectionStatus the cert selection status.

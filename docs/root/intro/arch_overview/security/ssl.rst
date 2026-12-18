@@ -204,18 +204,12 @@ Only a single TLS certificate is supported today for :ref:`UpstreamTlsContexts
 Key preference
 ^^^^^^^^^^^^^^
 
-When the runtime guard ``envoy.reloadable_features.tls_certificate_key_preference`` is set to ``true``, certificates
+When the runtime guard ``envoy.reloadable_features.tls_certificate_selection_v2`` is set to ``true``, certificates
 are selected by the type and size of their keys, rather than only preferring ECDSA over RSA:
 
 * A name or name pattern can have a certificate for each key type and size. If multiple certificates with the same key
   type and size (for example RSA 2048 or ECDSA P-256) are specified for the same name or name pattern, the first one
   loaded is used for that name.
-* Of the certificates for a name that adhere to the OCSP policy and have a key that the client supports, the one with
-  the most preferred key is selected. If the client supports none of the certificates for the exact or the wildcard
-  name, the most preferred certificate for the exact name, or else the wildcard name, that adheres to the OCSP policy
-  and is not ECDSA is selected, since the client's support for keys other than ECDSA is only inferred from the
-  ClientHello. Otherwise selection continues with the full scan or the first certificate, as described above. The full
-  scan also selects the certificate with the most preferred key.
 * The keys are preferred in this order:
 
   * ECDSA with P-521, then P-384.
@@ -225,6 +219,25 @@ are selected by the type and size of their keys, rather than only preferring ECD
   * RSA with smaller keys, larger keys first.
 
   Certificates with the same key type and size are preferred in the order they are loaded.
+* Of the certificates for a name that adhere to the OCSP policy, the client gets the first that it can use, in the order
+  of keys above. Whether the client can use a certificate is determined from the cipher suites, curves and signature
+  algorithms in its ClientHello. If the client can use none of the certificates for the exact or the wildcard name, the
+  handshake fails, rather than serving a certificate for another name, which the client would reject.
+* A client that sends no server name gets the first certificate it can use, in the order of keys above, of all the
+  certificates. A server name with no certificates is a mismatch: with
+  :ref:`full_scan_certs_on_sni_mismatch <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`
+  the client gets the first certificate it can use of all the certificates, and otherwise the first certificate loaded.
+
+QUIC listeners, and listeners that set ``signature_algorithms`` or a compliance policy, for the listener or for one of
+its certificates, or whose certificates set different ``tls_params``, use the same order of keys, but select a
+certificate as follows instead:
+
+* Of the certificates for a name that adhere to the OCSP policy and have a key that the client supports, the one with
+  the most preferred key is selected. If the client supports none of the certificates for the exact or the wildcard
+  name, the most preferred certificate for the exact name, or else the wildcard name, that adheres to the OCSP policy
+  and is not ECDSA is selected, since the client's support for keys other than ECDSA is only inferred from the
+  ClientHello. Otherwise selection continues with the full scan or the first certificate, as described above. The full
+  scan also selects the certificate with the most preferred key.
 * The client supports an ECDSA key if it supports its curve. A client that uses TLS 1.3 supports an RSA key or a key of
   another type if it offers a TLS 1.3 signature algorithm for it, for example ``rsa_pss_rsae_sha256`` for RSA. A client
   that does not use TLS 1.3 supports an RSA key if it offers an RSA cipher suite that the listener enables, and an RSA

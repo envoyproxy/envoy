@@ -1103,6 +1103,127 @@ TEST_F(SslContextImplTest, AddedNullContextIsIgnored) {
   EXPECT_THAT(managedContexts(), testing::IsEmpty());
 }
 
+// Without SNI, the default certificate selector selects, of all the certificates, only the first
+// with each type and size of key, in order of preference, which are the only ones that the TLS
+// library could select.
+TEST_F(SslContextImplTest, SelectionWithoutSniHasOneCertificateOfEachKeyType) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_selection_v2", "true"}});
+  const std::string yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+)EOF";
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+  auto server_context_config =
+      *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+  auto server_context = ServerContextImpl::create(*store_.rootScope(), *server_context_config,
+                                                  server_factory_context_, nullptr);
+  ASSERT_TRUE(server_context.ok()) << server_context.status();
+  const std::vector<Ssl::TlsContext>& tls_contexts = (*server_context)->getTlsContexts();
+
+  Ssl::TlsCertificateSelectorPtr selector =
+      server_context_config->tlsCertificateSelectorFactory().create(**server_context);
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL> ssl(SSL_new(ssl_ctx.get()));
+  SSL_CLIENT_HELLO client_hello{};
+  client_hello.ssl = ssl.get();
+  const Ssl::SelectionResult result = selector->selectTlsContext(client_hello, nullptr);
+  ASSERT_EQ(Ssl::SelectionResult::SelectionStatus::Success, result.status);
+  // The first ECDSA P-256 certificate, then the first RSA 2048 one.
+  ASSERT_EQ(2, result.certificates.size());
+  EXPECT_EQ(&tls_contexts[2], result.certificates[0].tls_context);
+  EXPECT_EQ(&tls_contexts[0], result.certificates[1].tls_context);
+}
+
+// Credentials are built for all the certificates of a context, or for none if the context or one of
+// its certificates sets the signing algorithms, by signature_algorithms or a compliance policy.
+TEST_F(SslContextImplTest, CredentialsOnlyWithDefaultSigningAlgorithms) {
+  using DownstreamTlsContext = envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext;
+  using TlsParameters = envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+  const std::string yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_key.pem"
+)EOF";
+  DownstreamTlsContext base_tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), base_tls_context);
+
+  struct TestCase {
+    std::string description;
+    std::function<void(DownstreamTlsContext&)> configure;
+    bool expect_credentials;
+  };
+  const std::vector<TestCase> test_cases = {
+      {"default", [](DownstreamTlsContext&) {}, true},
+      {"context signature_algorithms",
+       [](DownstreamTlsContext& tls_context) {
+         TlsParameters* params = tls_context.mutable_common_tls_context()->mutable_tls_params();
+         params->add_signature_algorithms("rsa_pss_rsae_sha256");
+         params->add_signature_algorithms("ecdsa_secp256r1_sha256");
+       },
+       false},
+      {"context compliance policy",
+       [](DownstreamTlsContext& tls_context) {
+         tls_context.mutable_common_tls_context()->mutable_tls_params()->add_compliance_policies(
+             TlsParameters::FIPS_202205);
+       },
+       false},
+      {"certificate signature_algorithms",
+       [](DownstreamTlsContext& tls_context) {
+         tls_context.mutable_common_tls_context()
+             ->mutable_tls_certificates(1)
+             ->mutable_tls_params()
+             ->add_signature_algorithms("ecdsa_secp256r1_sha256");
+       },
+       false},
+      {"certificate compliance policy",
+       [](DownstreamTlsContext& tls_context) {
+         tls_context.mutable_common_tls_context()
+             ->mutable_tls_certificates(1)
+             ->mutable_tls_params()
+             ->add_compliance_policies(TlsParameters::FIPS_202205);
+       },
+       false},
+  };
+  for (const TestCase& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    DownstreamTlsContext tls_context = base_tls_context;
+    test_case.configure(tls_context);
+    auto server_context_config =
+        *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    auto server_context = ServerContextImpl::create(*store_.rootScope(), *server_context_config,
+                                                    server_factory_context_, nullptr);
+    ASSERT_TRUE(server_context.ok()) << server_context.status();
+    for (const Ssl::TlsContext& ctx : (*server_context)->getTlsContexts()) {
+      EXPECT_EQ(test_case.expect_credentials, ctx.credential_ != nullptr);
+    }
+  }
+}
+
 TEST_F(SslContextImplTest, TestGetCertInformation) {
   const std::string yaml = R"EOF(
   common_tls_context:

@@ -55,6 +55,13 @@ private:
     // tls_contexts_ in order of preference, and in configuration order for the same preference.
     std::vector<TlsContextRef> preference_order_;
     ServerNamesMap server_names_map_;
+    // Only with the key preference: the indexes in preference_order_ of the certificates with each
+    // type and size of key, in order of preference, for selecting several of all the certificates.
+    // The TLS library can use a certificate depending only on the type and size of its key, so the
+    // first of each that adheres to the OCSP policy is enough, which bounds the selection by the
+    // number of types and sizes of keys rather than the number of certificates.
+    // TODO(ggreenway): also group by the trust anchors of the certificates, once they have them.
+    std::vector<std::vector<size_t>> key_classes_;
   };
 
   // Like findTlsContext(), for a client that supports the keys of the types in `client_key_types`
@@ -63,6 +70,16 @@ private:
   findTlsContextImpl(absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                      const Ssl::PkeyTypeVector& client_key_types, bool client_ocsp_capable,
                      bool key_preference, bool* cert_matched_sni);
+
+  // Selects the certificates for `sni` that adhere to the OCSP policy, in order of preference, of
+  // which the TLS library uses the first that the client supports. Only if the certificates have
+  // credentials and same_tls_params_.
+  Ssl::SelectionResult selectCertificates(absl::string_view sni, bool client_ocsp_capable);
+
+  // Returns whether the certificates have credentials, so that the handshaker applies a selection
+  // of them as credentials when envoy.reloadable_features.tls_certificate_selection_v2 is enabled.
+  // The context builds them after creating the selector, for all of its certificates or none.
+  bool hasCredentials() const { return tls_contexts_.front().credential_ != nullptr; }
 
   // Returns the place of the certificate's key in the order of preference, as a class of keys and
   // then a size, higher being preferred. With `key_preference`, ECDSA with P-384 or P-521 is
@@ -85,12 +102,18 @@ private:
   // ServerContext own this selector, it's safe to use itself here.
   ServerContextImpl& server_ctx_;
   const std::vector<Ssl::TlsContext>& tls_contexts_;
-  // envoy.reloadable_features.tls_certificate_key_preference is read for each handshake, so that
+  // envoy.reloadable_features.tls_certificate_selection_v2 is read for each handshake, so that
   // flipping it applies to existing contexts. The selection order for each of its values is built
   // up front.
   const SelectionOrder key_preference_order_;
   const SelectionOrder legacy_order_;
   bool has_rsa_{false};
+  // True if the certificates have the same per-certificate TLS params, which then apply whichever
+  // the TLS library selects.
+  // TODO(ggreenway): compare the effective params, after inheriting the context's, so that a
+  // certificate whose params only repeat the context's doesn't keep the TLS library from selecting
+  // among the certificates.
+  bool same_tls_params_{false};
 
   const Ssl::ServerContextConfig::OcspStaplePolicy ocsp_staple_policy_;
   bool full_scan_certs_on_sni_mismatch_;

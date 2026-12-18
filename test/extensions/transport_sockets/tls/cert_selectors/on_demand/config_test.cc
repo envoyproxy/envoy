@@ -334,8 +334,16 @@ TEST(SNIMapperTest, ValidationAndNormalization) {
 class MockCertificateSelectionCallback : public Ssl::CertificateSelectionCallback {
 public:
   MOCK_METHOD(Event::Dispatcher&, dispatcher, ());
-  MOCK_METHOD(void, onCertificateSelectionResult,
-              (OptRef<const Ssl::TlsContext> selected_ctx, bool staple));
+  void
+  onCertificateSelectionResult(absl::Span<const Ssl::SelectedCertificate> certificates) override {
+    // The on-demand selector selects at most one certificate.
+    EXPECT_LE(certificates.size(), 1);
+    onSelected(certificates.empty() ? OptRef<const Ssl::TlsContext>()
+                                    : makeOptRef(*certificates.front().tls_context),
+               !certificates.empty() && certificates.front().staple);
+  }
+  // Called with the selected certificate, if any, and whether its OCSP response is stapled.
+  MOCK_METHOD(void, onSelected, (OptRef<const Ssl::TlsContext> selected_ctx, bool staple));
 };
 
 TEST_F(OnDemandTest, SelectorRejectsInvalidSni) {
@@ -583,10 +591,10 @@ TEST_F(OnDemandSecretManagerTest, MainThreadFetchOfActiveSecretNotifiesImmediate
   // update) records a hit and notifies the handle without starting a new subscription.
   auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
   ON_CALL(*cb, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
-  EXPECT_CALL(
-      *cb, onCertificateSelectionResult(
-               ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return ctx.has_value(); }),
-               false));
+  EXPECT_CALL(*cb, onSelected(::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) {
+                                return ctx.has_value();
+                              }),
+                              false));
   auto handle = std::make_shared<Handle>(std::move(cb), false);
   queued_posts.clear();
   secret_manager->addCertificateConfig("example.com", handle, {},
@@ -778,7 +786,7 @@ TEST_F(OnDemandSecretManagerTest, CoalescedWaitersStayBoundedAndAreAllNotified) 
   auto make_handle = [&]() {
     auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
     ON_CALL(*cb, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
-    ON_CALL(*cb, onCertificateSelectionResult(_, _))
+    ON_CALL(*cb, onSelected(_, _))
         .WillByDefault([&notified](OptRef<const Ssl::TlsContext> ctx, bool) {
           EXPECT_TRUE(ctx.has_value());
           ++notified;
@@ -921,10 +929,10 @@ TEST_F(OnDemandSecretManagerTest, OnDemandSubscriptionFailureRollsBackPendingEnt
   // The failure does not leave the manager, and the handshake fails.
   auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
   ON_CALL(*cb, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
-  EXPECT_CALL(
-      *cb, onCertificateSelectionResult(
-               ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return !ctx.has_value(); }),
-               false));
+  EXPECT_CALL(*cb, onSelected(::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) {
+                                return !ctx.has_value();
+                              }),
+                              false));
   auto handle = std::make_shared<Handle>(std::move(cb), false);
   EXPECT_NO_THROW(secret_manager->addCertificateConfig("example.com", handle, {}));
   EXPECT_EQ(1, counterValue("on_demand_secret.cert_requested"));
@@ -938,10 +946,10 @@ TEST_F(OnDemandSecretManagerTest, OnDemandSubscriptionFailureRollsBackPendingEnt
   fail_provider = false;
   auto cb2 = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
   ON_CALL(*cb2, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
-  EXPECT_CALL(
-      *cb2, onCertificateSelectionResult(
-                ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return ctx.has_value(); }),
-                false));
+  EXPECT_CALL(*cb2, onSelected(::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) {
+                                 return ctx.has_value();
+                               }),
+                               false));
   auto handle2 = std::make_shared<Handle>(std::move(cb2), false);
   secret_manager->addCertificateConfig("example.com", handle2, {});
   EXPECT_EQ(0, counterValue("on_demand_secret.cert_pending_rejected"));
@@ -978,10 +986,10 @@ TEST_F(OnDemandSecretManagerTest, OnDemandSynchronousLoadFailureRollsBackPending
 
   auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
   ON_CALL(*cb, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
-  EXPECT_CALL(
-      *cb, onCertificateSelectionResult(
-               ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return !ctx.has_value(); }),
-               false));
+  EXPECT_CALL(*cb, onSelected(::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) {
+                                return !ctx.has_value();
+                              }),
+                              false));
   auto handle = std::make_shared<Handle>(std::move(cb), false);
   EXPECT_NO_THROW(secret_manager->addCertificateConfig("example.com", handle, {}));
   EXPECT_EQ(1, counterValue("on_demand_secret.cert_requested"));

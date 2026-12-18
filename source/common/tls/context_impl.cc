@@ -396,12 +396,18 @@ void ContextImpl::keylogCallback(const SSL* ssl, const char* line) {
 }
 
 void ContextImpl::infoCallback(const SSL* ssl, int type, int) {
+  auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
+      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
+  if (type == SSL_CB_ACCEPT_LOOP) {
+    if (extended_socket_info != nullptr) {
+      extended_socket_info->onServerHandshakeProgress();
+    }
+    return;
+  }
   // A resumed TLS 1.2 handshake still reports the signature algorithm it would have used.
   if (type != SSL_CB_HANDSHAKE_DONE || SSL_session_reused(ssl)) {
     return;
   }
-  auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
-      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
   extended_socket_info->setLocalSignatureAlgorithm(SSL_get_signature_algorithm_used(ssl));
 }
 
@@ -819,13 +825,18 @@ absl::Status TlsContext::loadPkcs12(const std::string& data, const std::string& 
   cert_chain_.reset(temp_cert);
   bssl::UniquePtr<EVP_PKEY> pkey(temp_private_key);
   bssl::UniquePtr<STACK_OF(X509)> ca_certificates(temp_ca_certs);
+  // Keep the chain, in the order it's sent, and the key, for buildCredentials().
+  auto chain = std::make_shared<Extensions::TransportSockets::Tls::CertChain>();
+  chain->leaf = bssl::UpRef(cert_chain_.get());
   if (ca_certificates != nullptr) {
     X509* ca_cert = nullptr;
     while ((ca_cert = sk_X509_pop(ca_certificates.get())) != nullptr) {
+      chain->intermediates.push_back(bssl::UpRef(ca_cert));
       // This transfers ownership to ssl_ctx therefore ca_cert does not need to be freed.
       SSL_CTX_add_extra_chain_cert(ssl_ctx_.get(), ca_cert);
     }
   }
+  shared_cert_chain_ = std::move(chain);
   if (!SSL_CTX_use_certificate(ssl_ctx_.get(), cert_chain_.get())) {
     logSslErrorChain();
     return absl::InvalidArgumentError(absl::StrCat("Failed to load certificate from ", data_path));
@@ -835,8 +846,121 @@ absl::Status TlsContext::loadPkcs12(const std::string& data, const std::string& 
         "Failed to load private key from {}, Cause: {}", data_path,
         Extensions::TransportSockets::Tls::Utility::getLastCryptoError().value_or("unknown")));
   }
+  shared_private_key_ = Extensions::TransportSockets::Tls::PrivateKeySharedPtr(bssl::UpRef(pkey));
 
   return Extensions::TransportSockets::Tls::checkPrivateKey(pkey, data_path, fips_mode);
+}
+
+namespace {
+
+// The index of the ex_data of the SSL_CREDENTIAL objects of TlsContext::buildCredentials(), which
+// points to their TlsContext.
+int credentialExDataIndex() {
+  CONSTRUCT_ON_FIRST_USE(int, []() -> int {
+    const int index = SSL_CREDENTIAL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    RELEASE_ASSERT(index >= 0, "");
+    return index;
+  }());
+}
+
+// Returns the DER encoding of `cert`, or nullptr on failure.
+bssl::UniquePtr<CRYPTO_BUFFER> certificateBuffer(X509* cert) {
+  uint8_t* der = nullptr;
+  const int length = i2d_X509(cert, &der);
+  if (length < 0) {
+    return nullptr;
+  }
+  bssl::UniquePtr<CRYPTO_BUFFER> buffer(CRYPTO_BUFFER_new(der, length, nullptr));
+  OPENSSL_free(der);
+  return buffer;
+}
+
+} // namespace
+
+absl::Status TlsContext::buildCredentials() {
+  if (cert_chain_ == nullptr || shared_cert_chain_ == nullptr) {
+    return absl::OkStatus();
+  }
+
+  std::vector<bssl::UniquePtr<CRYPTO_BUFFER>> chain;
+  chain.push_back(certificateBuffer(cert_chain_.get()));
+  for (const bssl::UniquePtr<X509>& intermediate : shared_cert_chain_->intermediates) {
+    chain.push_back(certificateBuffer(intermediate.get()));
+  }
+  std::vector<CRYPTO_BUFFER*> chain_buffers;
+  for (const bssl::UniquePtr<CRYPTO_BUFFER>& buffer : chain) {
+    if (buffer == nullptr) {
+      return absl::InternalError("Failed to encode the certificate chain for a TLS credential");
+    }
+    chain_buffers.push_back(buffer.get());
+  }
+
+  Ssl::BoringSslPrivateKeyMethodSharedPtr private_key_method =
+      private_key_method_provider_ != nullptr
+          ? private_key_method_provider_->getBoringSslPrivateKeyMethod()
+          : nullptr;
+
+  // Returns a credential, with `ocsp_response` if it's not null.
+  const auto build = [&](const OcspResponseWrapper* ocsp_response)
+      -> absl::StatusOr<bssl::UniquePtr<SSL_CREDENTIAL>> {
+    // Returns the error of `step` failing.
+    const auto error = [this](absl::string_view step) {
+      return absl::InternalError(absl::StrCat(
+          "Failed to create a TLS credential for ", cert_chain_file_path_, ": failed to ", step,
+          ": ",
+          Extensions::TransportSockets::Tls::Utility::getLastCryptoError().value_or("unknown")));
+    };
+    bssl::UniquePtr<SSL_CREDENTIAL> credential(SSL_CREDENTIAL_new_x509());
+    RELEASE_ASSERT(credential != nullptr, "");
+    if (!SSL_CREDENTIAL_set1_cert_chain(credential.get(), chain_buffers.data(),
+                                        chain_buffers.size())) {
+      return error("set the certificate chain");
+    }
+    if (private_key_method != nullptr) {
+      if (!SSL_CREDENTIAL_set_private_key_method(credential.get(), private_key_method.get())) {
+        return error("set the private key method");
+      }
+    } else if (shared_private_key_ == nullptr) {
+      return absl::InternalError(absl::StrCat("Failed to create a TLS credential for ",
+                                              cert_chain_file_path_, ": no private key"));
+    } else {
+      if (!SSL_CREDENTIAL_set1_private_key(credential.get(), shared_private_key_.get())) {
+        return error("set the private key");
+      }
+    }
+
+    if (ocsp_response != nullptr) {
+      const std::vector<uint8_t>& response = ocsp_response->rawBytes();
+      bssl::UniquePtr<CRYPTO_BUFFER> buffer(
+          CRYPTO_BUFFER_new(response.data(), response.size(), nullptr));
+      RELEASE_ASSERT(buffer != nullptr, "");
+      if (!SSL_CREDENTIAL_set1_ocsp_response(credential.get(), buffer.get())) {
+        return error("set the OCSP response");
+      }
+    }
+    RELEASE_ASSERT(SSL_CREDENTIAL_set_ex_data(credential.get(), credentialExDataIndex(), this), "");
+    return credential;
+  };
+
+  absl::StatusOr<bssl::UniquePtr<SSL_CREDENTIAL>> credential = build(nullptr);
+  RETURN_IF_NOT_OK_REF(credential.status());
+  bssl::UniquePtr<SSL_CREDENTIAL> stapling_credential;
+  if (ocsp_response_ != nullptr) {
+    absl::StatusOr<bssl::UniquePtr<SSL_CREDENTIAL>> built = build(ocsp_response_.get());
+    RETURN_IF_NOT_OK_REF(built.status());
+    stapling_credential = std::move(*built);
+  }
+  credential_ = std::move(*credential);
+  stapling_credential_ = std::move(stapling_credential);
+  return absl::OkStatus();
+}
+
+const TlsContext* TlsContext::fromCredential(const SSL_CREDENTIAL* credential) {
+  if (credential == nullptr) {
+    return nullptr;
+  }
+  return static_cast<const TlsContext*>(
+      SSL_CREDENTIAL_get_ex_data(credential, credentialExDataIndex()));
 }
 
 } // namespace Ssl

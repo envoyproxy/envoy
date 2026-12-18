@@ -339,6 +339,36 @@ ServerContextImpl::ServerContextImpl(
       }
     }
   }
+
+  // Build the credentials from which the TLS library selects certificates. A credential signs
+  // with the TLS library's default signing algorithms, since it doesn't inherit the signing
+  // algorithms set on the SSL_CTX, by `signature_algorithms` or a compliance policy. So a context
+  // that changes them, or whose handshaker provides them, gets no credentials. Nor does a context
+  // whose handshaker configures the SSL_CTX, since a credential doesn't inherit what that sets on
+  // the SSL_CTX's certificate either, such as a private key method or an OCSP response. All the
+  // certificates of a context get credentials, or none do, so that the context selects them all
+  // the same way.
+  bool build_credentials =
+      config.signatureAlgorithms().empty() && !config.compliancePolicy().has_value() &&
+      !config.capabilities().provides_sigalgs && !config.capabilities().provides_certificates &&
+      config.sslctxCb() == nullptr;
+  for (size_t i = 0; build_credentials && i < tls_certificates.size(); ++i) {
+    const Ssl::TlsContext& ctx = tls_contexts_[i];
+    build_credentials =
+        !ctx.tls_params_.has_value() || (ctx.tls_params_->signature_algorithms.empty() &&
+                                         !ctx.tls_params_->compliance_policy.has_value());
+  }
+  for (size_t i = 0; build_credentials && i < tls_certificates.size(); ++i) {
+    if (absl::Status status = tls_contexts_[i].buildCredentials(); !status.ok()) {
+      // The certificates can still be selected without credentials.
+      ENVOY_LOG(warn, "Selecting TLS certificates without SSL_CREDENTIAL: {}", status.message());
+      for (Ssl::TlsContext& ctx : tls_contexts_) {
+        ctx.credential_.reset();
+        ctx.stapling_credential_.reset();
+      }
+      break;
+    }
+  }
 }
 
 namespace {
@@ -677,7 +707,7 @@ ServerContextImpl::getClientKeyTypes(const SSL_CLIENT_HELLO& ssl_client_hello) c
     // As in getClientEcdsaCapabilities(), only the ciphers of the base context are checked.
     // TODO(ggreenway): also check the cipher suites of each certificate, which its tls_params can
     // override, here and in getClientEcdsaCapabilities(), before
-    // envoy.reloadable_features.tls_certificate_key_preference is enabled by default.
+    // envoy.reloadable_features.tls_certificate_selection_v2 is enabled by default.
     const SSL_CIPHER* cipher =
         tls_contexts_[0].getEnabledCipher(cipher_id, ssl_client_hello.version);
     if (cipher != nullptr && SSL_CIPHER_get_auth_nid(cipher) == NID_auth_rsa) {
@@ -737,6 +767,13 @@ ServerContextImpl::selectTlsContext(const SSL_CLIENT_HELLO* ssl_client_hello) {
   ENVOY_LOG(trace, "TLS context selection result: {}, before selectTlsContext",
             static_cast<int>(selection_result));
 
+  // With the TLS library selecting certificates, OCSP stapling requests are counted here for any
+  // certificate selector, and whether the response was stapled once the TLS library selects one.
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_selection_v2") &&
+      isClientOcspCapable(*ssl_client_hello)) {
+    stats_.ocsp_staple_requests_.inc();
+  }
+
   const auto result = tls_certificate_selector_->selectTlsContext(
       *ssl_client_hello, extended_socket_info->createCertificateSelectionCallback());
 
@@ -751,14 +788,15 @@ ServerContextImpl::selectTlsContext(const SSL_CLIENT_HELLO* ssl_client_hello) {
   extended_socket_info->setCertSelectionHandle(std::move(result.handle));
   switch (result.status) {
   case Ssl::SelectionResult::SelectionStatus::Success:
-    extended_socket_info->onCertificateSelectionCompleted(*result.selected_ctx, result.staple,
-                                                          false);
-    return ssl_select_cert_success;
+    extended_socket_info->onCertificateSelectionCompleted(result.certificates, false);
+    return extended_socket_info->certificateSelectionResult() ==
+                   Ssl::CertificateSelectionStatus::Successful
+               ? ssl_select_cert_success
+               : ssl_select_cert_error;
   case Ssl::SelectionResult::SelectionStatus::Pending:
     return ssl_select_cert_retry;
   case Ssl::SelectionResult::SelectionStatus::Failed:
-    extended_socket_info->onCertificateSelectionCompleted(OptRef<const Ssl::TlsContext>(), false,
-                                                          false);
+    extended_socket_info->onCertificateSelectionCompleted({}, false);
     return ssl_select_cert_error;
   }
   PANIC_DUE_TO_CORRUPT_ENUM;

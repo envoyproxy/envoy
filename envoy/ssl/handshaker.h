@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "envoy/api/api.h"
 #include "envoy/config/typed_config.h"
 #include "envoy/network/connection.h"
@@ -10,6 +12,7 @@
 #include "envoy/singleton/manager.h"
 
 #include "absl/container/inlined_vector.h"
+#include "absl/types/span.h"
 #include "openssl/ssl.h"
 
 namespace Envoy {
@@ -189,6 +192,26 @@ public:
 
 using SelectionHandleConstSharedPtr = std::shared_ptr<const SelectionHandle>;
 
+// A certificate selected for a connection.
+struct SelectedCertificate {
+  // The TLS context of the certificate.
+  const Ssl::TlsContext* tls_context{nullptr};
+  // True if the OCSP response of the certificate should be stapled. Then the context must have an
+  // OCSP response.
+  bool staple{false};
+};
+
+// The certificates selected for a connection, in decreasing order of preference. The TLS library
+// uses the first that the client supports.
+//
+// Selecting more than one certificate is only supported for downstream connections, and only if
+// the context's signing algorithms are the default. The certificates must be of the same server
+// context and have the same per-certificate TLS parameters. The settings of the first certificate's
+// context and its per-certificate TLS parameters apply to the connection.
+//
+// Inlined for the few certificates that are typically selected: one for each type and size of key.
+using SelectedCertificates = absl::InlinedVector<SelectedCertificate, 4>;
+
 struct SelectionResult {
   enum class SelectionStatus {
     // A certificate was successfully selected.
@@ -201,10 +224,8 @@ struct SelectionResult {
 
   // Status of the certificate selection.
   SelectionStatus status;
-  // Selected TLS context: it must be non-null when status is Success.
-  const Ssl::TlsContext* selected_ctx{nullptr};
-  // True if OCSP stapling should be enabled.
-  bool staple{false};
+  // The selected certificates, which must not be empty when status is Success.
+  SelectedCertificates certificates;
   // Optional handle to attach to the individual TLS socket connection.
   SelectionHandleConstSharedPtr handle{nullptr};
 };
@@ -220,11 +241,11 @@ public:
 
   /**
    * Called when the asynchronous cert selection completes.
-   * @param selected_ctx selected Ssl::TlsContext, it's empty when selection failed.
-   * @param staple true when need to set OCSP response.
+   * @param certificates the selected certificates, as for SelectionResult::certificates, which are
+   * only valid during the call. Empty when the selection failed.
    */
-  virtual void onCertificateSelectionResult(OptRef<const Ssl::TlsContext> selected_ctx,
-                                            bool staple) PURE;
+  virtual void
+  onCertificateSelectionResult(absl::Span<const SelectedCertificate> certificates) PURE;
 };
 
 using CertificateSelectionCallbackPtr = std::unique_ptr<CertificateSelectionCallback>;
@@ -243,8 +264,8 @@ public:
   /**
    * Select TLS context based on the client hello in non-QUIC TLS handshake.
    *
-   * @return selected_ctx should only not be null when status is SelectionStatus::Success, and it
-   * will have the same lifetime as ``ServerContextImpl``.
+   * @return the selection, whose certificates are only set when status is SelectionStatus::Success.
+   * Their TLS contexts will have the same lifetime as ``ServerContextImpl``.
    *
    * @param ssl_client_hello low-level SSL object, only valid during the callback.
    */

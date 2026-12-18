@@ -83,6 +83,11 @@ struct TlsContext {
   // entries stay reusable by sibling contexts and the next xDS generation.
   Extensions::TransportSockets::Tls::CertChainSharedPtr shared_cert_chain_;
   Extensions::TransportSockets::Tls::PrivateKeySharedPtr shared_private_key_;
+  // This certificate as SSL_CREDENTIAL objects, so that the TLS library can select it from several
+  // (see Ssl::SelectedCertificate): without its OCSP response, and with it if it has one. Null if
+  // the certificate can't be selected that way. See buildCredentials().
+  bssl::UniquePtr<SSL_CREDENTIAL> credential_;
+  bssl::UniquePtr<SSL_CREDENTIAL> stapling_credential_;
 
 #ifdef ENVOY_ENABLE_QUIC
   quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> quic_cert_;
@@ -105,6 +110,22 @@ struct TlsContext {
                               Extensions::TransportSockets::Tls::PrivateKeyCache* cache);
   absl::Status loadPkcs12(const std::string& data, const std::string& data_path,
                           const std::string& password, bool fips_mode);
+
+  // Builds credential_, and stapling_credential_ if there's an OCSP response, from the certificate
+  // chain, the private key or private key method, and the OCSP response, which must all be loaded.
+  // The credentials sign with the TLS library's default signing algorithms, since they don't
+  // inherit the context's, so this must only be called when those are the default.
+  absl::Status buildCredentials();
+
+  // Returns the TLS context whose credential is `credential`, or nullptr if it isn't one built by
+  // buildCredentials().
+  static const TlsContext* fromCredential(const SSL_CREDENTIAL* credential);
+
+  // Returns the credential that staples the OCSP response if `staple`, or the one that doesn't, or
+  // nullptr if there's none.
+  const SSL_CREDENTIAL* credential(bool staple) const {
+    return staple ? stapling_credential_.get() : credential_.get();
+  }
 };
 } // namespace Ssl
 
@@ -177,7 +198,8 @@ protected:
   static enum ssl_verify_result_t customVerifyCallback(SSL* ssl, uint8_t* out_alert);
 
   // A SSL_CTX_set_info_callback callback that saves the signature algorithm of the local
-  // handshake signature for logHandshake(), as BoringSSL discards it once the handshake is done.
+  // handshake signature for logHandshake(), as BoringSSL discards it once the handshake is done,
+  // and counts the certificate that the TLS library selected from credentials.
   static void infoCallback(const SSL* ssl, int type, int value);
 
   bool parseAndSetAlpn(const std::vector<std::string>& alpn, SSL& ssl, absl::Status& parse_status);
