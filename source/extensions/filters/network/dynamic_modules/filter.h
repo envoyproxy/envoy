@@ -416,10 +416,32 @@ public:
     filter_ = nullptr;
     timer_->disableTimer();
   }
+  bool detached() const { return filter_ == nullptr; }
+
+  // Marks the timer as running the module's fired hook, so a delete the hook requests is deferred.
+  void beginFiring() { firing_ = true; }
+  // Ends the fired hook. Returns true if the module deleted the timer meanwhile, in which case the
+  // caller must free it.
+  bool endFiring() {
+    firing_ = false;
+    return delete_pending_;
+  }
+  // Called when the module deletes the timer. Returns true if the caller must free it now, or false
+  // if the deletion is deferred until the fired hook returns, since the module may keep using the
+  // timer reference it was given there.
+  bool requestDelete() {
+    if (firing_) {
+      delete_pending_ = true;
+      return false;
+    }
+    return true;
+  }
 
 private:
   DynamicModuleNetworkFilter* filter_;
   Event::TimerPtr timer_;
+  bool firing_ = false;
+  bool delete_pending_ = false;
 };
 
 /**

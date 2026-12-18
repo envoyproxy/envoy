@@ -6562,14 +6562,16 @@ envoy_dynamic_module_callback_network_filter_timer_new(
 
 /**
  * envoy_dynamic_module_callback_network_filter_timer_enable enables the timer with a given delay.
- * If the timer is already enabled, it is reset to the new delay. This has no effect once the
- * filter has been destroyed.
+ * If the timer is already enabled, it is reset to the new delay. Once the filter has been
+ * destroyed this has no effect: the timer stays disarmed and
+ * envoy_dynamic_module_callback_network_filter_timer_enabled returns false.
  *
  * This must be called on the connection's worker thread.
  *
  * @param timer_ptr is the pointer to the timer created by
  * envoy_dynamic_module_callback_network_filter_timer_new.
- * @param delay_milliseconds is the delay in milliseconds before the timer fires.
+ * @param delay_milliseconds is the delay in milliseconds before the timer fires. Delays longer than
+ * 365 days are clamped to 365 days.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_timer_enable(
@@ -6610,8 +6612,15 @@ bool envoy_dynamic_module_callback_network_filter_timer_enabled(
  * before deletion.
  *
  * This must be called on the connection's worker thread. It is valid to call it after the filter
- * has been destroyed, as long as it is still on that worker thread. Off a worker thread it logs an
- * Envoy bug and does nothing.
+ * has been destroyed, as long as it is still on that worker thread. The underlying Envoy timer is
+ * removed from that worker dispatcher's timer list in its destructor, so calling this from any
+ * other thread is undefined behavior. Only a call from the main thread is detected: it logs an
+ * Envoy bug and does nothing. A call from any other thread, such as a thread the module created, is
+ * not detected and races the worker.
+ *
+ * If the module calls this from inside envoy_dynamic_module_on_network_filter_timer_fired for that
+ * same timer, the deletion is deferred until that hook returns, so the timer pointer the hook
+ * received stays usable until then.
  *
  * @param timer_ptr is the pointer to the timer created by
  * envoy_dynamic_module_callback_network_filter_timer_new.

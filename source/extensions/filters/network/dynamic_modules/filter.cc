@@ -361,8 +361,12 @@ void DynamicModuleNetworkFilter::onTimerFired(DynamicModuleNetworkFilterTimer& t
   if (in_module_filter_ == nullptr || config_->on_network_filter_timer_fired_ == nullptr) {
     return;
   }
+  timer.beginFiring();
   config_->on_network_filter_timer_fired_(thisAsVoidPtr(), in_module_filter_,
                                           static_cast<void*>(&timer));
+  if (timer.endFiring()) {
+    delete &timer;
+  }
 }
 
 void DynamicModuleNetworkFilter::continueReading() {

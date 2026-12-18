@@ -4304,6 +4304,25 @@ fn test_network_filter_new_timer_enable_disable_drop() {
 }
 
 #[test]
+fn test_network_filter_timer_enable_saturates_huge_delay() {
+  let _guard = NETWORK_TIMER_TEST_LOCK
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  reset_network_timer_mocks();
+  let filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let timer = filter.new_timer().expect("timer should be created");
+  timer.enable(std::time::Duration::MAX);
+  assert_eq!(
+    MOCK_NETWORK_TIMER_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    u64::MAX
+  );
+  drop(timer);
+  reset_network_timer_mocks();
+}
+
+#[test]
 fn test_network_filter_new_timer_returns_none_when_unavailable() {
   let _guard = NETWORK_TIMER_TEST_LOCK
     .lock()
@@ -7957,6 +7976,45 @@ fn test_catch_unwind_network_write_buffer_drained() {
   assert!(NETWORK_CLOSE_CALLED.get());
   NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
   assert_eq!(DRAINED_CALLS.with(std::cell::Cell::get), 1);
+}
+
+#[test]
+fn test_catch_unwind_network_timer_fired() {
+  thread_local! {
+    static TIMER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+  }
+  struct TimerFilter {
+    panic: bool,
+  }
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
+    fn on_timer_fired(&mut self, _envoy_filter: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {
+      TIMER_CALLS.with(|calls| calls.set(calls.get() + 1));
+      if self.panic {
+        panic!("intentional panic in on_timer_fired");
+      }
+    }
+  }
+
+  let mut envoy_filter = network::EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let timer = network::MockEnvoyNetworkFilterTimer::new();
+
+  // The wrapper passes the event on to the filter it wraps.
+  TIMER_CALLS.with(|calls| calls.set(0));
+  let mut wrapper = CatchUnwind::new(TimerFilter { panic: false });
+  NetworkFilter::on_timer_fired(&mut wrapper, &mut envoy_filter, &timer);
+  NetworkFilter::on_timer_fired(&mut wrapper, &mut envoy_filter, &timer);
+  assert_eq!(TIMER_CALLS.with(std::cell::Cell::get), 2);
+
+  // A panic in the event is caught and closes the connection, and the filter isn't called again.
+  TIMER_CALLS.with(|calls| calls.set(0));
+  NETWORK_CLOSE_CALLED.set(false);
+  let mut wrapper = CatchUnwind::new(TimerFilter { panic: true });
+  NetworkFilter::on_timer_fired(&mut wrapper, &mut envoy_filter, &timer);
+  assert!(NETWORK_CLOSE_CALLED.get());
+  NetworkFilter::on_timer_fired(&mut wrapper, &mut envoy_filter, &timer);
+  assert_eq!(TIMER_CALLS.with(std::cell::Cell::get), 1);
 }
 
 #[test]
