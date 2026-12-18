@@ -1649,6 +1649,16 @@ void Filter::onStreamMaxDurationReached(UpstreamRequest& upstream_request) {
       StreamInfo::ResponseCodeDetails::get().UpstreamMaxStreamDurationReached);
 }
 
+// Headers that an upstream HTTP filter encodes itself (for example an ext_proc immediate response)
+// never pass through the codec bridge, which is what stamps the first response byte, so they say
+// nothing about whether the host answered.
+bool Filter::hostResponseStarted(UpstreamRequest& upstream_request) {
+  return upstream_request.streamInfo()
+      .upstreamInfo()
+      ->upstreamTiming()
+      .first_upstream_rx_byte_received_.has_value();
+}
+
 Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_request) {
   if (!ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
@@ -2209,6 +2219,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // host never answered.
   if (!end_stream && !upstream_filter_local_reply &&
       upstream_request.streamInfo().protocol().has_value() &&
+      hostResponseStarted(upstream_request) &&
       ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
     updateOutlierDetection(Upstream::Outlier::Result::LocalOriginRequestComplete, upstream_request,
@@ -2366,7 +2377,7 @@ void Filter::onUpstreamMetadata(Http::MetadataMapPtr&& metadata_map) {
 void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
   const bool upstream_filter_local_reply = upstream_request.sentLocalReply();
   // A local reply from an upstream HTTP filter never reached the host, so it says nothing about it.
-  if (!upstream_filter_local_reply &&
+  if (!upstream_filter_local_reply && hostResponseStarted(upstream_request) &&
       ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
     // The upstream finished its response, so request level local origin failures are over.
