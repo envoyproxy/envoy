@@ -64,5 +64,5 @@ def bpf_object(**kwargs):
             Label("//bazel:linux_aarch64"): Label("@sysroot_linux_arm64//sysroot:headers"),
             "//conditions:default": Label("@sysroot_linux_amd64//sysroot:headers"),
         }),
-        **kwargs
+        **kwargs,
     )
