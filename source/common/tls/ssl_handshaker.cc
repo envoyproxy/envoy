@@ -112,6 +112,11 @@ void SslExtendedSocketInfoImpl::onCertificateSelectionCompleted(
       }
     }
 
+    // Upstream client certificates, which are also selected here, have no counter.
+    if (params_ok && selected_ctx->selected_counter_ != nullptr) {
+      selected_ctx->selected_counter_->inc();
+    }
+
     if (params_ok && staple) {
       // We avoid setting the OCSP response if the client didn't request it, but doing so is safe.
       RELEASE_ASSERT(selected_ctx->ocsp_response_,

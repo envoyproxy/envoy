@@ -992,6 +992,43 @@ TEST_F(LaxBinaryProtocolTest, ReadMessageBegin) {
     EXPECT_EQ(buffer.length(), 9);
   }
 
+  // Name length >= 0xFFFFFFFC when buffer length is sufficient must peek msg_type at 64-bit
+  // offset (name_len + 4) rather than wrapping 32-bit arithmetic into the length prefix bytes
+  {
+    class LargeOffsetBuffer : public Buffer::OwnedImpl {
+    public:
+      LargeOffsetBuffer(uint32_t name_len, int8_t msg_type)
+          : reported_len_(static_cast<uint64_t>(name_len) + 9),
+            msg_type_offset_(static_cast<uint64_t>(name_len) + 4), msg_type_(msg_type) {
+        writeBEInt<uint32_t>(name_len);
+      }
+      uint64_t length() const override { return reported_len_; }
+      void copyOut(size_t start, uint64_t size, void* data) const override {
+        if (start == msg_type_offset_ && size == 1) {
+          *static_cast<int8_t*>(data) = msg_type_;
+          return;
+        }
+        Buffer::OwnedImpl::copyOut(start, size, data);
+      }
+
+    private:
+      const uint64_t reported_len_;
+      const uint64_t msg_type_offset_;
+      const int8_t msg_type_;
+    };
+
+    const int8_t invalid_type = static_cast<int8_t>(MessageType::LastMessageType) + 1;
+    for (uint32_t name_len : {0xFFFFFFFCU, 0xFFFFFFFDU, 0xFFFFFFFEU, 0xFFFFFFFFU}) {
+      LargeOffsetBuffer buffer(name_len, invalid_type);
+      resetMetadata();
+
+      EXPECT_THROW_WITH_MESSAGE(
+          proto.readMessageBegin(buffer, metadata_), EnvoyException,
+          fmt::format("invalid (lax) binary protocol message type {}", invalid_type));
+      expectDefaultMetadata();
+    }
+  }
+
   // Named message
   {
     Buffer::OwnedImpl buffer;

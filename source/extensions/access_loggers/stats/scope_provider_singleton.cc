@@ -4,6 +4,7 @@
 #include "envoy/type/v3/scope.pb.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/common/lock_guard.h"
 #include "source/common/protobuf/utility.h"
 
 namespace Envoy {
@@ -50,11 +51,14 @@ ScopeProviderSingleton::getScope(Server::Configuration::GenericFactoryContext& f
           [] { return std::make_shared<ScopeProviderSingleton>(); });
 
   size_t hash = MessageUtil::hash(config);
-  auto it = provider->scopes_.find(hash);
-  if (it != provider->scopes_.end()) {
-    Stats::ScopeSharedPtr scope = it->second.lock();
-    if (scope != nullptr) {
-      return scope;
+  {
+    Thread::LockGuard lock(provider->mutex_);
+    auto it = provider->scopes_.find(hash);
+    if (it != provider->scopes_.end()) {
+      Stats::ScopeSharedPtr scope = it->second.lock();
+      if (scope != nullptr) {
+        return scope;
+      }
     }
   }
 
@@ -62,22 +66,28 @@ ScopeProviderSingleton::getScope(Server::Configuration::GenericFactoryContext& f
   Stats::ScopeSharedPtr scope = factory_context.serverFactoryContext().serverScope().createScope(
       config.prefix(), scope_cfg.evictable_, scope_cfg.limits);
 
-  Event::Dispatcher& dispatcher = factory_context.serverFactoryContext().mainThreadDispatcher();
-
   // The returned scope captures the provider (the shared_ptr) by value in its cleanup callback.
-  // This keeps the provider (and singleton cache) alive as long as the scope exists.
-  scope->setCleanupCallback([hash, provider, &dispatcher]() {
-    dispatcher.post([hash, provider]() {
-      auto map_it = provider->scopes_.find(hash);
-      if (map_it != provider->scopes_.end() && map_it->second.expired()) {
-        provider->scopes_.erase(map_it);
-      }
-    });
-  });
+  // This keeps the provider (and singleton cache) alive as long as the scope exists. The callback
+  // must not capture anything else with a shorter lifetime: a scope can outlive the server it was
+  // created for (e.g. Stats::IsolatedStoreImpl, used by config validation, retains every scope it
+  // creates until the store itself is destroyed, after the main thread dispatcher is gone).
+  scope->setCleanupCallback([hash, provider]() { provider->eraseIfExpired(hash); });
 
-  provider->scopes_[hash] = scope;
+  {
+    Thread::LockGuard lock(provider->mutex_);
+    provider->scopes_[hash] = scope;
+  }
 
   return scope;
+}
+
+void ScopeProviderSingleton::eraseIfExpired(size_t hash) {
+  Thread::LockGuard lock(mutex_);
+  auto it = scopes_.find(hash);
+  // The entry may already have been replaced by a newer, live scope with the same configuration.
+  if (it != scopes_.end() && it->second.expired()) {
+    scopes_.erase(it);
+  }
 }
 
 } // namespace Stats

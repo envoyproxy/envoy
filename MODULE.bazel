@@ -78,7 +78,7 @@ bazel_dep(name = "proxy-wasm-rust-sdk", version = "0.2.5")
 bazel_dep(name = "qat-zstd", version = "1.0.0.envoy")
 bazel_dep(name = "qatlib", version = "26.02.0.envoy")
 bazel_dep(name = "qatzip", version = "2.0.0.envoy")
-bazel_dep(name = "quiche", version = "0.0.0-261124-a79cf0a.envoy")
+bazel_dep(name = "quiche", version = "0.0.0-261214-0702d55.envoy")
 bazel_dep(name = "ragel", version = "7.0.4-211228-d4577c9.envoy")
 bazel_dep(name = "re2", version = "2025-11-05.bcr.1")
 bazel_dep(name = "rules_apple", version = "5.4.0")
@@ -116,7 +116,7 @@ bazel_dep(name = "yaml-cpp", version = "0.9.0.bcr.1")
 bazel_dep(name = "yq.bzl", version = "0.4.0")
 bazel_dep(name = "zipkin-api", version = "1.0.0.bcr.1")
 bazel_dep(name = "zlib-ng", version = "2.3.3.bcr.2")
-bazel_dep(name = "zstd", version = "1.5.7.bcr.3")
+bazel_dep(name = "zstd", version = "1.6.0")
 
 ####################################################################################
 # deps: Dev

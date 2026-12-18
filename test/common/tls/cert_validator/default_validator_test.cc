@@ -1173,6 +1173,32 @@ TEST(DefaultCertValidatorTest, SharesCaCertsAcrossContexts) {
   EXPECT_EQ(getCaCertCache(context.singletonManager())->size(), 2);
 }
 
+// The CA certificate information does not use the config. An SDS update replaces the config before
+// it creates a new TLS context, and if that fails, the old context remains in use and is still
+// listed in the admin /certs output.
+TEST(DefaultCertValidatorTest, CaCertInformationOutlivesConfig) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  auto config =
+      makeSuppressConfig(TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+                             "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem")),
+                         false);
+  DefaultCertValidator validator(config.get(), stats, context);
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts = {ssl_ctx.get()};
+  ASSERT_OK(validator.initializeSslContexts(contexts, false, *store.rootScope()));
+  config.reset();
+
+  const std::vector<Envoy::Ssl::CertificateDetailsPtr> ca_details =
+      validator.getCaCertInformation();
+  ASSERT_FALSE(ca_details.empty());
+  for (const auto& details : ca_details) {
+    EXPECT_EQ("TEST_CA_CERT_NAME", details->name());
+  }
+}
+
 } // namespace Tls
 } // namespace TransportSockets
 } // namespace Extensions
