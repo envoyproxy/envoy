@@ -99,6 +99,29 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, DynamicModulesNetworkIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
+// The timer API is only in the Rust SDK, so this runs the Rust test module directly. The filter
+// creates a timer on the connection's worker, re-arms it from the fired hook twice and then drops
+// it from inside the hook on the third fire.
+TEST_P(DynamicModulesNetworkIntegrationTest, FilterTimerFiresOnWorker) {
+  initializeFilter("timer", "network_integration_test",
+                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->connected());
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  test_server_->waitForCounter("dynamicmodulescustom.timer_fired_total", testing::Eq(3));
+
+  ASSERT_TRUE(tcp_client->write("", true));
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+  ASSERT_TRUE(fake_upstream_connection->close());
+  tcp_client->waitForHalfClose();
+  tcp_client->close();
+  // The timer is not re-armed after the third fire.
+  EXPECT_EQ(3, test_server_->counter("dynamicmodulescustom.timer_fired_total")->value());
+}
+
 TEST_P(DynamicModulesNetworkIntegrationTest, PassThrough) {
   initializeCFilter("passthrough");
 

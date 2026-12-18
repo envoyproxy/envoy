@@ -4736,6 +4736,17 @@ pub type envoy_dynamic_module_type_network_filter_module_ptr = *const ::std::os:
  done by envoy_dynamic_module_callback_network_filter_scheduler_delete. Since its lifecycle is
  owned/managed by the module, this has _module_ptr suffix.*/
 pub type envoy_dynamic_module_type_network_filter_scheduler_module_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_network_filter_timer_module_ptr is a raw pointer to the
+ DynamicModuleNetworkFilterTimer class in Envoy. The timer runs on the connection's worker thread,
+ so the timer, its callback, and its deletion are all confined to that single thread.
+
+ OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ lifetime of the pointer. Notably, it must be explicitly destroyed by the module when the timer is
+ no longer needed. The creation of this pointer is done by
+ envoy_dynamic_module_callback_network_filter_timer_new and the destruction is done by
+ envoy_dynamic_module_callback_network_filter_timer_delete. Since its lifecycle is owned/managed
+ by the module, this has _module_ptr suffix.*/
+pub type envoy_dynamic_module_type_network_filter_timer_module_ptr = *mut ::std::os::raw::c_void;
 /** envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr is a raw pointer to the
  DynamicModuleNetworkFilterConfigScheduler class in Envoy.
 
@@ -5046,6 +5057,33 @@ unsafe extern "C" {
     pub fn envoy_dynamic_module_on_network_filter_write_buffer_drained(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
         filter_module_ptr: envoy_dynamic_module_type_network_filter_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_network_filter_timer_fired is called when a timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new fires. It runs on the connection's worker
+ thread, so it can safely touch the filter's state without synchronization.
+
+ This is optional. Only modules that create timers need to implement it.
+
+ The timer is one-shot per Envoy semantics; the module re-arms it by calling
+ envoy_dynamic_module_callback_network_filter_timer_enable again for periodic behavior.
+
+ If the module calls envoy_dynamic_module_callback_network_filter_timer_delete on this timer from
+ inside this hook, the deletion is deferred until the hook returns, so timer_ptr stays usable
+ until then. The timer is freed when the hook returns, so a call to
+ envoy_dynamic_module_callback_network_filter_timer_enable made after that delete has no lasting
+ effect: the timer will not fire.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ corresponding network filter.
+ @param filter_module_ptr is the pointer to the in-module network filter that owns the timer.
+ @param timer_ptr is the pointer to the timer that fired.*/
+    pub fn envoy_dynamic_module_on_network_filter_timer_fired(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        filter_module_ptr: envoy_dynamic_module_type_network_filter_module_ptr,
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -6639,6 +6677,99 @@ unsafe extern "C" {
     pub fn envoy_dynamic_module_callback_network_filter_config_scheduler_commit(
         scheduler_module_ptr: envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr,
         event_id: u64,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_new creates a new timer on the connection's
+ worker thread. The timer is created disarmed; call
+ envoy_dynamic_module_callback_network_filter_timer_enable to arm it.
+
+ When the timer fires, envoy_dynamic_module_on_network_filter_timer_fired is called on the
+ connection's worker thread.
+
+ This must be called on the connection's worker thread, for example from a network filter event
+ hook.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @return the new timer, or NULL if the filter has been destroyed or its read filter callbacks
+ have not been set yet.
+
+ NOTE: it is the caller's responsibility to delete the timer using
+ envoy_dynamic_module_callback_network_filter_timer_delete when it is no longer needed, on the
+ connection's worker thread. A timer that outlives the filter never fires; Envoy disarms it when
+ the filter is destroyed, but the module must still delete it.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_new(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+    ) -> envoy_dynamic_module_type_network_filter_timer_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_enable enables the timer with a given delay.
+ If the timer is already enabled, it is reset to the new delay. Once the filter has been
+ destroyed this has no effect: the timer stays disarmed and
+ envoy_dynamic_module_callback_network_filter_timer_enabled returns false.
+
+ This must be called on the connection's worker thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new.
+ @param delay_milliseconds is the delay in milliseconds before the timer fires. Delays longer than
+ 365 days are clamped to 365 days.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_enable(
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
+        delay_milliseconds: u64,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_disable disables the timer without
+ destroying it. The timer can be re-enabled later using
+ envoy_dynamic_module_callback_network_filter_timer_enable.
+
+ This must be called on the connection's worker thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_disable(
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_enabled checks whether the timer is currently
+ armed.
+
+ This must be called on the connection's worker thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new.
+ @return true if the timer is currently enabled, false otherwise.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_enabled(
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_delete deletes a timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new. The timer is automatically disabled
+ before deletion.
+
+ This must be called on the connection's worker thread. It is valid to call it after the filter
+ has been destroyed, as long as it is still on that worker thread. The underlying Envoy timer is
+ removed from that worker dispatcher's timer list in its destructor, so calling this from any
+ other thread is undefined behavior. Only a call from the main thread is detected: it logs an
+ Envoy bug and does nothing. A call from any other thread, such as a thread the module created, is
+ not detected and races the worker.
+
+ If the module calls this from inside envoy_dynamic_module_on_network_filter_timer_fired for that
+ same timer, the deletion is deferred until that hook returns, so the timer pointer the hook
+ received stays usable until then.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_delete(
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
