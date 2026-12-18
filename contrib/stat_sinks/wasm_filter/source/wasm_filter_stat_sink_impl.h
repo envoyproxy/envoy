@@ -89,7 +89,7 @@ void setActiveContext(StatsFilterContext* ctx);
 
 // Global tags set once by the WASM plugin at startup via
 // stats_filter_set_global_tags. Stored in the sink and shared by reference with
-// all enriched metric wrappers, which store an immuatble per-flush copy.
+// all enriched metric wrappers, which store an immutable per-flush copy.
 //
 // Thread-local accessor for the global tags (set by stats_filter_set_global_tags).
 Stats::TagVector* getGlobalTags();
