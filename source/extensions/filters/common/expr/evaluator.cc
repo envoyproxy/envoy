@@ -147,17 +147,17 @@ BuilderConstPtr createBuilder(OptRef<const envoy::config::core::v3::CelExpressio
 
   // Resolve options from configuration or fall back to security-oriented defaults.
   bool enable_string_functions = false;
-  bool enable_lists_library = false;
-  bool enable_sets_library = false;
+  bool enable_list_library = false;
+  bool enable_set_library = false;
   if (config.has_value()) {
     options.enable_string_conversion = config->enable_string_conversion();
     options.enable_string_concat = config->enable_string_concat();
     enable_string_functions = config->enable_string_functions();
-    enable_lists_library = config->enable_lists_library();
-    enable_sets_library = config->enable_sets_library();
-    options.enable_comprehension = config->enable_comprehension();
+    enable_list_library = config->enable_list_library();
+    enable_set_library = config->enable_set_library();
+    options.enable_comprehension = config->has_comprehension();
     const uint32_t max_iterations = PROTOBUF_GET_WRAPPED_OR_DEFAULT(
-        config.ref(), comprehension_max_iterations, DefaultComprehensionMaxIterations);
+        config.ref().comprehension(), max_iterations, DefaultComprehensionMaxIterations);
     options.comprehension_max_iterations =
         static_cast<int>(std::min<uint32_t>(max_iterations, std::numeric_limits<int>::max()));
   } else {
@@ -206,7 +206,7 @@ BuilderConstPtr createBuilder(OptRef<const envoy::config::core::v3::CelExpressio
     }
   }
   // Register list extension functions only if enabled in configuration.
-  if (enable_lists_library) {
+  if (enable_list_library) {
     auto lists_register_status = cel::extensions::RegisterListsFunctions(
         builder->GetRegistry()->InternalGetRegistry(),
         google::api::expr::runtime::ConvertToRuntimeOptions(options));
@@ -216,7 +216,7 @@ BuilderConstPtr createBuilder(OptRef<const envoy::config::core::v3::CelExpressio
     }
   }
   // Register set extension functions only if enabled in configuration.
-  if (enable_sets_library) {
+  if (enable_set_library) {
     auto sets_register_status =
         cel::extensions::RegisterSetsFunctions(builder->GetRegistry(), options);
     if (!sets_register_status.ok()) {

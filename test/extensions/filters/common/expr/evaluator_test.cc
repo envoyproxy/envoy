@@ -203,7 +203,7 @@ cel::expr::Expr makeExistsOneEqualsExpr(cel::expr::Expr iter_range, absl::string
 
 TEST(Evaluator, HeadersValueListExistsOne) {
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_comprehension(true);
+  config.mutable_comprehension();
   auto builder = std::make_shared<BuilderInstance>(createBuilder(makeOptRef(config)));
   NiceMock<StreamInfo::MockStreamInfo> info;
   Http::TestRequestHeaderMapImpl request_headers{
@@ -265,7 +265,7 @@ cel::expr::Expr makeStringListExpr(std::initializer_list<absl::string_view> valu
 
 TEST(Evaluator, HeadersValueListWithListsLibrary) {
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_lists_library(true);
+  config.set_enable_list_library(true);
   auto builder = std::make_shared<BuilderInstance>(createBuilder(makeOptRef(config)));
   NiceMock<StreamInfo::MockStreamInfo> info;
   Http::TestRequestHeaderMapImpl request_headers{
@@ -346,7 +346,7 @@ TEST(Evaluator, HeadersValueListWithListsLibrary) {
 
 TEST(Evaluator, HeadersValueListWithSetsLibrary) {
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_sets_library(true);
+  config.set_enable_set_library(true);
   auto builder = std::make_shared<BuilderInstance>(createBuilder(makeOptRef(config)));
   NiceMock<StreamInfo::MockStreamInfo> info;
   Http::TestRequestHeaderMapImpl request_headers{

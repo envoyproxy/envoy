@@ -18,6 +18,7 @@ namespace Common {
 namespace Expr {
 namespace {
 
+using ::Envoy::StatusHelpers::HasStatus;
 using ::Envoy::StatusHelpers::IsOk;
 using ::testing::NiceMock;
 using ::testing::Not;
@@ -345,7 +346,6 @@ TEST_F(CelConfigTest, ComprehensionDisabledByDefault) {
 
 TEST_F(CelConfigTest, ComprehensionDisabled) {
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_comprehension(false);
 
   auto builder = getBuilder(context_, config);
   ASSERT_NE(builder, nullptr);
@@ -357,7 +357,7 @@ TEST_F(CelConfigTest, ComprehensionDisabled) {
 TEST_F(CelConfigTest, ComprehensionEnabled) {
   Protobuf::Arena arena;
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_comprehension(true);
+  config.mutable_comprehension();
 
   auto builder = getBuilder(context_, config);
   ASSERT_NE(builder, nullptr);
@@ -376,7 +376,7 @@ TEST_F(CelConfigTest, ComprehensionEnabled) {
 TEST_F(CelConfigTest, ComprehensionMaxIterationsDefault) {
   Protobuf::Arena arena;
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_comprehension(true);
+  config.mutable_comprehension();
 
   auto builder = getBuilder(context_, config);
   ASSERT_NE(builder, nullptr);
@@ -401,16 +401,14 @@ TEST_F(CelConfigTest, ComprehensionMaxIterationsCustomLimit) {
   auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
 
   envoy::config::core::v3::CelExpressionConfig small_config;
-  small_config.set_enable_comprehension(true);
-  small_config.mutable_comprehension_max_iterations()->set_value(2);
+  small_config.mutable_comprehension()->mutable_max_iterations()->set_value(2);
   auto small_builder = getBuilder(context_, small_config);
   auto compiled_small = CompiledExpression::Create(small_builder, makeComprehensionExpr(3));
   ASSERT_OK(compiled_small);
   EXPECT_THAT(compiled_small.value().evaluate(*activation, &arena), Not(IsOk()));
 
   envoy::config::core::v3::CelExpressionConfig large_config;
-  large_config.set_enable_comprehension(true);
-  large_config.mutable_comprehension_max_iterations()->set_value(200);
+  large_config.mutable_comprehension()->mutable_max_iterations()->set_value(200);
   auto large_builder = getBuilder(context_, large_config);
   auto compiled_large = CompiledExpression::Create(large_builder, makeComprehensionExpr(150));
   ASSERT_OK(compiled_large);
@@ -420,11 +418,45 @@ TEST_F(CelConfigTest, ComprehensionMaxIterationsCustomLimit) {
   EXPECT_TRUE(result_large.value().BoolOrDie());
 }
 
+TEST_F(CelConfigTest, ComprehensionMaxIterationsExceeded) {
+  Protobuf::Arena arena;
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.mutable_comprehension()->mutable_max_iterations()->set_value(10);
+
+  auto builder = getBuilder(context_, config);
+  ASSERT_NE(builder, nullptr);
+  auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
+  Http::TestRequestHeaderMapImpl empty_headers;
+
+  // cel-cpp enforces iterations < max_iterations, so 9 elements succeeds with limit 10.
+  auto compiled_within_limit = CompiledExpression::Create(builder, makeComprehensionExpr(9));
+  ASSERT_OK(compiled_within_limit);
+  auto result_within_limit = compiled_within_limit.value().evaluate(*activation, &arena);
+  ASSERT_OK(result_within_limit);
+  ASSERT_TRUE(result_within_limit.value().IsBool());
+  EXPECT_TRUE(result_within_limit.value().BoolOrDie());
+  EXPECT_TRUE(compiled_within_limit.value().matches(*stream_info_, empty_headers));
+
+  // Exceeding the limit (10 or more elements) fails with InternalError("Iteration budget
+  // exceeded"), returns std::nullopt from the optional evaluate overload, and matches() returns
+  // false.
+  for (int list_size : {10, 11}) {
+    auto compiled_exceeded = CompiledExpression::Create(builder, makeComprehensionExpr(list_size));
+    ASSERT_OK(compiled_exceeded);
+    auto result_exceeded = compiled_exceeded.value().evaluate(*activation, &arena);
+    EXPECT_THAT(result_exceeded,
+                HasStatus(absl::StatusCode::kInternal, "Iteration budget exceeded"));
+    EXPECT_FALSE(compiled_exceeded.value()
+                     .evaluate(arena, nullptr, *stream_info_, nullptr, nullptr, nullptr)
+                     .has_value());
+    EXPECT_FALSE(compiled_exceeded.value().matches(*stream_info_, empty_headers));
+  }
+}
+
 TEST_F(CelConfigTest, ComprehensionMaxIterationsUnbounded) {
   Protobuf::Arena arena;
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_comprehension(true);
-  config.mutable_comprehension_max_iterations()->set_value(0);
+  config.mutable_comprehension()->mutable_max_iterations()->set_value(0);
 
   auto builder = getBuilder(context_, config);
   auto compiled = CompiledExpression::Create(builder, makeComprehensionExpr(150));
@@ -440,8 +472,8 @@ TEST_F(CelConfigTest, ComprehensionMaxIterationsUnbounded) {
 TEST_F(CelConfigTest, ComprehensionMaxIterationsClampsToIntMax) {
   Protobuf::Arena arena;
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_comprehension(true);
-  config.mutable_comprehension_max_iterations()->set_value(std::numeric_limits<uint32_t>::max());
+  config.mutable_comprehension()->mutable_max_iterations()->set_value(
+      std::numeric_limits<uint32_t>::max());
 
   auto builder = getBuilder(context_, config);
   auto compiled = CompiledExpression::Create(builder, makeComprehensionExpr(3));
@@ -492,7 +524,7 @@ TEST_F(CelConfigTest, ListsLibraryDisabledByDefault) {
 
 TEST_F(CelConfigTest, ListsLibraryDisabled) {
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_lists_library(false);
+  config.set_enable_list_library(false);
 
   auto builder = getBuilder(context_, config);
   ASSERT_NE(builder, nullptr);
@@ -504,7 +536,7 @@ TEST_F(CelConfigTest, ListsLibraryDisabled) {
 TEST_F(CelConfigTest, ListsLibraryEnabled) {
   Protobuf::Arena arena;
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_lists_library(true);
+  config.set_enable_list_library(true);
 
   auto builder = getBuilder(context_, config);
   ASSERT_NE(builder, nullptr);
@@ -575,7 +607,7 @@ TEST_F(CelConfigTest, SetsLibraryDisabledByDefault) {
 
 TEST_F(CelConfigTest, SetsLibraryDisabled) {
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_sets_library(false);
+  config.set_enable_set_library(false);
 
   auto builder = getBuilder(context_, config);
   ASSERT_NE(builder, nullptr);
@@ -587,7 +619,7 @@ TEST_F(CelConfigTest, SetsLibraryDisabled) {
 TEST_F(CelConfigTest, SetsLibraryEnabled) {
   Protobuf::Arena arena;
   envoy::config::core::v3::CelExpressionConfig config;
-  config.set_enable_sets_library(true);
+  config.set_enable_set_library(true);
 
   auto builder = getBuilder(context_, config);
   ASSERT_NE(builder, nullptr);

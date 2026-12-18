@@ -763,7 +763,7 @@ TEST_F(CELFormatterTest, TestHeaderValueListExistsOne) {
   request_headers_.addCopy("x-multi", "foo");
 
   envoy::config::core::v3::CelExpressionConfig cel_config;
-  cel_config.set_enable_comprehension(true);
+  cel_config.mutable_comprehension();
   auto builder =
       Filters::Common::Expr::getBuilder(context_.server_factory_context_, makeOptRef(cel_config));
   auto cel_parser = std::make_unique<CELFormatterCommandParser>(builder);
