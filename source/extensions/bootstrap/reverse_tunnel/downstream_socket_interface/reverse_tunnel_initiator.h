@@ -15,9 +15,6 @@ namespace Extensions {
 namespace Bootstrap {
 namespace ReverseConnection {
 
-// Forward declarations
-struct ReverseConnectionSocketConfig;
-
 /**
  * Socket interface that creates reverse connection sockets.
  * This class implements the SocketInterface interface to provide reverse connection
@@ -25,39 +22,30 @@ struct ReverseConnectionSocketConfig;
  */
 class ReverseTunnelInitiator : public Envoy::Network::SocketInterfaceBase,
                                public Envoy::Logger::Loggable<Envoy::Logger::Id::connection> {
-  // Friend class for testing
-  friend class ReverseTunnelInitiatorTest;
-
 public:
-  ReverseTunnelInitiator(Server::Configuration::ServerFactoryContext& context);
-
   // Default constructor for registry
-  ReverseTunnelInitiator() : extension_(nullptr), context_(nullptr) {}
+  ReverseTunnelInitiator() : extension_(nullptr) {}
 
   /**
-   * Create a ReverseConnectionIOHandle and kick off the reverse connection establishment.
-   * @param socket_type the type of socket to create
-   * @param addr_type the address type
-   * @param version the IP version
-   * @param socket_v6only whether to create IPv6-only socket
-   * @param options socket creation options
-   * @return IoHandlePtr for the created socket, or nullptr for unsupported types
+   * No-op for reverse connections since we don't have the reverse connection config here.
    */
-  Envoy::Network::IoHandlePtr
-  socket(Envoy::Network::Socket::Type socket_type, Envoy::Network::Address::Type addr_type,
-         Envoy::Network::Address::IpVersion version, bool socket_v6only,
-         const Envoy::Network::SocketCreationOptions& options) const override;
+  Envoy::Network::IoHandlePtr socket(Envoy::Network::Socket::Type, Envoy::Network::Address::Type,
+                                     Envoy::Network::Address::IpVersion, bool,
+                                     const Envoy::Network::SocketCreationOptions&) const override {
+    return nullptr;
+  }
 
-  // No-op for reverse connections.
+  // This makes a reverse connection io handle if the address is a valid reverse connection address.
+  // Only supports stream sockets on IP addresses for now.
   Envoy::Network::IoHandlePtr
   socket(Envoy::Network::Socket::Type socket_type,
          const Envoy::Network::Address::InstanceConstSharedPtr addr,
          const Envoy::Network::SocketCreationOptions& options) const override;
 
   /**
-   * @return true if the IP family is supported
+   * @return true if the IP family is supported; supports both v4 and v6.
    */
-  bool ipFamilySupported(int domain) override;
+  bool ipFamilySupported(int domain) override { return domain == AF_INET || domain == AF_INET6; }
 
   /**
    * @return pointer to the thread-local registry, or nullptr if not available.
@@ -65,31 +53,10 @@ public:
   DownstreamSocketThreadLocal* getLocalRegistry() const;
 
   /**
-   * Thread-safe helper method to create reverse connection socket with config.
-   * @param socket_type the type of socket to create
-   * @param addr_type the address type
-   * @param version the IP version
-   * @param config the reverse connection configuration
-   * @return IoHandlePtr for the reverse connection socket
-   */
-  Envoy::Network::IoHandlePtr
-  createReverseConnectionSocket(Envoy::Network::Socket::Type socket_type,
-                                Envoy::Network::Address::Type addr_type,
-                                Envoy::Network::Address::IpVersion version,
-                                const ReverseConnectionSocketConfig& config) const;
-
-  /**
    * Get the extension instance for accessing cross-thread aggregation capabilities.
    * @return pointer to the extension, or nullptr if not available
    */
   ReverseTunnelInitiatorExtension* getExtension() const { return extension_; }
-
-  /**
-   * @return true once the bootstrap extension has been instantiated. Socket creation dereferences
-   *         the server context, so an ``rc://`` listener resolved before the extension exists would
-   *         crash at listener creation.
-   */
-  bool isInitialized() const { return context_ != nullptr; }
 
   // BootstrapExtensionFactory implementation
   Server::BootstrapExtensionCreationResult
@@ -102,10 +69,8 @@ public:
     return "envoy.bootstrap.reverse_tunnel.downstream_socket_interface";
   }
 
-  ReverseTunnelInitiatorExtension* extension_;
-
 private:
-  Server::Configuration::ServerFactoryContext* context_;
+  ReverseTunnelInitiatorExtension* extension_;
 };
 
 DECLARE_FACTORY(ReverseTunnelInitiator);
