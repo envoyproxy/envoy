@@ -24,6 +24,20 @@ public:
   Allocator(SymbolTable& symbol_table) : symbol_table_(symbol_table) {}
   virtual ~Allocator();
 
+  //private:
+  // We use a private section for makeCounter, makeGauge, and makeTextReadout.
+  // We do not want general filter code to be creating stats in this way, they
+  // must go through the Scope interface.
+  //
+  // This allows the MetricSnapshotImpl to hold onto references to the stats
+  // holding onto references to the Scopes, rather than holding onto each
+  // individual stat. In other words, all the stats must be owned by one or
+  // more scopes.
+  //
+  // The alternative is to have that function hold onto reference to every stat,
+  // which requires incrementing and decrementing reference counts to each stat,
+  // which is very slow, particularly on ARM processors.
+
   /**
    * Finds an existing stat by its full name without creating one. Stats marked for deletion are
    * skipped. These take the allocator's lock, so never call them from a forEach functor or a sink
@@ -116,15 +130,23 @@ public:
   void markGaugeForDeletion(const GaugeSharedPtr& gauge);
   void markTextReadoutForDeletion(const TextReadoutSharedPtr& text_readout);
 
+  void setShuttingDown() { shutting_down_ = true; }
+  bool shuttingDown() const { return shutting_down_; }
+
 protected:
   virtual Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
                                        StatNameTagSpan stat_name_tags);
 
 private:
   template <class BaseClass> friend class StatsSharedImpl;
+  friend class DecRefCountFixture;
+  friend class AllocatorTest;
   friend class CounterImpl;
   friend class GaugeImpl;
+  friend class IsolatedStoreImpl;
+  friend class MetricImplTest;
   friend class TextReadoutImpl;
+  friend class ThreadLocalStoreImpl;
 
   // A mutex is needed here to protect both the stats_ object from both
   // alloc() and free() operations. Although alloc() operations are called under existing locking,
@@ -159,7 +181,10 @@ private:
   std::vector<CounterSharedPtr> deleted_counters_ ABSL_GUARDED_BY(mutex_);
   std::vector<GaugeSharedPtr> deleted_gauges_ ABSL_GUARDED_BY(mutex_);
   std::vector<TextReadoutSharedPtr> deleted_text_readouts_ ABSL_GUARDED_BY(mutex_);
+
+  std::atomic<bool> shutting_down_{false};
 };
+
 
 } // namespace Stats
 } // namespace Envoy

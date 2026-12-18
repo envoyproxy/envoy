@@ -23,7 +23,6 @@
 
 namespace Envoy {
 namespace Stats {
-namespace {
 
 class DecRefCountFixture {
 public:
@@ -118,6 +117,5 @@ void bmDecRefCountSlowPathSingleThread(benchmark::State& state) {
 }
 BENCHMARK(bmDecRefCountSlowPathSingleThread)->Iterations(1 << 18);
 
-} // namespace
 } // namespace Stats
 } // namespace Envoy

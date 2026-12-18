@@ -182,6 +182,11 @@ AssertionResult TestUtility::waitForCounter(Stats::Store& store, const std::stri
       return AssertionFailure() << "timed out waiting for " << name << " to " << value_matcher
                                 << ": current value " << current_value;
     }
+    /*    if (counter != nullptr && counter->value() >= value) {
+      return AssertionSuccess();
+    }
+    */
+    time_system.advanceTimeWait(std::chrono::milliseconds(10));
     if (dispatcher != nullptr) {
       dispatcher->run(Event::Dispatcher::RunType::NonBlock);
     }
