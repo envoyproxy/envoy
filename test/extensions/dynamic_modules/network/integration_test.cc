@@ -122,6 +122,34 @@ TEST_P(DynamicModulesNetworkIntegrationTest, FilterTimerFiresOnWorker) {
   EXPECT_EQ(3, test_server_->counter("dynamicmodulescustom.timer_fired_total")->value());
 }
 
+// The config timer runs on the main thread. The filter config creates it, re-arms it from the fired
+// hook twice and then drops it from inside the hook on the third fire. The hook has no metrics
+// handle, so each new connection reports how often the timer has fired through a gauge.
+TEST_P(DynamicModulesNetworkIntegrationTest, ConfigTimerFiresOnMainThread) {
+  initializeFilter("config_timer", "network_integration_test",
+                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
+
+  uint64_t fires = 0;
+  for (int attempt = 0; attempt < 100 && fires < 3; ++attempt) {
+    IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+    ASSERT_TRUE(tcp_client->connected());
+    FakeRawConnectionPtr fake_upstream_connection;
+    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+    test_server_->waitForGauge("dynamicmodulescustom.config_timer_fires", testing::Ge(0));
+    fires = test_server_->gauge("dynamicmodulescustom.config_timer_fires")->value();
+    ASSERT_TRUE(tcp_client->write("", true));
+    ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+    ASSERT_TRUE(fake_upstream_connection->close());
+    tcp_client->waitForHalfClose();
+    tcp_client->close();
+    if (fires < 3) {
+      timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(50));
+    }
+  }
+  // The timer stops after the third fire.
+  EXPECT_EQ(3, fires);
+}
+
 TEST_P(DynamicModulesNetworkIntegrationTest, PassThrough) {
   initializeCFilter("passthrough");
 
