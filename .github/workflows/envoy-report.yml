@@ -1092,8 +1092,8 @@ jobs:
         && env.TOOLSHED_RUN != ''
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
-        # Older toolshed runs name the artifact ci-site.
-        pattern: rust-artifacts-{ci-site,crusti}-*
+        # Older toolshed runs name the artifact ci-site. Newer ones have `crusti-deps` too.
+        pattern: rust-artifacts-{ci-site,crusti,deps}-*
         merge-multiple: true
         path: preview
         repository: envoyproxy/toolshed
@@ -1137,6 +1137,12 @@ jobs:
             echo "$RELEASE" > site/ci/release.txt
         fi
         cp "${CONFIG}/config.json" "${CONFIG}/logo.svg" site/ci/
+        if [[ -n "$TOOLSHED_RUN" ]]; then
+            # The preview also loads the deps plugin, which loads only on a site that lists it.
+            jq 'if (.plugins | index("deps")) then . else .plugins += ["deps"] end' \
+                site/ci/config.json > config.json
+            mv config.json site/ci/config.json
+        fi
         # Only files and directories, as what is uploaded is read with the bucket's key, and a
         # link could point at anything on the runner, the key included.
         others="$(find site ! -type f ! -type d)"
@@ -1158,6 +1164,35 @@ jobs:
         echo "destination=${DESTINATION}" >> "${GITHUB_OUTPUT}"
         echo "deploy=true" >> "${GITHUB_OUTPUT}"
 
+    # The modules Envoy depends on, which the preview's deps plugin reads from `../deps/`.
+    - name: Check out what the deps plugin reads
+      if: >-
+        !cancelled()
+        && env.TOOLSHED_RUN != ''
+      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      with:
+        sparse-checkout-cone-mode: false
+        sparse-checkout: |
+          **/MODULE.bazel
+          bazel/deps.yaml
+        path: modules
+    - name: Write what the deps plugin reads
+      id: deps
+      if: >-
+        !cancelled()
+        && env.TOOLSHED_RUN != ''
+      run: |
+        shopt -s nullglob
+        bins=(preview/crusti-deps-*-amd64)
+        if [[ ${#bins[@]} -ne 1 ]]; then
+            echo "::warning::The run has no crusti-deps, so the deps plugin has nothing to read"
+            exit 0
+        fi
+        chmod +x "${bins[0]}"
+        mkdir -p deps
+        "${bins[0]}" bazel --checkout modules > deps/bazel.json
+        jq -e '.modules | length > 0' deps/bazel.json > /dev/null
+        echo "upload=true" >> "${GITHUB_OUTPUT}"
     - id: gcp
       if: >-
         !cancelled()
@@ -1270,6 +1305,15 @@ jobs:
             wait "$part" || failed=1
         done
         exit "$failed"
+    - name: Upload what the deps plugin reads
+      if: >-
+        !cancelled()
+        && steps.gcp.outcome == 'success'
+        && steps.deps.outputs.upload
+      run: |
+        gcloud storage cp --content-type=application/json --cache-control="public, max-age=60" \
+            deps/bazel.json "gs://${BUCKET}/deps/bazel.json"
+        echo "Uploaded to \`gs://${BUCKET}/deps/bazel.json\`" >> "${GITHUB_STEP_SUMMARY}"
     - name: Upload the site
       if: >-
         !cancelled()
