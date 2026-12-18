@@ -257,6 +257,15 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// read filter ahead of it stops iteration on the read that ends the stream, it can still be
   /// called once just before the connection closes.
   fn on_write_buffer_drained(&self, _envoy_filter: &mut ENF) {}
+
+  /// This is called when a timer created by [`EnvoyNetworkFilter::new_timer`] fires. It runs on the
+  /// connection's worker thread.
+  ///
+  /// The timer is one-shot: re-arm it with [`EnvoyNetworkFilterTimer::enable`] for periodic
+  /// behavior, or stop it with [`EnvoyNetworkFilterTimer::disable`]. Use
+  /// [`EnvoyNetworkFilterTimer::id`] to tell which timer fired when the filter owns several. The
+  /// default implementation does nothing.
+  fn on_timer_fired(&self, _envoy_filter: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {}
 }
 
 /// The trait that represents the Envoy network filter.
@@ -823,6 +832,49 @@ pub trait EnvoyNetworkFilter {
 
   /// Get the index of the current worker thread.
   fn get_worker_index(&self) -> u32;
+
+  /// Create a timer on the connection's worker thread. The timer is created disarmed; call
+  /// [`EnvoyNetworkFilterTimer::enable`] to arm it. When it fires,
+  /// [`NetworkFilter::on_timer_fired`] is called on this same worker thread.
+  ///
+  /// Dropping the returned handle destroys the timer, which must happen on the worker thread. A
+  /// timer that outlives the filter is disarmed by Envoy and never fires.
+  ///
+  /// Returns `None` if the filter has been destroyed or its connection is not set up yet.
+  fn new_timer(&self) -> Option<Box<dyn EnvoyNetworkFilterTimer>>;
+}
+
+/// A timer handle, created via [`EnvoyNetworkFilter::new_timer`].
+///
+/// The timer runs on the connection's worker thread and fires by calling
+/// [`NetworkFilter::on_timer_fired`]. All methods, including dropping the owning handle, must be
+/// called on that worker thread, since the underlying Envoy timer deregisters from the worker
+/// dispatcher when destroyed.
+///
+/// The owning handle returned by `new_timer` destroys the underlying Envoy timer when dropped. The
+/// non-owning reference passed to [`NetworkFilter::on_timer_fired`] does not. If the filter drops
+/// the owning handle from inside `on_timer_fired`, Envoy defers the destruction until the hook
+/// returns, so the reference stays usable until then. Each timer has a unique
+/// [`id`](EnvoyNetworkFilterTimer::id) stable for its lifetime.
+///
+/// The handle is deliberately not `Send`: it must stay on the connection's worker thread.
+#[cfg_attr(any(test, feature = "mock"), automock)]
+pub trait EnvoyNetworkFilterTimer {
+  /// Returns a unique opaque identifier for this timer, stable for its lifetime. Lets a module with
+  /// multiple timers identify which one fired in [`NetworkFilter::on_timer_fired`].
+  fn id(&self) -> usize;
+
+  /// Enable the timer with the given delay. If already enabled, it is reset to the new delay. A
+  /// delay beyond what fits in `u64` milliseconds saturates, and Envoy clamps delays longer than
+  /// 365 days. Once the filter has been destroyed this has no effect.
+  fn enable(&self, delay: std::time::Duration);
+
+  /// Disable the timer without destroying it. It can be re-enabled later.
+  fn disable(&self);
+
+  /// Check whether the timer is currently armed. It is always `false` once the filter has been
+  /// destroyed.
+  fn enabled(&self) -> bool;
 }
 
 /// This represents a thread-safe object that can be used to schedule a generic event to the
@@ -877,6 +929,98 @@ impl EnvoyNetworkFilterScheduler for EnvoyNetworkFilterSchedulerImpl {
     unsafe {
       abi::envoy_dynamic_module_callback_network_filter_scheduler_commit(self.raw_ptr, event_id);
     }
+  }
+}
+
+/// Converts a delay to whole milliseconds, saturating at `u64::MAX` instead of truncating.
+fn saturating_millis(delay: std::time::Duration) -> u64 {
+  u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Owning implementation of [`EnvoyNetworkFilterTimer`]. Calls `timer_delete` on drop.
+struct EnvoyNetworkFilterTimerImpl {
+  raw_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
+}
+
+impl Drop for EnvoyNetworkFilterTimerImpl {
+  fn drop(&mut self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_timer_delete(self.raw_ptr);
+    }
+  }
+}
+
+impl EnvoyNetworkFilterTimer for EnvoyNetworkFilterTimerImpl {
+  fn id(&self) -> usize {
+    self.raw_ptr as usize
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_timer_enable(
+        self.raw_ptr,
+        saturating_millis(delay),
+      );
+    }
+  }
+
+  fn disable(&self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_timer_disable(self.raw_ptr);
+    }
+  }
+
+  fn enabled(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_network_filter_timer_enabled(self.raw_ptr) }
+  }
+}
+
+/// Non-owning reference to a timer, used in the [`NetworkFilter::on_timer_fired`] callback. Does
+/// NOT call `timer_delete` on drop.
+struct EnvoyNetworkFilterTimerRef {
+  raw_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
+}
+
+impl EnvoyNetworkFilterTimer for EnvoyNetworkFilterTimerRef {
+  fn id(&self) -> usize {
+    self.raw_ptr as usize
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_timer_enable(
+        self.raw_ptr,
+        saturating_millis(delay),
+      );
+    }
+  }
+
+  fn disable(&self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_timer_disable(self.raw_ptr);
+    }
+  }
+
+  fn enabled(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_network_filter_timer_enabled(self.raw_ptr) }
+  }
+}
+
+impl EnvoyNetworkFilterTimer for Box<dyn EnvoyNetworkFilterTimer> {
+  fn id(&self) -> usize {
+    (**self).id()
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    (**self).enable(delay);
+  }
+
+  fn disable(&self) {
+    (**self).disable();
+  }
+
+  fn enabled(&self) -> bool {
+    (**self).enabled()
   }
 }
 
@@ -2223,6 +2367,14 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
   fn get_worker_index(&self) -> u32 {
     unsafe { abi::envoy_dynamic_module_callback_network_filter_get_worker_index(self.raw) }
   }
+
+  fn new_timer(&self) -> Option<Box<dyn EnvoyNetworkFilterTimer>> {
+    let raw_ptr = unsafe { abi::envoy_dynamic_module_callback_network_filter_timer_new(self.raw) };
+    if raw_ptr.is_null() {
+      return None;
+    }
+    Some(Box::new(EnvoyNetworkFilterTimerImpl { raw_ptr }))
+  }
 }
 
 // Network Filter Event Hook Implementations
@@ -2485,6 +2637,22 @@ ffi_export! {
     filter.on_below_write_buffer_low_watermark(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
   }
 }
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_timer_fired(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+    timer_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
+  ) {
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
+    // Non-owning reference so the module can re-arm the timer it already owns.
+    let timer_ref = EnvoyNetworkFilterTimerRef { raw_ptr: timer_ptr };
+    filter.on_timer_fired(&mut EnvoyNetworkFilterImpl::new(envoy_ptr), &timer_ref);
+  }
+}
+
 ffi_export! {
   fn envoy_dynamic_module_on_network_filter_write_buffer_drained(
     envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,

@@ -1,6 +1,5 @@
 #include "source/extensions/access_loggers/open_telemetry/otlp_log_utils.h"
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -10,6 +9,7 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/common/macros.h"
+#include "source/common/grpc/common.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/tracing/custom_tag_impl.h"
@@ -90,18 +90,7 @@ const envoy::config::core::v3::GrpcService& getGrpcService(
 std::optional<std::chrono::milliseconds> getGrpcRequestTimeout(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config) {
-  const auto& grpc_service = getGrpcService(config);
-  if (!grpc_service.has_timeout()) {
-    return std::nullopt;
-  }
-  const auto& timeout = grpc_service.timeout();
-  // An explicit timeout of 0 means no timeout.
-  if (timeout.seconds() == 0 && timeout.nanos() == 0) {
-    return std::nullopt;
-  }
-  const uint64_t timeout_ms = DurationUtil::durationToMilliseconds(timeout);
-  // Positive sub-millisecond timeouts round up to 1ms rather than disabling the timeout.
-  return std::chrono::milliseconds(std::max<uint64_t>(1, timeout_ms));
+  return Grpc::Common::getGrpcTimeout(getGrpcService(config));
 }
 
 std::chrono::milliseconds getBufferFlushInterval(

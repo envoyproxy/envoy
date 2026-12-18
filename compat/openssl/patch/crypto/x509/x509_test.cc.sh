@@ -13,35 +13,42 @@ uncomment.sh "$1" --comment \
   --uncomment-func-impl CertFromPEM \
   --uncomment-func-impl CRLFromPEM \
   --uncomment-func-impl PrivateKeyFromPEM \
-  --uncomment-static-func-impl CertsToStack \
-  --uncomment-static-func-impl CRLsToStack \
-  --uncomment-regex 'static const .* kReferenceTime =' \
-  --uncomment-static-func-impl Verify \
-  --uncomment-gtest-func X509Test TestVerify \
-  --uncomment-gtest-func X509Test VerifyThreads \
-  --uncomment-gtest-func X509Test ManyNamesAndConstraints \
-  --uncomment-static-func-impl MakeGeneralName \
-  --uncomment-regex 'static const uint64_t kTestCertSerial =' \
-  --uncomment-static-func-impl MakeTestCert \
-  --uncomment-gtest-func-skip X509Test NameConstraints \
+  --uncomment-func-impl CertsToStack \
+  --uncomment-regex-range 'bssl::UniquePtr<STACK_OF(X509_CRL)> CRLsToStack(' '}' \
+  --uncomment-regex '\(static \)\?const .* kReferenceTime =' \
+  --uncomment-class X509VerifyTest \
+  --uncomment-regex 'INSTANTIATE_TEST_SUITE_P(/\* no prefix \*/, X509VerifyTest, testing::Bool());' \
+  --uncomment-gtest-func X509VerifyTest Basic \
+  --uncomment-gtest-func X509VerifyTest VerifyThreads \
+  --uncomment-gtest-func X509VerifyTest ManyNamesAndConstraints \
+  --uncomment-func-impl MakeGeneralName \
+  --uncomment-regex '\(static \)\?const uint64_t kTestCertSerial =' \
+  --uncomment-static-func-impl ASN1IntegerFromU64 \
+  --uncomment-regex-range 'bssl::UniquePtr<X509> MakeTestCert(' '}' \
+  --uncomment-gtest-func-skip X509VerifyTest NameConstraints \
   --uncomment-gtest-func X509Test TestPSSBadParameters \
   --uncomment-gtest-func X509Test TestEd25519 \
   --uncomment-gtest-func X509Test X509NameSet \
-  --uncomment-gtest-func X509Test NoBasicConstraintsCertSign \
-  --uncomment-gtest-func X509Test NoBasicConstraintsNetscapeCA \
+  --uncomment-gtest-func X509VerifyTest NoBasicConstraintsCertSign \
+  --uncomment-gtest-func X509VerifyTest NoBasicConstraintsNetscapeCA \
   --uncomment-gtest-func X509Test PEMX509Info \
-  --uncomment-gtest-func-skip X509Test InvalidExtensions \
+  --uncomment-gtest-func-skip X509VerifyTest InvalidExtensions \
   --uncomment-gtest-func X509Test NullStore \
   --uncomment-gtest-func X509Test BasicConstraints \
   --uncomment-gtest-func X509Test AlgorithmParameters \
-  --uncomment-gtest-func X509Test TrustedFirst \
+  --uncomment-gtest-func X509VerifyTest TrustedFirst \
   --uncomment-gtest-func-skip X509Test BER \
   --uncomment-func-impl MakeTestName \
 
 for VAR in kCrossSigningRootPEM kRootCAPEM kRootCrossSignedPEM kIntermediatePEM kIntermediateSelfSignedPEM kLeafPEM kLeafNoKeyUsagePEM kForgeryPEM kBadPSSCertPEM kRSAKey kP256Key kBasicCRL kEd25519Cert kSANTypesRoot kNoBasicConstraintsCertSignIntermediate kNoBasicConstraintsCertSignLeaf kNoBasicConstraintsNetscapeCAIntermediate kNoBasicConstraintsNetscapeCALeaf kP256NoParam kP256NullParam kP256InvalidParam kRSANoParam kRSANullParam kRSAInvalidParam kConstructedBitString kConstructedOctetString kIndefiniteLength kNonZeroPadding kHighTagNumber kNonMinimalLengthSerial kNonMinimalLengthOuter kNonMinimalLengthSignature; do
-  uncomment.sh "$1" --uncomment-regex-range 'static\s*const\s*.*\<'$VAR'\[\]\s*=' '[^;]*;\s*$'
+  uncomment.sh "$1" --uncomment-regex-range '\(static\s*\)\?const\s*.*\<'$VAR'\[\]\s*=' '[^;]*;\s*$'
 done
 
 # Add [[maybe_unused]] to variables only used under #ifndef BSSL_COMPAT
-sed -i 's/^static const char kP256InvalidParam/[[maybe_unused]] static const char kP256InvalidParam/' "$1"
-sed -i 's/^static const char kRSAInvalidParam/[[maybe_unused]] static const char kRSAInvalidParam/' "$1"
+sed -i 's/^\(static \)\?const char kP256InvalidParam/[[maybe_unused]] &/' "$1"
+sed -i 's/^\(static \)\?const char kRSAInvalidParam/[[maybe_unused]] &/' "$1"
+
+# OpenSSL reports an exceeded depth limit as a missing issuer, as BoringSSL used to
+uncomment.sh "$1" \
+  --sed 's/\(depth >= [02] ? X509_V_OK : \)X509_V_ERR_CERT_CHAIN_TOO_LONG,/\1kDepthExceeded,/' \
+  --sed '/^  for (int d : {-4, -3,/i\#ifdef BSSL_COMPAT\n  constexpr int kDepthExceeded = X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;\n#else\n  constexpr int kDepthExceeded = X509_V_ERR_CERT_CHAIN_TOO_LONG;\n#endif'

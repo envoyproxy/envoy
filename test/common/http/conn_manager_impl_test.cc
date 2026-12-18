@@ -5858,5 +5858,194 @@ TEST_F(HttpConnectionManagerImplTest, RouteResolutionStatsDisabledByDefault) {
   EXPECT_FALSE(fake_stats_.findHistogramByString("downstream_rq_route_resolutions").has_value());
 }
 
+// Verify findRoute evaluates alternate headers against the snapped route config without mutating
+// the cached route, stream info, or route resolution count, forwards stream_id_ and streamInfo(),
+// and returns nullptr once route cache is blocked.
+TEST_F(HttpConnectionManagerImplTest, FindRouteDoesNotMutateCachedRoute) {
+  setup();
+  setupFilterChain(1, 0);
+
+  std::shared_ptr<Router::MockRoute> original_route(new NiceMock<Router::MockRoute>());
+  std::shared_ptr<Router::MockRoute> probed_route(new NiceMock<Router::MockRoute>());
+
+  EXPECT_CALL(random_, random()).WillOnce(Return(12345U));
+  EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _))
+      .WillOnce(Return(Router::VirtualHostRoute{original_route->virtual_host_, original_route}))
+      .WillOnce([&](const Router::RouteCallback& cb, const RequestHeaderMap& headers,
+                    const StreamInfo::StreamInfo& stream_info,
+                    uint64_t random_value) -> Router::VirtualHostRoute {
+        EXPECT_EQ(cb, nullptr);
+        EXPECT_EQ(headers.getHostValue(), "alt.example.com");
+        EXPECT_EQ(headers.getPathValue(), "/v1/alt");
+        EXPECT_EQ(&stream_info, &decoder_filters_[0]->callbacks_->streamInfo());
+        EXPECT_EQ(random_value, decoder_filters_[0]->callbacks_->streamId());
+        return Router::VirtualHostRoute{probed_route->virtual_host_, probed_route};
+      })
+      .WillOnce([&](const Router::RouteCallback& cb, const RequestHeaderMap& headers,
+                    const StreamInfo::StreamInfo& stream_info,
+                    uint64_t random_value) -> Router::VirtualHostRoute {
+        EXPECT_EQ(cb, nullptr);
+        EXPECT_EQ(headers.getHostValue(), "missing.example.com");
+        EXPECT_EQ(&stream_info, &decoder_filters_[0]->callbacks_->streamInfo());
+        EXPECT_EQ(random_value, decoder_filters_[0]->callbacks_->streamId());
+        return {};
+      });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
+      .WillOnce([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+        EXPECT_EQ(original_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
+        EXPECT_EQ(1U, decoder_filters_[0]->callbacks_->streamInfo().routeResolutionCount());
+
+        TestRequestHeaderMapImpl alt_headers{{":authority", "alt.example.com"},
+                                             {":path", "/v1/alt"},
+                                             {":method", "POST"},
+                                             {"x-forwarded-proto", "https"}};
+        Router::RouteConstSharedPtr found =
+            decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(alt_headers);
+        EXPECT_EQ(probed_route, found);
+
+        TestRequestHeaderMapImpl missing_headers{{":authority", "missing.example.com"},
+                                                 {":path", "/v1/missing"},
+                                                 {":method", "POST"},
+                                                 {"x-forwarded-proto", "https"}};
+        EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(
+                               missing_headers));
+
+        // Cached route, stream info, and route resolution count remain untouched.
+        EXPECT_EQ(original_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
+        EXPECT_EQ(original_route.get(),
+                  decoder_filters_[0]->callbacks_->streamInfo().route().ptr());
+        EXPECT_EQ(1U, decoder_filters_[0]->callbacks_->streamInfo().routeResolutionCount());
+        return FilterHeadersStatus::StopIteration;
+      });
+
+  startRequest(true);
+  decoder_filters_[0]->callbacks_->encodeHeaders(
+      ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, false, "details");
+  // Once response headers are sent, route cache is blocked and findRoute returns nullptr.
+  TestRequestHeaderMapImpl post_response_headers{{":authority", "alt.example.com"},
+                                                 {":path", "/v1/alt"},
+                                                 {":method", "POST"},
+                                                 {"x-forwarded-proto", "https"}};
+  EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(
+                         post_response_headers));
+  doRemoteClose();
+}
+
+// Verify findRoute resolves SRDS scopes against the given headers, returns nullptr when the
+// scope has no RouteConfig, observes main-thread SRDS updates when enabled, and never mutates the
+// stream's cached route.
+TEST_F(HttpConnectionManagerImplTest, FindRouteWithScopedRoutes) {
+  setup(SetupOpts().setUseSrds(true));
+  setupFilterChain(1, 0);
+
+  auto route_config1 = std::make_shared<NiceMock<Router::MockConfig>>();
+  auto route_config2 = std::make_shared<NiceMock<Router::MockConfig>>();
+  auto route_config_updated = std::make_shared<NiceMock<Router::MockConfig>>();
+  auto route1 = std::make_shared<NiceMock<Router::MockRoute>>();
+  auto route2 = std::make_shared<NiceMock<Router::MockRoute>>();
+  auto route_updated = std::make_shared<NiceMock<Router::MockRoute>>();
+
+  EXPECT_CALL(*route_config1, route(_, _, _, _))
+      .WillRepeatedly(Return(Router::VirtualHostRoute{route1->virtual_host_, route1}));
+  EXPECT_CALL(*route_config2, route(_, _, _, _))
+      .WillRepeatedly(Return(Router::VirtualHostRoute{route2->virtual_host_, route2}));
+  EXPECT_CALL(*route_config_updated, route(_, _, _, _))
+      .WillRepeatedly(
+          Return(Router::VirtualHostRoute{route_updated->virtual_host_, route_updated}));
+
+  auto updated_scoped_config = std::make_shared<NiceMock<Router::MockScopedConfig>>();
+  EXPECT_CALL(*updated_scoped_config, getRouteConfig(_)).WillOnce(Return(route_config_updated));
+
+  EXPECT_CALL(*static_cast<const Router::MockScopeKeyBuilder*>(scopeKeyBuilder().ptr()),
+              computeScopeKey(_))
+      .WillRepeatedly([](const HeaderMap& headers) -> Router::ScopeKeyPtr {
+        const auto entry = headers.get(LowerCaseString("scope_key"));
+        if (!entry.empty()) {
+          Router::ScopeKey key;
+          key.addFragment(
+              std::make_unique<Router::StringKeyFragment>(entry[0]->value().getStringView()));
+          return std::make_unique<Router::ScopeKey>(std::move(key));
+        }
+        return nullptr;
+      });
+  EXPECT_CALL(*static_cast<const Router::MockScopedConfig*>(
+                  scopedRouteConfigProvider()->config<Router::ScopedConfig>().get()),
+              getRouteConfig(_))
+      .WillRepeatedly([&](const Router::ScopeKeyPtr& scope_key) -> Router::ConfigConstSharedPtr {
+        if (scope_key == nullptr) {
+          return nullptr;
+        }
+        Router::ScopeKey foo_key;
+        foo_key.addFragment(std::make_unique<Router::StringKeyFragment>("foo"));
+        if (*scope_key == foo_key) {
+          return route_config1;
+        }
+        Router::ScopeKey bar_key;
+        bar_key.addFragment(std::make_unique<Router::StringKeyFragment>("bar"));
+        if (*scope_key == bar_key) {
+          return route_config2;
+        }
+        return nullptr;
+      });
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{{":authority", "host"},
+                                                             {":method", "GET"},
+                                                             {"scope_key", "foo"},
+                                                             {"x-forwarded-proto", "https"},
+                                                             {":path", "/foo"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    data.drain(4);
+    return Http::okStatus();
+  });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
+      .WillOnce([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+        EXPECT_EQ(route1.get(), decoder_filters_[0]->callbacks_->route().ptr());
+
+        // Finding a route in an alternate scope resolves against route_config2.
+        TestRequestHeaderMapImpl bar_headers{{":authority", "host"},
+                                             {":method", "GET"},
+                                             {"scope_key", "bar"},
+                                             {"x-forwarded-proto", "https"},
+                                             {":path", "/bar"}};
+        EXPECT_EQ(route2,
+                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(bar_headers));
+
+        // Finding a route in an unmatched scope returns nullptr without crashing.
+        TestRequestHeaderMapImpl missing_scope_headers{{":authority", "host"},
+                                                       {":method", "GET"},
+                                                       {"scope_key", "unknown"},
+                                                       {"x-forwarded-proto", "https"},
+                                                       {":path", "/unknown"}};
+        EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(
+                               missing_scope_headers));
+
+        // Updating the provider's ScopedConfig leaves findRoute on the snapped config until
+        // refreshRouteConfigSnapshot() is called.
+        ON_CALL(scoped_route_config_provider_, getConfig())
+            .WillByDefault(Return(updated_scoped_config));
+        EXPECT_EQ(route2,
+                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(bar_headers));
+
+        // After refreshRouteConfigSnapshot(), findRoute observes the updated ScopedConfig without
+        // mutating the stream's cached route.
+        decoder_filters_[0]->callbacks_->downstreamCallbacks()->refreshRouteConfigSnapshot();
+        EXPECT_EQ(route_updated,
+                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(bar_headers));
+
+        EXPECT_EQ(route1.get(), decoder_filters_[0]->callbacks_->route().ptr());
+        EXPECT_EQ(route1.get(), decoder_filters_[0]->callbacks_->streamInfo().route().ptr());
+        return FilterHeadersStatus::StopIteration;
+      });
+
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+  expectOnDestroy();
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
 } // namespace Http
 } // namespace Envoy

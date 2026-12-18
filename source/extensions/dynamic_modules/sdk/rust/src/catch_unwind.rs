@@ -487,7 +487,7 @@ impl<EHF: EnvoyHttpFilter, F: HttpFilter<EHF>> HttpFilter<EHF> for CatchUnwind<F
 // NetworkFilter
 // ---------------------------------------------------------------------------
 
-use crate::network::{EnvoyNetworkFilter, NetworkFilter};
+use crate::network::{EnvoyNetworkFilter, EnvoyNetworkFilterTimer, NetworkFilter};
 
 impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for CatchUnwind<F> {
   // Data-path panics: close the connection (FlushWrite) to terminate gracefully.
@@ -596,6 +596,15 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
       self.catch_or_skip_ref("on_write_buffer_drained", |f| {
         f.on_write_buffer_drained(envoy_filter)
       }),
+      Err(CatchError::Panicked)
+    ) {
+      envoy_filter.close(abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite);
+    }
+  }
+
+  fn on_timer_fired(&self, envoy_filter: &mut ENF, timer: &dyn EnvoyNetworkFilterTimer) {
+    if matches!(
+      self.catch_or_skip_ref("on_timer_fired", |f| f.on_timer_fired(envoy_filter, timer)),
       Err(CatchError::Panicked)
     ) {
       envoy_filter.close(abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite);

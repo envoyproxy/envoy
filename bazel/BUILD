@@ -6,7 +6,7 @@ load("@rules_java//toolchains:default_java_toolchain.bzl", "default_java_toolcha
 load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_shell//shell:sh_library.bzl", "sh_library")
 load("//bazel:envoy_build_system.bzl", "envoy_package")
-load(":deprecated_features.bzl", "check_removed_fips_define", "check_removed_wasm_defines")
+load(":deprecated_features.bzl", "check_removed_defines", "check_removed_fips_define")
 
 licenses(["notice"])  # Apache 2
 
@@ -207,12 +207,19 @@ cc_library(
     }),
 )
 
+bool_flag(
+    name = "enable_sockmap",
+    build_setting_default = False,
+)
+
 config_setting(
     name = "sockmap_enabled",
     constraint_values = [
         "@platforms//os:linux",
     ],
-    define_values = {"sockmap": "enabled"},
+    flag_values = {
+        ":enable_sockmap": "True",
+    },
 )
 
 config_setting(
@@ -800,8 +807,8 @@ check_removed_fips_define(
     visibility = ["//visibility:public"],
 )
 
-check_removed_wasm_defines(
-    name = "check_removed_wasm_defines",
+check_removed_defines(
+    name = "check_removed_defines",
     build_setting_default = "",
     visibility = ["//visibility:public"],
 )

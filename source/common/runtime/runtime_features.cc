@@ -242,6 +242,8 @@ RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_auto_host_sni);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_client_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_reads_fixed_number_packets);
 RUNTIME_GUARD(envoy_reloadable_features_quic_validate_headers_only_content_length);
+// Enables DEFAULT quota_mode echo validation in GrpcClientImpl (HTTP, network, and thrift).
+RUNTIME_GUARD(envoy_reloadable_features_ratelimit_validate_default_quota_mode_echo);
 RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
 // When enabled, RDS updates reuse the deterministic serialized RouteConfiguration bytes computed
 // during change detection instead of re-serializing, and skip deep-copying RouteConfiguration
@@ -345,6 +347,11 @@ RUNTIME_GUARD(envoy_restart_features_defer_worker_routing_init);
 // and RTDS layers have no effect on it.
 RUNTIME_GUARD(envoy_restart_features_enable_stats_explicit_tags);
 RUNTIME_GUARD(envoy_restart_features_freeze_restart_features);
+// When enabled, which is the default, the transport socket match counter of a cluster is named
+// cluster.<name>.transport_socket.<match_name>.match_total, with the match name extracted as the
+// envoy.transport_socket_match tag. Disable to restore the previous name,
+// cluster.<name>.<match_name>.total_match_count.
+RUNTIME_GUARD(envoy_restart_features_transport_socket_match_stats);
 RUNTIME_GUARD(envoy_restart_features_worker_threads_watchdog_fix);
 // The unified xDS mux tracks a subscription to every resource of a type as the "*" wildcard
 // instead of an empty interest. Read when each unified xDS mux is created.

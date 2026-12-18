@@ -42,6 +42,7 @@ fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkF
     "write_buffer_drained" => Some(Box::new(WriteBufferDrainedFilterConfig::new(
       envoy_filter_config,
     ))),
+    "timer" => Some(Box::new(TimerFilterConfig::new(envoy_filter_config))),
     _ => panic!("unknown filter name: {name}"),
   }
 }
@@ -575,6 +576,69 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for WriteBufferDrainedFilter {
   fn on_write_buffer_drained(&self, envoy_filter: &mut ENF) {
     if envoy_filter.get_connection_write_buffer_length() == Some(0) {
       let _ = envoy_filter.increment_counter(self.write_buffer_drained_total, 1);
+    }
+  }
+}
+
+// =============================================================================
+// Timer Test Filter
+// =============================================================================
+
+// Creates a timer on a new connection, re-arms it from the fired hook until it has fired three
+// times, then drops its owning handle from inside the hook and keeps using the reference the hook
+// received, which Envoy keeps valid until the hook returns.
+struct TimerFilterConfig {
+  timer_fired_total: EnvoyCounterId,
+}
+
+impl TimerFilterConfig {
+  fn new<EC: EnvoyNetworkFilterConfig>(config: &mut EC) -> Self {
+    Self {
+      timer_fired_total: config.define_counter("timer_fired_total").unwrap(),
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TimerFilterConfig {
+  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+    Box::new(TimerFilter {
+      timer_fired_total: self.timer_fired_total,
+      timer: std::cell::RefCell::new(None),
+      fires: std::cell::Cell::new(0),
+    })
+  }
+}
+
+struct TimerFilter {
+  timer_fired_total: EnvoyCounterId,
+  // Hooks take a shared reference, so per-connection state uses interior mutability.
+  timer: std::cell::RefCell<Option<Box<dyn EnvoyNetworkFilterTimer>>>,
+  fires: std::cell::Cell<u32>,
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
+  fn on_new_connection(
+    &self,
+    envoy_filter: &mut ENF,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+    let timer = envoy_filter.new_timer().expect("timer should be created");
+    assert!(!timer.enabled());
+    timer.enable(std::time::Duration::from_millis(10));
+    assert!(timer.enabled());
+    *self.timer.borrow_mut() = Some(timer);
+    abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+  }
+
+  fn on_timer_fired(&self, envoy_filter: &mut ENF, timer: &dyn EnvoyNetworkFilterTimer) {
+    assert_eq!(timer.id(), self.timer.borrow().as_ref().unwrap().id());
+    let _ = envoy_filter.increment_counter(self.timer_fired_total, 1);
+    self.fires.set(self.fires.get() + 1);
+    if self.fires.get() < 3 {
+      timer.enable(std::time::Duration::from_millis(10));
+    } else {
+      // Dropping the owning handle here is safe: Envoy defers the deletion until this returns.
+      *self.timer.borrow_mut() = None;
+      assert!(!timer.enabled());
     }
   }
 }
