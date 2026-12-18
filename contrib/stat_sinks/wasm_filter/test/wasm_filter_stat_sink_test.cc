@@ -540,7 +540,7 @@ TEST_F(EnrichedMetricSnapshotTest, ReferencesOutliveSnapshot) {
   EXPECT_EQ(gauges[0]->name(), "membership_total");
   EXPECT_EQ(gauges[2]->name(), "syn.gauge");
   EXPECT_EQ(symbol_table_.toString(gauges[2]->statName()), "syn.gauge");
-  EXPECT_EQ(symbol_table_.toString(gauges[2]->tagExtractedStatName()), "syn.gauge");  ASSERT_EQ(histograms.size(), 2);
+  EXPECT_EQ(symbol_table_.toString(gauges[2]->tagExtractedStatName()), "syn.gauge");
   ASSERT_EQ(histograms.size(), 2);
   EXPECT_EQ(histograms[0]->name(), "upstream_rq_time");
 
