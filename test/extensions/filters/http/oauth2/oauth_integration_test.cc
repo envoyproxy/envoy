@@ -338,9 +338,9 @@ typed_config:
   }
 
   virtual void checkClientSecretInRequest(absl::string_view token_secret) {
-    std::string request_body = oauth2_request_->body().toString();
-    const auto query_parameters =
-        Http::Utility::QueryParamsMulti::parseParameters(request_body, 0, true);
+    const auto query_parameters = Http::Utility::QueryParamsMulti::parseParameters(
+        oauth2_request_->body().toString(), 0, true);
+    last_oauth2_request_scope_ = query_parameters.getFirstValue("scope");
     auto secret = query_parameters.getFirstValue("client_secret");
 
     ASSERT_TRUE(secret.has_value());
@@ -368,7 +368,6 @@ typed_config:
 
     ASSERT_TRUE(oauth2_request_->waitForHeadersComplete());
 
-    last_oauth2_request_body_ = oauth2_request_->body().toString();
     checkClientSecretInRequest(token_secret);
 
     oauth2_request_->encodeHeaders(
@@ -502,14 +501,8 @@ typed_config:
 
   // The access token the fake authorization server returns.
   std::string access_token_value_{"bar"};
-  // The body of the last request the filter sent to the token endpoint.
-  std::string last_oauth2_request_body_;
-
   // The `scope` parameter of the last token endpoint request, if any.
-  std::optional<std::string> lastOauth2RequestScope() const {
-    return Http::Utility::QueryParamsMulti::parseParameters(last_oauth2_request_body_, 0, true)
-        .getFirstValue("scope");
-  }
+  std::optional<std::string> last_oauth2_request_scope_;
 
   const CookieNames default_cookie_names_{"BearerToken",  "OauthHMAC",  "OauthExpires", "IdToken",
                                           "RefreshToken", "OauthNonce", "CodeVerifier"};
@@ -596,7 +589,7 @@ TEST_P(OauthIntegrationTest, RefreshTokenFlow) {
   // 1. Do one authentication flow.
   doRefreshTokenFlow("token_secret", "hmac_secret");
   // By default the refresh request carries no `scope`.
-  EXPECT_FALSE(lastOauth2RequestScope().has_value());
+  EXPECT_FALSE(last_oauth2_request_scope_.has_value());
 
   // 2. Reload secrets.
   EXPECT_EQ(test_server_->counter("sds.token.update_success")->value(), 1);
@@ -819,7 +812,7 @@ TEST_P(OauthIntegrationTestSendScopesOnRefresh, RefreshTokenFlowSendsScopes) {
   };
   initialize();
   doRefreshTokenFlow("token_secret", "hmac_secret");
-  EXPECT_EQ(lastOauth2RequestScope(), std::optional<std::string>("user openid email"));
+  EXPECT_EQ(last_oauth2_request_scope_, std::optional<std::string>("user openid email"));
 }
 
 class OauthUseRefreshTokenDisabled : public OauthIntegrationTest {
