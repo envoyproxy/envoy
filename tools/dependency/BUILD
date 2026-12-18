@@ -9,7 +9,7 @@ load("@envoy_toolshed//dependency/cve:macros.bzl", "cve_scan")
 load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_python//python/entry_points:py_console_script_binary.bzl", "py_console_script_binary")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
-load(":reachability.bzl", "WASM_RUNTIME_FLAG", "envoy_dependency_reachability")
+load(":reachability.bzl", "WASM_RUNTIME_FLAG", "envoy_dependency_reachability", "with_optional_features")
 
 licenses(["notice"])  # Apache 2
 
@@ -146,6 +146,9 @@ dependency_reachability(
 # listing both (proxy_wasm_cpp_host, proxy_wasm_cpp_sdk, rules_rust) would be
 # reported as carrying stale `extensions:` entries.
 #
+# Optional features that are off by default (eg sockmap) are enabled in every
+# config for the same reason.
+#
 # Data from all analyzed configs is merged by union, so the emitted JSON is
 # config-independent and `deps.yaml` metadata does not have to be written
 # against whichever config CI happens to run.
@@ -156,11 +159,11 @@ envoy_dependency_reachability(
     attribution_patterns = [
         "//source/extensions/...",
     ],
-    configs = {
+    configs = with_optional_features({
         "v8": {WASM_RUNTIME_FLAG: "v8"},
         "wamr": {WASM_RUNTIME_FLAG: "wamr"},
         "wasmtime": {WASM_RUNTIME_FLAG: "wasmtime"},
-    },
+    }),
     excluded_patterns = [
         "base_pip3_*",
         "bazel_tools",

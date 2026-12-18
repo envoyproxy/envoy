@@ -194,6 +194,18 @@ ScopedRdsConfigSubscription::ScopedRdsConfigSubscription(
   });
 }
 
+ScopedRdsConfigSubscription::~ScopedRdsConfigSubscription() {
+  // When the subscription itself is destroyed, no active streams remain on its
+  // providers (and during server shutdown, worker dispatchers have already been
+  // destroyed). Drop leftover callbacks so helper destruction does not post to
+  // dead worker dispatchers.
+  for (const auto& entry : route_provider_by_scope_) {
+    if (entry.second != nullptr) {
+      entry.second->clearOnDemandUpdateCallbacks();
+    }
+  }
+}
+
 // Constructor for RdsRouteConfigProviderHelper when scope is eager loading.
 // Initialize RdsRouteConfigProvider by default.
 ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProviderHelper(
@@ -238,6 +250,10 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::runOnDemandUpdateCallback() {
+  if (parent_.factory_context_.threadLocal().isShutdown()) {
+    on_demand_update_callbacks_.clear();
+    return;
+  }
   for (auto& callback : on_demand_update_callbacks_) {
     callback();
   }
@@ -303,8 +319,10 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigRem
   route_provider_.reset();
   parent_.stats_.active_scopes_.dec();
   parent_.onRdsConfigUpdate(scope_name_, nullptr);
-  for (auto& callback : pending) {
-    callback();
+  if (!parent_.factory_context_.threadLocal().isShutdown()) {
+    for (auto& callback : pending) {
+      callback();
+    }
   }
 }
 
@@ -695,6 +713,9 @@ void ScopedRdsConfigSubscription::onDemandRdsUpdate(
     // If the subscription has been destroyed, return immediately.
     if (!weak_subscription.lock()) {
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
+      return;
+    }
+    if (factory_context_.threadLocal().isShutdown()) {
       return;
     }
 

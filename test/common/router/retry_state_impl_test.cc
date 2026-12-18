@@ -61,7 +61,7 @@ public:
   }
 
   void expectTimerCreateAndEnable() {
-    retry_timer_ = new Event::MockTimer(&dispatcher_);
+    retry_timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
     EXPECT_CALL(*retry_timer_, enableTimer(_, _));
   }
 
@@ -855,7 +855,30 @@ TEST_F(RouterRetryStateImplTest, PolicyLimitedByRequestHeaders) {
                                                    {"x-envoy-retry-on", "5xx"}};
     setup(request_headers);
     EXPECT_FALSE(state_->enabled());
+    EXPECT_EQ(RetryStatus::No, state_->shouldHedgeRetryPerTryTimeout(callback_));
   }
+}
+
+// Verify that calling shouldRetry* a second time while a backoff timer is still armed disables
+// the pending timer when resetRetry() clears backoff_callback_.
+TEST_F(RouterRetryStateImplTest, ResetRetryDisablesPendingBackoffTimer) {
+  Http::TestRequestHeaderMapImpl request_headers{{"x-envoy-retry-on", "5xx"},
+                                                 {"x-envoy-max-retries", "1"}};
+  setup(request_headers);
+  EXPECT_TRUE(state_->enabled());
+
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "500"}};
+  expectTimerCreateAndEnable();
+  EXPECT_EQ(RetryStatus::Yes,
+            state_->shouldRetryHeaders(response_headers, request_headers, header_callback_));
+  EXPECT_TRUE(retry_timer_->enabled());
+
+  // Second retry attempt before the backoff timer fires exceeds the retry limit; resetRetry()
+  // must disable the armed backoff timer so it cannot fire with a cleared callback.
+  EXPECT_CALL(*retry_timer_, disableTimer());
+  EXPECT_EQ(RetryStatus::NoRetryLimitExceeded,
+            state_->shouldRetryHeaders(response_headers, request_headers, header_callback_));
+  EXPECT_FALSE(retry_timer_->enabled());
 }
 
 TEST_F(RouterRetryStateImplTest, RouteConfigNoRetriesAllowed) {
@@ -940,7 +963,7 @@ TEST_F(RouterRetryStateImplTest, Backoff) {
   EXPECT_TRUE(state_->enabled());
 
   EXPECT_CALL(random_, random()).WillOnce(Return(190));
-  retry_timer_ = new Event::MockTimer(&dispatcher_);
+  retry_timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
   EXPECT_CALL(*retry_timer_, enableTimer(std::chrono::milliseconds(15), _));
   EXPECT_EQ(RetryStatus::Yes,
             state_->shouldRetryReset(connect_failure_, RetryState::Http3Used::Unknown,
@@ -1005,7 +1028,7 @@ TEST_F(RouterRetryStateImplTest, CustomBackOffInterval) {
   EXPECT_TRUE(state_->enabled());
 
   EXPECT_CALL(random_, random()).WillOnce(Return(149));
-  retry_timer_ = new Event::MockTimer(&dispatcher_);
+  retry_timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
   EXPECT_CALL(*retry_timer_, enableTimer(std::chrono::milliseconds(49), _));
   EXPECT_EQ(RetryStatus::Yes,
             state_->shouldRetryReset(connect_failure_, RetryState::Http3Used::Unknown,
@@ -1056,7 +1079,7 @@ TEST_F(RouterRetryStateImplTest, CustomBackOffIntervalDefaultMax) {
   EXPECT_TRUE(state_->enabled());
 
   EXPECT_CALL(random_, random()).WillOnce(Return(149));
-  retry_timer_ = new Event::MockTimer(&dispatcher_);
+  retry_timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
   EXPECT_CALL(*retry_timer_, enableTimer(std::chrono::milliseconds(49), _));
   EXPECT_EQ(RetryStatus::Yes,
             state_->shouldRetryReset(connect_failure_, RetryState::Http3Used::Unknown,
@@ -1184,7 +1207,7 @@ TEST_F(RouterRetryStateImplTest, RateLimitedRetryBackoffStrategy) {
   setup(request_headers);
   EXPECT_TRUE(state_->enabled());
 
-  retry_timer_ = new Event::MockTimer(&dispatcher_);
+  retry_timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
   Http::TestResponseHeaderMapImpl response_headers_reset_1{{":status", "500"},
                                                            {"retry-after", "2"}};
   Http::TestResponseHeaderMapImpl response_headers_plain{{":status", "500"}};

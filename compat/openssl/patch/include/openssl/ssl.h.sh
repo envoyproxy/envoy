@@ -4,19 +4,15 @@ set -euo pipefail
 
 uncomment.sh "$1" --comment -h \
   --uncomment-func-decl TLS_method \
-  --uncomment-func-decl OPENSSL_init_ssl \
   --uncomment-func-decl DTLS_method \
   --uncomment-func-decl SSL_write \
   --uncomment-func-decl SSL_version \
   --uncomment-func-decl SSL_shutdown \
-  --uncomment-func-decl SSL_set1_curves_list \
-  --uncomment-func-decl SSL_set1_sigalgs_list \
   --uncomment-func-decl SSL_set_min_proto_version \
   --uncomment-func-decl SSL_set_max_proto_version \
   --uncomment-func-decl SSL_set_strict_cipher_list \
   --uncomment-func-decl SSL_get_min_proto_version \
   --uncomment-func-decl SSL_get_max_proto_version \
-  --uncomment-func-decl SSL_get_compliance_policy \
   --uncomment-func-decl SSL_set0_wbio \
   --uncomment-func-decl SSL_set0_rbio \
   --uncomment-func-decl SSL_set_verify \
@@ -31,7 +27,6 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_set_cert_cb \
   --uncomment-func-decl SSL_get0_peer_verify_algorithms \
   --uncomment-func-decl SSL_set_bio \
-  --uncomment-macro SSL_set_app_data \
   --uncomment-func-decl SSL_set_alpn_protos \
   --uncomment-func-decl SSL_set_accept_state \
   --uncomment-func-decl SSL_session_reused \
@@ -43,11 +38,8 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_select_next_proto \
   --uncomment-func-decl SSL_read \
   --uncomment-func-decl SSL_new \
-  --uncomment-func-decl SSL_get1_session \
   --uncomment-func-decl SSL_get0_alpn_selected \
-  --uncomment-func-decl SSL_get_version \
   --uncomment-func-decl SSL_get_SSL_CTX \
-  --uncomment-func-decl SSL_get_session \
   --uncomment-func-decl SSL_get_servername \
   --uncomment-func-decl SSL_get_peer_certificate \
   --uncomment-func-decl SSL_get_ex_new_index \
@@ -57,18 +49,13 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_get_error \
   --uncomment-func-decl SSL_get_current_cipher \
   --uncomment-func-decl SSL_get_client_CA_list \
-  --uncomment-macro SSL_get_cipher_name \
   --uncomment-func-decl SSL_get_certificate \
-  --uncomment-macro SSL_get_app_data \
   --uncomment-func-decl SSL_do_handshake \
-  --uncomment-func-decl SSL_CTX_check_private_key \
-  --uncomment-func-decl SSL_CTX_set_tmp_ecdh \
   --uncomment-func-decl SSL_get0_next_proto_negotiated \
   --uncomment-func-decl SSL_CTX_use_PrivateKey \
   --uncomment-func-decl SSL_CTX_use_PrivateKey_file \
   --uncomment-func-decl SSL_CTX_use_certificate \
   --uncomment-func-decl SSL_CTX_use_certificate_file \
-  --uncomment-func-decl SSL_CTX_set1_curves_list \
   --uncomment-func-decl SSL_CTX_set1_groups_list \
   --uncomment-func-decl SSL_CTX_set_verify \
   --uncomment-func-decl SSL_CTX_set_verify_depth \
@@ -84,7 +71,6 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_CTX_set_client_CA_list \
   --uncomment-func-decl SSL_CTX_set_cert_cb \
   --uncomment-func-decl SSL_CTX_set_cert_verify_callback \
-  --uncomment-macro SSL_CTX_set_app_data \
   --uncomment-func-decl SSL_CTX_set_alpn_select_cb \
   --uncomment-func-decl SSL_CTX_set_alpn_protos \
   --uncomment-typedef SSL_new_session_cb \
@@ -99,11 +85,8 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_CTX_get_cert_store \
   --uncomment-func-decl SSL_CTX_set_cert_store \
   --uncomment-func-decl SSL_CTX_get_ex_new_index \
-  --uncomment-macro SSL_CTX_get_app_data \
   --uncomment-func-decl SSL_CTX_free \
   --uncomment-func-decl SSL_CTX_add_extra_chain_cert \
-  --uncomment-func-decl SSL_CIPHER_get_name \
-  --uncomment-func-decl SSL_CIPHER_get_id \
   --uncomment-func-decl SSL_CIPHER_get_auth_nid \
   --uncomment-func-decl SSL_CTX_set_select_certificate_cb \
   --uncomment-func-decl SSL_CTX_set_keylog_callback \
@@ -120,7 +103,6 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_set_info_callback \
   --uncomment-func-decl SSL_CTX_set_info_callback \
   --uncomment-func-decl SSL_state_string_long \
-  --uncomment-func-decl SSL_state_string \
   --uncomment-func-decl TLS_with_buffers_method \
   --uncomment-func-decl SSL_get_signature_algorithm_digest \
   --uncomment-func-decl SSL_get_signature_algorithm_key_type \
@@ -131,10 +113,8 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_CTX_set_next_protos_advertised_cb \
   --uncomment-func-decl SSL_early_callback_ctx_extension_get \
   --uncomment-func-decl SSL_get_cipher_by_value \
-  --uncomment-func-decl SSL_get_curve_id \
   --uncomment-func-decl SSL_get_group_id \
   --uncomment-func-decl SSL_get_group_name \
-  --uncomment-func-decl SSL_get_curve_name \
   --uncomment-func-decl SSL_get_peer_signature_algorithm \
   --uncomment-func-decl SSL_get_signature_algorithm_used \
   --uncomment-func-decl SSL_used_hello_retry_request \
@@ -189,8 +169,6 @@ uncomment.sh "$1" --comment -h \
   --uncomment-macro-redef 'SSL_SESS_[[:alnum:]_]*' \
   --uncomment-func-decl SSL_set_session_id_context \
   --uncomment-func-decl SSL_CTX_set_tlsext_ticket_keys \
-  --uncomment-macro 'SSL_CURVE_SECP[0-9]*R1' \
-  --uncomment-macro 'SSL_CURVE_X25519' \
   --uncomment-macro-redef 'SSL_VERIFY_[[:alnum:]_]*' \
   --uncomment-func-decl SSL_CTX_load_verify_locations \
   --uncomment-func-decl SSL_set_client_CA_list \
@@ -205,12 +183,6 @@ uncomment.sh "$1" --comment -h \
   --uncomment-enum ssl_renegotiate_mode_t \
   --uncomment-struct ssl_early_callback_ctx \
   --uncomment-enum ssl_select_cert_result_t \
-  --uncomment-func-decl TLS_server_method \
-  --uncomment-func-decl TLS_client_method \
-  --uncomment-func-decl i2d_SSL_SESSION \
-  --uncomment-func-decl d2i_SSL_SESSION \
-  --uncomment-func-decl SSL_CTX_set1_sigalgs_list \
-  --uncomment-func-decl SSL_CTX_set_tlsext_status_cb \
   --uncomment-macro-redef 'SSL_R_[[:alnum:]_]*' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(SSL,' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(SSL_CTX,' \
@@ -230,23 +202,20 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_get0_peer_certificates \
   --uncomment-func-decl SSL_get_all_cipher_names \
   --uncomment-func-decl SSL_get_all_signature_algorithm_names \
-  --uncomment-func-decl SSL_get_all_version_names \
-  --uncomment-func-decl SSL_get_all_curve_names \
   --uncomment-func-decl SSL_get_all_group_names \
   --uncomment-func-decl SSL_CTX_set1_group_ids \
+  --uncomment-func-decl SSL_set1_group_ids \
+  --uncomment-func-decl SSL_set_options \
+  --uncomment-func-decl SSL_serialize_capabilities \
+  --uncomment-func-decl SSL_set_handshake_hints \
   --uncomment-macro SSL_GROUP_SECP256R1 \
   --uncomment-macro SSL_GROUP_SECP384R1 \
   --uncomment-macro SSL_GROUP_SECP521R1 \
   --uncomment-macro SSL_GROUP_X25519 \
   --uncomment-macro SSL_GROUP_X25519_MLKEM768 \
   --uncomment-func-decl SSL_CIPHER_get_handshake_digest \
-  --uncomment-enum ssl_compliance_policy_t \
-  --uncomment-func-decl SSL_CTX_set_compliance_policy \
-  --uncomment-func-decl SSL_set_compliance_policy \
   --uncomment-func-decl SSL_get_verify_result \
-  --uncomment-func-decl SSL_CIPHER_get_version \
   --uncomment-func-decl SSL_set0_CA_names \
-  --uncomment-func-decl SSL_clear \
   --uncomment-macro DTLS1_3_VERSION
 
 # Append BoringSSL-only SSL_ERROR constants that have no OpenSSL equivalent.

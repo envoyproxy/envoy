@@ -61,8 +61,10 @@ message ClusterConfig {
   // on every update. It uses about 3x the per-host memory on the main thread, and any thread that
   // reads a host list by index builds a flat copy of that list after each update. Host lists are no
   // longer in insertion order, so an index, such as the one
-  // ``envoy_dynamic_module_callback_cluster_lb_set_host_data`` takes, can refer to a different host
-  // after an add. Bulk adds are slower than with the default storage. An aggregate cluster that lists
-  // this cluster rebuilds all of its host lists on every worker after each update.
+  // ``envoy_dynamic_module_callback_cluster_lb_get_host_address`` takes, can refer to a different
+  // host after an add, while a value stored with
+  // ``envoy_dynamic_module_callback_cluster_lb_set_host_data`` stays with its host. Bulk adds are
+  // slower than with the default storage. An aggregate cluster that lists this cluster rebuilds all
+  // of its host lists on every worker after each update.
   google.protobuf.BoolValue use_persistent_host_partitions = 4;
 }
