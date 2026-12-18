@@ -4942,6 +4942,12 @@ void envoy_dynamic_module_on_network_filter_write_buffer_drained(
  * The timer is one-shot per Envoy semantics; the module re-arms it by calling
  * envoy_dynamic_module_callback_network_filter_timer_enable again for periodic behavior.
  *
+ * If the module calls envoy_dynamic_module_callback_network_filter_timer_delete on this timer from
+ * inside this hook, the deletion is deferred until the hook returns, so timer_ptr stays usable
+ * until then. The timer is freed when the hook returns, so a call to
+ * envoy_dynamic_module_callback_network_filter_timer_enable made after that delete has no lasting
+ * effect: the timer will not fire.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
  * corresponding network filter.
  * @param filter_module_ptr is the pointer to the in-module network filter that owns the timer.

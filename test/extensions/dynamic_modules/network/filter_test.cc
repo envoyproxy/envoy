@@ -1001,6 +1001,31 @@ TEST_F(DynamicModuleNetworkFilterTest, TimerCreateArmAndDeleteOnWorkerThread) {
   filter.reset();
 }
 
+// A timer that has fired is deleted through the ABI like any other. This catches a firing flag that
+// is never reset, which would defer that deletion forever and leak the timer.
+TEST_F(DynamicModuleNetworkFilterTest, TimerDeletedAfterItFiredIsDestroyed) {
+  g_timer_fired_calls.clear();
+  filter_config_->on_network_filter_timer_fired_ = recordTimerFired;
+  auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+  filter->initializeReadFilterCallbacks(read_callbacks_);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter->onNewConnection());
+  auto* mock_timer = new NiceMock<Event::MockTimer>(&worker_thread_dispatcher_);
+  bool timer_destroyed = false;
+  mock_timer->timer_destroyed_ = &timer_destroyed;
+  auto* timer = envoy_dynamic_module_callback_network_filter_timer_new(filter.get());
+  ASSERT_NE(nullptr, timer);
+
+  mock_timer->enabled_ = true;
+  mock_timer->invokeCallback();
+  ASSERT_EQ(1, g_timer_fired_calls.size());
+  EXPECT_FALSE(timer_destroyed);
+
+  auto thread = Thread::threadFactoryForTest().createThread(
+      [&]() { envoy_dynamic_module_callback_network_filter_timer_delete(timer); });
+  thread->join();
+  EXPECT_TRUE(timer_destroyed);
+}
+
 namespace {
 bool* g_hook_timer_destroyed = nullptr;
 bool g_timer_destroyed_inside_hook = true;

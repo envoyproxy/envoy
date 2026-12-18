@@ -100,8 +100,8 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, DynamicModulesNetworkIntegrationTest,
                          TestUtility::ipTestParamsToString);
 
 // The timer API is only in the Rust SDK, so this runs the Rust test module directly. The filter
-// creates a timer on the connection's worker, re-arms it from the fired hook three times and then
-// drops it from inside the hook.
+// creates a timer on the connection's worker, re-arms it from the fired hook twice and then drops
+// it from inside the hook on the third fire.
 TEST_P(DynamicModulesNetworkIntegrationTest, FilterTimerFiresOnWorker) {
   initializeFilter("timer", "network_integration_test",
                    "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");

@@ -4313,7 +4313,7 @@ fn test_network_filter_timer_enable_saturates_huge_delay() {
     raw: std::ptr::null_mut(),
   };
   let timer = filter.new_timer().expect("timer should be created");
-  timer.enable(std::time::Duration::MAX);
+  timer.enable(std::time::Duration::from_secs(u64::MAX));
   assert_eq!(
     MOCK_NETWORK_TIMER_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
     u64::MAX
