@@ -93,7 +93,7 @@ struct DynamicMetadataWriterLb {
 impl ClusterLb for DynamicMetadataWriterLb {
   fn choose_host(
     &mut self,
-    context: Option<&dyn ClusterLbContext>,
+    context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let Some(ctx) = context else {

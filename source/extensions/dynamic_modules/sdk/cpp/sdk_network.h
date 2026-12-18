@@ -264,7 +264,12 @@ public:
   /** Returns true when an upstream host has been selected. */
   virtual bool hasUpstreamHost() = 0;
 
-  /** Attempts to promote the upstream transport into secure mode. */
+  /**
+   * Attempts to promote the upstream transport into secure mode. Before the first switch, writing
+   * buffered clear-text bytes can run connection callbacks and close the connection. A false
+   * return means that no switch happened and is final when the connection was closed. See
+   * envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport.
+   */
   virtual bool startUpstreamSecureTransport() = 0;
 
   /** Returns the current connection state. */
@@ -290,6 +295,24 @@ public:
 
   /** Returns true when the write buffer is currently above the high watermark. */
   virtual bool aboveHighWatermark() = 0;
+
+  /**
+   * Returns the number of bytes in the connection's own write buffer that it has not yet handed
+   * to its transport socket. Unlike the buffer NetworkFilter::onWrite sees, this is the
+   * connection's buffer. Bytes a write filter is still holding, and the kernel's send buffer, are
+   * not counted. Returns std::nullopt if the connection doesn't report it, such as a QUIC
+   * connection, or once it has closed, which discards whatever was unwritten.
+   */
+  virtual std::optional<uint64_t> getConnectionWriteBufferLength() = 0;
+
+  /**
+   * Asks Envoy to call NetworkFilter::onWriteBufferDrained after writes to the transport socket
+   * leave the connection's write buffer empty. Calling it again has no further effect. A buffer
+   * that is already empty raises no event, so check getConnectionWriteBufferLength after enabling.
+   * Returns false if the connection doesn't report its write buffer, such as a QUIC connection, or
+   * has closed.
+   */
+  virtual bool enableWriteBufferDrainedEvents() = 0;
 
   /**
    * Returns a scheduler tied to this filter's worker thread.
@@ -328,6 +351,16 @@ public:
    */
   virtual std::shared_ptr<Scheduler> getScheduler() = 0;
 
+  /**
+   * Returns a load shed point of the overload manager by name, to shed load at the module's own
+   * point of the connection processing.
+   * @param name The name of the load shed point.
+   * @return The load shed point, or nullptr if the overload manager has no load shed point with the
+   * name or the listener of the filter bypasses the overload manager. Filters of a filter chain
+   * that FCDS delivers do not see the bypass and get the load shed point.
+   */
+  virtual std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) = 0;
+
   /** Returns whether Envoy logging is enabled for the supplied level. */
   virtual bool logEnabled(LogLevel level) = 0;
 
@@ -361,6 +394,19 @@ public:
   /** Called when the write buffer drops below the low watermark after being above high watermark.
    */
   virtual void onBelowWriteBufferLowWatermark() {}
+
+  /**
+   * Called after a write to the transport socket leaves the connection's own write buffer empty,
+   * once NetworkFilterHandle::enableWriteBufferDrainedEvents has been called. Bytes a write filter
+   * is still holding are not in that buffer.
+   *
+   * Envoy delivers it on the worker thread from its event loop, after the write and any callback it
+   * ran inside have returned, so it never runs inside another callback of this filter. Writes that
+   * empty the buffer before it runs raise it once. It is called only if, when it runs, the buffer
+   * is still empty and the connection is still open, and not once both directions have ended, as
+   * far as this filter has seen.
+   */
+  virtual void onWriteBufferDrained() {}
 };
 
 class NetworkFilterFactory {

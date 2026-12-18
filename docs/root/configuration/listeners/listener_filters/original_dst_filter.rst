@@ -65,3 +65,58 @@ socket to the internal listeners.
 
 * This filter should be configured with the type URL ``type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst``.
 * :ref:`v3 API reference <envoy_v3_api_msg_extensions.filters.listener.original_dst.v3.OriginalDst>`
+
+.. _config_listener_filters_original_dst_stats:
+
+Statistics
+----------
+
+This filter has a statistics tree rooted at *listener.<address>.original_dst.* (or
+*listener.<stat_prefix>.original_dst.* if the listener's
+:ref:`stat_prefix <envoy_v3_api_field_config.listener.v3.Listener.stat_prefix>` is non-empty). Each
+connection that the filter runs on and whose address is an IP address counts in exactly one of the
+following counters, by how the filter's original destination lookup ended. A connection that a
+:ref:`filter_disabled <envoy_v3_api_field_config.listener.v3.ListenerFilter.filter_disabled>`
+matcher skips, or a connection to an internal listener, counts in none of them.
+
+.. list-table::
+  :header-rows: 1
+  :widths: 1, 1, 2
+
+  * - Name
+    - Type
+    - Description
+
+  * - lookup_success
+    - Counter
+    - Total connections whose original destination the ``SO_ORIGINAL_DST`` socket option returned.
+      A connection that connection tracking tracks but that was not redirected gets its own local
+      address.
+
+  * - lookup_transparent_fallback
+    - Counter
+    - Total connections whose ``SO_ORIGINAL_DST`` lookup failed on a socket with ``IP_TRANSPARENT``
+      or ``IPV6_TRANSPARENT`` set, such as one a
+      :ref:`transparent <envoy_v3_api_field_config.listener.v3.Listener.transparent>` listener
+      accepts, so the filter used the local address of the socket instead. These connections are
+      not split by the error of the lookup.
+
+  * - lookup_not_found
+    - Counter
+    - Total connections whose lookup failed with ``ENOENT``, since no connection tracking entry
+      matches the connection, such as for a flow whose entry expired, was evicted or sits in another
+      zone, or in a network namespace that tracks no connections. The connection keeps the local
+      address it was accepted on.
+
+  * - lookup_not_supported
+    - Counter
+    - Total connections whose lookup failed with ``ENOPROTOOPT``, since nothing serves the option,
+      such as on a host without connection tracking or a platform without ``SO_ORIGINAL_DST``. The
+      connection keeps the local address it was accepted on.
+
+  * - lookup_error
+    - Counter
+    - Total connections whose lookup failed for another reason, such as with ``EOPNOTSUPP`` for a
+      Multipath TCP connection that has not fallen back to TCP, or returned an address the filter
+      could not read. The connection keeps the local address it was accepted on. The filter logs
+      each such lookup at debug level, with its errno when it has one.

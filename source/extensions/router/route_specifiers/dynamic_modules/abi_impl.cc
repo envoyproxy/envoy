@@ -15,15 +15,26 @@
 #include "source/extensions/dynamic_modules/abi_context_accessors.h"
 #include "source/extensions/router/route_specifiers/dynamic_modules/route_specifier.h"
 
-namespace Envoy {
-namespace Extensions {
-namespace RouteSpecifiers {
-namespace DynamicModules {
+// NOLINT(namespace-envoy)
+
+namespace {
+
+using Envoy::OptRef;
+using Envoy::Extensions::RouteSpecifiers::DynamicModules::BuiltRouteCache;
+using Envoy::Extensions::RouteSpecifiers::DynamicModules::BuiltRouteLookup;
+using Envoy::Extensions::RouteSpecifiers::DynamicModules::CachedRoute;
+using Envoy::Extensions::RouteSpecifiers::DynamicModules::DeclaredVirtualClusterSet;
+using Envoy::Extensions::RouteSpecifiers::DynamicModules::DynamicModuleRouteSpecifierConfig;
+using Envoy::Extensions::RouteSpecifiers::DynamicModules::HeaderMutation;
+using Envoy::Extensions::RouteSpecifiers::DynamicModules::PrefixRewriteRule;
+using Envoy::Extensions::RouteSpecifiers::DynamicModules::RouteSpecifierContext;
+namespace Http = Envoy::Http;
+namespace Protobuf = Envoy::Protobuf;
+namespace ThreadLocal = Envoy::ThreadLocal;
+namespace Upstream = Envoy::Upstream;
 
 using Envoy::Extensions::DynamicModules::ContextAccessor;
 using Envoy::Extensions::DynamicModules::MetricRegistry;
-
-namespace {
 
 RouteSpecifierContext*
 routeSpecifierContext(envoy_dynamic_module_type_route_specifier_context_envoy_ptr ptr) {
@@ -870,6 +881,34 @@ bool envoy_dynamic_module_callback_route_specifier_set_route_name(
   return true;
 }
 
+bool envoy_dynamic_module_callback_route_specifier_set_virtual_cluster(
+    envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer virtual_cluster_name) {
+  auto* context = routeSpecifierContext(context_envoy_ptr);
+  const DeclaredVirtualClusterSet* declared = context->config.virtualClusters();
+  if (declared == nullptr) {
+    return false;
+  }
+  const absl::string_view name = toStringView(virtual_cluster_name);
+  const Envoy::Router::VirtualCluster* cluster = declared->find(name);
+  // No declared name is empty, so testing the length also rejects a null buffer with a length.
+  if (cluster == nullptr && virtual_cluster_name.length != 0) {
+    if (virtual_cluster_name.ptr == nullptr) {
+      ENVOY_LOG_MISC(debug,
+                     "dynamic module route specifier selected a virtual cluster with a null buffer "
+                     "of length {}",
+                     virtual_cluster_name.length);
+    } else {
+      ENVOY_LOG_MISC(debug, "dynamic module route specifier selected unknown virtual cluster '{}'",
+                     name);
+    }
+    context->config.stats().virtual_cluster_unknown_.inc();
+    return false;
+  }
+  context->overrides.virtual_cluster = cluster;
+  return true;
+}
+
 void envoy_dynamic_module_callback_route_specifier_set_timeout(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t timeout_ms) {
@@ -1111,8 +1150,3 @@ bool envoy_dynamic_module_callback_route_specifier_remove_response_header(
 }
 
 } // extern "C"
-
-} // namespace DynamicModules
-} // namespace RouteSpecifiers
-} // namespace Extensions
-} // namespace Envoy

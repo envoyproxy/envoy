@@ -80,6 +80,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_CTX_set_options \
   --uncomment-func-decl SSL_CTX_set_min_proto_version \
   --uncomment-func-decl SSL_CTX_set_max_proto_version \
+  --uncomment-func-decl SSL_CTX_set_max_send_fragment \
   --uncomment-func-decl SSL_CTX_set_client_CA_list \
   --uncomment-func-decl SSL_CTX_set_cert_cb \
   --uncomment-func-decl SSL_CTX_set_cert_verify_callback \
@@ -117,6 +118,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_SESSION_should_be_single_use \
   --uncomment-func-decl SSL_set_SSL_CTX \
   --uncomment-func-decl SSL_set_info_callback \
+  --uncomment-func-decl SSL_CTX_set_info_callback \
   --uncomment-func-decl SSL_state_string_long \
   --uncomment-func-decl SSL_state_string \
   --uncomment-func-decl TLS_with_buffers_method \
@@ -134,6 +136,8 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_get_group_name \
   --uncomment-func-decl SSL_get_curve_name \
   --uncomment-func-decl SSL_get_peer_signature_algorithm \
+  --uncomment-func-decl SSL_get_signature_algorithm_used \
+  --uncomment-func-decl SSL_used_hello_retry_request \
   --uncomment-func-decl SSL_get_signature_algorithm_name \
   --uncomment-func-decl SSL_get0_ocsp_response \
   --uncomment-func-decl SSL_set_chain_and_key \
@@ -230,6 +234,10 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_get_all_curve_names \
   --uncomment-func-decl SSL_get_all_group_names \
   --uncomment-func-decl SSL_CTX_set1_group_ids \
+  --uncomment-func-decl SSL_set1_group_ids \
+  --uncomment-func-decl SSL_set_options \
+  --uncomment-func-decl SSL_serialize_capabilities \
+  --uncomment-func-decl SSL_set_handshake_hints \
   --uncomment-macro SSL_GROUP_SECP256R1 \
   --uncomment-macro SSL_GROUP_SECP384R1 \
   --uncomment-macro SSL_GROUP_SECP521R1 \

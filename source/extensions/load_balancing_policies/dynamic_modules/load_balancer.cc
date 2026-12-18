@@ -1,5 +1,7 @@
 #include "source/extensions/load_balancing_policies/dynamic_modules/load_balancer.h"
 
+#include "source/common/common/cleanup.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace LoadBalancingPolicies {
@@ -19,12 +21,20 @@ DynamicModuleLoadBalancer::DynamicModuleLoadBalancer(DynamicModuleLbConfigShared
   // Register for host membership updates.
   member_update_cb_ = priority_set_.addMemberUpdateCb(
       [this](const Upstream::HostVector& hosts_added, const Upstream::HostVector& hosts_removed) {
+        // Drop the values of the removed hosts.
+        for (const auto& host : hosts_removed) {
+          per_host_data_.erase(host.get());
+        }
         hosts_added_ = &hosts_added;
         hosts_removed_ = &hosts_removed;
+        in_callback_ = true;
+        Cleanup cleanup([this]() {
+          in_callback_ = false;
+          hosts_added_ = nullptr;
+          hosts_removed_ = nullptr;
+        });
         config_->on_host_membership_update_(this, in_module_lb_, hosts_added.size(),
                                             hosts_removed.size());
-        hosts_added_ = nullptr;
-        hosts_removed_ = nullptr;
       });
 }
 
@@ -37,10 +47,12 @@ DynamicModuleLoadBalancer::~DynamicModuleLoadBalancer() {
 
 Upstream::HostSelectionResponse
 DynamicModuleLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
-  if (in_module_lb_ == nullptr) {
+  if (in_module_lb_ == nullptr || in_callback_) {
     return {nullptr};
   }
 
+  in_callback_ = true;
+  Cleanup cleanup([this]() { in_callback_ = false; });
   // Call the module's chooseHost function.
   uint32_t priority = 0;
   uint32_t host_index = 0;
@@ -94,10 +106,11 @@ bool DynamicModuleLoadBalancer::setHostData(uint32_t priority, size_t index, uin
   if (index >= hosts.size()) {
     return false;
   }
+  const Upstream::Host* host = hosts[index].get();
   if (data == 0) {
-    per_host_data_.erase({priority, index});
+    per_host_data_.erase(host);
   } else {
-    per_host_data_[{priority, index}] = data;
+    per_host_data_[host] = data;
   }
   return true;
 }
@@ -112,7 +125,7 @@ bool DynamicModuleLoadBalancer::getHostData(uint32_t priority, size_t index,
   if (index >= hosts.size()) {
     return false;
   }
-  auto it = per_host_data_.find({priority, index});
+  auto it = per_host_data_.find(hosts[index].get());
   if (it != per_host_data_.end()) {
     *data = it->second;
   } else {

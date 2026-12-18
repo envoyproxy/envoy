@@ -10,6 +10,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/socket_option_impl.h"
 #include "source/common/router/string_accessor_impl.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/null_span_impl.h"
 #include "source/common/tracing/tracer_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -17,14 +18,43 @@
 #include "source/extensions/dynamic_modules/abi_conversions.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 
-namespace Envoy {
-namespace Extensions {
-namespace DynamicModules {
-namespace HttpFilters {
+#include "absl/base/attributes.h"
 
-using Envoy::Extensions::DynamicModules::MetricRegistry;
+// NOLINT(namespace-envoy)
 
 namespace {
+
+using Envoy::enumToInt;
+using Envoy::OptRef;
+using Envoy::Extensions::DynamicModules::ContextAccessor;
+using Envoy::Extensions::DynamicModules::HeadersMapOptConstRef;
+using Envoy::Extensions::DynamicModules::narrowToInt;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilter;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterConfig;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterConfigScheduler;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterConfigSharedPtr;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterScheduler;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpPerRouteFilterConfig;
+using Envoy::Extensions::DynamicModules::HttpFilters::ThreadLocalMetricVecCache;
+using Envoy::Http::RequestHeaderMapImpl;
+using Envoy::Http::RequestHeaderMapOptRef;
+using Envoy::Http::RequestTrailerMapImpl;
+using Envoy::Http::ResponseHeaderMap;
+using Envoy::Http::ResponseHeaderMapImpl;
+using Envoy::Http::ResponseTrailerMapImpl;
+namespace Buffer = Envoy::Buffer;
+namespace Grpc = Envoy::Grpc;
+namespace Http = Envoy::Http;
+namespace Network = Envoy::Network;
+namespace Protobuf = Envoy::Protobuf;
+namespace Router = Envoy::Router;
+namespace Ssl = Envoy::Ssl;
+namespace Stats = Envoy::Stats;
+namespace StreamInfo = Envoy::StreamInfo;
+namespace Tracing = Envoy::Tracing;
+namespace Upstream = Envoy::Upstream;
+
+using Envoy::Extensions::DynamicModules::MetricRegistry;
 
 void bodyBufferToModule(const Buffer::Instance& buffer,
                         envoy_dynamic_module_type_envoy_buffer* result_buffer_vector) {
@@ -50,6 +80,46 @@ static Stats::StatNameTagVector buildTagsForModuleMetric(
     tags.push_back(Stats::StatNameTag(label_names[i], label_value));
   }
   return tags;
+}
+
+// Returns the child of a labeled metric for one label value tuple. A tuple the calling thread has
+// resolved before comes from the config's cache, which skips interning the label values into the
+// stream's pool and building the tagged name that the stats store looks up. It stays out of line,
+// so the unlabeled path of each metric callback keeps its size.
+template <class MetricType, class VecHandle>
+ABSL_ATTRIBUTE_NOINLINE MetricType&
+resolveLabeledMetric(DynamicModuleHttpFilter& filter, size_t id, const VecHandle& vec,
+                     envoy_dynamic_module_type_module_buffer* label_values,
+                     size_t label_values_length) {
+  DynamicModuleHttpFilterConfig& config = *filter.getFilterConfigSharedPtr();
+  ThreadLocalMetricVecCache* cache = config.metricVecCache();
+  char key_buffer[ThreadLocalMetricVecCache::MaxKeyLength];
+  absl::string_view key;
+  if (cache != nullptr) {
+    key = ThreadLocalMetricVecCache::makeKey(id, label_values, label_values_length, key_buffer);
+    if (key.empty()) {
+      // The tuple is too long to cache, or the metric ID is out of the key's range.
+      cache = nullptr;
+    } else if (MetricType* cached = cache->find<MetricType>(key); cached != nullptr) {
+      return *cached;
+    }
+  }
+  auto tags = buildTagsForModuleMetric(filter.getStatNamePool(), vec.labelNames(), label_values,
+                                       label_values_length);
+  MetricType& metric = vec.resolve(config.metrics().scope(), tags);
+  if (cache != nullptr && cache->insert(key, metric)) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "the labeled metric cache of filter {} on this thread is full at {} "
+                        "entries, so a label value tuple it does not hold is resolved on every "
+                        "record",
+                        config.filterName(), ThreadLocalMetricVecCache::MaxEntries);
+  }
+  return metric;
+}
+
+bool skipEmptyBufferedAppend() {
+  return ENVOY_RUNTIME_FEATURE_ENABLED(
+      "envoy.reloadable_features.dynamic_modules_skip_empty_buffered_append");
 }
 
 // Converts a module owned buffer to a string view, tolerating the null buffer that a module passes
@@ -408,6 +478,69 @@ getMetadataValue(envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_pt
   return &key_metadata->second;
 }
 
+// Resolve a path through any combination of structs and lists.
+const Protobuf::Value*
+getMetadataValueByPath(envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+                       envoy_dynamic_module_type_metadata_source metadata_source,
+                       envoy_dynamic_module_type_module_buffer ns,
+                       const envoy_dynamic_module_type_module_metadata_path_component* path,
+                       size_t path_length) {
+  if (path_length == 0) {
+    return nullptr;
+  }
+  auto& logger = Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules);
+  if (path[0].kind != envoy_dynamic_module_type_metadata_path_component_kind_Key) {
+    ENVOY_LOG_TO_LOGGER(logger, debug, "metadata path must start with a key");
+    return nullptr;
+  }
+  const auto* value = getMetadataValue(filter_envoy_ptr, metadata_source, ns, path[0].key);
+  if (value == nullptr) {
+    return nullptr;
+  }
+  for (size_t i = 1; i < path_length; ++i) {
+    const auto& component = path[i];
+    switch (component.kind) {
+    case envoy_dynamic_module_type_metadata_path_component_kind_Key: {
+      const absl::string_view key(component.key.ptr, component.key.length);
+      if (!value->has_struct_value()) {
+        ENVOY_LOG_TO_LOGGER(logger, debug, "metadata path component {} needs a struct for key '{}'",
+                            i, key);
+        return nullptr;
+      }
+      const auto& fields = value->struct_value().fields();
+      const auto it = fields.find(key);
+      if (it == fields.end()) {
+        ENVOY_LOG_TO_LOGGER(logger, debug, "metadata path component {} key '{}' not found", i, key);
+        return nullptr;
+      }
+      value = &it->second;
+      break;
+    }
+    case envoy_dynamic_module_type_metadata_path_component_kind_Index: {
+      if (!value->has_list_value()) {
+        ENVOY_LOG_TO_LOGGER(logger, debug, "metadata path component {} needs a list for index {}",
+                            i, component.index);
+        return nullptr;
+      }
+      const auto& list = value->list_value();
+      if (component.index >= static_cast<size_t>(list.values_size())) {
+        ENVOY_LOG_TO_LOGGER(logger, debug,
+                            "metadata path component {} index {} out of range for list of size {}",
+                            i, component.index, list.values_size());
+        return nullptr;
+      }
+      value = &list.values(component.index);
+      break;
+    }
+    default:
+      ENVOY_LOG_TO_LOGGER(logger, debug, "metadata path component {} has unknown kind {}", i,
+                          static_cast<int>(component.kind));
+      return nullptr;
+    }
+  }
+  return value;
+}
+
 /**
  * Helper to get the metadata list value from the metadata namespace.
  *
@@ -584,6 +717,7 @@ envoy_dynamic_module_callback_http_filter_config_define_counter(
   }
   *counter_id_ptr = filter_config->metrics().addCounterVec(
       MetricRegistry::CounterVecHandle(main_stat_name, std::move(label_names_vec)));
+  filter_config->createMetricVecCache();
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -611,9 +745,8 @@ envoy_dynamic_module_callback_http_filter_increment_counter(
   if (label_values_length != counter->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), counter->labelNames(),
-                                       label_values, label_values_length);
-  counter->add(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Counter>(*filter, id, *counter, label_values, label_values_length)
+      .add(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -649,6 +782,7 @@ envoy_dynamic_module_callback_http_filter_config_define_gauge(
   }
   *gauge_id_ptr = filter_config->metrics().addGaugeVec(
       MetricRegistry::GaugeVecHandle(main_stat_name, std::move(label_names_vec), import_mode));
+  filter_config->createMetricVecCache();
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -673,9 +807,8 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
   if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), gauge->labelNames(), label_values,
-                                       label_values_length);
-  gauge->increase(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Gauge>(*filter, id, *gauge, label_values, label_values_length)
+      .add(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -700,9 +833,8 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
   if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), gauge->labelNames(), label_values,
-                                       label_values_length);
-  gauge->decrease(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Gauge>(*filter, id, *gauge, label_values, label_values_length)
+      .sub(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -727,9 +859,8 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
   if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), gauge->labelNames(), label_values,
-                                       label_values_length);
-  gauge->set(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Gauge>(*filter, id, *gauge, label_values, label_values_length)
+      .set(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -765,6 +896,7 @@ envoy_dynamic_module_callback_http_filter_config_define_histogram(
   }
   *histogram_id_ptr = filter_config->metrics().addHistogramVec(
       MetricRegistry::HistogramVecHandle(main_stat_name, std::move(label_names_vec), unit));
+  filter_config->createMetricVecCache();
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -790,9 +922,8 @@ envoy_dynamic_module_callback_http_filter_record_histogram_value(
   if (label_values_length != hist->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), hist->labelNames(), label_values,
-                                       label_values_length);
-  hist->recordValue(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Histogram>(*filter, id, *hist, label_values, label_values_length)
+      .recordValue(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -963,6 +1094,23 @@ bool envoy_dynamic_module_callback_http_filter_config_get_generic_secret(
     envoy_dynamic_module_type_envoy_buffer* result) {
   auto filter_config = static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr);
   return secretToModuleBuffer(filter_config->getGenericSecretById(id), result);
+}
+
+bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    uint64_t hooks) {
+  return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)->disableHooks(hooks);
+}
+
+envoy_dynamic_module_type_load_shed_point_envoy_ptr
+envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer name) {
+  auto filter_config = static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr);
+  if (!filter_config->load_shed_point_provider_.has_value()) {
+    return nullptr;
+  }
+  return filter_config->load_shed_point_provider_->getLoadShedPoint(moduleBufferToStringView(name));
 }
 
 bool envoy_dynamic_module_callback_http_get_header(
@@ -1162,6 +1310,16 @@ bool envoy_dynamic_module_callback_http_append_body(
     if (filter->decoder_callbacks_ == nullptr) {
       return false;
     }
+    // Adding data outside a data callback, or past the buffer limit, makes the filter manager send
+    // a local reply.
+    if (filter->streamControlBlocked("append_body")) {
+      return false;
+    }
+    // Adding even an empty buffer creates the buffered body, and the filter manager then gives a
+    // header-only request a body, so there is nothing to do for empty data.
+    if (data_view.empty() && skipEmptyBufferedAppend()) {
+      return true;
+    }
     if (auto buffer = filter->decoder_callbacks_->decodingBuffer(); buffer != nullptr) {
       filter->decoder_callbacks_->modifyDecodingBuffer(
           [data_view](Buffer::Instance& buffer) { buffer.add(data_view); });
@@ -1182,6 +1340,15 @@ bool envoy_dynamic_module_callback_http_append_body(
   case envoy_dynamic_module_type_http_body_type_BufferedResponseBody: {
     if (filter->encoder_callbacks_ == nullptr) {
       return false;
+    }
+    // Adding data outside a data callback, or past the buffer limit, makes the filter manager send
+    // a local reply.
+    if (filter->streamControlBlocked("append_body")) {
+      return false;
+    }
+    // As for the request body, an empty buffer would give a header-only response a body.
+    if (data_view.empty() && skipEmptyBufferedAppend()) {
+      return true;
     }
     if (auto buffer = filter->encoder_callbacks_->encodingBuffer(); buffer != nullptr) {
       filter->encoder_callbacks_->modifyEncodingBuffer(
@@ -1331,16 +1498,13 @@ void envoy_dynamic_module_callback_http_set_dynamic_metadata_string_batch(
     // TODO(wbpcode): this should never happen and we should simplify this.
     return;
   }
-  // Build the whole namespace fragment first, then merge once instead of once per entry.
-  Protobuf::Struct metadata_value;
-  auto* fields = metadata_value.mutable_fields();
+  auto* fields = metadata_namespace->mutable_fields();
   for (size_t i = 0; i < entries_size; i++) {
     const auto& entry = entries[i];
     absl::string_view key_view(entry.key_ptr, entry.key_length);
     absl::string_view value_view(entry.value_ptr, entry.value_length);
     (*fields)[key_view].set_string_value(value_view);
   }
-  metadata_namespace->MergeFrom(metadata_value);
 }
 
 void envoy_dynamic_module_callback_http_set_dynamic_metadata_struct(
@@ -1426,16 +1590,13 @@ void envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
     bool value) {
-  auto metadata_namespace = getDynamicMetadataNamespace(filter_envoy_ptr, ns);
-  if (!metadata_namespace) {
+  auto* metadata_value = getMutableDynamicMetadataValue(filter_envoy_ptr, ns, key);
+  if (!metadata_value) {
     // If stream info is not available, we cannot guarantee that the namespace is created.
     // TODO(wbpcode): this should never happen and we should simplify this.
     return;
   }
-  absl::string_view key_view{key.ptr, key.length};
-  Protobuf::Struct metadata_value;
-  (*metadata_value.mutable_fields())[key_view].set_bool_value(value);
-  metadata_namespace->MergeFrom(metadata_value);
+  metadata_value->set_bool_value(value);
 }
 
 bool envoy_dynamic_module_callback_http_get_metadata_bool(
@@ -1639,6 +1800,67 @@ bool envoy_dynamic_module_callback_http_get_metadata_list_bool(
   return true;
 }
 
+bool envoy_dynamic_module_callback_http_get_metadata_nested_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_metadata_source metadata_source,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_metadata_path_component* path, size_t path_length,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  const auto* value =
+      getMetadataValueByPath(filter_envoy_ptr, metadata_source, ns, path, path_length);
+  if (value == nullptr || !value->has_string_value()) {
+    return false;
+  }
+  const auto& str = value->string_value();
+  *result = {str.data(), str.size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_metadata_nested_number(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_metadata_source metadata_source,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_metadata_path_component* path, size_t path_length,
+    double* result) {
+  const auto* value =
+      getMetadataValueByPath(filter_envoy_ptr, metadata_source, ns, path, path_length);
+  if (value == nullptr || !value->has_number_value()) {
+    return false;
+  }
+  *result = value->number_value();
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_metadata_source metadata_source,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_metadata_path_component* path, size_t path_length,
+    bool* result) {
+  const auto* value =
+      getMetadataValueByPath(filter_envoy_ptr, metadata_source, ns, path, path_length);
+  if (value == nullptr || !value->has_bool_value()) {
+    return false;
+  }
+  *result = value->bool_value();
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_metadata_source metadata_source,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_metadata_path_component* path, size_t path_length,
+    size_t* result) {
+  const auto* value =
+      getMetadataValueByPath(filter_envoy_ptr, metadata_source, ns, path, path_length);
+  if (value == nullptr || !value->has_list_value()) {
+    return false;
+  }
+  *result = value->list_value().values_size();
+  return true;
+}
+
 bool envoy_dynamic_module_callback_http_set_filter_state_bytes(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value) {
@@ -1744,6 +1966,43 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
   return true;
 }
 
+bool envoy_dynamic_module_callback_http_get_filter_state_field_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  *result = {nullptr, 0};
+  const auto* stream_info = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr)->streamInfo();
+  if (stream_info == nullptr) {
+    return false;
+  }
+  const auto value = ContextAccessor::getFilterStateField(
+      *stream_info, envoy_dynamic_module_type_filter_state_source_Stream, key, field);
+  const auto* string_value = absl::get_if<absl::string_view>(&value);
+  if (string_value == nullptr) {
+    return false;
+  }
+  *result = {string_value->data(), string_value->size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_filter_state_field_int(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result) {
+  const auto* stream_info = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr)->streamInfo();
+  if (stream_info == nullptr) {
+    return false;
+  }
+  const auto value = ContextAccessor::getFilterStateField(
+      *stream_info, envoy_dynamic_module_type_filter_state_source_Stream, key, field);
+  const auto* int_value = absl::get_if<int64_t>(&value);
+  if (int_value == nullptr) {
+    return false;
+  }
+  *result = *int_value;
+  return true;
+}
+
 bool envoy_dynamic_module_callback_http_has_filter_state(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key) {
@@ -1785,15 +2044,16 @@ bool envoy_dynamic_module_callback_http_set_filter_state_object(
     return false;
   }
   absl::string_view key_view(key.ptr, key.length);
+  const auto filter_state_life_span = toFilterStateLifeSpan(life_span);
+  if (!ContextAccessor::canSetFilterState(filter_state, key_view, filter_state_life_span)) {
+    free_object();
+    return false;
+  }
   filter_state->setData(key_view,
                         std::make_shared<DynamicModuleFilterStateObject>(
                             filter->getFilterConfigSharedPtr(), module_object, destructor),
-                        toFilterStateLifeSpan(life_span));
-  // setData is a no-op when the key already exists at a conflicting life_span. The wrapper is then
-  // destroyed and the destructor has already freed the object. Confirm our object was stored by
-  // pointer identity (an address compare, never a dereference) and report a failed store otherwise.
-  auto* stored = filter_state->getDataMutable<DynamicModuleFilterStateObject>(key_view);
-  return stored != nullptr && stored->object() == module_object;
+                        filter_state_life_span);
+  return true;
 }
 
 envoy_dynamic_module_type_filter_state_object_module_ptr
@@ -2469,7 +2729,7 @@ envoy_dynamic_module_type_http_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_http_filter_scheduler_new(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr) {
   auto filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  return new DynamicModuleHttpFilterScheduler(filter->weak_from_this());
+  return new DynamicModuleHttpFilterScheduler(filter->ensureSchedulerTarget());
 }
 
 void envoy_dynamic_module_callback_http_filter_scheduler_delete(
@@ -2489,7 +2749,7 @@ envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr
 envoy_dynamic_module_callback_http_filter_config_scheduler_new(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr) {
   auto filter_config = static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr);
-  return new DynamicModuleHttpFilterConfigScheduler(filter_config->weak_from_this());
+  return new DynamicModuleHttpFilterConfigScheduler(filter_config->scheduler_target_);
 }
 
 void envoy_dynamic_module_callback_http_filter_config_scheduler_delete(
@@ -2775,6 +3035,14 @@ bool envoy_dynamic_module_callback_http_span_get_span_id(
   return true;
 }
 
+bool envoy_dynamic_module_callback_http_span_is_sampled(
+    envoy_dynamic_module_type_span_envoy_ptr span_ptr) {
+  if (span_ptr == nullptr) {
+    return false;
+  }
+  return static_cast<Tracing::Span*>(span_ptr)->exportedSpan();
+}
+
 envoy_dynamic_module_type_child_span_module_ptr envoy_dynamic_module_callback_http_span_spawn_child(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_span_envoy_ptr span_ptr,
@@ -3015,7 +3283,7 @@ void envoy_dynamic_module_callback_http_filter_reset_stream(
     envoy_dynamic_module_type_http_filter_stream_reset_reason reason,
     envoy_dynamic_module_type_module_buffer details) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  if (filter->decoder_callbacks_ == nullptr || filter->streamControlBlocked("reset_stream")) {
     return;
   }
   Http::StreamResetReason envoy_reason;
@@ -3040,7 +3308,10 @@ void envoy_dynamic_module_callback_http_filter_reset_stream(
 void envoy_dynamic_module_callback_http_filter_send_go_away_and_close(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, bool graceful) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  // A graceful go away only starts a drain. An immediate one closes the connection, which resets
+  // every stream on it, the one whose hook is running included.
+  if (filter->decoder_callbacks_ == nullptr ||
+      (!graceful && filter->streamControlBlocked("send_go_away"))) {
     return;
   }
   filter->decoder_callbacks_->sendGoAwayAndClose(graceful);
@@ -3050,7 +3321,7 @@ bool envoy_dynamic_module_callback_http_filter_recreate_stream(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_http_header* headers, size_t headers_size) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  if (filter->decoder_callbacks_ == nullptr || filter->streamControlBlocked("recreate_stream")) {
     return false;
   }
 
@@ -3095,7 +3366,3 @@ void envoy_dynamic_module_callback_http_drain_connection_upon_completion(
 }
 
 } // extern "C"
-} // namespace HttpFilters
-} // namespace DynamicModules
-} // namespace Extensions
-} // namespace Envoy

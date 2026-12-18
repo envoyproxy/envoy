@@ -74,21 +74,19 @@ Example
 A sample filter configuration to route traffic to endpoints based on the presence or
 absence of a version payload could be:
 
-.. literalinclude:: _include/payload-to-metadata-filter.yaml
-    :language: yaml
-    :lines: 20-38
-    :lineno-start: 20
-    :linenos:
-    :caption: :download:`payload-to-metadata-filter.yaml <_include/payload-to-metadata-filter.yaml>`
+.. yamlinclude:: _include/payload-to-metadata-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.thrift_proxy]
+       typed_config.thrift_filters
 
 A corresponding upstream cluster configuration could be:
 
-.. literalinclude:: _include/header-to-metadata-filter.yaml
-    :language: yaml
-    :lines: 39-49
-    :lineno-start: 37
-    :linenos:
-    :caption: :download:`header-to-metadata-filter.yaml <_include/header-to-metadata-filter.yaml>`
+.. yamlinclude:: _include/header-to-metadata-filter.yaml
+    :path:
+       static_resources.clusters[name=versioned-cluster]
+       lb_subset_config
 
 The request thrift structure could be:
 

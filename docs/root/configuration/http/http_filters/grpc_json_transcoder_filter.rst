@@ -102,7 +102,10 @@ Here's a sample Envoy configuration that proxies to a gRPC server running on loc
 gRPC requests and uses the gRPC-JSON transcoder filter to provide the RESTful JSON mapping. I.e., you can make either
 gRPC or RESTful JSON requests to localhost:51051.
 
-.. literalinclude:: _include/grpc-transcoder-filter.yaml
-    :language: yaml
-    :linenos:
-    :caption: :download:`grpc-transcoder-filter.yaml <_include/grpc-transcoder-filter.yaml>`
+.. yamlinclude:: _include/grpc-transcoder-filter.yaml
+    :path: static_resources
+    :emphasize:
+       listeners[name=listener1]
+          filter_chains[0]
+          filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.http_filters[name=envoy.filters.http.grpc_json_transcoder]

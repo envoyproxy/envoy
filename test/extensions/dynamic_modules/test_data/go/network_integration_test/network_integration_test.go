@@ -8,11 +8,13 @@ import (
 
 func init() {
 	sdk.RegisterNetworkFilterConfigFactories(map[string]shared.NetworkFilterConfigFactory{
-		"flow_control":     &flowControlConfigFactory{},
-		"connection_state": &connectionStateConfigFactory{},
-		"half_close":       &halfCloseConfigFactory{},
-		"buffer_limits":    &bufferLimitsConfigFactory{},
-		"dynamic_metadata": &dynamicMetadataConfigFactory{},
+		"flow_control":         &flowControlConfigFactory{},
+		"connection_state":     &connectionStateConfigFactory{},
+		"half_close":           &halfCloseConfigFactory{},
+		"buffer_limits":        &bufferLimitsConfigFactory{},
+		"dynamic_metadata":     &dynamicMetadataConfigFactory{},
+		"load_shed_point":      &loadShedPointConfigFactory{},
+		"write_buffer_drained": &writeBufferDrainedConfigFactory{},
 	})
 }
 
@@ -219,4 +221,79 @@ func (f *dynamicMetadataFilter) OnNewConnection() shared.NetworkFilterStatus {
 		panic("expected the invalid buffers to be rejected")
 	}
 	return shared.NetworkFilterStatusContinue
+}
+
+// loadShedPointConfigFactory creates filters that close a new connection when the load shed point
+// named in the filter config sheds it.
+type loadShedPointConfigFactory struct {
+	shared.EmptyNetworkFilterConfigFactory
+}
+
+func (f *loadShedPointConfigFactory) Create(handle shared.NetworkFilterConfigHandle, config []byte) (shared.NetworkFilterFactory, error) {
+	return &loadShedPointFactory{loadShedPoint: handle.GetLoadShedPoint(string(config))}, nil
+}
+
+type loadShedPointFactory struct {
+	shared.EmptyNetworkFilterFactory
+	loadShedPoint shared.LoadShedPoint
+}
+
+func (f *loadShedPointFactory) Create(handle shared.NetworkFilterHandle) shared.NetworkFilter {
+	return &loadShedPointFilter{
+		handle:   handle,
+		shedLoad: f.loadShedPoint != nil && f.loadShedPoint.ShouldShedLoad(),
+	}
+}
+
+type loadShedPointFilter struct {
+	handle   shared.NetworkFilterHandle
+	shedLoad bool
+	shared.EmptyNetworkFilter
+}
+
+func (f *loadShedPointFilter) OnNewConnection() shared.NetworkFilterStatus {
+	if !f.shedLoad {
+		return shared.NetworkFilterStatusContinue
+	}
+	f.handle.Close(shared.NetworkConnectionCloseTypeNoFlush)
+	return shared.NetworkFilterStatusStop
+}
+
+// writeBufferDrainedConfigFactory creates filters that enable the write buffer drained event on
+// new connection and count each event that finds the connection's write buffer empty.
+type writeBufferDrainedConfigFactory struct {
+	shared.EmptyNetworkFilterConfigFactory
+}
+
+func (f *writeBufferDrainedConfigFactory) Create(handle shared.NetworkFilterConfigHandle, _ []byte) (shared.NetworkFilterFactory, error) {
+	drainedTotal, _ := handle.DefineCounter("write_buffer_drained_total")
+	return &writeBufferDrainedFactory{drainedTotal: drainedTotal}, nil
+}
+
+type writeBufferDrainedFactory struct {
+	shared.EmptyNetworkFilterFactory
+	drainedTotal shared.MetricID
+}
+
+func (f *writeBufferDrainedFactory) Create(handle shared.NetworkFilterHandle) shared.NetworkFilter {
+	return &writeBufferDrainedFilter{handle: handle, drainedTotal: f.drainedTotal}
+}
+
+type writeBufferDrainedFilter struct {
+	handle       shared.NetworkFilterHandle
+	drainedTotal shared.MetricID
+	shared.EmptyNetworkFilter
+}
+
+func (f *writeBufferDrainedFilter) OnNewConnection() shared.NetworkFilterStatus {
+	if !f.handle.EnableWriteBufferDrainedEvents() {
+		panic("expected write buffer drained events to be enabled")
+	}
+	return shared.NetworkFilterStatusContinue
+}
+
+func (f *writeBufferDrainedFilter) OnWriteBufferDrained() {
+	if length, ok := f.handle.GetConnectionWriteBufferLength(); ok && length == 0 {
+		f.handle.IncrementCounterValue(f.drainedTotal, 1)
+	}
 }

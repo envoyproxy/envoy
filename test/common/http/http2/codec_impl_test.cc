@@ -14,6 +14,7 @@
 #include "source/common/http/exception.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/http2/codec_impl.h"
+#include "source/common/network/address_impl.h"
 #include "source/extensions/http/header_validators/envoy_default/http2_header_validator.h"
 
 #include "test/common/http/common.h"
@@ -1097,6 +1098,86 @@ TEST_P(Http2CodecImplTest, ResetBeforeHeadersSent) {
   EXPECT_EQ(0, TestUtility::findGauge(client_stats_store_, "http2.streams_active")->value());
 }
 
+// A connection-level reset on an internal listener connection passes the connection's transport
+// failure reason to client stream reset callbacks.
+TEST_P(Http2CodecImplTest, InternalListenerConnectionResetReportsFailureReason) {
+  initialize();
+  client_connection_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::EnvoyInternalInstance>("internal_listener"));
+  ON_CALL(client_connection_, transportFailureReason()).WillByDefault(Return("connection failure"));
+
+  for (const auto reason :
+       {StreamResetReason::ConnectionTermination, StreamResetReason::LocalConnectionFailure,
+        StreamResetReason::RemoteConnectionFailure}) {
+    MockResponseDecoder response_decoder;
+    Http::RequestEncoder& request_encoder = client_->newStream(response_decoder);
+    MockStreamCallbacks callbacks;
+    request_encoder.getStream().addCallbacks(callbacks);
+    EXPECT_CALL(callbacks, onResetStream(reason, "connection failure"));
+    request_encoder.getStream().resetStream(reason);
+  }
+}
+
+TEST_P(Http2CodecImplTest, InternalListenerStreamResetIgnoresFailureReason) {
+  initialize();
+  client_connection_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::EnvoyInternalInstance>("internal_listener"));
+  ON_CALL(client_connection_, transportFailureReason()).WillByDefault(Return("connection failure"));
+
+  MockStreamCallbacks callbacks;
+  request_encoder_->getStream().addCallbacks(callbacks);
+  EXPECT_CALL(callbacks, onResetStream(StreamResetReason::LocalReset, ""));
+  request_encoder_->getStream().resetStream(StreamResetReason::LocalReset);
+}
+
+TEST_P(Http2CodecImplTest, NonInternalConnectionResetIgnoresFailureReason) {
+  initialize();
+  client_connection_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 80));
+  ON_CALL(client_connection_, transportFailureReason()).WillByDefault(Return("connection failure"));
+
+  MockStreamCallbacks callbacks;
+  request_encoder_->getStream().addCallbacks(callbacks);
+  EXPECT_CALL(callbacks, onResetStream(StreamResetReason::ConnectionTermination, ""));
+  request_encoder_->getStream().resetStream(StreamResetReason::ConnectionTermination);
+}
+
+TEST_P(Http2CodecImplTest, InternalListenerConnectionResetRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.internal_listener_propagate_close_details", "false"}});
+  initialize();
+  client_connection_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::EnvoyInternalInstance>("internal_listener"));
+  ON_CALL(client_connection_, transportFailureReason()).WillByDefault(Return("connection failure"));
+
+  MockStreamCallbacks callbacks;
+  request_encoder_->getStream().addCallbacks(callbacks);
+  EXPECT_CALL(callbacks, onResetStream(StreamResetReason::ConnectionTermination, ""));
+  request_encoder_->getStream().resetStream(StreamResetReason::ConnectionTermination);
+}
+
+// Server-side streams do not propagate transportFailureReason on reset, even over an internal
+// listener connection.
+TEST_P(Http2CodecImplTest, InternalListenerServerStreamResetIgnoresFailureReason) {
+  initialize();
+  server_connection_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::EnvoyInternalInstance>("internal_listener"));
+  ON_CALL(server_connection_, transportFailureReason()).WillByDefault(Return("connection failure"));
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveToCompletion();
+
+  EXPECT_CALL(server_stream_callbacks_,
+              onResetStream(StreamResetReason::ConnectionTermination, ""));
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset());
+  response_encoder_->getStream().resetStream(StreamResetReason::ConnectionTermination);
+  driveToCompletion();
+}
+
 TEST_P(Http2CodecImplTest, InvalidHeadersFrameMissing) {
   initialize();
 #ifdef ENVOY_ENABLE_UHV
@@ -1686,7 +1767,7 @@ TEST_P(Http2CodecImplTest, DumpsStreamlessConnectionWithoutAllocatingMemory) {
   Memory::TestUtil::MemoryTest memory_test;
   server_->dumpState(ostream, 1);
 
-  EXPECT_EQ(memory_test.consumedBytes(), 0);
+  EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
   // Check the entire dump to ensure correct formating.
   // This test might be a little brittle because of this, and hence in the other
   // dump tests we focus on the particular substring of interest.
@@ -1740,7 +1821,7 @@ TEST_P(Http2CodecImplTest, ShouldDumpActiveStreamsWithoutAllocatingMemory) {
     // Check no memory allocated.
     Memory::TestUtil::MemoryTest memory_test;
     server_->dumpState(ostream, 1);
-    EXPECT_EQ(memory_test.consumedBytes(), 0);
+    EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
     // Check contents for active stream, local_end_stream_, trailers to encode and header map.
     EXPECT_THAT(
         ostream.contents(),
@@ -1766,7 +1847,7 @@ TEST_P(Http2CodecImplTest, ShouldDumpActiveStreamsWithoutAllocatingMemory) {
     // Check no memory allocated.
     Memory::TestUtil::MemoryTest memory_test;
     client_->dumpState(ostream, 1);
-    EXPECT_EQ(memory_test.consumedBytes(), 0);
+    EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
 
     // Check contents for active stream, local_end_stream_, trailers to encode and header map.
     EXPECT_THAT(
@@ -1806,7 +1887,7 @@ TEST_P(Http2CodecImplTest, ShouldDumpCurrentSliceWithoutAllocatingMemory) {
     // allocated.
     Memory::TestUtil::MemoryTest memory_test;
     server_->dumpState(ostream, 1);
-    EXPECT_EQ(memory_test.consumedBytes(), 0);
+    EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
   });
   Buffer::OwnedImpl hello("hello envoy");
   request_encoder_->encodeData(hello, false);
@@ -1851,7 +1932,7 @@ TEST_P(Http2CodecImplTest, ClientConnectionShouldDumpCorrespondingRequestWithout
     // No Memory should be allocated.
     Memory::TestUtil::MemoryTest memory_test;
     client_->dumpState(ostream, 1);
-    EXPECT_EQ(memory_test.consumedBytes(), 0);
+    EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
   });
 
   TestResponseHeaderMapImpl response_headers{{":status", "200"}};
@@ -2397,6 +2478,57 @@ TEST_P(Http2CodecImplFlowControlTest, PendingRecvBufferBoundedWhenDeferProcessin
     EXPECT_EQ(getStreamReceiveWindowSize(server_, 1), 0);
     server_->getStream(1)->readDisable(true);
   }
+}
+
+// Verify that DATA the client receives on a stream it already reset is returned to the
+// connection flow-control window. If it is not, the window drains and every later stream on the
+// connection stalls after its response headers.
+// See https://github.com/envoyproxy/envoy/issues/36188 and
+// https://github.com/envoyproxy/envoy/issues/40085.
+TEST_P(Http2CodecImplFlowControlTest, DataAfterClientResetReturnsConnectionWindow) {
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true)).Times(AnyNumber());
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false)).Times(AnyNumber());
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).Times(AnyNumber());
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(AnyNumber());
+
+  // Send twice the connection window on streams that the client resets while the server's
+  // response body is in flight.
+  const uint32_t initial_connection_window = getSendWindowSize(server_);
+  ASSERT_EQ(65535, initial_connection_window);
+  const uint32_t body_size = 16 * 1024;
+  for (uint32_t sent = 0; sent < 2 * initial_connection_window; sent += body_size) {
+    EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+    driveToCompletion();
+    response_encoder_->encodeHeaders(response_headers, false);
+    driveToCompletion();
+
+    // The client's RST_STREAM is still in flight when the server sends the body.
+    request_encoder_->getStream().resetStream(StreamResetReason::LocalReset);
+    Buffer::OwnedImpl body(std::string(body_size, 'a'));
+    response_encoder_->encodeData(body, false);
+    driveToCompletion();
+
+    request_encoder_ = &client_->newStream(response_decoder_);
+  }
+  EXPECT_GT(getSendWindowSize(server_), 0);
+
+  // A new stream on the same connection still gets its body and trailers.
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  driveToCompletion();
+  response_encoder_->encodeHeaders(response_headers, false);
+  Buffer::OwnedImpl body("hello");
+  response_encoder_->encodeData(body, false);
+  response_encoder_->encodeTrailers(TestResponseTrailerMapImpl{{"grpc-status", "0"}});
+  EXPECT_CALL(response_decoder_, decodeData(_, false));
+  EXPECT_CALL(response_decoder_, decodeTrailers_(_));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+  EXPECT_OK(server_wrapper_->status_);
 }
 
 // Verify that we create and disable the stream flush timer when trailers follow a stream that
@@ -5332,6 +5464,130 @@ TEST_P(Http2CodecImplTest, BadResponseHeader) {
   EXPECT_EQ(1, client_stats_store_.counter("http2.rx_messaging_error").value());
 #endif
   EXPECT_OK(server_wrapper_->status_);
+}
+
+// A request with a pseudo-header after a regular header is malformed (RFC 9113 section 8.3).
+TEST_P(Http2CodecImplTest, PseudoHeaderAfterRegularHeaderInRequest) {
+  initialize();
+  driveToCompletion();
+
+  const Http2Frame request = Http2Frame::makeHeadersFrameWithHeaders(
+      Http2Frame::makeClientStreamId(0), {{":method", "GET"},
+                                          {":scheme", "http"},
+                                          {":authority", "example.com"},
+                                          {"x-a", "b"},
+                                          {":path", "/"}});
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  Buffer::OwnedImpl data;
+  data.add(request.data(), request.size());
+  // dispatch() is private in ServerConnectionImpl but public in base ConnectionImpl
+  const Status status = static_cast<ConnectionImpl*>(server_.get())->dispatch(data);
+  EXPECT_THAT(status, Not(IsOk()));
+  EXPECT_TRUE(isCodecProtocolError(status));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.rx_messaging_error").value());
+}
+
+// With stream_error_on_invalid_http_message, only the malformed request's stream is reset.
+TEST_P(Http2CodecImplTest, PseudoHeaderAfterRegularHeaderInRequestStreamError) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  initialize();
+  driveToCompletion();
+
+  const Http2Frame request = Http2Frame::makeHeadersFrameWithHeaders(
+      Http2Frame::makeClientStreamId(0), {{":method", "GET"},
+                                          {":scheme", "http"},
+                                          {"x-a", "b"},
+                                          {":authority", "example.com"},
+                                          {":path", "/"}});
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _));
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset());
+  Buffer::OwnedImpl data;
+  data.add(request.data(), request.size());
+  // dispatch() is private in ServerConnectionImpl but public in base ConnectionImpl
+  EXPECT_OK(static_cast<ConnectionImpl*>(server_.get())->dispatch(data));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.rx_messaging_error").value());
+}
+
+// A response with a pseudo-header after a regular header is malformed (RFC 9113 section 8.3).
+TEST_P(Http2CodecImplTest, PseudoHeaderAfterRegularHeaderInResponse) {
+  expect_buffered_data_on_teardown_ = true;
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  driveToCompletion();
+
+  const Http2Frame response = Http2Frame::makeHeadersFrameWithHeaders(
+      Http2Frame::makeClientStreamId(0), {{"x-r", "1"}, {":status", "200"}});
+
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, _)).Times(0);
+  client_wrapper_->buffer_.add(response.data(), response.size());
+  driveToCompletion();
+  EXPECT_THAT(client_wrapper_->status_, Not(IsOk()));
+  EXPECT_TRUE(isCodecProtocolError(client_wrapper_->status_));
+  EXPECT_EQ(1, client_stats_store_.counter("http2.rx_messaging_error").value());
+}
+
+// The ordering check applies to each header block separately: the final response headers start
+// with :status even though the 1xx headers ended with a regular header.
+TEST_P(Http2CodecImplTest, PseudoHeaderOrderCheckedPerHeaderBlock) {
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  driveToCompletion();
+
+  TestResponseHeaderMapImpl continue_headers{{":status", "100"}, {"x-c", "1"}};
+  EXPECT_CALL(response_decoder_, decode1xxHeaders_(_));
+  response_encoder_->encode1xxHeaders(continue_headers);
+  driveToCompletion();
+
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}, {"x-r", "1"}};
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  response_encoder_->encodeHeaders(response_headers, false);
+  driveToCompletion();
+
+  TestResponseTrailerMapImpl response_trailers{{"x-t", "1"}};
+  EXPECT_CALL(response_decoder_, decodeTrailers_(_));
+  response_encoder_->encodeTrailers(response_trailers);
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+  EXPECT_EQ(0, client_stats_store_.counter("http2.rx_messaging_error").value());
+}
+
+// With the runtime guard disabled, oghttp2 accepts the out-of-order request as before. nghttp2
+// always rejects it.
+TEST_P(Http2CodecImplTest, PseudoHeaderAfterRegularHeaderAllowedWithRuntimeGuardDisabled) {
+  if (http2_implementation_ != Http2Impl::Oghttp2) {
+    GTEST_SKIP();
+  }
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header", "false"}});
+  initialize();
+  driveToCompletion();
+
+  const Http2Frame request = Http2Frame::makeHeadersFrameWithHeaders(
+      Http2Frame::makeClientStreamId(0), {{":method", "GET"},
+                                          {":scheme", "http"},
+                                          {":authority", "example.com"},
+                                          {"x-a", "b"},
+                                          {":path", "/"}});
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  Buffer::OwnedImpl data;
+  data.add(request.data(), request.size());
+  // dispatch() is private in ServerConnectionImpl but public in base ConnectionImpl
+  EXPECT_OK(static_cast<ConnectionImpl*>(server_.get())->dispatch(data));
+  EXPECT_EQ(0, server_stats_store_.counter("http2.rx_messaging_error").value());
 }
 
 // Test client for H/2 METADATA frame edge cases.
