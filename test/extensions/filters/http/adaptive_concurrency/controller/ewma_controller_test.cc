@@ -64,6 +64,19 @@ protected:
   void tick(std::chrono::milliseconds interval = 1s) {
     time_.advanceTimeAndRun(interval, *dispatcher_, Event::Dispatcher::RunType::Block);
   }
+
+  void completeWave(uint32_t count, std::chrono::seconds latency) {
+    const auto sent = time_.monotonicTime();
+    admit(count);
+    // Run each one-second window, including those with no completions.
+    for (auto elapsed = 0s; elapsed < latency; elapsed += 1s) {
+      tick();
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      controller_->recordLatencySample(sent);
+    }
+  }
+
   uint64_t gauge(const std::string& name) {
     return stats_.gauge("test." + name, Stats::Gauge::ImportMode::NeverImport).value();
   }
@@ -276,6 +289,50 @@ TEST_F(EwmaControllerTest, SlowHealthyBackendLeavesDefaultLimit) {
     EXPECT_EQ(0, rejected);
     controller_.reset();
   }
+}
+
+TEST_F(EwmaControllerTest, LongRequestsGrowLimitAboveMinimum) {
+  start("initial_concurrency: 4");
+  // Each batch needs three waves of four. The first and third are exactly 30s apart.
+  for (int wave = 0; wave < 15; ++wave) {
+    completeWave(4, 15s);
+  }
+  tick();
+  EXPECT_GE(controller_->concurrencyLimit(), 5);
+}
+
+TEST_F(EwmaControllerTest, LongRequestsGrowFromDefaultLimit) {
+  for (const auto latency : {10s, 15s, 30s}) {
+    SCOPED_TRACE(latency.count());
+    start("{}");
+    // At three requests per wave, six limit updates require 24 waves.
+    for (int wave = 0; wave < 24; ++wave) {
+      completeWave(3, latency);
+    }
+    tick();
+    ASSERT_GE(controller_->concurrencyLimit(), 4);
+    for (int wave = 0; wave < 15; ++wave) {
+      completeWave(4, latency);
+    }
+    tick();
+    EXPECT_GE(controller_->concurrencyLimit(), 5);
+    controller_.reset();
+  }
+}
+
+TEST_F(EwmaControllerTest, ExpiresOldBatchWhenDemandDrops) {
+  start("initial_concurrency: 10");
+  record(5ms, 9);
+  tick();
+  const auto sent = time_.monotonicTime();
+  admit(5);
+  tick(30s);
+  cancel(4);
+  tick(); // Close the last window that reached half the limit.
+  // Only one request remains. Discard the old batch before adding its completion.
+  controller_->recordLatencySample(sent);
+  tick();
+  EXPECT_EQ(0, gauge("baseline_rtt_msecs"));
 }
 
 TEST_F(EwmaControllerTest, SparseBatchUsesPooledPercentileOnce) {

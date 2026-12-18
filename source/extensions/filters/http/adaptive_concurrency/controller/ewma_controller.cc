@@ -116,14 +116,16 @@ void EwmaController::updateWindow() {
 
   auto baseline_elapsed = elapsed;
   double sample;
-  uint32_t peak;
+  bool has_demand;
   {
     absl::MutexLock lock(mutex_);
     // Close the histogram and the load observation together, even when no requests completed.
-    peak = takeInflightPeak();
+    has_demand = takeInflightPeak() >= estimated_limit_ / 2.0;
     const auto sample_count = hist_sample_count(samples_.get());
     const bool enough_window_samples = sample_count >= MinRttSamples;
-    if (enough_window_samples || now - pending_since_ >= PendingBatchLifetime) {
+    // Long requests can occupy every slot for several windows without completing. Keep
+    // collecting samples under load, even when the limit has grown past its minimum.
+    if (enough_window_samples || (!has_demand && now - pending_since_ >= PendingBatchLifetime)) {
       hist_clear(pending_samples_.get());
       pending_elapsed_ = {};
     }
@@ -158,9 +160,8 @@ void EwmaController::updateWindow() {
   const double gradient = std::clamp((baseline_us_ + buffer) / sample, 0.5, 1.0);
   stats_.gradient_.set(gradient * 1000);
 
-  // A low limit can prevent a slow upstream from completing MinRttSamples in one window.
-  // Use the same RTT batch as the baseline, but require demand in the current window.
-  if (peak < estimated_limit_ / 2.0) {
+  // Only demand in the current window can trigger a limit update.
+  if (!has_demand) {
     return;
   }
   // Keep the queue allowance below the 50% reduction available at the minimum gradient,

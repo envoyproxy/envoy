@@ -123,8 +123,10 @@ healthy traffic during a probe or replacing the baseline with the result of a si
 The controller uses the same RTT percentile (p50 by default) for the baseline and the concurrency
 limit. If fewer than ten requests complete in a window, the controller pools samples across
 windows until it has at least ten completions. This lets the limit grow even when a slow upstream
-cannot complete ten requests per window at the initial limit. The controller discards a partial
-batch 30s after its first window closes or when a window supplies enough samples on its own.
+cannot complete ten requests per window. Once a partial batch is 30s old, the controller discards
+it in the first window whose peak in-flight count falls below half the estimated limit. This
+keeps samples while long requests occupy the available slots, even above the minimum limit.
+A window with ten or more completions always replaces a partial batch.
 
 The baseline starts as the mean of the first ``warmup_windows`` qualifying percentiles (default
 10). Subsequent observations move it towards the sample with weight :math:`1 - 2^{-\Delta t / H}`,
