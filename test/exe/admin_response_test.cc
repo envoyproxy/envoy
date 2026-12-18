@@ -1,4 +1,5 @@
 #include "test/exe/main_common_test_base.h"
+#include "test/test_common/thread_factory_for_test.h"
 
 #include "gtest/gtest.h"
 
@@ -14,9 +15,11 @@ protected:
     static constexpr uint64_t BytesPerChunk = 10000;
 
     StreamingAdminRequest(std::function<void()>& get_headers_hook,
-                          std::function<void()>& next_chunk_hook)
+                          std::function<void()>& next_chunk_hook,
+                          std::function<void()>& destroy_hook)
         : chunk_(BytesPerChunk, 'a'), get_headers_hook_(get_headers_hook),
-          next_chunk_hook_(next_chunk_hook) {}
+          next_chunk_hook_(next_chunk_hook), destroy_hook_(destroy_hook) {}
+    ~StreamingAdminRequest() override { destroy_hook_(); }
     Http::Code start(Http::ResponseHeaderMap&) override {
       get_headers_hook_();
       return Http::Code::OK;
@@ -32,6 +35,7 @@ protected:
     uint64_t chunks_remaining_{NumChunks};
     std::function<void()>& get_headers_hook_;
     std::function<void()>& next_chunk_hook_;
+    std::function<void()>& destroy_hook_;
   };
 
   AdminStreamingTest() : AdminRequestTestBase(Network::Address::IpVersion::v4) {
@@ -41,7 +45,8 @@ protected:
     admin.addStreamingHandler(
         std::string(StreamingEndpoint), "streaming api",
         [this](Server::AdminStream&) -> Server::Admin::RequestPtr {
-          return std::make_unique<StreamingAdminRequest>(get_headers_hook_, next_chunk_hook_);
+          return std::make_unique<StreamingAdminRequest>(get_headers_hook_, next_chunk_hook_,
+                                                         destroy_hook_);
         },
         true, false);
   }
@@ -139,12 +144,64 @@ protected:
     quit_response->getHeaders([](Http::Code, Http::ResponseHeaderMap&) {});
   }
 
+  /**
+   * Records the thread on which the streaming request is destroyed in
+   * request_destroyed_thread_id_, and then notifies request_destroyed_.
+   */
+  void recordRequestDestruction() {
+    destroy_hook_ = [this]() {
+      request_destroyed_thread_id_ = Thread::threadFactoryForTest().currentThreadId();
+      request_destroyed_.Notify();
+    };
+  }
+
+  /**
+   * Runs a callback on the main thread and waits for it. Callbacks posted
+   * earlier, such as the one posted by getHeaders(), have then run and been
+   * destroyed, releasing their response references.
+   *
+   * @return the id of the main thread.
+   */
+  Thread::ThreadId syncWithMainThread() {
+    Thread::ThreadId main_thread_id;
+    absl::Notification done;
+    main_common_->dispatcherForTest().post([&main_thread_id, &done]() {
+      main_thread_id = Thread::threadFactoryForTest().currentThreadId();
+      done.Notify();
+    });
+    done.WaitForNotification();
+    return main_thread_id;
+  }
+
+  /**
+   * Releases a response reference on a new thread, which is neither the main
+   * thread nor the test thread, and waits for that thread to finish.
+   *
+   * @param response the response reference to release.
+   * @return the id of the releasing thread.
+   */
+  Thread::ThreadId releaseOnNewThread(AdminResponseSharedPtr response) {
+    Thread::ThreadId release_thread_id;
+    Thread::ThreadPtr thread =
+        Thread::threadFactoryForTest().createThread([&response, &release_thread_id]() {
+          release_thread_id = Thread::threadFactoryForTest().currentThreadId();
+          response.reset();
+        });
+    thread->join();
+    return release_thread_id;
+  }
+
   // This variable provides a hook to allow a test method to specify a hook to
   // run when nextChunk() is called. This is currently used only for one test,
   // CancelAfterAskingForChunk, that initiates a cancel() from within the chunk
   // handler.
   std::function<void()> get_headers_hook_ = []() {};
   std::function<void()> next_chunk_hook_ = []() {};
+
+  // Runs in the StreamingAdminRequest destructor, on the destroying thread.
+  std::function<void()> destroy_hook_ = []() {};
+  absl::Notification request_destroyed_;
+  Thread::ThreadId request_destroyed_thread_id_;
 };
 
 TEST_F(AdminStreamingTest, RequestGetStatsAndQuit) {
@@ -367,6 +424,34 @@ TEST_F(AdminStreamingTest, TimeoutGettingResponse) {
   resume_.Notify();
   pause_point_.WaitForNotification();
   EXPECT_TRUE(quitAndWait());
+}
+
+// Requests may hold stats, which must be destroyed on the main thread. When the
+// last response reference is released on another thread while the server is
+// running, the request is destroyed on the main thread.
+TEST_F(AdminStreamingTest, ReleaseOffMainThreadWhileRunning) {
+  recordRequestDestruction();
+  AdminResponseSharedPtr response = streamingResponse();
+  waitForHeaders(response);
+  const Thread::ThreadId main_thread_id = syncWithMainThread();
+  EXPECT_EQ(1, response.use_count());
+  releaseOnNewThread(std::move(response));
+  request_destroyed_.WaitForNotification();
+  EXPECT_EQ(main_thread_id, request_destroyed_thread_id_);
+  EXPECT_TRUE(quitAndWait());
+}
+
+// After termination the main dispatcher no longer runs, so the request is
+// destroyed on the releasing thread.
+TEST_F(AdminStreamingTest, ReleaseOffMainThreadAfterTermination) {
+  recordRequestDestruction();
+  AdminResponseSharedPtr response = streamingResponse();
+  waitForHeaders(response);
+  EXPECT_TRUE(quitAndWait());
+  EXPECT_EQ(1, response.use_count());
+  const Thread::ThreadId release_thread_id = releaseOnNewThread(std::move(response));
+  EXPECT_TRUE(request_destroyed_.HasBeenNotified());
+  EXPECT_EQ(release_thread_id, request_destroyed_thread_id_);
 }
 
 } // namespace Envoy
