@@ -1394,6 +1394,11 @@ WEAK_STUB(NetworkFilterIsHalfCloseEnabled,
           envoy_dynamic_module_callback_network_filter_is_half_close_enabled(nullptr))
 WEAK_STUB(NetworkFilterAboveHighWatermark,
           envoy_dynamic_module_callback_network_filter_above_high_watermark(nullptr))
+WEAK_STUB(NetworkFilterGetConnectionWriteBufferLength,
+          envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(nullptr,
+                                                                                          nullptr))
+WEAK_STUB(NetworkFilterEnableWriteBufferDrainedEvents,
+          envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(nullptr))
 WEAK_STUB(NetworkGetSocketOptionInt,
           envoy_dynamic_module_callback_network_get_socket_option_int(
               nullptr, 0, 0, envoy_dynamic_module_type_socket_option_state_Prebind, nullptr))
@@ -2315,6 +2320,12 @@ WEAK_STUB(HttpSetFilterStateTyped,
                                                                     {nullptr, 0}))
 WEAK_STUB(HttpGetFilterStateTyped,
           envoy_dynamic_module_callback_http_get_filter_state_typed(nullptr, {nullptr, 0}, nullptr))
+WEAK_STUB(HttpGetFilterStateFieldString,
+          envoy_dynamic_module_callback_http_get_filter_state_field_string(nullptr, {nullptr, 0},
+                                                                           {nullptr, 0}, nullptr))
+WEAK_STUB(HttpGetFilterStateFieldInt,
+          envoy_dynamic_module_callback_http_get_filter_state_field_int(nullptr, {nullptr, 0},
+                                                                        {nullptr, 0}, nullptr))
 WEAK_STUB(HttpSetFilterStateObject,
           envoy_dynamic_module_callback_http_set_filter_state_object(
               nullptr, {nullptr, 0}, nullptr, nullptr,

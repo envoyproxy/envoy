@@ -23,6 +23,7 @@
 #include "source/common/tls/server_ssl_socket.h"
 #include "source/common/tls/utility.h"
 
+#include "test/common/tls/cert_validator/timed_cert_validator.h"
 #include "test/common/tls/ocsp/test_data/good_ocsp_resp_info.h"
 #include "test/common/tls/ssl_certs_test.h"
 #include "test/common/tls/ssl_test_utility.h"
@@ -188,6 +189,94 @@ require_client_certificate: true
   EXPECT_FALSE(id.empty());
   EXPECT_NE(id, session_context_id("intermediate_ca_cert.pem"));
   EXPECT_EQ(id, session_context_id("ca_cert.pem"));
+}
+
+// Requiring a client certificate changes the session context id, so that a session established
+// without a client certificate cannot be resumed once a client certificate is required.
+TEST_F(SslContextImplTest, SessionContextIdReflectsRequireClientCertificate) {
+  auto session_context_id = [this](bool require_client_certificate) -> std::vector<uint8_t> {
+    const std::string yaml = fmt::format(R"EOF(
+common_tls_context:
+  tls_certificates:
+    certificate_chain:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_key.pem"
+  validation_context:
+    trusted_ca:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ca_cert.pem"
+require_client_certificate: {}
+)EOF",
+                                         require_client_certificate);
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+    auto config = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    Ssl::ServerContextSharedPtr context =
+        *manager_.createSslServerContext(*store_.rootScope(), *config, nullptr);
+    auto cleanup = cleanUpHelper(context);
+    const absl::Span<const uint8_t> id =
+        dynamic_cast<ServerContextImpl&>(*context).sessionContextId();
+    return {id.begin(), id.end()};
+  };
+
+  const std::vector<uint8_t> id = session_context_id(true);
+  EXPECT_FALSE(id.empty());
+  EXPECT_NE(id, session_context_id(false));
+  EXPECT_EQ(id, session_context_id(true));
+
+  // With the runtime guard disabled, `require_client_certificate` isn't hashed.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_session_context_id_covers_client_validation", "false"}});
+  EXPECT_EQ(session_context_id(true), session_context_id(false));
+}
+
+// If the certificate validator doesn't support session resumption, both stateless and stateful
+// resumption are disabled, and the session context id is left empty so that QUIC refuses
+// resumption too.
+TEST_F(SslContextImplTest, SessionResumptionDisabledByCertValidator) {
+  auto* factory = static_cast<TimedCertValidatorFactory*>(
+      Registry::FactoryRegistry<CertValidatorFactory>::getFactory(
+          "envoy.tls.cert_validator.timed_cert_validator"));
+  ASSERT_NE(factory, nullptr);
+  factory->resetForTest();
+
+  const std::string yaml = R"EOF(
+common_tls_context:
+  tls_certificates:
+    certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+  validation_context:
+    trusted_ca:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+    custom_validator_config:
+      name: "envoy.tls.cert_validator.timed_cert_validator"
+require_client_certificate: true
+session_ticket_keys:
+  keys:
+    filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+
+  for (const bool supports_session_resumption : {true, false}) {
+    factory->setSupportsSessionResumption(supports_session_resumption);
+    auto config = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    Ssl::ServerContextSharedPtr context =
+        *manager_.createSslServerContext(*store_.rootScope(), *config, nullptr);
+    auto cleanup = cleanUpHelper(context);
+    auto& server_context = dynamic_cast<ServerContextImpl&>(*context);
+    EXPECT_EQ(supports_session_resumption, !server_context.sessionContextId().empty());
+    for (const Ssl::TlsContext& ctx : server_context.getTlsContexts()) {
+      EXPECT_EQ(supports_session_resumption,
+                (SSL_CTX_get_options(ctx.ssl_ctx_.get()) & SSL_OP_NO_TICKET) == 0);
+      EXPECT_EQ(supports_session_resumption,
+                SSL_CTX_get_session_cache_mode(ctx.ssl_ctx_.get()) != SSL_SESS_CACHE_OFF);
+    }
+  }
+  factory->resetForTest();
 }
 
 // Only server contexts count the selections of their certificates. Upstream client certificates are

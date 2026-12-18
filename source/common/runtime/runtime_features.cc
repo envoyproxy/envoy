@@ -149,7 +149,6 @@ RUNTIME_GUARD(envoy_reloadable_features_geoip_sanitize_geo_headers);
 // See https://github.com/envoyproxy/envoy/issues/48070.
 RUNTIME_GUARD(envoy_reloadable_features_grpc_local_reply_requires_post);
 RUNTIME_GUARD(envoy_reloadable_features_grpc_side_stream_flow_control);
-RUNTIME_GUARD(envoy_reloadable_features_happy_eyeballs_sort_non_ip_addresses);
 RUNTIME_GUARD(envoy_reloadable_features_header_mutation_url_encode_query_params);
 RUNTIME_GUARD(envoy_reloadable_features_health_check_after_cluster_warming);
 RUNTIME_GUARD(envoy_reloadable_features_hide_transport_failure_reason_in_response_body);
@@ -266,6 +265,7 @@ RUNTIME_GUARD(envoy_reloadable_features_scope_upstream_tls_session_cache_by_sni)
 RUNTIME_GUARD(envoy_reloadable_features_shadow_policy_inherit_dynamic_metadata);
 RUNTIME_GUARD(envoy_reloadable_features_skip_partition_original_dst_hosts);
 RUNTIME_GUARD(envoy_reloadable_features_skip_pending_overflow_count_on_active_rq);
+RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_disable_resumption_for_dynamic_trust);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_reject_empty_trust_bundle);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_use_upstream_subject_alt_names);
 // Among its effects, reports a lone queued ECONNRESET on a TLS socket as a connection reset, and
@@ -282,6 +282,7 @@ RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_stats_scope);
 RUNTIME_GUARD(envoy_reloadable_features_tls_distinct_unnamed_certificate_names);
 RUNTIME_GUARD(envoy_reloadable_features_tls_ecdsa_selection_check_supported_versions);
 RUNTIME_GUARD(envoy_reloadable_features_tls_inspector_enforce_client_tls_version);
+RUNTIME_GUARD(envoy_reloadable_features_tls_session_context_id_covers_client_validation);
 RUNTIME_GUARD(envoy_reloadable_features_tls_sni_mapper_validate_hostname);
 RUNTIME_GUARD(envoy_reloadable_features_udp_hot_restart_session_handoff);
 RUNTIME_GUARD(envoy_reloadable_features_udp_send_zero_length_datagrams);
@@ -294,6 +295,11 @@ RUNTIME_GUARD(envoy_reloadable_features_upstream_bind_config_fix_port_exhaustion
 // router, where they can be retried. Downstream local_reply_config rules and downstream
 // onLocalReply() callbacks do not run for them.
 RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_local_reply_via_upstream_filter_chain);
+// When enabled, downstream and upstream watermarks propagate through UpstreamFilterManager to
+// subscribed upstream HTTP filters, deferred downstream high watermarks flush after response
+// selection in the router, and UpstreamCodecFilter exclusively owns upstream readDisable() calls
+// and paused/resumed reading counters.
+RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_manager_watermark_propagation);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_http_filters_correct_stats_prefix);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_wasm_filter_uses_root_scope);
 RUNTIME_GUARD(envoy_reloadable_features_uri_template_mixed_variable_literals);
@@ -482,9 +488,7 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tcp_proxy_delay_route_selection);
 // Enable histograms of HTTP/2 header sizes, including cookie size.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_http2_record_histograms);
 
-// TODO: Flip back to true once TLS certificate compression with brotli (RFC 8879) has been
-// validated in production. When disabled, QUIC retains zlib-only compression while TCP TLS has
-// no certificate compression.
+// TODO(stephenamar-db): remove in favor of CommonTlsContext.certificate_compression.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli);
 
 // When an on-demand cluster discovery asks for a cluster its config source has already answered

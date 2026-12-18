@@ -35,7 +35,7 @@ def envoy_pkg_deb(
         version = version,
         preinst = preinst,
         postinst = postinst,
-        **kwargs
+        **kwargs,
     )
 
     native.filegroup(

@@ -1736,6 +1736,19 @@ pub trait EnvoyHttpFilter {
   /// filter state is not accessible.
   fn get_filter_state_typed<'a>(&'a self, key: &[u8]) -> Option<EnvoyBuffer<'a>>;
 
+  /// Read a string field without serializing the stream filter state object. Returns `None` if
+  /// the field is unavailable or not a string. Copy the value before modifying the object or
+  /// retaining it beyond the current hook.
+  fn get_filter_state_field_string<'a>(
+    &'a self,
+    key: &[u8],
+    field: &[u8],
+  ) -> Option<EnvoyBuffer<'a>>;
+
+  /// Read a signed integer field without serializing the stream filter state object. Returns
+  /// `None` if the field is unavailable or not an integer.
+  fn get_filter_state_field_int(&self, key: &[u8], field: &[u8]) -> Option<i64>;
+
   /// Check whether a filter state entry with the given key exists, regardless of its type. Unlike
   /// the getter methods, this does not read or serialize the stored object.
   fn has_filter_state(&self, key: &[u8]) -> bool;
@@ -3790,6 +3803,38 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     } else {
       None
     }
+  }
+
+  fn get_filter_state_field_string(&self, key: &[u8], field: &[u8]) -> Option<EnvoyBuffer<'_>> {
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    if unsafe {
+      abi::envoy_dynamic_module_callback_http_get_filter_state_field_string(
+        self.raw_ptr,
+        bytes_to_module_buffer(key),
+        bytes_to_module_buffer(field),
+        &mut result,
+      )
+    } {
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) })
+    } else {
+      None
+    }
+  }
+
+  fn get_filter_state_field_int(&self, key: &[u8], field: &[u8]) -> Option<i64> {
+    let mut result = 0;
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_get_filter_state_field_int(
+        self.raw_ptr,
+        bytes_to_module_buffer(key),
+        bytes_to_module_buffer(field),
+        &mut result,
+      )
+    }
+    .then_some(result)
   }
 
   fn has_filter_state(&self, key: &[u8]) -> bool {

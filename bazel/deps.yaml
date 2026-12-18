@@ -77,7 +77,7 @@ bazel_features:
   project_name: "Bazel features"
   project_desc: "Support Bazel feature detection from starlark"
   project_url: "https://github.com/bazel-contrib/bazel_features"
-  release_date: "2026-11-17"
+  release_date: "2026-12-14"
   use_category:
   - build
   license: "Apache-2.0"
@@ -475,10 +475,12 @@ grpc:
   project_name: "gRPC"
   project_desc: "gRPC C core library"
   project_url: "https://grpc.io"
-  release_date: "2026-07-22"
+  release_date: "2026-09-11"
   use_category:
   - dataplane_core
   - controlplane
+  implied_untracked_deps:
+  - grpc-proto
   cpe: "cpe:2.3:a:grpc:grpc:*"
   license: "Apache-2.0"
   license_url: "https://github.com/grpc/grpc/blob/v{version}/LICENSE"
@@ -795,7 +797,7 @@ openssl:
   project_name: "OpenSSL"
   project_desc: "TLS/SSL and crypto library"
   project_url: "https://github.com/openssl/openssl"
-  release_date: "2026-09-29"
+  release_date: "2026-12-01"
   use_category:
   - controlplane
   - dataplane_core
@@ -953,7 +955,7 @@ proxy-wasm-rust-sdk:
   project_desc: "WebAssembly for Proxies (Rust SDK)"
   project_url: "https://github.com/proxy-wasm/proxy-wasm-rust-sdk"
   apparent_name: proxy-wasm-rust-sdk
-  release_date: "2026-05-20"
+  release_date: "2026-12-14"
   use_category:
   - test_only
   license: "Apache-2.0"
@@ -999,7 +1001,7 @@ quiche:
   project_name: "QUICHE"
   project_desc: "QUICHE (QUIC, HTTP/2, Etc) is Google‘s implementation of QUIC and related protocols"
   project_url: "https://github.com/google/quiche"
-  release_date: "2026-12-08"
+  release_date: "2026-12-14"
   use_category:
   - controlplane
   - dataplane_core
@@ -1034,7 +1036,7 @@ rules_apple:
   project_name: "Apple Rules for Bazel"
   project_desc: "Bazel rules for Apple platforms"
   project_url: "https://github.com/bazelbuild/rules_apple"
-  release_date: "2026-10-30"
+  release_date: "2026-12-10"
   use_category:
   - build
   license: "Apache-2.0"
@@ -1044,7 +1046,7 @@ rules_cc:
   project_name: "C++ rules for Bazel"
   project_desc: "Bazel rules for the C++ language"
   project_url: "https://github.com/bazelbuild/rules_cc"
-  release_date: "2026-11-05"
+  release_date: "2026-12-16"
   use_category:
   - build
   - controlplane
@@ -1145,7 +1147,7 @@ rules_pkg:
   project_name: "Packaging rules for Bazel"
   project_desc: "Bazel rules for the packaging distributions"
   project_url: "https://github.com/bazelbuild/rules_pkg"
-  release_date: "2026-05-05"
+  release_date: "2026-11-25"
   use_category:
   - build
   - test_only
@@ -1168,7 +1170,7 @@ rules_python:
   project_name: "Python rules for Bazel"
   project_desc: "Bazel rules for the Python language"
   project_url: "https://github.com/bazelbuild/rules_python"
-  release_date: "2026-11-13"
+  release_date: "2026-12-01"
   use_category:
   - build
   - controlplane

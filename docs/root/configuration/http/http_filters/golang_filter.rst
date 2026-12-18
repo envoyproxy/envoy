@@ -134,6 +134,36 @@ Go plugins can also be configured on a
          routes[0]
          typed_per_filter_config
 
+Panic handling
+--------------
+
+A panic in a Go plugin is recovered in the plugin's callbacks, and in goroutines that call
+``RecoverPanic()``. By default the filter then ends the stream with a ``500`` local reply.
+
+With :ref:`panic_policy <envoy_v3_api_field_extensions.filters.http.golang.v3alpha.Config.panic_policy>`
+set to ``CONTINUE``, the stream continues instead, as if the plugin had returned ``Continue``, and the
+plugin is not called again for that stream. Header and body changes made before the panic are kept.
+This suits a plugin whose work is optional, such as one that only adds headers, where letting the
+request through is better than failing it.
+
+A panic in a goroutine that does not call ``RecoverPanic()`` still crashes Envoy, whatever the policy.
+
+.. _config_http_filters_golang_stats:
+
+Statistics
+----------
+
+The Golang filter outputs statistics in the ``http.<stat_prefix>.golang.`` namespace. The
+:ref:`stat prefix <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.stat_prefix>`
+comes from the owning HTTP connection manager.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  panic_error, Counter, Total recovered panics in Go plugins.
+  panic_continued, Counter, Recovered panics that continued the stream because ``panic_policy`` is ``CONTINUE``.
+
 Complete example
 ----------------
 

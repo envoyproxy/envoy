@@ -253,6 +253,7 @@ public:
   MOCK_METHOD(StreamInfo::StreamInfo&, downstreamStreamInfo, ());
   MOCK_METHOD(StreamInfo::StreamInfo&, localReplyStreamInfo, ());
   MOCK_METHOD(OptRef<WebTransportSession>, downstreamWebTransportSession, ());
+  MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, upstreamClusterInfo, (), (const));
   MOCK_METHOD(OptRef<Router::GenericUpstream>, upstream, ());
   MOCK_METHOD(void, dumpState, (std::ostream & os, int indent_level), (const));
   MOCK_METHOD(bool, pausedForConnect, (), (const));

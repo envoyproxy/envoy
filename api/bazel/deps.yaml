@@ -40,7 +40,7 @@ googleapis:
   project_desc: "Public interface definitions of Google APIs"
   project_url: "https://github.com/googleapis/googleapis"
   apparent_name: com_google_googleapis
-  release_date: "2025-10-03"
+  release_date: "2026-11-27"
   use_category:
   - api
   license: "Apache-2.0"

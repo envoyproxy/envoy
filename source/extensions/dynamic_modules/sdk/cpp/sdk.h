@@ -1414,6 +1414,14 @@ enum class LocalReplyStatus : uint32_t {
   ContinueAndResetStream = 1,
 };
 
+/**
+ * An HTTP filter instance, created for each stream. When a request, response or asynchronous hook
+ * throws, the SDK logs the exception and ends the stream, with a 500 from a request hook unless the
+ * filter sent its own local reply, and a reset otherwise. It never calls the filter again apart
+ * from onDestroy, so a resource that onStreamComplete or a callout callback releases is released in
+ * onDestroy or the destructor instead, which always run. An exception from a watermark or the local
+ * reply hook is only logged.
+ */
 class HttpFilter {
 public:
   virtual ~HttpFilter();
@@ -1467,7 +1475,7 @@ public:
   /**
    * Called when the stream processing is complete and before access logs are flushed.
    * This is a good place to do any final processing or cleanup before the request is fully
-   * completed.
+   * completed. It is not called after another hook of the filter threw.
    */
   virtual void onStreamComplete() = 0;
 
