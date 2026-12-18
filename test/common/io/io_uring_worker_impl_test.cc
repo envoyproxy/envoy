@@ -5,9 +5,11 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <tuple>
 #include <vector>
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/io/io_uring_worker_impl.h"
 #include "source/common/network/address_impl.h"
 
@@ -68,7 +70,103 @@ public:
   }
 };
 
-class IoUringSubmitRetryTest : public testing::TestWithParam<bool> {};
+enum class SubmitPath { Connect, Readv, ReadMultishot, Writev, Close, Cancel, Shutdown };
+
+class IoUringSubmitRetryTest : public testing::TestWithParam<SubmitPath> {
+protected:
+  // The first prepare fails with a full submission queue and saves its request. The retry must
+  // reuse the same request.
+  void expectPrepare(MockIoUring& mock_io_uring, Request*& saved, bool first) {
+    auto prepare = [&saved, first](Request* request) {
+      if (first) {
+        saved = request;
+        return IoUringResult::Failed;
+      }
+      EXPECT_EQ(saved, request);
+      return IoUringResult::Ok;
+    };
+    switch (GetParam()) {
+    case SubmitPath::Connect:
+      EXPECT_CALL(mock_io_uring, prepareConnect(11, _, _))
+          .WillOnce([prepare](os_fd_t, const Network::Address::InstanceConstSharedPtr&,
+                              Request* request) { return prepare(request); });
+      break;
+    case SubmitPath::Readv:
+      EXPECT_CALL(mock_io_uring, prepareReadv(11, _, 1, 0, _))
+          .WillOnce([prepare](os_fd_t, const struct iovec*, unsigned, off_t, Request* request) {
+            return prepare(request);
+          });
+      break;
+    case SubmitPath::ReadMultishot:
+      EXPECT_CALL(mock_io_uring, prepareReadMultishot(11, _))
+          .WillOnce([prepare](os_fd_t, Request* request) { return prepare(request); });
+      break;
+    case SubmitPath::Writev:
+      EXPECT_CALL(mock_io_uring, prepareWritev(11, _, _, 0, _))
+          .WillOnce([prepare](os_fd_t, const struct iovec*, unsigned, off_t, Request* request) {
+            return prepare(request);
+          });
+      break;
+    case SubmitPath::Close:
+      EXPECT_CALL(mock_io_uring, prepareClose(11, _))
+          .WillOnce([prepare](os_fd_t, Request* request) { return prepare(request); });
+      break;
+    case SubmitPath::Cancel:
+      EXPECT_CALL(mock_io_uring, prepareCancel(&cancel_target_, _))
+          .WillOnce([prepare](Request*, Request* request) { return prepare(request); });
+      break;
+    case SubmitPath::Shutdown:
+      EXPECT_CALL(mock_io_uring, prepareShutdown(11, SHUT_WR, _))
+          .WillOnce([prepare](os_fd_t, int, Request* request) { return prepare(request); });
+      break;
+    }
+  }
+
+  Request* submit(IoUringWorkerTestImpl& worker) {
+    switch (GetParam()) {
+    case SubmitPath::Connect:
+      return worker.submitConnectRequest(socket_, address_);
+    case SubmitPath::Readv:
+      return worker.submitReadRequest(socket_, 16);
+    case SubmitPath::ReadMultishot:
+      return worker.submitReadMultishotRequest(socket_);
+    case SubmitPath::Writev:
+      return worker.submitWriteRequest(socket_, data_.getRawSlices());
+    case SubmitPath::Close:
+      return worker.submitCloseRequest(socket_);
+    case SubmitPath::Cancel:
+      return worker.submitCancelRequest(socket_, &cancel_target_);
+    case SubmitPath::Shutdown:
+      return worker.submitShutdownRequest(socket_, SHUT_WR);
+    }
+    return nullptr;
+  }
+
+  Request::RequestType expectedType() const {
+    switch (GetParam()) {
+    case SubmitPath::Connect:
+      return Request::RequestType::Connect;
+    case SubmitPath::Readv:
+    case SubmitPath::ReadMultishot:
+      return Request::RequestType::Read;
+    case SubmitPath::Writev:
+      return Request::RequestType::Write;
+    case SubmitPath::Close:
+      return Request::RequestType::Close;
+    case SubmitPath::Cancel:
+      return Request::RequestType::Cancel;
+    case SubmitPath::Shutdown:
+      return Request::RequestType::Shutdown;
+    }
+    return Request::RequestType::Read;
+  }
+
+  testing::StrictMock<MockIoUringSocket> socket_;
+  const Network::Address::InstanceConstSharedPtr address_ =
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1");
+  Buffer::OwnedImpl data_{"data"};
+  Request cancel_target_{Request::RequestType::Read, socket_};
+};
 
 TEST_P(IoUringSubmitRetryTest, RetainsRequestWhenSubmissionQueueIsFull) {
   testing::StrictMock<Event::MockDispatcher> dispatcher;
@@ -78,57 +176,97 @@ TEST_P(IoUringSubmitRetryTest, RetainsRequestWhenSubmissionQueueIsFull) {
   EXPECT_CALL(dispatcher, createFileEvent_(_, _, Event::PlatformDefaultTriggerType,
                                            Event::FileReadyType::Read));
   IoUringWorkerTestImpl worker(std::move(io_uring_instance), dispatcher);
+  EXPECT_CALL(socket_, fd()).WillRepeatedly(Return(11));
 
-  testing::StrictMock<MockIoUringSocket> socket;
-  EXPECT_CALL(socket, fd()).WillRepeatedly(Return(11));
-  const Network::Address::InstanceConstSharedPtr address =
-      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1");
   Request* first_attempt = nullptr;
-  const bool multishot = GetParam();
   {
     testing::InSequence sequence;
-    if (multishot) {
-      EXPECT_CALL(mock_io_uring, prepareReadMultishot(11, _))
-          .WillOnce(DoAll(SaveArg<1>(&first_attempt), Return(IoUringResult::Failed)));
-    } else {
-      EXPECT_CALL(mock_io_uring, prepareConnect(11, address, _))
-          .WillOnce(DoAll(SaveArg<2>(&first_attempt), Return(IoUringResult::Failed)));
-    }
+    expectPrepare(mock_io_uring, first_attempt, true);
     // Flush the full submission queue before retrying the same operation and request.
     EXPECT_CALL(mock_io_uring, submit()).WillOnce(Return(IoUringResult::Ok));
-    if (multishot) {
-      EXPECT_CALL(mock_io_uring, prepareReadMultishot(11, _))
-          .WillOnce([&](os_fd_t, Request* request) {
-            EXPECT_EQ(first_attempt, request);
-            return IoUringResult::Ok;
-          });
-    } else {
-      EXPECT_CALL(mock_io_uring, prepareConnect(11, address, _))
-          .WillOnce(
-              [&](os_fd_t, const Network::Address::InstanceConstSharedPtr&, Request* request) {
-                EXPECT_EQ(first_attempt, request);
-                return IoUringResult::Ok;
-              });
-    }
+    expectPrepare(mock_io_uring, first_attempt, false);
     EXPECT_CALL(mock_io_uring, submit()).WillOnce(Return(IoUringResult::Ok));
   }
   std::unique_ptr<Request> request;
   EXPECT_CALL(mock_io_uring, forEveryCompletion(_)).WillOnce(Invoke([&](const CompletionCb&) {
-    request.reset(multishot ? worker.submitReadMultishotRequest(socket)
-                            : worker.submitConnectRequest(socket, address));
+    request.reset(submit(worker));
   }));
   // Normal submission is deferred during completion dispatch. A full SQ must still be flushed
   // before repeating prepare, and the final submit runs after dispatch.
   worker.processCompletionsForTest();
   ASSERT_NE(nullptr, request);
   EXPECT_EQ(first_attempt, request.get());
-  EXPECT_EQ(multishot ? Request::RequestType::Read : Request::RequestType::Connect,
-            request->type());
-  EXPECT_EQ(&socket, &request->socket());
+  EXPECT_EQ(expectedType(), request->type());
+  EXPECT_EQ(&socket_, &request->socket());
   EXPECT_CALL(dispatcher, clearDeferredDeleteList());
 }
 
-INSTANTIATE_TEST_SUITE_P(ConnectAndMultishot, IoUringSubmitRetryTest, testing::Values(false, true));
+INSTANTIATE_TEST_SUITE_P(AllSubmitPaths, IoUringSubmitRetryTest,
+                         testing::Values(SubmitPath::Connect, SubmitPath::Readv,
+                                         SubmitPath::ReadMultishot, SubmitPath::Writev,
+                                         SubmitPath::Close, SubmitPath::Cancel,
+                                         SubmitPath::Shutdown),
+                         [](const testing::TestParamInfo<SubmitPath>& info) -> std::string {
+                           switch (info.param) {
+                           case SubmitPath::Connect:
+                             return "Connect";
+                           case SubmitPath::Readv:
+                             return "Readv";
+                           case SubmitPath::ReadMultishot:
+                             return "ReadMultishot";
+                           case SubmitPath::Writev:
+                             return "Writev";
+                           case SubmitPath::Close:
+                             return "Close";
+                           case SubmitPath::Cancel:
+                             return "Cancel";
+                           case SubmitPath::Shutdown:
+                             return "Shutdown";
+                           }
+                           return "Unknown";
+                         });
+
+// A client paused before its connect completes must not start a receive until reads resume.
+TEST(IoUringWorkerImplTest, ClientPausedBeforeConnectDefersReceive) {
+  Event::MockDispatcher dispatcher;
+  IoUringPtr io_uring_instance = std::make_unique<MockIoUring>();
+  MockIoUring& mock_io_uring = *dynamic_cast<MockIoUring*>(io_uring_instance.get());
+  EXPECT_CALL(mock_io_uring, registerEventfd());
+  EXPECT_CALL(dispatcher,
+              createFileEvent_(_, _, Event::PlatformDefaultTriggerType, Event::FileReadyType::Read))
+      .WillOnce(ReturnNew<NiceMock<Event::MockFileEvent>>());
+  IoUringWorkerTestImpl worker(std::move(io_uring_instance), dispatcher);
+  IoUringClientSocket socket(
+      0, worker, [](uint32_t) { return absl::OkStatus(); }, 0, 131072, 16384, false);
+
+  EXPECT_CALL(mock_io_uring, submit()).Times(testing::AnyNumber());
+  Request* connect_req = nullptr;
+  EXPECT_CALL(mock_io_uring, prepareConnect(socket.fd(), _, _))
+      .WillOnce(DoAll(SaveArg<2>(&connect_req), Return(IoUringResult::Ok)));
+  socket.connect(std::make_shared<Network::Address::Ipv4Instance>("0.0.0.0"));
+  socket.disableRead();
+
+  EXPECT_CALL(mock_io_uring, prepareReadv(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(mock_io_uring, prepareReadMultishot(_, _)).Times(0);
+  Request* connect_result = nullptr;
+  EXPECT_CALL(mock_io_uring, injectCompletion(socket.fd(), _, 0))
+      .WillOnce(SaveArg<1>(&connect_result));
+  socket.onConnect(connect_req, 0, false);
+  EXPECT_EQ(ReadDisabled, socket.getStatus());
+  testing::Mock::VerifyAndClearExpectations(&mock_io_uring);
+
+  Request* read_req = nullptr;
+  EXPECT_CALL(mock_io_uring, submit()).Times(testing::AnyNumber());
+  EXPECT_CALL(mock_io_uring, prepareReadv(socket.fd(), _, _, _, _))
+      .WillOnce(DoAll(SaveArg<4>(&read_req), Return(IoUringResult::Ok)));
+  socket.enableRead();
+  ASSERT_NE(nullptr, read_req);
+
+  EXPECT_CALL(dispatcher, clearDeferredDeleteList());
+  delete connect_req;
+  delete connect_result;
+  delete read_req;
+}
 
 // TODO (soulxu): This is only for test coverage, we suppose to have correct
 // implementation to handle the request submit failed.
@@ -1885,6 +2023,35 @@ TEST_F(IoUringReceiveBackpressureTest, DisableSuppressesQueuedDrainAfterPeerClos
   deliverInjected();
   EXPECT_EQ("before-fin", received_);
   EXPECT_EQ(std::vector<int32_t>{10}, results_);
+  EXPECT_EQ(RemoteClosed, socket_->getStatus());
+  EXPECT_EQ(1, reads_.size());
+}
+
+TEST_F(IoUringReceiveBackpressureTest, ExplicitReadReachesHandlerWhileEnabledAndAfterEof) {
+  // Nothing is buffered here, but Envoy may ask to process bytes it buffered above the socket.
+  socket_->injectCompletion(Request::RequestType::Read);
+  deliverInjected();
+  EXPECT_EQ(std::vector<int32_t>{-EAGAIN}, results_);
+  // The fixture callback pauses on a negative result. The armed receive stays in place.
+  socket_->enableRead();
+  EXPECT_EQ(1, reads_.size());
+  terminal(reads_.back(), 0);
+  EXPECT_EQ(RemoteClosed, socket_->getStatus());
+  socket_->injectCompletion(Request::RequestType::Read);
+  deliverInjected();
+  EXPECT_EQ((std::vector<int32_t>{-EAGAIN, 0, -EAGAIN}), results_);
+  EXPECT_EQ(1, reads_.size());
+}
+
+TEST_F(IoUringReceiveBackpressureTest, EnablingCloseEventReportsRetainedEofWhilePaused) {
+  socket_->disableRead();
+  terminal(reads_.back(), 0);
+  EXPECT_TRUE(events_.empty());
+  socket_->enableCloseEvent(true);
+  // The receive already consumed the FIN, so there is nothing left for the watch to observe.
+  EXPECT_TRUE(watch_callbacks_.empty());
+  deliverInjected();
+  EXPECT_EQ(std::vector<uint32_t>{Event::FileReadyType::Closed}, events_);
   EXPECT_EQ(RemoteClosed, socket_->getStatus());
   EXPECT_EQ(1, reads_.size());
 }

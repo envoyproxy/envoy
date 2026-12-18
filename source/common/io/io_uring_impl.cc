@@ -229,6 +229,8 @@ void IoUringImpl::forEveryCompletion(const CompletionCb& completion_cb) {
     }
     // Release the entry before the callback runs. The callback may flush a full submission queue,
     // which fails with `EBUSY` on some kernels while overflowed completions have no free entry.
+    // TODO(nezdolik): Handle `EBUSY` from that flush. Only the entries reaped so far are free, so
+    // a large overflow backlog can still fail it and the prepare retry then asserts.
     io_uring_cq_advance(&ring_, 1);
     completion_cb(req, result, false);
   }

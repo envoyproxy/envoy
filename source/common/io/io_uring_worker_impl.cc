@@ -473,8 +473,8 @@ void IoUringServerSocket::disableRead() {
     return;
   }
   IoUringSocketEntry::disableRead();
-  // Let an idle receive finish. The next positive `multishot` completion cancels the receive;
-  // a readv completes after one buffer and is not resubmitted until reads are enabled.
+  // An idle `multishot` receive stays armed and is canceled when data arrives while paused. A readv
+  // completes after one buffer and is not resubmitted until reads are enabled.
   armPausedCloseWatch();
 }
 
@@ -501,9 +501,16 @@ void IoUringServerSocket::enableCloseEvent(bool enable) {
   IoUringSocketEntry::enableCloseEvent(enable);
   if (!enable) {
     disarmPausedCloseWatch();
-  } else {
-    armPausedCloseWatch();
+    return;
   }
+  if (status_ == ReadDisabled && read_error_.has_value() && *read_error_ == 0) {
+    // The last receive already consumed the FIN, so the watch cannot observe it. Raise the close
+    // event as the watch would for a FIN still in the kernel.
+    early_close_pending_ = true;
+    injectReadNotification();
+    return;
+  }
+  armPausedCloseWatch();
 }
 
 void IoUringServerSocket::disarmPausedCloseWatch() {
@@ -733,6 +740,9 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
 
   if (injected && std::exchange(early_close_pending_, false) && status_ == ReadDisabled &&
       enable_close_event_) {
+    if (read_error_.has_value() && *read_error_ == 0) {
+      read_error_.reset();
+    }
     status_ = RemoteClosed;
     IoUringSocketEntry::onRemoteClose();
     return;
@@ -811,6 +821,8 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
       injectReadNotification();
     }
   } else if (status_ == ReadDisabled) {
+    // TODO(nezdolik): Deliver an explicit read while reads are disabled, as epoll does. Until then,
+    // bytes buffered above the socket wait for the next resume.
     armPausedCloseWatch();
   }
 }
