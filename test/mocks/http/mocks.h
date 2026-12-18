@@ -157,6 +157,7 @@ public:
 
   // Http::Connection
   MOCK_METHOD(Status, dispatch, (Buffer::Instance & data));
+  MOCK_METHOD(void, dispatchEndStream, ());
   MOCK_METHOD(void, goAway, ());
   MOCK_METHOD(Protocol, protocol, ());
   MOCK_METHOD(void, shutdownNotice, ());
@@ -175,6 +176,7 @@ public:
 
   // Http::Connection
   MOCK_METHOD(Status, dispatch, (Buffer::Instance & data));
+  MOCK_METHOD(void, dispatchEndStream, ());
   MOCK_METHOD(void, goAway, ());
   MOCK_METHOD(Protocol, protocol, ());
   MOCK_METHOD(void, shutdownNotice, ());

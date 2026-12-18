@@ -638,6 +638,12 @@ bool ConnectionImpl::maybeDirectDispatch(Buffer::Instance& data) {
   return true;
 }
 
+void ConnectionImpl::dispatchEndStream() {
+  if (handling_upgrade_) {
+    onUpgradeEndStream();
+  }
+}
+
 void ConnectionImpl::onDispatch(const Buffer::Instance& data) {
   getBytesMeter().addWireBytesReceived(data.length());
 }
@@ -1235,8 +1241,12 @@ Envoy::StatusOr<CallbackResult> ServerConnectionImpl::onHeadersCompleteBase() {
     const Http::HeaderValues& header_values = Http::Headers::get();
     active_request_->response_encoder_.setIsResponseToHeadRequest(parser_->methodName() ==
                                                                   header_values.MethodValues.Head);
-    active_request_->response_encoder_.setIsResponseToConnectRequest(
-        parser_->methodName() == header_values.MethodValues.Connect);
+    const bool is_connect = parser_->methodName() == header_values.MethodValues.Connect;
+    active_request_->response_encoder_.setIsResponseToConnectRequest(is_connect);
+    if (is_connect && Runtime::runtimeFeatureEnabled(
+                          "envoy.reloadable_features.http1_connect_downstream_half_close")) {
+      connection_.enableHalfClose(true);
+    }
 
     RETURN_IF_ERROR(handlePath(*headers, parser_->methodName()));
     ASSERT(active_request_->request_url_.empty());
@@ -1313,6 +1323,23 @@ void ServerConnectionImpl::onBody(Buffer::Instance& data) {
     ENVOY_BUG(decoder != nullptr, "RequestDecoder is null in onBody");
     if (decoder) {
       decoder->decodeData(data, false);
+    }
+  }
+}
+
+void ServerConnectionImpl::onUpgradeEndStream() {
+  ASSERT(handling_upgrade_);
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http1_connect_downstream_half_close")) {
+    return;
+  }
+  if (active_request_) {
+    RequestDecoder* decoder = active_request_->request_decoder_handle_->get().ptr();
+    ENVOY_BUG(decoder != nullptr, "RequestDecoder is null in onUpgradeEndStream");
+    active_request_->remote_complete_ = true;
+    if (decoder) {
+      Buffer::OwnedImpl empty;
+      decoder->decodeData(empty, true);
     }
   }
 }
