@@ -992,6 +992,8 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
           "envoy.reloadable_features.http2_trailers_after_exhausted_window")),
       reject_pseudo_header_after_regular_header_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header")),
+      goaway_on_inbound_flood_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_goaway_on_inbound_flood")),
       protocol_constraints_(stats, http2_options,
                             Runtime::runtimeFeatureEnabled(
                                 "envoy.reloadable_features.http2_flood_protection_active_streams")),
@@ -1120,6 +1122,7 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     ssize_t rc;
     rc = adapter_->ProcessBytes(absl::string_view(static_cast<char*>(slice.mem_), slice.len_));
     if (!codec_callback_status_.ok()) {
+      sendGoAwayOnDispatchError();
       return codec_callback_status_;
     }
 #ifdef ENVOY_NGHTTP2
@@ -1202,6 +1205,31 @@ void ConnectionImpl::shutdownNotice() {
     // Intended to check through coverage that this error case is tested
     return;
   }
+}
+
+void ConnectionImpl::sendGoAwayOnDispatchError() {
+  if (!goaway_error_code_on_dispatch_error_.has_value()) {
+    return;
+  }
+  const uint32_t error_code = static_cast<uint32_t>(*goaway_error_code_on_dispatch_error_);
+  goaway_error_code_on_dispatch_error_.reset();
+  if (connection_.state() != Network::Connection::State::Open) {
+    return;
+  }
+  // The connection is closed once dispatch() returns the error. The codec library can't be used to
+  // send the GOAWAY: after a callback failure it may replace the GOAWAY or drop it, and flushing
+  // its queue would also send queued RST_STREAM frames and run stream callbacks before the
+  // connection error is handled. Write the frame (RFC 9113 section 6.8) directly instead.
+  Buffer::OwnedImpl frame;
+  frame.writeBEInt<uint16_t>(0);
+  frame.writeByte(8); // Payload length.
+  frame.writeByte(OGHTTP2_GOAWAY_FRAME_TYPE);
+  frame.writeByte(0);            // Flags.
+  frame.writeBEInt<uint32_t>(0); // Stream identifier.
+  frame.writeBEInt<uint32_t>(adapter_->GetHighestReceivedStreamId() & 0x7fffffff);
+  frame.writeBEInt<uint32_t>(error_code);
+  connection_.write(frame, false);
+  stats_.goaway_sent_.inc();
 }
 
 Status ConnectionImpl::protocolErrorForTest() {
@@ -1523,10 +1551,16 @@ Status ConnectionImpl::trackInboundFrames(int32_t stream_id, size_t length, uint
   const bool end_stream = (type == OGHTTP2_DATA_FRAME_TYPE || type == OGHTTP2_HEADERS_FRAME_TYPE) &&
                           (flags & FLAG_END_STREAM);
   const bool is_empty = (length - padding_length) == 0;
+  const bool constraints_were_ok = protocol_constraints_.status().ok();
   result = protocol_constraints_.trackInboundFrame(type, end_stream, is_empty);
   if (!result.ok()) {
     ENVOY_CONN_LOG(trace, "error reading frame: {} received in this HTTP/2 session.", connection_,
                    result.message());
+    // RFC 9113 section 10.5: an inbound frame flood is a connection error of type
+    // ENHANCE_YOUR_CALM. Skip it if an earlier violation, e.g. an outbound flood, is latched.
+    if (goaway_on_inbound_flood_ && constraints_were_ok) {
+      goaway_error_code_on_dispatch_error_ = http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM;
+    }
     if (isInboundFramesWithEmptyPayloadError(result)) {
       ConnectionImpl::StreamImpl* stream = getStreamUnchecked(stream_id);
       if (stream) {
