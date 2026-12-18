@@ -66,14 +66,14 @@ RoleBasedAccessControlEngineImpl::RoleBasedAccessControlEngineImpl(
   }
 }
 
-bool RoleBasedAccessControlEngineImpl::handleAction(const Network::Connection& connection,
+bool RoleBasedAccessControlEngineImpl::handleAction(OptRef<const Network::Connection> connection,
                                                     StreamInfo::StreamInfo& info,
                                                     std::string* effective_policy_id) const {
   return handleAction(connection, *Http::StaticEmptyHeaders::get().request_headers, info,
                       effective_policy_id);
 }
 
-bool RoleBasedAccessControlEngineImpl::handleAction(const Network::Connection& connection,
+bool RoleBasedAccessControlEngineImpl::handleAction(OptRef<const Network::Connection> connection,
                                                     const Envoy::Http::RequestHeaderMap& headers,
                                                     StreamInfo::StreamInfo& info,
                                                     std::string* effective_policy_id) const {
@@ -95,7 +95,7 @@ bool RoleBasedAccessControlEngineImpl::handleAction(const Network::Connection& c
 }
 
 bool RoleBasedAccessControlEngineImpl::checkPolicyMatch(
-    const Network::Connection& connection, const StreamInfo::StreamInfo& info,
+    OptRef<const Network::Connection> connection, const StreamInfo::StreamInfo& info,
     const Envoy::Http::RequestHeaderMap& headers, std::string* effective_policy_id) const {
   bool matched = false;
 
@@ -129,15 +129,15 @@ RoleBasedAccessControlMatcherEngineImpl::RoleBasedAccessControlMatcherEngineImpl
   }
 }
 
-bool RoleBasedAccessControlMatcherEngineImpl::handleAction(const Network::Connection& connection,
-                                                           StreamInfo::StreamInfo& info,
-                                                           std::string* effective_policy_id) const {
+bool RoleBasedAccessControlMatcherEngineImpl::handleAction(
+    OptRef<const Network::Connection> connection, StreamInfo::StreamInfo& info,
+    std::string* effective_policy_id) const {
   return handleAction(connection, *Http::StaticEmptyHeaders::get().request_headers, info,
                       effective_policy_id);
 }
 
 bool RoleBasedAccessControlMatcherEngineImpl::handleAction(
-    const Network::Connection&, const Envoy::Http::RequestHeaderMap& headers,
+    OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap& headers,
     StreamInfo::StreamInfo& info, std::string* effective_policy_id) const {
   Http::Matching::HttpMatchingDataImpl data(info);
   data.onRequestHeaders(headers);
