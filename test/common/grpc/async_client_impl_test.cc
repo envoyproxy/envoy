@@ -308,8 +308,12 @@ TEST_F(EnvoyAsyncClientImplTest, HostIsOverrideByConfig) {
   EXPECT_EQ(grpc_stream, nullptr);
 }
 
-// Validates that "*-bin" client init metadata are based64 encoded.
+// Validates that "*-bin" client init metadata are base64 encoded when the legacy behavior is
+// enabled via runtime guard.
 TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64Escaped) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "false"}});
   envoy::config::core::v3::GrpcService config;
   config.mutable_envoy_grpc()->set_cluster_name("test_cluster");
   config.mutable_envoy_grpc()->set_authority("demo.com");
@@ -368,10 +372,9 @@ TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64Es
   EXPECT_EQ(grpc_stream, nullptr);
 }
 
-// Demonstrates https://github.com/envoyproxy/envoy/issues/49627. Despite
-// grpc-trace-bin header already containing a base64-encoded value, EnvoyGrpc
-// base64-encodes it a second time.
-TEST_F(EnvoyAsyncClientImplTest, TracerInjectedGrpcTraceBinIsDoubleEncoded) {
+// Validates https://github.com/envoyproxy/envoy/issues/49627: a tracer injecting an
+// already-Base64-encoded grpc-trace-bin header is not double-Base64-encoded by EnvoyGrpc.
+TEST_F(EnvoyAsyncClientImplTest, TracerInjectedGrpcTraceBinNotDoubleEncoded) {
   const std::string raw_trace_bin("\0foo", 4);
   const std::string single_encoded = Base64::encode(raw_trace_bin.data(), raw_trace_bin.size());
 
@@ -413,11 +416,8 @@ TEST_F(EnvoyAsyncClientImplTest, TracerInjectedGrpcTraceBinIsDoubleEncoded) {
   auto grpc_stream = grpc_client_->start(*method_descriptor_, grpc_callbacks, stream_options);
   EXPECT_EQ(grpc_stream, nullptr);
 
-  // BUG(https://github.com/envoyproxy/envoy/issues/49627): Wire value is double-Base64-encoded, so
-  // decoding once yields single_encoded instead of raw_trace_bin.
-  EXPECT_EQ(Base64::decodeWithoutPadding(sent_trace_bin), single_encoded);
-  EXPECT_EQ(Base64::decodeWithoutPadding(Base64::decodeWithoutPadding(sent_trace_bin)),
-            raw_trace_bin);
+  EXPECT_EQ(sent_trace_bin, single_encoded);
+  EXPECT_EQ(Base64::decodeWithoutPadding(sent_trace_bin), raw_trace_bin);
 }
 
 // Validates that "*-bin" server init metadata are NOT based64 decoded.

@@ -1,11 +1,11 @@
+#include "source/common/common/base64.h"
+
 #ifdef ENVOY_GOOGLE_GRPC
 #include "envoy/config/core/v3/grpc_service.pb.h"
 
 #include "source/common/grpc/google_async_client_impl.h"
 
 #endif
-
-#include "source/common/common/base64.h"
 
 #include "test/common/grpc/grpc_client_integration_test_harness.h"
 #include "test/test_common/test_runtime.h"
@@ -554,8 +554,34 @@ TEST_P(GrpcClientIntegrationTest, ReplyNoTrailers) {
   dispatcher_helper_.runDispatcher();
 }
 
-// Validate that sending client initial metadata works.
+// Validate that sending client initial metadata works, with "-bin" headers already Base64-encoded
+// in Http::HeaderMap.
 TEST_P(GrpcClientIntegrationTest, StreamClientInitialMetadata) {
+  initialize();
+  const TestMetadata initial_metadata = {
+      {Http::LowerCaseString("foo"), "bar"},
+      {Http::LowerCaseString("baz"), "blah"},
+      {Http::LowerCaseString("hello-world-in-japanese-bin"), "44GT44KT44Gr44Gh44GvIOS4lueVjA=="},
+  };
+  auto stream = createStream(
+      initial_metadata,
+      TestMetadata{{Http::LowerCaseString("foo"), "bar"},
+                   {Http::LowerCaseString("baz"), "blah"},
+                   {Http::LowerCaseString("hello-world-in-japanese-bin"),
+                    // Google base64 encoding doesn't do padding.
+                    clientType() == ClientType::EnvoyGrpc ? "44GT44KT44Gr44Gh44GvIOS4lueVjA=="
+                                                          : "44GT44KT44Gr44Gh44GvIOS4lueVjA"}});
+
+  stream->sendServerTrailers(Status::WellKnownGrpcStatus::Ok, "", empty_metadata_, true);
+  dispatcher_helper_.runDispatcher();
+}
+
+// Validate legacy behavior where raw UTF-8 "-bin" client initial metadata is Base64-encoded when
+// the runtime guard is disabled.
+TEST_P(GrpcClientIntegrationTest, StreamClientInitialMetadataLegacyBase64Escaping) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "false"}});
   initialize();
   const TestMetadata initial_metadata = {
       {Http::LowerCaseString("foo"), "bar"},
@@ -575,6 +601,63 @@ TEST_P(GrpcClientIntegrationTest, StreamClientInitialMetadata) {
   dispatcher_helper_.runDispatcher();
 }
 
+// Validate unpadded Base64 and comma-joined "-bin" initial metadata (including optional whitespace
+// around commas and empty segments).
+TEST_P(GrpcClientIntegrationTest, StreamClientInitialMetadataUnpaddedAndCommaJoinedBin) {
+  initialize();
+  const TestMetadata initial_metadata = {
+      {Http::LowerCaseString("unpadded-bin"), "AGZvbw"},
+      {Http::LowerCaseString("comma-joined-bin"), "AGZvbw== , YmFy"},
+      {Http::LowerCaseString("empty-segment-bin"), "AGZvbw==,,YmFy"},
+  };
+  auto stream = createStream(initial_metadata, empty_metadata_);
+
+  EXPECT_EQ(Base64::decodeWithoutPadding(stream_headers_->get_("unpadded-bin")),
+            std::string("\0foo", 4));
+
+  const auto comma_joined = stream_headers_->get(Http::LowerCaseString("comma-joined-bin"));
+  const auto empty_segment = stream_headers_->get(Http::LowerCaseString("empty-segment-bin"));
+  if (clientType() == ClientType::EnvoyGrpc) {
+    ASSERT_EQ(comma_joined.size(), 1);
+    EXPECT_EQ(comma_joined[0]->value().getStringView(), "AGZvbw== , YmFy");
+    ASSERT_EQ(empty_segment.size(), 1);
+    EXPECT_EQ(empty_segment[0]->value().getStringView(), "AGZvbw==,,YmFy");
+  } else {
+    ASSERT_EQ(comma_joined.size(), 2);
+    EXPECT_EQ(Base64::decodeWithoutPadding(comma_joined[0]->value().getStringView()),
+              std::string("\0foo", 4));
+    EXPECT_EQ(Base64::decodeWithoutPadding(comma_joined[1]->value().getStringView()), "bar");
+
+    ASSERT_EQ(empty_segment.size(), 3);
+    EXPECT_EQ(Base64::decodeWithoutPadding(empty_segment[0]->value().getStringView()),
+              std::string("\0foo", 4));
+    EXPECT_EQ(Base64::decodeWithoutPadding(empty_segment[1]->value().getStringView()), "");
+    EXPECT_EQ(Base64::decodeWithoutPadding(empty_segment[2]->value().getStringView()), "bar");
+  }
+
+  stream->sendServerTrailers(Status::WellKnownGrpcStatus::Ok, "", empty_metadata_, true);
+  dispatcher_helper_.runDispatcher();
+}
+
+// Validate invalid Base64 (including internal whitespace) under "-bin" keys: EnvoyGrpc sends
+// verbatim while GoogleGrpc falls back to passing raw bytes to libgrpc.
+TEST_P(GrpcClientIntegrationTest, StreamClientInitialMetadataInvalidBinFallback) {
+  initialize();
+  const TestMetadata initial_metadata = {
+      {Http::LowerCaseString("invalid-chars-bin"), "not!base64"},
+      {Http::LowerCaseString("internal-space-bin"), "foo bar"},
+  };
+  auto stream = createStream(
+      initial_metadata,
+      TestMetadata{{Http::LowerCaseString("invalid-chars-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "not!base64" : "bm90IWJhc2U2NA"},
+                   {Http::LowerCaseString("internal-space-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "foo bar" : "Zm9vIGJhcg"}});
+
+  stream->sendServerTrailers(Status::WellKnownGrpcStatus::Ok, "", empty_metadata_, true);
+  dispatcher_helper_.runDispatcher();
+}
+
 // Validate that sending client initial metadata works.
 TEST_P(GrpcClientIntegrationTest, RequestClientInitialMetadata) {
   initialize();
@@ -587,10 +670,10 @@ TEST_P(GrpcClientIntegrationTest, RequestClientInitialMetadata) {
   dispatcher_helper_.runDispatcher();
 }
 
-// Demonstrates https://github.com/envoyproxy/envoy/issues/49627. Despite
-// grpc-trace-bin header already containing a base64-encoded value, EnvoyGrpc
-// and GoogleGrpc both base64-encode it a second time.
-TEST_P(GrpcClientIntegrationTest, TracerInjectedGrpcTraceBinIsDoubleEncoded) {
+// Validates https://github.com/envoyproxy/envoy/issues/49627: a tracer injecting an
+// already-Base64-encoded grpc-trace-bin header is not double-Base64-encoded by EnvoyGrpc or
+// GoogleGrpc.
+TEST_P(GrpcClientIntegrationTest, TracerInjectedGrpcTraceBinNotDoubleEncoded) {
   initialize();
   const std::string raw_trace_bin("\0foo", 4);
   const std::string single_encoded = Base64::encode(raw_trace_bin.data(), raw_trace_bin.size());
@@ -601,11 +684,7 @@ TEST_P(GrpcClientIntegrationTest, TracerInjectedGrpcTraceBinIsDoubleEncoded) {
                                });
 
   const std::string wire_trace_bin = stream_headers_->get_("grpc-trace-bin");
-  // BUG(https://github.com/envoyproxy/envoy/issues/49627): Wire value is double-Base64-encoded, so
-  // decoding once yields single_encoded instead of raw_trace_bin.
-  EXPECT_EQ(Base64::decodeWithoutPadding(wire_trace_bin), single_encoded);
-  EXPECT_EQ(Base64::decodeWithoutPadding(Base64::decodeWithoutPadding(wire_trace_bin)),
-            raw_trace_bin);
+  EXPECT_EQ(Base64::decodeWithoutPadding(wire_trace_bin), raw_trace_bin);
 
   request->sendReply();
   dispatcher_helper_.runDispatcher();

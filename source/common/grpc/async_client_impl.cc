@@ -8,6 +8,7 @@
 #include "source/common/grpc/common.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/strings/str_cat.h"
 
@@ -232,8 +233,11 @@ void AsyncStreamImpl::initialize(bool buffer_body_for_retry) {
   if (callbacks_.has_value()) {
     callbacks_->onCreateInitialMetadata(headers_message_->headers());
   }
-  // base64 encode on "-bin" metadata.
-  base64EscapeBinHeaders(headers_message_->headers());
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map")) {
+    // base64 encode on "-bin" metadata.
+    base64EscapeBinHeaders(headers_message_->headers());
+  }
   stream_->sendHeaders(headers_message_->headers(), false);
 }
 
