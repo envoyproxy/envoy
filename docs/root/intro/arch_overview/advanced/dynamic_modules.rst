@@ -253,10 +253,10 @@ requests, an admin request reads the values of the last poll.
 Each statistic is tagged with ``module_name``, which a load that holds a module that no other load
 holds sets to its configured
 :ref:`name <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>`,
-or else to its file name without the ``lib`` prefix and its extension, with a leading or trailing
-dot removed and each colon replaced by an underscore, and sums the loaded modules whose names give
-the same tag. Setting ``name`` keeps the series stable when the module
-file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
+or else to its file name without the ``lib`` prefix and its extension, and sums the loaded
+modules whose names give the same tag. Envoy sanitizes the tag as it does other stat names, so it
+drops a leading or trailing dot and turns each ``://``, ``:/`` or ``:`` into one underscore.
+Setting ``name`` keeps the series stable when the module file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
 file is named after it. A module built with the Rust SDK reports these statistics once it passes a
 ``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``. A
 ``TrackingAllocator`` reports after its first allocation.

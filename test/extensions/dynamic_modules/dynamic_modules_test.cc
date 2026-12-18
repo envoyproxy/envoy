@@ -342,6 +342,27 @@ TEST(LoadedModuleRegistry, RecordsEachLoadedObjectOnce) {
   EXPECT_FALSE(findLoadedModule("program_memory_usage").has_value());
 }
 
+// The load that holds an object that no other load holds names it, so a later load of the same
+// object under another name keeps the name of the first.
+TEST(LoadedModuleRegistry, FirstLoadNamesTheObject) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  absl::StatusOr<DynamicModulePtr> first = newDynamicModule(path, false, false, "first_name");
+  ASSERT_OK(first);
+  absl::StatusOr<DynamicModulePtr> second = newDynamicModule(path, false, false, "second_name");
+  ASSERT_OK(second);
+  std::optional<LoadedModule> loaded = findLoadedModule("first_name");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(2U, loaded->references);
+  EXPECT_FALSE(findLoadedModule("second_name").has_value());
+
+  first->reset();
+  loaded = findLoadedModule("first_name");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(1U, loaded->references);
+  second->reset();
+  EXPECT_FALSE(findLoadedModule("first_name").has_value());
+}
+
 // Registering a module again does not count another reference, which its destructor would never
 // release.
 TEST(LoadedModuleRegistry, RegisteringAgainDoesNothing) {
@@ -1108,6 +1129,24 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
   EXPECT_EQ(0U, gauge->value());
   EXPECT_EQ(22U, memoryRefusedAllocations(scope, "memory_module"));
   std::filesystem::remove(copy_path);
+}
+
+// The tag is the name sanitized as other stat names are, which drops a leading or trailing dot and
+// turns each "://", ":/" or ":" into one underscore.
+TEST(MemoryStatsReporter, TagIsTheSanitizedName) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false, false,
+                       ".team://memory:/usage:module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 0);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(100U, memoryReservedBytes(scope, "team_memory_usage_module"));
 }
 
 // A module that stays loaded after its last holder releases it keeps its refusals, so a later load
