@@ -1173,8 +1173,8 @@ WEAK_STUB(LbConfigRecordHistogramValue,
 WEAK_STUB(LbConfigHttpCallout,
           envoy_dynamic_module_callback_lb_config_http_callout(nullptr, nullptr, {nullptr, 0},
                                                                nullptr, 0, {nullptr, 0}, 0))
-WEAK_STUB(LbConfigEnableTimer, envoy_dynamic_module_callback_lb_config_enable_timer(nullptr, 0))
-WEAK_STUB(LbConfigDisableTimer, envoy_dynamic_module_callback_lb_config_disable_timer(nullptr))
+WEAK_STUB(LbConfigTimerEnable, envoy_dynamic_module_callback_lb_config_timer_enable(nullptr, 0))
+WEAK_STUB(LbConfigTimerDisable, envoy_dynamic_module_callback_lb_config_timer_disable(nullptr))
 WEAK_STUB(LbConfigScheduleOnServerInitialized,
           envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
               nullptr, envoy_dynamic_module_type_lb_config_init_mode_AsyncPending))

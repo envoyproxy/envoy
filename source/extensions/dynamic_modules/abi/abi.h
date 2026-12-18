@@ -14783,16 +14783,16 @@ void envoy_dynamic_module_on_lb_config_http_callout_done(
     envoy_dynamic_module_type_envoy_buffer* body_chunks, size_t body_chunks_size);
 
 /**
- * envoy_dynamic_module_on_lb_config_timer is called on the main thread when the periodic timer
- * fires. If the module does not implement this,
- * envoy_dynamic_module_callback_lb_config_enable_timer does nothing.
+ * envoy_dynamic_module_on_lb_config_timer_fired is called on the main thread when the periodic
+ * timer fires. If the module does not implement this,
+ * envoy_dynamic_module_callback_lb_config_timer_enable does nothing.
  *
  * Runs on the main thread concurrently with workers; shared config state must be synchronized.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
  */
-void envoy_dynamic_module_on_lb_config_timer(
+void envoy_dynamic_module_on_lb_config_timer_fired(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr);
 
@@ -15532,11 +15532,11 @@ envoy_dynamic_module_callback_lb_config_http_callout(
     envoy_dynamic_module_type_module_buffer body, uint64_t timeout_milliseconds);
 
 /**
- * envoy_dynamic_module_callback_lb_config_enable_timer is called by the module to arm a periodic
- * timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer and re-arms
- * until disable. In C, this is a no-op when the module does not implement
- * envoy_dynamic_module_on_lb_config_timer. Rust SDK modules always export this symbol. Must be
- * called on the main thread. Off the main thread a debug build aborts, and other builds do
+ * envoy_dynamic_module_callback_lb_config_timer_enable is called by the module to arm a periodic
+ * timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer_fired and
+ * re-arms until disable. In C, this is a no-op when the module does not implement
+ * envoy_dynamic_module_on_lb_config_timer_fired. Rust SDK modules always export this symbol. Must
+ * be called on the main thread. Off the main thread a debug build aborts, and other builds do
  * nothing. An interval of 0 re-arms at 0 and runs on every main-thread event loop iteration.
  *
  * Envoy stops the timer on its own only when it destroys the load balancer configuration, after
@@ -15547,19 +15547,19 @@ envoy_dynamic_module_callback_lb_config_http_callout(
  * @param interval_milliseconds is the timer interval in milliseconds.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-void envoy_dynamic_module_callback_lb_config_enable_timer(
+void envoy_dynamic_module_callback_lb_config_timer_enable(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     uint64_t interval_milliseconds);
 
 /**
- * envoy_dynamic_module_callback_lb_config_disable_timer is called by the module to stop the timer
+ * envoy_dynamic_module_callback_lb_config_timer_disable is called by the module to stop the timer
  * on the main thread. This is a no-op when the timer is not armed. Must be called on the main
  * thread. Off the main thread a debug build aborts, and other builds do nothing.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-void envoy_dynamic_module_callback_lb_config_disable_timer(
+void envoy_dynamic_module_callback_lb_config_timer_disable(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 /**

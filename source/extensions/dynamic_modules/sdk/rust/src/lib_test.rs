@@ -9508,7 +9508,7 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_http_callout(
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_timer_enable(
   _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
   interval_milliseconds: u64,
 ) {
@@ -9516,7 +9516,7 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_lb_config_disable_timer(
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_timer_disable(
   lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
 ) {
   LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
@@ -18632,7 +18632,7 @@ impl LoadBalancerConfig for RecordingLbConfig {
       .store(true, std::sync::atomic::Ordering::SeqCst);
   }
 
-  fn on_timer(&self, envoy_config: &dyn EnvoyLbConfig) {
+  fn on_timer_fired(&self, envoy_config: &dyn EnvoyLbConfig) {
     envoy_config.disable_timer();
     self.timer.store(true, std::sync::atomic::Ordering::SeqCst);
   }
@@ -18691,7 +18691,7 @@ fn test_lb_config_hooks_dispatch_to_the_trait() {
     assert!(!server_initialized.load(std::sync::atomic::Ordering::SeqCst));
 
     LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(0));
-    envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_on_lb_config_timer_fired(
       dummy_config_ptr,
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
     );
@@ -18732,7 +18732,7 @@ fn test_lb_config_default_hooks_are_noops() {
     None,
     None,
   );
-  inner.on_timer(&dummy_envoy_config);
+  inner.on_timer_fired(&dummy_envoy_config);
   inner.on_server_initialized(&dummy_envoy_config);
 
   let module_ptr = Box::into_raw(Box::new(inner));
@@ -18747,7 +18747,7 @@ fn test_lb_config_default_hooks_are_noops() {
       std::ptr::null(),
       0,
     );
-    envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_on_lb_config_timer_fired(
       std::ptr::null_mut(),
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
     );

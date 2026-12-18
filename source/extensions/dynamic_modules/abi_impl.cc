@@ -1165,10 +1165,10 @@ WEAK_STUB(envoy_dynamic_module_type_http_callout_init_result,
           envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_module_http_header*,
           size_t, envoy_dynamic_module_type_module_buffer, uint64_t)
 
-WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_enable_timer,
+WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_timer_enable,
                envoy_dynamic_module_type_lb_config_envoy_ptr, uint64_t)
 
-WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_disable_timer,
+WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_timer_disable,
                envoy_dynamic_module_type_lb_config_envoy_ptr)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized, false,
