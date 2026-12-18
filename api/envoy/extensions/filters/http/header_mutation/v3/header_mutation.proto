@@ -31,8 +31,10 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 //      ``disallowed_cookies`` are kept.
 //
 // The name of a cookie is the text before its first ``=``, without the whitespace around it. Every
-// cookie with a matching name is removed. An entry that has no ``=`` has no name, so it never
-// matches a list, and it is removed only when ``allowed_cookies`` is set.
+// cookie with a matching name is removed. An entry that has no ``=`` has no name, but some
+// parsers read its text as a name, so it is removed if its text, without the whitespace around it,
+// matches ``disallowed_cookies``. It never matches ``allowed_cookies``, so it is also removed
+// whenever ``allowed_cookies`` is set.
 //
 // The other cookies are kept unchanged, apart from the separators between them, which are
 // rewritten as ``"; "``, and the whitespace around each cookie, which is removed. If no cookie is

@@ -1474,6 +1474,17 @@ TEST_P(HeaderMutationCookieIntegrationTest, RemoveEveryRequestCookie) {
   EXPECT_EQ("", sendRequestWithCookies({"ad_id=1", "ad_id=2"}));
 }
 
+TEST_P(HeaderMutationCookieIntegrationTest, DisallowedRequestCookiesWithoutEquals) {
+  initializeFilter(R"EOF(
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "ad_id"
+)EOF");
+
+  EXPECT_EQ("session=abc; theme", sendRequestWithCookies({"session=abc; ad_id", "ad_id; theme"}));
+}
+
 } // namespace
 } // namespace HeaderMutation
 } // namespace HttpFilters

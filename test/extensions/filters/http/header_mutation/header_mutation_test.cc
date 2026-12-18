@@ -1118,8 +1118,47 @@ TEST_F(RequestCookieMutationTest, DisallowedCookies) {
   EXPECT_THAT(decodeCookies({"B=1; b=2"}), testing::ElementsAre("B=1"));
   // Whitespace around a name does not prevent a removal.
   EXPECT_THAT(decodeCookies({"a=1; b =2;\tb=3; id-z = 4"}), testing::ElementsAre("a=1"));
-  // An entry without '=' has no name and is kept.
+  // An entry without '=' that does not match is kept.
   EXPECT_THAT(decodeCookies({"flag; b=2"}), testing::ElementsAre("flag"));
+}
+
+TEST_F(RequestCookieMutationTest, DisallowedCookiesMatchEntriesWithoutEquals) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+        - prefix: "id-"
+  )EOF");
+
+  // Some parsers read an entry without '=' as a name with an empty value, so its whole text is
+  // matched against the disallowed list.
+  EXPECT_THAT(decodeCookies({"a=1; b"}), testing::ElementsAre("a=1"));
+  EXPECT_THAT(decodeCookies({"b; a=1; id-x"}), testing::ElementsAre("a=1"));
+  // Whitespace around the entry does not prevent a removal.
+  EXPECT_THAT(decodeCookies({"a=1;  b\t; c"}), testing::ElementsAre("a=1; c"));
+  // An entry left alone in its header removes the header.
+  EXPECT_THAT(decodeCookies({"a=1", "b"}), testing::ElementsAre("a=1"));
+  // Entries that do not match are kept, and the header is not modified.
+  EXPECT_THAT(decodeCookies({"a=1;bb;  c"}), testing::ElementsAre("a=1;bb;  c"));
+}
+
+TEST_F(RequestCookieMutationTest, EntriesWithoutEqualsAreNeverAllowed) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - exact: "a"
+        - exact: "flag"
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+  )EOF");
+
+  // An entry without '=' is removed when allowed_cookies is set, even if its text matches.
+  EXPECT_THAT(decodeCookies({"a=1; flag; b; flag=2"}), testing::ElementsAre("a=1; flag=2"));
 }
 
 TEST_F(RequestCookieMutationTest, IgnoreCase) {

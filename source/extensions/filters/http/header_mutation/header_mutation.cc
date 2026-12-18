@@ -156,11 +156,16 @@ Mutations::Mutations(const MutationsProto& config,
 
 bool Mutations::shouldKeepCookie(absl::string_view cookie) const {
   const std::optional<absl::string_view> name = cookieName(cookie);
+  if (!name.has_value()) {
+    // Parsers disagree on an entry without '=': some read it as a name with an empty value. Its
+    // whole text is therefore checked against the disallowed list, and it is never allowed.
+    return allowed_cookies_.empty() && !matchesAny(cookie, disallowed_cookies_);
+  }
   // A cookie that matches both lists is removed.
-  if (name.has_value() && matchesAny(*name, disallowed_cookies_)) {
+  if (matchesAny(*name, disallowed_cookies_)) {
     return false;
   }
-  return allowed_cookies_.empty() || (name.has_value() && matchesAny(*name, allowed_cookies_));
+  return allowed_cookies_.empty() || matchesAny(*name, allowed_cookies_);
 }
 
 bool Mutations::removesAnyCookie(const Http::HeaderMap::GetResult& cookie_headers) const {
