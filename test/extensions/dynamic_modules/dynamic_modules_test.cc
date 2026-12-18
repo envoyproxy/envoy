@@ -1245,6 +1245,31 @@ TEST(MemoryStatsReporter, OpenedModuleThatReportsNothingAtItsLoadCountsEveryRefu
   EXPECT_EQ(4U, memoryRefusedAllocations(scope, "opened_untracked_module"));
 }
 
+// A module whose count of refusals goes down adds none, and later refusals count from the lower
+// count.
+TEST(MemoryStatsReporter, RefusalsThatGoDownAddNothing) {
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(
+      testSharedObjectPath("program_memory_usage", "c"), false, false, "dropping_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 10);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "dropping_module"));
+
+  setMemoryUsage(**module, true, 100, 4);
+  timer->invokeCallback();
+  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "dropping_module"));
+
+  setMemoryUsage(**module, true, 100, 6);
+  timer->invokeCallback();
+  EXPECT_EQ(12U, memoryRefusedAllocations(scope, "dropping_module"));
+}
+
 // A static module runs its program init at every load, so its first report after a load is the
 // baseline, and the refusals that it reported earlier do not count.
 TEST(MemoryStatsReporter, StaticModuleCountsOnlyRefusalsAfterItsFirstReport) {

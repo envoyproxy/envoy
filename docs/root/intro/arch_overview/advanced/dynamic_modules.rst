@@ -256,10 +256,11 @@ holds sets to its configured
 or else to its file name without the ``lib`` prefix and its extension, and sums the loaded
 modules whose names give the same tag. Envoy sanitizes the tag as it does other stat names, so it
 drops a leading or trailing dot and turns each ``://``, ``:/`` or ``:`` into one underscore.
-Setting ``name`` keeps the series stable when the module file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
-file is named after it. A module built with the Rust SDK reports these statistics once it passes a
-``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``. A
-``TrackingAllocator`` reports after its first allocation.
+Setting ``name`` keeps the series stable when the module file changes. A remote module without a
+``name`` gets a series for each SHA-256, since its cached file is named after it. A module built
+with the Rust SDK reports these statistics once it passes a ``MemoryUsageSource``, such as its
+``TrackingAllocator``, to ``memory::report_memory_usage``. A ``TrackingAllocator`` reports after
+its first allocation.
 
 .. csv-table::
   :header: Name, Type, Description
