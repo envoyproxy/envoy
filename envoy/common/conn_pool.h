@@ -116,6 +116,9 @@ enum class PoolFailureReason {
   RemoteConnectionFailure,
   // A timeout occurred while creating a new connection.
   Timeout,
+  // The stream waited in the pool's pending queue longer than the cluster's pending request
+  // timeout. This alone does not show that the host failed.
+  PendingTimeout,
 };
 
 /**
