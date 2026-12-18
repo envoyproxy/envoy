@@ -529,12 +529,18 @@ TEST_F(EnrichedMetricSnapshotTest, ReferencesOutliveSnapshot) {
 
   ASSERT_EQ(counters.size(), 4);
   EXPECT_EQ(counters[0]->name(), "envoy.upstream_rq_2xx");
+  EXPECT_EQ(symbol_table_.toString(counters[0]->statName()), "envoy.upstream_rq_2xx");
+  EXPECT_EQ(symbol_table_.toString(counters[0]->tagExtractedStatName()), "envoy.upstream_rq_2xx");
   EXPECT_EQ(counters[0]->tags().back().value_, "prod");
   EXPECT_EQ(counters[1]->name(), "upstream_rq_5xx");
   EXPECT_EQ(counters[3]->name(), "syn.count");
+  EXPECT_EQ(symbol_table_.toString(counters[3]->statName()), "syn.count");
+  EXPECT_EQ(symbol_table_.toString(counters[3]->tagExtractedStatName()), "syn.count");
   ASSERT_EQ(gauges.size(), 3);
   EXPECT_EQ(gauges[0]->name(), "membership_total");
   EXPECT_EQ(gauges[2]->name(), "syn.gauge");
+  EXPECT_EQ(symbol_table_.toString(gauges[2]->statName()), "syn.gauge");
+  EXPECT_EQ(symbol_table_.toString(gauges[2]->tagExtractedStatName()), "syn.gauge");  ASSERT_EQ(histograms.size(), 2);
   ASSERT_EQ(histograms.size(), 2);
   EXPECT_EQ(histograms[0]->name(), "upstream_rq_time");
 
