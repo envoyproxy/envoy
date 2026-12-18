@@ -30,21 +30,18 @@ To configure traffic tapping, add an ``envoy.transport_sockets.tap`` transport s
 :ref:`configuration <envoy_v3_api_msg_extensions.filters.http.tap.v3.Tap>` to the listener
 or cluster. For a plain text socket this might look like:
 
-.. literalinclude:: _include/traffic_tapping_plain_text.yaml
-   :language: yaml
-   :lines: 29-45
-   :linenos:
-   :lineno-start: 29
-   :caption: :download:`traffic_tapping_plain_text.yaml <_include/traffic_tapping_plain_text.yaml>`
+.. yamlinclude:: _include/traffic_tapping_plain_text.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      transport_socket
 
 For a TLS socket, this will be:
 
-.. literalinclude:: _include/traffic_tapping_ssl.yaml
-   :language: yaml
-   :lines: 44-60
-   :linenos:
-   :lineno-start: 44
-   :caption: :download:`traffic_tapping_ssl.yaml <_include/traffic_tapping_ssl.yaml>`
+.. yamlinclude:: _include/traffic_tapping_ssl.yaml
+   :path:
+      static_resources.clusters[name=service-https]
+      transport_socket
 
 where the TLS context configuration replaces any existing :ref:`downstream
 <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>` or :ref:`upstream

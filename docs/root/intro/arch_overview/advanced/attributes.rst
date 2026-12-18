@@ -185,6 +185,21 @@ declaration in the following order:
   returned as a map from the field names to the field values.
 * Otherwise, the value is returned as the serialized bytes.
 
+Typed dynamic metadata is available through ``metadata.typed_filter_metadata``,
+a map from the namespace to a ``google.protobuf.Any``. The ``Any`` is unpacked
+into its message type when that type is compiled into Envoy, so its fields can
+be read directly. For example, the token usage record published by the
+:ref:`AI Protocol Manager <config_http_filters_ai_protocol_manager_token_usage_cel>`
+filter:
+
+.. code-block:: text
+
+  metadata.typed_filter_metadata['envoy.ai.token_usage'].output_tokens
+
+An unset wrapper field such as ``google.protobuf.UInt64Value`` reads as its
+zero value rather than ``null``; test for presence with ``has()`` to tell the
+two apart. Enum fields read as integers.
+
 Note that these attributes may change during the life of a request as the data can be
 updated by filters at any point.
 

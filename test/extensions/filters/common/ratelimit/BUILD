@@ -13,13 +13,20 @@ envoy_package()
 envoy_cc_test(
     name = "ratelimit_impl_test",
     srcs = ["ratelimit_impl_test.cc"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_small"},
+    },
     deps = [
         "//source/common/http:header_map_lib",
         "//source/common/http:headers_lib",
         "//source/extensions/filters/common/ratelimit:ratelimit_lib",
+        "//test/mocks/event:event_mocks",
         "//test/mocks/grpc:grpc_mocks",
+        "//test/mocks/server:server_factory_context_mocks",
         "//test/mocks/tracing:tracing_mocks",
+        "//test/mocks/upstream:cluster_info_mocks",
+        "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/service/ratelimit/v3:pkg_cc_proto",
     ],

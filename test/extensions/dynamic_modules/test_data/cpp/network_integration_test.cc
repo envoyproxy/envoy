@@ -254,5 +254,112 @@ public:
 
 REGISTER_NETWORK_FILTER_CONFIG_FACTORY(DynamicMetadataConfigFactory, "dynamic_metadata");
 
+// Closes a new connection when the load shed point named in the filter config sheds it.
+class LoadShedPointFilter : public NetworkFilter {
+public:
+  LoadShedPointFilter(NetworkFilterHandle& handle, bool shed_load)
+      : handle_(handle), shed_load_(shed_load) {}
+
+  NetworkFilterStatus onNewConnection() override {
+    if (!shed_load_) {
+      return NetworkFilterStatus::Continue;
+    }
+    handle_.close(NetworkConnectionCloseType::NoFlush);
+    return NetworkFilterStatus::Stop;
+  }
+  NetworkFilterStatus onRead(NetworkBuffer&, bool) override {
+    return NetworkFilterStatus::Continue;
+  }
+  NetworkFilterStatus onWrite(NetworkBuffer&, bool) override {
+    return NetworkFilterStatus::Continue;
+  }
+  void onEvent(NetworkConnectionEvent) override {}
+  void onDestroy() override {}
+
+private:
+  NetworkFilterHandle& handle_;
+  const bool shed_load_;
+};
+
+class LoadShedPointFactory : public NetworkFilterFactory {
+public:
+  explicit LoadShedPointFactory(std::unique_ptr<LoadShedPoint> load_shed_point)
+      : load_shed_point_(std::move(load_shed_point)) {}
+
+  std::unique_ptr<NetworkFilter> create(NetworkFilterHandle& handle) override {
+    return std::make_unique<LoadShedPointFilter>(handle, load_shed_point_ != nullptr &&
+                                                             load_shed_point_->shouldShedLoad());
+  }
+
+private:
+  const std::unique_ptr<LoadShedPoint> load_shed_point_;
+};
+
+class LoadShedPointConfigFactory : public NetworkFilterConfigFactory {
+public:
+  std::unique_ptr<NetworkFilterFactory> create(NetworkFilterConfigHandle& handle,
+                                               std::string_view config) override {
+    return std::make_unique<LoadShedPointFactory>(handle.getLoadShedPoint(config));
+  }
+};
+
+REGISTER_NETWORK_FILTER_CONFIG_FACTORY(LoadShedPointConfigFactory, "load_shed_point");
+
+// Enables the write buffer drained event on new connection and counts each event that finds the
+// connection's write buffer empty.
+class WriteBufferDrainedFilter : public NetworkFilter {
+public:
+  WriteBufferDrainedFilter(NetworkFilterHandle& handle, MetricID drained_total)
+      : handle_(handle), drained_total_(drained_total) {}
+
+  NetworkFilterStatus onNewConnection() override {
+    const bool enabled = handle_.enableWriteBufferDrainedEvents();
+    assert(enabled);
+    static_cast<void>(enabled);
+    return NetworkFilterStatus::Continue;
+  }
+  NetworkFilterStatus onRead(NetworkBuffer&, bool) override {
+    return NetworkFilterStatus::Continue;
+  }
+  NetworkFilterStatus onWrite(NetworkBuffer&, bool) override {
+    return NetworkFilterStatus::Continue;
+  }
+  void onEvent(NetworkConnectionEvent) override {}
+  void onDestroy() override {}
+
+  void onWriteBufferDrained() override {
+    if (handle_.getConnectionWriteBufferLength() == std::optional<uint64_t>(0)) {
+      handle_.incrementCounterValue(drained_total_, 1);
+    }
+  }
+
+private:
+  NetworkFilterHandle& handle_;
+  const MetricID drained_total_;
+};
+
+class WriteBufferDrainedFactory : public NetworkFilterFactory {
+public:
+  explicit WriteBufferDrainedFactory(MetricID drained_total) : drained_total_(drained_total) {}
+
+  std::unique_ptr<NetworkFilter> create(NetworkFilterHandle& handle) override {
+    return std::make_unique<WriteBufferDrainedFilter>(handle, drained_total_);
+  }
+
+private:
+  const MetricID drained_total_;
+};
+
+class WriteBufferDrainedConfigFactory : public NetworkFilterConfigFactory {
+public:
+  std::unique_ptr<NetworkFilterFactory> create(NetworkFilterConfigHandle& handle,
+                                               std::string_view) override {
+    return std::make_unique<WriteBufferDrainedFactory>(
+        handle.defineCounter("write_buffer_drained_total").first);
+  }
+};
+
+REGISTER_NETWORK_FILTER_CONFIG_FACTORY(WriteBufferDrainedConfigFactory, "write_buffer_drained");
+
 } // namespace DynamicModules
 } // namespace Envoy

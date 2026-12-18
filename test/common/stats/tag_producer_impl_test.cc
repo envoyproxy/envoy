@@ -119,36 +119,27 @@ TEST_F(TagProducerTest, DuplicateConfigTagBehavior) {
   }
 }
 
-TEST_F(TagProducerTest, DuplicateConfigCliTagBehavior) {
-  addSpecifier(tag_name_values_.RESPONSE_CODE, "\\.(response_code=(\\d{3}));");
-  {
-    auto producer = TagProducerImpl::createTagProducer(stats_config_,
-                                                       {{tag_name_values_.RESPONSE_CODE, "fixed"}})
-                        .value();
-    TagVector tags;
-    const std::string stat_name = "cluster.xds-grpc.response_code=300;upstream_rq_200";
-    std::string extracted_name;
-    EXPECT_LOG_CONTAINS("warn", "Skipping duplicate tag",
-                        extracted_name = producer->produceTags(stat_name, tags));
-    EXPECT_TRUE(extracted_name == "cluster.;upstream_rq_200" ||
-                extracted_name == "cluster.response_code=300;upstream_rq" ||
-                extracted_name == stat_name)
-        << "extracted_name=" << extracted_name;
-    checkTags(
-        TagVector{
-            {tag_name_values_.RESPONSE_CODE, "*"},
-            {tag_name_values_.CLUSTER_NAME, "xds-grpc"},
-        },
-        tags);
-  }
+TEST_F(TagProducerTest, CliTagWithSameNameDoesNotAffectExtraction) {
+  auto producer =
+      TagProducerImpl::createTagProducer(stats_config_, {{tag_name_values_.RESPONSE_CODE, "fixed"}})
+          .value();
+  TagVector tags;
+  EXPECT_NO_LOGS(producer->produceTags("cluster.xds-grpc.upstream_rq_200", tags));
+  EXPECT_EQ(findTag(tags, tag_name_values_.RESPONSE_CODE), "200");
+  EXPECT_EQ(findTag(tags, tag_name_values_.CLUSTER_NAME), "xds-grpc");
+  EXPECT_THAT(producer->fixedTags(),
+              testing::ElementsAre(Tag{tag_name_values_.RESPONSE_CODE, "fixed"}));
 }
 
-TEST_F(TagProducerTest, Fixed) {
+TEST_F(TagProducerTest, FixedTagsAreNotProduced) {
   const TagVector tag_config{{"my-tag", "fixed"}};
+  auto& specifier = *stats_config_.mutable_stats_tags()->Add();
+  specifier.set_tag_name("tag2");
+  specifier.set_fixed_value("value2");
   auto producer(TagProducerImpl::createTagProducer(stats_config_, tag_config).value());
   TagVector tags;
   EXPECT_EQ("stat-name", producer->produceTags("stat-name", tags));
-  checkTags(tag_config, tags);
+  EXPECT_TRUE(tags.empty());
 }
 
 // Test that fixed tags both from cli and from stats_config are returned from `fixedTags()`.
@@ -168,6 +159,35 @@ TEST_F(TagProducerTest, FixedTags) {
                         {"my-tag", "fixed"},
                         {"tag2", "value2"},
                     }));
+}
+
+TEST_F(TagProducerTest, CliFixedTagTakesPrecedenceOverConfigFixedTag) {
+  auto& specifier = *stats_config_.mutable_stats_tags()->Add();
+  specifier.set_tag_name("my-tag");
+  specifier.set_fixed_value("from-config");
+  auto& specifier2 = *stats_config_.mutable_stats_tags()->Add();
+  specifier2.set_tag_name("tag2");
+  specifier2.set_fixed_value("value2");
+  auto& duplicate = *stats_config_.mutable_stats_tags()->Add();
+  duplicate.set_tag_name("tag2");
+  duplicate.set_fixed_value("value3");
+
+  auto producer =
+      TagProducerImpl::createTagProducer(stats_config_, {{"my-tag", "from-cli"}}).value();
+  EXPECT_THAT(producer->fixedTags(), testing::ElementsAreArray(TagVector{
+                                         {"my-tag", "from-cli"},
+                                         {"tag2", "value2"},
+                                     }));
+}
+
+TEST_F(TagProducerTest, RepeatedCliTagKeepsFirstValue) {
+  auto producer = TagProducerImpl::createTagProducer(
+                      stats_config_, {{"my-tag", "first"}, {"other", "x"}, {"my-tag", "second"}})
+                      .value();
+  EXPECT_THAT(producer->fixedTags(), testing::ElementsAreArray(TagVector{
+                                         {"my-tag", "first"},
+                                         {"other", "x"},
+                                     }));
 }
 
 // The default CLUSTER_NAME extractor is tokenized ("cluster.$.**") and captures the first token;
@@ -203,7 +223,10 @@ TEST_F(TagProducerTest, OverrideWithFixedValueReplacesDefaultTag) {
   auto producer = TagProducerImpl::createTagProducer(stats_config_, {}).value();
   TagVector tags;
   producer->produceTags(kClusterStatName, tags);
-  EXPECT_EQ(findTag(tags, tag_name_values_.CLUSTER_NAME), "fixed-cluster");
+  // The fixed value is exported as a fixed tag of the store, and the default extractor is skipped.
+  EXPECT_EQ(findTag(tags, tag_name_values_.CLUSTER_NAME), std::nullopt);
+  EXPECT_THAT(producer->fixedTags(),
+              testing::ElementsAre(Tag{tag_name_values_.CLUSTER_NAME, "fixed-cluster"}));
 }
 
 TEST_F(TagProducerTest, OverrideEmptyRegexReenablesDefault) {
@@ -250,7 +273,8 @@ TEST(UtilityTest, createTagProducerWithDefaultTgs) {
   Stats::TagVector tags;
   auto extracted_name = producer->produceTags("http.config_test.rq_total", tags);
   EXPECT_EQ(extracted_name, "http.rq_total");
-  EXPECT_EQ(tags.size(), 2);
+  EXPECT_EQ(tags.size(), 1);
+  EXPECT_THAT(producer->fixedTags(), testing::ElementsAre(Tag{"foo", "bar"}));
 }
 
 } // namespace Stats

@@ -42,7 +42,7 @@ public:
   void onUpstreamConnectionEstablished() override;
 
   // Http::StreamFilterBase
-  void onDestroy() override { callbacks_->removeDownstreamWatermarkCallbacks(*this); }
+  void onDestroy() override;
 
   // Http::StreamDecoderFilter
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers,
@@ -103,6 +103,8 @@ public:
   std::optional<bool> latched_end_stream_;
   // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
   bool calling_encode_ = false;
+  // True once the codec delivered end of stream or reset; the stream must not be touched after.
+  bool codec_stream_complete_ = false;
 
 private:
   struct ScopedEncodingTracker {
@@ -116,6 +118,11 @@ private:
   }
   bool maybeHandleDeferredReset();
   std::string deferredResetDetails() const;
+  // Number of readDisable(true) calls applied to the upstream stream by this filter.
+  uint32_t upstream_read_disable_count_{0};
+  // High watermarks observed while no upstream stream existed (pre-onPoolReady or post-clear), so
+  // their matching low watermarks do not prematurely undo active readDisable(true) calls.
+  uint32_t unapplied_high_watermarks_{0};
 };
 
 class UpstreamCodecFilterFactory

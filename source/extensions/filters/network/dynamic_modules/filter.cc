@@ -1,5 +1,7 @@
 #include "source/extensions/filters/network/dynamic_modules/filter.h"
 
+#include "source/common/stream_info/stream_id_provider_impl.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace DynamicModules {
@@ -46,6 +48,12 @@ void DynamicModuleNetworkFilter::initializeInModuleFilter() {
 }
 
 void DynamicModuleNetworkFilter::destroy() {
+  // Stop the schedulers before the destroy hook, which may join a module thread that is committing
+  // an event. Setting destroyed_ first keeps a scheduler created by the hook inactive.
+  destroyed_ = true;
+  if (scheduler_target_ != nullptr) {
+    scheduler_target_->clear();
+  }
   // Cancel all pending HTTP callouts before destroying the filter.
   for (auto& callout : http_callouts_) {
     if (callout.second->request_ != nullptr) {
@@ -60,14 +68,29 @@ void DynamicModuleNetworkFilter::destroy() {
   }
   // Clear the cached dispatcher so any concurrent foreign-thread `commit()` short-circuits.
   cached_dispatcher_.store(nullptr, std::memory_order_release);
-  destroyed_ = true;
+}
+
+const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleNetworkFilter>&
+DynamicModuleNetworkFilter::ensureSchedulerTarget() {
+  if (scheduler_target_ == nullptr) {
+    scheduler_target_ =
+        std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleNetworkFilter>>();
+    // Otherwise initializeReadFilterCallbacks() initializes it, or it stays inactive after the
+    // teardown.
+    if (read_callbacks_ != nullptr && !destroyed_) {
+      scheduler_target_->initialize(read_callbacks_->connection().dispatcher(), weak_from_this());
+    }
+  }
+  return scheduler_target_;
 }
 
 void DynamicModuleNetworkFilter::initializeReadFilterCallbacks(
     Network::ReadFilterCallbacks& callbacks) {
   read_callbacks_ = &callbacks;
-  // Publish the worker dispatcher for cross-thread `commit()`; see `dispatcher()`.
   cached_dispatcher_.store(&callbacks.connection().dispatcher(), std::memory_order_release);
+  if (scheduler_target_ != nullptr && !destroyed_) {
+    scheduler_target_->initialize(callbacks.connection().dispatcher(), weak_from_this());
+  }
 
   worker_index_ = callbacks.connection().dispatcher().workerId().value_or(0);
 
@@ -85,6 +108,14 @@ void DynamicModuleNetworkFilter::initializeWriteFilterCallbacks(
 }
 
 Network::FilterStatus DynamicModuleNetworkFilter::onNewConnection() {
+  // A connection closed before this call raises no later close event to stop the flush timer.
+  if (!config_->access_logs_.empty() && connection().state() == Network::Connection::State::Open) {
+    startAccessLogs();
+    // An access logger can close the connection while it writes the start record.
+    if (connection().state() != Network::Connection::State::Open) {
+      return Network::FilterStatus::StopIteration;
+    }
+  }
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     if (read_callbacks_ != nullptr) {
@@ -92,11 +123,13 @@ Network::FilterStatus DynamicModuleNetworkFilter::onNewConnection() {
     }
     return Network::FilterStatus::StopIteration;
   }
+  new_connection_passed_to_module_ = true;
   auto status = config_->on_network_filter_new_connection_(thisAsVoidPtr(), in_module_filter_);
   return toEnvoyFilterStatus(status);
 }
 
 Network::FilterStatus DynamicModuleNetworkFilter::onData(Buffer::Instance& data, bool end_stream) {
+  read_end_stream_seen_ |= end_stream;
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return Network::FilterStatus::Continue;
@@ -112,6 +145,7 @@ Network::FilterStatus DynamicModuleNetworkFilter::onData(Buffer::Instance& data,
 }
 
 Network::FilterStatus DynamicModuleNetworkFilter::onWrite(Buffer::Instance& data, bool end_stream) {
+  write_end_stream_seen_ |= end_stream;
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return Network::FilterStatus::Continue;
@@ -128,12 +162,79 @@ Network::FilterStatus DynamicModuleNetworkFilter::onWrite(Buffer::Instance& data
 }
 
 void DynamicModuleNetworkFilter::onEvent(Network::ConnectionEvent event) {
+  if (!config_->access_logs_.empty() && (event == Network::ConnectionEvent::RemoteClose ||
+                                         event == Network::ConnectionEvent::LocalClose)) {
+    connection().streamInfo().downstreamTiming().onDownstreamConnectionEnd(
+        connection().dispatcher().timeSource());
+    // The filter can outlive the connection, so the timer is destroyed here on the worker.
+    access_log_flush_timer_.reset();
+  }
+  if (event == Network::ConnectionEvent::RemoteClose ||
+      event == Network::ConnectionEvent::LocalClose) {
+    // Nothing more can be written once the connection has closed, and the filter can outlive it,
+    // so a pending delivery is cancelled here on the worker. The module can close the connection
+    // from inside that delivery, so this can destroy the callback that is running. That is safe
+    // because deliverWriteBufferDrained() touches nothing of the callback after the module returns.
+    write_buffer_drained_callback_.reset();
+  }
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return;
   }
   config_->on_network_filter_event_(thisAsVoidPtr(), in_module_filter_,
                                     toAbiConnectionEvent(event));
+}
+
+void DynamicModuleNetworkFilter::log(const Formatter::Context& log_context,
+                                     const StreamInfo::StreamInfo& stream_info) {
+  for (const AccessLog::InstanceSharedPtr& access_log : config_->access_logs_) {
+    access_log->log(log_context, stream_info);
+  }
+}
+
+void DynamicModuleNetworkFilter::flushAccessLog(AccessLog::AccessLogType access_log_type) {
+  if (config_->access_logs_.empty()) {
+    return;
+  }
+  const StreamInfo::StreamInfo& stream_info = connection().streamInfo();
+  const Formatter::Context log_context{nullptr, nullptr, nullptr, {}, access_log_type};
+  log(log_context, stream_info);
+  if (access_log_type != AccessLog::AccessLogType::TcpPeriodic) {
+    return;
+  }
+  const SystemTime now = connection().dispatcher().timeSource().systemTime();
+  if (const StreamInfo::BytesMeterSharedPtr& meter = stream_info.getDownstreamBytesMeter();
+      meter != nullptr) {
+    meter->takeDownstreamPeriodicLoggingSnapshot(now);
+  }
+  if (const StreamInfo::BytesMeterSharedPtr& meter = stream_info.getUpstreamBytesMeter();
+      meter != nullptr) {
+    meter->takeDownstreamPeriodicLoggingSnapshot(now);
+  }
+}
+
+void DynamicModuleNetworkFilter::startAccessLogs() {
+  StreamInfo::StreamInfo& stream_info = connection().streamInfo();
+  if (!stream_info.getStreamIdProvider().has_value()) {
+    stream_info.setStreamIdProvider(
+        std::make_shared<StreamInfo::StreamIdProviderImpl>(config_->random_generator_->uuid()));
+  }
+  if (config_->access_log_flush_interval_.has_value()) {
+    access_log_flush_timer_ =
+        connection().dispatcher().createTimer([this]() -> void { onAccessLogFlushInterval(); });
+    access_log_flush_timer_->enableTimer(*config_->access_log_flush_interval_);
+  }
+  if (config_->flush_access_log_on_start_) {
+    flushAccessLog(AccessLog::AccessLogType::TcpConnectionStart);
+  }
+}
+
+void DynamicModuleNetworkFilter::onAccessLogFlushInterval() {
+  flushAccessLog(AccessLog::AccessLogType::TcpPeriodic);
+  // An access logger can close the connection, which destroys the timer.
+  if (access_log_flush_timer_ != nullptr) {
+    access_log_flush_timer_->enableTimer(*config_->access_log_flush_interval_);
+  }
 }
 
 void DynamicModuleNetworkFilter::onScheduled(uint64_t event_id) {
@@ -159,6 +260,79 @@ void DynamicModuleNetworkFilter::onBelowWriteBufferLowWatermark() {
     return;
   }
   config_->on_network_filter_below_write_buffer_low_watermark_(thisAsVoidPtr(), in_module_filter_);
+}
+
+bool DynamicModuleNetworkFilter::enableWriteBufferDrainedEvents() {
+  if (read_callbacks_ == nullptr) {
+    return false;
+  }
+  // A connection that reports its write buffer is one whose writes go through it, so it also
+  // raises bytes-sent callbacks. QUIC reports none, and its addBytesSentCallback is unsupported.
+  if (!connection().writeBufferLength().has_value()) {
+    return false;
+  }
+  if (write_buffer_drained_events_enabled_) {
+    return true;
+  }
+  write_buffer_drained_events_enabled_ = true;
+  // The filter owns the callback and resets it on close, so it never runs after the filter is gone.
+  write_buffer_drained_callback_ = connection().dispatcher().createSchedulableCallback(
+      [this]() { deliverWriteBufferDrained(); });
+  // The connection keeps its bytes-sent callbacks for its whole life, so the callback holds the
+  // filter weakly and unregisters itself once the filter is gone.
+  connection().addBytesSentCallback([weak_filter = weak_from_this()](uint64_t) {
+    auto filter = weak_filter.lock();
+    if (filter == nullptr || filter->isDestroyed()) {
+      return false;
+    }
+    filter->scheduleWriteBufferDrained();
+    return true;
+  });
+  return true;
+}
+
+void DynamicModuleNetworkFilter::scheduleWriteBufferDrained() {
+  if (write_buffer_drained_callback_ == nullptr) {
+    return;
+  }
+  const std::optional<uint64_t> buffered = connection().writeBufferLength();
+  if (!buffered.has_value() || *buffered != 0) {
+    return;
+  }
+  // Bytes-sent callbacks run on Envoy's write path, which can be nested inside one of this
+  // filter's hooks: for example, start_downstream_secure_transport called from on_read flushes the
+  // clear-text bytes first. Calling the module there would enter it again while that hook is still
+  // running, so the event is delivered from the dispatcher once the current call stack returns.
+  write_buffer_drained_callback_->scheduleCallbackCurrentIteration();
+}
+
+void DynamicModuleNetworkFilter::deliverWriteBufferDrained() {
+  // The connection can have started closing, ended in both directions, or taken more bytes since
+  // the delivery was scheduled. A FlushWrite or FlushWriteAndDelay close leaves it Closing; a
+  // NoFlush close, a peer reset and a transport socket close reset the callback when the connection
+  // raises its close event. A connection whose two directions have both ended can still be Open
+  // until it closes, so the end of stream this filter saw each way is checked too. Those flags see
+  // only what reaches this filter: if a read filter ahead of it stops iteration on the read that
+  // ends the stream, the delivery can still run once just before the close.
+  if (isDestroyed() || read_callbacks_ == nullptr ||
+      connection().state() != Network::Connection::State::Open ||
+      (read_end_stream_seen_ && write_end_stream_seen_)) {
+    return;
+  }
+  const std::optional<uint64_t> buffered = connection().writeBufferLength();
+  if (!buffered.has_value() || *buffered != 0) {
+    // A later write that empties the buffer schedules the delivery again.
+    return;
+  }
+  onWriteBufferDrained();
+}
+
+void DynamicModuleNetworkFilter::onWriteBufferDrained() {
+  HookScope hook_scope(*this);
+  if (in_module_filter_ == nullptr || config_->on_network_filter_write_buffer_drained_ == nullptr) {
+    return;
+  }
+  config_->on_network_filter_write_buffer_drained_(thisAsVoidPtr(), in_module_filter_);
 }
 
 void DynamicModuleNetworkFilter::continueReading() {

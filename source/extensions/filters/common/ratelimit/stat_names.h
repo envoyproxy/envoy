@@ -19,7 +19,9 @@ struct StatNames {
         error_(pool_.add(createPoolStatName(stat_prefix, "error"))),
         failure_mode_allowed_(pool_.add(createPoolStatName(stat_prefix, "failure_mode_allowed"))),
         over_limit_(pool_.add(createPoolStatName(stat_prefix, "over_limit"))),
-        shadow_over_limit_(pool_.add(createPoolStatName(stat_prefix, "shadow_over_limit"))) {}
+        over_limit_overridden_(pool_.add(createPoolStatName(stat_prefix, "over_limit_overridden"))),
+        shadow_over_limit_(pool_.add(createPoolStatName(stat_prefix, "shadow_over_limit"))),
+        stream_done_error_(pool_.add(createPoolStatName(stat_prefix, "stream_done_error"))) {}
 
   // This generates ratelimit.<optional stat_prefix>.name
   const std::string createPoolStatName(const std::string& stat_prefix, const std::string& name) {
@@ -32,7 +34,9 @@ struct StatNames {
   Stats::StatName error_;
   Stats::StatName failure_mode_allowed_;
   Stats::StatName over_limit_;
+  Stats::StatName over_limit_overridden_;
   Stats::StatName shadow_over_limit_;
+  Stats::StatName stream_done_error_;
 };
 
 } // namespace RateLimit

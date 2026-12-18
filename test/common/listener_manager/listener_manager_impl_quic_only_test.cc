@@ -224,7 +224,8 @@ filter_chain_matcher:
   auto& quic_socket_factory = dynamic_cast<const Quic::QuicServerTransportSocketFactory&>(
       filter_chain->transportSocketFactory());
   EXPECT_TRUE(quic_socket_factory.implementsSecureTransport());
-  auto [cert, key] = quic_socket_factory.getTlsCertificateAndKey("", nullptr);
+  auto [cert, key] =
+      quic_socket_factory.getTlsCertificateAndKey("", nullptr, /*count_selection=*/false);
   EXPECT_TRUE(cert != nullptr);
   EXPECT_TRUE(key != nullptr);
   EXPECT_TRUE(listener_factory_.socket_->socket_is_open_);
@@ -592,7 +593,8 @@ udp_listener_config:
 
 #if defined(ENVOY_ENABLE_QUIC)
   EXPECT_THROW_WITH_REGEX(addOrUpdateListener(listener_proto), EnvoyException,
-                          "wrong transport socket config specified for quic transport socket");
+                          "Unable to unpack as "
+                          "envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport");
 #else
   EXPECT_THROW_WITH_REGEX(addOrUpdateListener(listener_proto), EnvoyException,
                           "QUIC is configured but not enabled in the build.");
@@ -906,7 +908,7 @@ udp_listener_config:
 TEST_P(ListenerManagerImplQuicOnlyTest, QuicListenerAddressUpdateIsNotInPlace) {
   const envoy::config::listener::v3::Listener listener_proto =
       parseListenerFromV3Yaml(getBasicConfig());
-  auto listener = *ListenerImpl::create(listener_proto, "", *manager_, "foo", true, false, 0);
+  auto listener = *ListenerImpl::create(listener_proto, "", *manager_, "foo", true, false, 0, 0);
   auto socket_factory = std::make_unique<testing::NiceMock<Network::MockListenSocketFactory>>();
   ON_CALL(*socket_factory, localAddress())
       .WillByDefault(

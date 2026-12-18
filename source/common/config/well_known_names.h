@@ -91,6 +91,8 @@ public:
   const std::string CLUSTER_NAME = "envoy.cluster_name";
   // Health check name tag
   const std::string HEALTH_CHECK_NAME = "envoy.health_check_name";
+  // Transport socket match name tag, for cluster.<name>.transport_socket.<match_name>.* stats
+  const std::string TRANSPORT_SOCKET_MATCH = "envoy.transport_socket_match";
   // Originating zone of a cluster's upstream per-zone stats
   const std::string UPSTREAM_FROM_ZONE = "envoy.upstream_from_zone";
   // Destination zone of a cluster's upstream per-zone stats
@@ -133,6 +135,8 @@ public:
   const std::string DNS_FILTER_PREFIX = "envoy.dns_filter_prefix";
   // Stats prefix for the Connection limit filter
   const std::string CONNECTION_LIMIT_PREFIX = "envoy.connection_limit_prefix";
+  // Stats prefix for a request mirror policy
+  const std::string MIRROR_PREFIX = "envoy.mirror_prefix";
   // Stats prefix for the RBAC network filter
   const std::string RBAC_PREFIX = "envoy.rbac_prefix";
   // Rules/shadow rules stats prefix for the RBAC network filter

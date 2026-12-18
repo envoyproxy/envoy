@@ -4,6 +4,7 @@ load(
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_cc_dyn_module_test",
     "envoy_extension_cc_test",
 )
 
@@ -20,6 +21,13 @@ envoy_extension_cc_test(
         "//test/extensions/dynamic_modules/test_data/c:tracer_no_op",
     ],
     extension_names = ["envoy.tracers.dynamic_modules"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//source/common/stats:custom_stat_namespaces_lib",
         "//source/extensions/tracers/dynamic_modules:config",
@@ -32,7 +40,7 @@ envoy_extension_cc_test(
     ],
 )
 
-envoy_extension_cc_test(
+envoy_extension_cc_dyn_module_test(
     name = "tracer_test",
     srcs = ["tracer_test.cc"],
     data = [
@@ -41,10 +49,17 @@ envoy_extension_cc_test(
         "//test/extensions/dynamic_modules/test_data/c:tracer_no_op",
         "//test/extensions/dynamic_modules/test_data/c:tracer_no_op_no_reserve_tags",
         "//test/extensions/dynamic_modules/test_data/c:tracer_with_values",
+        "//test/extensions/dynamic_modules/test_data/rust:tracer_integration_test",
     ],
     extension_names = ["envoy.tracers.dynamic_modules"],
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_small"},
+    },
     deps = [
+        "//source/extensions/tracers/dynamic_modules:abi_impl",
         "//source/extensions/tracers/dynamic_modules:tracer_config_lib",
+        "//test/extensions/dynamic_modules:util",
         "//test/mocks/stream_info:stream_info_mocks",
         "//test/mocks/tracing:tracing_mocks",
         "//test/test_common:environment_lib",
@@ -60,6 +75,10 @@ envoy_extension_cc_test(
         "//test/extensions/dynamic_modules/test_data/c:tracer_no_op",
     ],
     extension_names = ["envoy.tracers.dynamic_modules"],
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_small"},
+    },
     deps = [
         "//source/extensions/tracers/dynamic_modules:abi_impl",
         "//source/extensions/tracers/dynamic_modules:tracer_config_lib",

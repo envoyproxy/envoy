@@ -51,9 +51,10 @@ public:
   StatName nameWithTags() const { return name_with_tags_; }
 
   /**
-   * @return StatName the stat name without the tags appended.
+   * @return StatName the stat name without the tags appended. For the explicit-tags constructor
+   * this is joined on first use, as only a stat that has to be created needs it.
    */
-  StatName tagExtractedName() const { return tag_extracted_name_; }
+  StatName tagExtractedName() const;
 
   /**
    * @return the optional effective tags. std::nullopt (no explicit tags) is preserved so that
@@ -63,21 +64,22 @@ public:
    * the legacy constructor stores the caller-owned span directly (`stat_name_tags_`); the
    * explicit-tags constructor derives and owns them in `effective_tags_`.
    */
-  std::optional<StatNameTagSpan> effectiveTags() const {
-    if (stat_name_tags_.has_value()) {
-      return stat_name_tags_;
-    }
-    if (!effective_tags_.empty()) {
-      return StatNameTagSpan(effective_tags_);
-    }
-    return std::nullopt;
-  }
+  std::optional<StatNameTagSpan> effectiveTags() const;
 
 private:
+  // Set only by the explicit-tags constructor, for the tag-extracted name and the effective tags
+  // that are built on first use.
+  StatName prefix_;
+  StatName name_;
+  StatNameTagSpan prefix_tags_;
+  StatNameTagSpan name_tags_;
+  const SymbolTable* symbol_table_{};
+
   // TODO(snowp): This isn't really "tag extracted", but we'll use this for the sake of consistency
   // until we can change the naming convention throughout.
-  StatName tag_extracted_name_;
-  StatNameJoiner prefix_joiner_;
+  mutable StatName tag_extracted_name_;
+  mutable bool tag_extracted_name_joined_{};
+  mutable StatNameJoiner prefix_joiner_;
   StatNameJoiner full_name_joiner_;
   StatName name_with_tags_;
 
@@ -86,10 +88,11 @@ private:
   // lifetime. effectiveTags() returns this directly when set.
   std::optional<StatNameTagSpan> stat_name_tags_;
 
-  // Set only by the explicit-tags constructor: the inherited (prefix) tags followed by this
-  // element's own (name) tags, owned (copied) by this joiner. effectiveTags() returns a span over
-  // this when it is non-empty.
-  StatNameTagVec effective_tags_;
+  // Built by effectiveTags() for the explicit-tags constructor when both the inherited (prefix)
+  // tags and this element's own (name) tags are present: the prefix tags followed by the name
+  // tags, owned (copied) by this joiner. When only one of them is present it is returned as is.
+  // The prefix and name tags must outlive this joiner.
+  mutable StatNameTagVec effective_tags_;
 };
 
 bool isTagNameValid(absl::string_view name);

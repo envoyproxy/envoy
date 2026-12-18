@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "envoy/buffer/buffer.h"
+#include "envoy/common/platform.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/event/dispatcher.h"
@@ -21,6 +22,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/thread_annotations.h"
+#include "source/common/common/utility.h"
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/utility.h"
@@ -52,6 +54,7 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_replace.h"
 #include "absl/time/time.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
 
 #ifdef ENVOY_ENABLE_QUIC
@@ -164,6 +167,10 @@ TEST_P(ProtocolIntegrationTest, ShutdownWithActiveConnPoolConnections) {
 
 // Test upstream_rq_per_cx metric tracks requests per connection
 TEST_P(ProtocolIntegrationTest, UpstreamRequestsPerConnectionMetric) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    // Histograms only reach the parent store on the stats flush (5s by default).
+    bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
+  });
   initialize();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -245,13 +252,6 @@ TEST_P(ProtocolIntegrationTest, UpstreamRequestsPerConnectionMetricHandshakeFail
 // configured network namespace fails at connection time (the namespace file cannot be opened),
 // the request fails gracefully with a 503 instead of crashing on a null connection.
 TEST_P(ProtocolIntegrationTest, UpstreamConnectionCreationFailure) {
-  if (upstreamProtocol() == Http::CodecType::HTTP3) {
-    // QUIC upstream connections are created through a different code path which does not support
-    // binding to a network namespace, so the connection-time failure exercised here does not
-    // apply.
-    return;
-  }
-
   // This test intentionally fails to create the upstream connection, so bypass the check that
   // the test used upstream connections.
   testing_upstream_intentionally_ = true;
@@ -863,7 +863,7 @@ Network::ClientConnectionPtr ProtocolIntegrationTest::makeDownstreamMtlsConnecti
     // initialize() created the QUIC client transport socket factory with the default client
     // certificate; replace it with one presenting the requested certificate.
     quic_transport_socket_factory_ = IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-        *api_, stats_store_, context_manager_, thread_local_,
+        *api_, clientTlsStatsStore(), context_manager_, thread_local_,
         Ssl::ClientSslTransportOptions(options)
             .setAlpn(true)
             .setSan(san_to_match_)
@@ -1391,6 +1391,8 @@ TEST_P(ProtocolIntegrationTest, Retry) {
     RELEASE_ASSERT(bootstrap.mutable_static_resources()->clusters_size() == 1, "");
     auto& cluster = *bootstrap.mutable_static_resources()->mutable_clusters(0);
     cluster.mutable_track_cluster_stats()->set_request_response_sizes(true);
+    // Histograms only reach the parent store on the stats flush (5s by default).
+    bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
   });
   useAccessLog("%UPSTREAM_WIRE_BYTES_SENT% %UPSTREAM_WIRE_BYTES_RECEIVED% "
                "%UPSTREAM_HEADER_BYTES_SENT% %UPSTREAM_HEADER_BYTES_RECEIVED%");
@@ -1436,8 +1438,9 @@ TEST_P(ProtocolIntegrationTest, Retry) {
             test_server_->counter(absl::StrCat("cluster.cluster_0.", upstreamProtocolStatsRoot(),
                                                ".dropped_headers_with_underscores")));
 
-  test_server_->waitUntilHistogramHasSamples("cluster.cluster_0.upstream_rq_headers_size");
-  test_server_->waitUntilHistogramHasSamples("cluster.cluster_0.upstream_rs_headers_size");
+  // Both attempts must have been merged: with a short flush interval the first one can be.
+  test_server_->waitForNumHistogramSamplesGe("cluster.cluster_0.upstream_rq_headers_size", 2);
+  test_server_->waitForNumHistogramSamplesGe("cluster.cluster_0.upstream_rs_headers_size", 2);
 
   auto find_histo_sample_count = [&](const std::string& name) -> uint64_t {
     for (auto& histogram : test_server_->histograms()) {
@@ -3752,6 +3755,10 @@ TEST_P(DownstreamProtocolIntegrationTest, TestDelayedConnectionTeardownTimeoutTr
 TEST_P(ProtocolIntegrationTest, TestDownstreamResetIdleTimeout) {
   useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
   config_helper_.setDownstreamHttpIdleTimeout(std::chrono::milliseconds(100 * TIMEOUT_FACTOR));
+  // On HTTP/2 the connection is closed from the drain timer (5s by default) after the GOAWAY.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) { hcm.mutable_drain_timeout()->set_nanos(100 * 1000 * 1000); });
 
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -4052,6 +4059,10 @@ TEST_P(ProtocolIntegrationTest, MaxStreamTimeoutWhenRequestIsNotComplete) {
 
 TEST_P(DownstreamProtocolIntegrationTest, MaxRequestsPerConnectionReached) {
   config_helper_.setDownstreamMaxRequestsPerConnection(2);
+  // On HTTP/2 the connection is closed from the drain timer (5s by default) after the GOAWAY.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) { hcm.mutable_drain_timeout()->set_nanos(100 * 1000 * 1000); });
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -4559,6 +4570,8 @@ TEST_P(ProtocolIntegrationTest, ReqRespSizeStats) {
     RELEASE_ASSERT(bootstrap.mutable_static_resources()->clusters_size() == 1, "");
     auto& cluster = *bootstrap.mutable_static_resources()->mutable_clusters(0);
     cluster.mutable_track_cluster_stats()->set_request_response_sizes(true);
+    // Histograms only reach the parent store on the stats flush (5s by default).
+    bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
   });
   initialize();
 
@@ -5599,11 +5612,19 @@ TEST_P(ProtocolIntegrationTest, HandleUpstreamSocketFail) {
 
   ASSERT_TRUE(response->waitForEndStream());
   if (upstreamProtocol() == Http::CodecType::HTTP3) {
+#ifdef WIN32
+    // QUICHE formats this error via the C runtime lookup for `WSAEBADF` ("Unknown error"),
+    // whereas Envoy::errorDetails uses Win32 FormatMessage.
+    const std::string expected_error_description = "Unknown_error";
+#else
+    const std::string expected_error_description =
+        StringUtil::replaceAllEmptySpace(errorDetails(SOCKET_ERROR_BADF));
+#endif
     EXPECT_THAT(
         waitForAccessLog(access_log_name_),
-        HasSubstr(
-            "upstream_reset_before_response_started{connection_termination|QUIC_"
-            "PACKET_WRITE_ERROR|FROM_SELF|Write_failed_with_error:_9_(Bad_file_descriptor)}"));
+        HasSubstr(fmt::format("upstream_reset_before_response_started{{connection_termination|QUIC_"
+                              "PACKET_WRITE_ERROR|FROM_SELF|Write_failed_with_error:_{}_({})}}",
+                              SOCKET_ERROR_BADF, expected_error_description)));
   } else {
     EXPECT_THAT(waitForAccessLog(access_log_name_),
                 HasSubstr("upstream_reset_before_response_started{connection_termination}"));
