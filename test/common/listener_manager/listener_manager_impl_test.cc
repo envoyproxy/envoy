@@ -12139,9 +12139,12 @@ TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, InPlaceUpdateDrainsRetiredFcdsF
 
 // A change of the FCDS update mode replaces the listener instead of updating it in place.
 TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, FcdsUpdateModeChangeIsNotInPlace) {
-  EXPECT_FALSE(ListenerMessageUtil::filterChainOnlyChange(
-      fcdsListenerProto("dynamic_1", "dynamic_2"),
-      keepingFcdsListenerProto("dynamic_1", "dynamic_2")));
+  auto listener =
+      listenerWithBoundAddresses(fcdsListenerProto("dynamic_1", "dynamic_2"), {"127.0.0.1:1234"});
+  EXPECT_EQ(InPlaceUpdate::FilterChains,
+            listener->supportUpdateFilterChain(fcdsListenerProto("dynamic_1", "dynamic_1"), true));
+  EXPECT_EQ(InPlaceUpdate::None, listener->supportUpdateFilterChain(
+                                     keepingFcdsListenerProto("dynamic_1", "dynamic_2"), true));
 }
 
 // An in place update drains an FCDS filter chain once, even when several actions of the matcher

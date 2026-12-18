@@ -456,7 +456,7 @@ public:
   void drainFilterChain(Network::DrainableFilterChainSharedPtr draining) override;
   std::optional<uint64_t> fcdsDrainKey() const override { return listenerTag(); }
   bool keepsConnectionsOnFilterChainUpdate() const override {
-    return config().fcds_config().update_mode() ==
+    return configInternal().fcds_config().update_mode() ==
            envoy::config::listener::v3::Listener::FcdsConfig::KEEP_CONNECTIONS;
   }
 
