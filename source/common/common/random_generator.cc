@@ -1,8 +1,7 @@
 #include "source/common/common/random_generator.h"
 
-#include <cstring>
-
 #include "source/common/common/assert.h"
+#include "source/common/common/safe_memcpy.h"
 
 #include "openssl/rand.h"
 
@@ -83,7 +82,7 @@ RandomUtility::UuidBytes RandomUtility::uuidBytes() {
   ASSERT(buffered_idx + 16 <= sizeof(buffered));
   UuidBytes rand;
   static_assert(sizeof(rand) == 16);
-  memcpy(rand.data(), &buffered[buffered_idx], sizeof(rand));
+  safeMemcpyUnsafeSrc(&rand, &buffered[buffered_idx]);
   buffered_idx += sizeof(rand);
 
   // Create UUID from Truly Random or Pseudo-Random Numbers.

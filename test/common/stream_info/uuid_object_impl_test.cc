@@ -25,7 +25,8 @@ TEST(UuidObjectTest, Serialization) {
 }
 
 TEST(UuidObjectTest, HashKeyContainsFullUuid) {
-  const Random::RandomUtility::UuidBytes bytes = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  const Random::RandomUtility::UuidBytes bytes = {0, 1, 2,  3,  4,  5,  6,  7,
+                                                  8, 9, 10, 11, 12, 13, 14, 15};
   UuidObject object(bytes);
   std::vector<uint8_t> key{0xff};
   object.hashKey(key);
@@ -34,8 +35,10 @@ TEST(UuidObjectTest, HashKeyContainsFullUuid) {
 }
 
 TEST(UuidObjectTest, Hash) {
-  const Random::RandomUtility::UuidBytes bytes1 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-  const Random::RandomUtility::UuidBytes bytes2 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16};
+  const Random::RandomUtility::UuidBytes bytes1 = {0, 1, 2,  3,  4,  5,  6,  7,
+                                                   8, 9, 10, 11, 12, 13, 14, 15};
+  const Random::RandomUtility::UuidBytes bytes2 = {0, 1, 2,  3,  4,  5,  6,  7,
+                                                   8, 9, 10, 11, 12, 13, 14, 16};
   EXPECT_TRUE(UuidObject(bytes1).hash().has_value());
   EXPECT_EQ(UuidObject(bytes1).hash(), UuidObject(bytes1).hash());
   EXPECT_NE(UuidObject(bytes1).hash(), UuidObject(bytes2).hash());
