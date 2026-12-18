@@ -1114,10 +1114,11 @@ void deleteConfigTimerInsideHook(
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiresModuleHook) {
   g_config_timer_fired_calls.clear();
   filter_config_->on_network_filter_config_timer_fired_ = recordConfigTimerFired;
-  auto* mock_timer = new NiceMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
   auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
   ASSERT_NE(nullptr, timer);
 
+  EXPECT_CALL(*mock_timer, enabled()).Times(3);
   EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_config_timer_enabled(timer));
   EXPECT_CALL(*mock_timer, enableTimer(std::chrono::milliseconds(25), testing::_));
   envoy_dynamic_module_callback_network_filter_config_timer_enable(timer, 25);
@@ -1139,7 +1140,7 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiresModuleHook) {
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiredWithoutModuleHookIsNoOp) {
   g_config_timer_fired_calls.clear();
   filter_config_->on_network_filter_config_timer_fired_ = nullptr;
-  auto* mock_timer = new NiceMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
   auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
   mock_timer->enabled_ = true;
   mock_timer->invokeCallback();
@@ -1152,7 +1153,7 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiredWithoutModuleHookIsNoOp) 
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerOfDestroyedConfigStaysDisarmed) {
   g_config_timer_fired_calls.clear();
   filter_config_->on_network_filter_config_timer_fired_ = recordConfigTimerFired;
-  auto* mock_timer = new NiceMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
   auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
   ASSERT_NE(nullptr, timer);
   filter_config_.reset();
@@ -1161,14 +1162,14 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerOfDestroyedConfigStaysDisarmed
   mock_timer->invokeCallback();
   EXPECT_TRUE(g_config_timer_fired_calls.empty());
 
-  EXPECT_CALL(*mock_timer, enableTimer(testing::_, testing::_)).Times(0);
+  // The strict mock fails the test if either call reaches the timer.
   envoy_dynamic_module_callback_network_filter_config_timer_enable(timer, 25);
   EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_config_timer_enabled(timer));
   envoy_dynamic_module_callback_network_filter_config_timer_delete(timer);
 }
 
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerEnableClampsHugeDelay) {
-  auto* mock_timer = new NiceMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
   auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
   EXPECT_CALL(*mock_timer,
               enableTimer(std::chrono::milliseconds(std::chrono::hours(24 * 365)), testing::_));
@@ -1178,7 +1179,7 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerEnableClampsHugeDelay) {
 
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedInsideFiredHookIsDeferred) {
   filter_config_->on_network_filter_config_timer_fired_ = deleteConfigTimerInsideHook;
-  auto* mock_timer = new NiceMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
   bool timer_destroyed = false;
   mock_timer->timer_destroyed_ = &timer_destroyed;
   g_config_timer_destroyed = &timer_destroyed;
@@ -1187,6 +1188,8 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedInsideFiredHookIsDeferr
   ASSERT_NE(nullptr,
             envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get()));
 
+  EXPECT_CALL(*mock_timer, enableTimer(std::chrono::milliseconds(40), testing::_));
+  EXPECT_CALL(*mock_timer, enabled());
   mock_timer->enabled_ = true;
   mock_timer->invokeCallback();
   EXPECT_TRUE(g_config_timer_usable_after_delete_in_hook);
@@ -1199,7 +1202,7 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedInsideFiredHookIsDeferr
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedAfterItFiredIsDestroyed) {
   g_config_timer_fired_calls.clear();
   filter_config_->on_network_filter_config_timer_fired_ = recordConfigTimerFired;
-  auto* mock_timer = new NiceMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
   bool timer_destroyed = false;
   mock_timer->timer_destroyed_ = &timer_destroyed;
   auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
@@ -1214,7 +1217,7 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedAfterItFiredIsDestroyed
 // A worker thread can release the last reference to a config and so delete its timers. The
 // deletion is posted to the main thread, where the timer is destroyed.
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadIsPostedToMainThread) {
-  auto* mock_timer = new NiceMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
   bool timer_destroyed = false;
   mock_timer->timer_destroyed_ = &timer_destroyed;
   auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
@@ -1230,6 +1233,68 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadIsPostedT
   ASSERT_NE(nullptr, posted);
   posted();
   EXPECT_TRUE(timer_destroyed);
+}
+
+TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiredWithoutModuleConfigIsNoOp) {
+  g_config_timer_fired_calls.clear();
+  filter_config_->on_network_filter_config_timer_fired_ = recordConfigTimerFired;
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
+  auto in_module_config = filter_config_->in_module_config_;
+  filter_config_->in_module_config_ = nullptr;
+  mock_timer->enabled_ = true;
+  mock_timer->invokeCallback();
+  filter_config_->in_module_config_ = in_module_config;
+  EXPECT_TRUE(g_config_timer_fired_calls.empty());
+  envoy_dynamic_module_callback_network_filter_config_timer_delete(timer);
+}
+
+TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerCallbacksOffMainThreadAreEnvoyBugs) {
+  const auto run_off_main = [](std::function<void()> fn) {
+    auto thread = Thread::threadFactoryForTest().createThread(std::move(fn));
+    thread->join();
+  };
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
+  auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
+
+  // The strict mock fails the test if any of these reaches the timer.
+  EXPECT_ENVOY_BUG(run_off_main([&] {
+                     envoy_dynamic_module_callback_network_filter_config_timer_enable(timer, 25);
+                   }),
+                   "must be called on the main thread");
+  EXPECT_ENVOY_BUG(run_off_main([&] {
+                     envoy_dynamic_module_callback_network_filter_config_timer_disable(timer);
+                   }),
+                   "must be called on the main thread");
+  EXPECT_ENVOY_BUG(run_off_main([&] {
+                     EXPECT_FALSE(
+                         envoy_dynamic_module_callback_network_filter_config_timer_enabled(timer));
+                   }),
+                   "must be called on the main thread");
+  EXPECT_FALSE(mock_timer->enabled_);
+  envoy_dynamic_module_callback_network_filter_config_timer_delete(timer);
+}
+
+// A timer requested off the main thread is an Envoy bug and gets no underlying Envoy timer.
+TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerNewOffMainThreadIsEnvoyBug) {
+  EXPECT_ENVOY_BUG(
+      {
+        auto thread = Thread::threadFactoryForTest().createThread([&] {
+          delete static_cast<DynamicModuleNetworkFilterConfigTimer*>(
+              envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get()));
+        });
+        thread->join();
+      },
+      "must be called on the main thread");
+}
+
+// Such a timer can't be armed, but it can still be deleted.
+TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerWithoutEnvoyTimerCannotBeArmed) {
+  auto* timer = new DynamicModuleNetworkFilterConfigTimer(filter_config_, main_thread_dispatcher_);
+  envoy_dynamic_module_callback_network_filter_config_timer_enable(timer, 25);
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_config_timer_enabled(timer));
+  envoy_dynamic_module_callback_network_filter_config_timer_disable(timer);
+  envoy_dynamic_module_callback_network_filter_config_timer_delete(timer);
 }
 
 // Each SDK exports the optional drained hook from the modules it builds, so the loader finds it in

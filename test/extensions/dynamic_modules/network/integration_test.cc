@@ -129,25 +129,32 @@ TEST_P(DynamicModulesNetworkIntegrationTest, ConfigTimerFiresOnMainThread) {
   initializeFilter("config_timer", "network_integration_test",
                    "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
 
-  uint64_t fires = 0;
-  for (int attempt = 0; attempt < 100 && fires < 3; ++attempt) {
+  // Each new connection sets the gauge to the fire count its filter saw when it was created.
+  const auto read_fires = [this]() -> uint64_t {
     IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
-    ASSERT_TRUE(tcp_client->connected());
+    EXPECT_TRUE(tcp_client->connected());
     FakeRawConnectionPtr fake_upstream_connection;
-    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+    EXPECT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
     test_server_->waitForGauge("dynamicmodulescustom.config_timer_fires", testing::Ge(0));
-    fires = test_server_->gauge("dynamicmodulescustom.config_timer_fires")->value();
-    ASSERT_TRUE(tcp_client->write("", true));
-    ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
-    ASSERT_TRUE(fake_upstream_connection->close());
+    const uint64_t fires = test_server_->gauge("dynamicmodulescustom.config_timer_fires")->value();
+    EXPECT_TRUE(tcp_client->write("", true));
+    EXPECT_TRUE(fake_upstream_connection->waitForHalfClose());
+    EXPECT_TRUE(fake_upstream_connection->close());
     tcp_client->waitForHalfClose();
     tcp_client->close();
-    if (fires < 3) {
-      timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(50));
-    }
+    return fires;
+  };
+
+  uint64_t fires = read_fires();
+  for (int attempt = 0; attempt < 100 && fires < 3; ++attempt) {
+    timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(50));
+    fires = read_fires();
   }
-  // The timer stops after the third fire.
-  EXPECT_EQ(3, fires);
+  ASSERT_EQ(3, fires);
+
+  // The timer stays stopped after the third fire, well past several of its 10ms periods.
+  timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(200));
+  EXPECT_EQ(3, read_fires());
 }
 
 TEST_P(DynamicModulesNetworkIntegrationTest, PassThrough) {

@@ -103,8 +103,9 @@ pub trait EnvoyNetworkFilterConfig {
   /// [`NetworkFilterConfig::on_config_timer_fired`] is called on the main thread as long as the
   /// filter configuration is still alive.
   ///
-  /// This must only be called on the main thread, e.g. during the filter config creation or from
-  /// the main thread hooks. Dropping the returned handle destroys the timer. A filter configuration
+  /// This must only be called on the main thread. In practice that means while the filter
+  /// configuration is being created, since no later hook receives an [`EnvoyNetworkFilterConfig`].
+  /// Dropping the returned handle destroys the timer. A filter configuration
   /// can be released by a worker thread, in which case Envoy posts the destruction to the main
   /// thread.
   fn new_timer(&self) -> Box<dyn EnvoyNetworkFilterConfigTimer>;
@@ -138,6 +139,9 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
   /// behavior, or stop it with [`EnvoyNetworkFilterConfigTimer::disable`]. Use
   /// [`EnvoyNetworkFilterConfigTimer::id`] to tell which timer fired when the config owns several.
   /// The default implementation does nothing.
+  ///
+  /// Unlike the C ABI hook, this does not receive an [`EnvoyNetworkFilterConfig`], so new timers
+  /// can't be created here.
   fn on_config_timer_fired(&self, _timer: &dyn EnvoyNetworkFilterConfigTimer) {}
 }
 
@@ -1140,9 +1144,12 @@ impl EnvoyNetworkFilterScheduler for Box<dyn EnvoyNetworkFilterScheduler> {
 /// [`EnvoyNetworkFilterConfig::new_timer`].
 ///
 /// The timer fires by calling [`NetworkFilterConfig::on_config_timer_fired`]. `enable`, `disable`
-/// and `enabled` must be called on the main thread. Dropping the owning handle destroys the
-/// underlying Envoy timer; if that happens on a worker thread (a worker can release the last
-/// reference to a filter configuration), Envoy posts the destruction to the main thread.
+/// and `enabled` must be called on the main thread, e.g. from that hook. The handle is `Send +
+/// Sync` only so it can be stored in a [`NetworkFilterConfig`], which worker threads share. Calling
+/// these methods from a worker thread, e.g. in [`NetworkFilterConfig::new_network_filter`], is an
+/// Envoy bug: it aborts debug builds and does nothing in release builds. Dropping the owning handle
+/// destroys the underlying Envoy timer; if that happens on a worker thread (a worker can release
+/// the last reference to a filter configuration), Envoy posts the destruction to the main thread.
 ///
 /// The non-owning reference passed to [`NetworkFilterConfig::on_config_timer_fired`] does not
 /// destroy the timer. If the config drops the owning handle from inside that hook, Envoy defers the

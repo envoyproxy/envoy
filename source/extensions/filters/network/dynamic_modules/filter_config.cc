@@ -88,10 +88,6 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
   // Optional: modules that don't need scheduling don't need to implement these.
   auto on_filter_scheduled = dynamic_module->getFunctionPointer<OnNetworkFilterScheduledType>(
       "envoy_dynamic_module_on_network_filter_scheduled");
-  // Optional: only modules that create config timers need it.
-  auto on_config_timer_fired =
-      dynamic_module->getFunctionPointer<OnNetworkFilterConfigTimerFiredType>(
-          "envoy_dynamic_module_on_network_filter_config_timer_fired");
   auto on_config_scheduled = dynamic_module->getFunctionPointer<OnNetworkFilterConfigScheduledType>(
       "envoy_dynamic_module_on_network_filter_config_scheduled");
 
@@ -109,6 +105,10 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
   // Optional: only modules that create timers need it.
   auto on_timer_fired = dynamic_module->getFunctionPointer<OnNetworkFilterTimerFiredType>(
       "envoy_dynamic_module_on_network_filter_timer_fired");
+  // Optional: only modules that create config timers need it.
+  auto on_config_timer_fired =
+      dynamic_module->getFunctionPointer<OnNetworkFilterConfigTimerFiredType>(
+          "envoy_dynamic_module_on_network_filter_config_timer_fired");
 
   auto config = std::make_shared<DynamicModuleNetworkFilterConfig>(
       filter_name, filter_config, metrics_namespace, std::move(dynamic_module), cluster_manager,
