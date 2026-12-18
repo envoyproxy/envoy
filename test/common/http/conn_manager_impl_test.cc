@@ -5908,9 +5908,8 @@ TEST_F(HttpConnectionManagerImplTest, FindRouteDoesNotMutateCachedRoute) {
                                                  {":path", "/v1/missing"},
                                                  {":method", "POST"},
                                                  {"x-forwarded-proto", "https"}};
-        EXPECT_EQ(
-            nullptr,
-            decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(missing_headers));
+        EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(
+                               missing_headers));
 
         // Cached route, stream info, and route resolution count remain untouched.
         EXPECT_EQ(original_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
@@ -5928,9 +5927,8 @@ TEST_F(HttpConnectionManagerImplTest, FindRouteDoesNotMutateCachedRoute) {
                                                  {":path", "/v1/alt"},
                                                  {":method", "POST"},
                                                  {"x-forwarded-proto", "https"}};
-  EXPECT_EQ(
-      nullptr,
-      decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(post_response_headers));
+  EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(
+                         post_response_headers));
   doRemoteClose();
 }
 
@@ -5953,7 +5951,8 @@ TEST_F(HttpConnectionManagerImplTest, FindRouteWithScopedRoutes) {
   EXPECT_CALL(*route_config2, route(_, _, _, _))
       .WillRepeatedly(Return(Router::VirtualHostRoute{route2->virtual_host_, route2}));
   EXPECT_CALL(*route_config_updated, route(_, _, _, _))
-      .WillRepeatedly(Return(Router::VirtualHostRoute{route_updated->virtual_host_, route_updated}));
+      .WillRepeatedly(
+          Return(Router::VirtualHostRoute{route_updated->virtual_host_, route_updated}));
 
   auto updated_scoped_config = std::make_shared<NiceMock<Router::MockScopedConfig>>();
   EXPECT_CALL(*updated_scoped_config, getRouteConfig(_)).WillOnce(Return(route_config_updated));
