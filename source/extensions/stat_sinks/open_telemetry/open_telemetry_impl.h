@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -509,8 +511,9 @@ class OpenTelemetryGrpcMetricsExporterImpl : public Singleton::Instance,
                                              public OpenTelemetryGrpcMetricsExporter,
                                              public Logger::Loggable<Logger::Id::stats> {
 public:
-  OpenTelemetryGrpcMetricsExporterImpl(const OtlpOptionsSharedPtr config,
-                                       Grpc::RawAsyncClientSharedPtr raw_async_client);
+  OpenTelemetryGrpcMetricsExporterImpl(
+      const OtlpOptionsSharedPtr config, Grpc::RawAsyncClientSharedPtr raw_async_client,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
   // OpenTelemetryGrpcMetricsExporter
   void send(MetricsExportRequestPtr&& metrics) override;
@@ -523,6 +526,7 @@ private:
   const OtlpOptionsSharedPtr config_;
   Grpc::AsyncClient<MetricsExportRequest, MetricsExportResponse> client_;
   const Protobuf::MethodDescriptor& service_method_;
+  const Http::AsyncClient::RequestOptions request_options_;
 };
 
 using OpenTelemetryGrpcMetricsExporterImplPtr =

@@ -36,8 +36,39 @@ initiated:
   header.
 * By an internal service via the :ref:`config_http_conn_man_headers_x-envoy-force-trace`
   header.
-* Randomly sampled via the :ref:`random_sampling <config_http_conn_man_runtime_random_sampling>`
-  runtime setting.
+* By :ref:`random sampling <arch_overview_tracing_sampling>`.
+
+.. _arch_overview_tracing_sampling:
+
+Sampling precedence
+-------------------
+When Envoy uses the request ID for trace sampling, it starts with the sampling percentages
+from the :ref:`HTTP connection manager <envoy_v3_api_msg_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing>`.
+Each percentage defaults to 100%.
+
+If the matched route has a :ref:`tracing configuration <envoy_v3_api_msg_config.route.v3.Tracing>`,
+Envoy uses that configuration for all three percentages. Omitted fields default to 100%.
+For example, if the route sets only ``overall_sampling``, its ``random_sampling`` is 100%
+even if the HTTP connection manager sets it to 20%.
+
+Each runtime setting overrides only its corresponding percentage across routes.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Sampling field
+     - Runtime override
+   * - ``client_sampling``
+     - :ref:`config_http_conn_man_runtime_client_enabled`
+   * - ``random_sampling``
+     - :ref:`config_http_conn_man_runtime_random_sampling`
+   * - ``overall_sampling``
+     - :ref:`config_http_conn_man_runtime_global_enabled`
+
+For example, if the HTTP connection manager sets ``random_sampling`` to 100% and the
+route sets it to 50%, Envoy uses 50% for random sampling by default. Setting
+``tracing.random_sampling`` to 10% at runtime changes that rate to 10%.
+Envoy still applies the overall sampling limit after the random sampling decision.
 
 .. _arch_overview_tracing_context_propagation:
 

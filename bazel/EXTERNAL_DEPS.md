@@ -27,8 +27,8 @@ and only fall back to CMake if there is no viable alternative.
 
 1. Add a `bazel_dep` for the module in [`MODULE.bazel`](../MODULE.bazel) and add or update its
    entry in the [Envoy Bazel registry](https://github.com/envoyproxy/bazel-registry). The registry
-   entry supplies the `BUILD` overlay that drives the CMake build via `envoy_cmake` (defined in
-   [`bazel/envoy_build_system.bzl`](envoy_build_system.bzl)).
+   entry supplies the `BUILD` overlay that drives the CMake build with the `rules_foreign_cc`
+   `cmake` rule (see the `boringssl-fips` module for an example).
 2. Reference your new external dependency in some `envoy_cc_library` via the `deps` attribute.
 3. `bazel test //test/...`
 
@@ -88,7 +88,7 @@ overridden with
 using their *canonical* (mangled) repository name rather than their apparent name. See
 [`ci/mac_ci_steps.sh`](../ci/mac_ci_steps.sh) for a worked example.
 
-For modules whose registry overlay builds them with `envoy_cmake()`, it is necessary to populate
+For modules whose registry overlay builds them with `rules_foreign_cc`, it is necessary to populate
 the local copy with some additional Bazel machinery to support overriding:
 1. Place a `BUILD` file with `filegroup(name = "all", srcs = glob(["**"]), visibility = ["//visibility:public"])`
    in the root.
@@ -101,8 +101,8 @@ previous section is a useful tool.
 Below we describe specific tips for obtaining additional debug for specific
 dependencies:
 
-* `libevent`: add `"EVENT__ENABLE_VERBOSE_DEBUG": "on",` to the `cache_entries` of the
-  `envoy_cmake()` target in the `libevent` module's `BUILD` overlay in the
+* `libevent`: add `USE_DEBUG` to the `local_defines` of the `event_core` and `event_extra`
+  targets in the `libevent` module's `BUILD` overlay in the
   [Envoy Bazel registry](https://github.com/envoyproxy/bazel-registry), for verbose tracing of
   libevent processing.
 
