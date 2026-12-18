@@ -22,6 +22,7 @@ public:
 
   // Config::XdsConfigTracker
   bool enabled() const override;
+  bool supportsUnchangedResources() const override;
   void onConfigAccepted(absl::string_view type_url,
                         const std::vector<DecodedResourcePtr>& resources) override;
   void

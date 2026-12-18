@@ -45,6 +45,7 @@ public:
   ~MockXdsConfigTracker() override;
 
   bool enabled() const override { return enabled_; }
+  bool supportsUnchangedResources() const override { return supports_unchanged_resources_; }
 
   MOCK_METHOD(void, onConfigAccepted,
               (const absl::string_view type_url, const std::vector<DecodedResourcePtr>& resources),
@@ -66,6 +67,7 @@ public:
               (const absl::string_view type_url, absl::string_view resource), (override));
 
   bool enabled_{true};
+  bool supports_unchanged_resources_{false};
 };
 
 class MockXdsConfigTrackerFactory : public XdsConfigTrackerFactory {

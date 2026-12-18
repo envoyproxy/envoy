@@ -662,6 +662,14 @@ bool XdsConfigTrackers::enabled() const {
       [](const Registration* entry) { return entry != nullptr && entry->tracker().enabled(); });
 }
 
+bool XdsConfigTrackers::supportsUnchangedResources() const {
+  return std::all_of(trackers_->entries_.begin(), trackers_->entries_.end(),
+                     [](const Registration* entry) {
+                       return entry == nullptr || !entry->tracker().enabled() ||
+                              entry->tracker().supportsUnchangedResources();
+                     });
+}
+
 void XdsConfigTrackers::forEach(absl::FunctionRef<void(XdsConfigTracker&)> callback) {
   auto& trackers = *trackers_;
   ++trackers.iteration_depth_;

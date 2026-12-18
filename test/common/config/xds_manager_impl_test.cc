@@ -518,6 +518,41 @@ TEST(XdsConfigTrackersTest, TrackersRemainUsableAfterCallbackThrows) {
   EXPECT_FALSE(trackers.enabled());
 }
 
+TEST(XdsConfigTrackersTest, SupportsUnchangedResources) {
+  XdsConfigTrackers trackers;
+  // Vacuously true when no trackers are registered.
+  EXPECT_TRUE(trackers.supportsUnchangedResources());
+
+  testing::StrictMock<MockXdsConfigTracker> first;
+  EXPECT_FALSE(first.XdsConfigTracker::supportsUnchangedResources());
+  auto first_handle = trackers.add(first);
+  // Single enabled tracker defaulting to false.
+  EXPECT_FALSE(trackers.supportsUnchangedResources());
+
+  // Single enabled tracker opting in to true.
+  first.supports_unchanged_resources_ = true;
+  EXPECT_TRUE(trackers.supportsUnchangedResources());
+
+  // Mixed enabled trackers (true + false) -> false.
+  testing::StrictMock<MockXdsConfigTracker> second;
+  auto second_handle = trackers.add(second);
+  EXPECT_FALSE(trackers.supportsUnchangedResources());
+
+  // Disabled false + enabled true -> true.
+  second.enabled_ = false;
+  EXPECT_TRUE(trackers.supportsUnchangedResources());
+
+  // Removed entry during iteration (nullptr slot) is ignored.
+  EXPECT_CALL(first, onResourceUnsubscribed("type", "name")).WillOnce([&] {
+    second_handle.reset();
+    EXPECT_TRUE(trackers.supportsUnchangedResources());
+  });
+  trackers.onResourceUnsubscribed("type", "name");
+
+  first_handle.reset();
+  EXPECT_TRUE(trackers.supportsUnchangedResources());
+}
+
 // Validates that a call to shutdown succeeds.
 TEST_P(XdsManagerImplTest, ShutdownSuccessful) {
   initialize();

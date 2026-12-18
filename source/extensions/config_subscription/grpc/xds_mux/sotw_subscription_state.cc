@@ -106,9 +106,11 @@ void SotwSubscriptionState::handleGoodResponse(
 
   const bool xds_config_tracker_enabled =
       xds_config_tracker_.has_value() && xds_config_tracker_->enabled();
+  const bool xds_config_tracker_blocks_skip =
+      xds_config_tracker_enabled && !xds_config_tracker_->supportsUnchangedResources();
   const bool skip_unchanged =
       !xds_resources_delegate_.has_value() && !reuse_unchanged_resources_ &&
-      !xds_config_tracker_enabled && resource_decoder_->isDeterministic() &&
+      !xds_config_tracker_blocks_skip && resource_decoder_->isDeterministic() &&
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.sotw_skip_unchanged_resources");
   if (!skip_unchanged) {
     clearCachedResources();
@@ -218,8 +220,9 @@ void SotwSubscriptionState::handleGoodResponse(
                               DurationUtil::durationToMilliseconds(wrapped.ttl())))
                         : std::nullopt;
                 std::optional<envoy::config::core::v3::Metadata> metadata =
-                    (is_wrapped && wrapped.has_metadata()) ? std::make_optional(wrapped.metadata())
-                                                           : std::nullopt;
+                    (is_wrapped && wrapped.has_metadata())
+                        ? std::make_optional(std::move(*wrapped.mutable_metadata()))
+                        : std::nullopt;
                 auto unchanged = DecodedResourceImpl::unchanged(cached.name, cached.aliases,
                                                                 message.version_info(), ttl,
                                                                 std::move(metadata), *fp);
@@ -329,7 +332,12 @@ void SotwSubscriptionState::handleGoodResponse(
   }
 
   // Processing point when resources are successfully ingested.
-  if (xds_config_tracker_enabled) {
+  if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
+    if (skip_unchanged && !xds_config_tracker_->supportsUnchangedResources()) {
+      for (auto& [_, seen] : seen_names) {
+        redecode_unchanged(seen);
+      }
+    }
     xds_config_tracker_->onConfigAcceptedWithResponse(message, non_heartbeat_resources);
   }
 

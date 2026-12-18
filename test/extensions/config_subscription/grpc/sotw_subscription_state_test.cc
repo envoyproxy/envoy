@@ -1099,6 +1099,204 @@ TEST_F(SotwSubscriptionStateTest, SkipUnchangedGuardrails) {
   nd_state.handleResponse(resp9);
 }
 
+TEST_F(SotwSubscriptionStateTest, SkipUnchangedXdsConfigTrackerOptInAndDynamicDisable) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.sotw_skip_unchanged_resources", "true"}});
+
+  class MockResponseAwareTracker : public MockXdsConfigTracker {
+  public:
+    using XdsConfigTracker::onConfigAcceptedWithResponse;
+
+    MOCK_METHOD(void, onConfigAcceptedWithResponse,
+                (const envoy::service::discovery::v3::DiscoveryResponse& message,
+                 const std::vector<DecodedResourcePtr>& resources),
+                (override));
+  };
+
+  NiceMock<MockResponseAwareTracker> config_tracker;
+  config_tracker.enabled_ = true;
+  EXPECT_FALSE(config_tracker.supportsUnchangedResources());
+
+  auto* local_ttl_timer = new Event::MockTimer(&dispatcher_);
+  XdsMux::SotwSubscriptionState state(
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
+      dispatcher_, resource_decoder_, makeOptRef<XdsConfigTracker>(config_tracker),
+      /*xds_resources_delegate=*/XdsResourcesDelegateOptRef(),
+      /*target_xds_authority=*/"some_random_xds_server", /*use_namespace_matching=*/false);
+  state.updateSubscriptionInterest({"name1"}, {});
+  ON_CALL(callbacks_, canSkipUnchangedResource("name1")).WillByDefault(Return(true));
+
+  auto make_wrapped_response = [&](const std::string& version, const std::string& nonce,
+                                   const std::string& trace_id) {
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    response.set_nonce(nonce);
+    response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+    envoy::service::discovery::v3::Resource wrapped;
+    wrapped.set_name("name1");
+    wrapped.set_version(version);
+    EXPECT_TRUE(wrapped.mutable_resource()->PackFrom(resource("name1")));
+    Protobuf::Struct meta_struct;
+    (*meta_struct.mutable_fields())["trace"].set_string_value(trace_id);
+    (*wrapped.mutable_metadata()->mutable_filter_metadata())["envoy.xds_trace"] = meta_struct;
+    EXPECT_TRUE(response.add_resources()->PackFrom(wrapped));
+    return response;
+  };
+
+  auto trace_value = [](const DecodedResource& res) -> std::string {
+    EXPECT_TRUE(res.metadata().has_value());
+    return res.metadata()
+        ->filter_metadata()
+        .at("envoy.xds_trace")
+        .fields()
+        .at("trace")
+        .string_value();
+  };
+
+  // Enabled tracker with default supportsUnchangedResources() == false forces full decode.
+  for (const auto& [version, nonce, trace] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{{"v1", "n1", "trace-1"},
+                                                                      {"v2", "n2", "trace-2"}}) {
+    EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version))
+        .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+          ASSERT_EQ(1, resources.size());
+          EXPECT_FALSE(resources[0]->isUnchanged());
+        });
+    EXPECT_CALL(config_tracker, onConfigAcceptedWithResponse(_, _))
+        .WillOnce([&](const envoy::service::discovery::v3::DiscoveryResponse& msg,
+                      const std::vector<DecodedResourcePtr>& resources) {
+          EXPECT_EQ(version, msg.version_info());
+          ASSERT_EQ(1, resources.size());
+          EXPECT_FALSE(resources[0]->isUnchanged());
+          EXPECT_TRUE(resources[0]->hasResource());
+          EXPECT_EQ(trace, trace_value(*resources[0]));
+        });
+    EXPECT_CALL(*local_ttl_timer, disableTimer());
+    auto resp = make_wrapped_response(version, nonce, trace);
+    state.handleResponse(resp);
+  }
+
+  // Opt-in tracker (supportsUnchangedResources() == true): v3 populates cache, v4 skips decode
+  // while still invoking onConfigAcceptedWithResponse with isUnchanged() == true and fresh
+  // wrapper metadata.
+  config_tracker.supports_unchanged_resources_ = true;
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v3"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(config_tracker, onConfigAcceptedWithResponse(_, _))
+      .WillOnce([&](const envoy::service::discovery::v3::DiscoveryResponse& msg,
+                    const std::vector<DecodedResourcePtr>& resources) {
+        EXPECT_EQ("v3", msg.version_info());
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_EQ("trace-3", trace_value(*resources[0]));
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp3 = make_wrapped_response("v3", "n3", "trace-3");
+  state.handleResponse(resp3);
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v4"))
+      .WillOnce([&](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_TRUE(resources[0]->isUnchanged());
+        EXPECT_EQ("trace-4", trace_value(*resources[0]));
+      });
+  EXPECT_CALL(config_tracker, onConfigAcceptedWithResponse(_, _))
+      .WillOnce([&](const envoy::service::discovery::v3::DiscoveryResponse& msg,
+                    const std::vector<DecodedResourcePtr>& resources) {
+        EXPECT_EQ("v4", msg.version_info());
+        ASSERT_EQ(1, resources.size());
+        EXPECT_TRUE(resources[0]->isUnchanged());
+        EXPECT_EQ("name1", resources[0]->name());
+        EXPECT_EQ("trace-4", trace_value(*resources[0]));
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp4 = make_wrapped_response("v4", "n4", "trace-4");
+  state.handleResponse(resp4);
+
+  // If supportsUnchangedResources() flips to false during onConfigUpdate(), unchanged entries
+  // must be re-decoded before onConfigAcceptedWithResponse() runs.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v5"))
+      .WillOnce([&](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_TRUE(resources[0]->isUnchanged());
+        config_tracker.supports_unchanged_resources_ = false;
+      });
+  EXPECT_CALL(config_tracker, onConfigAcceptedWithResponse(_, _))
+      .WillOnce([&](const envoy::service::discovery::v3::DiscoveryResponse& msg,
+                    const std::vector<DecodedResourcePtr>& resources) {
+        EXPECT_EQ("v5", msg.version_info());
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_TRUE(resources[0]->hasResource());
+        EXPECT_EQ("name1",
+                  Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+                      resources[0]->resource())
+                      .cluster_name());
+        EXPECT_EQ("trace-5", trace_value(*resources[0]));
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp5 = make_wrapped_response("v5", "n5", "trace-5");
+  state.handleResponse(resp5);
+
+  // The next push while supportsUnchangedResources() is false clears the cache and decodes fresh.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v6"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(config_tracker, onConfigAcceptedWithResponse(_, _))
+      .WillOnce([&](const envoy::service::discovery::v3::DiscoveryResponse& msg,
+                    const std::vector<DecodedResourcePtr>& resources) {
+        EXPECT_EQ("v6", msg.version_info());
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_TRUE(resources[0]->hasResource());
+        EXPECT_EQ("trace-6", trace_value(*resources[0]));
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp6 = make_wrapped_response("v6", "n6", "trace-6");
+  state.handleResponse(resp6);
+
+  // Also cover a tracker that starts disabled (allowing skip) and becomes enabled during
+  // onConfigUpdate() without unchanged-resource support.
+  config_tracker.enabled_ = false;
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v7"))
+      .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+      });
+  EXPECT_CALL(config_tracker, onConfigAcceptedWithResponse(_, _)).Times(0);
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp7 = make_wrapped_response("v7", "n7", "trace-7");
+  state.handleResponse(resp7);
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v8"))
+      .WillOnce([&](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+        ASSERT_EQ(1, resources.size());
+        EXPECT_TRUE(resources[0]->isUnchanged());
+        config_tracker.enabled_ = true;
+      });
+  EXPECT_CALL(config_tracker, onConfigAcceptedWithResponse(_, _))
+      .WillOnce([&](const envoy::service::discovery::v3::DiscoveryResponse& msg,
+                    const std::vector<DecodedResourcePtr>& resources) {
+        EXPECT_EQ("v8", msg.version_info());
+        ASSERT_EQ(1, resources.size());
+        EXPECT_FALSE(resources[0]->isUnchanged());
+        EXPECT_TRUE(resources[0]->hasResource());
+        EXPECT_EQ("name1",
+                  Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+                      resources[0]->resource())
+                      .cluster_name());
+        EXPECT_EQ("trace-8", trace_value(*resources[0]));
+      });
+  EXPECT_CALL(*local_ttl_timer, disableTimer());
+  auto resp8 = make_wrapped_response("v8", "n8", "trace-8");
+  state.handleResponse(resp8);
+}
+
 } // namespace
 } // namespace Config
 } // namespace Envoy

@@ -41,6 +41,15 @@ public:
   virtual bool enabled() const { return true; }
 
   /**
+   * @return true if SotW onConfigAccepted() / onConfigAcceptedWithResponse() handles
+   *         DecodedResource entries where isUnchanged() is true (whose resource() must not be
+   *         invoked; name(), aliases(), version(), ttl(), metadata(), and rawPayloadHash()
+   *         remain populated). Defaults to false (fail-safe) so existing trackers always
+   *         receive fully decoded resources.
+   */
+  virtual bool supportsUnchangedResources() const { return false; }
+
+  /**
    * Invoked when SotW xDS configuration updates have been successfully parsed, applied on
    * the Envoy instance, and are about to be ACK'ed.
    *
