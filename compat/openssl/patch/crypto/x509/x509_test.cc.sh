@@ -45,8 +45,8 @@ for VAR in kCrossSigningRootPEM kRootCAPEM kRootCrossSignedPEM kIntermediatePEM 
 done
 
 # Add [[maybe_unused]] to variables only used under #ifndef BSSL_COMPAT
-sed -i 's/^static const char kP256InvalidParam/[[maybe_unused]] static const char kP256InvalidParam/' "$1"
-sed -i 's/^static const char kRSAInvalidParam/[[maybe_unused]] static const char kRSAInvalidParam/' "$1"
+sed -i 's/^\(static \)\?const char kP256InvalidParam/[[maybe_unused]] &/' "$1"
+sed -i 's/^\(static \)\?const char kRSAInvalidParam/[[maybe_unused]] &/' "$1"
 
 # OpenSSL reports an exceeded depth limit as a missing issuer, as BoringSSL used to
 uncomment.sh "$1" \

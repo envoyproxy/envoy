@@ -126,9 +126,8 @@
  5OMNZ/ajVwOssw61GcAlScRqEHkZFBoGp7e+QpgB2tf9
  -----END CERTIFICATE-----
  )";
--
 +#endif
-+#endif
+ 
  TEST(X509Test, AlgorithmParameters) {
    // P-256 parameters should be omitted, but we accept NULL ones.
    UniquePtr<EVP_PKEY> key = PrivateKeyFromPEM(kP256Key);

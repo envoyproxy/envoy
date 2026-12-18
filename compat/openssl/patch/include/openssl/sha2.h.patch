@@ -1,5 +1,5 @@
---- sha2.h
-+++ sha2.h
+--- a/include/openssl/sha2.h
++++ b/include/openssl/sha2.h
 @@ -68,15 +68,7 @@
  // `out`.
  //
