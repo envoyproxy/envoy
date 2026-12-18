@@ -745,7 +745,7 @@ opentelemetry-cpp:
   project_desc: "Observability framework and toolkit designed to create and manage telemetry data such as traces, metrics, and logs."
   project_url: "https://opentelemetry.io"
   apparent_name: opentelemetry-cpp
-  release_date: "2026-09-13"
+  release_date: "2026-10-22"
   use_category:
   - observability_ext
   extensions:
