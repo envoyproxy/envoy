@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package envoy.extensions.filters.http.alternate_protocols_cache.v3;
+
+import "envoy/config/core/v3/protocol.proto";
+
+import "envoy/annotations/deprecation.proto";
+import "udpa/annotations/status.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.filters.http.alternate_protocols_cache.v3";
+option java_outer_classname = "AlternateProtocolsCacheProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/alternate_protocols_cache/v3;alternate_protocols_cachev3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+
+// [#protodoc-title: Alternate Protocols Cache]
+
+// Configuration for the alternate protocols cache HTTP filter.
+// The filter can run in the HTTP connection manager's filter chain or as an upstream HTTP filter,
+// either in a cluster's :ref:`http_filters <envoy_v3_api_field_extensions.upstreams.http.v3.HttpProtocolOptions.http_filters>`
+// or in the router's :ref:`upstream_http_filters <envoy_v3_api_field_extensions.filters.http.router.v3.Router.upstream_http_filters>`.
+// Running it in a cluster learns alternate protocols only for that cluster, without changing any listener.
+// As an upstream filter it also caches ``alt-svc`` from responses the router discards and retries.
+// In the HTTP connection manager's filter chain it only sees the final response.
+// [#extension: envoy.filters.http.alternate_protocols_cache]
+message FilterConfig {
+  // This field is ignored: the alternate protocols cache filter will use the
+  // cache for the cluster the request is routed to.
+  config.core.v3.AlternateProtocolsCacheOptions alternate_protocols_cache_options = 1
+      [deprecated = true, (envoy.annotations.deprecated_at_minor_version) = "3.0"];
+}

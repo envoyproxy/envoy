@@ -1,0 +1,100 @@
+name: Request/load
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    secrets:
+      lock-app-id:
+        required: true
+      lock-app-key:
+        required: true
+
+    inputs:
+      branch-name:
+        type: string
+        default: main
+      config-file:
+        type: string
+        default: ./.github/config.yml
+      event-name:
+        type: string
+        default: ${{ github.workflow }}
+      event-type:
+        type: string
+        default: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || 'scheduled' }}
+      trusted:
+        type: boolean
+        default: true
+
+    outputs:
+      build-image:
+        value: ${{ jobs.request.outputs.build-image }}
+      request:
+        value: ${{ jobs.request.outputs.request }}
+      trusted:
+        value: ${{ jobs.request.outputs.trusted }}
+
+concurrency:
+  group: |
+    ${{ github.actor != 'trigger-release-envoy[bot]'
+        && github.head_ref
+        || github.run_id
+    }}-${{ github.workflow }}-env
+  cancel-in-progress: true
+
+env:
+  _TS_0: &ts-checkout envoyproxy/toolshed/actions/github/checkout@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_1: &ts-env-summary envoyproxy/toolshed/actions/github/env/summary@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_2: &ts-envoy-ci-env envoyproxy/toolshed/actions/envoy/ci/env@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_3: &ts-jq envoyproxy/toolshed/actions/jq@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  CI_DEBUG: ${{ vars.CI_DEBUG && true || false }}
+
+
+jobs:
+  request:
+    runs-on: ubuntu-24.04
+    outputs:
+      build-image: ${{ toJSON(fromJSON(steps.env.outputs.data).request.build-image) }}
+      request: ${{ steps.env.outputs.data }}
+      trusted: true
+    steps:
+    - uses: *ts-jq
+      id: started
+      name: Create timestamp
+      with:
+        options: -r
+        filter: |
+          now
+    - uses: *ts-checkout
+      id: checkout
+      name: Checkout Envoy repository
+    - name: Generate environment variables
+      uses: *ts-envoy-ci-env
+      id: env
+      with:
+        branch-name: ${{ inputs.branch-name }}
+        config-file: ${{ inputs.config-file }}
+        started: ${{ steps.started.outputs.value }}
+        token: ${{ secrets.GITHUB_TOKEN }}
+        vars: ${{ toJSON(vars) }}
+        trusted: ${{ inputs.trusted }}
+
+    - name: Request summary
+      id: summary
+      uses: *ts-env-summary
+      with:
+        actor: ${{ toJSON(fromJSON(steps.env.outputs.data).request.actor) }}
+        base-sha: ${{ fromJSON(steps.env.outputs.data).request.base-sha }}
+        event-name: ${{ inputs.event-name }}
+        event-type: ${{ inputs.event-type }}
+        link: ${{ format('https://github.com/{0}/actions/runs/{1}', github.repository, github.run_id) }}
+        output-path: GITHUB_STEP_SUMMARY
+        data: ${{ steps.env.outputs.data }}
+        tables: ${{ toJSON(fromJSON(steps.env.outputs.data).config.tables) }}
+        icon: ${{ fromJSON(steps.env.outputs.data).config.envoy.icon }}
+        message: ${{ fromJSON(steps.env.outputs.data).request.message }}
+        ref: ${{ fromJSON(steps.env.outputs.data).request.ref }}
+        sha: ${{ fromJSON(steps.env.outputs.data).request.sha }}
+        target-branch: ${{ fromJSON(steps.env.outputs.data).request.target-branch }}

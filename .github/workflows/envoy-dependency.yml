@@ -1,0 +1,448 @@
+name: Envoy/dependency
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+  - cron: '0 8 * * *'
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Select a task
+        required: true
+        default: bazel
+        type: choice
+        options:
+        - actions
+        - bazel
+        - build-image
+        - check
+        - lockfiles
+        - registry
+        - release-images
+        - report
+      dependency:
+        description: >-
+          Dependencies to update, space separated `name` or `name=1.2.3` (bazel task). For the
+          registry task these are applied after the bump, and `*` bumps every module with a newer
+          version in the registry.
+      version:
+        description: >-
+          Version to set (optional). bazel = module version (single dependency only),
+          registry = bazel-registry commit (default: tip of main), actions = toolshed actions
+          release, eg `0.4.30` (default: latest), or with `wip` any commit on toolshed `main`
+      pr:
+        type: boolean
+        default: true
+      pr-message:
+        description: Additional message for PR, eg to fix an issue (optional)
+      wip:
+        type: boolean
+        default: false
+        description: >-
+          Open the PR as a draft with a `[WIP] ` title prefix. For the `registry` task this also
+          allows a non-ancestor/untagged bazel-registry commit (sets ENVOY_REGISTRY_ALLOW_UNSAFE),
+          and for the `actions` task a toolshed commit that is not a release
+          (sets ENVOY_ACTIONS_ALLOW_UNSAFE).
+
+concurrency:
+  group: ${{ github.head_ref || github.run_id }}-${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_5: &ts-docker-shas envoyproxy/toolshed/actions/docker/shas@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_6: &ts-pr envoyproxy/toolshed/actions/github/pr@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_7: &ts-upload-diff envoyproxy/toolshed/actions/upload/diff@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  COMMITTER_NAME: dependency-envoy[bot]
+  COMMITTER_EMAIL: 148525496+dependency-envoy[bot]@users.noreply.github.com
+
+jobs:
+  update:
+    if: >-
+      ${{
+          github.event_name == 'workflow_dispatch'
+          && contains(fromJSON('["actions", "bazel", "lockfiles", "registry"]'), inputs.task)
+      }}
+    name: >
+      Update
+      (${{ inputs.pr && 'PR/' || '' }}${{ inputs.task }}
+      /${{ inputs.task == 'bazel' && inputs.dependency
+           || inputs.task == 'registry' && 'bazel-registry'
+           || inputs.task == 'actions' && 'toolshed-actions'
+           || 'lockfiles' }}
+      /${{ inputs.version || 'latest' }}${{ inputs.task == 'registry' && inputs.dependency && format(' +{0}', inputs.dependency) || '' }})
+    runs-on: ubuntu-24.04
+    steps:
+    - id: appauth
+      name: Appauth
+      uses: *ts-appauth
+      with:
+        app_id: ${{ secrets.ENVOY_CI_DEP_APP_ID }}
+        key: ${{ secrets.ENVOY_CI_DEP_APP_KEY }}
+    - id: checkout
+      name: Checkout Envoy repository
+      uses: *ts-checkout
+      with:
+        token: ${{ steps.appauth.outputs.token }}
+    - if: ${{ inputs.task == 'bazel' && ! inputs.dependency }}
+      name: Validate inputs
+      run: |
+        echo "::error::\`dependency\` is required for the \`bazel\` task"
+        exit 1
+    - uses: *ts-bson
+      id: update
+      name: Update (${{ inputs.task }})
+      with:
+        input: |
+          dependency: ${{ toJSON(inputs.dependency) }}
+          task: ${{ inputs.task }}
+          version: "${{ inputs.version }}"
+        input-format: yaml
+        filter: |
+          "OUTPUT=$(./ci/dependency/update.sh \(.task | @sh) \(.dependency // "" | @sh) \(.version // "" | @sh))"
+          | bash::output
+      env:
+        ENVOY_REGISTRY_HASH: ${{ inputs.task == 'registry' && inputs.version || '' }}
+        ENVOY_REGISTRY_ALLOW_UNSAFE: ${{ inputs.task == 'registry' && inputs.wip && '1' || '' }}
+        ENVOY_ACTIONS_ALLOW_UNSAFE: ${{ inputs.task == 'actions' && inputs.wip && '1' || '' }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - id: result
+      name: Update result
+      run: |
+        for key in name output title summary; do
+            {
+                echo "${key}<<EOF"
+                jq -r ".${key}" <<< "$RESULT"
+                echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+        done
+      env:
+        RESULT: ${{ steps.update.outputs.output }}
+
+    - id: changes
+      name: Check for changes
+      run: |
+        if [[ -n "$(git status --porcelain)" ]]; then
+            echo "changes=true" > "$GITHUB_OUTPUT"
+        else
+            echo "changes=false" > "$GITHUB_OUTPUT"
+        fi
+    - uses: *ts-upload-diff
+      name: Upload diff
+      if: ${{ steps.changes.outputs.changes == 'true' }}
+      with:
+        name: ${{ steps.result.outputs.name }}-${{ steps.result.outputs.output }}
+    - id: pr
+      name: Create a PR
+      if: ${{ inputs.pr && steps.changes.outputs.changes == 'true' }}
+      uses: *ts-pr
+      with:
+        base: main
+        body: |
+          Created by Envoy dependency bot for @${{ github.actor }}
+
+          ${{ steps.result.outputs.summary }}
+          ${{ inputs.pr-message }}
+          ${{ inputs.wip && (
+              inputs.task == 'registry'
+              && format(
+                  '> ⚠️ **WIP**: registry pin was bumped with `ENVOY_REGISTRY_ALLOW_UNSAFE` {0}',
+                  'and may not be an ancestor of bazel-registry `main`. Do not merge as-is.')
+              || '> ⚠️ **WIP**: this PR was opened in draft mode for testing. Do not merge as-is.')
+              || '' }}
+        branch: >-
+          dependency/${{ inputs.task }}${{ inputs.wip && '/wip' || '' }}/${{ steps.result.outputs.name }}/${{ steps.result.outputs.output }}
+        commit-message: |
+          ${{ steps.result.outputs.title }}
+
+          ${{ steps.result.outputs.summary }}
+          Signed-off-by: ${{ env.COMMITTER_NAME }} <${{ env.COMMITTER_EMAIL }}>
+        committer-name: ${{ env.COMMITTER_NAME }}
+        committer-email: ${{ env.COMMITTER_EMAIL }}
+        title: ${{ steps.result.outputs.title }}
+        GITHUB_TOKEN: ${{ steps.appauth.outputs.token }}
+    - name: Mark PR as WIP (draft)
+      if: ${{ inputs.pr && inputs.wip && steps.changes.outputs.changes == 'true' }}
+      run: |
+        pr_number="$(gh pr view "$PR_BRANCH" --json number --jq .number)"
+        title="$(gh pr view "$pr_number" --json title --jq .title)"
+        if [[ "$title" != "[WIP] "* ]]; then
+            gh pr edit "$pr_number" --title "[WIP] ${title}"
+        fi
+        gh pr ready --undo "$pr_number"
+      env:
+        GH_TOKEN: ${{ steps.appauth.outputs.token }}
+        PR_BRANCH: >-
+          dependency/${{ inputs.task }}${{ inputs.wip && '/wip' || '' }}/${{ steps.result.outputs.name }}/${{ steps.result.outputs.output }}
+
+  report:
+    if: >-
+      ${{
+          github.event_name == 'workflow_dispatch'
+          && inputs.task == 'report'
+      }}
+    name: Dependency report
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    - name: Generate report
+      run: |
+        ./ci/run_envoy_docker.sh './ci/do_ci.sh deps.report' \
+            | tee "${RUNNER_TEMP}/deps-report.md"
+        {
+            echo "## Bazel module dependencies"
+            echo
+            # do_ci.sh prints "== workspace ==" headers; promote to markdown
+            sed -E 's/^== (.*) ==$/### \1/' "${RUNNER_TEMP}/deps-report.md"
+        } >> "$GITHUB_STEP_SUMMARY"
+      shell: bash
+    - name: Upload dependency report
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: deps-report
+        path: ${{ runner.temp }}/deps-report.md
+        retention-days: 30
+
+  update-build-image:
+    if: >-
+      ${{
+           github.event_name == 'workflow_dispatch'
+           && github.event.inputs.task == 'build-image'
+      }}
+    name: Update build image (PR)
+    runs-on: ubuntu-24.04
+    steps:
+    - id: appauth
+      name: Appauth
+      uses: *ts-appauth
+      with:
+        app_id: ${{ secrets.ENVOY_CI_DEP_APP_ID }}
+        key: ${{ secrets.ENVOY_CI_DEP_APP_KEY }}
+    - uses: *ts-bind-mounts
+      if: ! github.event.repository.private
+      with:
+        mounts: |
+          - src: /mnt/workspace
+            target: GITHUB_WORKSPACE
+            chown: "runner:runner"
+          - src: /mnt/runner-cache
+            target: /home/runner/.cache
+            chown: "runner:runner"
+    - name: Free disk space
+      if: github.event.repository.private
+      uses: *ts-diskspace
+      with:
+        to_remove: |
+          /usr/local/.ghcup
+          /usr/local/lib/android
+    - uses: *ts-checkout
+      id: checkout
+      name: Checkout Envoy repository
+      with:
+        config: |
+          path: envoy
+          fetch-depth: 0
+        token: ${{ steps.appauth.outputs.token }}
+    - run: |
+        shas=(
+            sha-ci
+            sha-devtools
+            sha-docker
+            sha-worker
+            tag)
+        for sha in "${shas[@]}"; do
+            current_sha=$(bazel run --config=ci //tools/dependency:build-image-sha "$sha")
+            echo "${sha}=${current_sha}" >> "$GITHUB_OUTPUT"
+        done
+      id: current
+      name: Current SHAs
+      working-directory: envoy
+    - run: |
+        if [[ -z "$CONTAINER_TAG" ]]; then
+            # Source of truth: the latest `docker-v*` GitHub release in
+            # envoyproxy/toolshed. Strip only the `docker-` prefix - the
+            # published images keep the leading `v`, eg
+            # `envoyproxy/envoy-build:ci-v0.2.8`.
+            CONTAINER_TAG=$(
+                gh api -H "Accept: application/vnd.github+json" \
+                    --paginate \
+                    /repos/envoyproxy/toolshed/releases \
+                    --jq 'map(select(.tag_name | startswith("docker-v"))) | .[0].tag_name // empty' \
+                | head -n1 \
+                | sed 's/^docker-//')
+        fi
+        if [[ -z "$CONTAINER_TAG" ]]; then
+            echo "ERROR: Could not determine build image tag from envoyproxy/toolshed releases" >&2
+            exit 1
+        fi
+        # Normalize: accept `docker-v0.2.8`, `v0.2.8` or `0.1.4` from inputs.version
+        CONTAINER_TAG="${CONTAINER_TAG#docker-}"
+        [[ "$CONTAINER_TAG" == v* ]] || CONTAINER_TAG="v${CONTAINER_TAG}"
+        echo "tag=${CONTAINER_TAG}" >> "$GITHUB_OUTPUT"
+        echo "tag_short=${CONTAINER_TAG}" >> "$GITHUB_OUTPUT"
+      env:
+        CONTAINER_TAG: ${{ inputs.version }}
+        GH_TOKEN: ${{ steps.appauth.outputs.token }}
+      id: build-tools
+      name: Build image SHA
+
+    - name: Check Docker SHAs
+      id: build-images
+      uses: *ts-docker-shas
+      with:
+        images: |
+           sha-ci: docker.io/envoyproxy/envoy-build:ci-${{ steps.build-tools.outputs.tag }}
+           sha-devtools: docker.io/envoyproxy/envoy-build:devtools-${{ steps.build-tools.outputs.tag }}
+           sha-docker: docker.io/envoyproxy/envoy-build:docker-${{ steps.build-tools.outputs.tag }}
+           sha-worker: docker.io/envoyproxy/envoy-build:worker-${{ steps.build-tools.outputs.tag }}
+
+    - run: |
+        SHA_REPLACE=(
+            "$CURRENT_ENVOY_TAG:$ENVOY_TAG"
+            "$CURRENT_ENVOY_SHA_CI:${{ fromJSON(steps.build-images.outputs.shas).sha-ci }}"
+            "$CURRENT_ENVOY_SHA_DEVTOOLS:${{ fromJSON(steps.build-images.outputs.shas).sha-devtools }}"
+            "$CURRENT_ENVOY_SHA_DOCKER:${{ fromJSON(steps.build-images.outputs.shas).sha-docker }}"
+            "$CURRENT_ENVOY_SHA_WORKER:${{ fromJSON(steps.build-images.outputs.shas).sha-worker }}")
+        echo "replace=${SHA_REPLACE[*]}" >> "$GITHUB_OUTPUT"
+      name: Find SHAs to replace
+      id: shas
+      env:
+        ENVOY_TAG: ${{ steps.build-tools.outputs.tag }}
+        CURRENT_ENVOY_TAG: ${{ steps.current.outputs.tag }}
+        CURRENT_ENVOY_SHA_CI: ${{ steps.current.outputs.sha-ci }}
+        CURRENT_ENVOY_SHA_DEVTOOLS: ${{ steps.current.outputs.sha-devtools }}
+        CURRENT_ENVOY_SHA_DOCKER: ${{ steps.current.outputs.sha-docker }}
+        CURRENT_ENVOY_SHA_WORKER: ${{ steps.current.outputs.sha-worker }}
+    - run: |
+        echo "${SHA_REPLACE}" | xargs bazel run --config=ci @envoy_toolshed//sha:replace "${PWD}"
+      env:
+        SHA_REPLACE: ${{ steps.shas.outputs.replace }}
+      name: Update SHAs
+      working-directory: envoy
+    - name: Create a PR
+      uses: *ts-pr
+      with:
+        base: main
+        body: Created by Envoy dependency bot
+        branch: dependency-envoy/build-image/${{ inputs.version || 'latest' }}
+        committer-name: ${{ env.COMMITTER_NAME }}
+        committer-email: ${{ env.COMMITTER_EMAIL }}
+        commit-message: |
+          deps: Bump build images -> `${{ steps.build-tools.outputs.tag_short }}`
+
+          Signed-off-by: ${{ env.COMMITTER_NAME }} <${{ env.COMMITTER_EMAIL }}>
+        title: 'deps: Bump build images -> `${{ steps.build-tools.outputs.tag_short }}`'
+        GITHUB_TOKEN: ${{ steps.appauth.outputs.token }}
+        working-directory: envoy
+
+  update-release-images:
+    if: >-
+      ${{
+           github.event_name == 'workflow_dispatch'
+           && inputs.task == 'release-images'
+      }}
+    name: Update release images (${{ inputs.pr && 'PR' || 'diff' }})
+    runs-on: ubuntu-24.04
+    steps:
+    - id: appauth
+      name: Appauth
+      uses: *ts-appauth
+      with:
+        app_id: ${{ secrets.ENVOY_CI_DEP_APP_ID }}
+        key: ${{ secrets.ENVOY_CI_DEP_APP_KEY }}
+    - id: checkout
+      name: Checkout Envoy repository
+      uses: *ts-checkout
+      with:
+        token: ${{ steps.appauth.outputs.token }}
+    - id: update
+      name: Update release images
+      run: |
+        RESULT="$(./ci/dependency/release_images.sh)"
+        for key in output title summary; do
+            {
+                echo "${key}<<EOF"
+                jq -r ".${key}" <<< "$RESULT"
+                echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+        done
+    - id: changes
+      name: Check for changes
+      run: |
+        if [[ -n "$(git status --porcelain)" ]]; then
+            echo "changes=true" > "$GITHUB_OUTPUT"
+        else
+            echo "changes=false" > "$GITHUB_OUTPUT"
+        fi
+    - uses: *ts-upload-diff
+      name: Upload diff
+      if: ${{ steps.changes.outputs.changes == 'true' }}
+      with:
+        name: release-images-${{ steps.update.outputs.output }}
+    - name: Create a PR
+      if: ${{ inputs.pr && steps.changes.outputs.changes == 'true' }}
+      uses: *ts-pr
+      with:
+        base: main
+        body: |
+          Created by Envoy dependency bot for @${{ github.actor }}
+
+          ${{ inputs.pr-message }}
+          ${{ inputs.wip
+              && '> ⚠️ **WIP**: this PR was opened in draft mode for testing. Do not merge as-is.'
+              || '' }}
+        branch: >-
+          dependency/release-images${{ inputs.wip && '/wip' || '' }}/${{ steps.update.outputs.output }}
+        commit-message: |
+          ${{ steps.update.outputs.title }}
+
+          ${{ steps.update.outputs.summary }}
+          Signed-off-by: ${{ env.COMMITTER_NAME }} <${{ env.COMMITTER_EMAIL }}>
+        committer-name: ${{ env.COMMITTER_NAME }}
+        committer-email: ${{ env.COMMITTER_EMAIL }}
+        title: ${{ steps.update.outputs.title }}
+        GITHUB_TOKEN: ${{ steps.appauth.outputs.token }}
+    - name: Mark PR as WIP (draft)
+      if: ${{ inputs.pr && inputs.wip && steps.changes.outputs.changes == 'true' }}
+      run: |
+        pr_number="$(gh pr view "$PR_BRANCH" --json number --jq .number)"
+        title="$(gh pr view "$pr_number" --json title --jq .title)"
+        if [[ "$title" != "[WIP] "* ]]; then
+            gh pr edit "$pr_number" --title "[WIP] ${title}"
+        fi
+        gh pr ready --undo "$pr_number"
+      env:
+        GH_TOKEN: ${{ steps.appauth.outputs.token }}
+        PR_BRANCH: >-
+          dependency/release-images${{ inputs.wip && '/wip' || '' }}/${{ steps.update.outputs.output }}
+
+  scheduled:
+    runs-on: ubuntu-24.04
+    if: >-
+      ${{
+          github.repository == 'envoyproxy/envoy'
+          && (github.event.schedule
+              || (!contains(github.actor, '[bot]')
+                  && inputs.task == 'check'))
+      }}
+    permissions:
+      contents: read
+      issues: write
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    - name: Run dependency checker
+      run: |
+        TODAY_DATE=$(date -u -I"date")
+        export TODAY_DATE
+        bazel run --config=ci //tools/dependency:check -- -c release_issues --fix
+        # bazel run --config=ci //tools/dependency:check --action_env=TODAY_DATE -- -c cves -w error
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,41 @@
+#include "test/mocks/secret/mocks.h"
+
+#include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
+
+#include "source/common/secret/secret_provider_impl.h"
+
+using testing::_;
+
+namespace Envoy {
+namespace Secret {
+
+MockSecretManager::MockSecretManager() {
+  ON_CALL(*this, createInlineTlsCertificateProvider(_))
+      .WillByDefault(
+          [](const envoy::extensions::transport_sockets::tls::v3::TlsCertificate& tls_certificate) {
+            return std::make_shared<Secret::TlsCertificateConfigProviderImpl>(tls_certificate);
+          });
+  ON_CALL(*this, createInlineCertificateValidationContextProvider(_))
+      .WillByDefault(
+          [](const envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext&
+                 certificate_validation_context) {
+            return std::make_shared<Secret::CertificateValidationContextConfigProviderImpl>(
+                certificate_validation_context);
+          });
+}
+
+MockSecretManager::~MockSecretManager() = default;
+
+MockSecretLifecycleCallbacks::MockSecretLifecycleCallbacks() = default;
+
+MockSecretLifecycleCallbacks::~MockSecretLifecycleCallbacks() = default;
+
+MockSecretCallbacks::MockSecretCallbacks() = default;
+
+MockSecretCallbacks::~MockSecretCallbacks() = default;
+
+MockGenericSecretConfigProvider::MockGenericSecretConfigProvider() = default;
+MockGenericSecretConfigProvider::~MockGenericSecretConfigProvider() = default;
+
+} // namespace Secret
+} // namespace Envoy
