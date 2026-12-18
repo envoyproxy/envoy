@@ -1,5 +1,8 @@
 #include <sys/types.h>
 
+#include <chrono>
+#include <optional>
+
 #include "source/common/buffer/zero_copy_input_stream_impl.h"
 #include "source/common/version/version.h"
 #include "source/extensions/tracers/opentelemetry/grpc_trace_exporter.h"
@@ -15,27 +18,29 @@ namespace Tracers {
 namespace OpenTelemetry {
 
 using testing::_;
-using testing::Invoke;
 
 class OpenTelemetryGrpcTraceExporterTest : public testing::Test {
 public:
   OpenTelemetryGrpcTraceExporterTest() : async_client_(new Grpc::MockAsyncClient) {}
 
-  void expectTraceExportMessage(const std::string& expected_message_yaml) {
+  void expectTraceExportMessage(
+      const std::string& expected_message_yaml,
+      std::optional<std::chrono::milliseconds> expected_timeout = std::nullopt) {
     opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest expected_message;
     TestUtility::loadFromYaml(expected_message_yaml, expected_message);
 
     EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
-        .WillOnce(Invoke([expected_message,
-                          this](absl::string_view, absl::string_view, Buffer::InstancePtr&& request,
-                                Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
-                                const Http::AsyncClient::RequestOptions&) -> Grpc::AsyncRequest* {
+        .WillOnce([expected_message, expected_timeout,
+                   this](absl::string_view, absl::string_view, Buffer::InstancePtr&& request,
+                         Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                         const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+          EXPECT_EQ(options.timeout, expected_timeout);
           opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest message;
           Buffer::ZeroCopyInputStreamImpl request_stream(std::move(request));
           EXPECT_TRUE(message.ParseFromZeroCopyStream(&request_stream));
           EXPECT_EQ(message.DebugString(), expected_message.DebugString());
           return &async_request_;
-        }));
+        });
   }
 
 protected:
@@ -139,6 +144,23 @@ TEST_F(OpenTelemetryGrpcTraceExporterTest, ExportPartialSuccess) {
 
   EXPECT_LOG_NOT_CONTAINS("debug", "OTLP partial success",
                           exporter.onSuccess(std::move(response), null_span));
+}
+
+TEST_F(OpenTelemetryGrpcTraceExporterTest, ExportWithTimeout) {
+  OpenTelemetryGrpcTraceExporter exporter(Grpc::RawAsyncClientPtr{async_client_},
+                                          std::chrono::milliseconds(5000));
+  expectTraceExportMessage(R"EOF(
+    resource_spans:
+      scope_spans:
+        - spans:
+          - name: "test"
+  )EOF",
+                           std::chrono::milliseconds(5000));
+  opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest request;
+  opentelemetry::proto::trace::v1::Span span;
+  span.set_name("test");
+  *request.add_resource_spans()->add_scope_spans()->add_spans() = span;
+  EXPECT_TRUE(exporter.log(request));
 }
 
 } // namespace OpenTelemetry

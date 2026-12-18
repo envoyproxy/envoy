@@ -1,0 +1,20 @@
+{
+  "safe": {
+    "security_posture": "robust_to_untrusted_downstream"
+  },
+  "both": {
+    "security_posture": "robust_to_untrusted_downstream_and_upstream"
+  },
+  "agnostic": {
+    "security_posture": "data_plane_agnostic"
+  },
+  "alias": {
+    "security_posture": "robust_to_untrusted_downstream"
+  },
+  "a": {
+    "security_posture": "unknown"
+  },
+  "future": {
+    "security_posture": "new_posture"
+  }
+}

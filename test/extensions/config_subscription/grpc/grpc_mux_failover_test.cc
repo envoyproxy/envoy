@@ -145,15 +145,20 @@ protected:
 
   GrpcMuxFailoverTest()
       // The GrpcMuxFailover test uses a the GrpcMuxFailover with mocked GrpcStream objects.
-      : timer_(new Event::MockTimer()),
+      : timer_(new Event::MockTimer()), failover_connect_timer_(new Event::MockTimer()),
         primary_stream_owner_(std::make_unique<MockGrpcStream<RequestType, ResponseType>>()),
         failover_stream_owner_(std::make_unique<MockGrpcStream<RequestType, ResponseType>>()),
         primary_stream_(*primary_stream_owner_), failover_stream_(*failover_stream_owner_) {
-    // Overwrite the timer and keep the callback to emulate its invocations later.
-    EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce(Invoke([this](Event::TimerCb timer_cb) {
-      timer_cb_ = timer_cb;
-      return timer_;
-    }));
+    // Overwrite the timers and keep the callbacks to emulate their invocations later.
+    EXPECT_CALL(dispatcher_, createTimer_(_))
+        .WillOnce([this](Event::TimerCb timer_cb) {
+          timer_cb_ = timer_cb;
+          return timer_;
+        })
+        .WillOnce([this](Event::TimerCb timer_cb) {
+          failover_connect_timer_cb_ = timer_cb;
+          return failover_connect_timer_;
+        });
     grpc_mux_failover_ = std::make_unique<GrpcMuxFailover<RequestType, ResponseType>>(
         /*primary_stream_creator=*/
         [this](GrpcStreamCallbacks<ResponseType>* callbacks)
@@ -170,6 +175,20 @@ protected:
         /*grpc_mux_callbacks=*/grpc_mux_callbacks_,
         /*dispatcher=*/dispatcher_);
     EXPECT_CALL(*timer_, disableTimer()).Times(testing::AnyNumber());
+    EXPECT_CALL(*failover_connect_timer_, disableTimer()).Times(testing::AnyNumber());
+  }
+
+  // Expects that the failover stream is not established from a callback of the primary stream,
+  // but that the timer that establishes it is enabled.
+  void expectFailoverConnectTimerEnabled() {
+    EXPECT_CALL(failover_stream_, establishNewStream()).Times(0);
+    EXPECT_CALL(*failover_connect_timer_, enableTimer(std::chrono::milliseconds(0), _));
+  }
+
+  // Emulates the expiration of the timer, that should establish the failover stream.
+  void connectToFailoverOnTimer() {
+    EXPECT_CALL(failover_stream_, establishNewStream());
+    failover_connect_timer_cb_();
   }
 
   // Get to a connecting to primary state.
@@ -216,8 +235,9 @@ protected:
     EXPECT_CALL(primary_stream_, closeStream());
     EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(false));
     EXPECT_CALL(primary_stream_, establishNewStream()).Times(0);
-    EXPECT_CALL(failover_stream_, establishNewStream());
+    expectFailoverConnectTimerEnabled();
     primary_callbacks_->onEstablishmentFailure(false);
+    connectToFailoverOnTimer();
   }
 
   // Successfully connect to the failover source.
@@ -248,6 +268,8 @@ protected:
   NiceMock<Event::MockDispatcher> dispatcher_;
   Event::MockTimer* timer_;
   Event::TimerCb timer_cb_;
+  Event::MockTimer* failover_connect_timer_;
+  Event::TimerCb failover_connect_timer_cb_;
 
   std::unique_ptr<MockGrpcStream<RequestType, ResponseType>> primary_stream_owner_;
   std::unique_ptr<MockGrpcStream<RequestType, ResponseType>> failover_stream_owner_;
@@ -343,8 +365,9 @@ TEST_F(GrpcMuxFailoverTest, AttemptFailoverAfterPrimaryTwoFailures) {
   EXPECT_CALL(primary_stream_, closeStream());
   EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(false));
   EXPECT_CALL(primary_stream_, establishNewStream()).Times(0);
-  EXPECT_CALL(failover_stream_, establishNewStream());
+  expectFailoverConnectTimerEnabled();
   primary_callbacks_->onEstablishmentFailure(false);
+  connectToFailoverOnTimer();
 }
 
 // Validate that starting from the second failure to reach the primary,
@@ -365,8 +388,9 @@ TEST_F(GrpcMuxFailoverTest, AlternatingBetweenFailoverAndPrimary) {
       EXPECT_CALL(primary_stream_, closeStream());
       EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(false));
       EXPECT_CALL(primary_stream_, establishNewStream()).Times(0);
-      EXPECT_CALL(failover_stream_, establishNewStream());
+      expectFailoverConnectTimerEnabled();
       primary_callbacks_->onEstablishmentFailure(false);
+      connectToFailoverOnTimer();
     } else {
       // Emulate a failover source failure that will result in an attempt to
       // connect to the primary. It should close the failover stream, and
@@ -439,8 +463,9 @@ TEST_F(GrpcMuxFailoverTest, AlternatingPrimaryAndFailoverAttemptsAfterFailoverAv
       // failover.
       EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(true));
       EXPECT_CALL(primary_stream_, establishNewStream()).Times(0);
-      EXPECT_CALL(failover_stream_, establishNewStream());
+      expectFailoverConnectTimerEnabled();
       primary_callbacks_->onEstablishmentFailure(true);
+      connectToFailoverOnTimer();
     }
   }
 
@@ -693,6 +718,61 @@ TEST_F(GrpcMuxFailoverTest, CloseStreamWhenConnectedToPrimary) {
 // failover stream.
 TEST_F(GrpcMuxFailoverTest, CloseStreamWhenConnectedToFailover) {
   connectToFailover();
+  EXPECT_CALL(primary_stream_, closeStream()).Times(0);
+  EXPECT_CALL(failover_stream_, closeStream());
+  invokeCloseStream();
+}
+
+// Validates that the failover stream is not established from the callback of
+// the primary stream that observes the second failure, but once the timer expires.
+TEST_F(GrpcMuxFailoverTest, FailoverNotEstablishedUntilTimerAfterPrimaryTwoFailures) {
+  connectingToPrimary();
+
+  EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(true));
+  primary_callbacks_->onEstablishmentFailure(true);
+
+  // The second failure closes the primary stream, and only enables the timer.
+  EXPECT_CALL(primary_stream_, closeStream());
+  EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(false));
+  EXPECT_CALL(primary_stream_, establishNewStream()).Times(0);
+  expectFailoverConnectTimerEnabled();
+  primary_callbacks_->onEstablishmentFailure(false);
+  testing::Mock::VerifyAndClearExpectations(&failover_stream_);
+
+  // If the timer never expires (e.g. the server is shutting down), no stream is established.
+}
+
+// Validates that a call to establishNewStream before the timer expires
+// disables the timer and establishes the failover stream.
+TEST_F(GrpcMuxFailoverTest, EstablishNewStreamBeforeTimerDisablesTimerAndConnectsToFailover) {
+  connectingToPrimary();
+
+  EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(true));
+  primary_callbacks_->onEstablishmentFailure(true);
+  EXPECT_CALL(primary_stream_, closeStream());
+  EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(false));
+  expectFailoverConnectTimerEnabled();
+  primary_callbacks_->onEstablishmentFailure(false);
+
+  EXPECT_CALL(*failover_connect_timer_, disableTimer());
+  EXPECT_CALL(primary_stream_, establishNewStream()).Times(0);
+  EXPECT_CALL(failover_stream_, establishNewStream());
+  grpc_mux_failover_->establishNewStream();
+}
+
+// Validates that closing the stream before the timer expires disables the
+// timer, so that the failover stream is not established after it.
+TEST_F(GrpcMuxFailoverTest, CloseStreamBeforeTimerDisablesTimerAndDoesNotConnectToFailover) {
+  connectingToPrimary();
+
+  EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(true));
+  primary_callbacks_->onEstablishmentFailure(true);
+  EXPECT_CALL(primary_stream_, closeStream());
+  EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(false));
+  expectFailoverConnectTimerEnabled();
+  primary_callbacks_->onEstablishmentFailure(false);
+
+  EXPECT_CALL(*failover_connect_timer_, disableTimer());
   EXPECT_CALL(primary_stream_, closeStream()).Times(0);
   EXPECT_CALL(failover_stream_, closeStream());
   invokeCloseStream();

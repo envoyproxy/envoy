@@ -16,6 +16,7 @@ load(
 )
 load(":envoy_mobile_defines.bzl", "envoy_mobile_defines")
 load(":envoy_pch.bzl", "envoy_pch_copts", "envoy_pch_deps")
+load(":envoy_rbe.bzl", "envoy_exec_properties")
 load(":envoy_select.bzl", "deprecate_repository")
 load(":sanitizers.bzl", "sanitizer_deps")
 
@@ -23,7 +24,6 @@ _CHECK_REMOVED_FIPS_DEFINE = Label("//bazel:check_removed_fips_define")
 _CHECK_REMOVED_WASM_DEFINES = Label("//bazel:check_removed_wasm_defines")
 _COMMON_PCH = Label("//source/common/common:common_pch")
 _DISABLE_LIBRARY_AUTOLINK = Label("//bazel:disable_library_autolink")
-_ENGFLOW_RBE_X86_64 = Label("//bazel:engflow_rbe_x86_64")
 _LINUX = Label("//bazel:linux")
 _WINDOWS_X86_64 = Label("//bazel:windows_x86_64")
 
@@ -35,7 +35,7 @@ def envoy_basic_cc_library(name, deps = [], external_deps = [], **kargs):
     cc_library(
         name = name,
         deps = deps + [envoy_external_dep_path(dep) for dep in external_deps],
-        **kargs
+        **kargs,
     )
 
 def envoy_cc_extension(
@@ -54,7 +54,7 @@ def envoy_cc_extension(
         tags = tags,
         visibility = visibility,
         alwayslink = alwayslink,
-        **kwargs
+        **kwargs,
     )
     cc_library(
         name = ext_name,
@@ -100,10 +100,7 @@ def envoy_cc_library(
     # Deprecated: keep accepting `repository` for compatibility with downstream callers.
     if tcmalloc_dep:
         deps += tcmalloc_external_deps()
-    exec_properties = exec_properties | select({
-        _ENGFLOW_RBE_X86_64: {"Pool": rbe_pool} if rbe_pool else {},
-        "//conditions:default": {},
-    })
+    exec_properties = envoy_exec_properties(rbe_pool, exec_properties, test = False, link = True)
 
     # If alwayslink is not specified, allow turning it off via --define=library_autolink=disabled
     # alwayslink is defaulted on for envoy_cc_extensions to ensure the REGISTRY macros work.
@@ -166,7 +163,7 @@ def envoy_cc_posix_library(name, srcs = [], hdrs = [], **kargs):
             _WINDOWS_X86_64: [],
             "//conditions:default": hdrs,
         }),
-        **kargs
+        **kargs,
     )
 
 # Used to specify a library that only builds on POSIX excluding Linux
@@ -183,7 +180,7 @@ def envoy_cc_posix_without_linux_library(name, srcs = [], hdrs = [], **kargs):
             _LINUX: [],
             "//conditions:default": hdrs,
         }),
-        **kargs
+        **kargs,
     )
 
 # Used to specify a library that only builds on Linux
@@ -198,7 +195,7 @@ def envoy_cc_linux_library(name, srcs = [], hdrs = [], **kargs):
             _LINUX: hdrs,
             "//conditions:default": [],
         }),
-        **kargs
+        **kargs,
     )
 
 # Used to specify a library that only builds on Windows
@@ -213,7 +210,7 @@ def envoy_cc_win32_library(name, srcs = [], hdrs = [], **kargs):
             _WINDOWS_X86_64: hdrs,
             "//conditions:default": [],
         }),
-        **kargs
+        **kargs,
     )
 
 # Envoy proto targets should be specified with this function.
@@ -224,5 +221,5 @@ def envoy_proto_library(name, visibility = ["//visibility:public"], **kwargs):
         # such as OSS-Fuzz.
         linkstatic = 1,
         visibility = visibility,
-        **kwargs
+        **kwargs,
     )

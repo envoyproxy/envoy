@@ -369,6 +369,44 @@ TEST(LeafAwaitableTest, CancelAfterCompleteIsNoOp) {
   EXPECT_TRUE(result->ok());
 }
 
+TEST(CheckCancelledTest, ReturnsOkWhenNotCancelled) {
+  auto exec = std::make_shared<ManualExecutor>();
+  bool after_check = false;
+  auto coro = [&after_check]() -> Task<absl::Status> {
+    CO_RETURN_IF_ERROR(co_await checkCancelled());
+    after_check = true;
+    co_return absl::OkStatus();
+  };
+
+  std::optional<absl::Status> result;
+  DetachedHandle handle = launch(
+      coro(), exec, [&result](absl::Status status) { result = std::move(status); },
+      StartMode::Inline);
+  EXPECT_TRUE(after_check);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_OK(*result);
+}
+
+TEST(CheckCancelledTest, ReturnsCancelledWhenPreCancelled) {
+  auto exec = std::make_shared<ManualExecutor>();
+  bool after_check = false;
+  auto coro = [&after_check]() -> Task<absl::Status> {
+    CO_RETURN_IF_ERROR(co_await checkCancelled());
+    after_check = true;
+    co_return absl::OkStatus();
+  };
+
+  std::optional<absl::Status> result;
+  DetachedHandle handle = launch(
+      coro(), exec, [&result](absl::Status status) { result = std::move(status); },
+      StartMode::Scheduled);
+  handle.cancel();
+  exec->drain();
+  EXPECT_FALSE(after_check);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(absl::IsCancelled(*result));
+}
+
 // ---------------------------------------------------------------------------
 // launch + DetachedHandle (milestone 5).
 // ---------------------------------------------------------------------------
@@ -797,6 +835,11 @@ TEST(LeafAwaitableTest, SynchronousCompleteInsideOnStartResumesCleanly) {
   EXPECT_EQ(sum, 1000 * 1001 / 2);
 }
 
+} // namespace
+
+// The backtrace helpers have external linkage so they can be symbolized from the exported symbol
+// table. Builds without full debug info (e.g. Windows fastbuild) do not include internal symbols,
+// and Windows symbolization then reports the nearest preceding public symbol instead of failing.
 ABSL_ATTRIBUTE_NOINLINE Task<absl::StatusOr<std::vector<std::string>>>
 backtraceLevel2(absl::AnyInvocable<std::vector<std::string>()> f) {
   co_return std::move(f)();
@@ -811,6 +854,8 @@ ABSL_ATTRIBUTE_NOINLINE Task<absl::StatusOr<std::vector<std::string>>>
 backtraceLevel0(absl::AnyInvocable<std::vector<std::string>()> f) {
   co_return co_await backtraceLevel1(std::move(f));
 }
+
+namespace {
 
 TEST(BacktraceTest, BacktraceWorks) {
   auto exec = std::make_shared<ManualExecutor>();

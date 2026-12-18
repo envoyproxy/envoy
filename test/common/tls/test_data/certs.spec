@@ -159,6 +159,12 @@ cfg = san_multiple_dns_1_cert.cfg
 issuer = ca
 info_header = san_multiple_dns_1_cert_info.h
 
+# Same as san_multiple_dns_cert.pem, but with its two DNS SANs joined into one.
+[cert san_concatenated_dns]
+key = san_concatenated_dns_key.pem
+cfg = san_concatenated_dns_cert.cfg
+issuer = ca
+
 [cert san_only_dns]
 key = san_only_dns_key.pem
 cfg = san_only_dns_cert.cfg
@@ -189,11 +195,44 @@ cfg = san_dns_server2_cert.cfg
 issuer = ca
 info_header = san_dns_ecdsa_2_cert_info.h
 
+# Certificates for server1.example.com with other keys than san_dns_ecdsa_1 and san_dns_rsa_1.
+[cert san_dns_ecdsa_p384_1]
+key = selfsigned_ecdsa_p384_key.pem
+cfg = san_dns_server1_cert.cfg
+issuer = ca
+info_header = san_dns_ecdsa_p384_1_cert_info.h
+
+[cert san_dns_rsa_4096_1]
+key = selfsigned_rsa_4096_key.pem
+cfg = san_dns_server1_cert.cfg
+issuer = ca
+info_header = san_dns_rsa_4096_1_cert_info.h
+
+# Signed by the RSA CA, as the generator cannot sign with Ed25519.
+[cert san_dns_ed25519_1]
+key = san_dns_ed25519_1_key.pem
+cfg = san_dns_server1_cert.cfg
+issuer = ca
+info_header = san_dns_ed25519_1_cert_info.h
+
+# A certificate for *.example.com with another key size than san_wildcard_dns.
+[cert san_wildcard_dns_rsa_4096]
+key = selfsigned_rsa_4096_key.pem
+cfg = san_wildcard_dns_cert.cfg
+issuer = ca
+info_header = san_wildcard_dns_rsa_4096_cert_info.h
+
 [cert san_uri]
 key = san_uri_key.pem
 cfg = san_uri_cert.cfg
 issuer = ca
 info_header = san_uri_cert_info.h
+
+# Same as san_dns_cert.pem, but with its DNS SAN as a URI SAN.
+[cert san_uri_with_dns_name]
+key = san_uri_with_dns_name_key.pem
+cfg = san_uri_with_dns_name_cert.cfg
+issuer = ca
 
 [cert san_ip]
 key = san_ip_key.pem

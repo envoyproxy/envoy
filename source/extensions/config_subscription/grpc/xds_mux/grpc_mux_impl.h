@@ -128,9 +128,8 @@ public:
     return makeOptRefFromPtr(eds_resources_cache_.get());
   }
 
-  // TODO(adisuissa): finish implementation.
-  Upstream::LoadStatsReporter* loadStatsReporter() const override { return nullptr; }
-  Upstream::LoadStatsReporter* maybeCreateLoadStatsReporter() override { return nullptr; }
+  Upstream::LoadStatsReporter* loadStatsReporter() const override;
+  Upstream::LoadStatsReporter* maybeCreateLoadStatsReporter() override;
 
   GrpcStreamInterface<RQ, RS>& grpcStreamForTest() {
     // TODO(adisuissa): Once envoy.restart_features.xds_failover_support is deprecated,
@@ -190,6 +189,13 @@ protected:
   absl::flat_hash_set<std::string>
   effectiveResources(const absl::flat_hash_set<std::string>& resources,
                      const SubscriptionOptions& options);
+  // Replaces the names the given watch is interested in with 'effective_resources', which are
+  // already normalized, and updates the subscription accordingly.
+  void setWatchInterest(const std::string& type_url, Watch* watch,
+                        const absl::flat_hash_set<std::string>& effective_resources);
+  // Tells the config tracker about resources no watch is interested in any more.
+  void notifyResourcesUnsubscribed(const std::string& type_url,
+                                   const absl::flat_hash_set<std::string>& removed);
   void handleEstablishedStream();
   void handleStreamEstablishmentFailure(bool next_attempt_may_send_initial_resource_version);
   // May modify the order of the resources in response_proto to put all the
@@ -256,6 +262,10 @@ private:
   // to this GrpcMux in the order of Envoy's dependency ordering).
   std::list<std::string> subscription_ordering_;
 
+  // Whether a subscription to every resource of a type is tracked as the "*" wildcard instead of an
+  // empty interest (envoy.restart_features.xds_explicit_wildcard_interest).
+  const bool explicit_wildcard_interest_{false};
+
   // Whether to enable the optimization of only including the node field in the very first
   // discovery request in an xDS gRPC stream (really just one: *not* per-type_url).
   const bool skip_subsequent_node_;
@@ -283,6 +293,12 @@ private:
   // True iff Envoy is shutting down; no messages should be sent on the `grpc_stream_` when this is
   // true because it may contain dangling pointers.
   std::atomic<bool> shutdown_{false};
+
+  // A Load-Stats-Reporter factory method that allows to lazily create the
+  // reporter if needed.
+  std::function<std::unique_ptr<Upstream::LoadStatsReporter>()> load_stats_reporter_factory_;
+  // The load stats reporter, lazily created.
+  std::unique_ptr<Upstream::LoadStatsReporter> lrs_server_;
 };
 
 class GrpcMuxDelta : public GrpcMuxImpl<DeltaSubscriptionState, DeltaSubscriptionStateFactory,
@@ -336,6 +352,12 @@ public:
   Upstream::LoadStatsReporter* loadStatsReporter() const override { return nullptr; }
   Upstream::LoadStatsReporter* maybeCreateLoadStatsReporter() override { return nullptr; }
 };
+
+// Declare factories for unified xDS clients, so they can force linked in Envoy mobile.
+class DeltaGrpcMuxFactory;
+DECLARE_FACTORY(DeltaGrpcMuxFactory);
+class SotwGrpcMuxFactory;
+DECLARE_FACTORY(SotwGrpcMuxFactory);
 
 } // namespace XdsMux
 } // namespace Config

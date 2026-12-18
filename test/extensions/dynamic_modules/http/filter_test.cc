@@ -1,4 +1,8 @@
 #include <cstring>
+#include <functional>
+#include <limits>
+#include <thread>
+#include <vector>
 
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/registry/registry.h"
@@ -22,6 +26,7 @@
 #include "test/test_common/struct_matchers.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 
 using testing::_;
@@ -38,18 +43,210 @@ namespace {
 
 using ::Envoy::StatusHelpers::HasStatusMessage;
 
-// Test ObjectFactory used by the Rust SDK typed filter state test. Creates a StringAccessorImpl
-// from the provided bytes.
-class HttpTypedObjectForRustFactory : public StreamInfo::FilterState::ObjectFactory {
+class HttpTypedObject : public Router::StringAccessorImpl {
 public:
-  std::string name() const override { return "envoy.test.http_typed_object_for_rust"; }
-  std::unique_ptr<StreamInfo::FilterState::Object>
-  createFromBytes(absl::string_view data) const override {
-    return std::make_unique<Router::StringAccessorImpl>(data);
+  using Router::StringAccessorImpl::StringAccessorImpl;
+
+  bool hasFieldSupport() const override { return true; }
+  FieldType getField(absl::string_view field) const override {
+    if (field == "value") {
+      return asString();
+    }
+    if (field == "length") {
+      return static_cast<int64_t>(asString().size());
+    }
+    if (field == "empty") {
+      return absl::string_view{};
+    }
+    if (field == "zero") {
+      return int64_t{0};
+    }
+    if (field == "delta") {
+      return int64_t{-42};
+    }
+    return absl::monostate{};
   }
 };
 
-REGISTER_FACTORY(HttpTypedObjectForRustFactory, StreamInfo::FilterState::ObjectFactory);
+class HttpTypedObjectForSdkFactory : public StreamInfo::FilterState::ObjectFactory {
+public:
+  std::string name() const override { return "envoy.test.http_typed_object_for_sdk"; }
+  std::unique_ptr<StreamInfo::FilterState::Object>
+  createFromBytes(absl::string_view data) const override {
+    return std::make_unique<HttpTypedObject>(data);
+  }
+};
+
+REGISTER_FACTORY(HttpTypedObjectForSdkFactory, StreamInfo::FilterState::ObjectFactory);
+
+// The test hooks below replace module hooks and record how Envoy calls them.
+size_t test_hook_calls = 0;
+uint64_t test_hook_last_id = 0;
+int test_hook_last_result = -1;
+
+void recordTestHookCall(uint64_t id, int result) {
+  test_hook_calls++;
+  test_hook_last_id = id;
+  test_hook_last_result = result;
+}
+
+void testHttpCalloutDone(envoy_dynamic_module_type_http_filter_envoy_ptr,
+                         envoy_dynamic_module_type_http_filter_module_ptr, uint64_t callout_id,
+                         envoy_dynamic_module_type_http_callout_result result,
+                         envoy_dynamic_module_type_envoy_http_header*, size_t,
+                         envoy_dynamic_module_type_envoy_buffer*, size_t) {
+  recordTestHookCall(callout_id, result);
+}
+
+void testHttpStreamReset(envoy_dynamic_module_type_http_filter_envoy_ptr,
+                         envoy_dynamic_module_type_http_filter_module_ptr, uint64_t stream_id,
+                         envoy_dynamic_module_type_http_stream_reset_reason reason) {
+  recordTestHookCall(stream_id, reason);
+}
+
+void testHttpConfigCalloutDone(envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+                               envoy_dynamic_module_type_http_filter_config_module_ptr,
+                               uint64_t callout_id,
+                               envoy_dynamic_module_type_http_callout_result result,
+                               envoy_dynamic_module_type_envoy_http_header*, size_t,
+                               envoy_dynamic_module_type_envoy_buffer*, size_t) {
+  recordTestHookCall(callout_id, result);
+}
+
+void testHttpConfigStreamReset(envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+                               envoy_dynamic_module_type_http_filter_config_module_ptr,
+                               uint64_t stream_id,
+                               envoy_dynamic_module_type_http_stream_reset_reason reason) {
+  recordTestHookCall(stream_id, reason);
+}
+
+// Calls every callback that sends a response, resets the stream or continues the filter chain, the
+// way a module that acts on a local reply or on the end of the stream would.
+bool g_recreate_stream_result = true;
+bool g_append_body_result = true;
+
+void callEveryStreamControlCallback(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr) {
+  envoy_dynamic_module_callback_http_send_response(filter_ptr, 503, nullptr, 0, {nullptr, 0},
+                                                   {nullptr, 0});
+  envoy_dynamic_module_callback_http_send_response_headers(filter_ptr, nullptr, 0, false);
+  envoy_dynamic_module_callback_http_send_response_data(filter_ptr, {nullptr, 0}, false);
+  envoy_dynamic_module_callback_http_send_response_trailers(filter_ptr, nullptr, 0);
+  envoy_dynamic_module_callback_http_filter_reset_stream(
+      filter_ptr, envoy_dynamic_module_type_http_filter_stream_reset_reason_LocalReset,
+      {nullptr, 0});
+  envoy_dynamic_module_callback_http_filter_send_go_away_and_close(filter_ptr, false);
+  envoy_dynamic_module_callback_http_filter_send_go_away_and_close(filter_ptr, true);
+  const bool appended_request = envoy_dynamic_module_callback_http_append_body(
+      filter_ptr, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {"x", 1});
+  const bool appended_response = envoy_dynamic_module_callback_http_append_body(
+      filter_ptr, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {"x", 1});
+  g_append_body_result = appended_request && appended_response;
+  g_recreate_stream_result =
+      envoy_dynamic_module_callback_http_filter_recreate_stream(filter_ptr, nullptr, 0);
+  envoy_dynamic_module_callback_http_filter_continue_decoding(filter_ptr);
+  envoy_dynamic_module_callback_http_filter_continue_encoding(filter_ptr);
+}
+
+envoy_dynamic_module_type_on_http_filter_local_reply_status
+testLocalReplyCallsStreamControl(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                                 envoy_dynamic_module_type_http_filter_module_ptr, uint32_t,
+                                 envoy_dynamic_module_type_envoy_buffer, bool) {
+  callEveryStreamControlCallback(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue;
+}
+
+void testStreamCompleteCallsStreamControl(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+    envoy_dynamic_module_type_http_filter_module_ptr) {
+  callEveryStreamControlCallback(filter_ptr);
+}
+
+// The statuses the headers, body and trailers test hooks below return, so a test chooses what the
+// module answers. resetTestHookStatuses() puts every one back to Continue.
+envoy_dynamic_module_type_on_http_filter_request_headers_status test_request_headers_status =
+    envoy_dynamic_module_type_on_http_filter_request_headers_status_Continue;
+envoy_dynamic_module_type_on_http_filter_request_body_status test_request_body_status =
+    envoy_dynamic_module_type_on_http_filter_request_body_status_Continue;
+envoy_dynamic_module_type_on_http_filter_request_trailers_status test_request_trailers_status =
+    envoy_dynamic_module_type_on_http_filter_request_trailers_status_Continue;
+envoy_dynamic_module_type_on_http_filter_response_headers_status test_response_headers_status =
+    envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue;
+envoy_dynamic_module_type_on_http_filter_response_body_status test_response_body_status =
+    envoy_dynamic_module_type_on_http_filter_response_body_status_Continue;
+envoy_dynamic_module_type_on_http_filter_response_trailers_status test_response_trailers_status =
+    envoy_dynamic_module_type_on_http_filter_response_trailers_status_Continue;
+
+void resetTestHookStatuses();
+
+// Resets the hook statuses when a test that sets them ends, however it ends.
+struct ScopedTestHookStatuses {
+  ~ScopedTestHookStatuses() { resetTestHookStatuses(); }
+};
+
+void resetTestHookStatuses() {
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_Continue;
+  test_request_body_status = envoy_dynamic_module_type_on_http_filter_request_body_status_Continue;
+  test_request_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_request_trailers_status_Continue;
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue;
+  test_response_body_status =
+      envoy_dynamic_module_type_on_http_filter_response_body_status_Continue;
+  test_response_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_response_trailers_status_Continue;
+}
+
+envoy_dynamic_module_type_on_http_filter_request_headers_status
+testRequestHeaders(envoy_dynamic_module_type_http_filter_envoy_ptr,
+                   envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  return test_request_headers_status;
+}
+
+envoy_dynamic_module_type_on_http_filter_request_body_status
+testRequestBody(envoy_dynamic_module_type_http_filter_envoy_ptr,
+                envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  return test_request_body_status;
+}
+
+envoy_dynamic_module_type_on_http_filter_request_trailers_status
+testRequestTrailers(envoy_dynamic_module_type_http_filter_envoy_ptr,
+                    envoy_dynamic_module_type_http_filter_module_ptr) {
+  return test_request_trailers_status;
+}
+
+envoy_dynamic_module_type_on_http_filter_response_headers_status
+testResponseHeaders(envoy_dynamic_module_type_http_filter_envoy_ptr,
+                    envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  return test_response_headers_status;
+}
+
+envoy_dynamic_module_type_on_http_filter_response_body_status
+testResponseBody(envoy_dynamic_module_type_http_filter_envoy_ptr,
+                 envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  return test_response_body_status;
+}
+
+envoy_dynamic_module_type_on_http_filter_response_trailers_status
+testResponseTrailers(envoy_dynamic_module_type_http_filter_envoy_ptr,
+                     envoy_dynamic_module_type_http_filter_module_ptr) {
+  return test_response_trailers_status;
+}
+
+// Headers hooks that continue their own direction and then stop it.
+envoy_dynamic_module_type_on_http_filter_request_headers_status
+testRequestHeadersContinueThenStop(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                                   envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  envoy_dynamic_module_callback_http_filter_continue_decoding(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+}
+
+envoy_dynamic_module_type_on_http_filter_response_headers_status
+testResponseHeadersContinueThenStop(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                                    envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  envoy_dynamic_module_callback_http_filter_continue_encoding(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+}
 
 } // namespace
 
@@ -172,6 +369,419 @@ TEST_P(DynamicModuleTestLanguages, NullInModuleFilterEncodePassesThrough) {
   TestResponseTrailerMapImpl response_trailers;
   EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
   filter->onDestroy();
+}
+
+// Tests of envoy_dynamic_module_callback_http_filter_config_disable_hooks. The http_disabled_hooks
+// module takes the sets of hooks to disable as its filter config and counts the calls Envoy makes
+// into its hooks.
+class DynamicModuleHttpDisabledHooksTest : public testing::Test {
+public:
+  static constexpr uint64_t EverySkippableHook =
+      envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody |
+      envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers |
+      envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders;
+
+  DynamicModuleHttpFilterConfigSharedPtr newConfig(const std::string& module_name,
+                                                   const std::string& filter_config,
+                                                   const std::string& language = "c") {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath(module_name, language), false);
+    RELEASE_ASSERT(dynamic_module.ok(), std::string(dynamic_module.status().message()));
+    if (module_name == "http_disabled_hooks") {
+      auto skippable_calls = dynamic_module.value()->getFunctionPointer<uint64_t (*)()>(
+          "http_disabled_hooks_skippable_calls");
+      RELEASE_ASSERT(skippable_calls.ok(), std::string(skippable_calls.status().message()));
+      skippable_calls_ = skippable_calls.value();
+      auto last_disable_result = dynamic_module.value()->getFunctionPointer<bool (*)()>(
+          "http_disabled_hooks_last_disable_result");
+      RELEASE_ASSERT(last_disable_result.ok(), std::string(last_disable_result.status().message()));
+      last_disable_result_ = last_disable_result.value();
+    }
+    auto config = newDynamicModuleHttpFilterConfig(
+        "disabled_hooks", filter_config, DefaultMetricsNamespace, false,
+        std::move(dynamic_module.value()), *stats_store_.createScope(""), context_);
+    RELEASE_ASSERT(config.ok(), std::string(config.status().message()));
+    return config.value();
+  }
+
+  std::shared_ptr<DynamicModuleHttpFilter>
+  newFilter(const DynamicModuleHttpFilterConfigSharedPtr& config) {
+    auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter->setEncoderFilterCallbacks(encoder_callbacks_);
+    filter->initializeInModuleFilter();
+    return filter;
+  }
+
+  // Drives a stream with a body and trailers in both directions and returns the calls the module
+  // saw into the hooks a configuration can disable.
+  uint64_t skippableCallsOfStream(const DynamicModuleHttpFilterConfigSharedPtr& config) {
+    const uint64_t before = skippable_calls_();
+    auto filter = newFilter(config);
+    TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
+    Buffer::OwnedImpl request_body("request");
+    EXPECT_EQ(FilterDataStatus::Continue, filter->decodeData(request_body, false));
+    TestRequestTrailerMapImpl request_trailers{{"checksum", "1"}};
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->decodeTrailers(request_trailers));
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+    Buffer::OwnedImpl response_body("response");
+    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(response_body, false));
+    TestResponseTrailerMapImpl response_trailers{{"checksum", "2"}};
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
+    filter->onStreamComplete();
+    const uint64_t calls = skippable_calls_() - before;
+    filter->onDestroy();
+    return calls;
+  }
+
+  // Makes the request headers hook, and the response headers hook unless the configuration
+  // disables it, stop its direction, so a test can show what a later hook does to a stopped one.
+  static void stopAtHeaders(DynamicModuleHttpFilterConfig& config) {
+    config.on_http_filter_request_headers_ =
+        +[](envoy_dynamic_module_type_http_filter_envoy_ptr,
+            envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+          return envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+        };
+    if (config.on_http_filter_response_headers_ != nullptr) {
+      config.on_http_filter_response_headers_ =
+          +[](envoy_dynamic_module_type_http_filter_envoy_ptr,
+              envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+            return envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+          };
+    }
+  }
+
+  // Expects every hook a configuration can disable to be resolved.
+  static void expectEveryHook(const DynamicModuleHttpFilterConfig& config) {
+    EXPECT_NE(nullptr, config.on_http_filter_request_body_);
+    EXPECT_NE(nullptr, config.on_http_filter_request_trailers_);
+    EXPECT_NE(nullptr, config.on_http_filter_response_headers_);
+    EXPECT_NE(nullptr, config.on_http_filter_response_body_);
+    EXPECT_NE(nullptr, config.on_http_filter_response_trailers_);
+    EXPECT_NE(nullptr, config.on_http_filter_stream_complete_);
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  uint64_t (*skippable_calls_)() = nullptr;
+  bool (*last_disable_result_)() = nullptr;
+};
+
+TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHooksAreNotCalled) {
+  // A configuration that disables hooks says which when it loads.
+  DynamicModuleHttpFilterConfigSharedPtr config;
+  EXPECT_LOG_CONTAINS(
+      "info", "dynamic module http filter config 'disabled_hooks' disables the hooks 0x3f",
+      config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook)));
+  EXPECT_TRUE(last_disable_result_());
+  EXPECT_EQ(0U, skippableCallsOfStream(config));
+  // The same module keeps every hook for a configuration that disables none of them, and says
+  // nothing about it.
+  EXPECT_LOG_NOT_CONTAINS("info", "disables the hooks",
+                          config = newConfig("http_disabled_hooks", "0"));
+  EXPECT_TRUE(last_disable_result_());
+  expectEveryHook(*config);
+  EXPECT_EQ(6U, skippableCallsOfStream(config));
+}
+
+// Each call adds its hooks to those of the configuration's earlier calls, and a refused call
+// leaves the hooks the earlier calls disabled.
+TEST_F(DynamicModuleHttpDisabledHooksTest, CallsAddUp) {
+  auto config = newConfig("http_disabled_hooks", "1,2,4,8,16,32");
+  EXPECT_TRUE(last_disable_result_());
+  EXPECT_EQ(0U, skippableCallsOfStream(config));
+
+  config = newConfig("http_disabled_hooks",
+                     absl::StrCat(envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody,
+                                  ",", EverySkippableHook + 1));
+  EXPECT_FALSE(last_disable_result_());
+  EXPECT_EQ(nullptr, config->on_http_filter_request_body_);
+  EXPECT_NE(nullptr, config->on_http_filter_request_trailers_);
+  EXPECT_NE(nullptr, config->on_http_filter_response_headers_);
+  EXPECT_NE(nullptr, config->on_http_filter_response_body_);
+  EXPECT_NE(nullptr, config->on_http_filter_response_trailers_);
+  EXPECT_NE(nullptr, config->on_http_filter_stream_complete_);
+  EXPECT_EQ(5U, skippableCallsOfStream(config));
+}
+
+// A call off the main thread disables nothing, even while the configuration is created, so a
+// thread of the module cannot race the factory that applies the hooks. A debug build aborts at the
+// Envoy bug in a child process, so the result check runs, and the hooks check proves anything,
+// only in release and coverage builds.
+TEST_F(DynamicModuleHttpDisabledHooksTest, CallOffTheMainThreadDisablesNothing) {
+  auto config = newConfig("http_disabled_hooks", "0");
+  // Reopen the window that envoy_dynamic_module_on_http_filter_config_new holds open.
+  config->hook_disabling_frozen_.store(false);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread thread([&] {
+          EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+              config.get(), EverySkippableHook));
+        });
+        thread.join();
+      },
+      "envoy_dynamic_module_callback_http_filter_config_disable_hooks must be called on the main "
+      "thread");
+  EXPECT_EQ(0U, config->disabled_hooks_);
+}
+
+// Each configuration of one module disables its own hooks, so two live configurations stay
+// independent.
+TEST_F(DynamicModuleHttpDisabledHooksTest, ConfigurationsOfOneModuleKeepTheirOwnHooks) {
+  auto disabling = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
+  auto keeping = newConfig("http_disabled_hooks", "0");
+  for (int i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(0U, skippableCallsOfStream(disabling));
+    EXPECT_EQ(6U, skippableCallsOfStream(keeping));
+  }
+}
+
+// Once the configuration is created, a call disables nothing, so no worker sees its hooks change.
+TEST_F(DynamicModuleHttpDisabledHooksTest, CallAfterTheConfigurationIsCreatedDisablesNothing) {
+  auto config = newConfig("http_disabled_hooks", "0");
+  EXPECT_LOG_CONTAINS("error",
+                      "dynamic module http filter config 'disabled_hooks' can only disable hooks "
+                      "while it is created",
+                      EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+                          config.get(), EverySkippableHook)));
+  expectEveryHook(*config);
+  EXPECT_EQ(6U, skippableCallsOfStream(config));
+}
+
+TEST_F(DynamicModuleHttpDisabledHooksTest, EachHookIsDisabledOnItsOwn) {
+  for (const uint64_t hook :
+       {envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody,
+        envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers,
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders,
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody,
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers,
+        envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete}) {
+    SCOPED_TRACE(hook);
+    auto config = newConfig("http_disabled_hooks", std::to_string(hook));
+    EXPECT_TRUE(last_disable_result_());
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody,
+              config->on_http_filter_request_body_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers,
+              config->on_http_filter_request_trailers_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders,
+              config->on_http_filter_response_headers_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody,
+              config->on_http_filter_response_body_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers,
+              config->on_http_filter_response_trailers_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete,
+              config->on_http_filter_stream_complete_ == nullptr);
+    EXPECT_EQ(5U, skippableCallsOfStream(config));
+  }
+}
+
+TEST_F(DynamicModuleHttpDisabledHooksTest, UndefinedBitDisablesNothing) {
+  // A set that holds a bit this Envoy does not define disables nothing, even beside every defined
+  // bit, and the call says so to the module and in the log.
+  for (const uint64_t hooks :
+       {EverySkippableHook | (EverySkippableHook + 1), std::numeric_limits<uint64_t>::max()}) {
+    SCOPED_TRACE(hooks);
+    DynamicModuleHttpFilterConfigSharedPtr config;
+    EXPECT_LOG_CONTAINS("warn", "which hold a bit this Envoy does not define, so it disables none",
+                        config = newConfig("http_disabled_hooks", std::to_string(hooks)));
+    EXPECT_FALSE(last_disable_result_());
+    expectEveryHook(*config);
+    EXPECT_EQ(6U, skippableCallsOfStream(config));
+  }
+}
+
+TEST_F(DynamicModuleHttpDisabledHooksTest, ModuleThatDoesNotCallKeepsEveryHook) {
+  for (const char* module_name : {"no_op", "no_op_no_optional_abi"}) {
+    SCOPED_TRACE(module_name);
+    expectEveryHook(*newConfig(module_name, std::to_string(EverySkippableHook)));
+  }
+}
+
+// The Rust SDK's EnvoyHttpFilterConfig::disable_hooks reaches Envoy, so a Rust module's
+// configuration disables the hooks it names, and a value with an undefined bit, which the SDK
+// passes on as is, disables nothing.
+TEST_F(DynamicModuleHttpDisabledHooksTest, RustModuleDisablesTheHooksItsConfigurationNames) {
+  auto disabling = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook), "rust");
+  EXPECT_TRUE(last_disable_result_());
+  EXPECT_EQ(nullptr, disabling->on_http_filter_request_body_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_request_trailers_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_response_headers_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_response_body_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_response_trailers_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_stream_complete_);
+  EXPECT_EQ(0U, skippableCallsOfStream(disabling));
+
+  for (const uint64_t hooks : {uint64_t{0}, std::numeric_limits<uint64_t>::max()}) {
+    SCOPED_TRACE(hooks);
+    auto keeping = newConfig("http_disabled_hooks", std::to_string(hooks), "rust");
+    EXPECT_EQ(hooks == 0, last_disable_result_());
+    expectEveryHook(*keeping);
+    EXPECT_EQ(6U, skippableCallsOfStream(keeping));
+  }
+}
+
+// A disabled hook leaves its direction continued, as a hook that returned Continue does, so a
+// later continueDecoding() or continueEncoding() stays a no-op for that direction only. Both
+// directions start continued, so each body and trailers case first stops them on their headers.
+TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHookContinuesItsDirection) {
+  // The response headers hook stays enabled here, so it can stop the response.
+  auto config = newConfig(
+      "http_disabled_hooks",
+      std::to_string(
+          EverySkippableHook &
+          ~uint64_t{envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders}));
+  stopAtHeaders(*config);
+  TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  const std::vector<std::pair<bool, std::function<void(DynamicModuleHttpFilter&)>>> cases = {
+      {true,
+       [](DynamicModuleHttpFilter& filter) {
+         Buffer::OwnedImpl data;
+         EXPECT_EQ(FilterDataStatus::Continue, filter.decodeData(data, false));
+       }},
+      {true,
+       [](DynamicModuleHttpFilter& filter) {
+         TestRequestTrailerMapImpl trailers;
+         EXPECT_EQ(FilterTrailersStatus::Continue, filter.decodeTrailers(trailers));
+       }},
+      {false,
+       [](DynamicModuleHttpFilter& filter) {
+         Buffer::OwnedImpl data;
+         EXPECT_EQ(FilterDataStatus::Continue, filter.encodeData(data, false));
+       }},
+      {false,
+       [](DynamicModuleHttpFilter& filter) {
+         TestResponseTrailerMapImpl trailers;
+         EXPECT_EQ(FilterTrailersStatus::Continue, filter.encodeTrailers(trailers));
+       }},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    const bool decodes = cases[i].first;
+    auto filter = newFilter(config);
+    EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, false));
+    EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+    cases[i].second(*filter);
+    EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(decodes ? 0 : 1);
+    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(decodes ? 1 : 0);
+    filter->continueDecoding();
+    filter->continueEncoding();
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+
+  // With the response headers hook disabled too, the response passes as continued, and the stopped
+  // request stays resumable.
+  auto headers_disabled = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
+  stopAtHeaders(*headers_disabled);
+  auto filter = newFilter(headers_disabled);
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, false));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  filter->continueEncoding();
+  filter->continueDecoding();
+  filter->onDestroy();
+}
+
+// A disabled stream complete hook still marks the stream completed, so a module call that would
+// send, reset or continue the stream afterwards, such as one from a callout that ends later, is
+// dropped as it is when the hook runs.
+TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledStreamCompleteStillCompletesTheStream) {
+  for (const uint64_t hooks :
+       {uint64_t{0},
+        uint64_t{envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete}}) {
+    SCOPED_TRACE(hooks);
+    auto filter = newFilter(newConfig("http_disabled_hooks", std::to_string(hooks)));
+    EXPECT_FALSE(filter->streamControlBlocked("reset"));
+    filter->onStreamComplete();
+    EXPECT_TRUE(filter->streamControlBlocked("reset"));
+    filter->onDestroy();
+  }
+}
+
+// The scope that releases the getter scratch wraps only a call into the module, so a disabled hook
+// does no scope work, and a called hook still releases what a getter left outside a hook.
+TEST_F(DynamicModuleHttpDisabledHooksTest, HookScopeWrapsOnlyTheCall) {
+  for (const uint64_t disabled_hooks : {uint64_t{0}, EverySkippableHook}) {
+    SCOPED_TRACE(disabled_hooks);
+    auto filter = newFilter(newConfig("http_disabled_hooks", std::to_string(disabled_hooks)));
+    Buffer::OwnedImpl data;
+    TestRequestTrailerMapImpl request_trailers;
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    TestResponseTrailerMapImpl response_trailers;
+    const std::vector<std::function<void()>> hooks = {
+        [&] { filter->decodeData(data, false); },
+        [&] { filter->decodeTrailers(request_trailers); },
+        [&] { filter->encodeHeaders(response_headers, false); },
+        [&] { filter->encodeData(data, false); },
+        [&] { filter->encodeTrailers(response_trailers); },
+        [&] { filter->onStreamComplete(); },
+    };
+    for (size_t i = 0; i < hooks.size(); ++i) {
+      SCOPED_TRACE(i);
+      filter->filter_state_scratch_.clear();
+      filter->filter_state_scratch_.push_back("left by a getter outside a hook");
+      hooks[i]();
+      EXPECT_EQ(disabled_hooks == 0 ? 0U : 1U, filter->filterStateScratchSizeForTest());
+    }
+    filter->onDestroy();
+  }
+}
+
+// A filter whose module failed to create it still fails the request closed, and the response of a
+// local reply the module sent passes through.
+TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
+  auto config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
+  {
+    auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    Buffer::OwnedImpl data;
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter->decodeData(data, false));
+    TestRequestTrailerMapImpl trailers;
+    EXPECT_EQ(FilterTrailersStatus::StopIteration, filter->decodeTrailers(trailers));
+    filter->onDestroy();
+  }
+  {
+    // A configuration that disables nothing still never calls a hook of a filter the module failed
+    // to create.
+    auto keeping_config = newConfig("http_disabled_hooks", "0");
+    const uint64_t before = skippable_calls_();
+    auto filter =
+        std::make_shared<DynamicModuleHttpFilter>(keeping_config, stats_store_.symbolTable(), 0);
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    Buffer::OwnedImpl data;
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter->decodeData(data, false));
+    TestRequestTrailerMapImpl request_trailers;
+    EXPECT_EQ(FilterTrailersStatus::StopIteration, filter->decodeTrailers(request_trailers));
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
+    TestResponseTrailerMapImpl response_trailers;
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
+    filter->onStreamComplete();
+    EXPECT_EQ(before, skippable_calls_());
+    filter->onDestroy();
+  }
+  {
+    auto filter = newFilter(config);
+    filter->sendLocalReply(Code::Forbidden, "", nullptr, std::nullopt, "denied");
+    TestResponseHeaderMapImpl headers{{":status", "403"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(headers, false));
+    Buffer::OwnedImpl data;
+    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
+    TestResponseTrailerMapImpl trailers;
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(trailers));
+    filter->onDestroy();
+  }
 }
 
 #ifndef __SANITIZE_ADDRESS__
@@ -424,6 +1034,7 @@ TEST_P(DynamicModuleHttpLanguageTests, HeaderCallbacks) {
   Http::MockDownstreamStreamFilterCallbacks downstream_callbacks;
   EXPECT_CALL(downstream_callbacks, clearRouteCache());
   EXPECT_CALL(downstream_callbacks, refreshRouteCluster());
+  EXPECT_CALL(stream_info, setShouldDrainConnectionUponCompletion(true));
   EXPECT_CALL(decoder_callbacks, downstreamCallbacks())
       .WillRepeatedly(
           testing::Return(OptRef<DownstreamStreamFilterCallbacks>(downstream_callbacks)));
@@ -458,6 +1069,45 @@ TEST_P(DynamicModuleHttpLanguageTests, HeaderCallbacks) {
   EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
   EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
 
+  filter->onDestroy();
+}
+
+// Exercise the Rust SDK wrappers against real Envoy ABI callbacks.
+class DynamicModuleHttpNestedMetadataTest : public Event::TestUsingSimulatedTime,
+                                            public testing::Test {};
+
+TEST_F(DynamicModuleHttpNestedMetadataTest, Rust) {
+  auto dynamic_module = newDynamicModule(testSharedObjectPath("http", "rust"), false);
+  ASSERT_OK(dynamic_module);
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::IsolatedStoreImpl stats_store;
+  auto stats_scope = stats_store.createScope("");
+  auto config = newDynamicModuleHttpFilterConfig(
+      "nested_metadata_callbacks", "", DefaultMetricsNamespace, false,
+      std::move(dynamic_module.value()), *stats_scope, context);
+  ASSERT_OK(config);
+  auto filter =
+      std::make_shared<DynamicModuleHttpFilter>(config.value(), stats_scope->symbolTable(), 0);
+  filter->initializeInModuleFilter();
+
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  TestUtility::loadFromJson(R"EOF({
+    "claims": {
+      "sub": "user-123", "exp": 123, "active": false, "verified": true, "": "empty-key",
+      "a": {"b": {"c": {"d": {"e": {"f": {"g": {"role.name": "admin"}}}}}}},
+      "values": ["admin", 42, false, {"items": [["nested"]]}]
+    }
+  })EOF",
+                            (*callbacks.stream_info_.metadata_
+                                  .mutable_filter_metadata())["envoy.filters.http.jwt_authn"]);
+  auto route = std::make_shared<NiceMock<Router::MockRoute>>();
+  TestUtility::loadFromJson(
+      R"EOF({"claims":{"sub":"route-subject"}})EOF",
+      (*route->metadata_.mutable_filter_metadata())["envoy.filters.http.jwt_authn"]);
+  callbacks.stream_info_.route_ = route;
+  filter->setDecoderFilterCallbacks(callbacks);
+  Http::TestRequestHeaderMapImpl headers{};
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(headers, true));
   filter->onDestroy();
 }
 
@@ -664,7 +1314,7 @@ TEST_P(DynamicModuleHttpLanguageTests, FilterStateCallbacks) {
   const auto* value = stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("key");
   ASSERT_EQ(value, nullptr);
   const auto* typed_value = stream_info.filterState()->getDataReadOnly<Router::StringAccessor>(
-      "envoy.test.http_typed_object_for_rust");
+      "envoy.test.http_typed_object_for_sdk");
   ASSERT_NE(typed_value, nullptr);
   EXPECT_EQ(typed_value->serializeAsString(), "typed_value");
   const auto* shared_value =
@@ -711,6 +1361,163 @@ TEST_P(DynamicModuleHttpLanguageTests, LocalReplyCallbacks) {
   EXPECT_EQ(Http::LocalErrorStatus::ContinueAndResetStream, filter->onLocalReply(local_reply_data));
 
   filter->onDestroy();
+}
+
+// A module that sends a response, resets the stream or continues the chain from the local reply
+// hook or the stream complete hook acts where the filter manager forbids it. The hook runs with a
+// local reply already in progress, or after the stream completed, so the calls are dropped.
+class DynamicModuleHttpStreamControlGuardTest : public testing::Test {
+public:
+  void SetUp() override {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
+    ASSERT_OK(dynamic_module);
+    auto filter_config_or_status = newDynamicModuleHttpFilterConfig(
+        "stream_control_guard", "", DefaultMetricsNamespace, false,
+        std::move(dynamic_module.value()), *stats_store_.createScope(""), context_);
+    ASSERT_OK(filter_config_or_status);
+    config_ = filter_config_or_status.value();
+    filter_ = std::make_shared<DynamicModuleHttpFilter>(config_, stats_store_.symbolTable(), 0);
+    filter_->initializeInModuleFilter();
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+    g_recreate_stream_result = true;
+    g_append_body_result = true;
+    stopBothDirections();
+  }
+
+  void TearDown() override {
+    filter_->onDestroy();
+    resetTestHookStatuses();
+  }
+
+  // Stops both directions on their headers, so a continue the guard lets through reaches the mocks.
+  void stopBothDirections() {
+    config_->on_http_filter_request_headers_ = testRequestHeaders;
+    config_->on_http_filter_response_headers_ = testResponseHeaders;
+    test_request_headers_status =
+        envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+    test_response_headers_status =
+        envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+    EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+    EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  }
+
+  // `graceful_go_aways` is the number of graceful go away calls that reach the mock, which the
+  // guard leaves alone.
+  void expectEveryStreamControlDropped(int graceful_go_aways = 1) {
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, encodeData(_, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, encodeTrailers_(_)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, resetStream(_, _)).Times(0);
+    // An immediate go away resets every stream, this one included. A graceful one only drains.
+    EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(false)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(true)).Times(graceful_go_aways);
+    EXPECT_CALL(decoder_callbacks_, addDecodedData(_, _)).Times(0);
+    EXPECT_CALL(encoder_callbacks_, addEncodedData(_, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, recreateStream(_)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  DynamicModuleHttpFilterConfigSharedPtr config_;
+  std::shared_ptr<DynamicModuleHttpFilter> filter_;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  TestRequestHeaderMapImpl request_headers_{{":path", "/"}};
+  TestResponseHeaderMapImpl response_headers_{{":status", "200"}};
+};
+
+TEST_F(DynamicModuleHttpStreamControlGuardTest, LocalReplyHookDropsStreamControl) {
+  config_->on_http_filter_local_reply_ = testLocalReplyCallsStreamControl;
+  expectEveryStreamControlDropped();
+
+  const Http::StreamFilterBase::LocalReplyData local_reply_data{Http::Code::Unauthorized,
+                                                                std::nullopt, "local-reply", false};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+  EXPECT_FALSE(g_recreate_stream_result);
+  EXPECT_FALSE(g_append_body_result);
+}
+
+// The guard covers only the hook, so the same calls work once it has returned.
+TEST_F(DynamicModuleHttpStreamControlGuardTest, StreamControlWorksAfterLocalReplyHook) {
+  config_->on_http_filter_local_reply_ = testLocalReplyCallsStreamControl;
+  {
+    expectEveryStreamControlDropped();
+    const Http::StreamFilterBase::LocalReplyData local_reply_data{
+        Http::Code::Unauthorized, std::nullopt, "local-reply", false};
+    filter_->onLocalReply(local_reply_data);
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+
+  EXPECT_CALL(decoder_callbacks_, resetStream(Http::StreamResetReason::LocalReset, _));
+  EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(false));
+  EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(true));
+  EXPECT_CALL(decoder_callbacks_, recreateStream(testing::IsNull()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::ServiceUnavailable, _, _, _, _))
+      .WillOnce(testing::Return());
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, false));
+  EXPECT_CALL(decoder_callbacks_, encodeData(_, false));
+  EXPECT_CALL(decoder_callbacks_, encodeTrailers_(_));
+  EXPECT_CALL(decoder_callbacks_, addDecodedData(_, true));
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, true));
+  callEveryStreamControlCallback(static_cast<void*>(filter_.get()));
+  EXPECT_TRUE(g_recreate_stream_result);
+  EXPECT_TRUE(g_append_body_result);
+}
+
+// Appending to data that is already buffered can cross the buffer limit, which makes the filter
+// manager send a local reply, so the append is dropped in the local reply hook too.
+TEST_F(DynamicModuleHttpStreamControlGuardTest, AppendToBufferedBodyDroppedInLocalReplyHook) {
+  Buffer::OwnedImpl request_buffer("request");
+  Buffer::OwnedImpl response_buffer("response");
+  ON_CALL(decoder_callbacks_, decodingBuffer()).WillByDefault(testing::Return(&request_buffer));
+  ON_CALL(encoder_callbacks_, encodingBuffer()).WillByDefault(testing::Return(&response_buffer));
+  config_->on_http_filter_local_reply_ = testLocalReplyCallsStreamControl;
+  {
+    expectEveryStreamControlDropped();
+    EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_)).Times(0);
+    EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer(_)).Times(0);
+    const Http::StreamFilterBase::LocalReplyData local_reply_data{
+        Http::Code::Unauthorized, std::nullopt, "local-reply", false};
+    filter_->onLocalReply(local_reply_data);
+    EXPECT_FALSE(g_append_body_result);
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+
+  // Once the hook has returned the same appends reach the buffers.
+  EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_));
+  EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer(_));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      static_cast<void*>(filter_.get()),
+      envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {"x", 1}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      static_cast<void*>(filter_.get()),
+      envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {"x", 1}));
+}
+
+TEST_F(DynamicModuleHttpStreamControlGuardTest, StreamCompleteHookDropsStreamControl) {
+  config_->on_http_filter_stream_complete_ = testStreamCompleteCallsStreamControl;
+  // Two rounds of calls reach the mock, the hook and the one after it.
+  expectEveryStreamControlDropped(2);
+
+  filter_->onStreamComplete();
+  EXPECT_FALSE(g_recreate_stream_result);
+  EXPECT_FALSE(g_append_body_result);
+
+  // The stream stays complete, so a call after the hook is dropped too.
+  g_recreate_stream_result = true;
+  g_append_body_result = true;
+  callEveryStreamControlCallback(static_cast<void*>(filter_.get()));
+  EXPECT_FALSE(g_recreate_stream_result);
+  EXPECT_FALSE(g_append_body_result);
 }
 
 TEST_P(DynamicModuleHttpLanguageTests, ResetStream) {
@@ -793,18 +1600,60 @@ TEST_P(DynamicModuleHttpLanguageTests, RecreateStream) {
   NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
   filter->setDecoderFilterCallbacks(callbacks);
   EXPECT_CALL(callbacks, recreateStream(NotNull()))
-      .WillOnce(testing::Invoke([](const Http::ResponseHeaderMap* headers) {
+      .WillOnce([](const Http::ResponseHeaderMap* headers) {
         EXPECT_EQ(headers->getStatusValue(), "302");
         const auto location = headers->get(Http::LowerCaseString("location"));
         EXPECT_FALSE(location.empty());
         EXPECT_EQ(location[0]->value().getStringView(), "/recreated");
         return true;
-      }));
+      });
 
   Http::TestRequestHeaderMapImpl request_headers{{}};
   EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
 
   filter->onDestroy();
+}
+
+// Go filter state objects are destroyed exactly once, and a panic in a destroy hook is recovered.
+TEST_P(DynamicModuleHttpLanguageTests, FilterStateObjectCallbacks) {
+  if (GetParam() != "go") {
+    GTEST_SKIP() << "the filter_state_object_callbacks filter is only in the go test module";
+  }
+  auto dynamic_module = newDynamicModule(testSharedObjectPath("http", GetParam()), false);
+  EXPECT_OK(dynamic_module);
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::IsolatedStoreImpl stats_store;
+  auto stats_scope = stats_store.createScope("");
+  auto filter_config_or_status = newDynamicModuleHttpFilterConfig(
+      "filter_state_object_callbacks", "", DefaultMetricsNamespace, false,
+      std::move(dynamic_module.value()), *stats_scope, context);
+  EXPECT_OK(filter_config_or_status);
+
+  auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
+                                                          stats_scope->symbolTable(), 0);
+  EXPECT_LOG_CONTAINS("info", "filter state object rejected destroyed",
+                      { filter->initializeInModuleFilter(); });
+
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  EXPECT_CALL(stream_info, filterState())
+      .WillRepeatedly(testing::ReturnRef(stream_info.filter_state_));
+  filter->setDecoderFilterCallbacks(callbacks);
+
+  Http::TestRequestHeaderMapImpl request_headers{};
+  EXPECT_LOG_CONTAINS("info", "filter state object first destroyed", {
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
+  });
+  EXPECT_NE(stream_info.filter_state_->getDataReadOnlyGeneric("go_object"), nullptr);
+  EXPECT_NE(stream_info.filter_state_->getDataReadOnlyGeneric("go_plain_object"), nullptr);
+
+  EXPECT_LOG_CONTAINS_ALL_OF(Envoy::ExpectedLogMessages({
+                                 {"info", "filter state object second destroyed"},
+                                 {"error", "filter state object destructor panic"},
+                             }),
+                             { stream_info.filter_state_.reset(); });
 }
 
 // The "destroy_logging" filter of the Rust test module logs when it is dropped, which makes the
@@ -946,6 +1795,7 @@ TEST_P(DynamicModuleHttpLanguageTests, SpanCallbacks) {
   EXPECT_CALL(span, setBaggage("key", "value"));
   EXPECT_CALL(span, getTraceId()).WillOnce(testing::Return("trace-id"));
   EXPECT_CALL(span, getSpanId()).WillOnce(testing::Return("span-id"));
+  EXPECT_CALL(span, exportedSpan()).WillOnce(testing::Return(true));
   EXPECT_CALL(span, spawnChild_(_, "child", _)).WillOnce(testing::Return(child_span));
   EXPECT_CALL(*child_span, setTag("child-key", "child-value"));
   EXPECT_CALL(*child_span, finishSpan());
@@ -956,6 +1806,7 @@ TEST_P(DynamicModuleHttpLanguageTests, SpanCallbacks) {
 
   EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
   EXPECT_EQ(request_headers.get_("x-span-callbacks"), "true");
+  EXPECT_EQ(request_headers.get_("x-span-sampled"), "true");
 
   filter->onDestroy();
 }
@@ -1074,10 +1925,10 @@ TEST_P(DynamicModuleHttpLanguageTests, ClusterCallbacks) {
   std::string cluster_name = "fake_cluster";
   EXPECT_CALL(*callbacks.cluster_info_, name()).WillRepeatedly(testing::ReturnRef(cluster_name));
   EXPECT_CALL(callbacks, setUpstreamOverrideHost(_))
-      .WillOnce(testing::Invoke([](Upstream::LoadBalancerContext::OverrideHost override_host) {
+      .WillOnce([](Upstream::LoadBalancerContext::OverrideHost override_host) {
         EXPECT_EQ(override_host.host, "127.0.0.1:1");
         EXPECT_FALSE(override_host.strict);
-      }));
+      });
   Http::TestRequestHeaderMapImpl request_headers{{}};
   EXPECT_CALL(callbacks, requestHeaders())
       .WillRepeatedly(testing::Return(makeOptRef<RequestHeaderMap>(request_headers)));
@@ -1178,13 +2029,12 @@ TEST_P(DynamicModuleHttpLanguageTests, BodyCallbacks) {
   Buffer::OwnedImpl response_body;
   EXPECT_CALL(encoder_callbacks, encodingBuffer()).WillRepeatedly(testing::Return(&response_body));
   EXPECT_CALL(decoder_callbacks, modifyDecodingBuffer(_))
-      .WillRepeatedly(Invoke([&](std::function<void(Buffer::Instance&)> callback) -> void {
-        callback(request_body);
-      }));
+      .WillRepeatedly(
+          [&](std::function<void(Buffer::Instance&)> callback) -> void { callback(request_body); });
   EXPECT_CALL(encoder_callbacks, modifyEncodingBuffer(_))
-      .WillRepeatedly(Invoke([&](std::function<void(Buffer::Instance&)> callback) -> void {
+      .WillRepeatedly([&](std::function<void(Buffer::Instance&)> callback) -> void {
         callback(response_body);
-      }));
+      });
 
   request_body.add("nice");
   filter->decodeData(request_body, false);
@@ -1292,15 +2142,14 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterHttpCallout_immediate_failing_c
       .WillOnce(testing::Return(cluster.get()));
 
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            testing::NiceMock<Http::MockAsyncClientRequest> req{
-                &cluster->async_client_}; // This is not used, just for making compiler happy.
-            // Simulate immediate failure where onFailure is called inline.
-            callbacks.onFailure(req, Http::AsyncClient::FailureReason::Reset);
-            return nullptr;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        testing::NiceMock<Http::MockAsyncClientRequest> req{
+            &cluster->async_client_}; // This is not used, just for making compiler happy.
+        // Simulate immediate failure where onFailure is called inline.
+        callbacks.onFailure(req, Http::AsyncClient::FailureReason::Reset);
+        return nullptr;
+      });
 
   NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
   auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
@@ -1353,7 +2202,7 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterHttpCallout_success) {
   NiceMock<Http::MockAsyncClientRequest> request(&cluster->async_client_);
   Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& callbacks,
               const Http::AsyncClient::RequestOptions& option) -> Http::AsyncClient::Request* {
             EXPECT_EQ(message->headers().Path()->value().getStringView(), "/");
@@ -1363,7 +2212,7 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterHttpCallout_success) {
             EXPECT_EQ(option.timeout.value(), std::chrono::milliseconds(1000));
             callbacks_captured = &callbacks;
             return &request;
-          }));
+          });
 
   NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
   auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
@@ -1425,27 +2274,56 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterHttpCallout_resetting) {
   EXPECT_CALL(cluster_manager, getThreadLocalCluster(absl::string_view{filter_config}))
       .WillRepeatedly(testing::Return(cluster.get()));
 
-  NiceMock<Http::MockAsyncClientRequest> request(&cluster->async_client_);
-  Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
-  EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_captured = &callbacks;
-            return &request;
-          }));
+  // The failure reaches the module from a posted callback, which does nothing once the filter is
+  // destroyed or released.
+  filter_config_or_status.value()->on_http_filter_http_callout_done_ = testHttpCalloutDone;
+  for (const absl::string_view teardown : {"none", "destroy", "release"}) {
+    test_hook_calls = 0;
+    NiceMock<Http::MockAsyncClientRequest> request(&cluster->async_client_);
+    Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
+    EXPECT_CALL(cluster->async_client_, send_(_, _, _))
+        .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                      const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+          callbacks_captured = &callbacks;
+          return &request;
+        });
 
-  auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
-                                                          stats_scope->symbolTable(), 0);
-  filter->initializeInModuleFilter();
+    auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
+                                                            stats_scope->symbolTable(), 0);
+    filter->initializeInModuleFilter();
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+    filter->setDecoderFilterCallbacks(decoder_callbacks);
 
-  TestRequestHeaderMapImpl headers{{}};
-  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(headers, false));
+    TestRequestHeaderMapImpl headers{{}};
+    EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(headers, false));
 
-  testing::NiceMock<Http::MockAsyncClientRequest> req{
-      &cluster->async_client_}; // This is not used, just for making compiler happy.
-  EXPECT_TRUE(callbacks_captured);
-  callbacks_captured->onFailure(req, Http::AsyncClient::FailureReason::Reset);
+    testing::NiceMock<Http::MockAsyncClientRequest> req{
+        &cluster->async_client_}; // This is not used, just for making compiler happy.
+    EXPECT_TRUE(callbacks_captured);
+    Event::PostCb posted_cb;
+    EXPECT_CALL(decoder_callbacks.dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+      posted_cb = std::move(cb);
+    });
+    callbacks_captured->onFailure(req, Http::AsyncClient::FailureReason::Reset);
+    ASSERT_NE(nullptr, posted_cb);
+    std::weak_ptr<DynamicModuleHttpFilter> weak_filter = filter;
+    if (teardown != "none") {
+      filter->onDestroy();
+    }
+    if (teardown == "release") {
+      // The deferred destroy hook holds the filter until the deferred delete list is cleared.
+      filter.reset();
+      decoder_callbacks.dispatcher_.clearDeferredDeleteList();
+      ASSERT_TRUE(weak_filter.expired());
+    }
+    EXPECT_EQ(0, test_hook_calls);
+    posted_cb();
+    EXPECT_EQ(teardown == "none" ? 1 : 0, test_hook_calls) << teardown;
+    if (teardown == "none") {
+      EXPECT_EQ(1, test_hook_last_id);
+      EXPECT_EQ(envoy_dynamic_module_type_http_callout_result_Reset, test_hook_last_result);
+    }
+  }
 }
 
 // Config-context callout tests. The module initiates an HTTP callout during
@@ -1482,7 +2360,7 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterConfigHttpCallout_success) {
   Http::AsyncClient::Callbacks* config_callbacks_captured = nullptr;
   NiceMock<Http::MockAsyncClientRequest> config_request(&cluster->async_client_);
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& callbacks,
               const Http::AsyncClient::RequestOptions& option) -> Http::AsyncClient::Request* {
             EXPECT_EQ(message->headers().Path()->value().getStringView(), "/config-init");
@@ -1491,7 +2369,7 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterConfigHttpCallout_success) {
             EXPECT_EQ(option.timeout.value(), std::chrono::milliseconds(1000));
             config_callbacks_captured = &callbacks;
             return &config_request;
-          }));
+          });
 
   // Config creation triggers the callout.
   auto filter_config_or_status =
@@ -1551,12 +2429,11 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterConfigHttpCallout_failing) {
   Http::AsyncClient::Callbacks* config_callbacks_captured = nullptr;
   NiceMock<Http::MockAsyncClientRequest> config_request(&cluster->async_client_);
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            config_callbacks_captured = &callbacks;
-            return &config_request;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        config_callbacks_captured = &callbacks;
+        return &config_request;
+      });
 
   auto filter_config_or_status =
       Envoy::Extensions::DynamicModules::HttpFilters::newDynamicModuleHttpFilterConfig(
@@ -1612,11 +2489,11 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterConfigHttpStream_success) {
   Http::AsyncClient::StreamCallbacks* stream_callbacks_captured = nullptr;
   NiceMock<Http::MockAsyncClientStream> stream;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         stream_callbacks_captured = &callbacks;
         return &stream;
-      }));
+      });
   // expect the initial headers to be sent on the stream
   EXPECT_CALL(stream, sendHeaders(_, true));
 
@@ -1644,6 +2521,151 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterConfigHttpStream_success) {
 
   TestRequestHeaderMapImpl headers{{}};
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(headers, false));
+}
+
+// A config stream reset reaches the module from a posted callback, which does nothing once the
+// config is destroyed or has no reset hook. A reset by the module before then reaches it inline.
+TEST_P(DynamicModuleHttpLanguageTests, HttpFilterConfigHttpStream_reset) {
+  for (const absl::string_view action :
+       {"none", "destroy", "module_reset", "no_hook", "module_send"}) {
+    NiceMock<Server::Configuration::MockServerFactoryContext> context;
+    NiceMock<Server::MockOptions> options;
+    ON_CALL(options, concurrency()).WillByDefault(testing::Return(1));
+    ON_CALL(context, options()).WillByDefault(testing::ReturnRef(options));
+    ScopedThreadLocalServerContextSetter setter(context);
+
+    auto dynamic_module =
+        newDynamicModule(testSharedObjectPath("http_integration_test", GetParam()), false);
+    EXPECT_OK(dynamic_module);
+    Stats::IsolatedStoreImpl stats_store;
+    auto stats_scope = stats_store.createScope("");
+    Upstream::MockClusterManager cluster_manager;
+    std::shared_ptr<Upstream::MockThreadLocalCluster> cluster =
+        std::make_shared<NiceMock<Upstream::MockThreadLocalCluster>>();
+    EXPECT_CALL(cluster_manager, getThreadLocalCluster(_))
+        .WillRepeatedly(testing::Return(cluster.get()));
+    EXPECT_CALL(context, clusterManager()).WillRepeatedly(testing::ReturnRef(cluster_manager));
+
+    Http::AsyncClient::StreamCallbacks* stream_callbacks_captured = nullptr;
+    NiceMock<Http::MockAsyncClientStream> stream;
+    EXPECT_CALL(cluster->async_client_, start(_, _))
+        .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                      const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+          stream_callbacks_captured = &callbacks;
+          return &stream;
+        });
+    auto filter_config_or_status =
+        Envoy::Extensions::DynamicModules::HttpFilters::newDynamicModuleHttpFilterConfig(
+            "http_config_stream", "stream_cluster", DefaultMetricsNamespace, false,
+            std::move(dynamic_module.value()), *stats_scope, context);
+    EXPECT_OK(filter_config_or_status);
+    ASSERT_NE(nullptr, stream_callbacks_captured);
+    filter_config_or_status.value()->on_http_filter_config_http_stream_reset_ =
+        testHttpConfigStreamReset;
+    test_hook_calls = 0;
+
+    Event::PostCb posted_cb;
+    EXPECT_CALL(cluster->async_client_.dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+      posted_cb = std::move(cb);
+    });
+    stream_callbacks_captured->onReset();
+    ASSERT_NE(nullptr, posted_cb);
+    if (action == "module_reset") {
+      EXPECT_CALL(stream, reset()).Times(0);
+      filter_config_or_status.value()->resetHttpStream(1);
+      testing::Mock::VerifyAndClearExpectations(&stream);
+    }
+    if (action == "destroy") {
+      filter_config_or_status = absl::InternalError("destroyed");
+    }
+    if (action == "no_hook") {
+      filter_config_or_status.value()->on_http_filter_config_http_stream_reset_ = nullptr;
+    }
+    if (action == "module_send") {
+      // The sends succeed and drop their contents until the reset is reported.
+      EXPECT_CALL(stream, sendData(_, _)).Times(0);
+      EXPECT_CALL(stream, sendTrailers(_)).Times(0);
+      Buffer::OwnedImpl data("data");
+      EXPECT_TRUE(filter_config_or_status.value()->sendStreamData(1, data, false));
+      EXPECT_TRUE(filter_config_or_status.value()->sendStreamTrailers(
+          1, std::make_unique<Http::TestRequestTrailerMapImpl>()));
+      testing::Mock::VerifyAndClearExpectations(&stream);
+    }
+    const bool reported = action == "none" || action == "module_reset" || action == "module_send";
+    EXPECT_EQ(action == "module_reset" ? 1 : 0, test_hook_calls) << action;
+    posted_cb();
+    EXPECT_EQ(reported ? 1 : 0, test_hook_calls) << action;
+    if (reported) {
+      EXPECT_EQ(1, test_hook_last_id);
+      EXPECT_EQ(envoy_dynamic_module_type_http_stream_reset_reason_LocalReset,
+                test_hook_last_result);
+    }
+    if (action == "no_hook") {
+      // The posted report removed the stream, so a reset by the module now does nothing.
+      EXPECT_CALL(stream, reset()).Times(0);
+      filter_config_or_status.value()->resetHttpStream(1);
+    }
+  }
+}
+
+// A config callout failure reaches the module from a posted callback, which does nothing once the
+// config is destroyed.
+TEST_P(DynamicModuleHttpLanguageTests, HttpFilterConfigHttpCallout_failingIsPosted) {
+  for (const bool destroy_config : {false, true}) {
+    NiceMock<Server::Configuration::MockServerFactoryContext> context;
+    NiceMock<Server::MockOptions> options;
+    ON_CALL(options, concurrency()).WillByDefault(testing::Return(1));
+    ON_CALL(context, options()).WillByDefault(testing::ReturnRef(options));
+    ScopedThreadLocalServerContextSetter setter(context);
+
+    auto dynamic_module =
+        newDynamicModule(testSharedObjectPath("http_integration_test", GetParam()), false);
+    EXPECT_OK(dynamic_module);
+    Stats::IsolatedStoreImpl stats_store;
+    auto stats_scope = stats_store.createScope("");
+    Upstream::MockClusterManager cluster_manager;
+    std::shared_ptr<Upstream::MockThreadLocalCluster> cluster =
+        std::make_shared<NiceMock<Upstream::MockThreadLocalCluster>>();
+    EXPECT_CALL(cluster_manager, getThreadLocalCluster(_))
+        .WillRepeatedly(testing::Return(cluster.get()));
+    EXPECT_CALL(context, clusterManager()).WillRepeatedly(testing::ReturnRef(cluster_manager));
+
+    Http::AsyncClient::Callbacks* config_callbacks_captured = nullptr;
+    NiceMock<Http::MockAsyncClientRequest> config_request(&cluster->async_client_);
+    EXPECT_CALL(cluster->async_client_, send_(_, _, _))
+        .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                      const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+          config_callbacks_captured = &callbacks;
+          return &config_request;
+        });
+    auto filter_config_or_status =
+        Envoy::Extensions::DynamicModules::HttpFilters::newDynamicModuleHttpFilterConfig(
+            "http_config_callout", "failing_cluster", DefaultMetricsNamespace, false,
+            std::move(dynamic_module.value()), *stats_scope, context);
+    EXPECT_OK(filter_config_or_status);
+    ASSERT_NE(nullptr, config_callbacks_captured);
+    filter_config_or_status.value()->on_http_filter_config_http_callout_done_ =
+        testHttpConfigCalloutDone;
+    test_hook_calls = 0;
+
+    Event::PostCb posted_cb;
+    EXPECT_CALL(cluster->async_client_.dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+      posted_cb = std::move(cb);
+    });
+    NiceMock<Http::MockAsyncClientRequest> req{&cluster->async_client_};
+    config_callbacks_captured->onFailure(req, Http::AsyncClient::FailureReason::Reset);
+    ASSERT_NE(nullptr, posted_cb);
+    if (destroy_config) {
+      filter_config_or_status = absl::InternalError("destroyed");
+    }
+    EXPECT_EQ(0, test_hook_calls);
+    posted_cb();
+    EXPECT_EQ(destroy_config ? 0 : 1, test_hook_calls);
+    if (!destroy_config) {
+      EXPECT_EQ(1, test_hook_last_id);
+      EXPECT_EQ(envoy_dynamic_module_type_http_callout_result_Reset, test_hook_last_result);
+    }
+  }
 }
 
 // Helper: build a config backed by the "no_op" module (no config-level callbacks registered).
@@ -1696,12 +2718,11 @@ TEST(DynamicModuleHttpFilterConfigCalloutTest, SendHttpCalloutCannotCreateReques
   // send_ returns nullptr to simulate CannotCreateRequest.
   NiceMock<Http::MockAsyncClientRequest> req(&cluster->async_client_);
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            cb.onFailure(req, Http::AsyncClient::FailureReason::Reset);
-            return nullptr;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        cb.onFailure(req, Http::AsyncClient::FailureReason::Reset);
+        return nullptr;
+      });
 
   auto config_or = makeNoOpConfig(context, *stats_scope);
   ASSERT_OK(config_or);
@@ -1730,11 +2751,10 @@ TEST(DynamicModuleHttpFilterConfigCalloutTest, CancelPendingCallout) {
 
   NiceMock<Http::MockAsyncClientRequest> req(&cluster->async_client_);
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks&,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            return &req;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks&,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        return &req;
+      });
 
   auto config_or = makeNoOpConfig(context, *stats_scope);
   ASSERT_OK(config_or);
@@ -1770,12 +2790,11 @@ TEST(DynamicModuleHttpFilterConfigCalloutTest, HttpCalloutCallbackOnSuccessNoCal
   Http::AsyncClient::Callbacks* captured = nullptr;
   NiceMock<Http::MockAsyncClientRequest> req(&cluster->async_client_);
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            captured = &cb;
-            return &req;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        captured = &cb;
+        return &req;
+      });
 
   auto config_or = makeNoOpConfig(context, *stats_scope);
   ASSERT_OK(config_or);
@@ -1814,12 +2833,11 @@ TEST(DynamicModuleHttpFilterConfigCalloutTest, HttpCalloutCallbackOnFailureReset
   Http::AsyncClient::Callbacks* captured = nullptr;
   NiceMock<Http::MockAsyncClientRequest> req(&cluster->async_client_);
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            captured = &cb;
-            return &req;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        captured = &cb;
+        return &req;
+      });
 
   auto config_or = makeNoOpConfig(context, *stats_scope);
   ASSERT_OK(config_or);
@@ -1898,10 +2916,10 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, StartHttpStreamCannotCreateRequest
   EXPECT_CALL(context, clusterManager()).WillRepeatedly(testing::ReturnRef(cluster_manager));
 
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([](Http::AsyncClient::StreamCallbacks&,
-                          const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([](Http::AsyncClient::StreamCallbacks&,
+                   const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         return nullptr;
-      }));
+      });
 
   auto config_or = makeNoOpConfig(context, *stats_scope);
   ASSERT_OK(config_or);
@@ -1934,11 +2952,11 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, StartHttpStreamWithBody) {
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   NiceMock<Http::MockAsyncClientStream> stream;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& cb,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& cb,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &cb;
         return &stream;
-      }));
+      });
   EXPECT_CALL(stream, sendHeaders(_, false));
   EXPECT_CALL(stream, sendData(_, true));
 
@@ -1973,18 +2991,18 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, StartHttpStreamInlineResetOnHeader
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &callbacks;
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
 
-  EXPECT_CALL(stream, sendHeaders(_, true)).WillOnce(Invoke([&](Http::RequestHeaderMap&, bool) {
+  EXPECT_CALL(stream, sendHeaders(_, true)).WillOnce([&](Http::RequestHeaderMap&, bool) {
     captured_cb->onReset();
-  }));
+  });
 
   auto config_or = makeNoOpConfig(context, *stats_scope);
   ASSERT_OK(config_or);
@@ -2014,19 +3032,19 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, StartHttpStreamInlineResetOnData) 
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &callbacks;
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
 
   EXPECT_CALL(stream, sendHeaders(_, false));
-  EXPECT_CALL(stream, sendData(_, true)).WillOnce(Invoke([&](Buffer::Instance&, bool) {
+  EXPECT_CALL(stream, sendData(_, true)).WillOnce([&](Buffer::Instance&, bool) {
     captured_cb->onReset();
-  }));
+  });
 
   auto config_or = makeNoOpConfig(context, *stats_scope);
   ASSERT_OK(config_or);
@@ -2057,24 +3075,24 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, StartHttpStreamInlineComplete) {
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &callbacks;
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
 
   EXPECT_CALL(stream, sendHeaders(_, false));
-  EXPECT_CALL(stream, sendData(_, true)).WillOnce(Invoke([&](Buffer::Instance&, bool) {
+  EXPECT_CALL(stream, sendData(_, true)).WillOnce([&](Buffer::Instance&, bool) {
     captured_cb->onHeaders(Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl({})},
                            false);
     Buffer::OwnedImpl body("response body");
     captured_cb->onData(body, false);
     captured_cb->onTrailers(Http::ResponseTrailerMapPtr{new Http::TestResponseTrailerMapImpl({})});
     captured_cb->onComplete();
-  }));
+  });
 
   auto config_or = makeNoOpConfig(context, *stats_scope);
   ASSERT_OK(config_or);
@@ -2119,11 +3137,11 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, ResetHttpStreamExisting) {
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &callbacks;
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
@@ -2140,12 +3158,17 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, ResetHttpStreamExisting) {
   ASSERT_EQ(config->startHttpStream(&sid, "cluster", std::move(msg), false, 1000),
             envoy_dynamic_module_type_http_callout_init_result_Success);
 
-  EXPECT_CALL(stream, reset()).WillOnce(Invoke([&]() {
+  EXPECT_CALL(stream, reset()).WillOnce([&]() {
     // Simulate the stream being reset, which should trigger the stream callbacks and clean up
     // stream state in the config.
     captured_cb->onReset();
-  }));
+  });
+  // The module hears about a reset that it requested before its call returns.
+  config->on_http_filter_config_http_stream_reset_ = testHttpConfigStreamReset;
+  test_hook_calls = 0;
+  EXPECT_CALL(cluster->async_client_.dispatcher_, post(_)).Times(0);
   config->resetHttpStream(sid);
+  EXPECT_EQ(1, test_hook_calls);
 }
 
 TEST(DynamicModuleHttpFilterConfigStreamTest, CancelPendingStreamCallout) {
@@ -2162,11 +3185,11 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, CancelPendingStreamCallout) {
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &callbacks;
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
@@ -2217,10 +3240,10 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, SendStreamDataValid) {
 
   NiceMock<Http::MockAsyncClientStream> stream;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks&,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks&,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
@@ -2270,10 +3293,10 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, SendStreamTrailersValid) {
 
   NiceMock<Http::MockAsyncClientStream> stream;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks&,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks&,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
@@ -2309,11 +3332,11 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, StreamCallbackOnHeadersNoCallback)
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   NiceMock<Http::MockAsyncClientStream> stream;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& cb,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& cb,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &cb;
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
@@ -2351,11 +3374,11 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, StreamCallbackOnDataNoCallbackAndE
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   NiceMock<Http::MockAsyncClientStream> stream;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& cb,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& cb,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &cb;
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
@@ -2397,11 +3420,11 @@ TEST(DynamicModuleHttpFilterConfigStreamTest, StreamCallbackOnTrailersNoCallback
   Http::AsyncClient::StreamCallbacks* captured_cb = nullptr;
   NiceMock<Http::MockAsyncClientStream> stream;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& cb,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& cb,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_cb = &cb;
         return &stream;
-      }));
+      });
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(context, mainThreadDispatcher()).WillRepeatedly(testing::ReturnRef(dispatcher));
@@ -2669,12 +3692,11 @@ TEST(DynamicModuleHttpCalloutTest, CancelPendingRequest) {
   Http::AsyncClient::Callbacks* captured = nullptr;
   NiceMock<Http::MockAsyncClientRequest> req(&cluster->async_client_);
   EXPECT_CALL(cluster->async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            captured = &cb;
-            return &req;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        captured = &cb;
+        return &req;
+      });
 
   uint64_t id = 0;
   auto headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
@@ -2733,11 +3755,11 @@ TEST(DynamicModuleHttpStreamTest, HttpFilterHttpStreamCalloutOnComplete) {
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_callbacks = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_callbacks = &callbacks;
         return &stream;
-      }));
+      });
 
   // Start Stream
   uint64_t stream_id;
@@ -2786,16 +3808,15 @@ TEST(DynamicModuleHttpStreamTest, StartHttpStreamDoesNotSetContentLength) {
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_callbacks = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_callbacks = &callbacks;
         return &stream;
-      }));
+      });
 
-  EXPECT_CALL(stream, sendHeaders(_, false))
-      .WillOnce(Invoke([](Http::RequestHeaderMap& headers, bool) {
-        EXPECT_EQ(nullptr, headers.ContentLength());
-      }));
+  EXPECT_CALL(stream, sendHeaders(_, false)).WillOnce([](Http::RequestHeaderMap& headers, bool) {
+    EXPECT_EQ(nullptr, headers.ContentLength());
+  });
   EXPECT_CALL(stream, sendData(_, true));
 
   uint64_t stream_id = 0;
@@ -2929,16 +3950,16 @@ TEST(DynamicModuleHttpStreamTest, StartHttpStreamHandlesInlineResetDuringHeaders
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_callbacks = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_callbacks = &callbacks;
         return &stream;
-      }));
+      });
 
-  EXPECT_CALL(stream, sendHeaders(_, false)).WillOnce(Invoke([&](Http::RequestHeaderMap&, bool) {
+  EXPECT_CALL(stream, sendHeaders(_, false)).WillOnce([&](Http::RequestHeaderMap&, bool) {
     ASSERT_NE(captured_callbacks, nullptr);
     captured_callbacks->onReset();
-  }));
+  });
   EXPECT_CALL(stream, sendData(_, _)).Times(0);
 
   uint64_t stream_id;
@@ -2975,34 +3996,139 @@ TEST(DynamicModuleHttpStreamTest, HttpFilterHttpStreamCalloutOnReset) {
           *stats_scope, context);
   EXPECT_OK(filter_config_or_status);
 
-  auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
-                                                          stats_scope->symbolTable(), 0);
-  filter->initializeInModuleFilter();
-  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
-  filter->setDecoderFilterCallbacks(decoder_callbacks);
-
   // Mock AsyncClient
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_callbacks = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .Times(5)
+      .WillRepeatedly([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                          const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_callbacks = &callbacks;
         return &stream;
-      }));
+      });
 
-  // Start Stream
-  uint64_t stream_id;
-  auto headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
-      std::initializer_list<std::pair<std::string, std::string>>{
-          {":method", "GET"}, {":path", "/"}, {":authority", "host"}});
-  auto message = std::make_unique<Http::RequestMessageImpl>(std::move(headers));
-  auto result = filter->startHttpStream(&stream_id, "cluster", std::move(message), false, 1000);
-  EXPECT_EQ(result, envoy_dynamic_module_type_http_callout_init_result_Success);
-  EXPECT_NE(captured_callbacks, nullptr);
+  // The reset reaches the module from a posted callback, which does nothing once the filter is
+  // destroyed or released. A reset by the module before then reaches it inline.
+  filter_config_or_status.value()->on_http_filter_http_stream_reset_ = testHttpStreamReset;
+  for (const absl::string_view action :
+       {"none", "destroy", "release", "module_reset", "module_send"}) {
+    test_hook_calls = 0;
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+    auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
+                                                            stats_scope->symbolTable(), 0);
+    filter->initializeInModuleFilter();
+    filter->setDecoderFilterCallbacks(decoder_callbacks);
+    uint64_t stream_id;
+    auto headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
+        std::initializer_list<std::pair<std::string, std::string>>{
+            {":method", "GET"}, {":path", "/"}, {":authority", "host"}});
+    auto message = std::make_unique<Http::RequestMessageImpl>(std::move(headers));
+    auto result = filter->startHttpStream(&stream_id, "cluster", std::move(message), false, 1000);
+    EXPECT_EQ(result, envoy_dynamic_module_type_http_callout_init_result_Success);
+    EXPECT_NE(captured_callbacks, nullptr);
 
-  // Invoke onReset
-  captured_callbacks->onReset();
+    Event::PostCb posted_cb;
+    EXPECT_CALL(decoder_callbacks.dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+      posted_cb = std::move(cb);
+    });
+    captured_callbacks->onReset();
+    ASSERT_NE(nullptr, posted_cb);
+    const bool reported = action == "none" || action == "module_reset" || action == "module_send";
+    std::weak_ptr<DynamicModuleHttpFilter> weak_filter = filter;
+    if (action == "module_reset") {
+      EXPECT_CALL(stream, reset()).Times(0);
+      filter->resetHttpStream(stream_id);
+      testing::Mock::VerifyAndClearExpectations(&stream);
+    }
+    if (action == "module_send") {
+      // The sends succeed and drop their contents until the reset is reported.
+      EXPECT_CALL(stream, sendData(_, _)).Times(0);
+      EXPECT_CALL(stream, sendTrailers(_)).Times(0);
+      Buffer::OwnedImpl data("data");
+      EXPECT_TRUE(filter->sendStreamData(stream_id, data, false));
+      EXPECT_TRUE(filter->sendStreamTrailers(stream_id,
+                                             std::make_unique<Http::TestRequestTrailerMapImpl>()));
+      testing::Mock::VerifyAndClearExpectations(&stream);
+    }
+    if (action == "destroy" || action == "release") {
+      filter->onDestroy();
+    }
+    if (action == "release") {
+      // The deferred destroy hook holds the filter until the deferred delete list is cleared.
+      filter.reset();
+      decoder_callbacks.dispatcher_.clearDeferredDeleteList();
+      ASSERT_TRUE(weak_filter.expired());
+    }
+    EXPECT_EQ(action == "module_reset" ? 1 : 0, test_hook_calls) << action;
+    posted_cb();
+    EXPECT_EQ(reported ? 1 : 0, test_hook_calls) << action;
+    if (reported) {
+      EXPECT_EQ(stream_id, test_hook_last_id);
+      EXPECT_EQ(envoy_dynamic_module_type_http_stream_reset_reason_LocalReset,
+                test_hook_last_result);
+    }
+    if (action == "module_send") {
+      // Once the reset is reported, the stream is gone.
+      Buffer::OwnedImpl data("data");
+      EXPECT_FALSE(filter->sendStreamData(stream_id, data, false));
+    }
+  }
+}
+
+// Test that a filter without decoder callbacks does not report stream resets, whether Envoy or the
+// module resets the stream.
+TEST(DynamicModuleHttpStreamTest, HttpFilterHttpStreamResetWithoutDecoderCallbacks) {
+  auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
+  EXPECT_OK(dynamic_module);
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::IsolatedStoreImpl stats_store;
+  auto stats_scope = stats_store.createScope("");
+  Upstream::MockClusterManager cluster_manager;
+  auto cluster = std::make_shared<NiceMock<Upstream::MockThreadLocalCluster>>();
+  EXPECT_CALL(cluster_manager, getThreadLocalCluster(_))
+      .WillRepeatedly(testing::Return(cluster.get()));
+  EXPECT_CALL(context, clusterManager()).WillRepeatedly(testing::ReturnRef(cluster_manager));
+  auto filter_config_or_status =
+      Envoy::Extensions::DynamicModules::HttpFilters::newDynamicModuleHttpFilterConfig(
+          "filter", "", DefaultMetricsNamespace, false, std::move(dynamic_module.value()),
+          *stats_scope, context);
+  EXPECT_OK(filter_config_or_status);
+  filter_config_or_status.value()->on_http_filter_http_stream_reset_ = testHttpStreamReset;
+
+  NiceMock<Http::MockAsyncClientStream> stream;
+  Http::AsyncClient::StreamCallbacks* captured_callbacks = nullptr;
+  EXPECT_CALL(cluster->async_client_, start(_, _))
+      .Times(2)
+      .WillRepeatedly([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                          const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+        captured_callbacks = &callbacks;
+        return &stream;
+      });
+  for (const bool reset_by_module : {false, true}) {
+    test_hook_calls = 0;
+    auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
+                                                            stats_scope->symbolTable(), 0);
+    filter->initializeInModuleFilter();
+    uint64_t stream_id;
+    auto headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
+        std::initializer_list<std::pair<std::string, std::string>>{
+            {":method", "GET"}, {":path", "/"}, {":authority", "host"}});
+    ASSERT_EQ(envoy_dynamic_module_type_http_callout_init_result_Success,
+              filter->startHttpStream(
+                  &stream_id, "cluster",
+                  std::make_unique<Http::RequestMessageImpl>(std::move(headers)), false, 1000));
+    if (reset_by_module) {
+      EXPECT_CALL(stream, reset()).WillOnce([&]() { captured_callbacks->onReset(); });
+      filter->resetHttpStream(stream_id);
+      testing::Mock::VerifyAndClearExpectations(&stream);
+    } else {
+      captured_callbacks->onReset();
+    }
+    EXPECT_EQ(0, test_hook_calls) << reset_by_module;
+    // The stream is gone, so a later reset by the module does nothing.
+    filter->resetHttpStream(stream_id);
+    EXPECT_EQ(0, test_hook_calls) << reset_by_module;
+  }
 }
 
 TEST(DynamicModulesTest, HttpFilterResetHttpStream) {
@@ -3039,11 +4165,11 @@ TEST(DynamicModulesTest, HttpFilterResetHttpStream) {
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_callbacks = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& cb,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& cb,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_callbacks = &cb;
         return &stream;
-      }));
+      });
 
   // Start Stream
   uint64_t stream_id;
@@ -3056,12 +4182,18 @@ TEST(DynamicModulesTest, HttpFilterResetHttpStream) {
 
   // Expect reset to be called on the stream - once by resetHttpStream and possibly again by
   // onDestroy cleanup.
-  EXPECT_CALL(stream, reset()).WillOnce(testing::Invoke([&]() {
+  EXPECT_CALL(stream, reset()).WillOnce([&]() {
     // Simulate stream being reset and cleaned up. The async client stream may call onReset callback
     // inline during reset, so we need to make sure to handle that correctly.
     captured_callbacks->onReset();
-  }));
+  });
+  // The module hears about a reset that it requested before its call returns.
+  filter_config_or_status.value()->on_http_filter_http_stream_reset_ = testHttpStreamReset;
+  test_hook_calls = 0;
+  EXPECT_CALL(dispatcher, post(_)).Times(0);
   filter->resetHttpStream(stream_id);
+  EXPECT_EQ(1, test_hook_calls);
+  testing::Mock::VerifyAndClearExpectations(&dispatcher);
 
   // Resetting a non-existent stream should not crash.
   filter->resetHttpStream(99999);
@@ -3114,10 +4246,10 @@ TEST(DynamicModulesTest, HttpFilterStartHttpStreamNoBodyEndStream) {
   // Mock AsyncClient
   NiceMock<Http::MockAsyncClientStream> stream;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks&,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks&,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         return &stream;
-      }));
+      });
 
   // Expect sendHeaders with end_stream=true (no body, so headers end the stream).
   EXPECT_CALL(stream, sendHeaders(_, true));
@@ -3170,17 +4302,17 @@ TEST(DynamicModulesTest, HttpFilterStartHttpStreamInlineResetOnHeaders) {
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_callbacks = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_callbacks = &callbacks;
         return &stream;
-      }));
+      });
 
   // When sendHeaders is called with end_stream=true, simulate an inline reset.
-  EXPECT_CALL(stream, sendHeaders(_, true)).WillOnce(Invoke([&](Http::RequestHeaderMap&, bool) {
+  EXPECT_CALL(stream, sendHeaders(_, true)).WillOnce([&](Http::RequestHeaderMap&, bool) {
     // Simulate stream resetting inline.
     captured_callbacks->onReset();
-  }));
+  });
 
   // Start Stream with no body and end_stream=true.
   uint64_t stream_id;
@@ -3230,19 +4362,19 @@ TEST(DynamicModulesTest, HttpFilterStartHttpStreamInlineResetOnData) {
   NiceMock<Http::MockAsyncClientStream> stream;
   Http::AsyncClient::StreamCallbacks* captured_callbacks = nullptr;
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& callbacks,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_callbacks = &callbacks;
         return &stream;
-      }));
+      });
 
   // sendHeaders succeeds.
   EXPECT_CALL(stream, sendHeaders(_, false));
   // When sendData is called, simulate an inline reset.
-  EXPECT_CALL(stream, sendData(_, true)).WillOnce(Invoke([&](Buffer::Instance&, bool) {
+  EXPECT_CALL(stream, sendData(_, true)).WillOnce([&](Buffer::Instance&, bool) {
     // Simulate stream resetting inline.
     captured_callbacks->onReset();
-  }));
+  });
 
   // Start Stream with body and end_stream=true.
   uint64_t stream_id;
@@ -3291,10 +4423,10 @@ TEST(DynamicModulesTest, StartHttpStreamCannotCreateRequest) {
 
   // Mock AsyncClient to return nullptr when start() is called.
   EXPECT_CALL(cluster->async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks&,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks&,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         return nullptr;
-      }));
+      });
 
   uint64_t stream_id = 0;
   auto headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
@@ -3311,10 +4443,11 @@ TEST(DynamicModulesTest, StartHttpStreamCannotCreateRequest) {
   filter->onDestroy();
 }
 
-// Verifies that the decode and encode continue states are tracked independently. A request body
-// that returns Continue marks only the decode direction as continued, so a paused encode phase can
-// still be resumed via continueEncoding(). A single shared flag used to suppress this resume.
+// Verifies that the decode and encode continue states are tracked independently, so a request
+// body that returns Continue leaves a response held at encodeHeaders resumable via
+// continueEncoding(). A single shared flag used to suppress this resume.
 TEST(DynamicModulesTest, PerDirectionContinueDecodeDoesNotBlockEncode) {
+  ScopedTestHookStatuses reset_statuses;
   auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
   EXPECT_OK(dynamic_module);
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
@@ -3334,23 +4467,33 @@ TEST(DynamicModulesTest, PerDirectionContinueDecodeDoesNotBlockEncode) {
   filter->setDecoderFilterCallbacks(decoder_callbacks);
   filter->setEncoderFilterCallbacks(encoder_callbacks);
 
-  // A request body chunk returns Continue, marking only the decode direction as continued.
+  // The encode direction is stopped, so it must stay resumable. A repeat continueDecoding() stays
+  // a no-op because the decode direction is continued.
+  EXPECT_CALL(decoder_callbacks, continueDecoding()).Times(0);
+  EXPECT_CALL(encoder_callbacks, continueEncoding());
+
+  // The module holds the response at encodeHeaders.
+  filter_config_or_status.value()->on_http_filter_response_headers_ = testResponseHeaders;
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+
+  // A request body chunk returns Continue, which a single shared flag would also have read as a
+  // continue of the response.
   Buffer::OwnedImpl data;
   EXPECT_EQ(FilterDataStatus::Continue, filter->decodeData(data, false));
 
-  // The encode direction was never continued, so it must still be resumable. A repeat
-  // continueDecoding() stays a no-op because the decode direction is already continued.
-  EXPECT_CALL(decoder_callbacks, continueDecoding()).Times(0);
-  EXPECT_CALL(encoder_callbacks, continueEncoding());
   filter->continueDecoding();
   filter->continueEncoding();
 
   filter->onDestroy();
 }
 
-// The symmetric case. A response body that returns Continue marks only the encode direction as
-// continued, so a paused decode phase can still be resumed via continueDecoding().
+// The symmetric case. A response body that returns Continue leaves a request held at decodeHeaders
+// resumable via continueDecoding().
 TEST(DynamicModulesTest, PerDirectionContinueEncodeDoesNotBlockDecode) {
+  ScopedTestHookStatuses reset_statuses;
   auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
   EXPECT_OK(dynamic_module);
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
@@ -3370,18 +4513,515 @@ TEST(DynamicModulesTest, PerDirectionContinueEncodeDoesNotBlockDecode) {
   filter->setDecoderFilterCallbacks(decoder_callbacks);
   filter->setEncoderFilterCallbacks(encoder_callbacks);
 
-  // A response body chunk returns Continue, marking only the encode direction as continued.
+  // The decode direction is stopped, so it must stay resumable. A repeat continueEncoding() stays
+  // a no-op because the encode direction is continued.
+  EXPECT_CALL(encoder_callbacks, continueEncoding()).Times(0);
+  EXPECT_CALL(decoder_callbacks, continueDecoding());
+
+  // The module holds the request at decodeHeaders.
+  filter_config_or_status.value()->on_http_filter_request_headers_ = testRequestHeaders;
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+  TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, false));
+
+  // A response body chunk returns Continue, which a single shared flag would also have read as a
+  // continue of the request.
   Buffer::OwnedImpl data;
   EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
 
-  // The decode direction was never continued, so it must still be resumable. A repeat
-  // continueEncoding() stays a no-op because the encode direction is already continued.
-  EXPECT_CALL(encoder_callbacks, continueEncoding()).Times(0);
-  EXPECT_CALL(decoder_callbacks, continueDecoding());
   filter->continueEncoding();
   filter->continueDecoding();
 
   filter->onDestroy();
+}
+
+// The filter manager delivers a metadata frame to a filter whose headers returned StopIteration,
+// and the filter passes the frame on without resuming the stream. Each test builds the filter from
+// the no_op module, whose headers hooks a test can replace to stop a direction.
+class DynamicModuleHttpFilterMetadataTest : public testing::Test {
+public:
+  void SetUp() override {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
+    ASSERT_OK(dynamic_module);
+    auto filter_config_or_status = newDynamicModuleHttpFilterConfig(
+        "filter", "", DefaultMetricsNamespace, false, std::move(dynamic_module.value()),
+        *stats_scope_, context_);
+    ASSERT_OK(filter_config_or_status);
+    filter_config_ = filter_config_or_status.value();
+  }
+
+  // Makes the module stop both directions at their headers, as a module that waits for an
+  // asynchronous result before it continues does.
+  void stopAtHeaders() {
+    filter_config_->on_http_filter_request_headers_ =
+        +[](envoy_dynamic_module_type_http_filter_envoy_ptr,
+            envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+          return envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+        };
+    filter_config_->on_http_filter_response_headers_ =
+        +[](envoy_dynamic_module_type_http_filter_envoy_ptr,
+            envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+          return envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+        };
+  }
+
+  DynamicModuleHttpFilterSharedPtr newFilter() {
+    auto filter =
+        std::make_shared<DynamicModuleHttpFilter>(filter_config_, stats_scope_->symbolTable(), 0);
+    filter->initializeInModuleFilter();
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter->setEncoderFilterCallbacks(encoder_callbacks_);
+    return filter;
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  Stats::ScopeSharedPtr stats_scope_{stats_store_.createScope("")};
+  DynamicModuleHttpFilterConfigSharedPtr filter_config_;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  MetadataMap metadata_{{"key", "value"}};
+};
+
+// A request metadata frame after the module stopped at the request headers used to mark the decode
+// direction as continued, so the module's continueDecoding() was dropped and the request hung.
+TEST_F(DynamicModuleHttpFilterMetadataTest, DecodeMetadataKeepsStoppedRequestResumable) {
+  stopAtHeaders();
+  auto filter = newFilter();
+  TestRequestHeaderMapImpl headers{{":path", "/"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(headers, false));
+
+  // Passing the metadata on resumes neither direction, and nothing here touches the response.
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  EXPECT_EQ(FilterMetadataStatus::Continue, filter->decodeMetadata(metadata_));
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+
+  // The module's continue resumes the request once, and a repeat stays a no-op.
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  filter->continueDecoding();
+  filter->continueDecoding();
+
+  filter->onDestroy();
+}
+
+// A response metadata frame after the module stopped at the response headers used to mark the
+// encode direction as continued, so the module's continueEncoding() was dropped and the response
+// hung.
+TEST_F(DynamicModuleHttpFilterMetadataTest, EncodeMetadataKeepsStoppedResponseResumable) {
+  stopAtHeaders();
+  auto filter = newFilter();
+  TestResponseHeaderMapImpl headers{{":status", "200"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(headers, false));
+
+  // Passing the metadata on resumes neither direction, and nothing here touches the request.
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  EXPECT_EQ(FilterMetadataStatus::Continue, filter->encodeMetadata(metadata_));
+  testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+
+  // The module's continue resumes the response once, and a repeat stays a no-op.
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  filter->continueEncoding();
+  filter->continueEncoding();
+
+  filter->onDestroy();
+}
+
+// Request metadata that arrives while the module holds the response leaves the response
+// resumable, so a metadata hook never changes the other direction's state.
+TEST_F(DynamicModuleHttpFilterMetadataTest, DecodeMetadataKeepsStoppedResponseResumable) {
+  stopAtHeaders();
+  auto filter = newFilter();
+  TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, false));
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  EXPECT_EQ(FilterMetadataStatus::Continue, filter->decodeMetadata(metadata_));
+  testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  filter->continueEncoding();
+
+  filter->onDestroy();
+}
+
+// The mirror case. Response metadata that arrives while the module holds the request leaves the
+// request resumable.
+TEST_F(DynamicModuleHttpFilterMetadataTest, EncodeMetadataKeepsStoppedRequestResumable) {
+  stopAtHeaders();
+  auto filter = newFilter();
+  TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, false));
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_EQ(FilterMetadataStatus::Continue, filter->encodeMetadata(metadata_));
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  filter->continueDecoding();
+
+  filter->onDestroy();
+}
+
+// After headers that returned Continue, a metadata frame keeps both directions continued, so the
+// module's continue calls stay no-ops on directions that are already iterating.
+TEST_F(DynamicModuleHttpFilterMetadataTest, MetadataKeepsContinuedStreamContinued) {
+  auto filter = newFilter();
+  TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
+  EXPECT_EQ(FilterMetadataStatus::Continue, filter->decodeMetadata(metadata_));
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+  EXPECT_EQ(FilterMetadataStatus::Continue, filter->encodeMetadata(metadata_));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  filter->continueDecoding();
+  filter->continueEncoding();
+
+  filter->onDestroy();
+}
+
+// Drives the continue state through test hooks that return the statuses each test sets. The mock
+// callbacks stand in for the filter manager, whose continue can replay a buffered body into the
+// filter before it returns.
+class DynamicModuleHttpFilterContinueTest : public testing::Test {
+public:
+  void SetUp() override {
+    resetTestHookStatuses();
+    auto config_or = makeNoOpConfig(context_, *stats_scope_);
+    ASSERT_OK(config_or);
+    config_ = config_or.value();
+    auto& config = config_;
+    config->on_http_filter_request_headers_ = testRequestHeaders;
+    config->on_http_filter_request_body_ = testRequestBody;
+    config->on_http_filter_request_trailers_ = testRequestTrailers;
+    config->on_http_filter_response_headers_ = testResponseHeaders;
+    config->on_http_filter_response_body_ = testResponseBody;
+    config->on_http_filter_response_trailers_ = testResponseTrailers;
+
+    filter_ = std::make_shared<DynamicModuleHttpFilter>(config, stats_scope_->symbolTable(), 0);
+    filter_->initializeInModuleFilter();
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+  }
+
+  void TearDown() override {
+    if (filter_ != nullptr) {
+      filter_->onDestroy();
+    }
+    resetTestHookStatuses();
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  Stats::ScopeSharedPtr stats_scope_ = stats_store_.createScope("");
+  DynamicModuleHttpFilterConfigSharedPtr config_;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  std::shared_ptr<DynamicModuleHttpFilter> filter_;
+  TestRequestHeaderMapImpl request_headers_{{":path", "/"}};
+  TestResponseHeaderMapImpl response_headers_{{":status", "200"}};
+  TestRequestTrailerMapImpl request_trailers_{{"trailer", "value"}};
+  TestResponseTrailerMapImpl response_trailers_{{"trailer", "value"}};
+};
+
+// A continue before the response headers reach the filter must not reach the filter manager, which
+// would resume response headers that do not exist yet.
+TEST_F(DynamicModuleHttpFilterContinueTest, ContinueEncodingBeforeEncodeHeadersIsDropped) {
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  EXPECT_LOG_CONTAINS("debug",
+                      "continue_encoding ignored, the response is iterating, filter_name=filter",
+                      filter_->continueEncoding());
+  testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+
+  // Once a hook stops the direction, the module can resume it.
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  EXPECT_LOG_NOT_CONTAINS("debug", "continue_encoding ignored", filter_->continueEncoding());
+}
+
+// The same for the request. A continue before the filter's request headers hook has run must not
+// resume the request past an earlier filter that still holds it.
+TEST_F(DynamicModuleHttpFilterContinueTest, ContinueDecodingBeforeDecodeHeadersIsDropped) {
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_LOG_CONTAINS("debug",
+                      "continue_decoding ignored, the request is iterating, filter_name=filter",
+                      filter_->continueDecoding());
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  EXPECT_LOG_NOT_CONTAINS("debug", "continue_decoding ignored", filter_->continueDecoding());
+}
+
+// A continue from inside the headers hook that then stops arrives while the direction is still
+// iterating, so it is ignored, and the same call from outside the hook resumes the stream.
+TEST_F(DynamicModuleHttpFilterContinueTest, ContinueFromInsideAHookThatStopsIsIgnored) {
+  config_->on_http_filter_request_headers_ = testRequestHeadersContinueThenStop;
+  config_->on_http_filter_response_headers_ = testResponseHeadersContinueThenStop;
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  EXPECT_LOG_CONTAINS("debug", "continue_decoding ignored",
+                      EXPECT_EQ(FilterHeadersStatus::StopIteration,
+                                filter_->decodeHeaders(request_headers_, false)));
+  EXPECT_LOG_CONTAINS("debug", "continue_encoding ignored",
+                      EXPECT_EQ(FilterHeadersStatus::StopIteration,
+                                filter_->encodeHeaders(response_headers_, false)));
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  filter_->continueDecoding();
+  filter_->continueEncoding();
+}
+
+// After a ``StopAllIterationAndBuffer`` from the headers hook, the filter manager replays the
+// buffered body into the filter from inside continueDecoding(). A body hook that stops again keeps
+// its stop, so the module's next continue still resumes the request.
+TEST_F(DynamicModuleHttpFilterContinueTest, ReplayedRequestBodyThatStopsKeepsItsStop) {
+  Buffer::OwnedImpl body("body");
+  EXPECT_CALL(decoder_callbacks_, continueDecoding())
+      .WillOnce([&]() {
+        EXPECT_EQ(FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(body, true));
+      })
+      .WillOnce(testing::Return());
+
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_StopAllIterationAndBuffer;
+  EXPECT_EQ(FilterHeadersStatus::StopAllIterationAndBuffer,
+            filter_->decodeHeaders(request_headers_, false));
+
+  test_request_body_status =
+      envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationAndBuffer;
+  filter_->continueDecoding();
+  filter_->continueDecoding();
+}
+
+// The same for the response.
+TEST_F(DynamicModuleHttpFilterContinueTest, ReplayedResponseBodyThatStopsKeepsItsStop) {
+  Buffer::OwnedImpl body("body");
+  EXPECT_CALL(encoder_callbacks_, continueEncoding())
+      .WillOnce([&]() {
+        EXPECT_EQ(FilterDataStatus::StopIterationAndBuffer, filter_->encodeData(body, true));
+      })
+      .WillOnce(testing::Return());
+
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopAllIterationAndBuffer;
+  EXPECT_EQ(FilterHeadersStatus::StopAllIterationAndBuffer,
+            filter_->encodeHeaders(response_headers_, false));
+
+  test_response_body_status =
+      envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationAndBuffer;
+  filter_->continueEncoding();
+  filter_->continueEncoding();
+}
+
+// The replay carries the buffered trailers too. A trailers hook that stops again keeps its stop, so
+// the module's next continue still resumes the request.
+TEST_F(DynamicModuleHttpFilterContinueTest, ReplayedRequestTrailersThatStopKeepTheirStop) {
+  Buffer::OwnedImpl body("body");
+  EXPECT_CALL(decoder_callbacks_, continueDecoding())
+      .WillOnce([&]() {
+        EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(body, false));
+        EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+      })
+      .WillOnce(testing::Return());
+
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_StopAllIterationAndBuffer;
+  EXPECT_EQ(FilterHeadersStatus::StopAllIterationAndBuffer,
+            filter_->decodeHeaders(request_headers_, false));
+
+  test_request_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration;
+  filter_->continueDecoding();
+  filter_->continueDecoding();
+}
+
+// The same for the response trailers.
+TEST_F(DynamicModuleHttpFilterContinueTest, ReplayedResponseTrailersThatStopKeepTheirStop) {
+  Buffer::OwnedImpl body("body");
+  EXPECT_CALL(encoder_callbacks_, continueEncoding())
+      .WillOnce([&]() {
+        EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(body, false));
+        EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
+      })
+      .WillOnce(testing::Return());
+
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopAllIterationAndBuffer;
+  EXPECT_EQ(FilterHeadersStatus::StopAllIterationAndBuffer,
+            filter_->encodeHeaders(response_headers_, false));
+
+  test_response_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration;
+  filter_->continueEncoding();
+  filter_->continueEncoding();
+}
+
+// A 1xx response never changes the filter's iteration state, so the 1xx hook leaves a stopped
+// response resumable. The filter manager sends 1xx headers before the final ones, so this order
+// only pins that the 1xx hook does not write the flag.
+TEST_F(DynamicModuleHttpFilterContinueTest, Encode1xxHeadersLeavesAStopAlone) {
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  TestResponseHeaderMapImpl continue_headers{{":status", "100"}};
+  EXPECT_EQ(Filter1xxHeadersStatus::Continue, filter_->encode1xxHeaders(continue_headers));
+  filter_->continueEncoding();
+}
+
+// The filter manager keeps iterating after ``ContinueAndDontEndStream``, so a later continue from
+// the module would be a repeat continue.
+TEST_F(DynamicModuleHttpFilterContinueTest, ContinueAndDontEndStreamCountsAsContinued) {
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_ContinueAndDontEndStream;
+  EXPECT_EQ(FilterHeadersStatus::ContinueAndDontEndStream,
+            filter_->decodeHeaders(request_headers_, true));
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_ContinueAndDontEndStream;
+  EXPECT_EQ(FilterHeadersStatus::ContinueAndDontEndStream,
+            filter_->encodeHeaders(response_headers_, true));
+
+  filter_->continueDecoding();
+  filter_->continueEncoding();
+}
+
+// A body hook that returns Continue resumes a filter that stopped on headers, so the filter manager
+// is iterating again and a later continue from the module would be a repeat continue.
+TEST_F(DynamicModuleHttpFilterContinueTest, RequestBodyContinueAfterAStopIsAContinue) {
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(body, true));
+  filter_->continueDecoding();
+}
+
+// The same for the response.
+TEST_F(DynamicModuleHttpFilterContinueTest, ResponseBodyContinueAfterAStopIsAContinue) {
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(body, true));
+  filter_->continueEncoding();
+}
+
+// A trailers hook that stops holds the request, so the module's continue must reach the filter
+// manager.
+TEST_F(DynamicModuleHttpFilterContinueTest, RequestTrailersStopIsAStop) {
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  test_request_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration;
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+  filter_->continueDecoding();
+}
+
+// A trailers hook that returns Continue resumes a filter that stopped on headers, so a later
+// continue from the module would be a repeat continue.
+TEST_F(DynamicModuleHttpFilterContinueTest, RequestTrailersContinueAfterAStopIsAContinue) {
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+  filter_->continueDecoding();
+}
+
+// The same two cases for the response trailers.
+TEST_F(DynamicModuleHttpFilterContinueTest, ResponseTrailersStopIsAStop) {
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  test_response_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration;
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
+  filter_->continueEncoding();
+}
+
+TEST_F(DynamicModuleHttpFilterContinueTest, ResponseTrailersContinueAfterAStopIsAContinue) {
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
+  filter_->continueEncoding();
+}
+
+// The module's own continue marks its direction continued, so a second continue before the next
+// stop is ignored rather than repeated.
+TEST_F(DynamicModuleHttpFilterContinueTest, SecondContinueAfterAStopIsIgnored) {
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+
+  filter_->continueDecoding();
+  filter_->continueDecoding();
+  filter_->continueEncoding();
+  filter_->continueEncoding();
+}
+
+// The response of the module's own local reply passes the filter without calling the module, so a
+// response headers hook that would stop never runs.
+TEST_F(DynamicModuleHttpFilterContinueTest, ResponseHeadersAfterALocalReplySkipTheModule) {
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  filter_->sendLocalReply(Code::Forbidden, "", nullptr, std::nullopt, "denied");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+}
+
+// After a module that stopped on the response headers sends its own response body or trailers,
+// those pass the filter as Continue without calling the module. That resumes the filter, so a later
+// continue from the module would be a repeat continue.
+TEST_F(DynamicModuleHttpFilterContinueTest, ResponseDataAfterALocalResponseIsAContinue) {
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  // A module call in place of the early return would answer with this stop.
+  test_response_body_status =
+      envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer;
+  Buffer::OwnedImpl body("body");
+  filter_->sendResponseData(body, false);
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(body, false));
+  filter_->continueEncoding();
+}
+
+TEST_F(DynamicModuleHttpFilterContinueTest, ResponseTrailersAfterALocalResponseIsAContinue) {
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  test_response_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration;
+  filter_->sendResponseTrailers(Http::ResponseTrailerMapImpl::create());
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
+  filter_->continueEncoding();
 }
 
 } // namespace HttpFilters

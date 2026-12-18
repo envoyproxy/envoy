@@ -1,4 +1,5 @@
 #include "source/common/network/address_impl.h"
+#include "source/common/stream_info/filter_state_impl.h"
 #include "source/extensions/access_loggers/dynamic_modules/access_log.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
@@ -847,6 +848,172 @@ TEST_F(DynamicModuleAccessLogAbiTest, GetRequestIdMissingProvider) {
 // =============================================================================
 // Filter State Tests
 // =============================================================================
+
+// A filter state object with a string field "ip" and an integer field "port". With field support
+// disabled it still returns values, so a reader that skips hasFieldSupport() fails the tests.
+class FieldObject : public StreamInfo::FilterState::Object {
+public:
+  FieldObject(std::string ip, bool field_support = true)
+      : ip_(std::move(ip)), field_support_(field_support) {}
+  bool hasFieldSupport() const override { return field_support_; }
+  FieldType getField(absl::string_view name) const override {
+    if (name == "ip") {
+      return ip_;
+    }
+    if (name == "port") {
+      return int64_t{8443};
+    }
+    return absl::monostate{};
+  }
+
+private:
+  const std::string ip_;
+  const bool field_support_;
+};
+
+// Key and field buffers are prefixes of longer strings, so a read that ignores the length finds
+// a different name.
+constexpr absl::string_view KeyStorage = "connection.state.extra";
+constexpr envoy_dynamic_module_type_module_buffer Key{KeyStorage.data(), 16};
+constexpr absl::string_view IpStorage = "ipv6";
+constexpr envoy_dynamic_module_type_module_buffer IpField{IpStorage.data(), 2};
+constexpr absl::string_view PortStorage = "ports";
+constexpr envoy_dynamic_module_type_module_buffer PortField{PortStorage.data(), 4};
+
+TEST_F(DynamicModuleAccessLogAbiTest, ReadsSelectedUpstreamConnectionStateAtLogTime) {
+  Formatter::Context log_context(&request_headers_, &response_headers_, nullptr);
+  void* env_ptr = createThreadLocalLogger(log_context, stream_info_);
+  const std::string key_name(Key.ptr, Key.length);
+  envoy_dynamic_module_type_envoy_buffer result{"stale", 5};
+  auto read = [&] {
+    return envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        env_ptr, envoy_dynamic_module_type_filter_state_source_Upstream, Key, IpField, &result);
+  };
+  stream_info_.upstream_info_.reset();
+  EXPECT_FALSE(read());
+  EXPECT_EQ(nullptr, result.ptr);
+  EXPECT_EQ(0, result.length);
+  stream_info_.upstream_info_ = std::make_shared<StreamInfo::UpstreamInfoImpl>();
+  EXPECT_FALSE(read());
+  auto first_connection =
+      std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::Connection);
+  stream_info_.upstream_info_->setUpstreamFilterState(first_connection);
+  EXPECT_FALSE(read());
+
+  auto object = std::make_shared<FieldObject>("192.0.2.1");
+  first_connection->setData(key_name, object, StreamInfo::FilterState::Connection);
+  // The full-length names select nothing.
+  first_connection->setData(KeyStorage, std::make_shared<FieldObject>("203.0.113.1"),
+                            StreamInfo::FilterState::Connection);
+  EXPECT_TRUE(read());
+  EXPECT_EQ("192.0.2.1", absl::string_view(result.ptr, result.length));
+  // This is a borrowed field, not an allocated serialization.
+  EXPECT_EQ(absl::get<absl::string_view>(object->getField("ip")).data(), result.ptr);
+  EXPECT_TRUE(read()); // A subsequent periodic/final callback sees the same connection state.
+
+  auto second_connection =
+      std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::Connection);
+  stream_info_.upstream_info_->setUpstreamFilterState(second_connection);
+  EXPECT_FALSE(read()); // An upstream retry cannot pick up the previous connection's state.
+  EXPECT_EQ(nullptr, result.ptr);
+  second_connection->setData(key_name, std::make_shared<FieldObject>("2001:db8::1"),
+                             StreamInfo::FilterState::Connection);
+  EXPECT_TRUE(read());
+  EXPECT_EQ("2001:db8::1", absl::string_view(result.ptr, result.length));
+  // The request keeps the selected connection's state alive for its final log.
+  second_connection.reset();
+  EXPECT_TRUE(read());
+
+  // The integer getter reads the same selected connection's state.
+  int64_t port = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Upstream, Key, PortField, &port));
+  EXPECT_EQ(8443, port);
+  // The stream's own filter state has no such object, so the upstream source is what was read.
+  port = 0;
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Stream, Key, PortField, &port));
+  EXPECT_EQ(0, port);
+
+  // The stream's own filter state is a different source.
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Stream, Key, IpField, &result));
+  EXPECT_EQ(nullptr, result.ptr);
+}
+
+TEST_F(DynamicModuleAccessLogAbiTest, ReadsStreamFilterStateFields) {
+  Formatter::Context log_context(nullptr, nullptr, nullptr);
+  void* env_ptr = createThreadLocalLogger(log_context, stream_info_);
+  stream_info_.filterState()->setData(std::string(Key.ptr, Key.length),
+                                      std::make_shared<FieldObject>("192.0.2.9"),
+                                      StreamInfo::FilterState::FilterChain);
+  envoy_dynamic_module_type_envoy_buffer result{"stale", 5};
+  EXPECT_TRUE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Stream, Key, IpField, &result));
+  EXPECT_EQ("192.0.2.9", absl::string_view(result.ptr, result.length));
+  int64_t number = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Stream, Key, PortField, &number));
+  EXPECT_EQ(8443, number);
+}
+
+TEST_F(DynamicModuleAccessLogAbiTest, FilterStateFieldFalseCases) {
+  Formatter::Context log_context(nullptr, nullptr, nullptr);
+  void* env_ptr = createThreadLocalLogger(log_context, stream_info_);
+  auto state = std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::Connection);
+  stream_info_.upstream_info_ = std::make_shared<StreamInfo::UpstreamInfoImpl>();
+  stream_info_.upstream_info_->setUpstreamFilterState(state);
+  const auto upstream = envoy_dynamic_module_type_filter_state_source_Upstream;
+  envoy_dynamic_module_type_envoy_buffer result{"stale", 5};
+  int64_t number = 7;
+  auto expect_absent = [&](envoy_dynamic_module_type_module_buffer field) {
+    result = {"stale", 5};
+    EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        env_ptr, upstream, Key, field, &result));
+    EXPECT_EQ(nullptr, result.ptr);
+    EXPECT_EQ(0, result.length);
+    EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+        env_ptr, upstream, Key, field, &number));
+    EXPECT_EQ(7, number);
+  };
+
+  // No object under the key.
+  expect_absent(IpField);
+  // An object without field support, even though its getField() returns values.
+  state->setData(std::string(Key.ptr, Key.length),
+                 std::make_shared<FieldObject>("192.0.2.1", false),
+                 StreamInfo::FilterState::Connection);
+  expect_absent(IpField);
+  expect_absent(PortField);
+  // A field the object does not have.
+  state->setData(std::string(Key.ptr, Key.length), std::make_shared<FieldObject>("192.0.2.1"),
+                 StreamInfo::FilterState::Connection);
+  expect_absent({"missing", 7});
+  // A field of the other type.
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+      env_ptr, upstream, Key, PortField, &result));
+  EXPECT_EQ(nullptr, result.ptr);
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+      env_ptr, upstream, Key, IpField, &number));
+  EXPECT_EQ(7, number);
+
+  // A source this Envoy does not know, such as one a newer ABI defines, reads nothing from either
+  // filter state even though both hold the object.
+  stream_info_.filterState()->setData(std::string(Key.ptr, Key.length),
+                                      std::make_shared<FieldObject>("192.0.2.2"),
+                                      StreamInfo::FilterState::FilterChain);
+  for (const auto unknown : {static_cast<envoy_dynamic_module_type_filter_state_source>(2),
+                             envoy_dynamic_module_type_filter_state_source_Sentinel}) {
+    result = {"stale", 5};
+    EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        env_ptr, unknown, Key, IpField, &result));
+    EXPECT_EQ(nullptr, result.ptr);
+    EXPECT_EQ(0, result.length);
+    EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+        env_ptr, unknown, Key, PortField, &number));
+    EXPECT_EQ(7, number);
+  }
+}
 
 TEST_F(DynamicModuleAccessLogAbiTest, GetFilterStateAlwaysFalse) {
   Formatter::Context log_context(nullptr, nullptr, nullptr);

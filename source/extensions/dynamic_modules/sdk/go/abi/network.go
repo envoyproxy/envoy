@@ -544,6 +544,28 @@ func (h *dymNetworkFilterHandle) SetMetadata(metadataNamespace, key string, valu
 	runtime.KeepAlive(strValue)
 }
 
+func (h *dymNetworkFilterHandle) SetMetadataStruct(metadataNamespace string, serializedStruct []byte) bool {
+	ret := C.envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
+		h.hostPluginPtr,
+		stringToModuleBuffer(metadataNamespace),
+		bytesToModuleBuffer(serializedStruct),
+	)
+	runtime.KeepAlive(metadataNamespace)
+	runtime.KeepAlive(serializedStruct)
+	return bool(ret)
+}
+
+func (h *dymNetworkFilterHandle) SetTypedMetadata(metadataNamespace string, serializedAny []byte) bool {
+	ret := C.envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
+		h.hostPluginPtr,
+		stringToModuleBuffer(metadataNamespace),
+		bytesToModuleBuffer(serializedAny),
+	)
+	runtime.KeepAlive(metadataNamespace)
+	runtime.KeepAlive(serializedAny)
+	return bool(ret)
+}
+
 func (h *dymNetworkFilterHandle) SetSocketOptionInt(
 	level, name int64,
 	state shared.SocketOptionState,
@@ -869,6 +891,24 @@ func (h *dymNetworkFilterHandle) AboveHighWatermark() bool {
 	))
 }
 
+func (h *dymNetworkFilterHandle) GetConnectionWriteBufferLength() (uint64, bool) {
+	var length C.uint64_t
+	ok := bool(C.envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+		h.hostPluginPtr,
+		&length,
+	))
+	if !ok {
+		return 0, false
+	}
+	return uint64(length), true
+}
+
+func (h *dymNetworkFilterHandle) EnableWriteBufferDrainedEvents() bool {
+	return bool(C.envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+		h.hostPluginPtr,
+	))
+}
+
 func (h *dymNetworkFilterHandle) GetScheduler() shared.Scheduler {
 	if h.scheduler == nil {
 		schedulerPtr := C.envoy_dynamic_module_callback_network_filter_scheduler_new(h.hostPluginPtr)
@@ -997,6 +1037,15 @@ func (h *dymNetworkConfigHandle) RecordHistogramValue(
 		C.uint64_t(value),
 	)
 	return shared.MetricsResult(result)
+}
+
+func (h *dymNetworkConfigHandle) GetLoadShedPoint(name string) shared.LoadShedPoint {
+	loadShedPoint := C.envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
+		h.hostConfigPtr,
+		stringToModuleBuffer(name),
+	)
+	runtime.KeepAlive(name)
+	return newLoadShedPoint(loadShedPoint)
 }
 
 func (h *dymNetworkConfigHandle) GetScheduler() shared.Scheduler {
@@ -1269,4 +1318,18 @@ func envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
 		return
 	}
 	filterWrapper.plugin.OnBelowWriteBufferLowWatermark()
+}
+
+//export envoy_dynamic_module_on_network_filter_write_buffer_drained
+func envoy_dynamic_module_on_network_filter_write_buffer_drained(
+	filterEnvoyPtr C.envoy_dynamic_module_type_network_filter_envoy_ptr,
+	filterPtr C.envoy_dynamic_module_type_network_filter_module_ptr,
+) {
+	defer recovery.ExportVoid("envoy_dynamic_module_on_network_filter_write_buffer_drained")
+	_ = filterEnvoyPtr
+	filterWrapper := networkPluginManager.unwrap(unsafe.Pointer(filterPtr))
+	if filterWrapper == nil || filterWrapper.plugin == nil || filterWrapper.filterDestroyed {
+		return
+	}
+	filterWrapper.plugin.OnWriteBufferDrained()
 }

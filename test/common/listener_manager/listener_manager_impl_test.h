@@ -23,6 +23,7 @@
 #include "test/mocks/stream_info/mocks.h"
 #include "test/server/utility.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
@@ -91,10 +92,11 @@ protected:
     ON_CALL(*server_.server_factory_context_, api()).WillByDefault(ReturnRef(*api_));
     // Retires so that a fixture running at concurrency > 1 can supply the remaining workers.
     EXPECT_CALL(worker_factory_, createWorker_()).WillOnce(Return(worker_)).RetiresOnSaturation();
-    // Drain notifications are scheduled whenever a listener or its filter chains begin draining.
-    // They are not the focus of these tests, so allow them in any number.
+    // Drain notifications are scheduled whenever a listener, its filter chains or its addresses
+    // begin draining. They are not the focus of these tests, so allow them in any number.
     EXPECT_CALL(*worker_, onListenerDrain(_, _)).Times(::testing::AnyNumber());
     EXPECT_CALL(*worker_, onFilterChainDrain(_, _, _)).Times(::testing::AnyNumber());
+    EXPECT_CALL(*worker_, onListenerAddressesDrain(_, _)).Times(::testing::AnyNumber());
     ON_CALL(server_.validation_context_, staticValidationVisitor())
         .WillByDefault(ReturnRef(validation_visitor));
     ON_CALL(server_.validation_context_, dynamicValidationVisitor())
@@ -105,18 +107,18 @@ protected:
 
     // Use real filter loading by default.
     ON_CALL(listener_factory_, createNetworkFilterFactoryList(_, _))
-        .WillByDefault(Invoke(
+        .WillByDefault(
             [this](const Protobuf::RepeatedPtrField<envoy::config::listener::v3::Filter>& filters,
                    Server::Configuration::FilterChainFactoryContext& filter_chain_factory_context) {
               return ProdListenerComponentFactory::createNetworkFilterFactoryListImpl(
                   filters, filter_chain_factory_context, *network_config_provider_manager_);
-            }));
+            });
     ON_CALL(listener_factory_, getTcpListenerConfigProviderManager())
         .WillByDefault(Return(tcp_listener_config_provider_manager_.get()));
     ON_CALL(listener_factory_, getQuicListenerConfigProviderManager())
         .WillByDefault(Return(quic_listener_config_provider_manager_.get()));
     ON_CALL(listener_factory_, createListenerFilterFactoryList(_, _))
-        .WillByDefault(Invoke(
+        .WillByDefault(
             [this](const Protobuf::RepeatedPtrField<envoy::config::listener::v3::ListenerFilter>&
                        filters,
                    Configuration::ListenerFactoryContext& context)
@@ -125,20 +127,20 @@ protected:
                   ProdListenerComponentFactory::createListenerFilterFactoryListImpl(
                       filters, context, *listener_factory_.getTcpListenerConfigProviderManager()),
                   Filter::ListenerFilterFactoriesList);
-            }));
+            });
     ON_CALL(listener_factory_, createUdpListenerFilterFactoryList(_, _))
         .WillByDefault(
-            Invoke([](const Protobuf::RepeatedPtrField<envoy::config::listener::v3::ListenerFilter>&
-                          filters,
-                      Configuration::ListenerFactoryContext& context)
-                       -> std::vector<Network::UdpListenerFilterFactoryCb> {
+            [](const Protobuf::RepeatedPtrField<envoy::config::listener::v3::ListenerFilter>&
+                   filters,
+               Configuration::ListenerFactoryContext& context)
+                -> std::vector<Network::UdpListenerFilterFactoryCb> {
               return THROW_OR_RETURN_VALUE(
                   ProdListenerComponentFactory::createUdpListenerFilterFactoryListImpl(filters,
                                                                                        context),
                   std::vector<Network::UdpListenerFilterFactoryCb>);
-            }));
+            });
     ON_CALL(listener_factory_, createQuicListenerFilterFactoryList(_, _))
-        .WillByDefault(Invoke(
+        .WillByDefault(
             [this](const Protobuf::RepeatedPtrField<envoy::config::listener::v3::ListenerFilter>&
                        filters,
                    Configuration::ListenerFactoryContext& context)
@@ -147,23 +149,23 @@ protected:
                   ProdListenerComponentFactory::createQuicListenerFilterFactoryListImpl(
                       filters, context, *listener_factory_.getQuicListenerConfigProviderManager()),
                   Filter::QuicListenerFilterFactoriesList);
-            }));
-    ON_CALL(listener_factory_, nextListenerTag()).WillByDefault(Invoke([this]() {
+            });
+    ON_CALL(listener_factory_, nextListenerTag()).WillByDefault([this]() {
       return listener_tag_++;
-    }));
+    });
 
     local_address_ = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 1234);
     remote_address_ = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 1234);
     EXPECT_CALL(os_sys_calls_, close(_)).WillRepeatedly(Return(Api::SysCallIntResult{0, errno}));
     EXPECT_CALL(os_sys_calls_, getsockname)
-        .WillRepeatedly(Invoke([this](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) {
+        .WillRepeatedly([this](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) {
           return os_sys_calls_actual_.getsockname(sockfd, addr, addrlen);
-        }));
+        });
     EXPECT_CALL(os_sys_calls_, getaddrinfo(_, _, _, _))
-        .WillRepeatedly(Invoke([&](const char* node, const char* service,
-                                   const struct addrinfo* hints, struct addrinfo** res) {
+        .WillRepeatedly([&](const char* node, const char* service, const struct addrinfo* hints,
+                            struct addrinfo** res) {
           return os_sys_calls_actual_.getaddrinfo(node, service, hints, res);
-        }));
+        });
     socket_ = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
   }
 
@@ -188,7 +190,7 @@ protected:
     EXPECT_CALL(listener_factory_, createDrainManager_(drain_type))
         .WillOnce(Return(raw_listener->drain_manager_));
     EXPECT_CALL(listener_factory_, createNetworkFilterFactoryList(_, _))
-        .WillOnce(Invoke(
+        .WillOnce(
             [raw_listener, need_init](
                 const Protobuf::RepeatedPtrField<envoy::config::listener::v3::Filter>&,
                 Server::Configuration::FilterChainFactoryContext& filter_chain_factory_context) {
@@ -203,7 +205,7 @@ protected:
                   std::make_unique<Config::TestExtensionConfigProvider<Network::FilterFactoryCb>>(
                       [notifier](Network::FilterManager&) -> void {}));
               return factories;
-            }));
+            });
 
     return raw_listener;
   }
@@ -219,7 +221,7 @@ protected:
     EXPECT_CALL(server_.validation_context_, dynamicValidationVisitor());
 
     EXPECT_CALL(listener_factory_, createNetworkFilterFactoryList(_, _))
-        .WillOnce(Invoke(
+        .WillOnce(
             [raw_listener, need_init](
                 const Protobuf::RepeatedPtrField<envoy::config::listener::v3::Filter>&,
                 Server::Configuration::FilterChainFactoryContext& filter_chain_factory_context) {
@@ -234,7 +236,7 @@ protected:
                   std::make_unique<Config::TestExtensionConfigProvider<Network::FilterFactoryCb>>(
                       [notifier](Network::FilterManager&) -> void {}));
               return factories;
-            }));
+            });
 
     return raw_listener;
   }
@@ -291,22 +293,21 @@ protected:
                            ListenerComponentFactory::BindType bind_type = default_bind_type,
                            uint32_t worker_index = 0) {
     EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, worker_index))
-        .WillOnce(
-            Invoke([this, expected_num_options, &expected_state](
-                       const Network::Address::InstanceConstSharedPtr&, Network::Socket::Type,
-                       const Network::Socket::OptionsSharedPtr& options,
-                       ListenerComponentFactory::BindType, const Network::SocketCreationOptions&,
-                       uint32_t) -> Network::SocketSharedPtr {
-              if (expected_num_options == 0) {
-                EXPECT_EQ(options.get(), nullptr);
-              } else {
-                EXPECT_NE(options.get(), nullptr);
-                EXPECT_EQ(options->size(), expected_num_options);
-                EXPECT_TRUE(Network::Socket::applyOptions(options, *listener_factory_.socket_,
-                                                          expected_state));
-              }
-              return listener_factory_.socket_;
-            }))
+        .WillOnce([this, expected_num_options, &expected_state](
+                      const Network::Address::InstanceConstSharedPtr&, Network::Socket::Type,
+                      const Network::Socket::OptionsSharedPtr& options,
+                      ListenerComponentFactory::BindType, const Network::SocketCreationOptions&,
+                      uint32_t) -> Network::SocketSharedPtr {
+          if (expected_num_options == 0) {
+            EXPECT_EQ(options.get(), nullptr);
+          } else {
+            EXPECT_NE(options.get(), nullptr);
+            EXPECT_EQ(options->size(), expected_num_options);
+            EXPECT_TRUE(
+                Network::Socket::applyOptions(options, *listener_factory_.socket_, expected_state));
+          }
+          return listener_factory_.socket_;
+        })
         .RetiresOnSaturation();
   }
 
@@ -319,11 +320,11 @@ protected:
     EXPECT_CALL(*listener_factory_.socket_,
                 setSocketOption(expected_sockopt_level, expected_sockopt_name, _, sizeof(int)))
         .Times(expected_num_calls)
-        .WillRepeatedly(Invoke(
+        .WillRepeatedly(
             [expected_value](int, int, const void* optval, socklen_t) -> Api::SysCallIntResult {
               EXPECT_EQ(expected_value, *static_cast<const int*>(optval));
               return {0, 0};
-            }));
+            });
   }
 
   void checkStats(int line_num, uint64_t added, uint64_t modified, uint64_t removed,
@@ -409,6 +410,8 @@ protected:
     ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
 
     auto socket = std::make_shared<testing::NiceMock<Network::MockListenSocket>>();
+    setSocketFlag(*socket, SOL_SOCKET, SO_REUSEPORT,
+                  default_bind_type == ListenerComponentFactory::BindType::ReusePort);
 
     ListenerHandle* listener_origin = expectListenerCreate(true, true);
     if (multiple_addresses) {
@@ -477,6 +480,91 @@ protected:
                               message);
 
     EXPECT_CALL(*listener_origin, onDestroy());
+  }
+
+  // Makes the socket report a flag option it set.
+  static void setSocketFlag(Network::MockListenSocket& socket, int level, int optname, bool value) {
+    ON_CALL(*socket.io_handle_, getOption(level, optname, _, _))
+        .WillByDefault([value](int, int, void* optval, socklen_t* optlen) {
+          *static_cast<int*>(optval) = value ? 1 : 0;
+          *optlen = sizeof(int);
+          return Api::SysCallIntResult{0, 0};
+        });
+  }
+
+  // Makes the socket report the IPV6_V6ONLY mode it bound with and whether it set SO_REUSEPORT.
+  static void setSocketModes(Network::MockListenSocket& socket, bool v6only, bool reuse_port) {
+    setSocketFlag(socket, IPPROTO_IPV6, IPV6_V6ONLY, v6only);
+    setSocketFlag(socket, SOL_SOCKET, SO_REUSEPORT, reuse_port);
+  }
+
+  // Adds a listener on `::`, removes it while the workers keep its sockets open, and adds it back
+  // with ipv4_compat. Only with reuse port on both listeners and on the draining socket does the
+  // new listener open new sockets.
+  void testAddDrainingListenerWithIpv4CompatChange(bool reuse_port, bool socket_reuses_port) {
+    constexpr absl::string_view listener_yaml = R"EOF(
+name: foo
+address:
+  socket_address:
+    address: "::"
+    port_value: 1234
+    ipv4_compat: {}
+enable_reuse_port: {}
+filter_chains:
+- filters: []
+  )EOF";
+    const ListenerComponentFactory::BindType bind_type =
+        reuse_port ? ListenerComponentFactory::BindType::ReusePort
+                   : ListenerComponentFactory::BindType::NoReusePort;
+    InSequence s;
+
+    EXPECT_CALL(*worker_, start(_, _, _));
+    ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
+
+    // A new socket binds beside the draining one only when both set SO_REUSEPORT.
+    const bool opens_new_sockets = reuse_port && socket_reuses_port;
+    setSocketModes(*listener_factory_.socket_, /*v6only=*/true, socket_reuses_port);
+    ListenerHandle* listener_foo = expectListenerCreate(false, true);
+    EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, 0));
+    EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+    EXPECT_TRUE(addOrUpdateListener(
+        parseListenerFromV3Yaml(fmt::format(listener_yaml, false, reuse_port))));
+    worker_->callAddCompletion();
+
+    std::function<void()> stop_completion;
+    EXPECT_CALL(*worker_, stopListener(_, _, _))
+        .WillOnce([&stop_completion](Network::ListenerConfig&,
+                                     const Network::ExtraShutdownListenerOptions&,
+                                     std::function<void()> completion) -> void {
+          stop_completion = std::move(completion);
+        });
+    EXPECT_CALL(*listener_foo->drain_manager_, startDrainSequence(Network::DrainDirection::All, _));
+    EXPECT_TRUE(manager_->removeListener("foo"));
+    EXPECT_CALL(*worker_, removeListener(_, _));
+    listener_foo->drain_manager_->drain_sequence_completion_();
+
+    ListenerHandle* listener_foo2 = expectListenerCreate(false, true);
+    if (opens_new_sockets) {
+      EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, 0));
+    } else {
+      EXPECT_CALL(*listener_factory_.socket_, duplicate());
+    }
+    EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+    const std::string warning = "listener 'foo' keeps the socket for address [::]:1234, whose "
+                                "IPV6_V6ONLY mode differs from the ipv4_compat of the listener";
+    const envoy::config::listener::v3::Listener updated =
+        parseListenerFromV3Yaml(fmt::format(listener_yaml, true, reuse_port));
+    if (opens_new_sockets) {
+      EXPECT_TRUE(addOrUpdateListener(updated));
+    } else {
+      EXPECT_LOG_CONTAINS("warn", warning, EXPECT_TRUE(addOrUpdateListener(updated)));
+    }
+    worker_->callAddCompletion();
+
+    stop_completion();
+    EXPECT_CALL(*listener_foo, onDestroy());
+    worker_->callRemovalCompletion();
+    EXPECT_CALL(*listener_foo2, onDestroy());
   }
 
   NiceMock<Api::MockOsSysCalls> os_sys_calls_;

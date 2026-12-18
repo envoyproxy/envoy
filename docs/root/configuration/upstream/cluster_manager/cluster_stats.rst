@@ -99,6 +99,7 @@ Every cluster has a statistics tree rooted at *cluster.<name>.* with the followi
   upstream_cx_protocol_error, Counter, Total connection protocol errors
   upstream_cx_max_requests, Counter, Total connections closed due to maximum requests
   upstream_cx_none_healthy, Counter, Total times connection not established due to no healthy hosts
+  upstream_queue_overloaded, Gauge, Number of connection pool pending request queues currently reporting an overloaded state
   upstream_rq_total, Counter, Total requests
   upstream_rq_active, Gauge, Total active requests
   upstream_rq_pending_total, Counter, Total requests pending a connection pool connection
@@ -333,6 +334,29 @@ TLS and CA certificates
 TLS and CA certificate statistics are rooted in the ``cluster.<name>.ssl.certificate.<cert_name>.``:
 
 .. include:: ../../../_include/cert_stats.rst
+
+.. _config_cluster_manager_cluster_stats_transport_socket_match:
+
+Transport socket match statistics
+---------------------------------
+
+Transport socket match statistics are rooted at *cluster.<name>.*. Every cluster has a
+``transport_socket.<match_name>.match_total`` counter for each of its
+:ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`,
+plus one named ``default`` for the cluster's default transport socket. For
+``transport_socket.<match_name>.match_total``, the match name is extracted as the
+``envoy.transport_socket_match`` tag (when
+:ref:`use_all_default_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.use_all_default_tags>`
+is ``false``, the tag is only extracted once
+:ref:`stats_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.stats_tags>` lists
+``envoy.transport_socket_match``):
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  transport_socket.<match_name>.match_total, Counter, "Number of times this transport socket match was selected. The transport socket is resolved when a host is created and again when its metadata is updated. It is also resolved for each new connection when the matcher reads filter state that the downstream connection shares with the upstream, and for each health check or ORCA reporting connection that carries its own transport socket match metadata"
+  transport_socket_match_reused, Counter, "Only available for clusters with :ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`. Total matches whose transport socket factory a cluster update reused instead of building a new one"
 
 .. _config_cluster_manager_cluster_stats_tcp:
 

@@ -25,19 +25,13 @@ Statistics
 
 The filter can optionally emit statistics when the :ref:`stat_prefix <envoy_v3_api_field_extensions.filters.http.header_to_metadata.v3.Config.stat_prefix>` field is configured.
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.header_to_metadata
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
-      stat_prefix: header_converter
-      request_rules:
-      - header: x-version
-        on_header_present:
-          metadata_namespace: envoy.lb
-          key: version
-          type: STRING
+.. yamlinclude:: _include/header-to-metadata-filter-stats.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.header_to_metadata]
+    :emphasize: typed_config.stat_prefix
 
 This configuration would emit statistics such as:
 
@@ -71,32 +65,30 @@ Example
 A sample filter configuration to route traffic to endpoints based on the presence or
 absence of a version header could be:
 
-.. literalinclude:: _include/header-to-metadata-filter.yaml
-    :language: yaml
-    :lines: 25-40
-    :lineno-start: 25
-    :linenos:
-    :caption: :download:`header-to-metadata-filter.yaml <_include/header-to-metadata-filter.yaml>`
+.. yamlinclude:: _include/header-to-metadata-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.header_to_metadata]
 
 As with headers, the value of the specified cookie will be extracted from the request
 and added as metadata with the key specified.
 Removing a cookie when a rule matches is unsupported.
 
-.. literalinclude:: _include/header-to-metadata-filter-cookies.yaml
-    :language: yaml
-    :lines: 25-40
-    :lineno-start: 25
-    :linenos:
-    :caption: :download:`header-to-metadata-filter-cookies.yaml <_include/header-to-metadata-filter-cookies.yaml>`
+.. yamlinclude:: _include/header-to-metadata-filter-cookies.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.header_to_metadata]
 
 A corresponding upstream cluster configuration could be:
 
-.. literalinclude:: _include/header-to-metadata-filter.yaml
-    :language: yaml
-    :lines: 45-55
-    :lineno-start: 45
-    :linenos:
-    :caption: :download:`header-to-metadata-filter.yaml <_include/header-to-metadata-filter.yaml>`
+.. yamlinclude:: _include/header-to-metadata-filter.yaml
+    :path:
+       static_resources.clusters[name=versioned-cluster]
+       lb_subset_config
 
 This would then allow requests with the ``x-version`` header set to be matched against
 endpoints with the corresponding version. Whereas requests with that header missing
@@ -105,21 +97,21 @@ would be matched with the default endpoints.
 If the header's value needs to be transformed before it's added to the request as
 dynamic metadata, this filter supports regex matching and substitution:
 
-.. literalinclude:: _include/header-to-metadata-filter-regex-substitution.yaml
-    :language: yaml
-    :lines: 25-37
-    :lineno-start: 25
-    :linenos:
-    :caption: :download:`header-to-metadata-filter-regex-substitution.yaml <_include/header-to-metadata-filter-regex-substitution.yaml>`
+.. yamlinclude:: _include/header-to-metadata-filter-regex-substitution.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.header_to_metadata]
 
 Note that this filter also supports per route configuration:
 
-.. literalinclude:: _include/header-to-metadata-filter-route-config.yaml
-    :language: yaml
-    :lines: 14-38
-    :lineno-start: 14
-    :linenos:
-    :caption: :download:`header-to-metadata-filter-route-config.yaml <_include/header-to-metadata-filter-route-config.yaml>`
+.. yamlinclude:: _include/header-to-metadata-filter-route-config.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config
 
 This can be used to either override the global configuration or if the global configuration
 is empty (no rules), it can be used to only enable the filter at a per route level.

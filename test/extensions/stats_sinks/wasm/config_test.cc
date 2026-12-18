@@ -26,6 +26,7 @@ protected:
   WasmStatSinkConfigTest() {
     config_.mutable_config()->mutable_vm_config()->set_runtime(
         absl::StrCat("envoy.wasm.runtime.", std::get<0>(GetParam())));
+    config_.mutable_config()->mutable_vm_config()->set_allow_precompiled(true);
     if (std::get<0>(GetParam()) != "null") {
       config_.mutable_config()->mutable_vm_config()->mutable_code()->mutable_local()->set_filename(
           TestEnvironment::substitute(
@@ -66,7 +67,7 @@ protected:
 };
 
 INSTANTIATE_TEST_SUITE_P(Runtimes, WasmStatSinkConfigTest,
-                         Envoy::Extensions::Common::Wasm::runtime_and_cpp_values,
+                         Envoy::Extensions::Common::Wasm::host_test_runtime_and_cpp_values,
                          Envoy::Extensions::Common::Wasm::wasmTestParamsToString);
 
 TEST_P(WasmStatSinkConfigTest, CreateWasmFromEmpty) {
@@ -83,9 +84,9 @@ TEST_P(WasmStatSinkConfigTest, CreateWasmFromWASM) {
   EXPECT_TRUE(api_->customStatNamespaces().registered("wasmcustom"));
 
   NiceMock<Stats::MockMetricSnapshot> snapshot;
-  sink_->flush(snapshot);
+  sink_->flush(snapshot, {});
   NiceMock<Stats::MockHistogram> histogram;
-  sink_->onHistogramComplete(histogram, 0);
+  sink_->onHistogramComplete(histogram, 0, {});
 }
 
 } // namespace Wasm
