@@ -66,6 +66,85 @@ TEST(CommonAbiImplTest, IsValidationModeBeforeServerContextFailsClosed) {
 }
 
 // =============================================================================
+// Local Info Tests
+// =============================================================================
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeName) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  context.local_info_.node_.set_id("node-1");
+  ScopedThreadLocalServerContextSetter setter(context);
+  envoy_dynamic_module_type_envoy_buffer buf;
+  ASSERT_TRUE(envoy_dynamic_module_callback_get_local_info_node_name(&buf));
+  EXPECT_EQ("node-1", std::string(buf.ptr, buf.length));
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeNameOffMainThreadFailsClosed) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ScopedThreadLocalServerContextSetter setter(context);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([] {
+          envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
+          EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_name(&buf));
+          EXPECT_EQ(nullptr, buf.ptr);
+          EXPECT_EQ(0, buf.length);
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_get_local_info_node_name must be called on the main thread");
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeNameBeforeServerContextFailsClosed) {
+  envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
+  EXPECT_ENVOY_BUG(
+      {
+        EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_name(&buf));
+        EXPECT_EQ(nullptr, buf.ptr);
+        EXPECT_EQ(0, buf.length);
+      },
+      "envoy_dynamic_module_callback_get_local_info_node_name called before the server "
+      "context was initialized");
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeClusterName) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  context.local_info_.node_.set_cluster("cluster-1");
+  ScopedThreadLocalServerContextSetter setter(context);
+  envoy_dynamic_module_type_envoy_buffer buf;
+  ASSERT_TRUE(envoy_dynamic_module_callback_get_local_info_node_cluster_name(&buf));
+  EXPECT_EQ("cluster-1", std::string(buf.ptr, buf.length));
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeClusterNameOffMainThreadFailsClosed) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ScopedThreadLocalServerContextSetter setter(context);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([] {
+          envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
+          EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_cluster_name(&buf));
+          EXPECT_EQ(nullptr, buf.ptr);
+          EXPECT_EQ(0, buf.length);
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_get_local_info_node_cluster_name must be called on the main "
+      "thread");
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeClusterNameBeforeServerContextFailsClosed) {
+  envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
+  EXPECT_ENVOY_BUG(
+      {
+        EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_cluster_name(&buf));
+        EXPECT_EQ(nullptr, buf.ptr);
+        EXPECT_EQ(0, buf.length);
+      },
+      "envoy_dynamic_module_callback_get_local_info_node_cluster_name called before the server "
+      "context was initialized");
+}
+
+// =============================================================================
 // Concurrency Tests
 // =============================================================================
 
