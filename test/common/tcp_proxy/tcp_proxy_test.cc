@@ -604,6 +604,26 @@ TEST_P(TcpProxyTest, ConnectAttemptsUpstreamLocalFailNoBackoffOptions) {
   EXPECT_CALL(*retry_timer, disableTimer());
 }
 
+// Test that reconnect is attempted after a pending request timeout, and that the timeout is not
+// reported to outlier detection.
+TEST_P(TcpProxyTest, ConnectAttemptsUpstreamPendingTimeout) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(0); // Disable idle timeout.
+  config.mutable_max_connect_attempts()->set_value(2);
+
+  Event::MockTimer* retry_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  setup(2, config);
+
+  EXPECT_CALL(upstream_hosts_.at(0)->outlier_detector_, putResult(_, _)).Times(0);
+  EXPECT_CALL(*retry_timer, enableTimer(std::chrono::milliseconds(0), _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::PendingTimeout);
+  retry_timer->invokeCallback();
+  raiseEventUpstreamConnected(1);
+
+  EXPECT_EQ(2U, filter_->getStreamInfo().attemptCount().value());
+  EXPECT_CALL(*retry_timer, disableTimer());
+}
+
 // Verify that when an earlier connect attempt fails with a transport failure reason and a retry
 // succeeds, the stale failure reason is cleared, and a subsequent upstream close does not use
 // TcpProxyInitializationFailure.
@@ -1236,6 +1256,18 @@ TEST_P(TcpProxyTest, UpstreamConnectTimeout) {
 
   filter_.reset();
   EXPECT_EQ(access_log_data_, "UF,URX");
+}
+
+// A pending request timeout on the last attempt ends the connection without the upstream
+// connection failure flag that a connect timeout sets.
+TEST_P(TcpProxyTest, UpstreamPendingTimeout) {
+  setup(1, accessLogConfig("%RESPONSE_FLAGS%"));
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::PendingTimeout);
+
+  filter_.reset();
+  EXPECT_EQ(access_log_data_, "URX");
 }
 
 TEST_P(TcpProxyTest, UpstreamClusterNotFound) {

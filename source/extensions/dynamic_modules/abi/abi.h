@@ -830,6 +830,41 @@ uint32_t envoy_dynamic_module_callback_get_concurrency();
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_is_validation_mode();
 
+// ----------------------------- Local Info -----------------------------------
+
+/**
+ * envoy_dynamic_module_callback_get_local_info_node_name may be called by the dynamic module to
+ * get the id of the server's node. The --service-node option overrides the bootstrap's node id.
+ * NOTE: This function must be called on the main thread.
+ *
+ * @param node_name_out is the output buffer where the node id owned by Envoy will be stored. It
+ * is valid until the end of the current event hook. Copy it if it is needed beyond that hook.
+ * @return true if the node id was read, false if called off the main thread, before the server
+ * context was initialized, or after it was cleared during shutdown. On failure, node_name_out
+ * is set to an empty buffer. These invalid calls trigger an ENVOY_BUG (aborting in debug builds).
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_get_local_info_node_name(
+    envoy_dynamic_module_type_envoy_buffer* node_name_out);
+
+/**
+ * envoy_dynamic_module_callback_get_local_info_node_cluster_name may be called by the dynamic
+ * module to get the cluster of the server's node. The --service-cluster option overrides the
+ * bootstrap's node cluster.
+ * NOTE: This function must be called on the main thread.
+ *
+ * @param cluster_name_out is the output buffer where the node's cluster name owned by Envoy will
+ * be stored. It is valid until the end of the current event hook. Copy it if it is needed beyond
+ * that hook.
+ * @return true if the cluster name was read, false if called off the main thread, before the
+ * server context was initialized, or after it was cleared during shutdown. On failure,
+ * cluster_name_out is set to an empty buffer. These invalid calls trigger an ENVOY_BUG
+ * (aborting in debug builds).
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+    envoy_dynamic_module_type_envoy_buffer* cluster_name_out);
+
 // ----------------------------- Runtime -----------------------------------
 //
 // The callbacks in this section each read a single value from the Envoy runtime, i.e. the layered
@@ -14783,16 +14818,16 @@ void envoy_dynamic_module_on_lb_config_http_callout_done(
     envoy_dynamic_module_type_envoy_buffer* body_chunks, size_t body_chunks_size);
 
 /**
- * envoy_dynamic_module_on_lb_config_timer is called on the main thread when the periodic timer
- * fires. If the module does not implement this,
- * envoy_dynamic_module_callback_lb_config_enable_timer does nothing.
+ * envoy_dynamic_module_on_lb_config_timer_fired is called on the main thread when the periodic
+ * timer fires. If the module does not implement this,
+ * envoy_dynamic_module_callback_lb_config_timer_enable does nothing.
  *
  * Runs on the main thread concurrently with workers; shared config state must be synchronized.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
  */
-void envoy_dynamic_module_on_lb_config_timer(
+void envoy_dynamic_module_on_lb_config_timer_fired(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr);
 
@@ -15532,11 +15567,11 @@ envoy_dynamic_module_callback_lb_config_http_callout(
     envoy_dynamic_module_type_module_buffer body, uint64_t timeout_milliseconds);
 
 /**
- * envoy_dynamic_module_callback_lb_config_enable_timer is called by the module to arm a periodic
- * timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer and re-arms
- * until disable. In C, this is a no-op when the module does not implement
- * envoy_dynamic_module_on_lb_config_timer. Rust SDK modules always export this symbol. Must be
- * called on the main thread. Off the main thread a debug build aborts, and other builds do
+ * envoy_dynamic_module_callback_lb_config_timer_enable is called by the module to arm a periodic
+ * timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer_fired and
+ * re-arms until disable. In C, this is a no-op when the module does not implement
+ * envoy_dynamic_module_on_lb_config_timer_fired. Rust SDK modules always export this symbol. Must
+ * be called on the main thread. Off the main thread a debug build aborts, and other builds do
  * nothing. An interval of 0 re-arms at 0 and runs on every main-thread event loop iteration.
  *
  * Envoy stops the timer on its own only when it destroys the load balancer configuration, after
@@ -15547,19 +15582,19 @@ envoy_dynamic_module_callback_lb_config_http_callout(
  * @param interval_milliseconds is the timer interval in milliseconds.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-void envoy_dynamic_module_callback_lb_config_enable_timer(
+void envoy_dynamic_module_callback_lb_config_timer_enable(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     uint64_t interval_milliseconds);
 
 /**
- * envoy_dynamic_module_callback_lb_config_disable_timer is called by the module to stop the timer
+ * envoy_dynamic_module_callback_lb_config_timer_disable is called by the module to stop the timer
  * on the main thread. This is a no-op when the timer is not armed. Must be called on the main
  * thread. Off the main thread a debug build aborts, and other builds do nothing.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-void envoy_dynamic_module_callback_lb_config_disable_timer(
+void envoy_dynamic_module_callback_lb_config_timer_disable(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 /**

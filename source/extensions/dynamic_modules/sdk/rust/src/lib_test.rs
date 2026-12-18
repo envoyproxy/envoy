@@ -94,6 +94,85 @@ pub extern "C" fn envoy_dynamic_module_callback_socket_interface_io_ready_delete
     .push(handle as usize);
 }
 
+thread_local! {
+  static MOCK_LOCAL_INFO_NODE_NAME: std::cell::Cell<Option<&'static [u8]>> = const {
+    std::cell::Cell::new(None)
+  };
+  static MOCK_LOCAL_INFO_NODE_CLUSTER_NAME: std::cell::Cell<Option<&'static [u8]>> = const {
+    std::cell::Cell::new(None)
+  };
+}
+
+fn write_local_info_result(
+  value: Option<&'static [u8]>,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    if let Some(value) = value {
+      if !value.is_empty() {
+        (*result).ptr = value.as_ptr() as *const _;
+        (*result).length = value.len();
+      }
+    }
+  }
+  value.is_some()
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_local_info_node_name(
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  write_local_info_result(MOCK_LOCAL_INFO_NODE_NAME.get(), result)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  write_local_info_result(MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.get(), result)
+}
+
+#[test]
+fn test_local_info_node_name_callback() {
+  MOCK_LOCAL_INFO_NODE_NAME.set(None);
+  assert_eq!(unsafe { get_local_info_node_name() }, None);
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b""));
+  assert_eq!(unsafe { get_local_info_node_name() }.as_deref(), Some(""));
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b"node-1"));
+  let name = unsafe { get_local_info_node_name() }.unwrap();
+  assert_eq!(name, "node-1");
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b"node\0\xff"));
+  assert_eq!(
+    unsafe { get_local_info_node_name() }.as_deref(),
+    Some("node\0\u{fffd}")
+  );
+  assert_eq!(name, "node-1");
+}
+
+#[test]
+fn test_local_info_node_cluster_name_callback() {
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(None);
+  assert_eq!(unsafe { get_local_info_node_cluster_name() }, None);
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b""));
+  assert_eq!(
+    unsafe { get_local_info_node_cluster_name() }.as_deref(),
+    Some("")
+  );
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b"cluster-1"));
+  let cluster = unsafe { get_local_info_node_cluster_name() }.unwrap();
+  assert_eq!(cluster, "cluster-1");
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b"cluster\0\xff"));
+  assert_eq!(
+    unsafe { get_local_info_node_cluster_name() }.as_deref(),
+    Some("cluster\0\u{fffd}")
+  );
+  assert_eq!(cluster, "cluster-1");
+}
+
 // Mock runtime backing the runtime callbacks so the unit tests can exercise the SDK wrappers
 // without the Envoy host symbols. Keys absent from the map fall back to the caller's default,
 // mirroring the host behavior for an unknown key or an unreachable runtime.
@@ -9508,7 +9587,7 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_http_callout(
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_timer_enable(
   _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
   interval_milliseconds: u64,
 ) {
@@ -9516,7 +9595,7 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_lb_config_disable_timer(
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_timer_disable(
   lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
 ) {
   LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
@@ -18632,7 +18711,7 @@ impl LoadBalancerConfig for RecordingLbConfig {
       .store(true, std::sync::atomic::Ordering::SeqCst);
   }
 
-  fn on_timer(&self, envoy_config: &dyn EnvoyLbConfig) {
+  fn on_timer_fired(&self, envoy_config: &dyn EnvoyLbConfig) {
     envoy_config.disable_timer();
     self.timer.store(true, std::sync::atomic::Ordering::SeqCst);
   }
@@ -18691,7 +18770,7 @@ fn test_lb_config_hooks_dispatch_to_the_trait() {
     assert!(!server_initialized.load(std::sync::atomic::Ordering::SeqCst));
 
     LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(0));
-    envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_on_lb_config_timer_fired(
       dummy_config_ptr,
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
     );
@@ -18732,7 +18811,7 @@ fn test_lb_config_default_hooks_are_noops() {
     None,
     None,
   );
-  inner.on_timer(&dummy_envoy_config);
+  inner.on_timer_fired(&dummy_envoy_config);
   inner.on_server_initialized(&dummy_envoy_config);
 
   let module_ptr = Box::into_raw(Box::new(inner));
@@ -18747,7 +18826,7 @@ fn test_lb_config_default_hooks_are_noops() {
       std::ptr::null(),
       0,
     );
-    envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_on_lb_config_timer_fired(
       std::ptr::null_mut(),
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
     );

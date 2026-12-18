@@ -6,6 +6,7 @@
 
 #include <string>
 
+#include "envoy/local_info/local_info.h"
 #include "envoy/runtime/runtime.h"
 #include "envoy/server/factory_context.h"
 #include "envoy/server/overload/load_shed_point.h"
@@ -135,6 +136,46 @@ bool envoy_dynamic_module_callback_is_validation_mode() {
     return false;
   }
   return context->options().mode() == Server::Mode::Validate;
+}
+
+bool envoy_dynamic_module_callback_get_local_info_node_name(
+    envoy_dynamic_module_type_envoy_buffer* node_name_out) {
+  using namespace Envoy;
+  *node_name_out = {nullptr, 0};
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG(
+        "envoy_dynamic_module_callback_get_local_info_node_name must be called on the main thread");
+    return false;
+  }
+  auto context = Server::Configuration::ServerFactoryContextInstance::getExisting();
+  if (context == nullptr) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_get_local_info_node_name called before the "
+                 "server context was initialized");
+    return false;
+  }
+  const std::string& value = context->localInfo().nodeName();
+  *node_name_out = {value.data(), value.size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+    envoy_dynamic_module_type_envoy_buffer* cluster_name_out) {
+  using namespace Envoy;
+  *cluster_name_out = {nullptr, 0};
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_get_local_info_node_cluster_name must be called on "
+                 "the main thread");
+    return false;
+  }
+  auto context = Server::Configuration::ServerFactoryContextInstance::getExisting();
+  if (context == nullptr) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_get_local_info_node_cluster_name called before the "
+                 "server context was initialized");
+    return false;
+  }
+  const std::string& value = context->localInfo().clusterName();
+  *cluster_name_out = {value.data(), value.size()};
+  return true;
 }
 
 // ---------------------- Runtime callbacks --------------------------------
@@ -1165,10 +1206,10 @@ WEAK_STUB(envoy_dynamic_module_type_http_callout_init_result,
           envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_module_http_header*,
           size_t, envoy_dynamic_module_type_module_buffer, uint64_t)
 
-WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_enable_timer,
+WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_timer_enable,
                envoy_dynamic_module_type_lb_config_envoy_ptr, uint64_t)
 
-WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_disable_timer,
+WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_timer_disable,
                envoy_dynamic_module_type_lb_config_envoy_ptr)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized, false,
