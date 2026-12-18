@@ -40,11 +40,11 @@ message DefaultSocketInterface {
 //   ``io_uring`` support is experimental and its performance characteristics depend heavily on
 //   the kernel version.
 //
-// [#next-free-field: 11]
+// [#next-free-field: 10]
 message IoUringOptions {
   // The number of entries in the ``io_uring`` submission queue (SQ). Each in-flight I/O
-  // operation requires one SQE. The completion queue (CQ) is sized at least twice this
-  // value and can grow to accommodate an explicit ``provided_buffer_count``.
+  // operation requires one SQE. The completion queue (CQ) is sized at twice the larger of this
+  // value and ``provided_buffer_count`` to provide overflow headroom.
   // If not specified, defaults to 1000.
   google.protobuf.UInt32Value io_uring_size = 1;
 
@@ -97,7 +97,8 @@ message IoUringOptions {
 
   // Number of kernel-provided receive buffers per ring. Requires
   // ``enable_multishot_receive`` and must be a power of two between 128 and 4096.
-  // If this exceeds the default CQ capacity, Envoy increases that capacity.
+  // When this exceeds ``io_uring_size``, the CQ is sized at twice this value, so a full pool
+  // still leaves room for other completions.
   // If omitted, uses ``io_uring_size`` rounded up to a power of two and capped at 4096.
   google.protobuf.UInt32Value provided_buffer_count = 8
       [(validate.rules).uint32 = {lte: 4096 gte: 128}];
@@ -106,5 +107,5 @@ message IoUringOptions {
   // connection read callback. A batch stops at any intervening completion or the end of
   // the current CQ snapshot, without waiting for additional traffic.
   // Requires ``enable_multishot_receive``. If omitted, defaults to false.
-  bool enable_receive_batching = 10;
+  bool enable_receive_batching = 9;
 }

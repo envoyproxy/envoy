@@ -216,6 +216,19 @@ TEST_F(IoUringReceiveBatchTest, ErrorsEofAndOtherOperationsAreCompletionOrderBar
   EXPECT_EQ(std::vector<bool>({false, false, false}), process(cqes));
 }
 
+TEST_F(IoUringReceiveBatchTest, SameRequestErrorAfterDataEndsBatch) {
+  int data_a = 0;
+  TestRequest request_a(data_a);
+  // EOF or an error on the same receive must flush the data before it, so the handler sees those
+  // bytes before the terminal completion re-arms the receive.
+  for (int32_t result : {0, -ECONNRESET, -ENOBUFS}) {
+    SCOPED_TRACE(result);
+    std::vector<io_uring_cqe> cqes = {readBatchCqe(&request_a, 5),
+                                      readBatchCqe(&request_a, result, 0)};
+    EXPECT_EQ(std::vector<bool>({false, false}), process(cqes));
+  }
+}
+
 TEST_F(IoUringReceiveBatchTest, BatchBoundaryFlushesAndMetadataDoesNotCarryIntoNextBatch) {
   int data_a = 0;
   int data_b = 0;
@@ -258,7 +271,8 @@ TEST_F(IoUringImplTest, LargerProvidedBufferCountGrowsOnlyCompletionQueue) {
   if (!ring.isMultishotEnabled()) {
     GTEST_SKIP() << "Kernel lacks provided buffer ring support";
   }
-  EXPECT_EQ((std::array<unsigned, 2>{8, 128}), IoUringImplTestPeer::queueEntries(ring));
+  // The CQ keeps twice the pool, so a full pool still leaves room for other completions.
+  EXPECT_EQ((std::array<unsigned, 2>{8, 256}), IoUringImplTestPeer::queueEntries(ring));
 }
 
 TEST_F(IoUringImplTest, PendingOverflowStaysReadyAfterVisibleCompletionQueueDrains) {

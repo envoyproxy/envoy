@@ -121,9 +121,9 @@ IoUringImpl::IoUringImpl(uint32_t io_uring_size, bool use_submission_queue_polli
     : enable_receive_batching_(enable_receive_batching) {
   struct io_uring_params p{};
 
-  // Keep the usual CQ headroom, and fit at least one completion per provided buffer.
+  // Keep the usual CQ headroom, measured from the provided buffer pool when that is larger.
   p.flags |= IORING_SETUP_CQSIZE;
-  p.cq_entries = std::max(io_uring_size * 2, provided_buffer_count);
+  p.cq_entries = std::max(io_uring_size, provided_buffer_count) * 2;
 
   if (use_submission_queue_polling) {
     p.flags |= IORING_SETUP_SQPOLL;

@@ -308,6 +308,8 @@ TEST_P(IoUringReceiveTuningIntegrationTest, ReceivesPayloadAcrossMultipleWrites)
   EXPECT_GE(read_callbacks_, 2);
   if (!GetParam()) {
     EXPECT_GE(read_callbacks_, (first.size() + second.size()) / ReceiveBufferSize);
+  } else {
+    EXPECT_LT(read_callbacks_, (first.size() + second.size()) / ReceiveBufferSize);
   }
   EXPECT_EQ(0, eof_events_);
   EXPECT_EQ(0, close_events_);
