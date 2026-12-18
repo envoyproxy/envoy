@@ -1636,6 +1636,26 @@ bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
   return filter->connection().aboveHighWatermark();
 }
 
+bool envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint64_t* length) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  if (filter->readCallbacks() == nullptr) {
+    return false;
+  }
+  const std::optional<uint64_t> buffered = filter->connection().writeBufferLength();
+  if (!buffered.has_value()) {
+    return false;
+  }
+  *length = *buffered;
+  return true;
+}
+
+bool envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  return filter->enableWriteBufferDrainedEvents();
+}
+
 // -----------------------------------------------------------------------------
 // Network filter scheduler callbacks.
 // -----------------------------------------------------------------------------

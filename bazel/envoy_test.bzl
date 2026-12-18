@@ -80,7 +80,7 @@ def _envoy_cc_test_infrastructure_library(
         include_prefix = include_prefix,
         alwayslink = alwayslink,
         linkstatic = envoy_linkstatic(),
-        **kargs
+        **kargs,
     )
 
 def _envoy_test_default_exported_symbols():
@@ -152,7 +152,7 @@ def envoy_cc_fuzz_test(
             _TEST_VERSION_LINKSTAMP,
         ],
         tags = tags + ["skip_on_windows"],
-        **kwargs
+        **kwargs,
     )
 
     cc_test(
@@ -266,7 +266,7 @@ def envoy_cc_dyn_module_test(
     envoy_cc_test(
         name,
         linkopts = _envoy_test_default_exported_symbols(),
-        **kargs
+        **kargs,
     )
 
 # Envoy C++ test related libraries (that want gtest, gmock) should be specified
@@ -302,7 +302,7 @@ def envoy_cc_test_library(
         alwayslink = alwayslink,
         disable_pch = disable_pch,
         exec_properties = exec_properties,
-        **kargs
+        **kargs,
     )
 
 # Envoy test binaries should be specified with this function.
@@ -324,7 +324,7 @@ def envoy_cc_test_binary(
         ],
         stamp = stamp,
         linkstatic = linkstatic,
-        **kargs
+        **kargs,
     )
 
 # Envoy benchmark binaries should be specified with this function. bazel run
@@ -344,7 +344,7 @@ def envoy_cc_benchmark_binary(
         # `@tclap` intentionally resolves in the caller's repo mapping so downstream
         # bzlmod consumers must declare it in their MODULE.bazel.
         deps = deps + [_BENCHMARK_MAIN_LIB, "@tclap"] + deprecate_repository("envoy_cc_benchmark_binary", repository),
-        **kargs
+        **kargs,
     )
 
 # Envoy benchmark binaries loading dynamic modules should be specified with this function. bazel run
@@ -360,7 +360,7 @@ def envoy_cc_benchmark_dyn_module_binary(
         srcs = srcs + [_BENCHMARK_MAIN_SRC],
         deps = deps + [_BENCHMARK_MAIN_LIB, "@tclap"] + deprecate_repository("envoy_cc_benchmark_dyn_module_binary", repository),
         linkopts = _envoy_test_default_exported_symbols(),
-        **kargs
+        **kargs,
     )
 
 # Tests to validate that Envoy benchmarks run successfully should be specified
@@ -384,7 +384,7 @@ def envoy_benchmark_test(
         exec_properties = exec_properties,
         args = ["$(rlocationpath %s)" % native.package_relative_label(benchmark_binary)],
         tags = tags + ["no_san", "nocoverage"],
-        **kargs
+        **kargs,
     )
 
 # Envoy Python test binaries should be specified with this function.
@@ -396,7 +396,7 @@ def envoy_py_test_binary(
     py_binary(
         name = name,
         deps = deps + [envoy_external_dep_path(dep) for dep in external_deps],
-        **kargs
+        **kargs,
     )
 
 # Envoy py_tests should be specified with this function.
@@ -408,7 +408,7 @@ def envoy_py_test(
     py_test(
         name = name,
         deps = deps + [envoy_external_dep_path(dep) for dep in external_deps],
-        **kargs
+        **kargs,
     )
 
 # Envoy C++ mock targets should be specified with this function.
@@ -441,7 +441,7 @@ def envoy_sh_test(
             data = srcs + data + cc_binary,
             tags = tags,
             deps = ["//test/test_common:environment_lib"] + cc_binary,
-            **kargs
+            **kargs,
         )
 
     else:
@@ -451,5 +451,5 @@ def envoy_sh_test(
             data = srcs + data + cc_binary,
             args = srcs,
             tags = tags + ["nocoverage"],
-            **kargs
+            **kargs,
         )

@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package envoy.extensions.rate_limit_descriptors.ai_routes.v3;
+
+import "xds/annotations/v3/status.proto";
+
+import "udpa/annotations/status.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.rate_limit_descriptors.ai_routes.v3";
+option java_outer_classname = "AiRoutesProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/rate_limit_descriptors/ai_routes/v3;ai_routesv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+option (xds.annotations.v3.file_status).work_in_progress = true;
+
+// [#protodoc-title: AI routes rate limit descriptor]
+// [#extension: envoy.rate_limit_descriptors.ai_routes]
+
+// This descriptor producer reads the candidate AI routes stored in the ``envoy.ai.routes``
+// filter state object by the :ref:`Model Router AI filter
+// <envoy_v3_api_msg_extensions.http.ai_filters.model_router.v3.ModelRouter>`.
+//
+// It emits one descriptor tuple per candidate target with a non-empty target name:
+//
+// .. code-block:: cpp
+//
+//   ("<target_key>", "<Model.name>")
+//
+// Use this producer only on the request path with a filter configured in a non-consuming mode
+// (such as ``PEEK`` or ``CHECK``) and :ref:`AiRoutesConsumer
+// <envoy_v3_api_msg_extensions.rate_limit_response_consumers.ai_routes.v3.AiRoutesConsumer>`.
+// A consuming filter deducts tokens from every candidate target rather than only the chosen one.
+// Do not use this producer in ``apply_on_stream_done`` rules because it charges every candidate
+// target.
+//
+// To charge only the selected target on stream completion, use
+// :ref:`envoy.rate_limit_descriptors.expr
+// <envoy_v3_api_msg_extensions.rate_limit_descriptors.expr.v3.Descriptor>` to read
+// ``target_name`` from :ref:`SelectedRoute <envoy_v3_api_msg_data.ai.v3.SelectedRoute>` metadata:
+//
+// .. code-block:: yaml
+//
+//   extension:
+//     name: envoy.rate_limit_descriptors.expr
+//     typed_config:
+//       "@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor
+//       descriptor_key: ai_target
+//       text: "metadata.typed_filter_metadata['envoy.ai.selected_route'].target_name"
+//
+// Envoy caps each rate limit policy at 64 expanded descriptors.
+// If the candidate list expands past 64 descriptors, Envoy aborts the policy and emits no
+// descriptors.
+// If the ``envoy.ai.routes`` filter state is absent or has no named targets, this producer
+// returns false and skips the policy.
+message AiRoutesDescriptor {
+  // This field sets the descriptor key emitted for each candidate target. The key defaults to
+  // ``ai_target`` when unset.
+  string target_key = 1;
+}

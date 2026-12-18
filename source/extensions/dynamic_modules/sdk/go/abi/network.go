@@ -891,6 +891,24 @@ func (h *dymNetworkFilterHandle) AboveHighWatermark() bool {
 	))
 }
 
+func (h *dymNetworkFilterHandle) GetConnectionWriteBufferLength() (uint64, bool) {
+	var length C.uint64_t
+	ok := bool(C.envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+		h.hostPluginPtr,
+		&length,
+	))
+	if !ok {
+		return 0, false
+	}
+	return uint64(length), true
+}
+
+func (h *dymNetworkFilterHandle) EnableWriteBufferDrainedEvents() bool {
+	return bool(C.envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+		h.hostPluginPtr,
+	))
+}
+
 func (h *dymNetworkFilterHandle) GetScheduler() shared.Scheduler {
 	if h.scheduler == nil {
 		schedulerPtr := C.envoy_dynamic_module_callback_network_filter_scheduler_new(h.hostPluginPtr)
@@ -1300,4 +1318,18 @@ func envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
 		return
 	}
 	filterWrapper.plugin.OnBelowWriteBufferLowWatermark()
+}
+
+//export envoy_dynamic_module_on_network_filter_write_buffer_drained
+func envoy_dynamic_module_on_network_filter_write_buffer_drained(
+	filterEnvoyPtr C.envoy_dynamic_module_type_network_filter_envoy_ptr,
+	filterPtr C.envoy_dynamic_module_type_network_filter_module_ptr,
+) {
+	defer recovery.ExportVoid("envoy_dynamic_module_on_network_filter_write_buffer_drained")
+	_ = filterEnvoyPtr
+	filterWrapper := networkPluginManager.unwrap(unsafe.Pointer(filterPtr))
+	if filterWrapper == nil || filterWrapper.plugin == nil || filterWrapper.filterDestroyed {
+		return
+	}
+	filterWrapper.plugin.OnWriteBufferDrained()
 }

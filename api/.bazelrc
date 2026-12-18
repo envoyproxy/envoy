@@ -1,6 +1,6 @@
 
 common --registry=https://bcr.bazel.build/
-common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/33217d72afb3f8993ff3207945060c7b42abafea
+common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/cffce830d1d9828e75e6b096c748149343e73559
 
 # Build settings
 build --incompatible_strict_action_env

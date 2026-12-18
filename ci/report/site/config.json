@@ -1,0 +1,5 @@
+{
+  "title": "Envoy CI",
+  "logo": "logo.svg",
+  "plugins": ["junit", "engflow", "oncall"]
+}

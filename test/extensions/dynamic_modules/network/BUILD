@@ -125,6 +125,43 @@ envoy_extension_cc_test(
     ],
 )
 
+envoy_extension_cc_test(
+    name = "write_buffer_drained_test",
+    srcs = ["write_buffer_drained_test.cc"],
+    data = [
+        "//test/extensions/dynamic_modules/test_data/c:network_no_op",
+    ],
+    extension_names = ["envoy.filters.network.dynamic_modules"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+        "asan": {
+            "build": "linux_x64_small",
+            "test": "linux_x64_small",
+        },
+    },
+    deps = [
+        "//source/common/buffer:buffer_lib",
+        "//source/common/buffer:watermark_buffer_lib",
+        "//source/common/network:connection_lib",
+        "//source/common/network:listen_socket_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//source/common/stream_info:stream_info_lib",
+        "//source/extensions/filters/network/dynamic_modules:config",
+        "//source/extensions/filters/network/dynamic_modules:filter_lib",
+        "//test/extensions/dynamic_modules:util",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/network:network_mocks",
+        "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/test_common:network_utility_lib",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:status_utility_lib",
+    ],
+)
+
 envoy_extension_cc_dyn_module_test(
     name = "integration_test",
     srcs = ["integration_test.cc"],
