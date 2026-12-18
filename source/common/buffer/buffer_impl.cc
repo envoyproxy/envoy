@@ -17,6 +17,16 @@ namespace {
 // TODO(yanavlasov): This may not be optimal for all hardware configurations or traffic patterns and
 // may need to be configurable in the future.
 constexpr uint64_t CopyThreshold = 512;
+
+// A read-sized slice whose data occupies less than 1/SparseSliceDenominator of its capacity
+// is copied into the destination buffer instead of being moved as-is when buffers are
+// merged. Without this, a body buffered from many small reads retains one mostly-empty
+// slice per read (for example 512 bytes of data in a 16KiB slice), so the memory held is
+// bounded by the number of reads rather than by the size of the body. The capacity floor
+// keeps this to slices allocated for socket reads; smaller slices retain at most a few KiB
+// of slack and keep their existing move semantics, including memory account attribution.
+// See https://github.com/envoyproxy/envoy/issues/50268.
+constexpr uint64_t SparseSliceDenominator = 4;
 } // namespace
 
 thread_local absl::InlinedVector<Slice::StoragePtr,
@@ -322,14 +332,22 @@ void* OwnedImpl::linearize(uint32_t size) {
 
 void OwnedImpl::coalesceOrAddSlice(Slice&& other_slice) {
   const uint64_t slice_size = other_slice.dataSize();
-  // The `other_slice` content can be coalesced into the existing slice IFF:
+  // The `other_slice` content is copied into this buffer instead of taking ownership of the
+  // slice IFF:
   // 1. The `other_slice` can be coalesced. Immutable slices can not be safely coalesced because
   // their destructors can be arbitrary global side effects.
-  // 2. There are existing slices;
-  // 3. The `other_slice` content length is under the CopyThreshold;
-  // 4. There is enough unused space in the existing slice to accommodate the `other_slice` content.
-  if (other_slice.canCoalesce() && !slices_.empty() && slice_size < CopyThreshold &&
-      slices_.back().reservableSize() >= slice_size) {
+  // 2. Either the content length is under the CopyThreshold and there is enough unused space
+  // in the existing last slice to accommodate it, or the slice is sparse (read-sized, with
+  // data occupying less than 1/SparseSliceDenominator of its capacity), in which case
+  // retaining the slice would hold far more memory than the data it contains. Copying a
+  // sparse slice packs the data into this buffer's existing slices, allocating a
+  // right-sized slice only when needed.
+  const bool sparse_slice = slice_size > 0 &&
+                            other_slice.capacity() >= Slice::default_slice_size_ &&
+                            slice_size * SparseSliceDenominator < other_slice.capacity();
+  if (other_slice.canCoalesce() &&
+      (sparse_slice || (!slices_.empty() && slice_size < CopyThreshold &&
+                        slices_.back().reservableSize() >= slice_size))) {
     // Copy content of the `other_slice`. The `move` methods which call this method effectively
     // drain the source buffer.
     addImpl(other_slice.data(), slice_size);
