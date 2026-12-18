@@ -2472,10 +2472,39 @@ TEST_P(MultiplexedIntegrationTest, InconsistentContentLength) {
     EXPECT_EQ(Http::StreamResetReason::ProtocolError, response->resetReason());
     EXPECT_THAT(waitForAccessLog(access_log_name_), "http2.violation.of.messaging.rule");
   } else {
-    EXPECT_EQ(Http::StreamResetReason::ConnectionTermination, response->resetReason());
+    // nghttp2 treats this as a connection error and sends GOAWAY(PROTOCOL_ERROR) before closing the
+    // connection, which the client may process before the connection is closed.
+    EXPECT_THAT(response->resetReason(),
+                testing::AnyOf(Http::StreamResetReason::ConnectionTermination,
+                               Http::StreamResetReason::ProtocolError));
     // http2.violation.of.messaging.rule
     EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("violation"));
   }
+}
+
+TEST_P(MultiplexedIntegrationTest, InconsistentContentLengthNoGoAwayWithGuardDisabled) {
+  if (downstreamProtocol() != Http::CodecType::HTTP2 ||
+      GetParam().http2_implementation != Http2Impl::Nghttp2) {
+    return;
+  }
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_goaway_on_invalid_http_message", "false");
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder =
+      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                 {":path", "/test/long/url"},
+                                                                 {":scheme", "http"},
+                                                                 {":authority", "host"},
+                                                                 {"content-length", "1025"}});
+  auto response = std::move(encoder_decoder.second);
+  request_encoder_ = &encoder_decoder.first;
+  codec_client_->sendData(*request_encoder_, 1024, false);
+  codec_client_->sendTrailers(*request_encoder_,
+                              Http::TestRequestTrailerMapImpl{{"trailer", "value"}});
+
+  ASSERT_TRUE(response->waitForReset());
+  EXPECT_EQ(Http::StreamResetReason::ConnectionTermination, response->resetReason());
 }
 
 // HTTP/2 and HTTP/3 don't support 101 SwitchProtocol response code, the client should

@@ -777,6 +777,10 @@ protected:
   const bool trailers_after_exhausted_window_ = false;
   // Latched value of the `http2_reject_pseudo_header_after_regular_header` runtime feature.
   const bool reject_pseudo_header_after_regular_header_ = false;
+  // Latched value of the `http2_goaway_on_invalid_http_message` runtime feature.
+  const bool goaway_on_invalid_http_message_ = false;
+  // Error code of the GOAWAY to send if dispatch() fails because of a connection error.
+  std::optional<http2::adapter::Http2ErrorCode> goaway_error_code_on_dispatch_error_;
 
   // Status for any errors encountered by the nghttp2 callbacks.
   // nghttp2 library uses single return code to indicate callback failure and
@@ -842,6 +846,9 @@ private:
   void addOutboundFrameFragment(Buffer::OwnedImpl& output, const uint8_t* data, size_t length);
   Status trackInboundFrames(int32_t stream_id, size_t length, uint8_t type, uint8_t flags,
                             uint32_t padding_length);
+  // Sends a GOAWAY with `goaway_error_code_on_dispatch_error_`, if set, before dispatch() returns
+  // a connection error, so the peer learns why the connection is closed (RFC 9113 section 5.4.1).
+  void sendGoAwayOnDispatchError();
   void onKeepaliveResponse();
   void onKeepaliveResponseTimeout();
   bool slowContainsStreamId(int32_t stream_id) const;

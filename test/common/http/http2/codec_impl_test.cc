@@ -598,6 +598,7 @@ TEST_P(Http2CodecImplTest, DisallowObsTextBehaviorDisallow) {
   // We don't expect onResetStream because the error might be detected before the stream is fully
   // established on the server.
   EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  EXPECT_CALL(client_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
   EXPECT_THAT(server_wrapper_->status_, Not(IsOk()));
   // Drain the buffer as we expect a connection error and some data might be left.
@@ -811,6 +812,7 @@ TEST_P(Http2CodecImplTest, TrailerStatus) {
 
   // nghttp2 doesn't allow :status in trailers
   response_encoder_->encode1xxHeaders(continue_headers);
+  EXPECT_CALL(server_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
   EXPECT_THAT(client_wrapper_->status_, Not(IsOk()));
   EXPECT_TRUE(isCodecProtocolError(client_wrapper_->status_));
@@ -876,6 +878,7 @@ TEST_P(Http2CodecImplTest, Invalid101SwitchingProtocols) {
   TestResponseHeaderMapImpl upgrade_headers{{":status", "101"}};
   EXPECT_CALL(response_decoder_, decodeHeaders_(_, _)).Times(0);
   response_encoder_->encodeHeaders(upgrade_headers, false);
+  EXPECT_CALL(server_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
   EXPECT_THAT(client_wrapper_->status_, Not(IsOk()));
   EXPECT_TRUE(isCodecProtocolError(client_wrapper_->status_));
@@ -894,6 +897,7 @@ TEST_P(Http2CodecImplTest, InvalidContinueWithFin) {
 
   TestResponseHeaderMapImpl continue_headers{{":status", "100"}};
   response_encoder_->encodeHeaders(continue_headers, true);
+  EXPECT_CALL(server_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
   EXPECT_THAT(client_wrapper_->status_, Not(IsOk()));
   EXPECT_TRUE(isCodecProtocolError(client_wrapper_->status_));
@@ -964,6 +968,7 @@ TEST_P(Http2CodecImplTest, InvalidRepeatContinue) {
   driveToCompletion();
 
   response_encoder_->encodeHeaders(continue_headers, true);
+  EXPECT_CALL(server_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
   EXPECT_THAT(client_wrapper_->status_, Not(IsOk()));
   EXPECT_TRUE(isCodecProtocolError(client_wrapper_->status_));
@@ -1020,6 +1025,7 @@ TEST_P(Http2CodecImplTest, Invalid204WithContentLength) {
     response_headers.addCopy(std::to_string(i), std::to_string(i));
   }
 
+  EXPECT_CALL(server_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   response_encoder_->encodeHeaders(response_headers, false);
   if (http2_implementation_ == Http2Impl::Oghttp2) {
     driveToCompletion();
@@ -5451,6 +5457,7 @@ TEST_P(Http2CodecImplTest, BadResponseHeader) {
 #endif
   response_encoder_->encodeHeaders(response_headers, true);
 
+  EXPECT_CALL(server_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
 
 #ifdef ENVOY_ENABLE_UHV
@@ -5486,6 +5493,13 @@ TEST_P(Http2CodecImplTest, PseudoHeaderAfterRegularHeaderInRequest) {
   EXPECT_THAT(status, Not(IsOk()));
   EXPECT_TRUE(isCodecProtocolError(status));
   EXPECT_EQ(1, server_stats_store_.counter("http2.rx_messaging_error").value());
+  // The server writes GOAWAY(PROTOCOL_ERROR) with last stream ID 1 before the connection is closed.
+  EXPECT_EQ(1, server_stats_store_.counter("http2.goaway_sent").value());
+  const std::string goaway = client_wrapper_->buffer_.toString();
+  EXPECT_EQ(
+      absl::string_view("\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01", 17),
+      goaway);
+  client_wrapper_->buffer_.drain(client_wrapper_->buffer_.length());
 }
 
 // With stream_error_on_invalid_http_message, only the malformed request's stream is reset.
@@ -5528,6 +5542,7 @@ TEST_P(Http2CodecImplTest, PseudoHeaderAfterRegularHeaderInResponse) {
 
   EXPECT_CALL(response_decoder_, decodeHeaders_(_, _)).Times(0);
   client_wrapper_->buffer_.add(response.data(), response.size());
+  EXPECT_CALL(server_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
   EXPECT_THAT(client_wrapper_->status_, Not(IsOk()));
   EXPECT_TRUE(isCodecProtocolError(client_wrapper_->status_));
