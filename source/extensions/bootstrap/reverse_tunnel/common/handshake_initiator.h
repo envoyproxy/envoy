@@ -189,8 +189,9 @@ public:
 
   /**
    * Sends the handshake request on the connection. Called once, from the worker that owns the
-   * connection. Terminal outcomes (including synchronous failures or immediate completion) are
-   * reported via ``callbacks_.onHandshakeDone()``.
+   * connection. Synchronous failures are reported via ``callbacks_.onHandshakeDone()``; reporting
+   * success inside ``start()`` is unsupported because the socket is still connecting (TCP/TLS may
+   * not have completed yet).
    * @param initiation_time_ms epoch millis advertised as the tunnel's initiation time; absent
    *        means the current time.
    */

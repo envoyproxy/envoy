@@ -1680,7 +1680,7 @@ TEST_P(ReverseTunnelDrainIntegrationTest,
       first_successor->waitForData(FakeRawConnection::waitForInexactMatch("handoff response")));
   test_server_->waitForCounter("http.successor_hcm.downstream_rq_total", Eq(1));
 
-  // HCM still closes the unused old tunnel in its original late drain window (7.499s).
+  // HCM still closes the unused old tunnel in its late drain window (6s-8s).
   timeSystem().advanceTimeWait(std::chrono::seconds(7));
   ASSERT_TRUE(idle_tunnel->waitForDisconnect());
   test_server_->waitForCounter("http.reverse_connection_hcm.downstream_cx_drain_close", Ge(1));
@@ -1738,7 +1738,7 @@ TEST_P(ReverseTunnelDrainIntegrationTest, HotRestartParentDrainPreservesIdleTunn
       request_tunnel->waitForData(FakeRawConnection::waitForInexactMatch("handoff response")));
   test_server_->waitForCounter("http.reverse_connection_hcm.downstream_rq_total", Eq(1));
 
-  // HCM still closes the unused old tunnel in its original late drain window (7.499s).
+  // HCM still closes the unused old tunnel in its late drain window (6s-8s).
   timeSystem().advanceTimeWait(std::chrono::seconds(7));
   ASSERT_TRUE(idle_tunnel->waitForDisconnect());
   test_server_->waitForCounter("http.reverse_connection_hcm.downstream_cx_drain_close", Ge(1));

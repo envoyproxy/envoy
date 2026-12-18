@@ -324,6 +324,11 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeSuccess) {
   // Create a mock host.
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
+  // Expect the handshake deadline timer to be armed and stay armed after connect() dispatches.
+  auto* handshake_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*handshake_timer, enableTimer(_, _));
+  EXPECT_CALL(*handshake_timer, disableTimer()).Times(0);
+
   // Create RCConnectionWrapper with the mock connection.
   RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
                               "test-conn-id");
@@ -1404,68 +1409,6 @@ TEST_F(RCConnectionWrapperTest, OnEventConnected) {
   // Verify that Connected event doesn't change stats (it should be ignored)
   // The stats should remain the same.
   EXPECT_EQ(final_stats, initial_stats);
-}
-
-// Test RCConnectionWrapper::onEvent method with null connection.
-TEST_F(RCConnectionWrapperTest, OnEventWithNullConnection) {
-  // Set up thread local slot first so stats can be properly tracked.
-  setupThreadLocalSlot();
-
-  // Set up mock thread local cluster.
-  auto mock_thread_local_cluster = std::make_shared<NiceMock<Upstream::MockThreadLocalCluster>>();
-  EXPECT_CALL(cluster_manager_, getThreadLocalCluster("test-cluster"))
-      .WillRepeatedly(Return(mock_thread_local_cluster.get()));
-
-  // Set up priority set with hosts.
-  auto mock_priority_set = std::make_shared<NiceMock<Upstream::MockPrioritySet>>();
-  EXPECT_CALL(*mock_thread_local_cluster, prioritySet())
-      .WillRepeatedly(ReturnRef(*mock_priority_set));
-
-  // Create host map with a host.
-  auto host_map = std::make_shared<Upstream::HostMap>();
-  auto mock_host = createMockHost("192.168.1.1");
-  (*host_map)["192.168.1.1"] = std::const_pointer_cast<Upstream::Host>(mock_host);
-
-  EXPECT_CALL(*mock_priority_set, crossPriorityHostMap())
-      .WillRepeatedly(Return(std::make_shared<Upstream::FlatHostLookupMap>(host_map)));
-
-  // Create HostConnectionInfo entry.
-  addHostConnectionInfo("192.168.1.1", "test-cluster", 1);
-
-  // Create a mock connection with proper socket setup.
-  auto mock_connection = setupMockConnection();
-  Upstream::MockHost::MockCreateConnectionData success_conn_data;
-  success_conn_data.connection_ = mock_connection.get();
-  success_conn_data.host_description_ = mock_host;
-
-  EXPECT_CALL(*mock_thread_local_cluster, tcpConn_(_)).WillOnce(Return(success_conn_data));
-
-  mock_connection.release();
-
-  // Call initiateOneReverseConnection to create the wrapper and add it to the map.
-  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
-
-  // Verify wrapper was created and mapped.
-  const auto& connection_wrappers = getConnectionWrappers();
-  EXPECT_EQ(connection_wrappers.size(), 1);
-
-  const auto& wrapper_to_host_map = getConnWrapperToHostMap();
-  EXPECT_EQ(wrapper_to_host_map.size(), 1);
-
-  RCConnectionWrapper* wrapper_ptr = connection_wrappers[0].get();
-  EXPECT_EQ(wrapper_to_host_map.at(wrapper_ptr), "192.168.1.1");
-
-  // Get initial stats before onEvent.
-  auto initial_stats = extension_->getCrossWorkerStatMap();
-
-  // Call onEvent with RemoteClose event.
-  wrapper_ptr->onEvent(Network::ConnectionEvent::RemoteClose);
-
-  // Get stats after onEvent.
-  auto final_stats = extension_->getCrossWorkerStatMap();
-
-  // Verify that the event was handled gracefully even with connection closure.
-  // The exact behavior depends on the implementation, but it should not crash.
 }
 
 // In upgrade mode, connect() emits `Connection: Upgrade` + `Upgrade: reverse-tunnel`

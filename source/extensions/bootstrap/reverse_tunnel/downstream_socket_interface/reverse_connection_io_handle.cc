@@ -1112,15 +1112,15 @@ void ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& 
                                                        std::move(connection_key));
   RCConnectionWrapper* wrapper_ptr = wrapper.get();
 
-  // Publish wrapper ownership before dialing. A handshake that completes synchronously calls
+  // Publish wrapper ownership before dialing. A handshake that fails synchronously calls
   // onConnectionDone() from within connect(), which looks the wrapper up here, so it must already
   // be registered or it would leak.
   conn_wrapper_to_host_map_[wrapper_ptr] = host_address;
   connection_wrappers_.push_back(std::move(wrapper));
 
-  // Send the reverse connection handshake over the TCP connection. Terminal outcomes (including
-  // synchronous failures or immediate completion) are reported back via onConnectionDone(); do not
-  // dereference wrapper_ptr after this call.
+  // Send the reverse connection handshake over the TCP connection. Synchronous failures are
+  // reported back via onConnectionDone(); reporting success synchronously is unsupported because
+  // TCP/TLS may not have completed yet. Do not dereference wrapper_ptr after this call.
   wrapper_ptr->connect(config_.src_tenant_id, config_.src_cluster_id, config_.src_node_id,
                        episode_initiation_time_ms);
 }

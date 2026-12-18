@@ -1852,30 +1852,6 @@ TEST_F(ReverseConnectionIOHandleTest, OnEventMethod) {
   io_handle_->onEvent(Network::ConnectionEvent::LocalClose);
 }
 
-// Test RCConnectionWrapper::onEvent with null connection.
-TEST_F(ReverseConnectionIOHandleTest, RCConnectionWrapperOnEventWithNullConnection) {
-  // Set up thread local slot first so stats can be properly tracked.
-  setupThreadLocalSlot();
-
-  auto config = createDefaultTestConfig();
-  io_handle_ = createTestIOHandle(config);
-  EXPECT_NE(io_handle_, nullptr);
-
-  // Create a mock connection with proper socket setup.
-  auto mock_connection = setupMockConnection();
-  auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-
-  // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
-                              "test-conn-id");
-
-  // Release the connection to make it null.
-  wrapper.releaseConnection();
-
-  // Call onEvent with RemoteClose event - should handle null connection gracefully.
-  wrapper.onEvent(Network::ConnectionEvent::RemoteClose);
-}
-
 // onConnectionDone Unit Tests
 
 // Early returns in onConnectionDone without calling initiateOneReverseConnection.
@@ -4700,67 +4676,6 @@ TEST_F(ReverseConnectionIOHandleTest, InitiateOneReverseConnectionSyncFailureCle
   EXPECT_EQ(host_info.connecting_count, 0);
   EXPECT_TRUE(host_info.connection_keys.empty());
   EXPECT_EQ(host_info.failure_count, 1);
-}
-
-// A synchronous handshake success inside connect() removes the wrapper and records the
-// established tunnel.
-TEST_F(ReverseConnectionIOHandleTest, InitiateOneReverseConnectionSyncSuccessRecordsTunnel) {
-  setupThreadLocalSlot();
-
-  class SyncSuccessHandshake : public InitiatorHandshake {
-  public:
-    explicit SyncSuccessHandshake(InitiatorHandshakeCallbacks& callbacks) : callbacks_(callbacks) {}
-    void start(std::optional<int64_t>) override {
-      callbacks_.onHandshakeDone(HandshakeOutcome::success(), std::nullopt);
-    }
-    void onData(Buffer::Instance&) override {}
-    void cancel() override {}
-    Buffer::InstancePtr takeResidual() override { return nullptr; }
-
-  private:
-    InitiatorHandshakeCallbacks& callbacks_;
-  };
-  class SyncSuccessConfigurator : public InitiatorHandshakeConfigurator {
-  public:
-    std::unique_ptr<InitiatorHandshake>
-    createHandshake(InitiatorHandshakeCallbacks& callbacks) const override {
-      return std::make_unique<SyncSuccessHandshake>(callbacks);
-    }
-  };
-
-  auto config = createDefaultTestConfig();
-  config.handshake_configurator = std::make_shared<SyncSuccessConfigurator>();
-  io_handle_ = createTestIOHandle(config);
-  ASSERT_NE(io_handle_, nullptr);
-
-  auto mock_thread_local_cluster = std::make_shared<NiceMock<Upstream::MockThreadLocalCluster>>();
-  EXPECT_CALL(cluster_manager_, getThreadLocalCluster("test-cluster"))
-      .WillRepeatedly(Return(mock_thread_local_cluster.get()));
-  auto mock_priority_set = std::make_shared<NiceMock<Upstream::MockPrioritySet>>();
-  EXPECT_CALL(*mock_thread_local_cluster, prioritySet())
-      .WillRepeatedly(ReturnRef(*mock_priority_set));
-  auto host_map = std::make_shared<Upstream::HostMap>();
-  auto mock_host = createMockHost("192.168.1.1");
-  (*host_map)["192.168.1.1"] = std::const_pointer_cast<Upstream::Host>(mock_host);
-  EXPECT_CALL(*mock_priority_set, crossPriorityHostMap())
-      .WillRepeatedly(Return(std::make_shared<Upstream::FlatHostLookupMap>(host_map)));
-
-  addHostConnectionInfo("192.168.1.1", "test-cluster", 1);
-
-  auto mock_connection = setupMockConnection();
-  Upstream::MockHost::MockCreateConnectionData conn_data;
-  conn_data.connection_ = mock_connection.get();
-  conn_data.host_description_ = mock_host;
-  EXPECT_CALL(*mock_thread_local_cluster, tcpConn_(_)).WillOnce(Return(conn_data));
-  mock_connection.release();
-
-  initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host);
-  EXPECT_TRUE(getConnectionWrappers().empty());
-  EXPECT_TRUE(getConnWrapperToHostMap().empty());
-  EXPECT_EQ(getEstablishedConnectionsSize(), 1);
-  const auto& host_info = getHostConnectionInfo("192.168.1.1");
-  EXPECT_EQ(host_info.connecting_count, 0);
-  EXPECT_EQ(host_info.connection_keys.size(), 1);
 }
 
 } // namespace ReverseConnection

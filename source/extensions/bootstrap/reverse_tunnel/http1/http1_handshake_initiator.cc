@@ -38,7 +38,7 @@ void Http1HandshakeInitiator::start(std::optional<int64_t> initiation_time_ms) {
   }
 
   ENVOY_LOG(error, "RCConnectionWrapper: encodeHeaders failed: {}", encode_status.message());
-  cancel();
+  terminal_reported_ = true;
   callbacks_.onHandshakeDone(HandshakeOutcome::failure(HandshakeFailureReason::encodeError()),
                              std::nullopt);
 }

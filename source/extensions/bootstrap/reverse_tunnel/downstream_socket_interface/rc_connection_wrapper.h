@@ -141,7 +141,8 @@ private:
   void disarmHandshakeTimer();
 
   // Single terminal exit back to parent_.onConnectionDone(). Guarded by handshake_terminal_ so
-  // stats, timer/handshake teardown, and moving reverse_connection_id_ happen at most once.
+  // stats, timer disarm, and moving reverse_connection_id_ happen at most once; handshake teardown
+  // is deferred to shutdown() (or releaseConnection() on success).
   void finishAttempt(HandshakeOutcome outcome, bool closed,
                      std::optional<std::chrono::milliseconds> retry_after);
 
