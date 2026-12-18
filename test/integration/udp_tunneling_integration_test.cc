@@ -1647,7 +1647,10 @@ TEST_P(UdpTunnelingHttp3UpstreamIntegrationTest, BasicFlowOverHttp3Upstream) {
       upstream_request_->waitForData(*dispatcher_, expectedCapsules({datagram1, datagram2})));
 
   sendCapsuleDownstream("response1", false);
-  sendCapsuleDownstream("response2", true);
+  sendCapsuleDownstream("response2", false);
+  // Over HTTP/3 the upstream stream sends datagram capsules as QUIC datagrams, so an end_stream on
+  // the last data frame never reaches the wire as a FIN. Reset the stream to end the session.
+  upstream_request_->encodeResetStream();
   test_server_->waitForGauge("udp.foo.downstream_sess_active", Eq(0));
 }
 
