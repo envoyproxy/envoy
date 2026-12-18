@@ -701,10 +701,7 @@ Network::FilterStatus ConnectionManagerImpl::onData(Buffer::Instance& data, bool
   // A read that carries both data and EOF only reaches the codec as data. Once the codec has
   // consumed the bytes, propagate the EOF explicitly so HTTP/1 upgrade streams observe it as
   // end_stream.
-  if (end_stream && data.length() == 0 &&
-      Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.http1_connect_downstream_half_close") &&
-      codec_->protocol() < Protocol::Http2 &&
+  if (end_stream && data.length() == 0 && codec_->protocol() < Protocol::Http2 &&
       read_callbacks_->connection().state() == Network::Connection::State::Open) {
     codec_->dispatchEndStream();
     checkForDeferredClose(false);
@@ -1826,6 +1823,11 @@ void ConnectionManagerImpl::ActiveStream::decodeHeaders(RequestHeaderMapSharedPt
     connection_manager_.stats_.named_.downstream_cx_upgrades_total_.inc();
     connection_manager_.stats_.named_.downstream_cx_upgrades_active_.inc();
     state_.successful_upgrade_ = true;
+    if (protocol <= Protocol::Http11 && HeaderUtility::isConnect(*request_headers_) &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.http1_connect_downstream_half_close")) {
+      connection_manager_.read_callbacks_->connection().enableHalfClose(true);
+    }
   }
 
   if (connection_manager_.config_->flushAccessLogOnNewRequest()) {

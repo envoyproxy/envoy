@@ -2477,7 +2477,6 @@ TEST_F(Http1ServerConnectionImplTest, ConnectRequestEndStreamOnEof) {
   NiceMock<MockRequestDecoder> decoder;
   EXPECT_CALL(callbacks_, newStream(_, _)).WillOnce(ReturnRef(decoder));
 
-  EXPECT_CALL(connection_, enableHalfClose(true));
   EXPECT_CALL(decoder, decodeHeaders_(_, false));
   Buffer::OwnedImpl buffer("CONNECT host:80 HTTP/1.1\r\n\r\n");
   auto status = codec_->dispatch(buffer);
@@ -2490,25 +2489,6 @@ TEST_F(Http1ServerConnectionImplTest, ConnectRequestEndStreamOnEof) {
   EXPECT_OK(status);
 
   EXPECT_CALL(decoder, decodeData(BufferString(""), true));
-  codec_->dispatchEndStream();
-}
-
-TEST_F(Http1ServerConnectionImplTest, ConnectRequestDoesNotEnableHalfCloseWithRuntimeDisabled) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.http1_connect_downstream_half_close", "false"}});
-  initialize();
-
-  NiceMock<MockRequestDecoder> decoder;
-  EXPECT_CALL(callbacks_, newStream(_, _)).WillOnce(ReturnRef(decoder));
-
-  EXPECT_CALL(connection_, enableHalfClose(_)).Times(0);
-  EXPECT_CALL(decoder, decodeHeaders_(_, false));
-  Buffer::OwnedImpl buffer("CONNECT host:80 HTTP/1.1\r\n\r\n");
-  auto status = codec_->dispatch(buffer);
-  EXPECT_OK(status);
-
-  EXPECT_CALL(decoder, decodeData(_, true)).Times(0);
   codec_->dispatchEndStream();
 }
 
