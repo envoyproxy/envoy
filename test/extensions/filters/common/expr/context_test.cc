@@ -254,8 +254,11 @@ TEST(Context, RequestAttributes) {
 
 TEST(Context, HeadersValueList) {
   Http::TestRequestHeaderMapImpl header_map{
-      {":method", "POST"},      {"referer", "dogs.com"}, {"double-header", "foo"},
-      {"double-header", "bar"}, {"x-empty", ""},
+      {":method", "POST"},          {"referer", "dogs.com"},
+      {"double-header", "foo"},     {"double-header", "bar"},
+      {"csv-header", "a, b , , c"}, {"mixed-header", "x, y"},
+      {"mixed-header", "z"},        {"x-empty", ""},
+      {"x-commas-only", " , , "},   {"cookie", "a=1; b=2; c=3"},
   };
   Protobuf::Arena arena;
   HeadersWrapper<Http::RequestHeaderMap> headers(arena, &header_map);
@@ -292,10 +295,33 @@ TEST(Context, HeadersValueList) {
   }
 
   {
+    const auto* values = headers.valueList(arena, "csv-header");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(3, values->size());
+    EXPECT_EQ("a", (*values)[0].StringOrDie().value());
+    EXPECT_EQ("b", (*values)[1].StringOrDie().value());
+    EXPECT_EQ("c", (*values)[2].StringOrDie().value());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, "mixed-header");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(3, values->size());
+    EXPECT_EQ("x", (*values)[0].StringOrDie().value());
+    EXPECT_EQ("y", (*values)[1].StringOrDie().value());
+    EXPECT_EQ("z", (*values)[2].StringOrDie().value());
+  }
+
+  {
     const auto* values = headers.valueList(arena, "x-empty");
     ASSERT_NE(values, nullptr);
-    ASSERT_EQ(1, values->size());
-    EXPECT_EQ("", (*values)[0].StringOrDie().value());
+    EXPECT_EQ(0, values->size());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, "x-commas-only");
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(0, values->size());
   }
 
   {
@@ -334,11 +360,18 @@ TEST(Context, HeadersValueList) {
     EXPECT_EQ(0, values->size());
   }
 
+  // Semicolon-delimited Cookie header is not split into individual cookies.
   {
-    Http::TestResponseHeaderMapImpl response_header_map{{"set-cookie", "a=1"},
-                                                        {"set-cookie", "b=2"}};
+    const auto* values = headers.valueList(arena, "Cookie");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(1, values->size());
+    EXPECT_EQ("a=1; b=2; c=3", (*values)[0].StringOrDie().value());
+  }
+
+  {
+    Http::TestResponseHeaderMapImpl response_header_map{{"list", "a=1"}, {"list", "b=2"}};
     HeadersWrapper<Http::ResponseHeaderMap> response_headers(arena, &response_header_map);
-    const auto* values = response_headers.valueList(arena, "set-cookie");
+    const auto* values = response_headers.valueList(arena, "list");
     ASSERT_NE(values, nullptr);
     ASSERT_EQ(2, values->size());
     EXPECT_EQ("a=1", (*values)[0].StringOrDie().value());

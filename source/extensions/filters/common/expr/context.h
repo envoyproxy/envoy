@@ -10,6 +10,7 @@
 #include "source/common/singleton/const_singleton.h"
 #include "source/common/stream_info/utility.h"
 
+#include "absl/strings/string_view.h"
 #include "eval/public/cel_value.h"
 #include "eval/public/containers/container_backed_list_impl.h"
 #include "eval/public/structs/cel_proto_wrapper.h"
@@ -180,23 +181,7 @@ convertHeaderEntry(Protobuf::Arena& arena,
 class HeadersWrapperBase : public google::api::expr::runtime::CelMap {
 public:
   const google::api::expr::runtime::CelList* valueList(Protobuf::Arena& arena,
-                                                       absl::string_view key) const {
-    const Http::HeaderMap* headers = rawHeaders();
-    if (headers == nullptr || key.empty() || !Http::HeaderUtility::headerNameIsValid(key)) {
-      return &WrapperFields::get().Empty;
-    }
-    const auto header_values = headers->get(::Envoy::Http::LowerCaseString(key));
-    if (header_values.empty()) {
-      return &WrapperFields::get().Empty;
-    }
-    std::vector<CelValue> values;
-    values.reserve(header_values.size());
-    for (size_t i = 0; i < header_values.size(); ++i) {
-      values.push_back(CelValue::CreateStringView(header_values[i]->value().getStringView()));
-    }
-    return Protobuf::Arena::Create<google::api::expr::runtime::ContainerBackedListImpl>(
-        &arena, std::move(values));
-  }
+                                                       absl::string_view key) const;
 
 protected:
   virtual const Http::HeaderMap* rawHeaders() const PURE;

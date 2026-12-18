@@ -167,7 +167,8 @@ BuilderConstPtr createBuilder(OptRef<const envoy::config::core::v3::CelExpressio
     options.comprehension_max_iterations = DefaultComprehensionMaxIterations;
   }
   options.enable_comprehension_vulnerability_check = options.enable_comprehension;
-  options.enable_list_concat = false;
+  // List concatenation is required by standard comprehension macros such as map() and filter().
+  options.enable_list_concat = options.enable_comprehension;
 
   // Performance-oriented defaults.
   options.enable_regex_precompilation = true;

@@ -74,7 +74,8 @@ TEST(Evaluator, HeadersValueList) {
   NiceMock<StreamInfo::MockStreamInfo> info;
   Http::TestRequestHeaderMapImpl request_headers{
       {":method", "POST"},      {"referer", "dogs.com"}, {"double-header", "foo"},
-      {"double-header", "bar"}, {"x-empty", ""},
+      {"double-header", "bar"}, {"x-empty", ""},         {"csv-header", "one, two , , three"},
+      {"mixed-header", "a, b"}, {"mixed-header", "c"},   {"cookie", "a=1; b=2; c=3"},
   };
   Http::TestResponseHeaderMapImpl response_headers{
       {"set-cookie", "a=1"},
@@ -123,12 +124,18 @@ TEST(Evaluator, HeadersValueList) {
               ::testing::ElementsAre("dogs.com"));
   EXPECT_THAT(eval_value_list(*activation, "request", "headers", ":method"),
               ::testing::ElementsAre("POST"));
-  EXPECT_THAT(eval_value_list(*activation, "request", "headers", "x-empty"),
-              ::testing::ElementsAre(""));
+  EXPECT_THAT(eval_value_list(*activation, "request", "headers", "csv-header"),
+              ::testing::ElementsAre("one", "two", "three"));
+  EXPECT_THAT(eval_value_list(*activation, "request", "headers", "mixed-header"),
+              ::testing::ElementsAre("a", "b", "c"));
+  EXPECT_THAT(eval_value_list(*activation, "request", "headers", "x-empty"), ::testing::IsEmpty());
   EXPECT_THAT(eval_value_list(*activation, "request", "headers", "missing"), ::testing::IsEmpty());
   EXPECT_THAT(eval_value_list(*activation, "request", "headers", ""), ::testing::IsEmpty());
   EXPECT_THAT(eval_value_list(*activation, "request", "headers", "referer\n"),
               ::testing::IsEmpty());
+  // Semicolon-delimited Cookie header is not split into individual cookies.
+  EXPECT_THAT(eval_value_list(*activation, "request", "headers", "Cookie"),
+              ::testing::ElementsAre("a=1; b=2; c=3"));
 
   EXPECT_THAT(eval_value_list(*activation, "response", "headers", "set-cookie"),
               ::testing::ElementsAre("a=1", "b=2"));
@@ -252,6 +259,138 @@ TEST(Evaluator, HeadersValueListExistsOne) {
   // Response headers and trailers.
   EXPECT_TRUE(eval_exists_one("response", "headers", "set-cookie", "b=2"));
   EXPECT_FALSE(eval_exists_one("response", "trailers", "x-trailer", "dup"));
+}
+
+// Builds the comprehension AST produced by CEL's built-in `filter(v, v.startsWith(prefix))` macro.
+cel::expr::Expr makeFilterStartsWithExpr(cel::expr::Expr iter_range, absl::string_view prefix) {
+  cel::expr::Expr expr;
+  auto* comp = expr.mutable_comprehension_expr();
+  comp->set_iter_var("v");
+  *comp->mutable_iter_range() = std::move(iter_range);
+  comp->set_accu_var("__result__");
+  comp->mutable_accu_init()->mutable_list_expr();
+  comp->mutable_loop_condition()->mutable_const_expr()->set_bool_value(true);
+
+  auto* step = comp->mutable_loop_step()->mutable_call_expr();
+  step->set_function("_?_:_");
+  auto* pred = step->add_args()->mutable_call_expr();
+  pred->set_function("startsWith");
+  pred->mutable_target()->mutable_ident_expr()->set_name("v");
+  pred->add_args()->mutable_const_expr()->set_string_value(std::string(prefix));
+  auto* append = step->add_args()->mutable_call_expr();
+  append->set_function("_+_");
+  append->add_args()->mutable_ident_expr()->set_name("__result__");
+  append->add_args()->mutable_list_expr()->add_elements()->mutable_ident_expr()->set_name("v");
+  step->add_args()->mutable_ident_expr()->set_name("__result__");
+
+  comp->mutable_result()->mutable_ident_expr()->set_name("__result__");
+  return expr;
+}
+
+// Builds the comprehension AST produced by CEL's built-in `map(v, v.size())` macro.
+cel::expr::Expr makeMapSizeExpr(cel::expr::Expr iter_range) {
+  cel::expr::Expr expr;
+  auto* comp = expr.mutable_comprehension_expr();
+  comp->set_iter_var("v");
+  *comp->mutable_iter_range() = std::move(iter_range);
+  comp->set_accu_var("__result__");
+  comp->mutable_accu_init()->mutable_list_expr();
+  comp->mutable_loop_condition()->mutable_const_expr()->set_bool_value(true);
+
+  auto* step = comp->mutable_loop_step()->mutable_call_expr();
+  step->set_function("_+_");
+  step->add_args()->mutable_ident_expr()->set_name("__result__");
+  auto* elem_size = step->add_args()->mutable_list_expr()->add_elements()->mutable_call_expr();
+  elem_size->set_function("size");
+  elem_size->mutable_target()->mutable_ident_expr()->set_name("v");
+
+  comp->mutable_result()->mutable_ident_expr()->set_name("__result__");
+  return expr;
+}
+
+TEST(Evaluator, HeadersValueListFilter) {
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.mutable_comprehension();
+  auto builder = std::make_shared<BuilderInstance>(createBuilder(makeOptRef(config)));
+  NiceMock<StreamInfo::MockStreamInfo> info;
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-tags", "prod-us, dev-eu, prod-ap"},
+      {"x-tags", "staging"},
+  };
+  Protobuf::Arena arena;
+  const auto activation = createActivation(nullptr, info, &request_headers, nullptr, nullptr);
+
+  auto eval_filter = [&](absl::string_view header_name,
+                         absl::string_view prefix) -> std::vector<std::string> {
+    auto expr =
+        makeFilterStartsWithExpr(makeValueListExpr("request", "headers", header_name), prefix);
+    auto compiled = CompiledExpression::Create(builder, expr);
+    EXPECT_TRUE(compiled.ok()) << compiled.status();
+    if (!compiled.ok()) {
+      return {};
+    }
+    auto result = compiled->evaluate(*activation, &arena);
+    EXPECT_TRUE(result.ok()) << result.status();
+    if (!result.ok()) {
+      return {};
+    }
+    EXPECT_TRUE(result->IsList()) << print(*result);
+    std::vector<std::string> out;
+    if (result->IsList()) {
+      const auto& list = *result->ListOrDie();
+      out.reserve(list.size());
+      for (int i = 0; i < list.size(); ++i) {
+        EXPECT_TRUE(list[i].IsString());
+        out.emplace_back(list[i].StringOrDie().value());
+      }
+    }
+    return out;
+  };
+
+  EXPECT_THAT(eval_filter("x-tags", "prod-"), ::testing::ElementsAre("prod-us", "prod-ap"));
+  EXPECT_THAT(eval_filter("x-tags", "qa-"), ::testing::IsEmpty());
+  EXPECT_THAT(eval_filter("missing", "prod-"), ::testing::IsEmpty());
+}
+
+TEST(Evaluator, HeadersValueListMap) {
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.mutable_comprehension();
+  auto builder = std::make_shared<BuilderInstance>(createBuilder(makeOptRef(config)));
+  NiceMock<StreamInfo::MockStreamInfo> info;
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-names", "a, bb, ccc"},
+      {"x-names", "dddd"},
+  };
+  Protobuf::Arena arena;
+  const auto activation = createActivation(nullptr, info, &request_headers, nullptr, nullptr);
+
+  auto eval_map_sizes = [&](absl::string_view header_name) -> std::vector<int64_t> {
+    auto expr = makeMapSizeExpr(makeValueListExpr("request", "headers", header_name));
+    auto compiled = CompiledExpression::Create(builder, expr);
+    EXPECT_TRUE(compiled.ok()) << compiled.status();
+    if (!compiled.ok()) {
+      return {};
+    }
+    auto result = compiled->evaluate(*activation, &arena);
+    EXPECT_TRUE(result.ok()) << result.status();
+    if (!result.ok()) {
+      return {};
+    }
+    EXPECT_TRUE(result->IsList()) << print(*result);
+    std::vector<int64_t> out;
+    if (result->IsList()) {
+      const auto& list = *result->ListOrDie();
+      out.reserve(list.size());
+      for (int i = 0; i < list.size(); ++i) {
+        EXPECT_TRUE(list[i].IsInt64());
+        out.push_back(list[i].Int64OrDie());
+      }
+    }
+    return out;
+  };
+
+  EXPECT_THAT(eval_map_sizes("x-names"), ::testing::ElementsAre(1, 2, 3, 4));
+  EXPECT_THAT(eval_map_sizes("missing"), ::testing::IsEmpty());
 }
 
 cel::expr::Expr makeStringListExpr(std::initializer_list<absl::string_view> values) {

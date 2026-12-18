@@ -64,9 +64,16 @@ processing, which makes them suitable for RBAC policies.
    request.query, string, The query portion of the URL in the format of "name1=value1&name2=value2".
 
 Header values in ``request.headers`` associative array are comma-concatenated in case of multiple values.
-To retrieve a list of individual header values, use the ``value_list("header-name")`` method on the ``headers`` attribute.
-For example ``request.headers.value_list("x-forwarded-for")`` will return a CEL list with individual values
-of the ``x-forwarded-for`` header, in the order they were observed.
+
+The ``request.headers`` attribute defines the ``value_list("header-name")`` method for retrieving a list of
+individual header values, based on `RFC 9110 section 5.2<https://www.rfc-editor.org/info/rfc9110/#section-5.2>`_.
+Individual header lines with the same name and values delimited by a comma ``,`` produce
+entries in the header value list, in the order they were observed. The ``value_list`` method is not suitable for
+obtaining individual cookies from the ``Cookie`` or ``Set-Cookie`` headers, since they use semicolon ``;``
+as a delimiter.
+
+For example ``request.headers.value_list("x-forwarded-for")`` will return a CEL
+list with individual values of the ``x-forwarded-for`` header, in the order they were observed.
 
 CEL expressions can use comprehension, lists and sets functions by enabling them in the
 :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>` proto.

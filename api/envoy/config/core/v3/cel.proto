@@ -87,11 +87,17 @@ message CelExpressionConfig {
   // Enable comprehension macros.
   ComprehensionConfig comprehension = 4;
 
-  // Enable CEL lists extension library functions (such as ``slice``, ``flatten``, ``distinct``,
-  // ``reverse``, ``sort``, and ``lists.range``) for CEL expressions.
+  // Enable CEL lists extension library functions (such as ``lists.slice``
+  // ``list.sort``, or ``lists.range``) for CEL expressions.
+  //
+  // For the complete list of the lists extension functions refer to the CEL API reference
+  // https://cel.dev/reference/api-reference#lists_library
   bool enable_list_library = 5;
 
   // Enable CEL sets extension library functions (``sets.contains``, ``sets.intersects``, and
   // ``sets.equivalent``) for CEL expressions.
+  //
+  // For the complete list of the sets extension functions refer to the CEL API reference
+  // https://cel.dev/reference/api-reference@sets_library
   bool enable_set_library = 6;
 }
