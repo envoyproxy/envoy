@@ -54,25 +54,41 @@ type tracerMetrics struct {
 	nextID          atomic.Uint64
 }
 
-func newTracerMetrics(handle shared.TracerConfigHandle) *tracerMetrics {
-	spansStarted, _ := handle.DefineCounter("spans_started")
-	spansFinished, _ := handle.DefineCounter("spans_finished")
-	tagsSet, _ := handle.DefineCounter("tags_set")
-	childrenSpawned, _ := handle.DefineCounter("children_spawned")
+func newTracerMetrics(handle shared.TracerConfigHandle) (*tracerMetrics, error) {
+	spansStarted, result := handle.DefineCounter("spans_started")
+	if result != shared.MetricsSuccess {
+		return nil, fmt.Errorf("failed to define spans_started counter: %v", result)
+	}
+	spansFinished, result := handle.DefineCounter("spans_finished")
+	if result != shared.MetricsSuccess {
+		return nil, fmt.Errorf("failed to define spans_finished counter: %v", result)
+	}
+	tagsSet, result := handle.DefineCounter("tags_set")
+	if result != shared.MetricsSuccess {
+		return nil, fmt.Errorf("failed to define tags_set counter: %v", result)
+	}
+	childrenSpawned, result := handle.DefineCounter("children_spawned")
+	if result != shared.MetricsSuccess {
+		return nil, fmt.Errorf("failed to define children_spawned counter: %v", result)
+	}
 	return &tracerMetrics{
 		handle:          handle,
 		spansStarted:    spansStarted,
 		spansFinished:   spansFinished,
 		tagsSet:         tagsSet,
 		childrenSpawned: childrenSpawned,
-	}
+	}, nil
 }
 
 type configFactory struct{}
 
 func (f *configFactory) Create(handle shared.TracerConfigHandle,
 	_ shared.UnsafeEnvoyBuffer) (shared.TracerConfig, error) {
-	return &tracerConfig{metrics: newTracerMetrics(handle)}, nil
+	metrics, err := newTracerMetrics(handle)
+	if err != nil {
+		return nil, err
+	}
+	return &tracerConfig{metrics: metrics}, nil
 }
 
 // tracerConfig is shared across threads, so it holds no mutable state of its own beyond the
@@ -101,6 +117,7 @@ func (c *tracerConfig) StartSpan(envoySpan shared.TracerSpanHandle, operationNam
 }
 
 type tracerSpan struct {
+	shared.EmptyTracerSpan
 	metrics *tracerMetrics
 	id      uint64
 	traceID string
@@ -139,7 +156,9 @@ func (s *tracerSpan) Finish() {
 }
 
 func (s *tracerSpan) InjectContext(envoySpan shared.TracerSpanHandle) {
-	envoySpan.SetContextValue("x-test-trace-id", s.traceID)
+	if traceID, ok := s.GetTraceID(); ok {
+		envoySpan.SetContextValue("x-test-trace-id", traceID)
+	}
 }
 
 func (s *tracerSpan) SpawnChild(name shared.UnsafeEnvoyBuffer, startTimeNs int64) shared.TracerSpan {
