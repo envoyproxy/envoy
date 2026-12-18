@@ -2098,6 +2098,8 @@ TEST_F(RouterRequestCompleteReportTest, NoCompleteReportOnHeadersWithBodyWithGua
       .Times(0);
   response_decoder_->decodeHeaders(
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  // The response is still streaming, so end the upstream request before the router goes away.
+  router_->onDestroy();
 }
 
 TEST_F(RouterRequestCompleteReportTest, NoCompleteReportOnUpstreamReset) {
