@@ -278,7 +278,9 @@ A tree can look its input up with a custom matcher:
 
 The CEL matcher uses the
 :ref:`CEL data input <envoy_v3_api_msg_.xds.type.matcher.v3.HttpAttributesCelMatchInput>` and the
-:ref:`CEL input matcher <envoy_v3_api_msg_.xds.type.matcher.v3.CelMatcher>` together.
+:ref:`CEL input matcher <envoy_v3_api_msg_.xds.type.matcher.v3.CelMatcher>` together. Expression
+evaluation behavior can be modified via the bootstrap
+:ref:`cel_config <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.cel_config>` field.
 
 .. _extension_category_envoy.matching.action:
 

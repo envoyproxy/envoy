@@ -6,6 +6,7 @@ import "envoy/config/accesslog/v3/accesslog.proto";
 import "envoy/config/cluster/v3/cluster.proto";
 import "envoy/config/core/v3/address.proto";
 import "envoy/config/core/v3/base.proto";
+import "envoy/config/core/v3/cel.proto";
 import "envoy/config/core/v3/config_source.proto";
 import "envoy/config/core/v3/event_service_config.proto";
 import "envoy/config/core/v3/extension.proto";
@@ -42,7 +43,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // <config_overview_bootstrap>` for more detail.
 
 // Bootstrap :ref:`configuration overview <config_overview_bootstrap>`.
-// [#next-free-field: 46]
+// [#next-free-field: 47]
 message Bootstrap {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.bootstrap.v2.Bootstrap";
@@ -462,6 +463,12 @@ message Bootstrap {
   //
   // Defaults to ``false``.
   bool enable_breaking_changes_observability = 45;
+
+  // Optional CEL expression configuration for components that do not have their own
+  // per-expression CEL configuration (such as the CEL input matcher).
+  // See :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>`
+  // for more details.
+  core.v3.CelExpressionConfig cel_config = 46;
 }
 
 // Administration interface :ref:`operations documentation
