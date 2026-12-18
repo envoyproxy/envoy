@@ -1085,8 +1085,6 @@ TEST_F(RouterUpstreamFilterTest, UpstreamFilterLocalReplyCleansUpWithUpstreamHal
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, router_->decodeData(body, true));
 }
 
-// The upstream codec filter's 503 local reply is retried under a matching retry policy, and the
-// global route timeout is armed even when the synchronous retry left upstream_requests_ empty.
 // Headers an upstream filter sends itself never came from the host, so they must not clear the
 // failure counts of a host that hasn't answered. One test per report site: the headers report
 // (response continues) and the completion report (response ends on its headers).
@@ -1122,6 +1120,8 @@ TEST_F(RouterUpstreamFilterTest, UpstreamFilterEncodedHeadersEndStreamDoNotRepor
   router_->onDestroy();
 }
 
+// The upstream codec filter's 503 local reply is retried under a matching retry policy, and the
+// global route timeout is armed even when the synchronous retry left upstream_requests_ empty.
 TEST_F(RouterUpstreamFilterTest, CodecFilterLocalReplyIsRetried) {
   initWithCodecFilter();
   router_->preallocateRetryState();

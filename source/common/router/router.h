@@ -638,10 +638,11 @@ private:
                                                 const Http::ResponseHeaderMap& upstream_headers,
                                                 const Http::HeaderEntry& internal_redirect,
                                                 uint64_t status_code);
+  // Whether the host's first response byte arrived.
+  bool hostResponseStarted(UpstreamRequest& upstream_request);
   // Result to report when an upstream request times out. Only a timeout after the last request
   // byte was sent upstream (or, for bodyless CONNECT and upgrades, after the headers) and before
   // the first response byte is request level.
-  bool hostResponseStarted(UpstreamRequest& upstream_request);
   Upstream::Outlier::Result timeoutResult(UpstreamRequest& upstream_request);
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
