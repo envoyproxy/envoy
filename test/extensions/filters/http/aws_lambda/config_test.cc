@@ -708,6 +708,28 @@ credential_provider:
                   "Custom credential provider chain must have at least one credential provider"));
 }
 
+TEST(AwsLambdaFilterConfigTest, PerRouteInvalidCustomCredentialProviderChainIsRejected) {
+  const std::string yaml = R"EOF(
+  invoke_config:
+    arn: "arn:aws:lambda:us-west-2:424242:function:fun"
+    credential_provider:
+      custom_credential_provider_chain: true
+  )EOF";
+
+  LambdaPerRouteConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  AwsLambdaFilterFactory factory;
+
+  EXPECT_THAT(factory
+                  .createRouteSpecificFilterConfig(proto_config, context,
+                                                   ProtobufMessage::getStrictValidationVisitor())
+                  .status(),
+              HasStatusMessage(
+                  "Custom credential provider chain must have at least one credential provider"));
+}
+
 } // namespace
 } // namespace AwsLambdaFilter
 } // namespace HttpFilters
