@@ -100,7 +100,8 @@ protected:
         runtime, worker_index, concurrency, dispatcher, parent, std::move(listen_socket),
         listener_config, quic_config, kernel_worker_routing, enabled, quic_stat_names,
         packets_to_read_to_connection_count_ratio, crypto_server_stream_factory,
-        proof_source_factory, std::move(cid_generator), testWorkerSelector, std::nullopt);
+        proof_source_factory, std::move(cid_generator), testWorkerSelector, std::nullopt,
+        cert_compression_);
   }
 };
 
@@ -227,6 +228,7 @@ protected:
     absl::Status creation_status = absl::OkStatus();
     auto factory = std::make_unique<TestActiveQuicListenerFactory>(
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
         creation_status);
     EXPECT_OK(creation_status);
     return factory;
@@ -762,6 +764,7 @@ protected:
     absl::Status creation_status = absl::OkStatus();
     auto factory = std::make_unique<ActiveQuicListenerFactory>(
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, listener_context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
         creation_status);
     EXPECT_OK(creation_status);
     return factory;
@@ -811,9 +814,10 @@ protected:
         options.mutable_connection_id_generator_config()->mutable_typed_config()->PackFrom(
             test::common::config::DummyConfig());
 
-    return std::make_unique<ActiveQuicListenerFactory>(options, concurrency, quic_stat_names_,
-                                                       validation_visitor_, listener_context_,
-                                                       creation_status);
+    return std::make_unique<ActiveQuicListenerFactory>(
+        options, concurrency, quic_stat_names_, validation_visitor_, listener_context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
+        creation_status);
   }
 
   void makeCidGeneratorFactory(absl::StatusOr<Network::Socket::OptionConstSharedPtr> option) {
@@ -946,6 +950,18 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, PostsSocketOptionsF
                           "cannot apply listener factory socket options on socket: ")));
   EXPECT_THAT(status, StatusHelpers::HasStatusMessage(testing::HasSubstr(
                           sockets.back()->connectionInfoProvider().localAddress()->asString())));
+}
+
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, ValidateModeSkipsSockets) {
+  ON_CALL(listener_context_.server_factory_context_.options_, mode())
+      .WillByDefault(Return(Server::Mode::Validate));
+
+  const auto mock_option = std::make_shared<StrictMock<Network::MockSocketOption>>();
+  makeCidGeneratorFactory(mock_option);
+  std::ignore = makeListenSocketFactory({});
+
+  EXPECT_OK(factory_->initializeWorkerRouting(socket_factories_));
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_), cid_generator_factory_);
 }
 
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, InitInCtorWhenFlagOff) {

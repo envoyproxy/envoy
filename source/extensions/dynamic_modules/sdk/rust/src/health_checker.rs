@@ -86,8 +86,10 @@ unsafe impl Send for Reporter {}
 unsafe impl Sync for Reporter {}
 
 impl Reporter {
-  /// Create a reporter for the session identified by `session_envoy_ptr`. Must be called on the
-  /// main thread (i.e. from within an event hook).
+  /// Create a reporter for the session identified by `session_envoy_ptr`.
+  ///
+  /// This must only be called on the main thread, e.g. during the session creation or from the main
+  /// thread hooks. Only the returned reporter can be used from any thread.
   fn new(
     session_envoy_ptr: abi::envoy_dynamic_module_type_health_checker_session_envoy_ptr,
   ) -> Self {
@@ -199,6 +201,24 @@ impl HealthCheckHost {
       Some(result)
     } else {
       None
+    }
+  }
+
+  /// Attach a string key/value pair to the in-flight health check result. Envoy forwards the pairs
+  /// to the management server in the HDS `EndpointHealth.health_metadata` field. The pairs
+  /// accumulated during a check replace the host's health check metadata when the check resolves,
+  /// and each check starts empty.
+  ///
+  /// Call this from `on_interval`; the pairs apply to the check it starts, even if that check times
+  /// out. Returns `false` if the key is empty or is the reserved key `http_status_code`, in which
+  /// case nothing is stored.
+  pub fn set_health_metadata(&self, key: &str, value: &str) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_health_checker_set_health_metadata(
+        self.session_envoy_ptr,
+        module_buffer(key),
+        module_buffer(value),
+      )
     }
   }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -23,6 +24,7 @@
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor_extension.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/upstream_socket_manager.h"
 
+#include "absl/container/node_hash_map.h"
 #include "absl/status/statusor.h"
 
 namespace Envoy {
@@ -206,14 +208,27 @@ private:
     const std::shared_ptr<RevConCluster> cluster_;
   };
 
-  // Periodically cleans the stale hosts from host_map_.
+  // A host and whether a load balancer chose it since the last cleanup() round.
+  struct HostEntry {
+    explicit HostEntry(Upstream::HostSharedPtr host) : host_(std::move(host)) {}
+
+    const Upstream::HostSharedPtr host_;
+    // Set when the host is created and when chooseHost() returns it, and cleared by cleanup(). A
+    // host chosen since the last round stays one more round, since the worker that chose it may
+    // not have taken its connection pool's handle on it yet, as in OriginalDstCluster.
+    std::atomic<bool> chosen_{true};
+  };
+
+  // Periodically removes the stale hosts from host_map_ and adds the queued ones.
   void cleanup();
 
-  // Checks if a host exists for a given host identifier and if not creates and caches it.
+  // Checks if a host exists for a given host identifier and if not creates and caches it. Sets
+  // post_add_pending_hosts when the caller must post addPendingHosts() to the main thread.
   Upstream::HostSelectionResponse checkAndCreateHost(absl::string_view host_id,
-                                                     Upstream::HostSharedPtr& created_host);
+                                                     bool& post_add_pending_hosts);
 
-  void addHostToHostSet(Upstream::HostSharedPtr host);
+  // Adds every host queued in pending_hosts_ to the priority set in one update.
+  void addPendingHosts();
 
   // Get the upstream socket manager from the thread-local registry.
   BootstrapReverseConnection::UpstreamSocketManager* getUpstreamSocketManager() const;
@@ -229,9 +244,15 @@ private:
   Event::Dispatcher& dispatcher_;
   std::chrono::milliseconds cleanup_interval_;
   Event::TimerPtr cleanup_timer_;
+  Stats::Counter* upstream_rq_all_tunnels_draining_{nullptr};
   // Mutable so the const adminEndpoints() accessor can read host_map_ under the lock.
   mutable absl::Mutex host_map_lock_;
-  absl::flat_hash_map<std::string, Upstream::HostSharedPtr> host_map_;
+  // A node map, since a HostEntry holds an atomic that a rehash of a flat map would have to move.
+  absl::node_hash_map<std::string, HostEntry> host_map_;
+  // Hosts in host_map_ that no priority set update has added yet. Every host in host_map_ is in
+  // the priority set or here, and the first host queued after the queue empties posts
+  // addPendingHosts(), so the hosts created before it runs share one update.
+  Upstream::HostVector pending_hosts_ ABSL_GUARDED_BY(host_map_lock_);
   // Formatter for computing host identifier from request context.
   Envoy::Formatter::FormatterPtr host_id_formatter_;
   // Optional formatter for computing tenant identifier from request context.

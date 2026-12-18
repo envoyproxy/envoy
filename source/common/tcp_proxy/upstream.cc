@@ -259,27 +259,21 @@ void HttpUpstream::onResetStream(Http::StreamResetReason reason, absl::string_vi
   read_half_closed_ = true;
   write_half_closed_ = true;
   Network::ConnectionEvent event;
-  if (Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.map_http_stream_reset_to_tcp_rst")) {
-    switch (reason) {
-    case Http::StreamResetReason::RemoteReset:
-    case Http::StreamResetReason::RemoteRefusedStreamReset:
-    case Http::StreamResetReason::RemoteConnectionFailure:
-    case Http::StreamResetReason::RemoteResetNoError:
-      if (!already_complete) {
-        event = Network::ConnectionEvent::RemoteClose;
-        detected_close_type_ = StreamInfo::DetectedCloseType::RemoteReset;
-        break;
-      }
-      FALLTHRU;
-    default:
-      event = Network::ConnectionEvent::LocalClose;
-      detected_close_type_ = StreamInfo::DetectedCloseType::Normal;
+  switch (reason) {
+  case Http::StreamResetReason::RemoteReset:
+  case Http::StreamResetReason::RemoteRefusedStreamReset:
+  case Http::StreamResetReason::RemoteConnectionFailure:
+  case Http::StreamResetReason::RemoteResetNoError:
+    if (!already_complete) {
+      event = Network::ConnectionEvent::RemoteClose;
+      detected_close_type_ = StreamInfo::DetectedCloseType::RemoteReset;
       break;
     }
-  } else {
+    FALLTHRU;
+  default:
     event = Network::ConnectionEvent::LocalClose;
     detected_close_type_ = StreamInfo::DetectedCloseType::Normal;
+    break;
   }
   resetEncoder(event);
 }
@@ -624,8 +618,17 @@ void CombinedUpstream::onResetEncoder(Network::ConnectionEvent event, bool infor
 // Router::RouterFilterInterface
 void CombinedUpstream::onUpstreamHeaders([[maybe_unused]] uint64_t response_code,
                                          Http::ResponseHeaderMapPtr&& headers,
-                                         [[maybe_unused]] UpstreamRequest& upstream_request,
-                                         bool end_stream) {
+                                         UpstreamRequest& upstream_request, bool end_stream) {
+  // TODO(paul-r-gall): CombinedUpstream::downstreamResponseStarted() currently always returns
+  // false, so downstream high watermarks arriving after response headers only increment
+  // deferred_read_disabling_count_ and are never flushed. Track response start so post-header
+  // backpressure also propagates when upstream HTTP filters are configured.
+  if (upstream_request.propagateWatermarksThroughFilterManager() && !end_stream) {
+    upstream_request.maybeHandleDeferredReadDisable();
+    if (upstream_request.cleanedUp()) {
+      return;
+    }
+  }
   responseDecoder().decodeHeaders(std::move(headers), end_stream);
 }
 

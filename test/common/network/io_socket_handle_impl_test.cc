@@ -7,6 +7,7 @@
 #include "test/mocks/api/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/network_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -68,6 +69,23 @@ TEST(IoSocketHandleImpl, TestIoSocketError) {
   EXPECT_EQ(errorDetails(123), error10->getErrorDetails());
 }
 
+// A socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), reports
+// ECONNABORTED, and the error is a reset like ECONNRESET.
+TEST(IoSocketHandleImpl, ConnectionAbortedIsConnectionReset) {
+  Api::IoErrorPtr error = IoSocketError::create(SOCKET_ERROR_CONNABORTED);
+  EXPECT_EQ(IoSocketError::IoErrorCode::ConnectionReset, error->getErrorCode());
+  EXPECT_EQ(SOCKET_ERROR_CONNABORTED, error->getSystemErrorCode());
+  EXPECT_EQ(errorDetails(SOCKET_ERROR_CONNABORTED), error->getErrorDetails());
+}
+
+TEST(IoSocketHandleImpl, ConnectionAbortedIsUnknownErrorWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "false"}});
+  EXPECT_EQ(IoSocketError::IoErrorCode::UnknownError,
+            IoSocketError::create(SOCKET_ERROR_CONNABORTED)->getErrorCode());
+}
+
 TEST(IoSocketHandleImpl, CloseWithSendRstTrueSetsLingerZeroAndCloses) {
   NiceMock<Envoy::Api::MockOsSysCalls> os_sys_calls;
   auto os_calls =
@@ -77,6 +95,7 @@ TEST(IoSocketHandleImpl, CloseWithSendRstTrueSetsLingerZeroAndCloses) {
   os_fd_t test_fd = 42;
   IoSocketHandleImpl io_handle(test_fd);
 
+#if ENVOY_PLATFORM_ENABLE_SEND_RST
   EXPECT_CALL(os_sys_calls, setsockopt_(test_fd, SOL_SOCKET, SO_LINGER, _, sizeof(struct linger)))
       .WillOnce([](os_fd_t, int, int, const void* optval, socklen_t) -> int {
         const auto* l = static_cast<const struct linger*>(optval);
@@ -84,6 +103,10 @@ TEST(IoSocketHandleImpl, CloseWithSendRstTrueSetsLingerZeroAndCloses) {
         EXPECT_EQ(0, l->l_linger);
         return 0;
       });
+#else
+  // Abortive close is not supported on this platform, so SO_LINGER is left alone.
+  EXPECT_CALL(os_sys_calls, setsockopt_(_, _, _, _, _)).Times(0);
+#endif
   EXPECT_CALL(os_sys_calls, close(test_fd)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
 
   io_handle.setAbortiveClose();

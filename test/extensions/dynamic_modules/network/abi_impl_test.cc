@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <thread>
@@ -9,20 +10,26 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stats/isolated_store_impl.h"
+#include "source/common/stream_info/stream_info_impl.h"
+#include "source/common/upstream/host_lookup_map.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/filters/network/dynamic_modules/filter.h"
 
 #include "test/extensions/dynamic_modules/util.h"
+#include "test/mocks/access_log/mocks.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/mocks.h"
+#include "test/mocks/server/overload_manager.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/mocks/upstream/host.h"
+#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 
+#include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
 
 namespace Envoy {
@@ -81,11 +88,32 @@ bool g_scheduled_called = false;
 uint64_t g_scheduled_event_id = 0;
 bool g_above_watermark_called = false;
 bool g_below_watermark_called = false;
+size_t g_write_buffer_drained_calls = 0;
 
 void testOnScheduled(envoy_dynamic_module_type_network_filter_envoy_ptr,
                      envoy_dynamic_module_type_network_filter_module_ptr, uint64_t event_id) {
   g_scheduled_called = true;
   g_scheduled_event_id = event_id;
+}
+
+void testOnWriteBufferDrained(envoy_dynamic_module_type_network_filter_envoy_ptr,
+                              envoy_dynamic_module_type_network_filter_module_ptr) {
+  ++g_write_buffer_drained_calls;
+}
+
+// The bytes-sent callback that testOnReadThatFlushes runs, and the drained events the module had
+// seen when that hook returned.
+Network::Connection::BytesSentCb* g_bytes_sent_during_read = nullptr;
+size_t g_write_buffer_drained_calls_during_read = 0;
+
+envoy_dynamic_module_type_on_network_filter_data_status
+testOnReadThatFlushes(envoy_dynamic_module_type_network_filter_envoy_ptr,
+                      envoy_dynamic_module_type_network_filter_module_ptr, size_t, bool) {
+  // Envoy's write path runs the bytes-sent callbacks inside this hook, as a flush from
+  // start_downstream_secure_transport does.
+  (*g_bytes_sent_during_read)(3);
+  g_write_buffer_drained_calls_during_read = g_write_buffer_drained_calls;
+  return envoy_dynamic_module_type_on_network_filter_data_status_Continue;
 }
 
 void testOnAboveWriteBufferHighWatermark(envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -98,9 +126,24 @@ void testOnBelowWriteBufferLowWatermark(envoy_dynamic_module_type_network_filter
   g_below_watermark_called = true;
 }
 
+size_t g_http_callout_done_calls = 0;
+uint64_t g_last_http_callout_id = 0;
+envoy_dynamic_module_type_http_callout_result g_last_http_callout_result{};
+
+void testOnHttpCalloutDone(envoy_dynamic_module_type_network_filter_envoy_ptr,
+                           envoy_dynamic_module_type_network_filter_module_ptr, uint64_t callout_id,
+                           envoy_dynamic_module_type_http_callout_result result,
+                           envoy_dynamic_module_type_envoy_http_header*, size_t,
+                           envoy_dynamic_module_type_envoy_buffer*, size_t) {
+  g_http_callout_done_calls++;
+  g_last_http_callout_id = callout_id;
+  g_last_http_callout_result = result;
+}
+
 } // namespace
 
-class DynamicModuleNetworkFilterAbiCallbackTest : public testing::Test {
+class DynamicModuleNetworkFilterAbiCallbackTest : public Event::TestUsingSimulatedTime,
+                                                  public testing::Test {
 public:
   void SetUp() override {
     auto dynamic_module = newDynamicModule(testSharedObjectPath("network_no_op", "c"), false);
@@ -1273,6 +1316,97 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetDynamicMetadataStringBatch)
   EXPECT_EQ("last", std::string(result.ptr, result.length));
 }
 
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetDynamicMetadataStruct) {
+  const std::string ns = "test.ns";
+  const auto& metadata = connection_.stream_info_.metadata_;
+  // Only the two non-empty structs that parse reach the stream info.
+  EXPECT_CALL(connection_.stream_info_, setDynamicMetadata(ns, testing::_)).Times(2);
+
+  // A nested struct round trips into the namespace.
+  Protobuf::Struct nested;
+  (*(*nested.mutable_fields())["outer"].mutable_struct_value()->mutable_fields())["inner"]
+      .set_string_value("value");
+  (*nested.mutable_fields())["key"].set_string_value("old");
+  std::string serialized;
+  ASSERT_TRUE(nested.SerializeToString(&serialized));
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
+      filterPtr(), {ns.data(), ns.size()}, {serialized.data(), serialized.size()}));
+  EXPECT_EQ("value", metadata.filter_metadata()
+                         .at(ns)
+                         .fields()
+                         .at("outer")
+                         .struct_value()
+                         .fields()
+                         .at("inner")
+                         .string_value());
+
+  // A later struct overwrites the keys it sets and keeps the others.
+  Protobuf::Struct update;
+  (*update.mutable_fields())["key"].set_string_value("new");
+  ASSERT_TRUE(update.SerializeToString(&serialized));
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
+      filterPtr(), {ns.data(), ns.size()}, {serialized.data(), serialized.size()}));
+  EXPECT_EQ("new", metadata.filter_metadata().at(ns).fields().at("key").string_value());
+  EXPECT_TRUE(metadata.filter_metadata().at(ns).fields().contains("outer"));
+
+  // An empty struct does not create the namespace, and a buffer that does not parse as a
+  // google.protobuf.Struct is rejected.
+  const std::string invalid = serialized + '\x0f';
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
+      filterPtr(), {"empty.ns", 8}, {nullptr, 0}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
+      filterPtr(), {ns.data(), ns.size()}, {invalid.data(), invalid.size()}));
+  EXPECT_FALSE(metadata.filter_metadata().contains("empty.ns"));
+
+  // A null pointer with a non-zero length violates the ABI contract and is rejected.
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
+      filterPtr(), {ns.data(), ns.size()}, {nullptr, 8}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
+      filterPtr(), {nullptr, 8}, {serialized.data(), serialized.size()}));
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetDynamicTypedMetadata) {
+  const std::string ns = "test.ns";
+  const auto& typed_metadata = connection_.stream_info_.metadata_.typed_filter_metadata();
+  Protobuf::StringValue payload;
+  Protobuf::Any any;
+
+  // A packed Any round trips into the typed metadata with its type URL preserved.
+  payload.set_value("hello");
+  ASSERT_TRUE(any.PackFrom(payload));
+  std::string hello;
+  ASSERT_TRUE(any.SerializeToString(&hello));
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
+      filterPtr(), {ns.data(), ns.size()}, {hello.data(), hello.size()}));
+  Protobuf::StringValue unpacked;
+  ASSERT_TRUE(typed_metadata.at(ns).UnpackTo(&unpacked));
+  EXPECT_EQ("hello", unpacked.value());
+
+  // A later Any replaces the entry even when its value is empty.
+  ASSERT_TRUE(any.PackFrom(Protobuf::StringValue()));
+  std::string empty_value;
+  ASSERT_TRUE(any.SerializeToString(&empty_value));
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
+      filterPtr(), {ns.data(), ns.size()}, {empty_value.data(), empty_value.size()}));
+  EXPECT_TRUE(typed_metadata.at(ns).value().empty());
+
+  // An Any without a type URL and a buffer that does not parse as a google.protobuf.Any are
+  // rejected.
+  const std::string invalid = hello + '\x0f';
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
+      filterPtr(), {ns.data(), ns.size()}, {nullptr, 0}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
+      filterPtr(), {ns.data(), ns.size()}, {invalid.data(), invalid.size()}));
+  EXPECT_TRUE(typed_metadata.at(ns).Is<Protobuf::StringValue>());
+  EXPECT_TRUE(typed_metadata.at(ns).value().empty());
+
+  // A null pointer with a non-zero length violates the ABI contract and is rejected.
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
+      filterPtr(), {ns.data(), ns.size()}, {nullptr, 8}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
+      filterPtr(), {nullptr, 8}, {hello.data(), hello.size()}));
+}
+
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetAndGetDynamicMetadataNumber) {
   const std::string ns = "test.ns";
   const std::string key = "number.key";
@@ -2029,6 +2163,58 @@ TEST_F(DynamicModuleNetworkFilterHttpCalloutTest, SendHttpCalloutFailureReset) {
   filter_.reset();
 }
 
+// A callout failure reaches the module from a posted callback, which does nothing once the filter
+// is gone.
+TEST_F(DynamicModuleNetworkFilterHttpCalloutTest, SendHttpCalloutFailureIsPosted) {
+  filter_config_->on_network_filter_http_callout_done_ = testOnHttpCalloutDone;
+  g_http_callout_done_calls = 0;
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  NiceMock<Http::MockAsyncClient> async_client;
+  Http::MockAsyncClientRequest request(&async_client);
+  const Http::AsyncClient::Callbacks* captured_callback = nullptr;
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster("test_cluster"))
+      .WillRepeatedly(testing::Return(&cluster));
+  EXPECT_CALL(cluster, httpAsyncClient()).WillRepeatedly(testing::ReturnRef(async_client));
+  EXPECT_CALL(async_client, send_(testing::_, testing::_, testing::_))
+      .WillRepeatedly(
+          testing::DoAll(testing::WithArg<1>([&](const Http::AsyncClient::Callbacks& cb) {
+                           captured_callback = &cb;
+                         }),
+                         testing::Return(&request)));
+  std::vector<envoy_dynamic_module_type_module_http_header> headers = {
+      {.key_ptr = ":method", .key_length = 7, .value_ptr = "GET", .value_length = 3},
+      {.key_ptr = ":path", .key_length = 5, .value_ptr = "/test", .value_length = 5},
+      {.key_ptr = "host", .key_length = 4, .value_ptr = "example.com", .value_length = 11},
+  };
+  for (const bool destroy_filter : {false, true}) {
+    uint64_t callout_id = 0;
+    EXPECT_EQ(envoy_dynamic_module_type_http_callout_init_result_Success,
+              envoy_dynamic_module_callback_network_filter_http_callout(
+                  filterPtr(), &callout_id, {"test_cluster", 12}, headers.data(), headers.size(),
+                  {nullptr, 0}, 5000));
+    ASSERT_NE(nullptr, captured_callback);
+
+    Event::PostCb posted_cb;
+    EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+      posted_cb = std::move(cb);
+    });
+    const_cast<Http::AsyncClient::Callbacks*>(captured_callback)
+        ->onFailure(request, Http::AsyncClient::FailureReason::Reset);
+    ASSERT_NE(nullptr, posted_cb);
+    if (destroy_filter) {
+      filter_.reset();
+    }
+    EXPECT_EQ(0, g_http_callout_done_calls);
+    posted_cb();
+    EXPECT_EQ(destroy_filter ? 0 : 1, g_http_callout_done_calls);
+    if (!destroy_filter) {
+      EXPECT_EQ(callout_id, g_last_http_callout_id);
+      EXPECT_EQ(envoy_dynamic_module_type_http_callout_result_Reset, g_last_http_callout_result);
+    }
+    g_http_callout_done_calls = 0;
+  }
+}
+
 TEST_F(DynamicModuleNetworkFilterHttpCalloutTest, SendHttpCalloutFailureExceedResponseBufferLimit) {
   NiceMock<Upstream::MockThreadLocalCluster> cluster;
   NiceMock<Http::MockAsyncClient> async_client;
@@ -2494,6 +2680,406 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, GetUpstreamConnectionIdNullCal
 }
 
 // =============================================================================
+// Tests for the stream info reporting callbacks.
+// =============================================================================
+
+// Reports made before the filter sees the new connection leave the connection untouched.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, ReportingIgnoredBeforeNewConnection) {
+  EXPECT_CALL(connection_, streamInfo()).Times(0);
+  EXPECT_CALL(read_callbacks_, upstreamHost(testing::_)).Times(0);
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(testing::_)).Times(0);
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, {"10.1.2.3", 8}, 5432));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_cluster(filterPtr(),
+                                                                                 {"compute", 7}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+      filterPtr(), {"10.1.2.4", 8}, 41000));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_transport_failure_reason(
+      filterPtr(), {"refused", 7}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_local_close_reason(
+      filterPtr(), {"idle", 4}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_detected_close_type(
+      filterPtr(), envoy_dynamic_module_type_detected_close_type_RemoteReset));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_request_attempt_count(
+      filterPtr(), 2));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_record_upstream_timing(
+      filterPtr(), envoy_dynamic_module_type_upstream_timing_event_ConnectStart));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_add_upstream_wire_bytes(filterPtr(), 1, 2));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_add_downstream_wire_bytes(filterPtr(), 3, 4));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_response_flag(
+      filterPtr(), envoy_dynamic_module_type_response_flag_UpstreamConnectionFailure));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_add_custom_flag(filterPtr(), {"retried", 7}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_flush_access_log(
+      filterPtr(), envoy_dynamic_module_type_access_log_type_TcpUpstreamConnected));
+}
+
+// A buffer with a null pointer and a non-zero length is rejected before it is read.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, ReportingRejectsInvalidBuffers) {
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view{"compute"}))
+      .WillOnce(testing::Return(&cluster));
+  connection_.stream_info_.upstream_info_ = nullptr;
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  const envoy_dynamic_module_type_module_buffer invalid_buffer{nullptr, 1};
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), invalid_buffer, {"10.1.2.3", 8}, 5432));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, invalid_buffer, 5432));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_cluster(filterPtr(),
+                                                                                 invalid_buffer));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+      filterPtr(), invalid_buffer, 41000));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_transport_failure_reason(
+      filterPtr(), invalid_buffer));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_local_close_reason(
+      filterPtr(), invalid_buffer));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_add_custom_flag(filterPtr(), invalid_buffer));
+  EXPECT_EQ(nullptr, read_callbacks_.upstreamHost());
+  EXPECT_EQ(nullptr, connection_.stream_info_.upstream_info_);
+  EXPECT_EQ("", connection_.stream_info_.customFlags());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamHostNotInCluster) {
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view{"compute"}))
+      .Times(2)
+      .WillRepeatedly(testing::Return(&cluster));
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, {"10.1.2.3", 8}, 5432));
+  const Upstream::HostDescriptionConstSharedPtr host = read_callbacks_.upstreamHost();
+  ASSERT_NE(nullptr, host);
+  EXPECT_EQ("10.1.2.3:5432", host->address()->asString());
+  EXPECT_EQ("", host->hostname());
+  EXPECT_EQ(cluster.cluster_.info_.get(), &host->cluster());
+  EXPECT_EQ(host, connection_.stream_info_.upstreamInfo()->upstreamHost());
+  EXPECT_EQ("10.1.2.3:5432",
+            connection_.stream_info_.upstreamInfo()->upstreamRemoteAddress()->asString());
+  EXPECT_EQ(cluster.cluster_.info_, connection_.stream_info_.upstream_cluster_info_);
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_has_upstream_host(filterPtr()));
+
+  // An IPv6 address is given without brackets, and each host is an attempt.
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, {"::1", 3}, 5432));
+  EXPECT_EQ("[::1]:5432", read_callbacks_.upstreamHost()->address()->asString());
+  EXPECT_THAT(connection_.stream_info_.upstreamInfo()->upstreamHostsAttempted(),
+              testing::ElementsAre(host, read_callbacks_.upstreamHost()));
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamHostCreatesUpstreamInfo) {
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view{"compute"}))
+      .WillOnce(testing::Return(&cluster));
+  connection_.stream_info_.upstream_info_ = nullptr;
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, {"10.1.2.3", 8}, 5432));
+  ASSERT_NE(nullptr, connection_.stream_info_.upstream_info_);
+  EXPECT_EQ(read_callbacks_.upstreamHost(),
+            connection_.stream_info_.upstream_info_->upstreamHost());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamHostReusesClusterMember) {
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  auto member = std::make_shared<NiceMock<Upstream::MockHost>>();
+  const std::string member_hostname = "compute-0";
+  ON_CALL(*member, hostname()).WillByDefault(testing::ReturnRef(member_hostname));
+  // A logical host that moved keeps the map key of the address it was added with, and the
+  // connection keeps the address that the module reported.
+  ON_CALL(*member, address())
+      .WillByDefault(
+          testing::Return(Network::Utility::parseInternetAddressNoThrow("10.9.8.7", 5432)));
+  auto hosts = std::make_shared<Upstream::HostMap>();
+  hosts->emplace("10.1.2.3:5432", member);
+  cluster.cluster_.priority_set_.cross_priority_host_map_ =
+      std::make_shared<Upstream::FlatHostLookupMap>(hosts);
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view{"compute"}))
+      .WillOnce(testing::Return(&cluster));
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, {"10.1.2.3", 8}, 5432));
+  envoy_dynamic_module_type_envoy_buffer hostname_out = {nullptr, 0};
+  ASSERT_TRUE(envoy_dynamic_module_callback_network_filter_get_upstream_host_hostname(
+      filterPtr(), &hostname_out));
+  EXPECT_EQ(member_hostname, absl::string_view(hostname_out.ptr, hostname_out.length));
+  EXPECT_EQ("10.1.2.3:5432", read_callbacks_.upstreamHost()->address()->asString());
+  EXPECT_EQ("10.1.2.3:5432",
+            connection_.stream_info_.upstreamInfo()->upstreamHost()->address()->asString());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamHostRejectsInvalidArguments) {
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  ON_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view{"compute"}))
+      .WillByDefault(testing::Return(&cluster));
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"missing", 7}, {"10.1.2.3", 8}, 5432));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, {"compute-0", 9}, 5432));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, {"[::1]", 5}, 5432));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_host(
+      filterPtr(), {"compute", 7}, {"10.1.2.3", 8}, 65536));
+  EXPECT_EQ(nullptr, read_callbacks_.upstreamHost());
+  EXPECT_EQ(nullptr, connection_.stream_info_.upstream_cluster_info_);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamCluster) {
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  ON_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view{"compute"}))
+      .WillByDefault(testing::Return(&cluster));
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_cluster(filterPtr(),
+                                                                                 {"missing", 7}));
+  EXPECT_EQ(nullptr, connection_.stream_info_.upstream_cluster_info_);
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_cluster(filterPtr(),
+                                                                                {"compute", 7}));
+  EXPECT_EQ(cluster.cluster_.info_, connection_.stream_info_.upstream_cluster_info_);
+  EXPECT_EQ(nullptr, read_callbacks_.upstreamHost());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamLocalAddress) {
+  connection_.stream_info_.upstream_info_ = nullptr;
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+      filterPtr(), {"compute-0", 9}, 41000));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+      filterPtr(), {"10.1.2.4", 8}, 65536));
+  EXPECT_EQ(nullptr, connection_.stream_info_.upstream_info_);
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+      filterPtr(), {"10.1.2.4", 8}, 65535));
+  ASSERT_NE(nullptr, connection_.stream_info_.upstream_info_);
+  EXPECT_EQ("10.1.2.4:65535",
+            connection_.stream_info_.upstream_info_->upstreamLocalAddress()->asString());
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+      filterPtr(), {"::1", 3}, 41000));
+  EXPECT_EQ("[::1]:41000",
+            connection_.stream_info_.upstream_info_->upstreamLocalAddress()->asString());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamFailureAndCloseReasons) {
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_transport_failure_reason(
+      filterPtr(), {"connection refused", 18}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_local_close_reason(
+      filterPtr(), {"idle timeout", 12}));
+  EXPECT_EQ("connection refused",
+            connection_.stream_info_.upstreamInfo()->upstreamTransportFailureReason());
+  EXPECT_EQ("idle timeout", connection_.stream_info_.upstreamInfo()->upstreamLocalCloseReason());
+  // An empty reason may come with a null pointer.
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_transport_failure_reason(
+      filterPtr(), {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_local_close_reason(
+      filterPtr(), {nullptr, 0}));
+  EXPECT_EQ("", connection_.stream_info_.upstreamInfo()->upstreamTransportFailureReason());
+  EXPECT_EQ("", connection_.stream_info_.upstreamInfo()->upstreamLocalCloseReason());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamDetectedCloseType) {
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  for (const auto& [close_type, detected_close_type] : std::vector<
+           std::pair<envoy_dynamic_module_type_detected_close_type, StreamInfo::DetectedCloseType>>{
+           {envoy_dynamic_module_type_detected_close_type_Normal,
+            StreamInfo::DetectedCloseType::Normal},
+           {envoy_dynamic_module_type_detected_close_type_LocalReset,
+            StreamInfo::DetectedCloseType::LocalReset},
+           {envoy_dynamic_module_type_detected_close_type_RemoteReset,
+            StreamInfo::DetectedCloseType::RemoteReset}}) {
+    SCOPED_TRACE(static_cast<int>(close_type));
+    EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_detected_close_type(
+        filterPtr(), close_type));
+    EXPECT_EQ(detected_close_type,
+              connection_.stream_info_.upstreamInfo()->upstreamDetectedCloseType());
+  }
+  // A value past the last close type is rejected and leaves the close type unchanged.
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_upstream_detected_close_type(
+      filterPtr(), static_cast<envoy_dynamic_module_type_detected_close_type>(
+                       envoy_dynamic_module_type_detected_close_type_RemoteReset + 1)));
+  EXPECT_EQ(StreamInfo::DetectedCloseType::RemoteReset,
+            connection_.stream_info_.upstreamInfo()->upstreamDetectedCloseType());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetUpstreamRequestAttemptCount) {
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_upstream_request_attempt_count(
+      filterPtr(), 3));
+  EXPECT_EQ(3U, connection_.stream_info_.attemptCount().value());
+}
+
+// Each event records the time of the worker, and a later record replaces the earlier one.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, RecordUpstreamTiming) {
+  connection_.stream_info_.upstream_info_ = nullptr;
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+  // An unknown event is rejected without creating the upstream info.
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_record_upstream_timing(
+      filterPtr(), static_cast<envoy_dynamic_module_type_upstream_timing_event>(
+                       envoy_dynamic_module_type_upstream_timing_event_LastByteReceived + 1)));
+  EXPECT_EQ(nullptr, connection_.stream_info_.upstream_info_);
+
+  auto upstream_info = std::make_shared<StreamInfo::UpstreamInfoImpl>();
+  connection_.stream_info_.upstream_info_ = upstream_info;
+  StreamInfo::UpstreamTiming& timing = upstream_info->upstreamTiming();
+  for (const auto& [event, time] :
+       std::vector<std::pair<envoy_dynamic_module_type_upstream_timing_event,
+                             std::optional<MonotonicTime>*>>{
+           {envoy_dynamic_module_type_upstream_timing_event_ConnectStart,
+            &timing.upstream_connect_start_},
+           {envoy_dynamic_module_type_upstream_timing_event_ConnectComplete,
+            &timing.upstream_connect_complete_},
+           {envoy_dynamic_module_type_upstream_timing_event_HandshakeComplete,
+            &timing.upstream_handshake_complete_},
+           {envoy_dynamic_module_type_upstream_timing_event_FirstByteSent,
+            &timing.first_upstream_tx_byte_sent_},
+           {envoy_dynamic_module_type_upstream_timing_event_LastByteSent,
+            &timing.last_upstream_tx_byte_sent_},
+           {envoy_dynamic_module_type_upstream_timing_event_FirstByteReceived,
+            &timing.first_upstream_rx_byte_received_},
+           {envoy_dynamic_module_type_upstream_timing_event_LastByteReceived,
+            &timing.last_upstream_rx_byte_received_}}) {
+    SCOPED_TRACE(static_cast<int>(event));
+    EXPECT_TRUE(
+        envoy_dynamic_module_callback_network_filter_record_upstream_timing(filterPtr(), event));
+    EXPECT_EQ(simTime().monotonicTime(), *time);
+    simTime().advanceTimeWait(std::chrono::seconds(1));
+    EXPECT_TRUE(
+        envoy_dynamic_module_callback_network_filter_record_upstream_timing(filterPtr(), event));
+    EXPECT_EQ(simTime().monotonicTime(), *time);
+  }
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, AddUpstreamWireBytes) {
+  auto upstream_bytes_meter = std::make_shared<StreamInfo::BytesMeter>();
+  connection_.stream_info_.upstream_bytes_meter_ = upstream_bytes_meter;
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_network_filter_add_upstream_wire_bytes(filterPtr(), 10, 20));
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_network_filter_add_upstream_wire_bytes(filterPtr(), 1, 2));
+  EXPECT_EQ(11, upstream_bytes_meter->wireBytesReceived());
+  EXPECT_EQ(22, upstream_bytes_meter->wireBytesSent());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, AddUpstreamWireBytesWithoutMeter) {
+  connection_.stream_info_.upstream_bytes_meter_ = nullptr;
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_add_upstream_wire_bytes(filterPtr(), 10, 20));
+  EXPECT_EQ(nullptr, connection_.stream_info_.upstream_bytes_meter_);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, AddDownstreamWireBytesCreatesMeter) {
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_network_filter_add_downstream_wire_bytes(filterPtr(), 10, 20));
+  const StreamInfo::BytesMeterSharedPtr downstream_bytes_meter =
+      connection_.stream_info_.downstream_bytes_meter_;
+  ASSERT_NE(nullptr, downstream_bytes_meter);
+  // A later report adds to the same meter.
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_network_filter_add_downstream_wire_bytes(filterPtr(), 1, 2));
+  EXPECT_EQ(downstream_bytes_meter, connection_.stream_info_.downstream_bytes_meter_);
+  EXPECT_EQ(11, downstream_bytes_meter->wireBytesReceived());
+  EXPECT_EQ(22, downstream_bytes_meter->wireBytesSent());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetResponseFlag) {
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_response_flag(
+      filterPtr(), envoy_dynamic_module_type_response_flag_UpstreamConnectionFailure));
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_set_response_flag(
+      filterPtr(), envoy_dynamic_module_type_response_flag_UnconditionalDropOverload));
+  // A value past the last core flag is rejected.
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_set_response_flag(
+      filterPtr(), static_cast<envoy_dynamic_module_type_response_flag>(
+                       StreamInfo::CoreResponseFlag::LastFlag + 1)));
+  EXPECT_TRUE(connection_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::UpstreamConnectionFailure));
+  EXPECT_TRUE(connection_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::UnconditionalDropOverload));
+  EXPECT_EQ(2, connection_.stream_info_.response_flags_.size());
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, AddCustomFlag) {
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_network_filter_add_custom_flag(filterPtr(), {"retried", 7}));
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_network_filter_add_custom_flag(filterPtr(), {"slow", 4}));
+  // Empty flags, flags with whitespace and the short names of response flags are rejected.
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_add_custom_flag(filterPtr(), {"", 0}));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_add_custom_flag(filterPtr(), {"has space", 9}));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_add_custom_flag(filterPtr(), {"new\nline", 8}));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_add_custom_flag(filterPtr(), {"UF", 2}));
+  EXPECT_EQ("retried,slow", connection_.stream_info_.customFlags());
+}
+
+// =============================================================================
+// Tests for the access log callbacks.
+// =============================================================================
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, FlushAccessLog) {
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+  auto downstream_bytes_meter = std::make_shared<StreamInfo::BytesMeter>();
+  connection_.stream_info_.downstream_bytes_meter_ = downstream_bytes_meter;
+  // Without access logs a flush writes nothing and takes no snapshot, and the type is still
+  // checked.
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_flush_access_log(
+      filterPtr(), envoy_dynamic_module_type_access_log_type_TcpPeriodic));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_flush_access_log(
+      filterPtr(), envoy_dynamic_module_type_access_log_type_TcpConnectionEnd));
+  EXPECT_EQ(nullptr, downstream_bytes_meter->bytesAtLastDownstreamPeriodicLog());
+
+  auto access_log = std::make_shared<testing::StrictMock<AccessLog::MockInstance>>();
+  filter_config_->access_logs_ = {access_log};
+  EXPECT_CALL(*access_log, log(testing::_, testing::Ref(connection_.stream_info_)))
+      .WillOnce([](const Formatter::Context& log_context, const StreamInfo::StreamInfo&) {
+        EXPECT_EQ(AccessLog::AccessLogType::TcpUpstreamConnected, log_context.accessLogType());
+      })
+      .WillOnce([&](const Formatter::Context& log_context, const StreamInfo::StreamInfo&) {
+        EXPECT_EQ(AccessLog::AccessLogType::TcpPeriodic, log_context.accessLogType());
+        // The TcpUpstreamConnected flush before this one took no snapshot.
+        EXPECT_EQ(nullptr, downstream_bytes_meter->bytesAtLastDownstreamPeriodicLog());
+      });
+  // Only TcpUpstreamConnected and TcpPeriodic are flushed. The connection itself flushes
+  // TcpConnectionEnd.
+  for (int access_log_type = envoy_dynamic_module_type_access_log_type_NotSet;
+       access_log_type <= envoy_dynamic_module_type_access_log_type_UdpSessionEnd;
+       ++access_log_type) {
+    SCOPED_TRACE(access_log_type);
+    const bool flushed =
+        access_log_type == envoy_dynamic_module_type_access_log_type_TcpUpstreamConnected ||
+        access_log_type == envoy_dynamic_module_type_access_log_type_TcpPeriodic;
+    EXPECT_EQ(flushed, envoy_dynamic_module_callback_network_filter_flush_access_log(
+                           filterPtr(), static_cast<envoy_dynamic_module_type_access_log_type>(
+                                            access_log_type)));
+  }
+  EXPECT_NE(nullptr, downstream_bytes_meter->bytesAtLastDownstreamPeriodicLog());
+}
+
+// =============================================================================
 // Tests for StartTLS callbacks.
 // =============================================================================
 
@@ -2551,10 +3137,29 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, StartUpstreamSecureTransportNu
 // =============================================================================
 
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, NetworkFilterSchedulerNewDelete) {
+  EXPECT_EQ(nullptr, filter_->schedulerTargetForTest());
   auto scheduler = envoy_dynamic_module_callback_network_filter_scheduler_new(filterPtr());
   EXPECT_NE(nullptr, scheduler);
+  EXPECT_NE(nullptr, filter_->schedulerTargetForTest());
 
   envoy_dynamic_module_callback_network_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
+       NetworkFilterSchedulerCreatedBeforeReadCallbacksPostsOnceCallbacksAreSet) {
+  auto fresh_filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+  auto* scheduler = envoy_dynamic_module_callback_network_filter_scheduler_new(
+      static_cast<void*>(fresh_filter.get()));
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_network_filter_scheduler_commit(scheduler, 1);
+  testing::Mock::VerifyAndClearExpectations(&worker_thread_dispatcher_);
+
+  fresh_filter->initializeReadFilterCallbacks(read_callbacks_);
+  EXPECT_CALL(worker_thread_dispatcher_, post(_));
+  envoy_dynamic_module_callback_network_filter_scheduler_commit(scheduler, 2);
+
+  envoy_dynamic_module_callback_network_filter_scheduler_delete(scheduler);
+  fresh_filter->onEvent(Network::ConnectionEvent::LocalClose);
 }
 
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, NetworkFilterSchedulerCommit) {
@@ -2590,6 +3195,34 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, NetworkFilterConfigSchedulerCo
 
   // Clean up.
   envoy_dynamic_module_callback_network_filter_config_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, GetLoadShedPointWithoutProvider) {
+  const std::string name = "some_point";
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
+                         filter_config_.get(), {name.data(), name.size()}));
+}
+
+TEST(DynamicModuleNetworkFilterConfigTest, GetLoadShedPoint) {
+  auto dynamic_module =
+      newDynamicModule(testSharedObjectPath("network_no_op", "c"), /*do_not_close=*/false);
+  ASSERT_OK(dynamic_module);
+  Stats::IsolatedStoreImpl stats;
+  testing::StrictMock<Upstream::MockClusterManager> cluster_manager;
+  testing::StrictMock<Event::MockDispatcher> main_thread_dispatcher;
+  testing::StrictMock<Server::MockOverloadManager> overload_manager;
+  auto filter_config = newDynamicModuleNetworkFilterConfig(
+      "test_filter", "", DefaultMetricsNamespace, std::move(dynamic_module.value()),
+      cluster_manager, *stats.rootScope(), main_thread_dispatcher, overload_manager);
+  ASSERT_OK(filter_config);
+
+  testing::StrictMock<Server::MockLoadShedPoint> load_shed_point;
+  EXPECT_CALL(overload_manager, getLoadShedPoint(absl::string_view("some_point")))
+      .WillOnce(testing::Return(&load_shed_point));
+  const std::string name = "some_point";
+  EXPECT_EQ(&load_shed_point,
+            envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
+                filter_config.value().get(), {name.data(), name.size()}));
 }
 
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, NetworkFilterSchedulerCommitInvokesOnScheduled) {
@@ -2641,7 +3274,6 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
   auto scheduler = envoy_dynamic_module_callback_network_filter_scheduler_new(filterPtr());
   EXPECT_NE(nullptr, scheduler);
 
-  // Capture the posted callback.
   Event::PostCb captured_cb;
   EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
@@ -2649,13 +3281,67 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
 
   envoy_dynamic_module_callback_network_filter_scheduler_commit(scheduler, 123);
 
-  // Destroy the filter before invoking the callback.
+  // The pending event does not keep the filter alive, and is dropped when it runs.
+  std::weak_ptr<DynamicModuleNetworkFilter> weak_filter = filter_;
   filter_.reset();
-
-  // The callback should not crash even though the filter is destroyed.
+  EXPECT_TRUE(weak_filter.expired());
   captured_cb();
 
   envoy_dynamic_module_callback_network_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
+       NetworkFilterSchedulerDoesNotExtendFilterLifetime) {
+  auto* scheduler = envoy_dynamic_module_callback_network_filter_scheduler_new(filterPtr());
+  std::weak_ptr<DynamicModuleNetworkFilter> weak_filter = filter_;
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  std::thread module_thread(
+      [&]() { envoy_dynamic_module_callback_network_filter_scheduler_commit(scheduler, 7); });
+  module_thread.join();
+  ASSERT_TRUE(captured_cb);
+
+  // The filter is destroyed on this thread as soon as its last reference is dropped.
+  filter_.reset();
+  EXPECT_TRUE(weak_filter.expired());
+
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_network_filter_scheduler_commit(scheduler, 8);
+  captured_cb();
+
+  envoy_dynamic_module_callback_network_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, NetworkFilterSchedulerCommitRacesFilterTeardown) {
+  auto* scheduler = envoy_dynamic_module_callback_network_filter_scheduler_new(filterPtr());
+
+  absl::Mutex mutex;
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    absl::MutexLock lock(mutex);
+    posted.push_back(std::move(cb));
+  });
+  std::atomic<bool> started{false};
+  std::thread module_thread([&]() {
+    for (uint64_t i = 0; i < 1000; ++i) {
+      envoy_dynamic_module_callback_network_filter_scheduler_commit(scheduler, i);
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+  }
+  filter_.reset();
+  module_thread.join();
+  envoy_dynamic_module_callback_network_filter_scheduler_delete(scheduler);
+
+  // Every event posted before the teardown is dropped when it runs.
+  absl::MutexLock lock(mutex);
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
 }
 
 // Verifies `commit()` from a foreign thread before destroy posts via the cached dispatcher.
@@ -2711,14 +3397,27 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
 
   envoy_dynamic_module_callback_network_filter_config_scheduler_commit(scheduler, 456);
 
-  // Destroy the filter and config before invoking the callback.
+  // The pending event does not keep the config alive, and is dropped when it runs.
+  std::weak_ptr<DynamicModuleNetworkFilterConfig> weak_config = filter_config_;
   filter_.reset();
   filter_config_.reset();
-
-  // The callback should not crash even though the config is destroyed.
+  EXPECT_TRUE(weak_config.expired());
   captured_cb();
 
   // Clean up.
+  envoy_dynamic_module_callback_network_filter_config_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
+       NetworkFilterConfigSchedulerCommitAfterConfigDestroyedDoesNotPost) {
+  auto* scheduler = envoy_dynamic_module_callback_network_filter_config_scheduler_new(
+      static_cast<void*>(filter_config_.get()));
+  filter_.reset();
+  filter_config_.reset();
+
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_network_filter_config_scheduler_commit(scheduler, 1);
+
   envoy_dynamic_module_callback_network_filter_config_scheduler_delete(scheduler);
 }
 
@@ -2811,6 +3510,205 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, SetBufferLimits) {
   EXPECT_CALL(connection_, setBufferLimits(32768));
 
   envoy_dynamic_module_callback_network_filter_set_buffer_limits(filterPtr(), 32768);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, GetConnectionWriteBufferLength) {
+  EXPECT_CALL(connection_, writeBufferLength())
+      .WillOnce(testing::Return(std::optional<uint64_t>(7)))
+      .WillOnce(testing::Return(std::nullopt));
+
+  uint64_t length = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+      filterPtr(), &length));
+  EXPECT_EQ(7u, length);
+  // A connection that doesn't report it, such as QUIC.
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+      filterPtr(), &length));
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, WriteBufferDrainedEventsFollowTheBufferLength) {
+  filter_config_->on_network_filter_write_buffer_drained_ = testOnWriteBufferDrained;
+  g_write_buffer_drained_calls = 0;
+  std::optional<uint64_t> buffered = 0;
+  ON_CALL(connection_, writeBufferLength()).WillByDefault(testing::ReturnPointee(&buffered));
+  Network::Connection::BytesSentCb bytes_sent;
+  // Enabling twice registers one bytes-sent callback and creates one delivery callback.
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_);
+  EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
+      .WillOnce(testing::SaveArg<0>(&bytes_sent));
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+  EXPECT_CALL(worker_thread_dispatcher_, post(testing::_)).Times(0);
+
+  // A write that leaves bytes behind schedules nothing.
+  buffered = 5;
+  EXPECT_CALL(*drained_cb, scheduleCallbackCurrentIteration()).Times(0);
+  EXPECT_TRUE(bytes_sent(10));
+  testing::Mock::VerifyAndClearExpectations(drained_cb);
+  // Writes that empty the buffer schedule the delivery, and the event waits for it to run.
+  buffered = 0;
+  EXPECT_TRUE(bytes_sent(5));
+  EXPECT_TRUE(bytes_sent(1));
+  EXPECT_EQ(0u, g_write_buffer_drained_calls);
+  drained_cb->invokeCallback();
+  EXPECT_EQ(1u, g_write_buffer_drained_calls);
+  // The next write that empties the buffer schedules it again.
+  EXPECT_TRUE(bytes_sent(2));
+  drained_cb->invokeCallback();
+  EXPECT_EQ(2u, g_write_buffer_drained_calls);
+
+  // Once the filter is gone, the bytes-sent callback unregisters itself.
+  filter_.reset();
+  EXPECT_FALSE(bytes_sent(5));
+  EXPECT_EQ(2u, g_write_buffer_drained_calls);
+}
+
+// A write buffer drained event raised by a flush inside a module hook reaches the module only after
+// that hook returns.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
+       WriteBufferDrainedEventWaitsForTheHookThatFlushed) {
+  filter_config_->on_network_filter_write_buffer_drained_ = testOnWriteBufferDrained;
+  filter_config_->on_network_filter_read_ = testOnReadThatFlushes;
+  g_write_buffer_drained_calls = 0;
+  g_write_buffer_drained_calls_during_read = 0;
+  ON_CALL(connection_, writeBufferLength())
+      .WillByDefault(testing::Return(std::optional<uint64_t>(0)));
+  Network::Connection::BytesSentCb bytes_sent;
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_);
+  EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
+      .WillOnce(testing::SaveArg<0>(&bytes_sent));
+  ASSERT_TRUE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+  g_bytes_sent_during_read = &bytes_sent;
+
+  Buffer::OwnedImpl data("query");
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(data, false));
+  g_bytes_sent_during_read = nullptr;
+  EXPECT_EQ(0u, g_write_buffer_drained_calls_during_read);
+  EXPECT_EQ(0u, g_write_buffer_drained_calls);
+  ASSERT_TRUE(drained_cb->enabled_);
+  drained_cb->invokeCallback();
+  EXPECT_EQ(1u, g_write_buffer_drained_calls);
+}
+
+// The scheduled delivery checks the connection again, since it can change before it runs.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
+       WriteBufferDrainedEventRechecksTheConnectionWhenDelivered) {
+  filter_config_->on_network_filter_write_buffer_drained_ = testOnWriteBufferDrained;
+  g_write_buffer_drained_calls = 0;
+  std::optional<uint64_t> buffered = 0;
+  ON_CALL(connection_, writeBufferLength()).WillByDefault(testing::ReturnPointee(&buffered));
+  Network::Connection::BytesSentCb bytes_sent;
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_);
+  EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
+      .WillOnce(testing::SaveArg<0>(&bytes_sent));
+  ASSERT_TRUE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+  // Empties the buffer, then changes the connection before the scheduled delivery runs. The mock
+  // connection raises no close event, so only the check at delivery holds the event back.
+  const auto deliver_after = [&](const std::function<void()>& change) {
+    buffered = 0;
+    EXPECT_TRUE(bytes_sent(1));
+    ASSERT_TRUE(drained_cb->enabled_);
+    change();
+    drained_cb->invokeCallback();
+  };
+
+  deliver_after([&] { buffered = 4; });
+  EXPECT_EQ(0u, g_write_buffer_drained_calls);
+  deliver_after([&] { connection_.state_ = Network::Connection::State::Closing; });
+  EXPECT_EQ(0u, g_write_buffer_drained_calls);
+  deliver_after([&] {
+    connection_.state_ = Network::Connection::State::Closed;
+    buffered = std::nullopt;
+  });
+  EXPECT_EQ(0u, g_write_buffer_drained_calls);
+  connection_.state_ = Network::Connection::State::Open;
+  deliver_after([] {});
+  EXPECT_EQ(1u, g_write_buffer_drained_calls);
+
+  // One direction ending still lets the event through; both ending holds it back.
+  Buffer::OwnedImpl empty;
+  deliver_after([&] { filter_->onData(empty, true); });
+  EXPECT_EQ(2u, g_write_buffer_drained_calls);
+  deliver_after([&] { filter_->onWrite(empty, true); });
+  EXPECT_EQ(2u, g_write_buffer_drained_calls);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, WriteBufferDrainedEventDroppedWithTheFilter) {
+  filter_config_->on_network_filter_write_buffer_drained_ = testOnWriteBufferDrained;
+  g_write_buffer_drained_calls = 0;
+  ON_CALL(connection_, writeBufferLength())
+      .WillByDefault(testing::Return(std::optional<uint64_t>(0)));
+  Network::Connection::BytesSentCb bytes_sent;
+  testing::MockFunction<void()> drained_cb_destroyed;
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_,
+                                                                  &drained_cb_destroyed);
+  EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
+      .WillOnce(testing::SaveArg<0>(&bytes_sent));
+  ASSERT_TRUE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+  EXPECT_TRUE(bytes_sent(1));
+  ASSERT_TRUE(drained_cb->enabled_);
+
+  // The filter owns the scheduled delivery, so it goes with the filter.
+  EXPECT_CALL(drained_cb_destroyed, Call());
+  filter_.reset();
+  EXPECT_EQ(0u, g_write_buffer_drained_calls);
+}
+
+// Closing the connection cancels a scheduled delivery, and later writes schedule nothing.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, WriteBufferDrainedEventCancelledOnClose) {
+  filter_config_->on_network_filter_write_buffer_drained_ = testOnWriteBufferDrained;
+  g_write_buffer_drained_calls = 0;
+  ON_CALL(connection_, writeBufferLength())
+      .WillByDefault(testing::Return(std::optional<uint64_t>(0)));
+  Network::Connection::BytesSentCb bytes_sent;
+  testing::MockFunction<void()> drained_cb_destroyed;
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_,
+                                                                  &drained_cb_destroyed);
+  EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
+      .WillOnce(testing::SaveArg<0>(&bytes_sent));
+  ASSERT_TRUE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+  EXPECT_TRUE(bytes_sent(1));
+  ASSERT_TRUE(drained_cb->enabled_);
+
+  EXPECT_CALL(drained_cb_destroyed, Call());
+  filter_->onEvent(Network::ConnectionEvent::RemoteClose);
+  testing::Mock::VerifyAndClearExpectations(&drained_cb_destroyed);
+  EXPECT_TRUE(bytes_sent(1));
+  EXPECT_EQ(0u, g_write_buffer_drained_calls);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, WriteBufferCallbacksNeedTheConnection) {
+  filter_->setCallbacksForTest(nullptr);
+  uint64_t length = 0;
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+      filterPtr(), &length));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+  filter_->setCallbacksForTest(&read_callbacks_);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, WriteBufferDrainedEventsNeedAReportedLength) {
+  EXPECT_CALL(connection_, writeBufferLength()).WillOnce(testing::Return(std::nullopt));
+  EXPECT_CALL(connection_, addBytesSentCallback(testing::_)).Times(0);
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, OnWriteBufferDrainedInvokesModuleCallback) {
+  // A module that doesn't implement the event is fine.
+  filter_config_->on_network_filter_write_buffer_drained_ = nullptr;
+  filter_->onWriteBufferDrained();
+
+  filter_config_->on_network_filter_write_buffer_drained_ = testOnWriteBufferDrained;
+  g_write_buffer_drained_calls = 0;
+  filter_->onWriteBufferDrained();
+  EXPECT_EQ(1u, g_write_buffer_drained_calls);
 }
 
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, AboveHighWatermark) {

@@ -26,10 +26,12 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/utility.h"
+#include "source/common/tls/cert_compression.h"
 #include "source/common/tls/cert_validator/factory.h"
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
 
+#include "absl/algorithm/container.h"
 #include "absl/container/node_hash_set.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_join.h"
@@ -67,6 +69,61 @@ Ssl::CurveNIDVector getClientCurveNIDSupported(CBS& cbs) {
   }
   return cnsv;
 }
+
+namespace {
+
+// RFC 8446 section 4.2.1 allows a TLS 1.2 client to send supported_versions without 0x0304.
+bool supportedVersionsIncludesTls13(const uint8_t* data, size_t len) {
+  CBS ext, versions;
+  CBS_init(&ext, data, len);
+  if (!CBS_get_u8_length_prefixed(&ext, &versions) || CBS_len(&ext) != 0) {
+    return false;
+  }
+  while (CBS_len(&versions) > 0) {
+    uint16_t version;
+    if (!CBS_get_u16(&versions, &version)) {
+      return false;
+    }
+    if (version == TLS1_3_VERSION) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Sets `signature_algorithms` to the list in the signature_algorithms extension of the ClientHello.
+// Returns false if the extension is absent or malformed.
+bool getSignatureAlgorithms(const SSL_CLIENT_HELLO& ssl_client_hello, CBS& signature_algorithms) {
+  const uint8_t* data;
+  size_t len;
+  if (!SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_signature_algorithms,
+                                            &data, &len)) {
+    return false;
+  }
+  CBS ext;
+  CBS_init(&ext, data, len);
+  return CBS_get_u16_length_prefixed(&ext, &signature_algorithms) && CBS_len(&ext) == 0;
+}
+
+// Returns the type of the key that signs with `signature_algorithm` in a TLS 1.3 handshake, or
+// EVP_PKEY_NONE if it cannot be used for that.
+int tls13KeyType(uint16_t signature_algorithm) {
+  switch (signature_algorithm) {
+  // RFC 8446 section 4.2.3: PKCS#1 v1.5 and SHA-1 are not used for handshake signatures.
+  case SSL_SIGN_RSA_PKCS1_MD5_SHA1:
+  case SSL_SIGN_RSA_PKCS1_SHA1:
+  case SSL_SIGN_RSA_PKCS1_SHA256:
+  case SSL_SIGN_RSA_PKCS1_SHA256_LEGACY:
+  case SSL_SIGN_RSA_PKCS1_SHA384:
+  case SSL_SIGN_RSA_PKCS1_SHA512:
+  case SSL_SIGN_ECDSA_SHA1:
+    return EVP_PKEY_NONE;
+  default:
+    return SSL_get_signature_algorithm_key_type(signature_algorithm);
+  }
+}
+
+} // namespace
 
 int ServerContextImpl::alpnSelectCallback(const unsigned char** out, unsigned char* outlen,
                                           const unsigned char* in, unsigned int inlen) {
@@ -107,6 +164,13 @@ ServerContextImpl::ServerContextImpl(
     return;
   }
 
+  const CertCompression::Algorithms cert_compression =
+      CertCompression::enabledAlgorithms(config.certificateCompression(), /*quic=*/false);
+  for (const Ssl::TlsContext& ctx : tls_contexts_) {
+    CertCompression::registerAlgorithms(ctx.ssl_ctx_.get(), CertCompression::Mode::Compress,
+                                        cert_compression);
+  }
+
   // Validate certificate-level tls_params so bad values are rejected at config load rather than
   // failing every handshake. Validation happens here, and not while parsing the shared certificate
   // config, because client contexts ignore tls_params and must not be rejected for it.
@@ -135,6 +199,16 @@ ServerContextImpl::ServerContextImpl(
     }
   }
 
+  // Count the selections of each certificate, both by the certificate selector of TLS over TCP and
+  // by the QUIC proof source. The counters are set before the selector is created, so that they are
+  // also in the contexts of a selector that copies them.
+  if (!config.capabilities().provides_certificates) {
+    for (size_t i = 0; i < tls_certificates.size(); ++i) {
+      tls_contexts_[i].selected_counter_ = &createCertificateSelectedCounter(
+          certificateStatsScope(), tls_certificates[i].get().certificateName());
+    }
+  }
+
   // If creation failed, do not create the selector.
   if (add_selector) {
     tls_certificate_selector_ = config.tlsCertificateSelectorFactory().create(*this);
@@ -160,24 +234,34 @@ ServerContextImpl::ServerContextImpl(
         });
   }
 
+  // Apply the client authentication policy before hashing it for session resumption.
+  if (!config.capabilities().verifies_peer_certificates) {
+    for (auto& ctx : tls_contexts_) {
+      SET_AND_RETURN_IF_NOT_OK(cert_validator_->addClientValidationContext(
+                                   ctx.ssl_ctx_.get(), config.requireClientCertificate()),
+                               creation_status);
+    }
+  }
+
+  // Disable session resumption if the certificate validator can't reflect everything that affects
+  // whether a peer certificate is accepted in the session context ID.
+  const bool supports_session_resumption = cert_validator_->supportsSessionResumption();
+
   // Compute the session context ID hash. We use all the certificate identities,
   // since we should have a common ID for session resumption no matter what cert
   // is used. We do this early because it can fail.
   // TODO(kuat): TLS selectors do not support resumption, so session ID is not populated.
   if (!tls_certificates.empty()) {
-    absl::StatusOr<SessionContextID> id_or_error =
-        generateHashForSessionContextId(config.serverNames());
+    absl::StatusOr<SessionContextID> id_or_error = generateHashForSessionContextId(config);
     SET_AND_RETURN_IF_NOT_OK(id_or_error.status(), creation_status);
-    session_context_id_ = *id_or_error;
+    // Leaving the ID unset also makes QUIC refuse resumption.
+    if (supports_session_resumption) {
+      session_context_id_ = *id_or_error;
+    }
   }
 
   for (uint32_t i = 0; i < tls_contexts_.size(); ++i) {
     auto& ctx = tls_contexts_[i];
-    if (!config.capabilities().verifies_peer_certificates) {
-      SET_AND_RETURN_IF_NOT_OK(cert_validator_->addClientValidationContext(
-                                   ctx.ssl_ctx_.get(), config.requireClientCertificate()),
-                               creation_status);
-    }
 
     if (!parsed_alpn_protocols_.empty() && !config.capabilities().handles_alpn_selection) {
       SSL_CTX_set_alpn_select_cb(
@@ -196,7 +280,7 @@ ServerContextImpl::ServerContextImpl(
 
     // If the handshaker handles session tickets natively, don't call
     // `SSL_CTX_set_tlsext_ticket_key_cb`.
-    if (config.disableStatelessSessionResumption()) {
+    if (config.disableStatelessSessionResumption() || !supports_session_resumption) {
       SSL_CTX_set_options(ctx.ssl_ctx_.get(), SSL_OP_NO_TICKET);
     } else if (!session_ticket_keys_.empty() && !config.capabilities().handles_session_resumption) {
       SSL_CTX_set_tlsext_ticket_key_cb(
@@ -212,7 +296,7 @@ ServerContextImpl::ServerContextImpl(
           });
     }
 
-    if (config.disableStatefulSessionResumption()) {
+    if (config.disableStatefulSessionResumption() || !supports_session_resumption) {
       SSL_CTX_set_session_cache_mode(ctx.ssl_ctx_.get(), SSL_SESS_CACHE_OFF);
     }
 
@@ -257,8 +341,36 @@ ServerContextImpl::ServerContextImpl(
   }
 }
 
+namespace {
+
+// The type of a session context ID field. The values are part of every session context ID, so
+// changing one stops the resumption of the sessions that were established before.
+enum class SessionContextIdField : uint8_t {
+  CommonName = 1,
+  DnsSubjectAltName = 2,
+  UriSubjectAltName = 3,
+  IpSubjectAltName = 4,
+  IssuerDigest = 5,
+  CertificateValidationDigest = 6,
+  ServerName = 7,
+  RequireClientCertificate = 8,
+};
+
+// Hashes a field of the session context ID. With prefix_type_and_length, the type and the length
+// of the field precede its bytes, so that no two different sequences of fields hash the same bytes.
+void updateDigestForSessionContextIdField(bssl::ScopedEVP_MD_CTX& md, bool prefix_type_and_length,
+                                          SessionContextIdField field, const void* data,
+                                          size_t length) {
+  Utility::updateDigestForSessionIdField(md, prefix_type_and_length, static_cast<uint8_t>(field),
+                                         data, length);
+}
+
+} // namespace
+
 absl::StatusOr<ServerContextImpl::SessionContextID>
-ServerContextImpl::generateHashForSessionContextId(const std::vector<std::string>& server_names) {
+ServerContextImpl::generateHashForSessionContextId(const Envoy::Ssl::ServerContextConfig& config) {
+  const bool prefix_type_and_length = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.unambiguous_tls_session_context_id");
   uint8_t hash_buffer[EVP_MAX_MD_SIZE];
   unsigned hash_length = 0;
 
@@ -289,9 +401,9 @@ ServerContextImpl::generateHashForSessionContextId(const std::vector<std::string
           return absl::InvalidArgumentError("Invalid TLS context has an empty subject CN");
         }
 
-        rc =
-            EVP_DigestUpdate(md.get(), ASN1_STRING_get0_data(cn_asn1), ASN1_STRING_length(cn_asn1));
-        RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+        updateDigestForSessionContextIdField(
+            md, prefix_type_and_length, SessionContextIdField::CommonName,
+            ASN1_STRING_get0_data(cn_asn1), ASN1_STRING_length(cn_asn1));
       }
 
       unsigned san_count = 0;
@@ -302,21 +414,22 @@ ServerContextImpl::generateHashForSessionContextId(const std::vector<std::string
         for (const GENERAL_NAME* san : san_names.get()) {
           switch (san->type) {
           case GEN_IPADD:
-            rc = EVP_DigestUpdate(md.get(), ASN1_STRING_get0_data(san->d.iPAddress),
-                                  ASN1_STRING_length(san->d.iPAddress));
-            RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+            updateDigestForSessionContextIdField(
+                md, prefix_type_and_length, SessionContextIdField::IpSubjectAltName,
+                ASN1_STRING_get0_data(san->d.iPAddress), ASN1_STRING_length(san->d.iPAddress));
             ++san_count;
             break;
           case GEN_DNS:
-            rc = EVP_DigestUpdate(md.get(), ASN1_STRING_get0_data(san->d.dNSName),
-                                  ASN1_STRING_length(san->d.dNSName));
-            RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+            updateDigestForSessionContextIdField(
+                md, prefix_type_and_length, SessionContextIdField::DnsSubjectAltName,
+                ASN1_STRING_get0_data(san->d.dNSName), ASN1_STRING_length(san->d.dNSName));
             ++san_count;
             break;
           case GEN_URI:
-            rc = EVP_DigestUpdate(md.get(), ASN1_STRING_get0_data(san->d.uniformResourceIdentifier),
-                                  ASN1_STRING_length(san->d.uniformResourceIdentifier));
-            RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+            updateDigestForSessionContextIdField(
+                md, prefix_type_and_length, SessionContextIdField::UriSubjectAltName,
+                ASN1_STRING_get0_data(san->d.uniformResourceIdentifier),
+                ASN1_STRING_length(san->d.uniformResourceIdentifier));
             ++san_count;
             break;
           }
@@ -335,18 +448,42 @@ ServerContextImpl::generateHashForSessionContextId(const std::vector<std::string
       RELEASE_ASSERT(hash_length == SHA256_DIGEST_LENGTH,
                      fmt::format("invalid SHA256 hash length {}", hash_length));
 
-      rc = EVP_DigestUpdate(md.get(), hash_buffer, hash_length);
-      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      updateDigestForSessionContextIdField(md, prefix_type_and_length,
+                                           SessionContextIdField::IssuerDigest, hash_buffer,
+                                           hash_length);
     }
   }
 
-  cert_validator_->updateDigestForSessionId(md, hash_buffer, hash_length);
+  if (prefix_type_and_length) {
+    // The certificate validator hashes settings of varying length, so its digest is one field.
+    bssl::ScopedEVP_MD_CTX validation_md;
+    rc = EVP_DigestInit(validation_md.get(), EVP_sha256());
+    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    cert_validator_->updateDigestForSessionId(validation_md, hash_buffer, hash_length);
+    rc = EVP_DigestFinal(validation_md.get(), hash_buffer, &hash_length);
+    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    updateDigestForSessionContextIdField(md, prefix_type_and_length,
+                                         SessionContextIdField::CertificateValidationDigest,
+                                         hash_buffer, hash_length);
+  } else {
+    cert_validator_->updateDigestForSessionId(md, hash_buffer, hash_length);
+  }
+
+  // Hash whether a client certificate is required, so that a session established without a client
+  // certificate cannot be resumed after a client certificate becomes required.
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.tls_session_context_id_covers_client_validation")) {
+    const bool require_client_certificate = config.requireClientCertificate();
+    updateDigestForSessionContextIdField(
+        md, prefix_type_and_length, SessionContextIdField::RequireClientCertificate,
+        &require_client_certificate, sizeof(require_client_certificate));
+  }
 
   // Hash configured SNIs for this context, so that sessions cannot be resumed across different
   // filter chains, even when using the same server certificate.
-  for (const auto& name : server_names) {
-    rc = EVP_DigestUpdate(md.get(), name.data(), name.size());
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+  for (const auto& name : config.serverNames()) {
+    updateDigestForSessionContextIdField(
+        md, prefix_type_and_length, SessionContextIdField::ServerName, name.data(), name.size());
   }
 
   SessionContextID session_id;
@@ -371,10 +508,11 @@ int ServerContextImpl::sessionTicketProcess(SSL*, uint8_t* key_name, uint8_t* iv
 
   if (encrypt == 1) {
     // Encrypt
-    RELEASE_ASSERT(!session_ticket_keys_.empty(), "");
-    // TODO(ggreenway): validate in SDS that session_ticket_keys_ cannot be empty,
-    // or if we allow it to be emptied, reconfigure the context so this callback
-    // isn't set.
+    // A certificate selector can switch the handshake to a context without keys, which sends no
+    // ticket.
+    if (session_ticket_keys_.empty()) {
+      return 0;
+    }
 
     const Envoy::Ssl::ServerContextConfig::SessionTicketKey& key = session_ticket_keys_.front();
 
@@ -435,27 +573,20 @@ ServerContextImpl::getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client
   // We just need to look at signature algorithms.
   const uint16_t client_version = ssl_client_hello.version;
   if (client_version == TLS1_2_VERSION && tls_max_version_ == TLS1_3_VERSION) {
-    // If the supported_versions extension is found then we assume that the client is competent
-    // enough that just checking the signature_algorithms is sufficient.
+    // If the supported_versions extension lists TLS 1.3, the client can negotiate it and just
+    // checking the signature_algorithms is sufficient.
     const uint8_t* supported_versions_data;
     size_t supported_versions_len;
     if (SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_supported_versions,
-                                             &supported_versions_data, &supported_versions_len)) {
-      const uint8_t* signature_algorithms_data;
-      size_t signature_algorithms_len;
-      if (SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_signature_algorithms,
-                                               &signature_algorithms_data,
-                                               &signature_algorithms_len)) {
-        CBS signature_algorithms_ext, signature_algorithms;
-        CBS_init(&signature_algorithms_ext, signature_algorithms_data, signature_algorithms_len);
-        if (!CBS_get_u16_length_prefixed(&signature_algorithms_ext, &signature_algorithms) ||
-            CBS_len(&signature_algorithms_ext) != 0) {
-          return Ssl::CurveNIDVector{};
-        }
-        return getClientCurveNIDSupported(signature_algorithms);
+                                             &supported_versions_data, &supported_versions_len) &&
+        (!Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.tls_ecdsa_selection_check_supported_versions") ||
+         supportedVersionsIncludesTls13(supported_versions_data, supported_versions_len))) {
+      CBS signature_algorithms;
+      if (!getSignatureAlgorithms(ssl_client_hello, signature_algorithms)) {
+        return Ssl::CurveNIDVector{};
       }
-
-      return Ssl::CurveNIDVector{};
+      return getClientCurveNIDSupported(signature_algorithms);
     }
   }
 
@@ -488,13 +619,73 @@ ServerContextImpl::getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client
     }
     // All tls_context_ share the same set of enabled ciphers, so we can just look at the base
     // context. Per-certificate cipher_suites are applied to the per-connection SSL object after
-    // selection, so they do not differentiate the contexts here.
-    if (tls_contexts_[0].isCipherEnabled(cipher_id, client_version)) {
+    // selection, so they are not considered here; see the TODO in getClientKeyTypes().
+    const SSL_CIPHER* cipher = tls_contexts_[0].getEnabledCipher(cipher_id, client_version);
+    if (cipher != nullptr && SSL_CIPHER_get_auth_nid(cipher) == NID_auth_ecdsa) {
       return client_capabilities;
     }
   }
 
   return Ssl::CurveNIDVector{};
+}
+
+Ssl::PkeyTypeVector
+ServerContextImpl::getClientKeyTypes(const SSL_CLIENT_HELLO& ssl_client_hello) const {
+  Ssl::PkeyTypeVector key_types;
+  CBS signature_algorithms;
+  const bool has_signature_algorithms =
+      getSignatureAlgorithms(ssl_client_hello, signature_algorithms);
+  uint16_t signature_algorithm;
+
+  // A ClientHello that offers TLS 1.3 has the TLS 1.2 legacy version and lists TLS 1.3 in the
+  // supported_versions extension.
+  const uint8_t* supported_versions_data;
+  size_t supported_versions_len;
+  if (ssl_client_hello.version == TLS1_2_VERSION && tls_max_version_ == TLS1_3_VERSION &&
+      SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_supported_versions,
+                                           &supported_versions_data, &supported_versions_len) &&
+      supportedVersionsIncludesTls13(supported_versions_data, supported_versions_len)) {
+    // TLS 1.3 requires signature_algorithms to authenticate with a certificate, so without it the
+    // client supports no key.
+    while (has_signature_algorithms && CBS_get_u16(&signature_algorithms, &signature_algorithm)) {
+      const int key_type = tls13KeyType(signature_algorithm);
+      if (key_type != EVP_PKEY_NONE && key_type != EVP_PKEY_EC &&
+          !absl::c_linear_search(key_types, key_type)) {
+        key_types.push_back(key_type);
+      }
+    }
+    return key_types;
+  }
+
+  // Before TLS 1.3, the cipher suite tells the type of the key. An RSA key also needs a signature
+  // algorithm that the client offers, or before TLS 1.2 or without signature_algorithms, SHA-1
+  // (RFC 5246 section 7.4.1.4.1). RSA key exchange, which signs nothing, is not an exception, so
+  // that the selection is the same with OpenSSL.
+  bool rsa_signature = ssl_client_hello.version < TLS1_2_VERSION || !has_signature_algorithms;
+  while (!rsa_signature && CBS_get_u16(&signature_algorithms, &signature_algorithm)) {
+    // The legacy code point of PKCS#1 v1.5 with SHA-256 is only for TLS 1.3.
+    rsa_signature = signature_algorithm != SSL_SIGN_RSA_PKCS1_SHA256_LEGACY &&
+                    SSL_get_signature_algorithm_key_type(signature_algorithm) == EVP_PKEY_RSA;
+  }
+  if (!rsa_signature) {
+    return key_types;
+  }
+  CBS cipher_suites;
+  CBS_init(&cipher_suites, ssl_client_hello.cipher_suites, ssl_client_hello.cipher_suites_len);
+  uint16_t cipher_id;
+  while (CBS_get_u16(&cipher_suites, &cipher_id)) {
+    // As in getClientEcdsaCapabilities(), only the ciphers of the base context are checked.
+    // TODO(ggreenway): also check the cipher suites of each certificate, which its tls_params can
+    // override, here and in getClientEcdsaCapabilities(), before
+    // envoy.reloadable_features.tls_certificate_key_preference is enabled by default.
+    const SSL_CIPHER* cipher =
+        tls_contexts_[0].getEnabledCipher(cipher_id, ssl_client_hello.version);
+    if (cipher != nullptr && SSL_CIPHER_get_auth_nid(cipher) == NID_auth_rsa) {
+      key_types.push_back(EVP_PKEY_RSA);
+      break;
+    }
+  }
+  return key_types;
 }
 
 bool isClientOcspCapable(const SSL_CLIENT_HELLO& ssl_client_hello) {

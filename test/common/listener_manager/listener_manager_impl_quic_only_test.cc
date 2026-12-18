@@ -52,10 +52,15 @@ public:
 class ListenerManagerImplQuicOnlyTest : public ListenerManagerImplTest {
 public:
   size_t expectedNumSocketOptions() {
-    // SO_REUSEPORT, IP_PKTINFO and IP_MTU_DISCOVER/IP_DONTFRAG.
-    const size_t num_platform_independent_socket_options =
-        Runtime::runtimeFeatureEnabled("envoy.reloadable_features.udp_set_do_not_fragment") ? 3 : 2;
+    // SO_REUSEPORT and IP_PKTINFO.
+    const size_t num_platform_independent_socket_options = 2;
     size_t num_platform_dependent_socket_options = 0;
+#if defined(ENVOY_IP_DONTFRAG) || defined(ENVOY_IP_MTU_DISCOVER)
+    // IP_DONTFRAG or IP_MTU_DISCOVER.
+    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.udp_set_do_not_fragment")) {
+      ++num_platform_dependent_socket_options;
+    }
+#endif
 #ifdef SO_RXQ_OVFL
     ++num_platform_dependent_socket_options;
 #endif
@@ -183,7 +188,7 @@ filter_chain_matcher:
                    /* expected_sockopt_name */ IP_DONTFRAG,
                    /* expected_value */ 1,
                    /* expected_num_calls */ 1);
-#else
+#elif defined(ENVOY_IP_MTU_DISCOVER)
   expectSetsockopt(/* expected_sockopt_level */ IPPROTO_IP,
                    /* expected_sockopt_name */ IP_MTU_DISCOVER,
                    /* expected_value */ IP_PMTUDISC_DO,
@@ -219,7 +224,8 @@ filter_chain_matcher:
   auto& quic_socket_factory = dynamic_cast<const Quic::QuicServerTransportSocketFactory&>(
       filter_chain->transportSocketFactory());
   EXPECT_TRUE(quic_socket_factory.implementsSecureTransport());
-  auto [cert, key] = quic_socket_factory.getTlsCertificateAndKey("", nullptr);
+  auto [cert, key] =
+      quic_socket_factory.getTlsCertificateAndKey("", nullptr, /*count_selection=*/false);
   EXPECT_TRUE(cert != nullptr);
   EXPECT_TRUE(key != nullptr);
   EXPECT_TRUE(listener_factory_.socket_->socket_is_open_);
@@ -279,7 +285,7 @@ TEST_P(ListenerManagerImplQuicOnlyTest, QuicWriterFromConfig) {
                    /* expected_sockopt_name */ IP_DONTFRAG,
                    /* expected_value */ 1,
                    /* expected_num_calls */ 1);
-#else
+#elif defined(ENVOY_IP_MTU_DISCOVER)
   expectSetsockopt(/* expected_sockopt_level */ IPPROTO_IP,
                    /* expected_sockopt_name */ IP_MTU_DISCOVER,
                    /* expected_value */ IP_PMTUDISC_DO,
@@ -351,7 +357,7 @@ TEST_P(ListenerManagerImplQuicOnlyTest, QuicPacketWriterFactoryFromConfig) {
                    /* expected_sockopt_name */ IP_DONTFRAG,
                    /* expected_value */ 1,
                    /* expected_num_calls */ 1);
-#else
+#elif defined(ENVOY_IP_MTU_DISCOVER)
   expectSetsockopt(/* expected_sockopt_level */ IPPROTO_IP,
                    /* expected_sockopt_name */ IP_MTU_DISCOVER,
                    /* expected_value */ IP_PMTUDISC_DO,
@@ -452,7 +458,7 @@ udp_listener_config:
                    /* expected_sockopt_name */ IP_DONTFRAG,
                    /* expected_value */ 1,
                    /* expected_num_calls */ 1);
-#else
+#elif defined(ENVOY_IP_MTU_DISCOVER)
   expectSetsockopt(/* expected_sockopt_level */ IPPROTO_IP,
                    /* expected_sockopt_name */ IP_MTU_DISCOVER,
                    /* expected_value */ IP_PMTUDISC_DO,
@@ -514,7 +520,7 @@ listener_filters:
                    /* expected_sockopt_name */ IP_DONTFRAG,
                    /* expected_value */ 1,
                    /* expected_num_calls */ 1);
-#else
+#elif defined(ENVOY_IP_MTU_DISCOVER)
   expectSetsockopt(/* expected_sockopt_level */ IPPROTO_IP,
                    /* expected_sockopt_name */ IP_MTU_DISCOVER,
                    /* expected_value */ IP_PMTUDISC_DO,
@@ -587,7 +593,8 @@ udp_listener_config:
 
 #if defined(ENVOY_ENABLE_QUIC)
   EXPECT_THROW_WITH_REGEX(addOrUpdateListener(listener_proto), EnvoyException,
-                          "wrong transport socket config specified for quic transport socket");
+                          "Unable to unpack as "
+                          "envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport");
 #else
   EXPECT_THROW_WITH_REGEX(addOrUpdateListener(listener_proto), EnvoyException,
                           "QUIC is configured but not enabled in the build.");
@@ -901,7 +908,7 @@ udp_listener_config:
 TEST_P(ListenerManagerImplQuicOnlyTest, QuicListenerAddressUpdateIsNotInPlace) {
   const envoy::config::listener::v3::Listener listener_proto =
       parseListenerFromV3Yaml(getBasicConfig());
-  auto listener = *ListenerImpl::create(listener_proto, "", *manager_, "foo", true, false, 0);
+  auto listener = *ListenerImpl::create(listener_proto, "", *manager_, "foo", true, false, 0, 0);
   auto socket_factory = std::make_unique<testing::NiceMock<Network::MockListenSocketFactory>>();
   ON_CALL(*socket_factory, localAddress())
       .WillByDefault(

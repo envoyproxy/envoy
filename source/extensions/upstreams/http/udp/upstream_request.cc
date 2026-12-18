@@ -14,6 +14,7 @@
 #include "source/common/http/message_impl.h"
 #include "source/common/network/transport_socket_options_impl.h"
 #include "source/common/router/router.h"
+#include "source/common/upstream/udp_source_address_policy.h"
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
 
 #include "quiche/common/masque/connect_udp_datagram_payload.h"
@@ -28,21 +29,21 @@ namespace Udp {
 void UdpConnPool::newStream(Router::GenericConnectionPoolCallbacks* callbacks) {
   Envoy::Network::SocketPtr socket = createSocket(host_);
   auto source_address_selector = host_->cluster().getUpstreamLocalAddressSelector();
-  auto upstream_local_address = source_address_selector->getUpstreamLocalAddress(
-      host_->address(), /*socket_options=*/nullptr, /*transport_socket_options=*/{});
-  if (!Envoy::Network::Socket::applyOptions(upstream_local_address.socket_options_, *socket,
-                                            envoy::config::core::v3::SocketOption::STATE_PREBIND)) {
-    callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
-                             "Failed to apply socket option for UDP upstream", host_);
-    return;
-  }
-  if (upstream_local_address.address_) {
-    Envoy::Api::SysCallIntResult bind_result = socket->bind(upstream_local_address.address_);
-    if (bind_result.return_value_ < 0) {
+  const auto source_address_policy = Upstream::UdpSourceAddressPolicy::fromUpstreamLocalAddress(
+      source_address_selector->getUpstreamLocalAddress(host_->address(), /*socket_options=*/nullptr,
+                                                       /*transport_socket_options=*/{}));
+  const auto socket_setup_result = source_address_policy.prepareSocket(*socket);
+  if (!socket_setup_result.ok()) {
+    using FailureReason = Upstream::UdpSourceAddressPolicy::SocketSetupResult::FailureReason;
+    if (socket_setup_result.failure_reason_ == FailureReason::SocketOption) {
+      callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                               "Failed to apply socket option for UDP upstream", host_);
+    } else {
+      ASSERT(socket_setup_result.failure_reason_ == FailureReason::Bind);
       callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
                                "Failed to bind for UDP upstream", host_);
-      return;
     }
+    return;
   }
 
   const Network::ConnectionInfoProvider& connection_info_provider =
@@ -119,9 +120,22 @@ void UdpUpstream::onSocketReadReady() {
   const Api::IoErrorPtr result = Network::Utility::readPacketsFromSocket(
       socket_->ioHandle(), *socket_->connectionInfoProvider().localAddress(), *this,
       dispatcher_.timeSource(), /*allow_gro=*/true, /*allow_mmsg=*/true, packets_dropped);
+
+  // Delivering data downstream may reset the stream, which closes the socket and may destroy this
+  // object, so the capsules are delivered in one batch after the socket read loop is done. They
+  // are moved to a local buffer first since this object may not outlive decodeData().
+  Buffer::OwnedImpl capsules;
+  capsules.move(pending_capsules_);
+  const std::shared_ptr<bool> alive = alive_;
+  if (capsules.length() > 0 && upstream_to_downstream_ != nullptr) {
+    bytes_meter_->addWireBytesReceived(capsules.length());
+    upstream_to_downstream_->decodeData(capsules, /*end_stream=*/false);
+  }
+  if (!*alive || upstream_to_downstream_ == nullptr) {
+    return;
+  }
   if (result == nullptr) {
     socket_->ioHandle().activateFileEvents(Event::FileReadyType::Read);
-    return;
   }
 }
 
@@ -131,15 +145,13 @@ void UdpUpstream::processPacket(Network::Address::InstanceConstSharedPtr /*local
                                 Network::Address::InstanceConstSharedPtr /*peer_address*/,
                                 Buffer::InstancePtr buffer, MonotonicTime /*receive_time*/,
                                 uint8_t /*tos*/, Buffer::OwnedImpl /*saved_cmsg*/) {
-  std::string data = buffer->toString();
+  // Serializes right away so that only the payload bytes are kept until the delivery, rather than
+  // the whole receive buffer.
+  const std::string data = buffer->toString();
   quiche::ConnectUdpDatagramUdpPacketPayload payload(data);
   quiche::QuicheBuffer serialized_capsule =
       SerializeCapsule(quiche::Capsule::Datagram(payload.Serialize()), &capsule_buffer_allocator_);
-
-  Buffer::InstancePtr capsule_data = std::make_unique<Buffer::OwnedImpl>();
-  capsule_data->add(serialized_capsule.AsStringView());
-  bytes_meter_->addWireBytesReceived(capsule_data->length());
-  upstream_to_downstream_->decodeData(*capsule_data, /*end_stream=*/false);
+  pending_capsules_.add(serialized_capsule.AsStringView());
 }
 
 bool UdpUpstream::OnCapsule(const quiche::Capsule& capsule) {
@@ -172,6 +184,9 @@ bool UdpUpstream::OnCapsule(const quiche::Capsule& capsule) {
 }
 
 void UdpUpstream::OnCapsuleParseFailure(absl::string_view error_message) {
+  if (upstream_to_downstream_ == nullptr) {
+    return;
+  }
   upstream_to_downstream_->onResetStream(Envoy::Http::StreamResetReason::ProtocolError,
                                          error_message);
 }

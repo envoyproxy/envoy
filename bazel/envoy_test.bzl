@@ -18,6 +18,7 @@ load(
     "tcmalloc_external_deps",
 )
 load(":envoy_pch.bzl", "envoy_pch_copts", "envoy_pch_deps")
+load(":envoy_rbe.bzl", _envoy_exec_properties = "envoy_exec_properties")
 load(":envoy_select.bzl", "deprecate_repository")
 
 _APPLE = Label("//bazel:apple")
@@ -27,11 +28,12 @@ _MSAN_BUILD = Label("//bazel:msan_build")
 _BENCHMARK_MAIN_LIB = Label("//test/benchmark:main_lib")
 _BENCHMARK_MAIN_SRC = Label("//test/benchmark:main.cc")
 _ENABLE_EXPORTED_SYMBOLS = Label("//bazel:enable_exported_symbols")
-_ENGFLOW_RBE_X86_64 = Label("//bazel:engflow_rbe_x86_64")
 _EXPORTED_SYMBOLS = Label("//bazel:exported_symbols.txt")
 _EXPORTED_SYMBOLS_APPLE = Label("//bazel:exported_symbols_apple.txt")
 _EXPORTED_SYMBOLS_WINDOWS = Label("//bazel:exported_symbols_windows.def")
 _FUZZING_ENGINE = Label("//bazel:fuzzing_engine")
+
+envoy_exec_properties = _envoy_exec_properties
 _LIBFUZZER = Label("//bazel:libfuzzer")
 _LIBFUZZER_COVERAGE = Label("//bazel:libfuzzer_coverage")
 _LINUX = Label("//bazel:linux")
@@ -78,7 +80,7 @@ def _envoy_cc_test_infrastructure_library(
         include_prefix = include_prefix,
         alwayslink = alwayslink,
         linkstatic = envoy_linkstatic(),
-        **kargs
+        **kargs,
     )
 
 def _envoy_test_default_exported_symbols():
@@ -130,7 +132,8 @@ def envoy_cc_fuzz_test(
         deps = [],
         tags = [],
         **kwargs):
-    exec_properties = envoy_exec_properties(rbe_pool, exec_properties)
+    lib_exec_properties = envoy_exec_properties(rbe_pool, exec_properties, test = False, link = True)
+    exec_properties = envoy_exec_properties(rbe_pool, exec_properties, link = True)
     if not (corpus.startswith("//") or corpus.startswith(":") or corpus.startswith("@")):
         corpus_name = name + "_corpus_files"
         native.filegroup(
@@ -143,13 +146,13 @@ def envoy_cc_fuzz_test(
     test_lib_name = name + "_lib"
     envoy_cc_test_library(
         name = test_lib_name,
-        exec_properties = exec_properties,
+        exec_properties = lib_exec_properties,
         deps = deps + envoy_stdlib_deps() + [
             Label("//test/fuzz:fuzz_runner_lib"),
             _TEST_VERSION_LINKSTAMP,
         ],
-        tags = tags,
-        **kwargs
+        tags = tags + ["skip_on_windows"],
+        **kwargs,
     )
 
     cc_test(
@@ -179,7 +182,7 @@ def envoy_cc_fuzz_test(
             ],
         }) + deprecate_repository("envoy_cc_fuzz_test", repository),
         size = size,
-        tags = ["fuzz_target"] + tags,
+        tags = ["fuzz_target"] + tags + ["skip_on_windows"],
     )
 
     fuzzing_decoration(
@@ -196,12 +199,6 @@ def envoy_test_env(env = {}):
         _ASAN_BUILD: {"ASAN_SYMBOLIZER_PATH": "$(location @llvm_toolchain_llvm//:symbolizer)"},
         _TSAN_BUILD: {"TSAN_SYMBOLIZER_PATH": "$(location @llvm_toolchain_llvm//:symbolizer)"},
         _MSAN_BUILD: {"MSAN_SYMBOLIZER_PATH": "$(location @llvm_toolchain_llvm//:symbolizer)"},
-        "//conditions:default": {},
-    })
-
-def envoy_exec_properties(rbe_pool = None, exec_properties = {}):
-    return exec_properties | select({
-        _ENGFLOW_RBE_X86_64: {"Pool": rbe_pool} if rbe_pool else {},
         "//conditions:default": {},
     })
 
@@ -229,7 +226,7 @@ def envoy_cc_test(
         exec_properties = {},
         target_compatible_with = []):
     coverage_tags = tags + ([] if coverage else ["nocoverage"])
-    exec_properties = envoy_exec_properties(rbe_pool, exec_properties)
+    exec_properties = envoy_exec_properties(rbe_pool, exec_properties, link = True)
     cc_test(
         name = name,
         srcs = srcs,
@@ -269,7 +266,7 @@ def envoy_cc_dyn_module_test(
     envoy_cc_test(
         name,
         linkopts = _envoy_test_default_exported_symbols(),
-        **kargs
+        **kargs,
     )
 
 # Envoy C++ test related libraries (that want gtest, gmock) should be specified
@@ -289,7 +286,7 @@ def envoy_cc_test_library(
         copts = [],
         alwayslink = 1,
         **kargs):
-    exec_properties = envoy_exec_properties(rbe_pool, exec_properties)
+    exec_properties = envoy_exec_properties(rbe_pool, exec_properties, test = False, link = True)
     disable_pch = kargs.pop("disable_pch", True)
     _envoy_cc_test_infrastructure_library(
         name,
@@ -305,7 +302,7 @@ def envoy_cc_test_library(
         alwayslink = alwayslink,
         disable_pch = disable_pch,
         exec_properties = exec_properties,
-        **kargs
+        **kargs,
     )
 
 # Envoy test binaries should be specified with this function.
@@ -327,7 +324,7 @@ def envoy_cc_test_binary(
         ],
         stamp = stamp,
         linkstatic = linkstatic,
-        **kargs
+        **kargs,
     )
 
 # Envoy benchmark binaries should be specified with this function. bazel run
@@ -347,7 +344,7 @@ def envoy_cc_benchmark_binary(
         # `@tclap` intentionally resolves in the caller's repo mapping so downstream
         # bzlmod consumers must declare it in their MODULE.bazel.
         deps = deps + [_BENCHMARK_MAIN_LIB, "@tclap"] + deprecate_repository("envoy_cc_benchmark_binary", repository),
-        **kargs
+        **kargs,
     )
 
 # Envoy benchmark binaries loading dynamic modules should be specified with this function. bazel run
@@ -363,7 +360,7 @@ def envoy_cc_benchmark_dyn_module_binary(
         srcs = srcs + [_BENCHMARK_MAIN_SRC],
         deps = deps + [_BENCHMARK_MAIN_LIB, "@tclap"] + deprecate_repository("envoy_cc_benchmark_dyn_module_binary", repository),
         linkopts = _envoy_test_default_exported_symbols(),
-        **kargs
+        **kargs,
     )
 
 # Tests to validate that Envoy benchmarks run successfully should be specified
@@ -387,7 +384,7 @@ def envoy_benchmark_test(
         exec_properties = exec_properties,
         args = ["$(rlocationpath %s)" % native.package_relative_label(benchmark_binary)],
         tags = tags + ["no_san", "nocoverage"],
-        **kargs
+        **kargs,
     )
 
 # Envoy Python test binaries should be specified with this function.
@@ -399,7 +396,7 @@ def envoy_py_test_binary(
     py_binary(
         name = name,
         deps = deps + [envoy_external_dep_path(dep) for dep in external_deps],
-        **kargs
+        **kargs,
     )
 
 # Envoy py_tests should be specified with this function.
@@ -411,7 +408,7 @@ def envoy_py_test(
     py_test(
         name = name,
         deps = deps + [envoy_external_dep_path(dep) for dep in external_deps],
-        **kargs
+        **kargs,
     )
 
 # Envoy C++ mock targets should be specified with this function.
@@ -444,7 +441,7 @@ def envoy_sh_test(
             data = srcs + data + cc_binary,
             tags = tags,
             deps = ["//test/test_common:environment_lib"] + cc_binary,
-            **kargs
+            **kargs,
         )
 
     else:
@@ -454,5 +451,5 @@ def envoy_sh_test(
             data = srcs + data + cc_binary,
             args = srcs,
             tags = tags + ["nocoverage"],
-            **kargs
+            **kargs,
         )

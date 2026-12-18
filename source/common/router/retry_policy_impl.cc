@@ -1,9 +1,18 @@
 #include "source/common/router/retry_policy_impl.h"
 
 #include <memory>
+#include <string>
+#include <utility>
 
+#include "envoy/registry/registry.h"
+#include "envoy/router/retry.h"
+
+#include "source/common/common/assert.h"
+#include "source/common/common/fmt.h"
 #include "source/common/common/logger.h"
 #include "source/common/config/utility.h"
+#include "source/common/protobuf/protobuf.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/router/reset_header_parser.h"
 #include "source/common/router/retry_state_impl.h"
 #include "source/common/upstream/retry_factory.h"
@@ -24,6 +33,36 @@ RetryPolicyImpl::create(const envoy::config::route::v3::RetryPolicy& retry_polic
   return ret;
 }
 
+absl::StatusOr<RetryPolicyConstSharedPtr> RetryPolicyImpl::createFromTypedConfig(
+    const Protobuf::Any& typed_config, ProtobufMessage::ValidationVisitor& validation_visitor,
+    Server::Configuration::CommonFactoryContext& common_context) {
+  auto type_or_error = Envoy::Config::Utility::getFactoryTypeOrStatus(typed_config);
+  RETURN_IF_NOT_OK_REF(type_or_error.status());
+  auto* factory =
+      type_or_error->empty()
+          ? nullptr
+          : Registry::FactoryRegistry<RetryPolicyFactory>::getFactoryByType(*type_or_error);
+  if (factory == nullptr) {
+    return absl::InvalidArgumentError(
+        fmt::format("Didn't find a registered RetryPolicyFactory implementation for type: '{}'",
+                    *type_or_error));
+  }
+  ProtobufTypes::MessagePtr config = factory->createEmptyConfigProto();
+  if (config == nullptr || config->GetTypeName() == "google.protobuf.Empty") {
+    return absl::InvalidArgumentError(fmt::format(
+        "Invalid empty config proto from RetryPolicyFactory for type: '{}'", *type_or_error));
+  }
+  RETURN_IF_NOT_OK(
+      Envoy::Config::Utility::translateOpaqueConfig(typed_config, validation_visitor, *config));
+  auto policy_or_error = factory->createRetryPolicy(*config, validation_visitor, common_context);
+  RETURN_IF_NOT_OK_REF(policy_or_error.status());
+  if (*policy_or_error == nullptr) {
+    return absl::InvalidArgumentError(
+        fmt::format("RetryPolicyFactory returned null policy for type: '{}'", *type_or_error));
+  }
+  return policy_or_error;
+}
+
 RetryPolicyConstSharedPtr RetryPolicyImpl::DefaultRetryPolicy = std::make_shared<RetryPolicyImpl>();
 
 RetryPolicyImpl::RetryPolicyImpl(const envoy::config::route::v3::RetryPolicy& retry_policy,
@@ -34,7 +73,6 @@ RetryPolicyImpl::RetryPolicyImpl(const envoy::config::route::v3::RetryPolicy& re
           retry_policy.retriable_headers(), common_context)),
       retriable_request_headers_(Http::HeaderUtility::buildHeaderMatcherVector(
           retry_policy.retriable_request_headers(), common_context)),
-      validation_visitor_(&validation_visitor),
       refresh_cluster_on_retry_(retry_policy.refresh_cluster_on_retry()) {
   per_try_timeout_ =
       std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(retry_policy, per_try_timeout, 0));
@@ -63,9 +101,11 @@ RetryPolicyImpl::RetryPolicyImpl(const envoy::config::route::v3::RetryPolicy& re
   if (!retry_priority.name().empty()) {
     auto& factory =
         Envoy::Config::Utility::getAndCheckFactory<Upstream::RetryPriorityFactory>(retry_priority);
-    retry_priority_config_ =
-        std::make_pair(&factory, Envoy::Config::Utility::translateToFactoryConfig(
-                                     retry_priority, validation_visitor, factory));
+    auto config = Envoy::Config::Utility::translateToFactoryConfig(retry_priority,
+                                                                   validation_visitor, factory);
+    auto factory_cb_or_error = factory.createRetryPriorityFactoryCb(*config, validation_visitor);
+    SET_AND_RETURN_IF_NOT_OK(factory_cb_or_error.status(), creation_status);
+    retry_priority_factory_cb_ = std::move(*factory_cb_or_error);
   }
 
   Upstream::RetryExtensionFactoryContextImpl factory_context(common_context.singletonManager());
@@ -137,12 +177,11 @@ std::vector<Upstream::RetryHostPredicateSharedPtr> RetryPolicyImpl::retryHostPre
 }
 
 Upstream::RetryPrioritySharedPtr RetryPolicyImpl::retryPriority() const {
-  if (retry_priority_config_.first == nullptr) {
+  if (retry_priority_factory_cb_ == nullptr) {
     return nullptr;
   }
 
-  return retry_priority_config_.first->createRetryPriority(*retry_priority_config_.second,
-                                                           *validation_visitor_, num_retries_);
+  return retry_priority_factory_cb_(num_retries_);
 }
 
 RetryStatePtr RetryPolicyImpl::createRetryState(
@@ -151,6 +190,18 @@ RetryStatePtr RetryPolicyImpl::createRetryState(
     Upstream::ResourcePriority priority, OptRef<StreamInfo::StreamInfo> /*stream_info*/) const {
   return RetryStateImpl::create(*this, request_headers, cluster, context, dispatcher, priority);
 }
+
+absl::StatusOr<RetryPolicyConstSharedPtr>
+DefaultRetryPolicyFactory::createRetryPolicy(const Protobuf::Message& config,
+                                             ProtobufMessage::ValidationVisitor& validation_visitor,
+                                             Server::Configuration::CommonFactoryContext& context) {
+  return RetryPolicyImpl::create(
+      MessageUtil::downcastAndValidate<const envoy::config::route::v3::RetryPolicy&>(
+          config, validation_visitor),
+      validation_visitor, context);
+}
+
+REGISTER_FACTORY(DefaultRetryPolicyFactory, RetryPolicyFactory);
 
 } // namespace Router
 } // namespace Envoy

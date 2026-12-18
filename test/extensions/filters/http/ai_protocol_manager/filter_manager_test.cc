@@ -918,6 +918,70 @@ TEST_F(FilterManagerTest, RequestAndResponseShareFilterInstancesInReverseOrder) 
   resp_out_manager.onDestroy();
 }
 
+class RequestOnlyFilter : public AiFilter {
+public:
+  explicit RequestOnlyFilter(std::vector<std::string>& trace) : trace_(trace) {}
+
+  bool handlesResponse() const override { return false; }
+
+  Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
+                                       AiRequestPropagator propagate_request,
+                                       LocalReplier) override {
+    ASSIGN_OR_CO_RETURN(AiRequestPtr req, co_await std::move(receive_request)());
+    trace_.push_back("decode:request_only");
+    co_return co_await std::move(propagate_request)(std::move(req));
+  }
+
+  Coroutine::Task<absl::Status> encodeSSE(SseStreamReceiver, SseStreamPropagator) override {
+    trace_.push_back("encode:request_only_should_not_run");
+    co_return absl::InternalError("request-only filter should not be invoked on response");
+  }
+
+private:
+  std::vector<std::string>& trace_;
+};
+
+TEST_F(FilterManagerTest, HasResponseFiltersReflectsChainAndSkipsRequestOnlyOnResponse) {
+  {
+    FilterManager empty_manager({});
+    EXPECT_FALSE(empty_manager.hasResponseFilters());
+  }
+  {
+    std::vector<std::string> trace;
+    FilterManager request_only_manager({std::make_shared<RequestOnlyFilter>(trace)});
+    EXPECT_FALSE(request_only_manager.hasResponseFilters());
+  }
+  {
+    std::vector<std::string> trace;
+    FilterManager mixed_manager({std::make_shared<RequestOnlyFilter>(trace),
+                                 std::make_shared<BidirectionalTracingFilter>("B", trace)});
+    EXPECT_TRUE(mixed_manager.hasResponseFilters());
+
+    JsonWithExtBuf req_doc;
+    req_doc.setJson(nlohmann::json{{"model", "gpt-4"}});
+    bool req_completed = false;
+    mixed_manager.startRequest(std::move(req_doc), &buffer_manager_, *dispatcher_, stream_info_,
+                               [&req_completed](absl::Status s) { req_completed = s.ok(); });
+    drain();
+    ASSERT_TRUE(req_completed);
+
+    FakeBridge resp_bridge(*dispatcher_);
+    BufferManager resp_out_manager(BufferManager::Config{}, factory_, resp_bridge);
+    bool resp_completed = false;
+    mixed_manager.startSseResponse(factory_, resp_bridge, resp_out_manager,
+                                   [&resp_completed](absl::Status s) { resp_completed = s.ok(); });
+
+    Buffer::OwnedImpl sse_input;
+    sse_input.add("data: {\"ok\":true}\n\n");
+    mixed_manager.onResponseData(sse_input, /*end_stream=*/true);
+    drain();
+    ASSERT_TRUE(resp_completed);
+
+    EXPECT_EQ(trace, (std::vector<std::string>{"decode:request_only", "decode:B", "encode:B"}));
+    resp_out_manager.onDestroy();
+  }
+}
+
 } // namespace
 } // namespace AiProtocolManager
 } // namespace HttpFilters

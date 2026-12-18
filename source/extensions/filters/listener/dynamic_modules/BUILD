@@ -14,11 +14,13 @@ envoy_cc_library(
     srcs = ["filter_config.cc"],
     hdrs = ["filter_config.h"],
     deps = [
+        "//envoy/server/overload:load_shed_point_interface",
         "//envoy/stats:stats_interface",
         "//envoy/upstream:cluster_manager_interface",
         "//source/common/config:utility_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/dynamic_modules:metric_registry",
+        "//source/extensions/dynamic_modules:scheduler_lib",
     ],
 )
 
@@ -45,6 +47,7 @@ envoy_cc_library(
         "//source/common/stats:utility_lib",
         "//source/extensions/dynamic_modules:abi_context_accessors_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//source/extensions/dynamic_modules:scheduler_lib",
     ],
 )
 
@@ -56,6 +59,7 @@ envoy_cc_extension(
         ":filter_config_lib",
         ":filter_lib",
         "//source/common/protobuf:utility_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/filters/listener/dynamic_modules/v3:pkg_cc_proto",
     ],
 )

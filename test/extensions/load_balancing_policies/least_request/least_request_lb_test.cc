@@ -368,6 +368,7 @@ TEST_P(LeastRequestLoadBalancerTest, WeightImbalanceCallbacks) {
 }
 
 TEST_P(LeastRequestLoadBalancerTest, SlowStartWithDefaultParams) {
+  const auto initial_time = simTime().monotonicTime();
   envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
   LeastRequestLoadBalancer lb_2{priority_set_, nullptr, stats_,       runtime_,
                                 random_,       50,      lr_lb_config, simTime()};
@@ -376,13 +377,14 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWithDefaultParams) {
   EXPECT_EQ(std::chrono::milliseconds(0), slow_start_window);
   const auto latest_host_added_time =
       EdfLoadBalancerBasePeer::latestHostAddedTime(static_cast<EdfLoadBalancerBase&>(lb_2));
-  EXPECT_EQ(std::chrono::milliseconds(0), latest_host_added_time);
+  EXPECT_EQ(initial_time, latest_host_added_time);
   const auto slow_start_min_weight_percent =
       EdfLoadBalancerBasePeer::slowStartMinWeightPercent(static_cast<EdfLoadBalancerBase&>(lb_2));
   EXPECT_DOUBLE_EQ(slow_start_min_weight_percent, 0.1);
 }
 
 TEST_P(LeastRequestLoadBalancerTest, SlowStartNoWait) {
+  const auto initial_time = simTime().monotonicTime();
   envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
   lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
   lr_lb_config.mutable_active_request_bias()->set_runtime_key("ar_bias");
@@ -400,7 +402,7 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartNoWait) {
 
   auto latest_host_added_time =
       EdfLoadBalancerBasePeer::latestHostAddedTime(static_cast<EdfLoadBalancerBase&>(lb_2));
-  EXPECT_EQ(std::chrono::milliseconds(1000), latest_host_added_time);
+  EXPECT_EQ(initial_time + std::chrono::milliseconds(1000), latest_host_added_time);
 
   // Advance time, so that host is no longer in slow start.
   simTime().advanceTimeWait(std::chrono::seconds(56));
@@ -415,7 +417,7 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartNoWait) {
 
   latest_host_added_time =
       EdfLoadBalancerBasePeer::latestHostAddedTime(static_cast<EdfLoadBalancerBase&>(lb_2));
-  EXPECT_EQ(std::chrono::milliseconds(62000), latest_host_added_time);
+  EXPECT_EQ(initial_time + std::chrono::milliseconds(62000), latest_host_added_time);
 
   // host2 is 10 secs in slow start, the weight is scaled with time factor max(10/60, 0.1) = 0.16.
   simTime().advanceTimeWait(std::chrono::seconds(10));
@@ -449,6 +451,7 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartNoWait) {
 }
 
 TEST_P(LeastRequestLoadBalancerTest, SlowStartWithActiveHC) {
+  const auto initial_time = simTime().monotonicTime();
   envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
   lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(10);
   lr_lb_config.mutable_slow_start_config()->mutable_aggression()->set_runtime_key("aggression");
@@ -469,7 +472,7 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWithActiveHC) {
   hostSet().runCallbacks(hosts_added, {});
   auto latest_host_added_time =
       EdfLoadBalancerBasePeer::latestHostAddedTime(static_cast<EdfLoadBalancerBase&>(lb_2));
-  EXPECT_EQ(std::chrono::milliseconds(0), latest_host_added_time);
+  EXPECT_EQ(initial_time, latest_host_added_time);
   simTime().advanceTimeWait(std::chrono::seconds(5));
 
   hosts_added.clear();
@@ -481,7 +484,7 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWithActiveHC) {
   hostSet().runCallbacks(hosts_added, {});
   latest_host_added_time =
       EdfLoadBalancerBasePeer::latestHostAddedTime(static_cast<EdfLoadBalancerBase&>(lb_2));
-  EXPECT_EQ(std::chrono::milliseconds(7000), latest_host_added_time);
+  EXPECT_EQ(initial_time + std::chrono::milliseconds(7000), latest_host_added_time);
 
   simTime().advanceTimeWait(std::chrono::seconds(1));
   host1->healthFlagClear(Host::HealthFlag::FAILED_ACTIVE_HC);
@@ -555,6 +558,136 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWithActiveHC) {
   EXPECT_EQ(hostSet().healthy_hosts_[0], lb_2.chooseHost(nullptr).host);
   EXPECT_EQ(hostSet().healthy_hosts_[1], lb_2.chooseHost(nullptr).host);
   EXPECT_EQ(hostSet().healthy_hosts_[0], lb_2.chooseHost(nullptr).host);
+}
+
+// A balancer built with slow start starts on an EDF schedule, since its slow start clock starts at
+// construction. Once the window ends with no host update, the next pick rebuilds the schedulers and
+// least request goes back to its unweighted selection.
+TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndRestoresUnweightedPick) {
+  envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
+  lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  lr_lb_config.set_selection_method(
+      envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest::FULL_SCAN);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  LeastRequestLoadBalancer lb_2{priority_set_, nullptr, stats_,       runtime_,
+                                random_,       50,      lr_lb_config, simTime()};
+  EXPECT_LT(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  hostSet().healthy_hosts_[0]->stats().rq_active_.set(5);
+
+  // A full scan picks the host with fewer active requests every time.
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(hostSet().healthy_hosts_[1], lb_2.chooseHost(nullptr).host);
+  }
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+}
+
+// A host added after the rebuild starts a second window, and the first pick after it rebuilds
+// again.
+TEST_P(LeastRequestLoadBalancerTest, SlowStartSecondWindowEndRebuildsAgain) {
+  envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
+  lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  lr_lb_config.set_selection_method(
+      envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest::FULL_SCAN);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  LeastRequestLoadBalancer lb_2{priority_set_, nullptr, stats_,       runtime_,
+                                random_,       50,      lr_lb_config, simTime()};
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  EXPECT_NE(nullptr, lb_2.chooseHost(nullptr).host);
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+
+  auto host3 = makeTestHost(info_, "tcp://127.0.0.1:82");
+  hostSet().healthy_hosts_.push_back(host3);
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  hostSet().runCallbacks({host3}, {});
+  EXPECT_LT(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  hostSet().healthy_hosts_[0]->stats().rq_active_.set(5);
+  hostSet().healthy_hosts_[1]->stats().rq_active_.set(5);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(host3, lb_2.chooseHost(nullptr).host);
+  }
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+}
+
+// A peek also rebuilds the schedulers once the window has ended. Least request's unweighted peek
+// predicts no host, so preconnecting stops as it does for a balancer built without slow start.
+TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndRebuildsOnPeek) {
+  envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
+  lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  LeastRequestLoadBalancer lb_2{priority_set_, nullptr, stats_,       runtime_,
+                                random_,       50,      lr_lb_config, simTime()};
+  EXPECT_LT(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+
+  EXPECT_NE(nullptr, lb_2.peekAnotherHost(nullptr));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  EXPECT_EQ(nullptr, lb_2.peekAnotherHost(nullptr));
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+}
+
+// Hosts whose weights differ keep an EDF schedule after the window ends, rebuilt with the full
+// weights. Without the rebuild the heavy host takes every one of the first eight picks with the
+// seed pinned at 0.
+TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsWeightedSchedule) {
+  envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
+  lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  EXPECT_CALL(random_, random()).WillRepeatedly(Return(0));
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80", 1),
+                              makeTestHost(info_, "tcp://127.0.0.1:81", 3)};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  LeastRequestLoadBalancer lb_2{priority_set_, nullptr, stats_,       runtime_,
+                                random_,       50,      lr_lb_config, simTime()};
+  const size_t schedulers = EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2);
+  EXPECT_LT(0, schedulers);
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  int light = 0;
+  int heavy = 0;
+  for (int i = 0; i < 8; ++i) {
+    const auto host = lb_2.chooseHost(nullptr).host;
+    light += host == hostSet().healthy_hosts_[0] ? 1 : 0;
+    heavy += host == hostSet().healthy_hosts_[1] ? 1 : 0;
+  }
+  EXPECT_GE(light, 1);
+  EXPECT_GE(heavy, 5);
+  EXPECT_EQ(8, light + heavy);
+  EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+}
+
+// The guard is read on each pick rather than latched at construction, so turning it off and back
+// on reaches a balancer that exists.
+TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
+  lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  LeastRequestLoadBalancer lb_2{priority_set_, nullptr, stats_,       runtime_,
+                                random_,       50,      lr_lb_config, simTime()};
+  const size_t schedulers = EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2);
+  EXPECT_LT(0, schedulers);
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.edf_lb_refresh_after_slow_start", "false"}});
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  EXPECT_NE(nullptr, lb_2.chooseHost(nullptr).host);
+  EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
+
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.edf_lb_refresh_after_slow_start", "true"}});
+  EXPECT_NE(nullptr, lb_2.chooseHost(nullptr).host);
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
 }
 
 INSTANTIATE_TEST_SUITE_P(PrimaryOrFailoverAndLegacyOrNew, LeastRequestLoadBalancerTest,

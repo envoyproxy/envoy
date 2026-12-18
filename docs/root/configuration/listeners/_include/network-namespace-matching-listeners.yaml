@@ -1,0 +1,54 @@
+static_resources:
+  listeners:
+  - name: production_listener
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 8080
+        network_namespace_filepath: "/var/run/netns/production"
+    filter_chains:
+    -  # Production-specific configuration
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: production
+          cluster: production
+
+  - name: staging_listener
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 8080  # Same port, different namespace
+        network_namespace_filepath: "/var/run/netns/staging"
+    filter_chains:
+    -  # Staging-specific configuration
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: staging
+          cluster: staging
+  clusters:
+  - name: production
+    type: STATIC
+    load_assignment:
+      cluster_name: production
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 10001
+  - name: staging
+    type: STATIC
+    load_assignment:
+      cluster_name: staging
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 10002

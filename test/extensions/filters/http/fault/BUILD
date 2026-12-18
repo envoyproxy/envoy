@@ -16,7 +16,13 @@ envoy_extension_cc_test(
     name = "fault_filter_test",
     srcs = ["fault_filter_test.cc"],
     extension_names = ["envoy.filters.http.fault"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         ":utility_lib",
         "//envoy/event:dispatcher_interface",
@@ -24,6 +30,7 @@ envoy_extension_cc_test(
         "//source/common/common:empty_string",
         "//source/common/http:header_map_lib",
         "//source/common/http:headers_lib",
+        "//source/common/http:utility_lib",
         "//source/common/stats:stats_lib",
         "//source/extensions/filters/http/fault:fault_filter_lib",
         "//test/common/http:common_lib",
@@ -43,7 +50,13 @@ envoy_extension_cc_test(
     name = "config_test",
     srcs = ["config_test.cc"],
     extension_names = ["envoy.filters.http.fault"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         ":utility_lib",
         "//source/extensions/filters/http/fault:config",
@@ -58,13 +71,17 @@ envoy_extension_cc_test(
     size = "large",
     srcs = ["fault_filter_integration_test.cc"],
     extension_names = ["envoy.filters.http.fault"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "openssl": {"link": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
+    },
     deps = [
         "//source/common/config:well_known_names",
-        "//source/common/runtime:runtime_features_lib",
-        "//source/common/stats:thread_local_store_lib",
         "//source/extensions/filters/http/fault:config",
         "//test/integration:http_protocol_integration_lib",
+        "//test/integration:utility_lib",
     ],
 )
 

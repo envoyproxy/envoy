@@ -336,6 +336,29 @@ TLS and CA certificate statistics are rooted in the ``cluster.<name>.ssl.certifi
 
 .. include:: ../../../_include/cert_stats.rst
 
+.. _config_cluster_manager_cluster_stats_transport_socket_match:
+
+Transport socket match statistics
+---------------------------------
+
+Transport socket match statistics are rooted at *cluster.<name>.*. Every cluster has a
+``transport_socket.<match_name>.match_total`` counter for each of its
+:ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`,
+plus one named ``default`` for the cluster's default transport socket. For
+``transport_socket.<match_name>.match_total``, the match name is extracted as the
+``envoy.transport_socket_match`` tag (when
+:ref:`use_all_default_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.use_all_default_tags>`
+is ``false``, the tag is only extracted once
+:ref:`stats_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.stats_tags>` lists
+``envoy.transport_socket_match``):
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  transport_socket.<match_name>.match_total, Counter, "Number of times this transport socket match was selected. The transport socket is resolved when a host is created and again when its metadata is updated. It is also resolved for each new connection when the matcher reads filter state that the downstream connection shares with the upstream, and for each health check or ORCA reporting connection that carries its own transport socket match metadata"
+  transport_socket_match_reused, Counter, "Only available for clusters with :ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`. Total matches whose transport socket factory a cluster update reused instead of building a new one"
+
 .. _config_cluster_manager_cluster_stats_tcp:
 
 TCP statistics

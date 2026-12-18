@@ -114,11 +114,12 @@ public:
   StreamInfo::StreamInfo& streamInfo() override { return stream_info_; }
   const StreamInfo::StreamInfo& streamInfo() const override { return stream_info_; }
   absl::string_view transportFailureReason() const override;
-  bool startSecureTransport() override { return transport_socket_->startSecureTransport(); }
+  bool startSecureTransport() override;
   std::optional<std::chrono::milliseconds> lastRoundTripTime() const override;
   void configureInitialCongestionWindow(uint64_t bandwidth_bits_per_sec,
                                         std::chrono::microseconds rtt) override;
   std::optional<uint64_t> congestionWindowInBytes() const override;
+  std::optional<uint64_t> writeBufferLength() const override;
 
   // Network::FilterManagerConnection
   void rawWrite(Buffer::Instance& data, bool end_stream) override;
@@ -223,6 +224,7 @@ protected:
   bool connecting_{false};
   ConnectionEvent immediate_error_event_{ConnectionEvent::Connected};
   bool bind_error_{false};
+  bool socket_creation_failure_close_pending_{false};
 
 private:
   friend class MultiConnectionBaseImpl;
@@ -277,6 +279,12 @@ private:
   // in transport socket internal buffers.
   bool transport_wants_read_ : 1 = false;
   bool enable_close_through_filter_manager_ : 1;
+  // True while onWriteReady() writes to the transport socket and runs the callbacks that the write
+  // raises.
+  bool in_write_ready_ : 1 = false;
+  // True while startSecureTransport() writes the buffered clear-text bytes.
+  bool flushing_before_secure_transport_ : 1 = false;
+  bool secure_transport_started_ : 1 = false;
 };
 
 class ServerConnectionImpl : public ConnectionImpl, virtual public ServerConnection {
@@ -352,6 +360,8 @@ private:
   void onConnected() override;
 
   StreamInfo::StreamInfoImpl stream_info_;
+  // Non-null only when socket creation fails and a deferred close callback is posted.
+  std::shared_ptr<bool> alive_guard_;
 };
 
 } // namespace Network

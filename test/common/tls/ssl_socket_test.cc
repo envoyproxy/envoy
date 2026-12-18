@@ -40,13 +40,22 @@
 #include "test/common/tls/test_data/san_dns4_cert_info.h"
 #include "test/common/tls/test_data/san_dns_cert_info.h"
 #include "test/common/tls/test_data/san_dns_ecdsa_1_cert_info.h"
+#include "test/common/tls/test_data/san_dns_ecdsa_p384_1_cert_info.h"
+#include "test/common/tls/test_data/san_dns_ed25519_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_rsa_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_rsa_2_cert_info.h"
+#include "test/common/tls/test_data/san_dns_rsa_4096_1_cert_info.h"
 #include "test/common/tls/test_data/san_multiple_dns_1_cert_info.h"
 #include "test/common/tls/test_data/san_multiple_dns_cert_info.h"
 #include "test/common/tls/test_data/san_uri_cert_info.h"
+#include "test/common/tls/test_data/san_wildcard_dns_cert_info.h"
+#include "test/common/tls/test_data/san_wildcard_dns_rsa_4096_cert_info.h"
 #include "test/common/tls/test_data/selfsigned_cert_info.h"
 #include "test/common/tls/test_data/selfsigned_ecdsa_p256_cert_info.h"
+#include "test/common/tls/test_data/selfsigned_ecdsa_p384_cert_info.h"
+#include "test/common/tls/test_data/selfsigned_ecdsa_p521_cert_info.h"
+#include "test/common/tls/test_data/selfsigned_rsa_3072_cert_info.h"
+#include "test/common/tls/test_data/selfsigned_rsa_4096_cert_info.h"
 #include "test/common/tls/test_private_key_method_provider.h"
 #include "test/mocks/buffer/mocks.h"
 #include "test/mocks/init/mocks.h"
@@ -64,6 +73,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
@@ -530,6 +540,12 @@ public:
   }
   const std::string& notExpectedClientStats() const { return not_expected_client_stats_; }
 
+  TestUtilOptions& setNotExpectedServerStats(const std::string& stat) {
+    not_expected_server_stats_ = stat;
+    return *this;
+  }
+  const std::string& notExpectedServerStats() const { return not_expected_server_stats_; }
+
   TestUtilOptions& setExpectedVerifyErrorCode(int code) {
     expected_verify_error_code_ = code;
     return *this;
@@ -582,6 +598,7 @@ private:
   bool ocsp_stapling_enabled_{false};
   std::string expected_transport_failure_reason_contains_;
   std::string not_expected_client_stats_;
+  std::string not_expected_server_stats_;
   int expected_verify_error_code_{-1};
   std::string expected_sni_;
 };
@@ -980,6 +997,10 @@ void testUtil(const TestUtilOptions& options) {
     EXPECT_EQ(1UL, server_stats_store.counter(options.expectedServerStats()).value());
   }
 
+  if (!options.notExpectedServerStats().empty()) {
+    EXPECT_EQ(0, server_stats_store.counter(options.notExpectedServerStats()).value());
+  }
+
   if (!options.notExpectedClientStats().empty()) {
     EXPECT_EQ(0, client_stats_store.counter(options.notExpectedClientStats()).value());
   }
@@ -1062,6 +1083,17 @@ public:
     expected_client_stats_ = expected_client_stats;
     return *this;
   }
+
+  // On both the server and the client, the counters whose names start with `stat_prefix` sum to
+  // `expected_sum`, so a counter with an unexpected name under the prefix is caught too.
+  TestUtilOptionsV2& setExpectedStatPrefixSum(const std::string& stat_prefix,
+                                              uint64_t expected_sum) {
+    expected_stat_prefix_ = stat_prefix;
+    expected_stat_prefix_sum_ = expected_sum;
+    return *this;
+  }
+  const std::string& expectedStatPrefix() const { return expected_stat_prefix_; }
+  uint64_t expectedStatPrefixSum() const { return expected_stat_prefix_sum_; }
 
   TestUtilOptionsV2& setClientSession(const std::string& client_session) {
     client_session_ = client_session;
@@ -1160,6 +1192,8 @@ private:
   const envoy::config::listener::v3::Listener& listener_;
   const envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& client_ctx_proto_;
   std::string expected_client_stats_;
+  std::string expected_stat_prefix_;
+  uint64_t expected_stat_prefix_sum_{};
 
   std::string client_session_;
   std::string expected_cipher_suite_;
@@ -1395,6 +1429,18 @@ void testUtilV2(const TestUtilOptionsV2& options) {
             : 1UL;
     EXPECT_EQ(expected_client_count,
               client_stats_store.counter(options.expectedClientStats()).value());
+  }
+
+  if (!options.expectedStatPrefix().empty()) {
+    for (Stats::TestUtil::TestStore* store : {&server_stats_store, &client_stats_store}) {
+      uint64_t sum = 0;
+      for (const Stats::CounterSharedPtr& counter : store->counters()) {
+        if (absl::StartsWith(counter->name(), options.expectedStatPrefix())) {
+          sum += counter->value();
+        }
+      }
+      EXPECT_EQ(options.expectedStatPrefixSum(), sum) << options.expectedStatPrefix();
+    }
   }
 
   if (options.expectSuccess()) {
@@ -2275,6 +2321,160 @@ TEST_P(SslSocketTest, MultiCertPreferEcdsaWithoutSni) {
   testUtil(test_options);
 }
 
+// ssl.local_sigalgs tells which of an RSA and an ECDSA certificate was served, also with TLS 1.3
+// where the cipher suite does not.
+TEST_P(SslSocketTest, MultiCertLocalSigalgs) {
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_key.pem"
+)EOF";
+
+  struct TestCase {
+    std::string tls_params;
+    std::string cert_hash;
+    std::string expected_stat;
+  };
+  const std::vector<TestCase> test_cases = {
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_2
+        tls_maximum_protocol_version: TLSv1_2
+        cipher_suites:
+        - ECDHE-ECDSA-AES128-GCM-SHA256
+        - ECDHE-RSA-AES128-GCM-SHA256)EOF",
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, "ssl.local_sigalgs.ecdsa_secp256r1_sha256"},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_2
+        tls_maximum_protocol_version: TLSv1_2
+        cipher_suites:
+        - ECDHE-RSA-AES128-GCM-SHA256)EOF",
+       TEST_SELFSIGNED_CERT_256_HASH, "ssl.local_sigalgs.rsa_pss_rsae_sha256"},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_3
+        tls_maximum_protocol_version: TLSv1_3)EOF",
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, "ssl.local_sigalgs.ecdsa_secp256r1_sha256"},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_3
+        tls_maximum_protocol_version: TLSv1_3
+        signature_algorithms:
+        - rsa_pss_rsae_sha256)EOF",
+       TEST_SELFSIGNED_CERT_256_HASH, "ssl.local_sigalgs.rsa_pss_rsae_sha256"},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.tls_params);
+    const std::string client_ctx_yaml =
+        absl::StrCat("common_tls_context:\n  tls_params:", test_case.tls_params,
+                     "\n  validation_context:\n    verify_certificate_hash: ", test_case.cert_hash);
+    TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
+    testUtil(test_options.setExpectedServerStats(test_case.expected_stat));
+  }
+}
+
+// ssl.certificate.<cert_name>.selected tells which of an RSA and an ECDSA certificate was selected
+// for a connection, also with TLS 1.3, where the cipher suite does not.
+TEST_P(SslSocketTest, MultiCertSelectedStats) {
+  // The certificates are inlined so that their generated names differ.
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+  for (const auto& [cert, key] : std::vector<std::pair<std::string, std::string>>{
+           {"selfsigned_cert.pem", "selfsigned_key.pem"},
+           {"selfsigned_ecdsa_p256_cert.pem", "selfsigned_ecdsa_p256_key.pem"}}) {
+    auto* tls_certificate = server_tls_context.mutable_common_tls_context()->add_tls_certificates();
+    tls_certificate->mutable_certificate_chain()->set_inline_bytes(
+        TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+            absl::StrCat("{{ test_rundir }}/test/common/tls/test_data/", cert))));
+    tls_certificate->mutable_private_key()->set_filename(TestEnvironment::substitute(
+        absl::StrCat("{{ test_rundir }}/test/common/tls/test_data/", key)));
+  }
+  const std::string server_ctx_yaml = MessageUtil::getYamlStringFromMessage(server_tls_context);
+
+  auto server_cfg =
+      *ServerContextConfigImpl::create(server_tls_context, factory_context_, {}, false);
+  const std::string rsa_stat = absl::StrCat(
+      "ssl.certificate.", server_cfg->tlsCertificates()[0].get().certificateName(), ".selected");
+  const std::string ecdsa_stat = absl::StrCat(
+      "ssl.certificate.", server_cfg->tlsCertificates()[1].get().certificateName(), ".selected");
+  ASSERT_NE(rsa_stat, ecdsa_stat);
+
+  struct TestCase {
+    std::string tls_params;
+    std::string cert_hash;
+    std::string expected_stat;
+    std::string not_expected_stat;
+  };
+  const std::vector<TestCase> test_cases = {
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_2
+        tls_maximum_protocol_version: TLSv1_2
+        cipher_suites:
+        - ECDHE-ECDSA-AES128-GCM-SHA256
+        - ECDHE-RSA-AES128-GCM-SHA256)EOF",
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, ecdsa_stat, rsa_stat},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_2
+        tls_maximum_protocol_version: TLSv1_2
+        cipher_suites:
+        - ECDHE-RSA-AES128-GCM-SHA256)EOF",
+       TEST_SELFSIGNED_CERT_256_HASH, rsa_stat, ecdsa_stat},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_3
+        tls_maximum_protocol_version: TLSv1_3)EOF",
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, ecdsa_stat, rsa_stat},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_3
+        tls_maximum_protocol_version: TLSv1_3
+        signature_algorithms:
+        - rsa_pss_rsae_sha256)EOF",
+       TEST_SELFSIGNED_CERT_256_HASH, rsa_stat, ecdsa_stat},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.tls_params);
+    const std::string client_ctx_yaml =
+        absl::StrCat("common_tls_context:\n  tls_params:", test_case.tls_params,
+                     "\n  validation_context:\n    verify_certificate_hash: ", test_case.cert_hash);
+    TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
+    // Only the selected certificate counts the connection.
+    testUtil(test_options.setExpectedServerStats(test_case.expected_stat)
+                 .setNotExpectedServerStats(test_case.not_expected_stat));
+  }
+}
+
+// The selection of a certificate is counted also when the handshake fails afterwards, here because
+// the client presents no certificate.
+TEST_P(SslSocketTest, CertificateSelectedStatsOnFailedHandshake) {
+  const std::string client_ctx_yaml = R"EOF(
+    common_tls_context:
+  )EOF";
+
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/fake_ca_cert.pem"
+      trust_chain_verification: VERIFY_TRUST_CHAIN
+      verify_certificate_hash: "0000000000000000000000000000000000000000000000000000000000000000"
+)EOF";
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(server_ctx_yaml), server_tls_context);
+  auto server_cfg =
+      *ServerContextConfigImpl::create(server_tls_context, factory_context_, {}, false);
+
+  TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, false, version_);
+  testUtilClientCertRejected(test_options.setExpectedServerStats(absl::StrCat(
+      "ssl.certificate.", server_cfg->tlsCertificates()[0].get().certificateName(), ".selected")));
+}
+
 // When client supports SNI, exact match is preferred over wildcard match.
 TEST_P(SslSocketTest, MultiCertPreferExactSniMatch) {
   const std::string client_ctx_yaml = absl::StrCat(R"EOF(
@@ -2484,6 +2684,426 @@ TEST_P(SslSocketTest, MultiCertPreferEcdsaOnSniMatch) {
 
   TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
   testUtil(test_options.setExpectedSni("server1.example.com"));
+}
+
+namespace {
+
+// Returns a client config that offers `tls_params` and accepts only the certificate with SHA-256
+// hash `cert_hash`.
+std::string keyPreferenceClientCtxYaml(absl::string_view sni, absl::string_view tls_params,
+                                       absl::string_view cert_hash) {
+  return absl::StrCat(sni.empty() ? "" : absl::StrCat("sni: \"", sni, "\"\n"),
+                      "common_tls_context:\n  tls_params:", tls_params,
+                      "\n  validation_context:\n    verify_certificate_hash: ", cert_hash);
+}
+
+// Returns a server config with the certificates <name>_cert.pem and the keys <name>_key.pem of
+// `names`.
+std::string keyPreferenceServerCtxYaml(const std::vector<std::string>& names) {
+  std::string yaml = "common_tls_context:\n  tls_certificates:\n";
+  for (const std::string& name : names) {
+    absl::StrAppend(&yaml, "  - certificate_chain:\n      filename: \"{{ test_rundir }}",
+                    "/test/common/tls/test_data/", name, "_cert.pem\"\n",
+                    "    private_key:\n      filename: \"{{ test_rundir }}",
+                    "/test/common/tls/test_data/", name, "_key.pem\"\n");
+  }
+  return yaml;
+}
+
+struct KeyPreferenceTestCase {
+  std::string description;
+  std::string tls_params;
+  std::string expected_cert_hash;
+  // Appended to the server config.
+  std::string server_tls_params{};
+};
+
+// Certificates for server1.example.com, with the smaller keys of each type first, so that the
+// preference does not depend on the order.
+constexpr absl::string_view kServer1EcdsaAndRsaCerts = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_4096_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_rsa_4096_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_p384_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_key.pem"
+)EOF";
+
+constexpr absl::string_view kTls13WithP256AndP384 = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - ecdsa_secp384r1_sha384
+    - rsa_pss_rsae_sha256)EOF";
+
+constexpr absl::string_view kTls13WithP256 = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pss_rsae_sha256)EOF";
+
+constexpr absl::string_view kTls13WithRsaOnly = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - rsa_pss_rsae_sha256)EOF";
+
+} // namespace
+
+// Of the certificates for a server name, a client gets the ECDSA one with the largest curve that it
+// supports, if that is P-384 or larger, or else the RSA one with the largest key, if the client
+// supports RSA.
+TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  const std::vector<KeyPreferenceTestCase> test_cases = {
+      {"TLS 1.3 P-256 and P-384", std::string(kTls13WithP256AndP384),
+       TEST_SAN_DNS_ECDSA_P384_1_CERT_256_HASH},
+      // RSA 4096 is preferred over P-256, which is weaker.
+      {"TLS 1.3 P-256", std::string(kTls13WithP256), TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
+      {"TLS 1.3 RSA", std::string(kTls13WithRsaOnly), TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
+      // TLS 1.3 does not use PKCS#1 v1.5 for handshake signatures with RSA keys.
+      {"TLS 1.3 P-256 and RSA PKCS#1", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pkcs1_sha256)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // TLS 1.2 clients tell the curves they support in supported_groups, and that they support RSA
+      // by offering an RSA cipher suite.
+      {"TLS 1.2 P-256 and P-384", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    - ECDHE-RSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256
+    - P-384)EOF",
+       TEST_SAN_DNS_ECDSA_P384_1_CERT_256_HASH},
+      {"TLS 1.2 P-256", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    - ECDHE-RSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256)EOF",
+       TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
+      {"TLS 1.2 P-256 without RSA cipher suites", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // With ECDHE key exchange, an RSA key also requires an RSA signature algorithm.
+      {"TLS 1.2 P-256 without RSA signature algorithms", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    - ECDHE-RSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // So does RSA key exchange, although it signs nothing.
+      {"TLS 1.2 RSA key exchange without RSA signature algorithms",
+       R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    - AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH, R"EOF(
+    tls_params:
+      cipher_suites:
+      - ECDHE-ECDSA-AES128-GCM-SHA256
+      - AES128-GCM-SHA256
+)EOF"},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(
+        keyPreferenceClientCtxYaml("server1.example.com", test_case.tls_params,
+                                   test_case.expected_cert_hash),
+        absl::StrCat(kServer1EcdsaAndRsaCerts, test_case.server_tls_params), true, version_);
+    testUtil(test_options);
+  }
+}
+
+// A wildcard server name can also have a certificate for each key type and size.
+TEST_P(SslSocketTest, MultiCertPreferStrongerKeysForWildcard) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_wildcard_dns_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_wildcard_dns_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_wildcard_dns_rsa_4096_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_rsa_4096_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+)EOF";
+  const std::vector<KeyPreferenceTestCase> test_cases = {
+      // A certificate for the exact name is selected over the ones for the wildcard name, though
+      // their keys are stronger.
+      {"exact name", std::string(kTls13WithP256), TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // The client does not support the certificate for the exact name.
+      {"wildcard", std::string(kTls13WithRsaOnly), TEST_SAN_WILDCARD_DNS_RSA_4096_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com",
+                                                            test_case.tls_params,
+                                                            test_case.expected_cert_hash),
+                                 server_ctx_yaml, true, version_);
+    testUtil(test_options);
+  }
+
+  // Without the key preference, only the first RSA certificate is used for the wildcard name.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  TestUtilOptions test_options(keyPreferenceClientCtxYaml("www.example.com",
+                                                          std::string(kTls13WithRsaOnly),
+                                                          TEST_SAN_WILDCARD_DNS_CERT_256_HASH),
+                               server_ctx_yaml, true, version_);
+  testUtil(test_options);
+}
+
+// Without SNI, a client gets the certificate with the most preferred key that it supports, of all
+// the certificates: ECDSA with P-384 or larger, then RSA 4096, then the weaker RSA 3072, P-256 and
+// RSA 2048.
+TEST_P(SslSocketTest, MultiCertPreferStrongerKeysWithoutSni) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  // The weaker keys are first, so that the preference does not depend on the order.
+  const std::vector<std::string> all_certs = {
+      "selfsigned",          "selfsigned_rsa_3072",   "selfsigned_ecdsa_p256",
+      "selfsigned_rsa_4096", "selfsigned_ecdsa_p384", "selfsigned_ecdsa_p521"};
+  struct TestCase {
+    std::string description;
+    std::vector<std::string> certs;
+    std::string tls_params;
+    std::string expected_cert_hash;
+  };
+  const std::vector<TestCase> test_cases = {
+      {"P-521", all_certs, R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - ecdsa_secp384r1_sha384
+    - ecdsa_secp521r1_sha512
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SELFSIGNED_ECDSA_P521_CERT_256_HASH},
+      {"P-384", all_certs, std::string(kTls13WithP256AndP384),
+       TEST_SELFSIGNED_ECDSA_P384_CERT_256_HASH},
+      {"RSA 4096 over P-256", all_certs, std::string(kTls13WithP256),
+       TEST_SELFSIGNED_RSA_4096_CERT_256_HASH},
+      {"RSA 3072 over P-256",
+       {"selfsigned", "selfsigned_ecdsa_p256", "selfsigned_rsa_3072"},
+       std::string(kTls13WithP256),
+       TEST_SELFSIGNED_RSA_3072_CERT_256_HASH},
+      {"P-256 over RSA 2048",
+       {"selfsigned", "selfsigned_ecdsa_p256"},
+       std::string(kTls13WithP256),
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(
+        keyPreferenceClientCtxYaml("", test_case.tls_params, test_case.expected_cert_hash),
+        keyPreferenceServerCtxYaml(test_case.certs), true, version_);
+    testUtil(test_options);
+  }
+}
+
+#ifndef ENVOY_SSL_OPENSSL
+// Ed25519 certificates are not tested with the OpenSSL compatibility layer.
+
+// A certificate with a key type other than ECDSA and RSA, here Ed25519, is only selected for a TLS
+// 1.3 client that offers a signature algorithm for it, and is preferred over RSA 2048.
+TEST_P(SslSocketTest, MultiCertSelectOtherKeyTypeForTls13Clients) {
+  if (FIPS_mode()) {
+    GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";
+  }
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ed25519_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ed25519_1_key.pem"
+)EOF";
+  const std::vector<KeyPreferenceTestCase> test_cases = {
+      {"TLS 1.3 Ed25519", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ed25519
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SAN_DNS_ED25519_1_CERT_256_HASH},
+      {"TLS 1.3 RSA", std::string(kTls13WithRsaOnly), TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+      {"TLS 1.2", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    signature_algorithms:
+    - ed25519
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com",
+                                                            test_case.tls_params,
+                                                            test_case.expected_cert_hash),
+                                 server_ctx_yaml, true, version_);
+    testUtil(test_options);
+  }
+}
+
+// With envoy.reloadable_features.tls_certificate_key_preference disabled, of the certificates with
+// keys other than ECDSA for a server name, the first one loaded is selected.
+TEST_P(SslSocketTest, MultiCertKeyPreferenceDisabledOtherKeyTypes) {
+  if (FIPS_mode()) {
+    GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";
+  }
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  const std::string tls_params = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ed25519
+    - rsa_pss_rsae_sha256)EOF";
+  const std::vector<std::pair<std::vector<std::string>, std::string>> test_cases = {
+      {{"san_dns_ed25519_1", "san_dns_rsa_1"}, TEST_SAN_DNS_ED25519_1_CERT_256_HASH},
+      {{"san_dns_rsa_1", "san_dns_ed25519_1"}, TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+  };
+  for (const auto& [certs, expected_cert_hash] : test_cases) {
+    SCOPED_TRACE(certs[0]);
+    TestUtilOptions test_options(
+        keyPreferenceClientCtxYaml("server1.example.com", tls_params, expected_cert_hash),
+        keyPreferenceServerCtxYaml(certs), true, version_);
+    testUtil(test_options);
+  }
+}
+
+// A certificate for the wildcard name that the client supports is selected over the fallback to an
+// unsupported one for the exact name, here an Ed25519 certificate for a TLS 1.2 client.
+TEST_P(SslSocketTest, MultiCertPrefersSupportedWildcardOverFallback) {
+  if (FIPS_mode()) {
+    GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";
+  }
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  TestUtilOptions test_options(
+      keyPreferenceClientCtxYaml("server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2)EOF",
+                                 TEST_SAN_WILDCARD_DNS_CERT_256_HASH),
+      keyPreferenceServerCtxYaml({"san_dns_ed25519_1", "san_wildcard_dns"}), true, version_);
+  testUtil(test_options);
+}
+#endif
+
+// With envoy.reloadable_features.tls_certificate_key_preference disabled, only the first ECDSA
+// certificate and the first RSA certificate are used for a server name.
+TEST_P(SslSocketTest, MultiCertKeyPreferenceDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  const std::vector<KeyPreferenceTestCase> test_cases = {
+      {"P-256 and P-384", std::string(kTls13WithP256AndP384), TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      {"RSA", std::string(kTls13WithRsaOnly), TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com",
+                                                            test_case.tls_params,
+                                                            test_case.expected_cert_hash),
+                                 std::string(kServer1EcdsaAndRsaCerts), true, version_);
+    testUtil(test_options);
+  }
+}
+
+// If the client supports none of the certificates for its server name, a certificate for the name
+// that is not ECDSA is used rather than one for another name, since the client's support for it is
+// only inferred from the ClientHello. Here the RSA certificate enables an RSA cipher suite in its
+// own tls_params, which the support check does not see, and the first certificate is for another
+// name.
+TEST_P(SslSocketTest, MultiCertFallsBackToCertForServerName) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_params:
+      cipher_suites:
+      - ECDHE-ECDSA-AES128-GCM-SHA256
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_2_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_2_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+      tls_params:
+        cipher_suites:
+        - ECDHE-RSA-AES128-GCM-SHA256
+)EOF";
+  TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-RSA-AES128-GCM-SHA256)EOF",
+                                                          TEST_SAN_DNS_RSA_1_CERT_256_HASH),
+                               server_ctx_yaml, true, version_);
+  testUtil(test_options);
 }
 
 // On SNI match, the RSA certificate will be selected if ECDSA cert is not present.
@@ -5361,6 +5981,18 @@ TEST_P(SslSocketTest, SuppressClientCaListOnTheWireDisabled) {
 
 namespace {
 
+// Sums the ssl.certificate.<cert_name>.selected counters.
+uint64_t certificateSelections(Stats::TestUtil::TestStore& store) {
+  uint64_t sum = 0;
+  for (const Stats::CounterSharedPtr& counter : store.counters()) {
+    const std::string name = counter->name();
+    if (absl::StartsWith(name, "ssl.certificate.") && absl::EndsWith(name, ".selected")) {
+      sum += counter->value();
+    }
+  }
+  return sum;
+}
+
 // Test connecting with a client to server1, then trying to reuse the session on server2
 void testTicketSessionResumptionWithTlsVersion(
     const std::string& server_ctx_yaml1, const std::vector<std::string>& server_names1,
@@ -5504,6 +6136,18 @@ void testTicketSessionResumptionWithTlsVersion(
 
   EXPECT_EQ(0UL, server_stats_store.counter("ssl.session_reused").value());
   EXPECT_EQ(0UL, client_stats_store.counter("ssl.session_reused").value());
+  EXPECT_EQ(1UL, certificateSelections(server_stats_store));
+  EXPECT_EQ(0UL, certificateSelections(client_stats_store));
+  const auto local_sigalgs = [&server_stats_store]() {
+    uint64_t count = 0;
+    for (const Stats::CounterSharedPtr& counter : server_stats_store.counters()) {
+      if (absl::StartsWith(counter->name(), "ssl.local_sigalgs.")) {
+        count += counter->value();
+      }
+    }
+    return count;
+  };
+  EXPECT_EQ(1UL, local_sigalgs());
 
   client_connection = dispatcher->createClientConnection(
       socket2->connectionInfoProvider().localAddress(), Network::Address::InstanceConstSharedPtr(),
@@ -5571,6 +6215,10 @@ void testTicketSessionResumptionWithTlsVersion(
 
   EXPECT_EQ(expect_reuse ? 1UL : 0UL, server_stats_store.counter("ssl.session_reused").value());
   EXPECT_EQ(expect_reuse ? 1UL : 0UL, client_stats_store.counter("ssl.session_reused").value());
+  // A resumption also selects a certificate, although it presents none.
+  EXPECT_EQ(2UL, certificateSelections(server_stats_store));
+  EXPECT_EQ(0UL, certificateSelections(client_stats_store));
+  EXPECT_EQ(expect_reuse ? 1UL : 2UL, local_sigalgs());
 }
 
 // Runs testTicketSessionResumptionWithTlsVersion() with TLS 1.2, and also with TLS 1.3 when both
@@ -6168,6 +6816,69 @@ TEST_P(SslSocketTest, TicketSessionResumptionDifferentServerCertDifferentSAN) {
                               version_);
 }
 
+// Returns the config of a server that issues session tickets with ticket_key_a, with the
+// certificate and the key of the given name in the test data.
+std::string sessionTicketServerCtxYaml(absl::string_view certificate_name) {
+  return fmt::format(R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/{0}_cert.pem"
+      private_key:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/{0}_key.pem"
+  session_ticket_keys:
+    keys:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ticket_key_a"
+)EOF",
+                     certificate_name);
+}
+
+// Runs testTicketSessionResumption() for two servers whose names differ but concatenate to the
+// same bytes. Sessions resume across them only when the runtime guard is disabled, which leaves
+// the type and the length of each name out of the session context ID.
+void testTicketSessionResumptionAcrossConcatenatedNames(
+    const std::string& server_ctx_yaml1, const std::vector<std::string>& server_names1,
+    const std::string& server_ctx_yaml2, const std::vector<std::string>& server_names2,
+    const Network::Address::IpVersion ip_version) {
+  const std::string client_ctx_yaml = R"EOF(
+    common_tls_context:
+  )EOF";
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.unambiguous_tls_session_context_id", "false"}});
+    testTicketSessionResumption(server_ctx_yaml1, server_names1, server_ctx_yaml2, server_names2,
+                                client_ctx_yaml, /*expect_reuse=*/true, ip_version);
+  }
+  testTicketSessionResumption(server_ctx_yaml1, server_names1, server_ctx_yaml2, server_names2,
+                              client_ctx_yaml, /*expect_reuse=*/false, ip_version);
+}
+
+// Sessions cannot be resumed because the SANs of the server certificates are different, even
+// though the two SANs of one certificate concatenate to the SAN of the other.
+TEST_P(SslSocketTest, TicketSessionResumptionDifferentServerCertConcatenatedSans) {
+  testTicketSessionResumptionAcrossConcatenatedNames(
+      sessionTicketServerCtxYaml("san_multiple_dns"), {},
+      sessionTicketServerCtxYaml("san_concatenated_dns"), {}, version_);
+}
+
+// Sessions cannot be resumed because the SAN of one server certificate is a DNS SAN, while the SAN
+// of the other is a URI SAN with the same name.
+TEST_P(SslSocketTest, TicketSessionResumptionDifferentServerCertSanType) {
+  testTicketSessionResumptionAcrossConcatenatedNames(
+      sessionTicketServerCtxYaml("san_dns"), {},
+      sessionTicketServerCtxYaml("san_uri_with_dns_name"), {}, version_);
+}
+
+// Sessions cannot be resumed because the server names are different, even though the two server
+// names of one server concatenate to the server name of the other.
+TEST_P(SslSocketTest, TicketSessionResumptionConcatenatedServerNames) {
+  const std::string server_ctx_yaml = sessionTicketServerCtxYaml("san_dns");
+  testTicketSessionResumptionAcrossConcatenatedNames(
+      server_ctx_yaml, {"server1.example.com", "server2.example.com"}, server_ctx_yaml,
+      {"server1.example.comserver2.example.com"}, version_);
+}
+
 TEST_P(SslSocketTest, SessionResumptionDisabled) {
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
@@ -6456,6 +7167,298 @@ TEST_P(SslSocketTest, ClientAuthCrossListenerSessionResumption) {
     EXPECT_EQ(0UL, server_stats_store.counter("ssl.session_reused").value());
     EXPECT_EQ(0UL, client_stats_store.counter("ssl.session_reused").value());
   }
+}
+
+// Sessions cannot be resumed even though the server certificates are the same, because of the
+// different `require_client_certificate` settings.
+TEST_P(SslSocketTest, TicketSessionResumptionDifferentRequireClientCertificate) {
+  const std::string server_ctx_yaml1 = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  require_client_certificate: false
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+
+  const std::string server_ctx_yaml2 = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  require_client_certificate: true
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+
+  const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/no_san_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/no_san_key.pem"
+)EOF";
+
+  testTicketSessionResumption(server_ctx_yaml1, {}, server_ctx_yaml1, {}, client_ctx_yaml, true,
+                              version_);
+  testTicketSessionResumption(server_ctx_yaml1, {}, server_ctx_yaml2, {}, client_ctx_yaml, false,
+                              version_);
+}
+
+// A session established without a client certificate, while one is optional, cannot be resumed
+// once a client certificate is required. The full handshake then fails because the client has no
+// certificate.
+TEST_P(SslSocketTest, TicketSessionResumptionWithoutClientCertificateAfterRequired) {
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  require_client_certificate: false
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+
+  const std::string server2_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  require_client_certificate: true
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+
+  const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+)EOF";
+
+  // Without a change to `require_client_certificate`, the session is resumed.
+  testTicketSessionResumption(server_ctx_yaml, {}, server_ctx_yaml, {}, client_ctx_yaml, true,
+                              version_);
+
+  for (const auto tls_version : {TlsParameters::TLSv1_2, TlsParameters::TLSv1_3}) {
+    SCOPED_TRACE(TlsParameters::TlsProtocol_Name(tls_version));
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context1;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(server_ctx_yaml), tls_context1);
+    auto server_cfg = *ServerContextConfigImpl::create(tls_context1, factory_context_, {}, false);
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context2;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(server2_ctx_yaml), tls_context2);
+    auto server2_cfg = *ServerContextConfigImpl::create(tls_context2, factory_context_, {}, false);
+    NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
+    ContextManagerImpl manager(server_factory_context);
+    Stats::TestUtil::TestStore server_stats_store;
+    auto server_ssl_socket_factory = *ServerSslSocketFactory::create(
+        std::move(server_cfg), manager, *server_stats_store.rootScope());
+    auto server2_ssl_socket_factory = *ServerSslSocketFactory::create(
+        std::move(server2_cfg), manager, *server_stats_store.rootScope());
+
+    auto socket = std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
+        Network::Test::getCanonicalLoopbackAddress(version_));
+    auto socket2 = std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
+        Network::Test::getCanonicalLoopbackAddress(version_));
+    Network::MockTcpListenerCallbacks callbacks;
+    NiceMock<Network::MockListenerConfig> listener_config;
+    Server::ThreadLocalOverloadStateOptRef overload_state;
+    Network::ListenerPtr listener =
+        createListener(socket, callbacks, runtime_, listener_config, overload_state, *dispatcher_);
+    Network::ListenerPtr listener2 =
+        createListener(socket2, callbacks, runtime_, listener_config, overload_state, *dispatcher_);
+
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(client_ctx_yaml), tls_context);
+    tls_context.mutable_common_tls_context()
+        ->mutable_tls_params()
+        ->set_tls_minimum_protocol_version(tls_version);
+    tls_context.mutable_common_tls_context()
+        ->mutable_tls_params()
+        ->set_tls_maximum_protocol_version(tls_version);
+
+    auto client_cfg = *ClientContextConfigImpl::create(tls_context, factory_context_);
+    Stats::TestUtil::TestStore client_stats_store;
+    auto ssl_socket_factory = *ClientSslSocketFactory::create(std::move(client_cfg), manager,
+                                                              *client_stats_store.rootScope());
+    Network::ClientConnectionPtr client_connection = dispatcher_->createClientConnection(
+        socket->connectionInfoProvider().localAddress(), Network::Address::InstanceConstSharedPtr(),
+        ssl_socket_factory->createTransportSocket(nullptr, nullptr), nullptr, nullptr);
+
+    Network::MockConnectionCallbacks client_connection_callbacks;
+    client_connection->addConnectionCallbacks(client_connection_callbacks);
+    client_connection->connect();
+
+    SSL_SESSION* ssl_session = nullptr;
+    Network::ConnectionPtr server_connection;
+    Network::MockConnectionCallbacks server_connection_callbacks;
+    EXPECT_CALL(callbacks, onAccept_(_))
+        .WillOnce([&](Network::ConnectionSocketPtr& accepted_socket) -> void {
+          Network::DownstreamTransportSocketFactory& tsf =
+              accepted_socket->connectionInfoProvider().localAddress() ==
+                      socket->connectionInfoProvider().localAddress()
+                  ? *server_ssl_socket_factory
+                  : *server2_ssl_socket_factory;
+          server_connection = dispatcher_->createServerConnection(
+              std::move(accepted_socket), tsf.createDownstreamTransportSocket(), stream_info_);
+          server_connection->addConnectionCallbacks(server_connection_callbacks);
+        });
+    EXPECT_CALL(callbacks, recordConnectionsAcceptedOnSocketEvent(_));
+
+    size_t connect_count = 0;
+    auto close_from_server = [&]() {
+      if (++connect_count == 2) {
+        server_connection->close(Network::ConnectionCloseType::NoFlush);
+      }
+    };
+
+    if (tls_version == TlsParameters::TLSv1_3) {
+      // With TLS 1.3, the server sends session tickets after the handshake, and the client stores
+      // them in its session cache. Close the connection from the server once both sides are
+      // connected, so that the client reads the tickets before it sees the close.
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+          .WillOnce([&](Network::ConnectionEvent) -> void { close_from_server(); });
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::LocalClose));
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+          .WillOnce([&](Network::ConnectionEvent) -> void { close_from_server(); });
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+          .WillOnce([&](Network::ConnectionEvent) -> void {
+            ssl_session = ClientContextImplPeer::cachedSession(
+                *ClientContextImplPeer::getClientContextImpl(*ssl_socket_factory),
+                tls_context.sni());
+            if (ssl_session != nullptr) {
+              SSL_SESSION_up_ref(ssl_session);
+              EXPECT_TRUE(SSL_SESSION_is_resumable(ssl_session));
+            }
+            dispatcher_->exit();
+          });
+    } else {
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::Connected));
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::LocalClose));
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+          .WillOnce([&](Network::ConnectionEvent) -> void {
+            const SslHandshakerImpl* ssl_socket =
+                dynamic_cast<const SslHandshakerImpl*>(client_connection->ssl().get());
+            ssl_session = SSL_get1_session(ssl_socket->ssl());
+            EXPECT_TRUE(SSL_SESSION_is_resumable(ssl_session));
+            server_connection->close(Network::ConnectionCloseType::NoFlush);
+            client_connection->close(Network::ConnectionCloseType::NoFlush);
+            dispatcher_->exit();
+          });
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::LocalClose));
+    }
+
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+    ASSERT_NE(nullptr, ssl_session);
+
+    EXPECT_EQ(1UL, server_stats_store.counter("ssl.handshake").value());
+    EXPECT_EQ(1UL, server_stats_store.counter("ssl.no_certificate").value());
+
+    client_connection = dispatcher_->createClientConnection(
+        socket2->connectionInfoProvider().localAddress(),
+        Network::Address::InstanceConstSharedPtr(),
+        ssl_socket_factory->createTransportSocket(nullptr, nullptr), nullptr, nullptr);
+    client_connection->addConnectionCallbacks(client_connection_callbacks);
+    const SslHandshakerImpl* ssl_socket =
+        dynamic_cast<const SslHandshakerImpl*>(client_connection->ssl().get());
+    SSL_set_session(ssl_socket->ssl(), ssl_session);
+    SSL_SESSION_free(ssl_session);
+
+    client_connection->connect();
+
+    EXPECT_CALL(callbacks, onAccept_(_))
+        .WillOnce([&](Network::ConnectionSocketPtr& accepted_socket) -> void {
+          Network::DownstreamTransportSocketFactory& tsf =
+              accepted_socket->connectionInfoProvider().localAddress() ==
+                      socket->connectionInfoProvider().localAddress()
+                  ? *server_ssl_socket_factory
+                  : *server2_ssl_socket_factory;
+          server_connection = dispatcher_->createServerConnection(
+              std::move(accepted_socket), tsf.createDownstreamTransportSocket(), stream_info_);
+          server_connection->addConnectionCallbacks(server_connection_callbacks);
+        });
+    EXPECT_CALL(callbacks, recordConnectionsAcceptedOnSocketEvent(_));
+    // The second server doesn't resume the session and requires a client certificate, which the
+    // client doesn't have. With TLS 1.3, the client completes its handshake before the server
+    // rejects the missing client certificate.
+    if (tls_version == TlsParameters::TLSv1_3) {
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::Connected));
+    }
+    EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose));
+    EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+    EXPECT_EQ(1UL, server_stats_store.counter("ssl.fail_verify_no_cert").value());
+    // With TLS 1.3, closing the connected client calls SSL_shutdown(). OpenSSL fails that call
+    // after the fatal alert, counting a second error.
+    EXPECT_EQ(tls_version == TlsParameters::TLSv1_3 ? SSL_SELECT(1UL, 2UL) : 1UL,
+              client_stats_store.counter("ssl.connection_error").value());
+    EXPECT_EQ(0UL, server_stats_store.counter("ssl.session_reused").value());
+    EXPECT_EQ(0UL, client_stats_store.counter("ssl.session_reused").value());
+  }
+}
+
+// A certificate validator that doesn't support session resumption refuses a session that a
+// context with the same session context id issued, while a validator that supports it resumes the
+// session. The config of the timed test validator, which decides whether it supports resumption,
+// isn't part of the session context id.
+TEST_P(SslSocketTest, TicketSessionResumptionCertValidatorOptOut) {
+  const auto server_ctx_yaml = [](absl::string_view validator_config) {
+    return fmt::format(R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ca_cert.pem"
+      custom_validator_config:
+        name: "envoy.tls.cert_validator.timed_cert_validator"
+        typed_config:
+          "@type": type.googleapis.com/test.common.config.DummyConfig
+          a: "{}"
+  session_ticket_keys:
+    keys:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ticket_key_a"
+)EOF",
+                       validator_config);
+  };
+  const std::string client_ctx_yaml = R"EOF(
+    common_tls_context:
+  )EOF";
+
+  testTicketSessionResumption(server_ctx_yaml("first"), {}, server_ctx_yaml("second"), {},
+                              client_ctx_yaml, /*expect_reuse=*/true, version_);
+  testTicketSessionResumption(server_ctx_yaml("first"), {},
+                              server_ctx_yaml(TimedCertValidatorFactory::NoSessionResumption), {},
+                              client_ctx_yaml, /*expect_reuse=*/false, version_);
 }
 
 void SslSocketTest::testClientSessionResumption(const std::string& server_ctx_yaml,
@@ -7456,6 +8459,72 @@ BORINGSSL_TEST_P(SslSocketTest, DefaultClientMaxProtocolVersion) {
   testUtilV2(tls_v1_3_test_options);
 }
 
+// With TLS 1.2, the groups that a client offers are also the curves that it accepts in the key of
+// an ECDSA server certificate. The default curves include P-384, so a client with the default
+// curves connects to a server whose only certificate has an ECDSA P-384 key, and the key exchange
+// still uses the group that the server prefers. With
+// envoy.reloadable_features.p384_default_ecdh_curves disabled, the client doesn't offer P-384 and
+// the server has no certificate that it can use.
+BORINGSSL_TEST_P(SslSocketTest, DefaultClientCurvesAllowEcdsaP384ServerCertificate) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_key.pem"));
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* server_params =
+      tls_context.mutable_common_tls_context()->mutable_tls_params();
+  server_params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_2);
+  server_params->add_ecdh_curves("P-256");
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+
+  TestUtilOptionsV2 test_options = createProtocolTestOptions(listener, client, version_, "TLSv1.2");
+  testUtilV2(test_options.setExpectedTlsGroup("P-256"));
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.p384_default_ecdh_curves", "false"}});
+
+  TestUtilOptionsV2 error_test_options(listener, client, false, version_);
+  testUtilV2(error_test_options.setExpectedServerStats("ssl.connection_error")
+                 .setExpectedTransportFailureReasonContains("HANDSHAKE_FAILURE_ON_CLIENT_HELLO"));
+}
+
+// The default curves of a server include P-384, so a client that only offers P-384 can negotiate a
+// key exchange. With envoy.reloadable_features.p384_default_ecdh_curves disabled, the two sides
+// have no group in common.
+TEST_P(SslSocketTest, DefaultServerCurvesAllowP384OnlyClient) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  client.mutable_common_tls_context()->mutable_tls_params()->add_ecdh_curves("P-384");
+
+  TestUtilOptionsV2 test_options(listener, client, true, version_);
+  const std::string stats = "ssl.curves.P-384";
+  test_options.setExpectedServerStats(stats).setExpectedClientStats(stats);
+  test_options.setExpectedTlsGroup("P-384");
+  testUtilV2(test_options);
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.p384_default_ecdh_curves", "false"}});
+
+  TestUtilOptionsV2 error_test_options(listener, client, false, version_);
+  testUtilV2(error_test_options.setExpectedServerStats("ssl.connection_error"));
+}
+
 TEST_P(SslSocketTest, ALPN) {
   envoy::config::listener::v3::Listener listener;
   envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
@@ -7810,6 +8879,64 @@ TEST_P(SslSocketTest, EcdhCurves) {
   }
 }
 
+// A TLS 1.3 handshake needs a HelloRetryRequest when the client's first ClientHello has no key
+// share for the curve that the server picks. The client only sends a key share for its first curve
+// here, so a server that prefers the second curve asks for another one. Both sides count the retry
+// by the curve that was negotiated, and nothing else under ssl.hello_retry_requests. OpenSSL
+// doesn't tell whether a handshake used a HelloRetryRequest.
+BORINGSSL_TEST_P(SslSocketTest, HelloRetryRequestStats) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* server_params =
+      tls_context.mutable_common_tls_context()->mutable_tls_params();
+  server_params->add_ecdh_curves("P-384");
+  server_params->add_ecdh_curves("P-256");
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* client_params =
+      client.mutable_common_tls_context()->mutable_tls_params();
+  client_params->add_ecdh_curves("P-256");
+  client_params->add_ecdh_curves("P-384");
+
+  // The client sends a P-256 key share, and the server, which prefers P-384, asks for a P-384 one.
+  const std::string hello_retry_requests = "ssl.hello_retry_requests.";
+  TestUtilOptionsV2 retry_test_options(listener, client, true, version_);
+  retry_test_options.setClientTlsVersion(TlsParameters::TLSv1_3)
+      .setExpectedTlsGroup("P-384")
+      .setExpectedServerStats("ssl.hello_retry_requests.P-384")
+      .setExpectedClientStats("ssl.hello_retry_requests.P-384")
+      .setExpectedStatPrefixSum(hello_retry_requests, 1);
+  testUtilV2(retry_test_options);
+
+  // TLS 1.2 has no key shares, so the server's choice needs no retry.
+  TestUtilOptionsV2 tls12_test_options(listener, client, true, version_);
+  tls12_test_options.setClientTlsVersion(TlsParameters::TLSv1_2)
+      .setExpectedTlsGroup("P-384")
+      .setExpectedServerStats("ssl.curves.P-384")
+      .setExpectedStatPrefixSum(hello_retry_requests, 0);
+  testUtilV2(tls12_test_options);
+
+  // When the server prefers the client's first curve, the client's key share matches.
+  server_params->clear_ecdh_curves();
+  server_params->add_ecdh_curves("P-256");
+  server_params->add_ecdh_curves("P-384");
+  updateFilterChain(tls_context, *filter_chain);
+  TestUtilOptionsV2 match_test_options(listener, client, true, version_);
+  match_test_options.setClientTlsVersion(TlsParameters::TLSv1_3)
+      .setExpectedTlsGroup("P-256")
+      .setExpectedServerStats("ssl.curves.P-256")
+      .setExpectedStatPrefixSum(hello_retry_requests, 0);
+  testUtilV2(match_test_options);
+}
+
 TEST_P(SslSocketTest, SignatureAlgorithms) {
   envoy::config::listener::v3::Listener listener;
   envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
@@ -7849,6 +8976,13 @@ TEST_P(SslSocketTest, SignatureAlgorithms) {
         .setExpectedServerStats("ssl.sigalgs.rsa_pss_rsae_sha256")
         .setExpectedClientStats("ssl.sigalgs.ecdsa_secp256r1_sha256");
     testUtilV2(algorithm_test_options);
+
+    TestUtilOptionsV2 local_sigalgs_test_options(listener, client, true, version_);
+    local_sigalgs_test_options.setClientTlsVersion(tls_version)
+        .setExpectedClientCertUri("spiffe://lyft.com/test-team")
+        .setExpectedServerStats("ssl.local_sigalgs.ecdsa_secp256r1_sha256")
+        .setExpectedClientStats("ssl.local_sigalgs.rsa_pss_rsae_sha256");
+    testUtilV2(local_sigalgs_test_options);
 
     // Connection using defaults (client & server) succeeds, even with client renegotiation.
     client.set_allow_renegotiation(true);
@@ -8619,6 +9753,10 @@ protected:
   void initialize() {
     TestUtility::loadFromYaml(TestEnvironment::substitute(server_ctx_yaml_),
                               downstream_tls_context_);
+    if (max_send_fragment_.has_value()) {
+      downstream_tls_context_.mutable_common_tls_context()->mutable_max_send_fragment()->set_value(
+          max_send_fragment_.value());
+    }
     auto server_cfg =
         *ServerContextConfigImpl::create(downstream_tls_context_, factory_context_, {}, false);
     manager_ = std::make_unique<ContextManagerImpl>(factory_context_.serverFactoryContext());
@@ -8633,6 +9771,10 @@ protected:
                                overload_state, *dispatcher_);
 
     TestUtility::loadFromYaml(TestEnvironment::substitute(client_ctx_yaml_), upstream_tls_context_);
+    if (max_send_fragment_.has_value()) {
+      upstream_tls_context_.mutable_common_tls_context()->mutable_max_send_fragment()->set_value(
+          max_send_fragment_.value());
+    }
     auto client_cfg = *ClientContextConfigImpl::create(upstream_tls_context_, factory_context_);
 
     client_ssl_socket_factory_ = *ClientSslSocketFactory::create(std::move(client_cfg), *manager_,
@@ -8795,6 +9937,84 @@ protected:
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
+  // The length of every TLS record the client sent and received.
+  struct TlsRecordLengths {
+    std::vector<uint16_t> sent;
+    std::vector<uint16_t> received;
+  };
+
+  // Connects, sends payload from the client to the server, and returns the length of every TLS
+  // record the client sent and received, starting with the first handshake record.
+  TlsRecordLengths sendAndRecordTlsRecordLengths(const std::string& payload) {
+    initialize();
+
+    TlsRecordLengths record_lengths;
+#ifndef ENVOY_SSL_OPENSSL
+    SSL* client_ssl = dynamic_cast<SslSocket*>(client_transport_socket_)->rawSslForTest();
+    SSL_set_msg_callback(client_ssl, [](int is_write, int, int content_type, const void* buf,
+                                        size_t len, SSL*, void* arg) {
+      if (content_type != SSL3_RT_HEADER || len != SSL3_RT_HEADER_LENGTH) {
+        return;
+      }
+      const auto* header = static_cast<const uint8_t*>(buf);
+      auto* lengths = static_cast<TlsRecordLengths*>(arg);
+      (is_write ? lengths->sent : lengths->received).push_back((header[3] << 8) | header[4]);
+    });
+    SSL_set_msg_callback_arg(client_ssl, &record_lengths);
+#endif
+
+    EXPECT_CALL(listener_callbacks_, onAccept_(_))
+        .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
+          server_connection_ = dispatcher_->createServerConnection(
+              std::move(socket), server_ssl_socket_factory_->createDownstreamTransportSocket(),
+              stream_info_);
+          server_connection_->addConnectionCallbacks(server_callbacks_);
+          server_connection_->addReadFilter(read_filter_);
+        });
+    EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
+
+    EXPECT_CALL(client_callbacks_, onEvent(Network::ConnectionEvent::Connected))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+    std::string received;
+    EXPECT_CALL(*read_filter_, onNewConnection());
+    EXPECT_CALL(*read_filter_, onData(_, _))
+        .WillRepeatedly([&](Buffer::Instance& data, bool) -> Network::FilterStatus {
+          received.append(data.toString());
+          data.drain(data.length());
+          if (received.size() == payload.size()) {
+            server_connection_->close(Network::ConnectionCloseType::FlushWrite);
+          }
+          return Network::FilterStatus::StopIteration;
+        });
+    EXPECT_CALL(client_callbacks_, onEvent(Network::ConnectionEvent::RemoteClose))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+
+    Buffer::OwnedImpl data(payload);
+    client_connection_->write(data, false);
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+    EXPECT_EQ(payload, received);
+    EXPECT_EQ(0UL, server_stats_store_.counter("ssl.connection_error").value());
+    EXPECT_EQ(0UL, client_stats_store_.counter("ssl.connection_error").value());
+#ifndef ENVOY_SSL_OPENSSL
+    // record_lengths goes out of scope on return, but the client connection does not.
+    SSL_set_msg_callback(client_ssl, nullptr);
+#endif
+    return record_lengths;
+  }
+
+  static std::string generatePayload(uint32_t size) {
+    std::string payload;
+    payload.reserve(size);
+    for (uint32_t i = 0; i < size; i++) {
+      payload.push_back('a' + i % 26);
+    }
+    return payload;
+  }
+
+  std::optional<uint32_t> max_send_fragment_;
   Stats::TestUtil::TestStore server_stats_store_;
   Stats::TestUtil::TestStore client_stats_store_;
   std::shared_ptr<Network::Test::TcpListenSocketImmediateListen> socket_;
@@ -8948,6 +10168,65 @@ TEST_P(SslReadBufferLimitTest, SmallReadsIntoSameSlice) {
   }
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
+}
+
+// A record carries at most max_send_fragment bytes of plaintext plus at most 256 bytes of TLS
+// overhead.
+constexpr uint32_t MaxTlsRecordOverhead = 256;
+
+// max_send_fragment caps every TLS record both sides send, handshake records included, and the data
+// still arrives intact.
+BORINGSSL_TEST_P(SslReadBufferLimitTest, MaxSendFragment) {
+  constexpr uint32_t max_send_fragment = 512;
+  constexpr uint32_t write_size = 3 * 16384;
+  max_send_fragment_ = max_send_fragment;
+
+  const TlsRecordLengths record_lengths =
+      sendAndRecordTlsRecordLengths(generatePayload(write_size));
+
+  // The client's records include its handshake messages and the data.
+  EXPECT_GE(record_lengths.sent.size(), write_size / max_send_fragment);
+  for (const uint16_t length : record_lengths.sent) {
+    EXPECT_LE(length, max_send_fragment + MaxTlsRecordOverhead);
+  }
+  // The server's records are its handshake messages, including its certificate.
+  EXPECT_FALSE(record_lengths.received.empty());
+  for (const uint16_t length : record_lengths.received) {
+    EXPECT_LE(length, max_send_fragment + MaxTlsRecordOverhead);
+  }
+}
+
+// A configured value other than BoringSSL's 512 floor is applied as given: the data fills records
+// to max_send_fragment bytes of plaintext and no record exceeds it.
+BORINGSSL_TEST_P(SslReadBufferLimitTest, MaxSendFragment8192) {
+  constexpr uint32_t max_send_fragment = 8192;
+  constexpr uint32_t write_size = 3 * 16384;
+  max_send_fragment_ = max_send_fragment;
+
+  const TlsRecordLengths record_lengths =
+      sendAndRecordTlsRecordLengths(generatePayload(write_size));
+
+  ASSERT_FALSE(record_lengths.sent.empty());
+  const uint16_t largest =
+      *std::max_element(record_lengths.sent.begin(), record_lengths.sent.end());
+  // A record length includes the TLS overhead, so a full max_send_fragment record exceeds it.
+  EXPECT_GT(largest, max_send_fragment);
+  EXPECT_LE(largest, max_send_fragment + MaxTlsRecordOverhead);
+}
+
+// Without max_send_fragment, the same exchange sends records larger than MaxSendFragment allows, so
+// that test would catch the setting not being applied.
+BORINGSSL_TEST_P(SslReadBufferLimitTest, NoMaxSendFragmentSendsFullSizeRecords) {
+  constexpr uint32_t write_size = 3 * 16384;
+
+  const TlsRecordLengths record_lengths =
+      sendAndRecordTlsRecordLengths(generatePayload(write_size));
+
+  ASSERT_FALSE(record_lengths.sent.empty());
+  ASSERT_FALSE(record_lengths.received.empty());
+  EXPECT_GT(*std::max_element(record_lengths.sent.begin(), record_lengths.sent.end()), 16384);
+  EXPECT_GT(*std::max_element(record_lengths.received.begin(), record_lengths.received.end()),
+            512 + MaxTlsRecordOverhead);
 }
 
 // Test asynchronous signing (ECDHE) using a private key provider.
@@ -9874,6 +11153,46 @@ TEST_P(SslSocketTest, TestConnectionFailsOnMultipleCertificatesNonePassOcspPolic
   testUtil(test_options.setExpectedServerStats("ssl.ocsp_staple_failed").enableOcspStapling());
 }
 
+// Of the certificates that the client supports, the most preferred one that adheres to the OCSP
+// policy is selected. The two certificates have the same key, so the first loaded is preferred, but
+// its OCSP response has no nextUpdate and so counts as expired; with must-staple it is skipped and
+// the second, which has a valid response, is selected and stapled.
+TEST_P(SslSocketTest, MultiCertSkipsCertFailingOcspPolicy) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_ocsp_resp.der"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_ocsp_resp.der"
+  ocsp_staple_policy: must_staple
+  )EOF";
+  const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_params:
+      cipher_suites:
+      - ECDHE-RSA-AES128-GCM-SHA256
+)EOF";
+  const std::string expected_response = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/ocsp/test_data/"
+                                  "good_ocsp_resp.der"));
+  TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
+  testUtil(test_options.enableOcspStapling()
+               .setExpectedServerStats("ssl.ocsp_staple_responses")
+               .setExpectedOcspResponse(expected_response));
+}
+
 TEST_P(SslSocketTest, Sni) {
   const std::string client_ctx_yaml = R"EOF(
     sni: "foo.bar.com"
@@ -9974,82 +11293,73 @@ BORINGSSL_TEST_P(SslSocketTest, AsyncCustomCertValidatorFails) {
                                  .setExpectedVerifyErrorCode(X509_V_ERR_CERT_REVOKED));
 }
 
-// Test that TLS handshakes succeed when certificate compression is enabled via runtime flag.
-// This verifies the certificate compression feature (RFC 8879) integration with brotli, zstd,
-// and zlib algorithms when the runtime flag is enabled.
-TEST_P(SslSocketTest, CertificateCompressionEnabled) {
+void testCertificateCompression(Network::Address::IpVersion version,
+                                absl::string_view server_compression,
+                                absl::string_view client_compression) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+  auto* server_common_context = server_tls_context.mutable_common_tls_context();
+  auto* server_cert = server_common_context->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  if (!server_compression.empty()) {
+    TestUtility::loadFromYaml(std::string(server_compression),
+                              *server_common_context->mutable_certificate_compression());
+  }
+  updateFilterChain(server_tls_context, *listener.add_filter_chains());
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
+  if (!client_compression.empty()) {
+    TestUtility::loadFromYaml(
+        std::string(client_compression),
+        *client_tls_context.mutable_common_tls_context()->mutable_certificate_compression());
+  }
+  TestUtilOptionsV2 test_options(listener, client_tls_context, true, version);
+  testUtilV2(test_options.setClientTlsVersion(TlsParameters::TLSv1_3));
+}
+
+BORINGSSL_TEST_P(SslSocketTest, CertificateCompressionBothAlgorithms) {
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
+                                  {"trace", "Cert brotli decompression successful"}}),
+      {
+        testCertificateCompression(version_, "{brotli: true, zlib: true}",
+                                   "{brotli: true, zlib: true}");
+      });
+}
+
+TEST_P(SslSocketTest, CertificateCompressionNoSharedAlgorithm) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful", {
+    testCertificateCompression(version_, "{brotli: true, zlib: false}",
+                               "{brotli: false, zlib: true}");
+  });
+}
+
+TEST_P(SslSocketTest, CertificateCompressionDefaultBehavior) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful",
+                          { testCertificateCompression(version_, "", ""); });
+}
+
+BORINGSSL_TEST_P(SslSocketTest, CertificateCompressionRuntimeEnabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_certificate_compression_brotli", "true"}});
-
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed with compression algorithms registered.
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
+                                  {"trace", "Cert brotli decompression successful"}}),
+      { testCertificateCompression(version_, "", ""); });
 }
 
-// Test that TLS handshakes succeed with certificate compression disabled (default behavior).
-// This verifies backward compatibility when the runtime flag is disabled.
-TEST_P(SslSocketTest, CertificateCompressionDisabled) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.tls_certificate_compression_brotli", "false"}});
-
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed without compression algorithms (backward compatibility).
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, CertificateCompressionIgnoredWithOpenSsl) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful", {
+    testCertificateCompression(version_, "{brotli: true, zlib: true}",
+                               "{brotli: true, zlib: true}");
+  });
 }
-
-// Test that TLS handshakes succeed under the production default, without any runtime override.
-// The brotli certificate compression runtime flag defaults to disabled, so this verifies that
-// the default (no override) code path produces a working handshake and guards against an
-// accidental re-flip of the runtime guard.
-TEST_P(SslSocketTest, CertificateCompressionDefaultBehavior) {
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed using the default (brotli compression disabled) configuration.
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
-}
+#endif
 
 #if ENVOY_PLATFORM_ENABLE_SEND_RST
 // Verify that when a peer aborts the connection with a TCP RST (via Network::ConnectionCloseType::
@@ -10384,6 +11694,105 @@ TEST_P(SslSocketTest, DrainErrorQueuePrefersOtherTlsErrorOverEconnreset) {
       << "; expected unset so the TLS protocol error remains the surfaced root cause.";
   EXPECT_THAT(std::string(SslSocketPeer::failureReason(*ssl_socket)),
               ContainsRegex("TLS_error:.*NO_SHARED_CIPHER"));
+}
+
+// A TLS socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), fails its
+// read with ECONNABORTED, and it reports a reset like ECONNRESET.
+class SslSocketConnectionAbortedTest : public SslSocketTest {
+protected:
+  // Queues the system error, after a TLS protocol error and an earlier system error when each is
+  // given, and returns the IO error the socket detects.
+  std::optional<Api::IoError::IoErrorCode> detectedIoErrorFor(int sys_errno, int ssl_reason = 0,
+                                                              int earlier_sys_errno = 0) {
+    const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_key.pem"
+)EOF";
+
+    testing::NiceMock<Server::Configuration::MockTransportSocketFactoryContext>
+        client_factory_context;
+    ON_CALL(client_factory_context.server_context_, api()).WillByDefault(ReturnRef(*api_));
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(client_ctx_yaml), client_tls_context);
+    auto client_cfg = *ClientContextConfigImpl::create(client_tls_context, client_factory_context);
+    NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
+    ContextManagerImpl manager(server_factory_context);
+    Stats::TestUtil::TestStore client_stats_store;
+    auto client_ssl_socket_factory = *ClientSslSocketFactory::create(
+        std::move(client_cfg), manager, *client_stats_store.rootScope());
+    auto transport_socket = client_ssl_socket_factory->createTransportSocket(nullptr, nullptr);
+    auto* ssl_socket = dynamic_cast<SslSocket*>(transport_socket.get());
+    EXPECT_NE(ssl_socket, nullptr);
+    if (ssl_socket == nullptr) {
+      return std::nullopt;
+    }
+
+    ERR_clear_error();
+    if (ssl_reason != 0) {
+      ERR_put_error(ERR_LIB_SSL, 0, ssl_reason, __FILE__, __LINE__);
+    }
+    if (earlier_sys_errno != 0) {
+      ERR_put_error(ERR_LIB_SYS, 0, earlier_sys_errno, __FILE__, __LINE__);
+    }
+    ERR_put_error(ERR_LIB_SYS, 0, sys_errno, __FILE__, __LINE__);
+    SslSocketPeer::drainErrorQueue(*ssl_socket);
+    return SslSocketPeer::detectedIoError(*ssl_socket);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, SslSocketConnectionAbortedTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(SslSocketConnectionAbortedTest, ReportsConnectionReset) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "true"},
+       {"envoy.reloadable_features.ssl_socket_report_connection_reset", "true"}});
+  EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNABORTED));
+  EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNRESET));
+  EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset,
+            detectedIoErrorFor(ECONNABORTED, 0, ECONNRESET));
+}
+
+// Another system error queued before the abort stays the root cause, as it does for ECONNRESET.
+TEST_P(SslSocketConnectionAbortedTest, OtherSystemErrorWins) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "true"},
+       {"envoy.reloadable_features.ssl_socket_report_connection_reset", "true"}});
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED, 0, EPIPE).has_value());
+}
+
+// A TLS protocol error queued before the abort stays the root cause, as it does for ECONNRESET.
+TEST_P(SslSocketConnectionAbortedTest, OtherTlsErrorWins) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "true"},
+       {"envoy.reloadable_features.ssl_socket_report_connection_reset", "true"}});
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED, SSL_R_NO_SHARED_CIPHER).has_value());
+}
+
+TEST_P(SslSocketConnectionAbortedTest, NotReportedWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "false"}});
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED).has_value());
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED, 0, ECONNRESET).has_value());
+  EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNRESET));
+}
+
+// The TLS socket reports an abort as a reset only while it reports a lone ECONNRESET as one.
+TEST_P(SslSocketConnectionAbortedTest, NotReportedWhenTlsResetReportingDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "true"},
+       {"envoy.reloadable_features.ssl_socket_report_connection_reset", "false"}});
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED).has_value());
 }
 
 } // namespace Tls

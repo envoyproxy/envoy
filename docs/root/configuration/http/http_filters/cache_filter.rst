@@ -51,22 +51,21 @@ Example configuration
 
 Example filter configuration with a ``SimpleHttpCache`` cache implementation:
 
-.. literalinclude:: _include/http-cache-configuration.yaml
-   :language: yaml
-   :lines: 29-34
-   :linenos:
-   :lineno-start: 29
-   :caption: :download:`http-cache-configuration.yaml <_include/http-cache-configuration.yaml>`
+.. yamlinclude:: _include/http-cache-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.cache]
 
 Example filter configuration with a ``FileSystemHttpCache`` cache implementation:
 
-.. literalinclude:: _include/http-cache-configuration-fs.yaml
-   :language: yaml
-   :start-at: http_filters:
-   :end-before: envoy.filters.http.router
-   :linenos:
-   :lineno-match:
-   :caption: :download:`http-cache-configuration-fs.yaml <_include/http-cache-configuration-fs.yaml>`
+.. yamlinclude:: _include/http-cache-configuration-fs.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.cache]
 
 .. seealso::
 
