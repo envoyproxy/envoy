@@ -2008,6 +2008,28 @@ struct BidirectionalWatermarkCounts {
                                   absl::FromChrono(TestUtility::DefaultTimeout));
   }
 
+  // Expects a stat, which counts the downstream high watermarks the upstream filter chain was
+  // called for, to agree with downstream_high. The worker keeps raising and lowering the watermark
+  // while the stat and the count are read, so they are not read at one moment. For each event this
+  // observer, which is before UpstreamCodecFilter in the chain, is called first, and then
+  // UpstreamCodecFilter increments the stat, so the count leads the stat by at most the event which
+  // is being delivered: the stat is not more than the count after it, and not more than one less
+  // than the count before it. A double count would be as far off as the count itself.
+  void expectStatAsDownstreamHigh(const std::function<uint64_t()>& read_stat) {
+    uint64_t before, after;
+    {
+      absl::MutexLock lock(mutex);
+      before = static_cast<uint64_t>(downstream_high);
+    }
+    const uint64_t stat = read_stat();
+    {
+      absl::MutexLock lock(mutex);
+      after = static_cast<uint64_t>(downstream_high);
+    }
+    EXPECT_GE(stat + 1, before);
+    EXPECT_LE(stat, after);
+  }
+
   void runActiveAction() {
     Event::Dispatcher* disp = nullptr;
     std::weak_ptr<std::atomic<bool>> alive;
@@ -2349,13 +2371,11 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest, BidirectionalWatermarkPropag
   ASSERT_TRUE(counts->waitForCount(&BidirectionalWatermarkCounts::downstream_high, 1));
   test_server_->waitForCounter("cluster.cluster_0.upstream_flow_control_paused_reading_total",
                                Ge(1));
-  {
-    absl::MutexLock lock(counts->mutex);
-    // Downstream watermark must not double-increment paused_reading_total vs subscriber delivery.
-    EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_flow_control_paused_reading_total")
-                  ->value(),
-              static_cast<uint64_t>(counts->downstream_high));
-  }
+  // Downstream watermark must not double-increment paused_reading_total vs subscriber delivery.
+  counts->expectStatAsDownstreamHigh([&]() {
+    return test_server_->counter("cluster.cluster_0.upstream_flow_control_paused_reading_total")
+        ->value();
+  });
 
   // Resume downstream client reads, send terminal frame, and verify response completes.
   request_encoder_->getStream().readDisable(false);
@@ -2941,12 +2961,10 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
   ASSERT_TRUE(counts->waitForCount(&BidirectionalWatermarkCounts::downstream_high, 1));
   test_server_->waitForCounter("cluster.cluster_0.upstream_flow_control_paused_reading_total",
                                Ge(1));
-  {
-    absl::MutexLock lock(counts->mutex);
-    EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_flow_control_paused_reading_total")
-                  ->value(),
-              static_cast<uint64_t>(counts->downstream_high));
-  }
+  counts->expectStatAsDownstreamHigh([&]() {
+    return test_server_->counter("cluster.cluster_0.upstream_flow_control_paused_reading_total")
+        ->value();
+  });
 
   request_encoder_->getStream().readDisable(false);
   ASSERT_TRUE(response->waitForWithDispatcherRun(
