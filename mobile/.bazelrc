@@ -83,12 +83,13 @@ build:ios --define=envoy_full_protos=enabled
 # Default flags for builds targeting Android
 build:android --define=logger=android
 build:android --java_language_version=8
-build:android --tool_java_language_version=8
+# rules_android 0.8 tools need Java 16 or later.
+build:android --tool_java_language_version=17
 
 # Default flags for Android
 build:mobile-android --config=mobile-clang
 build:mobile-android --java_language_version=8
-build:mobile-android --tool_java_language_version=8
+build:mobile-android --tool_java_language_version=17
 build:mobile-android --cxxopt=-std=c++20
 test:mobile-android --build_tests_only
 test:mobile-android --define=static_extension_registration=disabled
@@ -99,11 +100,12 @@ build:mobile-android-release --config=mobile-android
 build:mobile-android-release --config=mobile-release-common
 build:mobile-android-release --compilation_mode=opt
 build:mobile-android-release --linkopt=-fuse-ld=lld
-build:mobile-android-release --android_platforms=@envoy//bazel/platforms/android:x86_64
+# rules_android resolves these labels in its own repo mapping, which has no "envoy", so use the canonical name
+build:mobile-android-release --android_platforms=@@envoy+//bazel/platforms/android:x86_64
 
 build:mobile-android-publish --config=mobile-android-release
 build:mobile-android-publish --config=mobile-release
-build:mobile-android-publish --android_platforms=@envoy//bazel/platforms/android:x86,@envoy//bazel/platforms/android:x86_64,@envoy//bazel/platforms/android:armeabi-v7a,@envoy//bazel/platforms/android::arm64-v8a
+build:mobile-android-publish --android_platforms=@@envoy+//bazel/platforms/android:x86,@@envoy+//bazel/platforms/android:x86_64,@@envoy+//bazel/platforms/android:armeabi-v7a,@@envoy+//bazel/platforms/android:arm64-v8a
 
 
 #############################################################################
