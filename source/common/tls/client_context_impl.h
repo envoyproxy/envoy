@@ -27,7 +27,6 @@
 #include "source/common/tls/stats.h"
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "openssl/ssl.h"
 #include "openssl/x509v3.h"
@@ -75,26 +74,47 @@ protected:
 private:
   friend class ClientContextImplPeer;
 
-  struct SniSessionCacheEntry {
+  struct SessionCacheKey {
     std::string sni;
-    bssl::UniquePtr<SSL_SESSION> session;
+    std::string endpoint;
   };
 
-  using SniSessionCacheList = std::list<SniSessionCacheEntry>;
+  struct SessionCacheEntry;
+  using SessionCacheList = std::list<SessionCacheEntry>;
+  // Iterators into session_keys_lru_, most recently used first. std::list keeps element
+  // iterators valid across splice and container moves, so the positions stored in each entry
+  // survive reordering and hash map rehashing.
+  using SessionIndexList = std::list<SessionCacheList::iterator>;
+
+  struct SessionCacheEntry {
+    SessionCacheKey key;
+    bssl::UniquePtr<SSL_SESSION> session;
+    // This entry's own nodes in its SNI and endpoint index lists. They let every lookup, use,
+    // and eviction unlink or reorder the entry in O(1) instead of searching the index lists.
+    SessionIndexList::iterator sni_position;
+    SessionIndexList::iterator endpoint_position;
+  };
 
   struct SniSessionBucket {
-    // Iterators into sni_session_keys_lru_, newest first for this SNI.
-    std::deque<SniSessionCacheList::iterator> sessions;
+    SessionIndexList sessions;
+    absl::flat_hash_map<std::string, SessionIndexList> sessions_by_endpoint;
   };
 
-  static int sslEffectiveSniIndex();
+  static int sslSessionCacheKeyIndex();
 
   int newSessionKey(SSL* ssl, SSL_SESSION* session);
-  std::string effectiveSni(const Network::TransportSocketOptionsConstSharedPtr& options,
-                           Upstream::HostDescriptionConstSharedPtr host) const;
-  void setSessionForSni(SSL* ssl, absl::string_view sni);
+  SessionCacheKey sessionCacheKey(const Network::TransportSocketOptionsConstSharedPtr& options,
+                                  Upstream::HostDescriptionConstSharedPtr host) const;
+  void setSessionForKey(SSL* ssl, const SessionCacheKey& key);
+  void insertSession(const SessionCacheKey& key, bssl::UniquePtr<SSL_SESSION> session)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(session_keys_mu_);
+  void promoteSession(SessionCacheList::iterator entry)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(session_keys_mu_);
+  void eraseSession(SessionCacheList::iterator entry)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(session_keys_mu_);
   void setSessionFromContextCache(SSL* ssl);
   bool scopeUpstreamTlsSessionCacheBySni() const;
+  bool scopeUpstreamTlsSessionCacheByEndpoint() const;
 
   const std::string server_name_indication_;
   const bool auto_host_sni_;
@@ -103,7 +123,7 @@ private:
   const size_t max_session_keys_;
   absl::Mutex session_keys_mu_;
   std::deque<bssl::UniquePtr<SSL_SESSION>> session_keys_ ABSL_GUARDED_BY(session_keys_mu_);
-  SniSessionCacheList sni_session_keys_lru_ ABSL_GUARDED_BY(session_keys_mu_);
+  SessionCacheList session_keys_lru_ ABSL_GUARDED_BY(session_keys_mu_);
   absl::flat_hash_map<std::string, SniSessionBucket>
       session_keys_by_sni_ ABSL_GUARDED_BY(session_keys_mu_);
   Ssl::UpstreamTlsCertificateSelectorPtr tls_certificate_selector_;
