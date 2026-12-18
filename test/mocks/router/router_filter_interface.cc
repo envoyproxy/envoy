@@ -19,6 +19,8 @@ MockRouterFilterInterface::MockRouterFilterInterface() : pool_(*symbol_table_) {
   ON_CALL(*this, callbacks()).WillByDefault(Return(&callbacks_));
   ON_CALL(*this, config()).WillByDefault(ReturnRef(*config_));
   ON_CALL(*this, cluster()).WillByDefault(Return(cluster_info_));
+  // Match the default of RouterFilterInterface. A mock would otherwise return false.
+  ON_CALL(*this, routeUpstreamLocalReplyThroughFilterChain()).WillByDefault(Return(true));
   EXPECT_CALL(callbacks_.dispatcher_, pushTrackedObject(_)).Times(AnyNumber());
   EXPECT_CALL(callbacks_.dispatcher_, popTrackedObject(_)).Times(AnyNumber());
   ON_CALL(callbacks_, connection())

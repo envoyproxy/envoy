@@ -549,6 +549,10 @@ struct TranscodeContext {
   // The binding the client's request arrived in, when a filter named it. Request `ToIr` legs read
   // `request_path` under it, or else under the dialect's own and client bindings.
   LlmBindingConstSharedPtr request_binding{};
+  // The cached path match from `AiRequest::bindingMatch()`, so the leg evaluates and applies it
+  // against the live body without re-running URI matching; points at nullopt when none matched.
+  // Null for the leg to match `request_path` itself.
+  const std::optional<LlmBindingMatch>* client_match{nullptr};
   // The binding request `FromIr` legs send the request in; null for the dialect's own, which also
   // fills the parts this one leaves empty.
   const LlmBinding* response_binding{nullptr};
@@ -725,7 +729,7 @@ struct DialectTranscodePack {
   // `/v1beta/models/{model}:{generateContent|streamGenerateContent}`, which takes `model` and
   // `stream` out of the body). Request `FromIr` legs send requests in it unless given another.
   LlmBindingConstSharedPtr binding{};
-  // Other bindings a client may arrive in, tried after `binding` when a request `ToIr` leg is
+  // Other bindings a client may arrive in, tried before `binding` when a request `ToIr` leg is
   // given none, e.g. Claude on Vertex AI.
   std::vector<LlmBindingConstSharedPtr> client_bindings{};
   const PayloadSchema* dialect_schema{nullptr};

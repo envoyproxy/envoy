@@ -19,9 +19,13 @@ envoy_cc_test(
     srcs = ["breaking_changes_test.cc"],
     rbe_pool = "linux_x64_small",
     deps = [
+        "//envoy/runtime:extensible_runtime_interface",
         "//source/common/runtime:breaking_changes",
         "//source/common/runtime:runtime_features_lib",
+        "//source/common/singleton:threadsafe_singleton",
         "//source/common/stream_info:filter_state_lib",
+        "//test/mocks/runtime:runtime_mocks",
+        "//test/mocks/stream_info:stream_info_mocks",
         "@abseil-cpp//absl/flags:flag",
     ],
 )
@@ -50,8 +54,11 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//envoy/runtime:extensible_runtime_interface",
         "//source/common/config:runtime_utility_lib",
+        "//source/common/runtime:extensible_runtime_lib",
         "//source/common/runtime:runtime_lib",
+        "//source/common/singleton:threadsafe_singleton",
         "//source/common/stats:isolated_store_lib",
         "//test/common/stats:stat_test_utility_lib",
         "//test/mocks/event:event_mocks",
@@ -61,6 +68,7 @@ envoy_cc_test(
         "//test/mocks/protobuf:protobuf_mocks",
         "//test/mocks/runtime:runtime_mocks",
         "//test/mocks/server:server_mocks",
+        "//test/mocks/stream_info:stream_info_mocks",
         "//test/mocks/thread_local:thread_local_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "//test/test_common:environment_lib",

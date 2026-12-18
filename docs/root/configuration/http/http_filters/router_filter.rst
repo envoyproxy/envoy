@@ -102,6 +102,10 @@ connect-failure
     :ref:`config_http_filters_router_x-envoy-upstream-rq-timeout-ms` or via :ref:`route
     configuration <envoy_v3_api_field_config.route.v3.RouteAction.retry_policy>` or via
     :ref:`virtual host retry policy <envoy_v3_api_field_config.route.v3.VirtualHost.retry_policy>`.
+  * **NOTE:** Unlike those, a request that waited in the connection pool's queue longer than the
+    cluster's :ref:`pending_rq_timeout
+    <envoy_v3_api_field_config.cluster.v3.Cluster.QueuingPolicies.pending_rq_timeout>` is failed
+    as a connection timeout, so this policy retries it too.
 
 .. _config_http_filters_router_retry_policy-envoy-ratelimited:
 
@@ -514,6 +518,15 @@ minus ``rq_started`` counts the selected requests that were not mirrored because
 filter answered the primary request locally after the policies were evaluated.
 ``rq_started`` minus ``rq_success``, ``rq_failure`` and ``rq_cancelled`` counts the mirror requests
 still in flight.
+
+A mirror request retried by the policy :ref:`retry_policy
+<envoy_v3_api_field_config.route.v3.RouteAction.RequestMirrorPolicy.retry_policy>` is counted once in
+``rq_started``, and once in ``rq_success`` or ``rq_failure`` with the outcome of its last attempt.
+Its retries are counted in the ``upstream_rq_retry*`` statistics of the mirror cluster. A mirror
+request whose body exceeds the buffer limit is not retried and increments the
+``retry_or_shadow_abandoned`` statistic of the mirror cluster. Each mirror request with a retry
+policy buffers its own copy of the request body, up to the request buffer limit, in addition to any
+buffering of the primary request for its own retries or internal redirects.
 
 Runtime
 -------

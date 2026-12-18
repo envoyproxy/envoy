@@ -9,3 +9,4 @@
 /test/**/*_corpus/* linguist-generated=true
 package.lock binary
 yarn.lock binary
+tools/spelling/spelling_dictionary.txt merge=union

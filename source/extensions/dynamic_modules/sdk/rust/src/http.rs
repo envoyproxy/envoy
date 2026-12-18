@@ -237,6 +237,14 @@ pub trait HttpFilterConfig<EHF: EnvoyHttpFilter>: Sync {
 /// its reference to the filter while the hook is still running, so the filter is dropped as that
 /// hook returns; the SDK catches a panic from there, but a `Drop` that panics while another panic
 /// is already unwinding aborts the process.
+///
+/// When a request, response or asynchronous hook panics, the SDK ends the stream, with a 500
+/// response for a request hook and a reset for the others, and does not call the filter again,
+/// `on_stream_complete` and the callout stream hooks included. A panic in `on_stream_complete`, in
+/// a watermark hook or in `on_local_reply` is only logged, and the filter keeps running.
+///
+/// Envoy calls every hook unless the configuration disabled it with
+/// [`EnvoyHttpFilterConfig::disable_hooks`], and never calls a disabled one.
 pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// This is called when the request headers are received.
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
@@ -322,7 +330,13 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// This is called when the stream is complete.
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
   ///
-  /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed.
+  /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed,
+  /// unless the configuration disabled it with [`EnvoyHttpFilterConfig::disable_hooks`], in which
+  /// case the filter learns that the stream ended only when it is dropped.
+  ///
+  /// The stream is already complete, so Envoy drops a call to send a response, reset or recreate
+  /// the stream, send an immediate go away, continue the filter chain or append to a buffered body
+  /// made from here on.
   fn on_stream_complete(&self, _envoy_filter: &mut EHF) {}
 
   /// This is called when the HTTP callout is done. Envoy reports a failure of a callout in flight
@@ -439,6 +453,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// Returns the action to take after the local reply hook completes:
   /// - Continue: Send the local reply as normal.
   /// - ContinueAndResetStream: Reset the stream instead of sending the local reply.
+  ///
+  /// A local reply is already in progress, so Envoy drops a call to send a response, reset or
+  /// recreate the stream, send an immediate go away, continue the filter chain or append to a
+  /// buffered body made from here. Return `ContinueAndResetStream` to reset the stream.
   fn on_local_reply(
     &self,
     _envoy_filter: &mut EHF,
@@ -447,6 +465,85 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
     _reset_imminent: bool,
   ) -> abi::envoy_dynamic_module_type_on_http_filter_local_reply_status {
     abi::envoy_dynamic_module_type_on_http_filter_local_reply_status::Continue
+  }
+}
+
+/// Checks a set of hooks for [`EnvoyHttpFilterConfig::disable_hooks`] against a filter the
+/// configuration creates, for a module's unit tests.
+///
+/// It calls each hook that `disabled_hooks` names on `filter`, the response headers hook and both
+/// body hooks once with `end_of_stream` false and once with it true, through a
+/// [`MockEnvoyHttpFilter`] that expects no call. It panics when `disabled_hooks` holds a bit it
+/// does not check, and when a named hook returns anything but `Continue` or calls into Envoy, which
+/// covers a filter that changes the response headers or reads, buffers or rewrites a body or
+/// trailers. It cannot see a hook that only changes the filter's own state, or one whose answer
+/// depends on state that another hook sets, such as a body hook that keeps the request stopped
+/// while a callout its `on_request_headers` started is pending, so keep a hook's default when in
+/// doubt. Pass the filter itself, not a [`crate::CatchUnwind`] wrapper of it, since the wrapper
+/// catches the panic of an unexpected call into the mock, and its `on_stream_complete` returns
+/// nothing the check could read.
+#[cfg(any(test, feature = "mock"))]
+pub fn assert_disabled_hooks_are_no_ops(
+  disabled_hooks: u64,
+  filter: &dyn HttpFilter<MockEnvoyHttpFilter>,
+) {
+  use abi::envoy_dynamic_module_type_http_filter_skippable_hook as Hook;
+  let disabled = |hook: Hook| (disabled_hooks & hook as u64) != 0;
+  let checked_hooks = [
+    Hook::RequestBody,
+    Hook::RequestTrailers,
+    Hook::ResponseHeaders,
+    Hook::ResponseBody,
+    Hook::ResponseTrailers,
+    Hook::StreamComplete,
+  ]
+  .iter()
+  .fold(0, |hooks, hook| hooks | *hook as u64);
+  assert_eq!(
+    disabled_hooks & !checked_hooks,
+    0,
+    "disabled_hooks holds a bit this check does not know"
+  );
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  for end_of_stream in [false, true] {
+    if disabled(Hook::ResponseHeaders) {
+      assert_eq!(
+        filter.on_response_headers(&mut envoy_filter, end_of_stream),
+        abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue,
+        "on_response_headers is disabled but does not return Continue"
+      );
+    }
+    if disabled(Hook::RequestBody) {
+      assert_eq!(
+        filter.on_request_body(&mut envoy_filter, end_of_stream),
+        abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue,
+        "on_request_body is disabled but does not return Continue"
+      );
+    }
+    if disabled(Hook::ResponseBody) {
+      assert_eq!(
+        filter.on_response_body(&mut envoy_filter, end_of_stream),
+        abi::envoy_dynamic_module_type_on_http_filter_response_body_status::Continue,
+        "on_response_body is disabled but does not return Continue"
+      );
+    }
+  }
+  if disabled(Hook::RequestTrailers) {
+    assert_eq!(
+      filter.on_request_trailers(&mut envoy_filter),
+      abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::Continue,
+      "on_request_trailers is disabled but does not return Continue"
+    );
+  }
+  if disabled(Hook::ResponseTrailers) {
+    assert_eq!(
+      filter.on_response_trailers(&mut envoy_filter),
+      abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::Continue,
+      "on_response_trailers is disabled but does not return Continue"
+    );
+  }
+  if disabled(Hook::StreamComplete) {
+    filter.on_stream_complete(&mut envoy_filter);
   }
 }
 
@@ -516,6 +613,35 @@ pub trait EnvoyHttpFilterConfig {
     name: &str,
     sds_config_source: Option<&str>,
   ) -> Option<EnvoyGenericSecretId>;
+
+  /// Tells Envoy not to call some per-stream hooks for every [`HttpFilter`] this configuration
+  /// creates, given as the bitwise OR of
+  /// [`abi::envoy_dynamic_module_type_http_filter_skippable_hook`] values. Envoy does not call a
+  /// disabled hook, and goes on with the stream as if the hook had returned `Continue`, which
+  /// saves a call into the module for the response headers, each body chunk, each set of trailers
+  /// and each stream end. A call adds its hooks to those that earlier calls disabled.
+  ///
+  /// Disabling the response headers hook, either body hook or either trailers hook also drops the
+  /// end of stream it reports, and a filter whose configuration disables `on_stream_complete`
+  /// learns that the stream ended only when it is dropped.
+  ///
+  /// The SDK cannot see which [`HttpFilter`] methods a filter overrides, so it disables nothing on
+  /// its own. Disable a hook only when every filter this configuration creates answers it with
+  /// `Continue` and does nothing else, as the trait's default method does. A filter wrapped in
+  /// [`crate::CatchUnwind`] qualifies when the filter it wraps does. Envoy does not call a disabled
+  /// hook even when a filter implements it, so that work is silently lost. A disabled hook
+  /// continues its direction, so a filter that can stop a direction, such as one whose
+  /// `on_request_headers` waits for a callout, must not disable that direction's later hooks. The
+  /// hooks stay disabled for every filter, whatever per-route configuration it resolves. The
+  /// `assert_disabled_hooks_are_no_ops` test helper of the `mock` feature checks a filter, the one
+  /// inside a [`crate::CatchUnwind`] for a wrapped filter, against a set of hooks.
+  ///
+  /// This can only be called while the filter config is being created, i.e. from
+  /// [`HttpFilterConfig`]'s constructor, and only on that thread. Returns `false` and disables
+  /// nothing when called at any other time or when `hooks` holds a bit that the Envoy running the
+  /// module does not define, and `true` otherwise, including for `0`. Envoy also reports a call off
+  /// that thread as a bug. A module that calls this needs an Envoy that defines the callback.
+  fn disable_hooks(&mut self, hooks: u64) -> bool;
 
   /// Get the current value of a previously subscribed generic secret from the config context.
   ///
@@ -815,6 +941,14 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
       None
     } else {
       Some(EnvoyGenericSecretId(id))
+    }
+  }
+
+  fn disable_hooks(&mut self, hooks: u64) -> bool {
+    // Passed on as is, so a value with a bit Envoy does not define disables nothing there, rather
+    // than the bits this SDK defines.
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_filter_config_disable_hooks(self.raw_ptr, hooks)
     }
   }
 
@@ -1602,6 +1736,19 @@ pub trait EnvoyHttpFilter {
   /// filter state is not accessible.
   fn get_filter_state_typed<'a>(&'a self, key: &[u8]) -> Option<EnvoyBuffer<'a>>;
 
+  /// Read a string field without serializing the stream filter state object. Returns `None` if
+  /// the field is unavailable or not a string. Copy the value before modifying the object or
+  /// retaining it beyond the current hook.
+  fn get_filter_state_field_string<'a>(
+    &'a self,
+    key: &[u8],
+    field: &[u8],
+  ) -> Option<EnvoyBuffer<'a>>;
+
+  /// Read a signed integer field without serializing the stream filter state object. Returns
+  /// `None` if the field is unavailable or not an integer.
+  fn get_filter_state_field_int(&self, key: &[u8], field: &[u8]) -> Option<i64>;
+
   /// Check whether a filter state entry with the given key exists, regardless of its type. Unlike
   /// the getter methods, this does not read or serialize the stored object.
   fn has_filter_state(&self, key: &[u8]) -> bool;
@@ -2006,7 +2153,9 @@ pub trait EnvoyHttpFilter {
   /// Returns None if no per-route configuration is present on this route. Otherwise,
   /// returns the most specific per-route configuration (i.e. the one most up along the config
   /// hierarchy) created by the filter.
-  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any>>;
+  ///
+  /// Envoy shares one per-route configuration across every worker thread, so it is `Send + Sync`.
+  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any + Send + Sync>>;
 
   /// This can be called to continue the decoding of the HTTP request when the processing is
   /// stopped.
@@ -2014,6 +2163,10 @@ pub trait EnvoyHttpFilter {
   /// For example, this can be used inside the [`HttpFilter::on_http_callout_done`] or
   /// [`HttpFilter::on_scheduled`] methods to continue the decoding of the request body
   /// after the callout or scheduled event is done.
+  ///
+  /// A call while the request is iterating, such as one from inside the request headers hook, is
+  /// ignored. To resume the request from inside a body or trailers hook, return a continue status
+  /// from that hook instead.
   fn continue_decoding(&mut self);
 
   /// This is exactly the same as [`EnvoyHttpFilter::continue_decoding`], but it is
@@ -2492,6 +2645,9 @@ pub trait EnvoySpan {
   /// beyond immediate use.
   fn get_span_id(&self) -> Option<String>;
 
+  /// Returns whether this span is sampled.
+  fn is_sampled(&self) -> bool;
+
   /// Create a child span with the given operation name.
   ///
   /// The child span must be finished by calling [`EnvoyChildSpan::finish`] when done.
@@ -2644,6 +2800,10 @@ impl EnvoySpan for EnvoySpanImpl {
     } else {
       None
     }
+  }
+
+  fn is_sampled(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_http_span_is_sampled(self.raw_ptr) }
   }
 
   fn spawn_child(&self, operation_name: &str) -> Option<Box<dyn EnvoyChildSpan>> {
@@ -3645,6 +3805,38 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
+  fn get_filter_state_field_string(&self, key: &[u8], field: &[u8]) -> Option<EnvoyBuffer<'_>> {
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    if unsafe {
+      abi::envoy_dynamic_module_callback_http_get_filter_state_field_string(
+        self.raw_ptr,
+        bytes_to_module_buffer(key),
+        bytes_to_module_buffer(field),
+        &mut result,
+      )
+    } {
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) })
+    } else {
+      None
+    }
+  }
+
+  fn get_filter_state_field_int(&self, key: &[u8], field: &[u8]) -> Option<i64> {
+    let mut result = 0;
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_get_filter_state_field_int(
+        self.raw_ptr,
+        bytes_to_module_buffer(key),
+        bytes_to_module_buffer(field),
+        &mut result,
+      )
+    }
+    .then_some(result)
+  }
+
   fn has_filter_state(&self, key: &[u8]) -> bool {
     unsafe {
       abi::envoy_dynamic_module_callback_http_has_filter_state(
@@ -4155,11 +4347,11 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
-  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any>> {
+  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any + Send + Sync>> {
     unsafe {
       let filter_config_ptr =
         abi::envoy_dynamic_module_callback_get_most_specific_route_config(self.raw_ptr)
-          as *mut std::sync::Arc<dyn Any>;
+          as *mut StoredPerRouteConfig;
 
       filter_config_ptr.as_ref().cloned()
     }
@@ -5095,10 +5287,14 @@ ffi_export! {
   unsafe fn envoy_dynamic_module_on_http_filter_per_route_config_destroy(
     config_ptr: abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr,
   ) {
-    let ptr = config_ptr as *mut std::sync::Arc<dyn Any>;
+    let ptr = config_ptr as *mut StoredPerRouteConfig;
     std::mem::drop(Box::from_raw(ptr));
   }
 }
+
+/// What the module pointer of a per-route config holds, behind a `Box`. Envoy shares it across
+/// every worker, so it is `Send + Sync`.
+type StoredPerRouteConfig = std::sync::Arc<dyn Any + Send + Sync>;
 
 pub fn envoy_dynamic_module_on_http_filter_per_route_config_new_impl(
   name: &str,
@@ -5106,12 +5302,45 @@ pub fn envoy_dynamic_module_on_http_filter_per_route_config_new_impl(
   new_fn: &NewHttpFilterPerRouteConfigFunction,
 ) -> abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr {
   if let Some(config) = new_fn(name, config) {
-    let arc: std::sync::Arc<dyn Any> = std::sync::Arc::from(config);
+    let arc: StoredPerRouteConfig = std::sync::Arc::from(config);
     let ptr = Box::into_raw(Box::new(arc));
     ptr as abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr
   } else {
     std::ptr::null()
   }
+}
+
+/// What the SDK does to the stream the first time a hook of the in-module HTTP filter panics, on
+/// top of returning the hook's fail-closed status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanicAction {
+  /// Send a 500 local reply, unless the stream already has a local reply. Used by the request
+  /// path, where nothing has been sent downstream yet.
+  LocalReply,
+  /// Reset the stream. Used by the response path and the asynchronous hooks, where a response may
+  /// already be on its way downstream.
+  ResetStream,
+  /// Only log, and leave the filter live. Used by the notification hooks, which cannot change the
+  /// outcome of the stream, so a panic in one neither stops the filter nor ends the stream.
+  /// Poisoning would stop the status hooks that follow with nothing to end the stream.
+  LogOnly,
+}
+
+/// The in-module HTTP filter together with the SDK's own per-stream state.
+///
+/// `poisoned` is set when a hook panicked. The module's state may be inconsistent after that, so
+/// no later hook calls into the filter, and every hook that returns a status keeps returning the
+/// fail-closed one. Without it Envoy keeps calling the filter, and a default `Continue` from a body
+/// hook releases the headers that the panicking hook had stopped.
+struct InModuleHttpFilterBlock {
+  filter: Box<dyn HttpFilter<EnvoyHttpFilterImpl>>,
+  poisoned: std::cell::Cell<bool>,
+  /// Set once Envoy reports a local reply on the stream, by any filter of the downstream chain.
+  /// Envoy answers a local reply that is made after the response headers were encoded by resetting
+  /// the stream, which would cut off the reply that was reported first, so a panic then sends no
+  /// 500 of its own. A filter in the upstream chain is never told of a local reply, so it sends
+  /// one.
+  local_reply_seen: std::cell::Cell<bool>,
 }
 
 /// Shared handle to the in-module HTTP filter.
@@ -5120,9 +5349,9 @@ pub fn envoy_dynamic_module_on_http_filter_per_route_config_new_impl(
 /// `recreate_stream`) only drops Envoy's reference; the hook's own clone keeps the filter alive
 /// until it returns, preventing a use-after-free. Single-threaded, so `Rc` (not `Arc`) suffices.
 ///
-/// `Box<dyn HttpFilter>` is sized, so this `Rc` is a thin pointer and round-trips through the
-/// opaque module handle as-is, with no outer `Box`.
-type InModuleHttpFilter = Rc<Box<dyn HttpFilter<EnvoyHttpFilterImpl>>>;
+/// The block is sized, so this `Rc` is a thin pointer and round-trips through the opaque module
+/// handle as-is, with no outer `Box`.
+type InModuleHttpFilter = Rc<InModuleHttpFilterBlock>;
 
 /// Run `hook` against the in-module filter behind `filter_ptr`, catching panics.
 ///
@@ -5131,26 +5360,52 @@ type InModuleHttpFilter = Rc<Box<dyn HttpFilter<EnvoyHttpFilterImpl>>>;
 /// last, so releasing it runs the filter's `Drop`; doing that while unwinding a hook panic would be
 /// a panic during unwind, which aborts the process. Here each panic is caught and logged instead.
 ///
-/// Returns `Err(())` if the hook panicked, leaving the caller to supply a fallback value.
+/// A hook that panics and has an `action` other than [`PanicAction::LogOnly`] poisons the filter
+/// and then runs the action once, so the stream ends instead of waiting for the filter to continue
+/// it. A poisoned filter is never called again, and its hooks return `Err(())` at once with no
+/// action. A [`PanicAction::LogOnly`] hook only logs. `envoy_ptr` is only used for the action.
+///
+/// Returns `Err(())` if the hook panicked or was skipped, leaving the caller to supply a fallback
+/// value.
 ///
 /// # Safety
 ///
 /// `filter_ptr` must be a pointer previously returned by `envoy_dynamic_module_on_http_filter_new`
-/// and not yet fully released.
+/// and not yet fully released, and `envoy_ptr` the Envoy filter that owns it.
 unsafe fn with_in_module_filter<R>(
   name: &'static str,
+  envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
-  hook: impl FnOnce(&InModuleHttpFilter) -> R,
+  action: PanicAction,
+  hook: impl FnOnce(&dyn HttpFilter<EnvoyHttpFilterImpl>) -> R,
 ) -> Result<R, ()> {
-  let raw = filter_ptr as *const Box<dyn HttpFilter<EnvoyHttpFilterImpl>>;
+  let raw = filter_ptr as *const InModuleHttpFilterBlock;
   Rc::increment_strong_count(raw);
-  let filter = Rc::from_raw(raw);
+  let block: InModuleHttpFilter = Rc::from_raw(raw);
 
-  let result = catch_unwind(AssertUnwindSafe(|| hook(&filter))).map_err(|panic| {
-    crate::log_ffi_panic(name, panic);
-  });
+  let result = if block.poisoned.get() {
+    Err(())
+  } else {
+    let result = catch_unwind(AssertUnwindSafe(|| hook(&*block.filter))).map_err(|panic| {
+      crate::log_ffi_panic(name, panic);
+    });
+    // A nested hook of the same filter can panic first and end the stream, so act once.
+    if result.is_err() && action != PanicAction::LogOnly && !block.poisoned.replace(true) {
+      // The local reply hook that this triggers runs on the poisoned filter and is skipped.
+      match action {
+        PanicAction::LocalReply if !block.local_reply_seen.get() => {
+          crate::catch_unwind::send_500(&mut EnvoyHttpFilterImpl::new(envoy_ptr));
+        },
+        PanicAction::ResetStream => {
+          crate::catch_unwind::reset_stream(&mut EnvoyHttpFilterImpl::new(envoy_ptr));
+        },
+        PanicAction::LocalReply | PanicAction::LogOnly => {},
+      }
+    }
+    result
+  };
 
-  let _ = catch_unwind(AssertUnwindSafe(move || drop(filter))).map_err(|panic| {
+  let _ = catch_unwind(AssertUnwindSafe(move || drop(block))).map_err(|panic| {
     crate::log_ffi_panic(name, panic);
   });
 
@@ -5183,7 +5438,11 @@ pub fn envoy_dynamic_module_on_http_filter_new_impl(
   filter_config: &dyn HttpFilterConfig<EnvoyHttpFilterImpl>,
 ) -> abi::envoy_dynamic_module_type_http_filter_module_ptr {
   let filter = filter_config.new_http_filter(envoy_filter);
-  let shared: InModuleHttpFilter = Rc::new(filter);
+  let shared: InModuleHttpFilter = Rc::new(InModuleHttpFilterBlock {
+    filter,
+    poisoned: std::cell::Cell::new(false),
+    local_reply_seen: std::cell::Cell::new(false),
+  });
   Rc::into_raw(shared) as abi::envoy_dynamic_module_type_http_filter_module_ptr
 }
 
@@ -5197,7 +5456,7 @@ ffi_export! {
   ) {
     // Drops Envoy's reference; if a hook is still on the stack it holds its own clone, so the
     // filter is not freed until the last reference is released.
-    let shared = Rc::from_raw(filter_ptr as *const Box<dyn HttpFilter<EnvoyHttpFilterImpl>>);
+    let shared = Rc::from_raw(filter_ptr as *const InModuleHttpFilterBlock);
     drop(shared);
   }
 }
@@ -5213,7 +5472,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_stream_complete(
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_stream_complete",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::LogOnly,
     |filter| filter.on_stream_complete(&mut EnvoyHttpFilterImpl::new(envoy_ptr)),
   );
 }
@@ -5230,7 +5491,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_request_headers(
 ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
   with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_request_headers",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::LocalReply,
     |filter| filter.on_request_headers(&mut EnvoyHttpFilterImpl::new(envoy_ptr), end_of_stream),
   )
   // Fail-closed: stop iteration so the request never reaches upstream after a panic.
@@ -5251,7 +5514,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_request_body(
 
   with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_request_body",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::LocalReply,
     |filter| filter.on_request_body(&mut EnvoyHttpFilterImpl::new(envoy_ptr), end_of_stream),
   )
   // Fail-closed: stop iteration without buffering further data.
@@ -5269,7 +5534,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_request_trailers(
 ) -> abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status {
   with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_request_trailers",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::LocalReply,
     |filter| filter.on_request_trailers(&mut EnvoyHttpFilterImpl::new(envoy_ptr)),
   )
   .unwrap_or(abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::StopIteration)
@@ -5287,7 +5554,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_headers(
 ) -> abi::envoy_dynamic_module_type_on_http_filter_response_headers_status {
   with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_response_headers",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| filter.on_response_headers(&mut EnvoyHttpFilterImpl::new(envoy_ptr), end_of_stream),
   )
   .unwrap_or(abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::StopIteration)
@@ -5305,7 +5574,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_body(
 ) -> abi::envoy_dynamic_module_type_on_http_filter_response_body_status {
   with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_response_body",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| filter.on_response_body(&mut EnvoyHttpFilterImpl::new(envoy_ptr), end_of_stream),
   )
   .unwrap_or(
@@ -5324,7 +5595,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_trailers(
 ) -> abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status {
   with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_response_trailers",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| filter.on_response_trailers(&mut EnvoyHttpFilterImpl::new(envoy_ptr)),
   )
   .unwrap_or(abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::StopIteration)
@@ -5347,7 +5620,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_callout_done(
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_http_callout_done",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| {
       let headers = if headers_size > 0 {
         Some(unsafe {
@@ -5392,7 +5667,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_scheduled(
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_scheduled",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| {
       filter.on_scheduled(&mut EnvoyHttpFilterImpl::new(envoy_ptr), event_id);
     },
@@ -5412,7 +5689,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_downstream_above_wr
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::LogOnly,
     |filter| {
       filter
         .on_downstream_above_write_buffer_high_watermark(&mut EnvoyHttpFilterImpl::new(envoy_ptr));
@@ -5433,7 +5712,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_downstream_below_wr
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::LogOnly,
     |filter| {
       filter
         .on_downstream_below_write_buffer_low_watermark(&mut EnvoyHttpFilterImpl::new(envoy_ptr));
@@ -5453,9 +5734,17 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_local_reply(
   details: abi::envoy_dynamic_module_type_envoy_buffer,
   reset_imminent: bool,
 ) -> abi::envoy_dynamic_module_type_on_http_filter_local_reply_status {
+  // Recorded for every local reply, also on a poisoned filter, since it decides whether a panic may
+  // still send a 500.
+  // SAFETY: Envoy holds its reference to the filter during this call, so the block is valid.
+  (*(filter_ptr as *const InModuleHttpFilterBlock))
+    .local_reply_seen
+    .set(true);
   with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_local_reply",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::LogOnly,
     |filter| {
       let details_buffer = EnvoyBuffer::new_from_raw(details.ptr as *const u8, details.length);
       filter.on_local_reply(
@@ -5485,7 +5774,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_headers
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_http_stream_headers",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| {
       let headers = if headers_size > 0 {
         unsafe {
@@ -5522,7 +5813,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_data(
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_http_stream_data",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| {
       let data = if data_count > 0 {
         unsafe {
@@ -5555,7 +5848,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_trailer
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_http_stream_trailers",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| {
       let trailers = if trailers_size > 0 {
         unsafe {
@@ -5588,7 +5883,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_complet
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_http_stream_complete",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| {
       filter.on_http_stream_complete(&mut EnvoyHttpFilterImpl::new(envoy_ptr), stream_handle);
     },
@@ -5608,7 +5905,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_reset(
 ) {
   let _ = with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_http_stream_reset",
+    envoy_ptr,
     filter_ptr,
+    PanicAction::ResetStream,
     |filter| {
       filter.on_http_stream_reset(
         &mut EnvoyHttpFilterImpl::new(envoy_ptr),

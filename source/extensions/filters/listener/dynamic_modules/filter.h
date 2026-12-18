@@ -61,6 +61,17 @@ public:
     DynamicModuleListenerFilter& filter_;
   };
 
+  /**
+   * Continues the listener filter chain. While the runtime guard
+   * `listener_filter_reentrant_continue_guard` is on, the socket defers a continue made from inside
+   * onAccept or onData until that hook returns, and ignores one from onClose, so the callbacks stay
+   * valid for the rest of the hook. A successful continue from any other hook, such as a scheduled
+   * event or an HTTP callout completion, runs at once and can move the socket and the stream info
+   * out to the new connection, so the callbacks are dropped and every later callback of the module
+   * takes its no-callbacks path. A scheduler created after that stays inactive.
+   */
+  void continueFilterChain(bool success);
+
   // Test-only accessor for the number of buffered filter-state getter results.
   size_t filterStateScratchSizeForTest() const { return filter_state_scratch_.size(); }
 
@@ -70,6 +81,19 @@ public:
 
   // Depth of nested event hooks. The scratch is cleared when the outermost hook returns.
   uint32_t hook_depth_ = 0;
+
+  // RAII guard placed at the hooks the listener filter manager calls, onAccept, onData and onClose.
+  // The manager defers a continue made while one of them is on the stack.
+  class AcceptHookScope {
+  public:
+    explicit AcceptHookScope(DynamicModuleListenerFilter& filter) : filter_(filter) {
+      ++filter_.accept_hook_depth_;
+    }
+    ~AcceptHookScope() { --filter_.accept_hook_depth_; }
+
+  private:
+    DynamicModuleListenerFilter& filter_;
+  };
 
   // Test-only setters.
   void setCallbacksForTest(Network::ListenerFilterCallbacks* callbacks) { callbacks_ = callbacks; }
@@ -151,6 +175,9 @@ private:
   Network::Address::InstanceConstSharedPtr cached_original_dst_;
 
   bool destroyed_ = false;
+
+  // Depth of the hooks the listener filter manager calls, which it defers a continue from.
+  uint32_t accept_hook_depth_ = 0;
 
   // Worker dispatcher published at callback-init, cleared on destroy. Read via `dispatcher()`.
   std::atomic<Event::Dispatcher*> cached_dispatcher_{nullptr};

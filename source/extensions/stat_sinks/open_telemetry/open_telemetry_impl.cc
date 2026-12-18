@@ -1,6 +1,8 @@
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_impl.h"
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 
 #include "source/common/tracing/null_span_impl.h"
 
@@ -131,6 +133,15 @@ void MetricAggregator::addHistogram(std::string&& metric_name,
     auto& existing_point = it->second;
     if (existing_point.explicit_bounds_ == stats.supportedBuckets() &&
         existing_point.bucket_counts_.size() == new_bucket_counts.size() + 1) {
+      if (stats.sampleCount() > 0) {
+        if (existing_point.count_ == 0) {
+          existing_point.min_ = stats.sampleMin();
+          existing_point.max_ = stats.sampleMax();
+        } else {
+          existing_point.min_ = std::min(existing_point.min_, stats.sampleMin());
+          existing_point.max_ = std::max(existing_point.max_, stats.sampleMax());
+        }
+      }
       existing_point.count_ += stats.sampleCount();
       existing_point.sum_ += stats.sampleSum();
       for (size_t i = 0; i < new_bucket_counts.size(); ++i) {
@@ -144,6 +155,8 @@ void MetricAggregator::addHistogram(std::string&& metric_name,
     CustomHistogram custom_hist;
     custom_hist.count_ = stats.sampleCount();
     custom_hist.sum_ = stats.sampleSum();
+    custom_hist.min_ = stats.sampleMin();
+    custom_hist.max_ = stats.sampleMax();
     custom_hist.bucket_counts_ = stats.computeDisjointBuckets();
     custom_hist.bucket_counts_.push_back(stats.outOfBoundCount());
     custom_hist.explicit_bounds_ = stats.supportedBuckets();
@@ -282,7 +295,10 @@ void RequestStreamer::addHistogram(std::string&& name, MetricAggregator::CustomH
   auto* point = metric->mutable_histogram()->add_data_points();
   point->set_count(hist.count_);
   point->set_sum(hist.sum_);
-  // TODO(ohadvano): support min/max/variance for histograms as per OTLP spec.
+  if (hist.count_ > 0) {
+    point->set_min(hist.min_);
+    point->set_max(hist.max_);
+  }
   for (double bound : hist.explicit_bounds_) {
     point->add_explicit_bounds(bound);
   }
@@ -300,6 +316,8 @@ void RequestStreamer::addHistogram(std::string&& name,
   MetricAggregator::CustomHistogram custom_hist;
   custom_hist.count_ = stats.sampleCount();
   custom_hist.sum_ = stats.sampleSum();
+  custom_hist.min_ = stats.sampleMin();
+  custom_hist.max_ = stats.sampleMax();
   custom_hist.bucket_counts_ = stats.computeDisjointBuckets();
   custom_hist.bucket_counts_.push_back(stats.outOfBoundCount());
   custom_hist.explicit_bounds_ = stats.supportedBuckets();
@@ -392,16 +410,18 @@ OtlpOptions::OtlpOptions(const SinkConfig& sink_config,
       max_data_points_per_request_(sink_config.max_data_points_per_request()) {}
 
 OpenTelemetryGrpcMetricsExporterImpl::OpenTelemetryGrpcMetricsExporterImpl(
-    const OtlpOptionsSharedPtr config, Grpc::RawAsyncClientSharedPtr raw_async_client)
+    const OtlpOptionsSharedPtr config, Grpc::RawAsyncClientSharedPtr raw_async_client,
+    std::optional<std::chrono::milliseconds> timeout)
     : config_(config), client_(raw_async_client),
       service_method_(*Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
           "opentelemetry.proto.collector.metrics.v1.MetricsService."
-          "Export")) {}
+          "Export")),
+      request_options_(Http::AsyncClient::RequestOptions().setTimeout(timeout)) {}
 
 void OpenTelemetryGrpcMetricsExporterImpl::send(MetricsExportRequestPtr&& export_request) {
   ENVOY_LOG(debug, "sending a OTLP metric request: {}", export_request->DebugString());
   client_->send(service_method_, *export_request, *this, Tracing::NullSpan::instance(),
-                Http::AsyncClient::RequestOptions());
+                request_options_);
 }
 
 void OpenTelemetryGrpcMetricsExporterImpl::onSuccess(
@@ -465,14 +485,14 @@ namespace {
 // the stat is reported under, which is added to `resources` if it is new. If the stat lacks one of
 // the tags of `conversion`, or has it with an empty value, the stat is reported as if it had no
 // resource conversion: under the sink resource, with all of its tags.
-uint32_t addTagAttributes(const Stats::TagVector& tags,
+uint32_t addTagAttributes(const Stats::TagVector& tags, Stats::TagSpan fixed_tags,
                           const ConversionAction::ResourceConversion& conversion,
                           bool emit_tags_as_attributes,
                           MetricAggregator::AttributesVector& attributes,
                           ResourceRegistry& resources) {
   ResourceRegistry::TagValues tag_values(conversion.tags.size());
   size_t num_tag_values = 0;
-  for (const Stats::Tag& tag : tags) {
+  auto process_tag = [&](const Stats::Tag& tag) {
     const auto it = conversion.tag_indexes.find(tag.name_);
     if (it == conversion.tag_indexes.end()) {
       if (emit_tags_as_attributes) {
@@ -482,12 +502,26 @@ uint32_t addTagAttributes(const Stats::TagVector& tags,
       tag_values[it->second] = tag.value_;
       ++num_tag_values;
     }
+  };
+  for (const Stats::Tag& fixed_tag : fixed_tags) {
+    if (!Stats::hasTag(tags, fixed_tag.name_)) {
+      process_tag(fixed_tag);
+    }
+  }
+  for (const Stats::Tag& tag : tags) {
+    process_tag(tag);
   }
   if (num_tag_values == tag_values.size()) {
     return resources.findOrAdd(conversion, tag_values);
   }
 
   if (emit_tags_as_attributes) {
+    for (const Stats::Tag& fixed_tag : fixed_tags) {
+      if (!Stats::hasTag(tags, fixed_tag.name_) &&
+          conversion.tag_indexes.contains(fixed_tag.name_)) {
+        attributes.emplace_back(fixed_tag.name_, fixed_tag.value_);
+      }
+    }
     for (const Stats::Tag& tag : tags) {
       if (conversion.tag_indexes.contains(tag.name_)) {
         attributes.emplace_back(tag.name_, tag.value_);
@@ -500,20 +534,28 @@ uint32_t addTagAttributes(const Stats::TagVector& tags,
 } // namespace
 
 template <class StatType>
-OtlpMetricsFlusherImpl::DataPointAttributes
-OtlpMetricsFlusherImpl::getCombinedAttributes(const StatType& stat,
-                                              const ConversionAction* conversion_action,
-                                              ResourceRegistry& resources) const {
+OtlpMetricsFlusherImpl::DataPointAttributes OtlpMetricsFlusherImpl::getCombinedAttributes(
+    const StatType& stat, const ConversionAction* conversion_action, ResourceRegistry& resources,
+    Stats::TagSpan fixed_tags) const {
   MetricAggregator::AttributesVector attrs;
   uint32_t resource_index = ResourceRegistry::SinkResourceIndex;
   const ConversionAction::ResourceConversion* resource_conversion =
       conversion_action != nullptr ? conversion_action->resourceConversion() : nullptr;
   if (resource_conversion != nullptr) {
-    resource_index = addTagAttributes(stat.tags(), *resource_conversion,
+    // The fixed tags act as tags of every stat, so they can also set resource attributes.
+    resource_index = addTagAttributes(stat.tags(), fixed_tags, *resource_conversion,
                                       config_->emitTagsAsAttributes(), attrs, resources);
   } else if (config_->emitTagsAsAttributes()) {
-    for (const auto& tag : stat.tags()) {
-      attrs.emplace_back(tag.name_, tag.value_);
+    Stats::TagVector tags = stat.tags();
+    attrs.reserve(fixed_tags.size() + tags.size());
+    // Skip the fixed tags the metric overrides with its own tag.
+    for (const Stats::Tag& fixed_tag : fixed_tags) {
+      if (!Stats::hasTag(tags, fixed_tag.name_)) {
+        attrs.emplace_back(fixed_tag.name_, fixed_tag.value_);
+      }
+    }
+    for (auto& tag : tags) {
+      attrs.emplace_back(std::move(tag.name_), std::move(tag.value_));
     }
   }
   if (conversion_action != nullptr) {
@@ -530,7 +572,8 @@ OtlpMetricsFlusherImpl::getCombinedAttributes(const StatType& stat,
 
 template <typename SinkType>
 void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
-                                         ResourceRegistry& resources, SinkType& sink) const {
+                                         ResourceRegistry& resources, SinkType& sink,
+                                         Stats::TagSpan fixed_tags) const {
   // Process Gauges
   for (const auto& gauge : snapshot.gauges()) {
     const auto& g = gauge.get();
@@ -540,7 +583,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
         continue;
       }
       auto [attributes, resource_index] =
-          getCombinedAttributes(g, metric_config.conversion_action, resources);
+          getCombinedAttributes(g, metric_config.conversion_action, resources, fixed_tags);
       sink.addGauge(getMetricName(g, metric_config.conversion_action), g.value(),
                     std::move(attributes), resource_index);
     }
@@ -551,7 +594,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
       continue;
     }
     auto [attributes, resource_index] =
-        getCombinedAttributes(gauge, metric_config.conversion_action, resources);
+        getCombinedAttributes(gauge, metric_config.conversion_action, resources, fixed_tags);
     sink.addGauge(getMetricName(gauge, metric_config.conversion_action), gauge.value(),
                   std::move(attributes), resource_index);
   }
@@ -567,7 +610,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
       }
       const uint64_t counter_value = report_counters_as_deltas ? counter.delta_ : c.value();
       auto [attributes, resource_index] =
-          getCombinedAttributes(c, metric_config.conversion_action, resources);
+          getCombinedAttributes(c, metric_config.conversion_action, resources, fixed_tags);
       sink.addCounter(getMetricName(c, metric_config.conversion_action), counter_value,
                       std::move(attributes), resource_index);
     }
@@ -579,7 +622,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
     }
     const uint64_t counter_value = report_counters_as_deltas ? counter.delta() : counter.value();
     auto [attributes, resource_index] =
-        getCombinedAttributes(counter, metric_config.conversion_action, resources);
+        getCombinedAttributes(counter, metric_config.conversion_action, resources, fixed_tags);
     sink.addCounter(getMetricName(counter, metric_config.conversion_action), counter_value,
                     std::move(attributes), resource_index);
   }
@@ -596,7 +639,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
       const Stats::HistogramStatistics& histogram_stats =
           report_histograms_as_deltas ? h.intervalStatistics() : h.cumulativeStatistics();
       auto [attributes, resource_index] =
-          getCombinedAttributes(h, metric_config.conversion_action, resources);
+          getCombinedAttributes(h, metric_config.conversion_action, resources, fixed_tags);
       sink.addHistogram(getMetricName(h, metric_config.conversion_action), histogram_stats,
                         std::move(attributes), resource_index);
     }
@@ -605,6 +648,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
 
 void OtlpMetricsFlusherImpl::flush(
     Stats::MetricSnapshot& snapshot, int64_t delta_start_time_ns, int64_t cumulative_start_time_ns,
+    Stats::TagSpan fixed_tags,
     absl::AnyInvocable<void(MetricsExportRequestPtr)> send_callback) const {
 
   const int64_t snapshot_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -618,13 +662,13 @@ void OtlpMetricsFlusherImpl::flush(
                            config_->enableMetricAggregation());
 
   if (!config_->enableMetricAggregation()) {
-    sinkMetrics(snapshot, resources, streamer);
+    sinkMetrics(snapshot, resources, streamer, fixed_tags);
     streamer.send();
     return;
   }
 
   MetricAggregator aggregator(counter_temporality_, histogram_temporality_);
-  sinkMetrics(snapshot, resources, aggregator);
+  sinkMetrics(snapshot, resources, aggregator, fixed_tags);
   streamer.addAggregationResults(aggregator.releaseResults());
   streamer.send();
 }

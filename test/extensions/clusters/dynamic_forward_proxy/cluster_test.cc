@@ -396,7 +396,9 @@ TEST_F(ClusterTest, CoalescedAddsPublishOnce) {
   makeTestHost("host2:0", "1.2.3.5");
   makeTestHost("host3:0", "1.2.3.6");
 
-  EXPECT_CALL(*host_update_flush_, scheduleCallbackNextIteration());
+  // The publish runs at the end of the current loop pass, before the loop polls for new events.
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration());
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackNextIteration()).Times(0);
   EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
   for (const std::string host : {"host1:0", "host2:0", "host3:0"}) {
     EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate(host, host_map_[host]).ok());

@@ -25,6 +25,8 @@
 #include "source/common/network/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/cleanup/cleanup.h"
+
 namespace Envoy {
 namespace Network {
 namespace {
@@ -83,12 +85,12 @@ ConnectionImpl::ConnectionImpl(Event::Dispatcher& dispatcher, ConnectionSocketPt
       enable_close_through_filter_manager_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.connection_close_through_filter_manager")) {
 
+  if (!connected) {
+    connecting_ = true;
+  }
   if (!socket_->isOpen()) {
     IS_ENVOY_BUG("Client socket failure");
     return;
-  }
-  if (!connected) {
-    connecting_ = true;
   }
 
   Event::FileTriggerType trigger = Event::PlatformDefaultTriggerType;
@@ -155,6 +157,11 @@ void ConnectionImpl::close(ConnectionCloseType type) {
   if (!socket_->isOpen()) {
     ENVOY_CONN_LOG_EVENT(debug, "connection_closing", "Not closing conn, socket is not open",
                          *this);
+    if (socket_creation_failure_close_pending_) {
+      socket_creation_failure_close_pending_ = false;
+      connecting_ = false;
+      ConnectionImpl::raiseEvent(ConnectionEvent::LocalClose);
+    }
     return;
   }
 
@@ -482,7 +489,7 @@ void ConnectionImpl::enableHalfClose(bool enabled) {
 
 Connection::ReadDisableStatus ConnectionImpl::readDisable(bool disable) {
   // Calls to readEnabled on a closed socket are considered to be an error.
-  ASSERT(state() == State::Open);
+  ASSERT(state() == State::Open || socket_creation_failure_close_pending_);
 
   ENVOY_CONN_LOG(trace, "readDisable: disable={} disable_count={} state={} buffer_length={}", *this,
                  disable, read_disable_count_, static_cast<int>(state()), read_buffer_->length());
@@ -601,10 +608,14 @@ void ConnectionImpl::write(Buffer::Instance& data, bool end_stream, bool through
     // NOTE: This is kind of a hack, but currently we don't support restart/continue on the write
     //       path, so we just pass around the buffer passed to us in this function. If we ever
     //       support buffer/restart/continue on the write path this needs to get more complicated.
+    // A nested write must leave the outer filter iteration's buffer and end stream intact.
+    auto* outer_write_buffer = current_write_buffer_;
+    const bool outer_write_end_stream = current_write_end_stream_;
     current_write_buffer_ = &data;
     current_write_end_stream_ = end_stream;
     FilterStatus status = filter_manager_.onWrite();
-    current_write_buffer_ = nullptr;
+    current_write_buffer_ = outer_write_buffer;
+    current_write_end_stream_ = outer_write_end_stream;
 
     if (FilterStatus::StopIteration == status) {
       return;
@@ -625,7 +636,7 @@ void ConnectionImpl::write(Buffer::Instance& data, bool end_stream, bool through
     // Activating a write event before the socket is connected has the side-effect of tricking
     // doWriteReady into thinking the socket is connected. On macOS, the underlying write may fail
     // with a connection error if a call to write(2) occurs before the connection is completed.
-    if (!connecting_) {
+    if (!connecting_ && socket_->isOpen()) {
       ioHandle().activateFileEvents(Event::FileReadyType::Write);
     }
   }
@@ -891,6 +902,13 @@ void ConnectionImpl::onWriteReady() {
     }
   }
 
+  // A nested call, for example through flushWriteBuffer(), must not clear the outer call's flag.
+  const bool outer_in_write_ready = in_write_ready_;
+  in_write_ready_ = true;
+  absl::Cleanup restore_in_write_ready = [this, outer_in_write_ready] {
+    in_write_ready_ = outer_in_write_ready;
+  };
+
   IoResult result = transport_socket_->doWrite(*write_buffer_, write_end_stream_);
   ASSERT(!result.end_stream_read_); // The interface guarantees that only read operations set this.
   uint64_t new_buffer_size = write_buffer_->length();
@@ -1023,16 +1041,114 @@ std::optional<uint64_t> ConnectionImpl::congestionWindowInBytes() const {
   return socket_->congestionWindowInBytes();
 }
 
+std::optional<uint64_t> ConnectionImpl::writeBufferLength() const {
+  // Closing the socket discards whatever was left unwritten, so a closed connection reports
+  // nothing rather than an empty buffer.
+  if (!socket_->isOpen()) {
+    return {};
+  }
+  return write_buffer_->length();
+}
+
 void ConnectionImpl::flushWriteBuffer() {
   if (state() == State::Open && write_buffer_->length() > 0) {
     onWriteReady();
   }
 }
 
+bool ConnectionImpl::startSecureTransport() {
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.flush_clear_text_before_secure_transport")) {
+    const bool started = transport_socket_->startSecureTransport();
+    // A later guard change must not flush bytes from an already-secure transport.
+    if (started) {
+      secure_transport_started_ = true;
+    }
+    return started;
+  }
+
+  // A pending immediate bind or connect error closes the connection on its next file event. Until
+  // then the connection still reports open, and writing here would use the failed socket.
+  if (state() != State::Open || immediate_error_event_ != ConnectionEvent::Connected) {
+    ENVOY_CONN_LOG(debug,
+                   "secure transport not started: the connection is not open or is about to close",
+                   *this);
+    return false;
+  }
+
+  // Bytes written before the switch belong to the clear-text phase. The connection only buffers a
+  // write and sends it on a later event loop iteration, so bytes still buffered here would be
+  // encrypted and sent after the handshake. Write them first, through the clear-text socket.
+  if (!secure_transport_started_) {
+    if (filter_manager_.writeFilterChainHoldsBytes()) {
+      ENVOY_CONN_LOG(debug,
+                     "secure transport not started: the write filter chain still holds clear-text "
+                     "bytes",
+                     *this);
+      return false;
+    }
+
+    if (flushing_before_secure_transport_) {
+      ENVOY_CONN_LOG(debug,
+                     "secure transport not started: requested again by a callback run while the "
+                     "clear-text bytes were being written",
+                     *this);
+      return false;
+    }
+
+    if (write_buffer_->length() > 0) {
+      if (connecting_) {
+        // Nothing can be written before the connect completes.
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are buffered while the "
+                       "connection is still connecting",
+                       *this, write_buffer_->length());
+        return false;
+      }
+      if (in_write_ready_) {
+        // Writing here would re-enter onWriteReady() while a write on this connection is still in
+        // progress.
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are buffered and the "
+                       "request came from a callback run by a write on this connection",
+                       *this, write_buffer_->length());
+        return false;
+      }
+
+      flushing_before_secure_transport_ = true;
+      flushWriteBuffer();
+      flushing_before_secure_transport_ = false;
+
+      if (state() != State::Open) {
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: the connection closed while its clear-text "
+                       "bytes were written",
+                       *this);
+        return false;
+      }
+      if (write_buffer_->length() > 0) {
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are still buffered",
+                       *this, write_buffer_->length());
+        return false;
+      }
+    }
+  }
+
+  if (!transport_socket_->startSecureTransport()) {
+    ENVOY_CONN_LOG(debug, "secure transport not started by the transport socket", *this);
+    return false;
+  }
+  secure_transport_started_ = true;
+  return true;
+}
+
 void ConnectionImpl::dumpState(std::ostream& os, int indent_level) const {
   const char* spaces = spacesForLevel(indent_level);
   os << spaces << "ConnectionImpl " << this << DUMP_MEMBER(connecting_) << DUMP_MEMBER(bind_error_)
-     << DUMP_MEMBER(state()) << DUMP_MEMBER(read_buffer_limit_) << "\n";
+     << DUMP_MEMBER(state()) << DUMP_MEMBER(read_buffer_limit_) << DUMP_MEMBER(in_write_ready_)
+     << DUMP_MEMBER(flushing_before_secure_transport_) << DUMP_MEMBER(secure_transport_started_)
+     << DUMP_MEMBER(write_buffer_->length()) << "\n";
 
   DUMP_DETAILS(socket_);
 }
@@ -1115,15 +1231,23 @@ ClientConnectionImpl::ClientConnectionImpl(
                      false),
       stream_info_(dispatcher_.timeSource(), socket_->connectionInfoProviderSharedPtr(),
                    StreamInfo::FilterState::LifeSpan::Connection) {
+  stream_info_.setUpstreamInfo(std::make_shared<StreamInfo::UpstreamInfoImpl>());
+
   if (!socket_->isOpen()) {
     setFailureReason("socket creation failure");
+    socket_creation_failure_close_pending_ = true;
+    alive_guard_ = std::make_shared<bool>(true);
     // Set up the dispatcher to "close" the connection on the next loop after
     // the owner has a chance to add callbacks.
-    dispatcher_.post([this]() { raiseEvent(ConnectionEvent::LocalClose); });
+    dispatcher_.post([this, weak_alive = std::weak_ptr<bool>(alive_guard_)]() {
+      if (!weak_alive.expired() && socket_creation_failure_close_pending_) {
+        socket_creation_failure_close_pending_ = false;
+        connecting_ = false;
+        raiseEvent(ConnectionEvent::LocalClose);
+      }
+    });
     return;
   }
-
-  stream_info_.setUpstreamInfo(std::make_shared<StreamInfo::UpstreamInfoImpl>());
 
   if (transport_options) {
     for (const auto& object : transport_options->downstreamSharedFilterStateObjects()) {
@@ -1207,6 +1331,9 @@ void ClientConnectionImpl::connect() {
   }
   ENVOY_CONN_LOG_EVENT(debug, "client_connection", "connecting to {}", *this,
                        socket_->connectionInfoProvider().remoteAddress()->asString());
+  if (!socket_->isOpen()) {
+    return;
+  }
   const Api::SysCallIntResult result = transport_socket_->connect(*socket_);
   stream_info_.upstreamInfo()->upstreamTiming().onUpstreamConnectStart(dispatcher_.timeSource());
   if (result.return_value_ == 0) {

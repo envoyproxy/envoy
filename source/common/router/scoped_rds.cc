@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "envoy/admin/v3/config_dump.pb.h"
 #include "envoy/common/exception.h"
@@ -193,6 +194,18 @@ ScopedRdsConfigSubscription::ScopedRdsConfigSubscription(
   });
 }
 
+ScopedRdsConfigSubscription::~ScopedRdsConfigSubscription() {
+  // When the subscription itself is destroyed, no active streams remain on its
+  // providers (and during server shutdown, worker dispatchers have already been
+  // destroyed). Drop leftover callbacks so helper destruction does not post to
+  // dead worker dispatchers.
+  for (const auto& entry : route_provider_by_scope_) {
+    if (entry.second != nullptr) {
+      entry.second->clearOnDemandUpdateCallbacks();
+    }
+  }
+}
+
 // Constructor for RdsRouteConfigProviderHelper when scope is eager loading.
 // Initialize RdsRouteConfigProvider by default.
 ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProviderHelper(
@@ -237,8 +250,25 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::runOnDemandUpdateCallback() {
+  if (parent_.factory_context_.threadLocal().isShutdown()) {
+    on_demand_update_callbacks_.clear();
+    return;
+  }
   for (auto& callback : on_demand_update_callbacks_) {
     callback();
+  }
+  on_demand_update_callbacks_.clear();
+}
+
+void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::transferOnDemandUpdateCallbacksTo(
+    RdsRouteConfigProviderHelper& successor) {
+  if (on_demand_update_callbacks_.empty()) {
+    return;
+  }
+  ENVOY_LOG(debug, "Scope {} replaced with {} on demand update(s) pending", scope_name_,
+            on_demand_update_callbacks_.size());
+  for (auto& callback : on_demand_update_callbacks_) {
+    successor.addOnDemandUpdateCallback(std::move(callback));
   }
   on_demand_update_callbacks_.clear();
 }
@@ -249,6 +279,7 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::initRdsConfigPro
   route_provider_ = std::dynamic_pointer_cast<RdsRouteConfigProviderImpl>(
       parent_.route_config_provider_manager_.createRdsRouteConfigProvider(
           rds, parent_.factory_context_, parent_.stat_prefix_, init_manager));
+  ASSERT(route_provider_ != nullptr);
 
   rds_update_callback_handle_ = route_provider_->subscription().addUpdateCallback([this]() {
     // Subscribe to RDS update.
@@ -288,8 +319,10 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigRem
   route_provider_.reset();
   parent_.stats_.active_scopes_.dec();
   parent_.onRdsConfigUpdate(scope_name_, nullptr);
-  for (auto& callback : pending) {
-    callback();
+  if (!parent_.factory_context_.threadLocal().isShutdown()) {
+    for (auto& callback : pending) {
+      callback();
+    }
   }
 }
 
@@ -315,6 +348,7 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::maybeInitRdsConf
   ASSERT(scope_info_iter != parent_.scoped_route_map_.end());
   rds.set_route_config_name(scope_info_iter->second->configProto().route_configuration_name());
   initRdsConfigProvider(rds, srds_init_mgr);
+  ASSERT(route_provider_ != nullptr);
   ENVOY_LOG(debug, fmt::format("Scope on demand update: {}", scope_name_));
   // If RouteConfiguration hasn't been initialized, routeConfig() return a shared_ptr to
   // NullConfigImpl. The name of NullConfigImpl is an empty string.
@@ -426,6 +460,13 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
         // loaded.
         scoped_route_info =
             std::make_shared<ScopedRouteInfo>(std::move(scoped_route_config), nullptr);
+      }
+      // A scope updated while requests are paused on it (waiting for its route
+      // configuration) keeps those requests: the old helper would otherwise be
+      // destroyed with them.
+      auto old_helper_iter = route_provider_by_scope_.find(scoped_route_info->scopeName());
+      if (old_helper_iter != route_provider_by_scope_.end() && old_helper_iter->second != nullptr) {
+        old_helper_iter->second->transferOnDemandUpdateCallbacksTo(*rds_config_provider_helper);
       }
       route_provider_by_scope_[scoped_route_info->scopeName()] =
           std::move(rds_config_provider_helper);
@@ -672,6 +713,9 @@ void ScopedRdsConfigSubscription::onDemandRdsUpdate(
     // If the subscription has been destroyed, return immediately.
     if (!weak_subscription.lock()) {
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
+      return;
+    }
+    if (factory_context_.threadLocal().isShutdown()) {
       return;
     }
 

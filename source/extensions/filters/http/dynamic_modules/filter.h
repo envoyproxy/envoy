@@ -73,6 +73,17 @@ public:
 
   bool isDestroyed() const { return destroyed_; }
 
+  /**
+   * Returns true when the module may not send a response, reset or recreate the stream, send an
+   * immediate go away, continue the filter chain or add buffered data now, and logs the dropped
+   * operation. The local reply hook
+   * runs with a local reply already in progress, where the filter manager asserts that none starts
+   * and where these operations would re-enter it, and the stream has already completed afterwards.
+   * The module's call is dropped, as one after destroy is.
+   * @param operation names the dropped operation for the log.
+   */
+  bool streamControlBlocked(absl::string_view operation);
+
   // RAII guard placed at each event hook that can invoke a module filter-state or metadata getter.
   // Nested hooks share the outermost scope, so the returned views stay valid until the outermost
   // hook returns and are then cleared.
@@ -246,13 +257,15 @@ public:
 
   /**
    * This can be used to continue the decoding of the HTTP request after the processing has been
-   * stopped at the normal HTTP event hooks such as decodeHeaders or encodeHeaders.
+   * stopped at decodeHeaders, decodeData or decodeTrailers. A call while the request is iterating
+   * is ignored, since the filter manager forbids a repeat continue.
    */
   void continueDecoding();
 
   /**
    * This can be used to continue the encoding of the HTTP response after the processing has been
-   * stopped at the normal HTTP event hooks such as encodeHeaders or encodeData.
+   * stopped at encodeHeaders, encodeData or encodeTrailers. A call while the response is iterating
+   * is ignored, since the filter manager forbids a repeat continue.
    */
   void continueEncoding();
 
@@ -326,9 +339,20 @@ private:
 
   // True when the decode or encode direction is in the continue state. Tracked per direction to
   // avoid prohibited repeat continueDecoding() or continueEncoding() calls, and so a continue in
-  // one direction never suppresses a resume in the other.
-  bool decode_in_continue_ = false;
-  bool encode_in_continue_ = false;
+  // one direction never suppresses a resume in the other. Each headers, body or trailers hook that
+  // calls the module sets its direction's flag from the module's status, true when the filter
+  // manager keeps the filter iterating and false when it stops it, and one the configuration
+  // disables sets it true.
+  // continueDecoding() or continueEncoding() set it true before calling the filter manager, and the
+  // encodeData() and encodeTrailers() early returns, which skip the module after a local reply or
+  // when it has no filter, set the encode flag true, since their Continue resumes the filter. The
+  // metadata and 1xx hooks leave both alone, since passing those frames on does not resume a
+  // direction the module stopped. Nothing else writes one.
+  // Both start true, as the filter manager starts every filter iterating, so a continue before a
+  // hook stops the direction is ignored instead of resuming headers that have not reached the
+  // filter.
+  bool decode_in_continue_ = true;
+  bool encode_in_continue_ = true;
 
   // This helps to avoid reentering the module when sending a local reply. For example, if
   // sendLocalReply() is called, encodeHeaders and encodeData will be called again inline on top of
@@ -337,6 +361,11 @@ private:
   // hooks called for local reply contents, so we just skip them with this flag. The
   // streaming-response ABI (sendResponseHeaders and friends) sets it for the same reason.
   bool sent_local_reply_ = false;
+
+  // True while the module's local reply hook runs, and once the stream completed, whether or not
+  // the configuration disabled the stream complete hook. See streamControlBlocked().
+  bool in_local_reply_hook_ = false;
+  bool stream_completed_ = false;
 
   const DynamicModuleHttpFilterConfigSharedPtr config_ = nullptr;
   envoy_dynamic_module_type_http_filter_module_ptr in_module_filter_ = nullptr;

@@ -64,8 +64,11 @@ private:
   // Guard against re-entrant calls into choose_host or membership update.
   bool in_callback_{false};
 
-  // Per-host data storage keyed by (priority, index). This is per-LB-instance (per-worker).
-  absl::flat_hash_map<std::pair<uint32_t, size_t>, uintptr_t> per_host_data_;
+  // Per-host data storage keyed by the host, so a value stays with its host when a membership
+  // update moves the host to another index. The member update callback drops the values of removed
+  // hosts, so a host allocated later at the same memory address starts with none. This is
+  // per-LB-instance (per-worker).
+  absl::flat_hash_map<const Upstream::Host*, uintptr_t> per_host_data_;
 };
 
 } // namespace DynamicModules
