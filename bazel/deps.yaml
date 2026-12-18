@@ -511,7 +511,7 @@ jemalloc:
   project_name: "jemalloc"
   project_desc: "General-purpose scalable concurrent memory allocator"
   project_url: "https://github.com/jemalloc/jemalloc"
-  release_date: "2026-03-31"
+  release_date: "2026-04-13"
   use_category:
   - dataplane_core
   - controlplane
