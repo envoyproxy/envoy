@@ -8,7 +8,9 @@
 #include "source/common/network/utility.h"
 #include "source/common/stream_info/filter_state_impl.h"
 #include "source/extensions/filters/common/expr/evaluator.h"
+#include "source/extensions/filters/common/rbac/matcher_extension.h"
 #include "source/extensions/filters/common/rbac/matchers.h"
+#include "source/extensions/filters/common/rbac/principal_extension.h"
 #include "source/extensions/filters/common/rbac/principals/mtls_authenticated/mtls_authenticated.h"
 
 #include "test/mocks/network/mocks.h"
@@ -2324,6 +2326,26 @@ TEST_F(NoConnectionTest, NotOfConnectionCheck) {
   cidr->mutable_prefix_len()->set_value(32);
   auto matcher = Matcher::create(principal, factory_context_);
   checkMatcherNoConnection(*matcher, true, info_);
+}
+
+TEST(MtlsAuthenticatedFactory, Requirements) {
+  auto* factory = Registry::FactoryRegistry<RBAC::PrincipalExtensionFactory>::getFactory(
+      "envoy.rbac.principals.mtls_authenticated");
+  ASSERT_NE(nullptr, factory);
+  const CheckRequirements requirements = factory->requirements();
+  EXPECT_TRUE(requirements.connection);
+  EXPECT_FALSE(requirements.request_headers);
+  EXPECT_FALSE(requirements.upstream_host);
+}
+
+TEST(UpstreamIpPortFactory, Requirements) {
+  auto* factory = Registry::FactoryRegistry<RBAC::MatcherExtensionFactory>::getFactory(
+      "envoy.rbac.matchers.upstream_ip_port");
+  ASSERT_NE(nullptr, factory);
+  const CheckRequirements requirements = factory->requirements();
+  EXPECT_FALSE(requirements.connection);
+  EXPECT_FALSE(requirements.request_headers);
+  EXPECT_TRUE(requirements.upstream_host);
 }
 
 } // namespace

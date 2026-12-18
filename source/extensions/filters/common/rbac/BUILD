@@ -15,7 +15,9 @@ envoy_cc_library(
     tags = ["skip_on_windows"],
     deps = [
         ":engine_lib",
+        ":matchers_interface",
         "//envoy/stats:stats_macros",
+        "//source/common/config:utility_lib",
         "//source/common/config:well_known_names",
         "//source/common/singleton:const_singleton",
         "//source/common/stats:utility_lib",

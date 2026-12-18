@@ -37,6 +37,9 @@ class UpstreamIpPortMatcherFactory
           envoy::extensions::rbac::matchers::upstream_ip_port::v3::UpstreamIpPortMatcher> {
 public:
   std::string name() const override { return "envoy.rbac.matchers.upstream_ip_port"; }
+  CheckRequirements requirements() const override {
+    return {.connection = false, .request_headers = false, .upstream_host = true};
+  }
 };
 
 } // namespace Matchers

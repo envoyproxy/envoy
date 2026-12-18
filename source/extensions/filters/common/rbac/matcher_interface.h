@@ -16,6 +16,18 @@ class Matcher;
 using MatcherConstPtr = std::unique_ptr<const Matcher>;
 
 /**
+ * The data an RBAC check reads beyond the stream info's addresses, metadata and filter state. A
+ * filter that can't provide some of this data rejects the check at config load.
+ */
+struct CheckRequirements {
+  // The downstream connection, including its TLS session.
+  bool connection{true};
+  bool request_headers{true};
+  // A selected upstream host, e.g. an upstream address in filter state.
+  bool upstream_host{true};
+};
+
+/**
  *  Matchers describe the rules for matching either a permission action or principal.
  */
 class Matcher {

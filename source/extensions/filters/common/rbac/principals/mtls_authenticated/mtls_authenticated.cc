@@ -52,6 +52,9 @@ class Factory : public Filters::Common::RBAC::BasePrincipalExtensionFactory<
                     envoy::extensions::rbac::principals::mtls_authenticated::v3::Config> {
 public:
   std::string name() const override { return "envoy.rbac.principals.mtls_authenticated"; }
+  Filters::Common::RBAC::CheckRequirements requirements() const override {
+    return {.connection = true, .request_headers = false, .upstream_host = false};
+  }
 };
 
 REGISTER_FACTORY(Factory, Filters::Common::RBAC::PrincipalExtensionFactory);

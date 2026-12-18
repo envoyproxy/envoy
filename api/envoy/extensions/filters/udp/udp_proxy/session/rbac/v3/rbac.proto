@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package envoy.extensions.filters.udp.udp_proxy.session.rbac.v3;
+
+import "envoy/config/rbac/v3/rbac.proto";
+
+import "xds/type/matcher/v3/matcher.proto";
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.filters.udp.udp_proxy.session.rbac.v3";
+option java_outer_classname = "RbacProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/udp/udp_proxy/session/rbac/v3;rbacv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+
+// [#protodoc-title: UDP session RBAC]
+// UDP proxy session Role Based Access Control (RBAC)
+// :ref:`configuration overview <config_udp_session_filters_rbac>`.
+// [#extension: envoy.filters.udp.session.rbac]
+
+// RBAC for UDP proxy sessions. The policy is evaluated once, when a session starts, against the
+// session's addresses, dynamic metadata and filter state. Checks that need a connection, TLS,
+// HTTP headers or a selected upstream host are rejected at config load.
+// [#next-free-field: 7]
+message RBAC {
+  oneof rules_specifier {
+    // The RBAC rules to apply to new sessions.
+    // If present and empty, DENY.
+    config.rbac.v3.RBAC rules = 1;
+
+    // The match tree to use when resolving the RBAC action for new sessions. Sessions that don't
+    // match any matcher are denied.
+    // If present and empty, deny all sessions.
+    xds.type.matcher.v3.Matcher matcher = 2;
+  }
+
+  // If neither ``shadow_rules`` nor ``shadow_matcher`` is set, no shadow policy is applied.
+  oneof shadow_rules_specifier {
+    // Shadow rules are not enforced by the filter but emit stats and dynamic metadata, and can
+    // be used for rule testing.
+    config.rbac.v3.RBAC shadow_rules = 3;
+
+    // The match tree to use for emitting stats and dynamic metadata, which can be used for rule
+    // testing.
+    xds.type.matcher.v3.Matcher shadow_matcher = 4;
+  }
+
+  // If specified, shadow rules emit stats with the given prefix.
+  // This is useful to distinguish the stats when more than one RBAC filter is configured with
+  // shadow rules.
+  string shadow_rules_stat_prefix = 5;
+
+  // The prefix to use when emitting :ref:`statistics <config_udp_session_filters_rbac_stats>`.
+  string stat_prefix = 6 [(validate.rules).string = {min_len: 1}];
+}
