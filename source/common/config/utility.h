@@ -447,8 +447,7 @@ public:
 
   // Validates a list of default resource names for an xDS subscription. Each entry must be a
   // non-empty plain resource name, a non-empty '<prefix>/*' glob collection, or the wildcard '*'.
-  // Entries must be unique, '*' must be the only entry if present, and no ordinary resource name
-  // may overlap with a configured '<prefix>/*' collection.
+  // Entries must be unique and '*' must be the only entry if present.
   static absl::Status
   validateDefaultResources(const Protobuf::RepeatedPtrField<std::string>& default_resources);
 

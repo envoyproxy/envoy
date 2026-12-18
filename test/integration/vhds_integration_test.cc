@@ -277,8 +277,8 @@ public:
   const envoy::config::route::v3::RouteConfiguration rdsConfig() const override {
     envoy::config::route::v3::RouteConfiguration config = VhdsIntegrationTest::rdsConfig();
     auto* discovery_config = config.mutable_vhds()->mutable_discovery_config();
-    discovery_config->add_default_resources("vhost_1");
-    discovery_config->add_default_resources("vhost_missing");
+    discovery_config->add_default_resources("my_route/vhost_1");
+    discovery_config->add_default_resources("my_route/vhost_missing");
     return config;
   }
 

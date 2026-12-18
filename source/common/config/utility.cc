@@ -18,7 +18,6 @@
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
-#include "absl/strings/match.h"
 
 namespace Envoy {
 namespace Config {
@@ -419,10 +418,7 @@ absl::Status Utility::validateDefaultResources(
     return absl::OkStatus();
   }
 
-  // Collection namespaces (including the trailing '/') for configured '<prefix>/*' entries.
-  absl::flat_hash_set<absl::string_view> collections;
-  // Ordinary resource names.
-  absl::flat_hash_set<absl::string_view> names;
+  absl::flat_hash_set<absl::string_view> seen;
   for (const std::string& name : default_resources) {
     if (name.empty()) {
       return absl::InvalidArgumentError("default_resources must not contain empty entries.");
@@ -430,30 +426,13 @@ absl::Status Utility::validateDefaultResources(
     if (name == Wildcard) {
       return absl::InvalidArgumentError("'*' must be the only entry in default_resources.");
     }
-    if (absl::EndsWith(name, "/*")) {
-      if (name.size() == 2) {
-        return absl::InvalidArgumentError(
-            "default_resources entry '/*' must have a non-empty prefix.");
-      }
-      if (!collections.insert(absl::string_view(name).substr(0, name.size() - 1)).second) {
-        return absl::InvalidArgumentError(
-            fmt::format("default_resources contains duplicate entry '{}'.", name));
-      }
-    } else if (!names.insert(name).second) {
+    if (name == "/*") {
+      return absl::InvalidArgumentError(
+          "default_resources entry '/*' must have a non-empty prefix.");
+    }
+    if (!seen.insert(name).second) {
       return absl::InvalidArgumentError(
           fmt::format("default_resources contains duplicate entry '{}'.", name));
-    }
-  }
-
-  for (const absl::string_view name : names) {
-    const size_t pos = name.rfind('/');
-    if (pos != absl::string_view::npos) {
-      const absl::string_view collection_namespace = name.substr(0, pos + 1);
-      if (collections.contains(collection_namespace)) {
-        return absl::InvalidArgumentError(
-            fmt::format("default_resources entry '{}' overlaps with collection '{}*'.", name,
-                        collection_namespace));
-      }
     }
   }
   return absl::OkStatus();

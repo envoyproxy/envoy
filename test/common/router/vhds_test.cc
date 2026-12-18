@@ -942,8 +942,15 @@ TEST_F(VhdsTest, EmptyDiscoveryConfigIsRejectedByValidation) {
 
 TEST_F(VhdsTest, DiscoveryConfigDefaultResourcesAreSubscribedOnStart) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ + "  discovery_config: {default_resources: [vhost1, vhost2]}\n");
+      default_vhds_config_ +
+      "  discovery_config: {default_resources: [my_route/vhost1, my_route/vhost2]}\n");
   expectSubscriptionStartsWith(route_config, {"my_route/vhost1", "my_route/vhost2"});
+}
+
+TEST_F(VhdsTest, DiscoveryConfigDefaultResourcesWithoutRouteConfigPrefixAreSubscribedVerbatim) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  discovery_config: {default_resources: [custom/vhost1, vhost2]}\n");
+  expectSubscriptionStartsWith(route_config, {"custom/vhost1", "vhost2"});
 }
 
 TEST_F(VhdsTest, DiscoveryConfigDuplicateDefaultResourcesAreRejected) {
@@ -960,20 +967,18 @@ TEST_F(VhdsTest, DiscoveryConfigDuplicateDefaultResourcesAreRejected) {
 
 TEST_F(VhdsTest, DiscoveryConfigPrefixedCollectionIsSubscribedOnStart) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ + "  discovery_config: {default_resources: [\"foo/*\", vhost1]}\n");
+      default_vhds_config_ +
+      "  discovery_config: {default_resources: [\"my_route/foo/*\", my_route/vhost1]}\n");
   EXPECT_NO_THROW(TestUtility::validate(route_config));
   expectSubscriptionStartsWith(route_config, {"my_route/foo/*", "my_route/vhost1"});
 }
 
-TEST_F(VhdsTest, DiscoveryConfigResourceOverlappingPrefixedCollectionIsRejected) {
+TEST_F(VhdsTest, DiscoveryConfigResourceOverlappingPrefixedCollectionIsSubscribedOnStart) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ + "  discovery_config: {default_resources: [\"foo/*\", foo/bar]}\n");
-  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
-  auto subscription_or = VhdsSubscription::createVhdsSubscription(
-      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
-  EXPECT_FALSE(subscription_or.ok());
-  EXPECT_THAT(subscription_or.status().message(),
-              ::testing::HasSubstr("'foo/bar' overlaps with collection 'foo/*'"));
+      default_vhds_config_ +
+      "  discovery_config: {default_resources: [\"my_route/foo/*\", my_route/foo/bar]}\n");
+  EXPECT_NO_THROW(TestUtility::validate(route_config));
+  expectSubscriptionStartsWith(route_config, {"my_route/foo/*", "my_route/foo/bar"});
 }
 
 TEST_F(VhdsTest, DiscoveryConfigRejectsEmptyDefaultResource) {
@@ -983,11 +988,18 @@ TEST_F(VhdsTest, DiscoveryConfigRejectsEmptyDefaultResource) {
                           "DefaultResources.*value length must be at least 1");
 }
 
-TEST_F(VhdsTest, DiscoveryConfigSingleWildcardSubscribesToRouteConfigWildcard) {
+TEST_F(VhdsTest, DiscoveryConfigSingleWildcardIsSubscribedVerbatim) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
       default_vhds_config_ + "  discovery_config: {default_resources: [\"*\"]}\n");
   EXPECT_NO_THROW(TestUtility::validate(route_config));
-  expectSubscriptionStartsWith(route_config, {absl::StrCat("my_route/", "*")});
+  expectSubscriptionStartsWith(route_config, {"*"});
+}
+
+TEST_F(VhdsTest, DiscoveryConfigRouteConfigCollectionIsSubscribedVerbatim) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  discovery_config: {default_resources: [\"my_route/*\"]}\n");
+  EXPECT_NO_THROW(TestUtility::validate(route_config));
+  expectSubscriptionStartsWith(route_config, {"my_route/*"});
 }
 
 TEST_F(VhdsTest, DiscoveryConfigWildcardWithOtherResourcesIsRejected) {
@@ -1003,7 +1015,7 @@ TEST_F(VhdsTest, DiscoveryConfigWildcardWithOtherResourcesIsRejected) {
 
 TEST_F(VhdsTest, RdsUpdateChangingDefaultResourcesRestartsSubscriptionWithNewResources) {
   auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ + "  discovery_config: {default_resources: [vhost1]}\n");
+      default_vhds_config_ + "  discovery_config: {default_resources: [my_route/vhost1]}\n");
   RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
 
   // Land the initial VHDS fetch so that the receiver is initialized.
@@ -1033,14 +1045,14 @@ TEST_F(VhdsTest, RdsUpdateChangingDefaultResourcesRestartsSubscriptionWithNewRes
   auto updated_route_config = route_config;
   auto* discovery_config = updated_route_config.mutable_vhds()->mutable_discovery_config();
   discovery_config->clear_default_resources();
-  discovery_config->add_default_resources("vhost2");
-  discovery_config->add_default_resources("vhost3");
+  discovery_config->add_default_resources("my_route/vhost2");
+  discovery_config->add_default_resources("my_route/vhost3");
   EXPECT_OK(config_update_info->onRdsUpdate(updated_route_config, "2"));
 }
 
 TEST_F(VhdsTest, RdsUpdateWithUnchangedDiscoveryConfigKeepsSubscription) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
-      default_vhds_config_ + "  discovery_config: {default_resources: [vhost1]}\n");
+      default_vhds_config_ + "  discovery_config: {default_resources: [my_route/vhost1]}\n");
   RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
 
   const auto added_resources = buildAddedResources({buildVirtualHost("vhost1", "vhost1.com")});

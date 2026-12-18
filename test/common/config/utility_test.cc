@@ -1096,6 +1096,8 @@ TEST(UtilityTest, ValidateDefaultResourcesAcceptsValidLists) {
   EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "foo/sub/*"})));
   EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "foo/sub/bar"})));
   EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "bar", "foobar/baz"})));
+  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "foo/bar"})));
+  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/bar", "foo/*"})));
 }
 
 TEST(UtilityTest, ValidateDefaultResourcesRejectsEmptyEntry) {
@@ -1122,16 +1124,6 @@ TEST(UtilityTest, ValidateDefaultResourcesRejectsWildcardWithOtherEntries) {
 TEST(UtilityTest, ValidateDefaultResourcesRejectsCollectionWithoutPrefix) {
   EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"/*"})),
               HasStatusMessage("default_resources entry '/*' must have a non-empty prefix."));
-}
-
-TEST(UtilityTest, ValidateDefaultResourcesRejectsResourceOverlappingCollection) {
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"foo/*", "foo/bar"})),
-              HasStatusMessage("default_resources entry 'foo/bar' overlaps with collection "
-                               "'foo/*'."));
-  // Order does not matter.
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"foo/bar", "foo/*"})),
-              HasStatusMessage("default_resources entry 'foo/bar' overlaps with collection "
-                               "'foo/*'."));
 }
 
 TEST(UtilityTest, IsWildcardDefaultResources) {

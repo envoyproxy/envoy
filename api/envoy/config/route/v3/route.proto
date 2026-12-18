@@ -221,11 +221,12 @@ message Vhds {
 
   // Optional configuration for VHDS resource discovery behavior.
   //
-  // For VHDS, all entries in :ref:`default_resources
-  // <envoy_v3_api_field_config.core.v3.DiscoveryConfig.default_resources>` are specified without
-  // the ``<route_config_name>/`` prefix; the data plane prepends ``<route_config_name>/`` before
-  // subscribing to them via ``DeltaDiscoveryRequest.resource_names_subscribe`` (for example,
-  // ``example.com`` is subscribed to as ``<route_config_name>/example.com``).
+  // Entries in :ref:`default_resources
+  // <envoy_v3_api_field_config.core.v3.DiscoveryConfig.default_resources>` are sent verbatim in
+  // ``DeltaDiscoveryRequest.resource_names_subscribe``. Entries usually use the enclosing
+  // :ref:`RouteConfiguration.name <envoy_v3_api_field_config.route.v3.RouteConfiguration.name>`
+  // as a ``<route_config_name>/`` prefix (for example, ``my_route/example.com``), though users
+  // may omit the prefix or use a different prefix if desired.
   core.v3.DiscoveryConfig discovery_config = 3
       [(xds.annotations.v3.field_status).work_in_progress = true];
 }

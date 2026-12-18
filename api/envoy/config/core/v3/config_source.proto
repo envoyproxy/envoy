@@ -326,14 +326,12 @@ message ExtensionConfigSource {
 // Configuration for xDS resource discovery behavior.
 message DiscoveryConfig {
   // Resources that the xDS Delta subscription subscribes to by default, in addition to any
-  // resources that are subscribed to later (for example, on demand). Each element takes one of the
-  // following forms:
+  // resources that are subscribed to later (for example, on demand). Each element is the exact
+  // resource name (or collection) sent on the wire in
+  // ``DeltaDiscoveryRequest.resource_names_subscribe``, and takes one of the following forms:
   //
-  // * An ordinary resource name. How the name maps to the wire resource name (for example,
-  //   whether a parent prefix is prepended) is defined by the enclosing xDS configuration.
-  // [#comment: * A prefixed glob collection ``<prefix>/*``, with a non-empty prefix. An ordinary
-  //   resource name must not overlap with a configured ``<prefix>/*`` collection (for example,
-  //   ``foo/*`` and ``foo/bar`` must not both be configured).]
+  // * An ordinary resource name.
+  // [#comment: * A prefixed glob collection ``<prefix>/*``, with a non-empty prefix.]
   // * The wildcard collection ``*``. If set, it must be the only element in the list, and the
   //   subscription uses wildcard semantics rather than on-demand semantics.
   //
