@@ -239,8 +239,9 @@ private:
   // Consumes the apply_on_stream_done descriptors of the applied configs at completion.
   void consumeStreamDoneByConfigs();
   // Applies the embedded rate limits of the used configs based on the override option with normal
-  // short-circuiting. When skip_peek is true, PEEK-mode configs are skipped and nullopt is returned
-  // if no applied config uses CONSUME mode.
+  // short-circuiting. Evaluates PEEK-mode configs before CONSUME-mode configs so a rejected PEEK
+  // level does not burn tokens from CONSUME levels. When skip_peek is true, PEEK-mode configs are
+  // skipped and nullopt is returned if no applied config uses CONSUME mode.
   std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result>
   evaluateByConfigs(const Http::RequestHeaderMap& headers, bool skip_peek = false);
   // Evaluates only PEEK-mode applied configs without short-circuiting, aggregating their
@@ -262,14 +263,6 @@ private:
   Filters::Common::LocalRateLimit::LocalRateLimiter::Result
   evaluateDescriptors(absl::Span<const RateLimit::Descriptor> request_descriptors,
                       std::vector<RateLimit::DescriptorStatus>* statuses = nullptr);
-  bool enableXRateLimitHeaders() const {
-    if (x_ratelimit_option_ ==
-        RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED) {
-      return used_config_->enableXRateLimitHeaders();
-    }
-    return x_ratelimit_option_ ==
-           RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_DRAFT_VERSION_03;
-  }
 
   FilterConfigSharedPtr config_;
   // Actual config used for the current request. Is config_ by default, but can be overridden by
@@ -280,9 +273,13 @@ private:
   absl::InlinedVector<std::reference_wrapper<const FilterConfig>, 4> used_configs_;
   envoy::extensions::common::ratelimit::v3::RateLimitsOverrideOption override_option_{};
   std::shared_ptr<const Filters::Common::LocalRateLimit::TokenBucketContext> token_bucket_context_;
-  RateLimit::XRateLimitOption x_ratelimit_option_{};
+  // Whether X-RateLimit-* headers should be emitted in encodeHeaders(), captured while
+  // used_config_ is guaranteed valid before any clearRouteCache() reset.
+  bool enable_x_rate_limit_headers_{false};
   // Whether decodeHeaders() ran with the filter enabled. Completion accounting respects it.
   bool rate_limit_enabled_{false};
+  // Whether a response_consumer triggered clearRouteCache() during decodeHeaders().
+  bool route_cache_cleared_{false};
 
   VhRateLimitOptions vh_rate_limits_;
 };

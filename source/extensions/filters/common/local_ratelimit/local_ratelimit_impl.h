@@ -25,6 +25,7 @@ namespace LocalRateLimit {
 class LocalRateLimiterImpl;
 class RateLimitTokenBucket;
 using RateLimitTokenBucketSharedPtr = std::shared_ptr<RateLimitTokenBucket>;
+using RateLimitTokenBucketConstSharedPtr = std::shared_ptr<const RateLimitTokenBucket>;
 using ProtoLocalClusterRateLimit = envoy::extensions::common::ratelimit::v3::LocalClusterRateLimit;
 
 class DynamicDescriptor : public Logger::Loggable<Logger::Id::rate_limit_quota> {
@@ -36,7 +37,7 @@ public:
   RateLimitTokenBucketSharedPtr addOrGetDescriptor(const RateLimit::Descriptor& request_descriptor);
   // Read-only lookup for PEEK mode: returns the existing bucket on hit, or an immutable untouched
   // bucket template on miss without mutating the cache or LRU order.
-  RateLimitTokenBucketSharedPtr
+  RateLimitTokenBucketConstSharedPtr
   findBucketForPeek(const RateLimit::Descriptor& request_descriptor) const;
 
 private:
@@ -53,7 +54,7 @@ private:
   uint32_t lru_size_;
   TimeSource& time_source_;
   const bool shadow_mode_{false};
-  const RateLimitTokenBucketSharedPtr untouched_bucket_;
+  const RateLimitTokenBucketConstSharedPtr untouched_bucket_;
 };
 
 using DynamicDescriptorSharedPtr = std::shared_ptr<DynamicDescriptor>;
@@ -66,7 +67,7 @@ public:
   // pass request_descriptors to the dynamic descriptor set to get the token bucket.
   RateLimitTokenBucketSharedPtr getBucket(const RateLimit::Descriptor&);
   // Read-only lookup for PEEK mode without mutating dynamic descriptor caches.
-  RateLimitTokenBucketSharedPtr findBucketForPeek(const RateLimit::Descriptor&) const;
+  RateLimitTokenBucketConstSharedPtr findBucketForPeek(const RateLimit::Descriptor&) const;
 
 private:
   bool matchDescriptorEntries(const std::vector<RateLimit::DescriptorEntry>& request_entries,
@@ -187,7 +188,8 @@ public:
 
 private:
   RateLimitTokenBucketSharedPtr getBucket(const RateLimit::Descriptor& descriptor);
-  RateLimitTokenBucketSharedPtr findBucketForPeek(const RateLimit::Descriptor& descriptor) const;
+  RateLimitTokenBucketConstSharedPtr
+  findBucketForPeek(const RateLimit::Descriptor& descriptor) const;
   RateLimitTokenBucketSharedPtr default_token_bucket_;
 
   TimeSource& time_source_;

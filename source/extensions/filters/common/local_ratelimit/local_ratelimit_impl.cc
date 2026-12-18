@@ -172,7 +172,11 @@ bool RateLimitTokenBucket::peek(double factor, uint64_t to_consume, bool is_refu
       } else if (threshold <= max_tokens && token_bucket_.fillRate() > 0.0) {
         const double deficit = std::max(0.0, threshold - remaining);
         const double wait_ms = std::ceil((deficit / token_bucket_.fillRate()) * 1000.0);
-        result.duration_until_reset = std::chrono::milliseconds(static_cast<uint64_t>(wait_ms));
+        // Use strict '<' because static_cast<double>(INT64_MAX) rounds up to 2^63.
+        constexpr double max_ms = static_cast<double>(std::chrono::milliseconds::max().count());
+        result.duration_until_reset = (std::isfinite(wait_ms) && wait_ms < max_ms)
+                                          ? std::chrono::milliseconds(static_cast<int64_t>(wait_ms))
+                                          : std::chrono::milliseconds::max();
       }
     }
 
@@ -278,7 +282,7 @@ LocalRateLimiterImpl::getBucket(const RateLimit::Descriptor& descriptor) {
   return iter != descriptors_.end() ? iter->second : dynamic_descriptors_.getBucket(descriptor);
 }
 
-RateLimitTokenBucketSharedPtr
+RateLimitTokenBucketConstSharedPtr
 LocalRateLimiterImpl::findBucketForPeek(const RateLimit::Descriptor& descriptor) const {
   auto iter = descriptors_.find(descriptor);
   return iter != descriptors_.end() ? iter->second
@@ -441,7 +445,7 @@ LocalRateLimiterImpl::peekDescriptors(absl::Span<const RateLimit::Descriptor> re
       share_provider_ != nullptr ? share_provider_->getTokensShareFactor() : 1.0;
 
   struct EvaluatedMatch {
-    RateLimitTokenBucketSharedPtr token_bucket;
+    RateLimitTokenBucketConstSharedPtr token_bucket;
     RateLimit::XRateLimitOption x_ratelimit_option;
   };
   std::optional<EvaluatedMatch> slowest_matched;
@@ -449,7 +453,7 @@ LocalRateLimiterImpl::peekDescriptors(absl::Span<const RateLimit::Descriptor> re
   std::optional<EvaluatedMatch> slowest_failed_shadow;
 
   auto pick_slower = [](std::optional<EvaluatedMatch>& current,
-                        const RateLimitTokenBucketSharedPtr& bucket,
+                        const RateLimitTokenBucketConstSharedPtr& bucket,
                         RateLimit::XRateLimitOption option) {
     if (!current.has_value() || bucket->fillRate() < current->token_bucket->fillRate()) {
       current = EvaluatedMatch{bucket, option};
@@ -545,7 +549,7 @@ DynamicDescriptorMap::getBucket(const RateLimit::Descriptor& request_descriptor)
   return nullptr;
 }
 
-RateLimitTokenBucketSharedPtr
+RateLimitTokenBucketConstSharedPtr
 DynamicDescriptorMap::findBucketForPeek(const RateLimit::Descriptor& request_descriptor) const {
   for (const auto& pair : config_descriptors_) {
     const auto& config_descriptor = pair.first;
@@ -568,7 +572,7 @@ DynamicDescriptor::DynamicDescriptor(uint64_t per_descriptor_max_tokens,
       untouched_bucket_(std::make_shared<RateLimitTokenBucket>(
           max_tokens_, tokens_per_fill_, fill_interval_, time_source_, shadow_mode_)) {}
 
-RateLimitTokenBucketSharedPtr
+RateLimitTokenBucketConstSharedPtr
 DynamicDescriptor::findBucketForPeek(const RateLimit::Descriptor& request_descriptor) const {
   absl::ReaderMutexLock lock(dyn_desc_lock_);
   auto iter = dynamic_descriptors_.find(request_descriptor);

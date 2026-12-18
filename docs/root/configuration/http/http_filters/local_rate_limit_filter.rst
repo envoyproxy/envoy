@@ -229,7 +229,8 @@ consumer runs) to inspect descriptor statuses before enforcement. The filter inv
 generates at least one ``PEEK`` descriptor.
 The consumer can keep the default decision, allow an over-limit request (incrementing ``ok`` and
 ``over_limit_overridden``), or force rejection. The consumer can also request a route-cache clear
-when the request continues, without re-evaluating rate limits against the new route. Under
+when the request continues. The filter does not re-evaluate rate limits on the request path, but it
+refreshes the route configuration before ``apply_on_stream_done`` runs. Under
 ``ALL_LEVELS``, ``PEEK`` levels run first in most-specific-to-least-specific order, and ``CONSUME``
 levels run only if the request still proceeds.
 

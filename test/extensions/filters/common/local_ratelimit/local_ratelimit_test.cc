@@ -1758,6 +1758,18 @@ TEST_F(PeekAndStatusTest, PeekDescriptorsZeroCostProbeRequiresOneRequestCapacity
   EXPECT_EQ(statuses[0].duration_until_reset, std::chrono::milliseconds(0));
 }
 
+TEST_F(LocalRateLimiterDescriptorImplTest, PeekClampsOverflowingDurationUntilReset) {
+  // Huge deficit divided by tiny fill rate (1e9 / 1e-11 * 1000 = 1e23 ms) exceeds
+  // std::chrono::milliseconds::max() and must clamp without overflow or UB.
+  RateLimitTokenBucket bucket(1000000000ULL, 1, std::chrono::seconds(100000000000LL),
+                              dispatcher_.timeSource(), /*shadow_mode=*/false);
+  EXPECT_TRUE(bucket.consume(1.0, 1000000000ULL, /*overdraft=*/false));
+  RateLimit::DescriptorStatus status;
+  EXPECT_FALSE(bucket.peek(1.0, 1000000000ULL, /*is_refund=*/false, &status));
+  EXPECT_EQ(status.code, RateLimit::DescriptorStatus::Code::OverLimit);
+  EXPECT_EQ(status.duration_until_reset, std::chrono::milliseconds::max());
+}
+
 } // Namespace LocalRateLimit
 } // namespace Common
 } // namespace Filters

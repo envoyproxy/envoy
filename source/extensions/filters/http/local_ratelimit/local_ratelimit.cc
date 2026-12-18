@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -138,13 +139,19 @@ FilterConfig::FilterConfig(
     auto* factory = Envoy::Config::Utility::getFactory<Envoy::RateLimit::ResponseConsumerFactory>(
         config.response_consumer());
     if (factory == nullptr) {
-      creation_status = absl::InvalidArgumentError(
-          fmt::format("Didn't find a registered response_consumer implementation for '{}'",
-                      config.response_consumer().name()));
+      creation_status = absl::InvalidArgumentError(fmt::format(
+          "Didn't find a registered response_consumer implementation for name: '{}', type_url: "
+          "'{}'",
+          config.response_consumer().name(), config.response_consumer().typed_config().type_url()));
       return;
     }
-    ProtobufTypes::MessagePtr message = Envoy::Config::Utility::translateAnyToFactoryConfig(
-        config.response_consumer().typed_config(), context.messageValidationVisitor(), *factory);
+    ProtobufTypes::MessagePtr message = factory->createEmptyConfigProto();
+    RELEASE_ASSERT(message != nullptr, "");
+    RELEASE_ASSERT(message->GetTypeName() != "google.protobuf.Empty", "");
+    SET_AND_RETURN_IF_NOT_OK(
+        Envoy::Config::Utility::translateOpaqueConfig(config.response_consumer().typed_config(),
+                                                      context.messageValidationVisitor(), *message),
+        creation_status);
     auto consumer_or = factory->createResponseConsumerFromProto(*message, context);
     SET_AND_RETURN_IF_NOT_OK(consumer_or.status(), creation_status);
     response_consumer_ = std::move(consumer_or.value());
@@ -253,6 +260,7 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
   // We can never assume that the configuration/route will not change between
   // decodeHeaders() and encodeHeaders().
   // Store the configurations because we will use them later in encodeHeaders().
+  route_cache_cleared_ = false;
   initializeUsedConfigs();
 
   rate_limit_enabled_ = used_config_->enabled();
@@ -338,12 +346,11 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
       if (!raw_enforced_over_limit) {
         result.allowed = false;
         forced_reject = true;
-        if (!shadow_only_rejection) {
-          // Raw evaluation was under limit, so no bucket is exhausted to report in headers.
-          result.token_bucket_context = nullptr;
-          result.x_ratelimit_option =
-              RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED;
-        }
+        // Raw evaluation was not over an enforced limit, so suppress bucket headers (including any
+        // unrelated exhausted shadow-mode bucket) to match global ratelimit.
+        result.token_bucket_context = nullptr;
+        result.x_ratelimit_option =
+            RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED;
       }
       break;
     }
@@ -359,7 +366,6 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
                                   consume_result->token_bucket_context->shadowMode();
       if (!consume_result->allowed && !consume_shadow) {
         result = std::move(*consume_result);
-        forced_reject = false;
       } else if (result.allowed && !consume_result->allowed) {
         result = std::move(*consume_result);
       } else if (result.token_bucket_context == nullptr &&
@@ -373,36 +379,43 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
   // The global limiter, route limiter, or connection level limiter all have longer life than the
   // request, so we can safely store the token bucket context reference.
   token_bucket_context_ = result.token_bucket_context;
-  x_ratelimit_option_ = result.x_ratelimit_option;
+  enable_x_rate_limit_headers_ =
+      result.x_ratelimit_option ==
+              RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED
+          ? used_config_->enableXRateLimitHeaders()
+          : result.x_ratelimit_option ==
+                RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_DRAFT_VERSION_03;
 
-  if (clear_route_cache) {
-    const bool will_send_local_reply = !result.allowed &&
-                                       (forced_reject || token_bucket_context_ == nullptr ||
-                                        !token_bucket_context_->shadowMode()) &&
-                                       is_enforced();
-    if (!will_send_local_reply) {
+  auto continue_request = [&]() {
+    if (clear_route_cache) {
       if (auto downstream_cb = decoder_callbacks_->downstreamCallbacks();
           downstream_cb.has_value()) {
         downstream_cb->clearRouteCache();
+        route_cache_cleared_ = true;
+        // Drop raw references into the pre-clear route config so a subsequent SRDS refresh cannot
+        // leave them dangling before onDestroy() re-reads the active route configs.
+        used_config_ = *config_;
+        used_configs_.clear();
       }
     }
-  }
+    return Http::FilterHeadersStatus::Continue;
+  };
 
   if (result.allowed) {
     used_config_->stats().ok_.inc();
-    return Http::FilterHeadersStatus::Continue;
+    return continue_request();
   }
 
   used_config_->stats().rate_limited_.inc();
 
   if (!forced_reject && token_bucket_context_ != nullptr && token_bucket_context_->shadowMode()) {
     used_config_->stats().shadow_mode_.inc();
-    return Http::FilterHeadersStatus::Continue;
+    return continue_request();
   }
 
   if (!is_enforced()) {
     used_config_->requestHeadersParser().evaluateHeaders(headers, decoder_callbacks_->streamInfo());
-    return Http::FilterHeadersStatus::Continue;
+    return continue_request();
   }
 
   used_config_->stats().enforced_.inc();
@@ -435,7 +448,7 @@ Http::FilterHeadersStatus Filter::encodeHeaders(Http::ResponseHeaderMap& headers
     return Http::FilterHeadersStatus::Continue;
   }
 
-  if (enableXRateLimitHeaders()) {
+  if (enable_x_rate_limit_headers_) {
     headers.addReferenceKey(
         HttpFilters::Common::RateLimit::XRateLimitHeaders::get().XRateLimitLimit,
         token_bucket_context_->maxTokens());
@@ -453,6 +466,9 @@ Http::FilterHeadersStatus Filter::encodeHeaders(Http::ResponseHeaderMap& headers
 void Filter::onDestroy() {
   if (!rate_limit_enabled_) {
     return;
+  }
+  if (route_cache_cleared_) {
+    initializeUsedConfigs();
   }
   if (override_option_ !=
       envoy::extensions::common::ratelimit::v3::RATE_LIMITS_OVERRIDE_OPTION_UNSPECIFIED) {
@@ -603,28 +619,41 @@ Filter::evaluateByConfigs(const Http::RequestHeaderMap& headers, bool skip_peek)
   ASSERT(used_config_.has_value());
   ASSERT(!used_configs_.empty());
 
+  const auto configs = appliedConfigs();
+  const bool has_peek =
+      !skip_peek && std::any_of(configs.begin(), configs.end(),
+                                [](const FilterConfig& config) { return config.isPeekMode(); });
   std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result> result;
   std::vector<RateLimit::Descriptor> level_descriptors;
-  for (const FilterConfig& config : appliedConfigs()) {
-    if (skip_peek && config.isPeekMode()) {
-      continue;
-    }
-    populateLevelDescriptors(config, headers, level_descriptors);
+  auto run_pass = [&](bool evaluate_peek) {
+    for (const FilterConfig& config : configs) {
+      if (evaluate_peek ? !config.isPeekMode() : config.isPeekMode()) {
+        continue;
+      }
+      populateLevelDescriptors(config, headers, level_descriptors);
 
-    // The per connection rate limiting is ignored and the shared token buckets are always used.
-    auto level_result = config.evaluateDescriptors(level_descriptors, /*statuses=*/nullptr);
+      // The per connection rate limiting is ignored and the shared token buckets are always used.
+      auto level_result = config.evaluateDescriptors(level_descriptors, /*statuses=*/nullptr);
 
-    const bool shadow = level_result.token_bucket_context != nullptr &&
-                        level_result.token_bucket_context->shadowMode();
-    if (!level_result.allowed && !shadow) {
-      return level_result;
-    }
+      const bool shadow = level_result.token_bucket_context != nullptr &&
+                          level_result.token_bucket_context->shadowMode();
+      if (!level_result.allowed && !shadow) {
+        result = std::move(level_result);
+        return false;
+      }
 
-    // Keep the result of the most specific level, or the first shadow mode rejection.
-    if (!result.has_value() || (result->allowed && !level_result.allowed)) {
-      result = std::move(level_result);
+      // Keep the result of the most specific level, or the first shadow mode rejection.
+      if (!result.has_value() || (result->allowed && !level_result.allowed)) {
+        result = std::move(level_result);
+      }
     }
+    return true;
+  };
+
+  if (has_peek && !run_pass(/*evaluate_peek=*/true)) {
+    return result;
   }
+  run_pass(/*evaluate_peek=*/false);
   return result;
 }
 
@@ -647,8 +676,9 @@ Filter::evaluatePeekConfigs(const Http::RequestHeaderMap& headers,
 
     auto level_result = config.evaluateDescriptors(level_descriptors, &level_statuses);
     ASSERT(level_statuses.size() == level_descriptors.size());
-    all_descriptors.insert(all_descriptors.end(), level_descriptors.begin(),
-                           level_descriptors.end());
+    all_descriptors.insert(all_descriptors.end(),
+                           std::make_move_iterator(level_descriptors.begin()),
+                           std::make_move_iterator(level_descriptors.end()));
     all_statuses.insert(all_statuses.end(), level_statuses.begin(), level_statuses.end());
 
     const bool shadow = level_result.token_bucket_context != nullptr &&

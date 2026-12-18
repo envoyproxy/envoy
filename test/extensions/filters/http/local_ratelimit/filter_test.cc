@@ -2030,6 +2030,7 @@ response_consumer:
     absl::Status status = absl::OkStatus();
     FilterConfig bad_unknown(proto_config, factory_context_, *stats_.rootScope(), status);
     EXPECT_FALSE(status.ok());
+    EXPECT_THAT(status.message(), testing::HasSubstr("type.googleapis.com/google.protobuf.Struct"));
 
     ConfigurableResponseConsumerFactory failing_factory(
         "test.failing_consumer", calls, {}, "", absl::InvalidArgumentError("bad consumer config"));
@@ -2039,6 +2040,14 @@ response_consumer:
     FilterConfig bad_factory(proto_config, factory_context_, *stats_.rootScope(), status);
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(status.message(), "bad consumer config");
+
+    // Malformed typed_config reports error via creation_status instead of throwing EnvoyException.
+    proto_config.mutable_response_consumer()->mutable_typed_config()->set_value("\x0a\x05"
+                                                                                "ab",
+                                                                                4);
+    status = absl::OkStatus();
+    EXPECT_NO_THROW(FilterConfig(proto_config, factory_context_, *stats_.rootScope(), status));
+    EXPECT_FALSE(status.ok());
   }
 
   // 3) Per-route PEEK config without token_bucket succeeds (and warns if descriptors/rules are
@@ -2257,6 +2266,12 @@ rate_limits:
   EXPECT_EQ((*calls)[2].overall_status, RateLimit::OverallStatus::Ok);
   EXPECT_EQ(4U, findCounter("test.http_local_rate_limit.ok"));
   EXPECT_EQ(1U, findCounter("test.http_local_rate_limit.over_limit_overridden"));
+
+  // Stream completion consumes the apply_on_stream_done bucket without invoking the consumer again.
+  Http::TestRequestHeaderMapImpl done_headers{{"x-done", "healthy"}};
+  setStreamHeaders(&done_headers, nullptr);
+  filter_->onDestroy();
+  EXPECT_EQ(calls->size(), 3);
 }
 
 TEST_F(DescriptorFilterTest, ResponseConsumerRejectAndDefaultAndShadowInteractions) {
@@ -2318,8 +2333,9 @@ rate_limits:
       descriptor_key: target
 )EOF";
 
-  // 1) Reject overrides shadow-only failure: sends 429 with Retry-After and X-RateLimit-* headers,
-  // skips shadow_mode pass-through, and skips clearRouteCache on enforced 429.
+  // 1) Reject overrides shadow-only failure: sends 429 without leaking Retry-After or
+  // X-RateLimit-* headers from the shadow bucket, skips shadow_mode pass-through, and skips
+  // clearRouteCache on enforced 429.
   {
     auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
     ConfigurableResponseConsumerFactory reject_factory(
@@ -2340,7 +2356,7 @@ rate_limits:
                      const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
           Http::TestResponseHeaderMapImpl reply_headers;
           modify_headers(reply_headers);
-          EXPECT_EQ("60", reply_headers.get_("retry-after"));
+          EXPECT_EQ("", reply_headers.get_("retry-after"));
         });
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(req_headers, false));
     ASSERT_EQ(calls->size(), 1);
@@ -2351,7 +2367,13 @@ rate_limits:
 
     Http::TestResponseHeaderMapImpl resp_headers;
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(resp_headers, false));
-    EXPECT_EQ("0", resp_headers.get_("x-ratelimit-remaining"));
+    EXPECT_EQ("", resp_headers.get_("x-ratelimit-remaining"));
+
+    // Stream completion never invokes the consumer.
+    Http::TestRequestHeaderMapImpl done_headers{{"x-done", "healthy"}};
+    setStreamHeaders(&done_headers, nullptr);
+    filter_->onDestroy();
+    EXPECT_EQ(calls->size(), 1);
 
     // Forced Reject on a raw Ok result: 429 without Retry-After or X-RateLimit-* headers.
     Http::TestRequestHeaderMapImpl ok_req{{"x-target", "healthy"}};
@@ -2601,6 +2623,123 @@ TEST_F(RateLimitsOverrideOptionFilterTest, AllLevelsPeekAndResponseConsumerAggre
             {.option = AllLevels, .max_tokens = 1, .peek = true},
             {.option = AllLevels, .max_tokens = 1, .peek = true});
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, sendTwoRequests());
+
+  // 5) ALL_LEVELS without response_consumer still evaluates PEEK levels before CONSUME levels,
+  // so an exhausted less-specific PEEK level rejects without burning the more-specific CONSUME
+  // route's token.
+  {
+    setUpTest({.option = AllLevels, .max_tokens = 1, .peek = true},
+              {.option = AllLevels, .max_tokens = 1, .peek = false},
+              {.option = AllLevels, .max_tokens = 1, .peek = false});
+    std::vector<RateLimit::Descriptor> drain_filter{{{{"generic_key", "filter-key"}}}};
+    config_->consumeDescriptors(drain_filter);
+
+    Http::TestRequestHeaderMapImpl request_headers;
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers, false));
+
+    std::vector<RateLimit::Descriptor> route_desc{{{{"generic_key", "route-key"}}}};
+    EXPECT_TRUE(route_config_->requestAllowed(route_desc).allowed);
+    std::vector<RateLimit::Descriptor> vh_desc{{{{"generic_key", "vh-key"}}}};
+    EXPECT_TRUE(vh_config_->requestAllowed(vh_desc).allowed);
+  }
+}
+
+TEST_F(DescriptorFilterTest, ClearRouteCacheRefreshesPerRouteConfigOnDestroy) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory allow_factory(
+      "test.clear_cache_refresh_consumer", calls,
+      RateLimit::ResponseConsumerResult{RateLimit::ResponseDecision::Allow,
+                                        /*clear_route_cache=*/true});
+  Registry::InjectFactory<RateLimit::ResponseConsumerFactory> reg(allow_factory);
+
+  auto make_route_config = [&](absl::string_view key, bool with_consumer) {
+    envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit proto_config;
+    const std::string consumer_block = with_consumer ? R"EOF(
+response_consumer:
+  name: test.clear_cache_refresh_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+)EOF"
+                                                     : "";
+    TestUtility::loadFromYaml(fmt::format(R"EOF(
+stat_prefix: test
+request_mode: PEEK
+enable_x_ratelimit_headers: DRAFT_VERSION_03
+filter_enabled:
+  runtime_key: test_enabled
+  default_value:
+    numerator: 100
+    denominator: HUNDRED
+filter_enforced:
+  runtime_key: test_enforced
+  default_value:
+    numerator: 100
+    denominator: HUNDRED
+{}descriptors:
+- entries:
+  - key: target
+    value: {}
+  token_bucket:
+    max_tokens: 1
+    tokens_per_fill: 1
+    fill_interval: 60s
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_key: target
+      descriptor_value: {}
+- apply_on_stream_done: true
+  actions:
+  - generic_key:
+      descriptor_key: target
+      descriptor_value: {}
+)EOF",
+                                          consumer_block, key, key, key),
+                              proto_config);
+    absl::Status status = absl::OkStatus();
+    auto cfg = std::make_shared<FilterConfig>(proto_config, factory_context_, *stats_.rootScope(),
+                                              status, /*per_route=*/true);
+    EXPECT_TRUE(status.ok()) << status;
+    return cfg;
+  };
+
+  setUpTest(R"EOF(
+stat_prefix: test
+token_bucket:
+  max_tokens: 10
+  tokens_per_fill: 10
+  fill_interval: 60s
+)EOF");
+
+  auto route_a = make_route_config("route_a", /*with_consumer=*/true);
+  auto route_b = make_route_config("route_b", /*with_consumer=*/false);
+  // Keep raw pointer alive only via shared_ptr so we can drop route_a after decodeHeaders()
+  // to simulate an SRDS snapshot replacement.
+  Router::RouteSpecificFilterConfigs active_configs{route_a.get()};
+  ON_CALL(decoder_callbacks_, perFilterConfigs()).WillByDefault(testing::Invoke([&]() {
+    return active_configs;
+  }));
+
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache())
+      .WillOnce(testing::Invoke([&]() { active_configs = {route_b.get()}; }));
+
+  Http::TestRequestHeaderMapImpl req_headers;
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(req_headers, false));
+  // Drop the original route config after clearRouteCache() returned.
+  route_a.reset();
+
+  // encodeHeaders() must remain safe without touching the destroyed route_a config.
+  Http::TestResponseHeaderMapImpl resp_headers;
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(resp_headers, false));
+  EXPECT_EQ("1", resp_headers.get_("x-ratelimit-remaining"));
+
+  // onDestroy() must refresh and charge route_b's apply_on_stream_done bucket (1 -> 0).
+  setStreamHeaders(&req_headers, &resp_headers);
+  filter_->onDestroy();
+  std::vector<RateLimit::Descriptor> desc_b{{{{"target", "route_b"}}}};
+  EXPECT_FALSE(route_b->evaluateDescriptors(desc_b, nullptr).allowed);
 }
 
 } // namespace LocalRateLimitFilter
