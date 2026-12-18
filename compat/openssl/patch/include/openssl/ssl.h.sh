@@ -234,6 +234,10 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_get_all_curve_names \
   --uncomment-func-decl SSL_get_all_group_names \
   --uncomment-func-decl SSL_CTX_set1_group_ids \
+  --uncomment-func-decl SSL_set1_group_ids \
+  --uncomment-func-decl SSL_set_options \
+  --uncomment-func-decl SSL_serialize_capabilities \
+  --uncomment-func-decl SSL_set_handshake_hints \
   --uncomment-macro SSL_GROUP_SECP256R1 \
   --uncomment-macro SSL_GROUP_SECP384R1 \
   --uncomment-macro SSL_GROUP_SECP521R1 \

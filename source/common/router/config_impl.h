@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <forward_list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -217,8 +218,39 @@ public:
   absl::string_view responseContentType() const override { return EMPTY_STRING; }
 };
 
+class CommonConfigImpl;
+using CommonConfigSharedPtr = std::shared_ptr<CommonConfigImpl>;
 class CommonVirtualHostImpl;
 using CommonVirtualHostSharedPtr = std::shared_ptr<CommonVirtualHostImpl>;
+
+/**
+ * Transient build-time context scoped to RouteMatcher construction. Stores deduplicated route
+ * cluster names in CommonConfigImpl's pointer-stable pool and deduplicates identical immutable
+ * RetryPolicyImpl instances across virtual hosts and routes. Never stored on constructed routes or
+ * virtual hosts.
+ */
+class RouteConfigBuildContext {
+public:
+  explicit RouteConfigBuildContext(CommonConfigImpl& common_config)
+      : common_config_(common_config) {}
+
+  // Returns a reference to a stored copy of `cluster_name` owned by `common_config_`, or
+  // EMPTY_STRING when `cluster_name` is empty.
+  const std::string& storeClusterName(absl::string_view cluster_name);
+
+  // Returns a shared immutable RetryPolicyImpl for `retry_policy`, reusing an existing instance
+  // if an identical RetryPolicy proto was already built in this route configuration.
+  absl::StatusOr<RetryPolicyConstSharedPtr>
+  getOrCreateRetryPolicy(const envoy::config::route::v3::RetryPolicy& retry_policy,
+                         ProtobufMessage::ValidationVisitor& validation_visitor,
+                         Server::Configuration::CommonFactoryContext& factory_context);
+
+private:
+  CommonConfigImpl& common_config_;
+  // Keys point into `common_config_.cluster_name_pool_`, which is pointer-stable.
+  absl::flat_hash_map<absl::string_view, const std::string*> cluster_name_index_;
+  absl::flat_hash_map<std::string, RetryPolicyConstSharedPtr> retry_policy_cache_;
+};
 
 /**
  * Builds routes of a virtual host for the route specifiers configured on it.
@@ -227,9 +259,10 @@ class RouteBuilderImpl : public RouteBuilder {
 public:
   RouteBuilderImpl(const CommonVirtualHostSharedPtr& vhost,
                    Server::Configuration::ServerFactoryContext& factory_context,
-                   ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager)
+                   ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
+                   RouteConfigBuildContext& build_context)
       : vhost_(vhost), factory_context_(factory_context), validator_(validator),
-        init_manager_(init_manager) {}
+        init_manager_(init_manager), build_context_(build_context) {}
 
   // Router::RouteBuilder
   absl::StatusOr<MatchableRouteConstSharedPtr> build(const envoy::config::route::v3::Route& route,
@@ -240,6 +273,7 @@ private:
   Server::Configuration::ServerFactoryContext& factory_context_;
   ProtobufMessage::ValidationVisitor& validator_;
   Init::Manager& init_manager_;
+  RouteConfigBuildContext& build_context_;
 };
 
 class SslRedirectRoute : public Route {
@@ -353,8 +387,6 @@ using CorsPolicyImpl = CorsPolicyImplBase<envoy::config::route::v3::CorsPolicy>;
 using HedgePolicyConstOptRef = const OptRef<const envoy::config::route::v3::HedgePolicy>;
 
 class ConfigImpl;
-class CommonConfigImpl;
-using CommonConfigSharedPtr = std::shared_ptr<CommonConfigImpl>;
 
 /**
  * Implementation of VirtualHost that reads from the proto config. This class holds all shared
@@ -366,7 +398,8 @@ public:
   create(const envoy::config::route::v3::VirtualHost& virtual_host,
          const CommonConfigSharedPtr& global_route_config,
          Server::Configuration::ServerFactoryContext& factory_context, Stats::ScopeSharedPtr scope,
-         ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager);
+         ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
+         RouteConfigBuildContext& build_context);
 
   const VirtualCluster* virtualClusterFromEntries(const Http::HeaderMap& headers) const;
   const CommonConfigImpl& globalRouteConfig() const { return *global_route_config_; }
@@ -423,7 +456,8 @@ private:
                         const CommonConfigSharedPtr& global_route_config,
                         Server::Configuration::ServerFactoryContext& factory_context,
                         Stats::ScopeSharedPtr scope, ProtobufMessage::ValidationVisitor& validator,
-                        Init::Manager& init_manager, absl::Status& creation_status);
+                        Init::Manager& init_manager, RouteConfigBuildContext& build_context,
+                        absl::Status& creation_status);
   struct StatNameProvider {
     StatNameProvider(absl::string_view name, Stats::SymbolTable& symbol_table)
         : stat_name_storage_(name, symbol_table) {}
@@ -520,7 +554,7 @@ public:
                   Server::Configuration::ServerFactoryContext& factory_context,
                   Stats::ScopeSharedPtr scope, ProtobufMessage::ValidationVisitor& validator,
                   Init::Manager& init_manager, bool validate_clusters,
-                  absl::Status& creation_status);
+                  RouteConfigBuildContext& build_context, absl::Status& creation_status);
 
   VirtualHostMatchResult getRouteFromEntries(const RouteCallback& cb,
                                              const Http::RequestHeaderMap& headers,
@@ -748,7 +782,7 @@ protected:
                      const envoy::config::route::v3::Route& route,
                      Server::Configuration::ServerFactoryContext& factory_context,
                      ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-                     absl::Status& creation_status);
+                     RouteConfigBuildContext& build_context, absl::Status& creation_status);
 
 public:
   bool isDirectResponse() const { return direct_response_code_.has_value(); }
@@ -1091,7 +1125,8 @@ private:
   buildRetryPolicy(const RetryPolicyConstSharedPtr& vhost_retry_policy,
                    const envoy::config::route::v3::RouteAction& route_config,
                    ProtobufMessage::ValidationVisitor& validation_visitor,
-                   Server::Configuration::CommonFactoryContext& factory_context) const;
+                   Server::Configuration::CommonFactoryContext& factory_context,
+                   RouteConfigBuildContext& build_context) const;
 
   absl::StatusOr<std::unique_ptr<InternalRedirectPolicyImpl>>
   buildInternalRedirectPolicy(const envoy::config::route::v3::RouteAction& route_config,
@@ -1126,7 +1161,8 @@ private:
   // Keep a copy of the shared pointer to the shared part of the virtual host. This is needed
   // to keep the shared part alive while the route is alive.
   const CommonVirtualHostSharedPtr vhost_;
-  const std::string cluster_name_;
+  // Stored in `vhost_->globalRouteConfig()` (or EMPTY_STRING when unset).
+  const std::string& cluster_name_;
   const std::string route_name_;
   RetryPolicyConstSharedPtr retry_policy_;
   const std::chrono::milliseconds timeout_;
@@ -1179,7 +1215,9 @@ public:
                                    const envoy::config::route::v3::Route& route,
                                    Server::Configuration::ServerFactoryContext& factory_context,
                                    ProtobufMessage::ValidationVisitor& validator,
-                                   Init::Manager& init_manager, absl::Status& creation_status);
+                                   Init::Manager& init_manager,
+                                   RouteConfigBuildContext& build_context,
+                                   absl::Status& creation_status);
 
 private:
   const std::string uri_template_;
@@ -1213,7 +1251,7 @@ public:
                        const envoy::config::route::v3::Route& route,
                        Server::Configuration::ServerFactoryContext& factory_context,
                        ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-                       absl::Status& creation_status);
+                       RouteConfigBuildContext& build_context, absl::Status& creation_status);
 
 private:
   const std::string prefix_;
@@ -1247,7 +1285,7 @@ public:
                      const envoy::config::route::v3::Route& route,
                      Server::Configuration::ServerFactoryContext& factory_context,
                      ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-                     absl::Status& creation_status);
+                     RouteConfigBuildContext& build_context, absl::Status& creation_status);
 
 private:
   const std::string path_;
@@ -1281,7 +1319,7 @@ public:
                       const envoy::config::route::v3::Route& route,
                       Server::Configuration::ServerFactoryContext& factory_context,
                       ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-                      absl::Status& creation_status);
+                      RouteConfigBuildContext& build_context, absl::Status& creation_status);
 
 private:
   const Matchers::PathMatcherConstSharedPtr path_matcher_;
@@ -1316,7 +1354,7 @@ public:
                         const envoy::config::route::v3::Route& route,
                         Server::Configuration::ServerFactoryContext& factory_context,
                         ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-                        absl::Status& creation_status);
+                        RouteConfigBuildContext& build_context, absl::Status& creation_status);
 };
 
 /**
@@ -1347,7 +1385,9 @@ public:
                                     const envoy::config::route::v3::Route& route,
                                     Server::Configuration::ServerFactoryContext& factory_context,
                                     ProtobufMessage::ValidationVisitor& validator,
-                                    Init::Manager& init_manager, absl::Status& creation_status);
+                                    Init::Manager& init_manager,
+                                    RouteConfigBuildContext& build_context,
+                                    absl::Status& creation_status);
 
 private:
   const std::string path_separated_prefix_;
@@ -1360,6 +1400,9 @@ struct RouteActionContext {
   // Init manager that the routes created by the match tree should use to warm up their resources.
   // This is only valid while the route configuration is being constructed and must never be stored.
   Init::Manager& init_manager;
+  // Transient build-time context for cluster name storage and retry policy deduplication.
+  // Only valid while the route configuration is being constructed and must never be stored.
+  RouteConfigBuildContext& build_context;
 };
 
 // Action used with the matching tree to specify route to use for an incoming stream.
@@ -1531,10 +1574,20 @@ public:
   const Envoy::Config::TypedMetadata& typedMetadata() const override;
 
 private:
+  friend class RouteConfigBuildContext;
+
   CommonConfigImpl(const envoy::config::route::v3::RouteConfiguration& config,
                    Server::Configuration::ServerFactoryContext& factory_context,
                    ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
                    absl::Status& creation_status);
+
+  // Appends a copy of `cluster_name` to the pointer-stable pool. Called only during single-threaded
+  // RouteMatcher construction via RouteConfigBuildContext before this config is published.
+  const std::string& addClusterNameToPool(absl::string_view cluster_name) {
+    cluster_name_pool_.emplace_front(cluster_name);
+    return cluster_name_pool_.front();
+  }
+
   std::vector<Http::LowerCaseString> internal_only_headers_;
   HeaderParserPtr request_headers_parser_;
   HeaderParserPtr response_headers_parser_;
@@ -1547,6 +1600,11 @@ private:
   std::unique_ptr<PerFilterConfigs> per_filter_configs_;
   RouteMetadataPackPtr metadata_;
   RouteSpecifierList route_specifiers_;
+  // Pointer-stable pool of deduplicated route cluster names scoped to this CommonConfigImpl.
+  // Populated only during RouteMatcher construction (ConfigImpl snapshots are immutable), and
+  // freed all at once when this CommonConfigImpl is destroyed after a new RDS/VHDS update replaces
+  // it and all in-flight routes (which retain CommonVirtualHostImpl -> CommonConfigImpl) finish.
+  std::forward_list<std::string> cluster_name_pool_;
   // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
   const uint32_t max_direct_response_body_size_bytes_;
   const bool uses_vhds_ : 1;

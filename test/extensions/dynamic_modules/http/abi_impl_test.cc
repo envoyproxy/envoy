@@ -2326,6 +2326,75 @@ TEST(ABIImpl, filter_state_value_unknown_enums) {
       "unknown filter state stream_sharing");
 }
 
+TEST(ABIImpl, filter_state_fields) {
+  class FieldObject : public StreamInfo::FilterState::Object {
+  public:
+    bool hasFieldSupport() const override { return true; }
+    FieldType getField(absl::string_view field) const override {
+      if (field == "name") {
+        return absl::string_view(name_);
+      }
+      if (field == "empty") {
+        return absl::string_view{};
+      }
+      if (field == "count") {
+        return int64_t{0};
+      }
+      if (field == "delta") {
+        return int64_t{-4294967297};
+      }
+      return absl::monostate{};
+    }
+    const std::string name_ = "example";
+  };
+
+  Stats::SymbolTableImpl symbol_table;
+  DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
+  const envoy_dynamic_module_type_module_buffer key{"object", 6};
+  envoy_dynamic_module_type_envoy_buffer text{"stale", 5};
+  int64_t number = 42;
+  auto read_string = [&](absl::string_view field) {
+    return envoy_dynamic_module_callback_http_get_filter_state_field_string(
+        &filter, key, {field.data(), field.size()}, &text);
+  };
+  auto read_int = [&](absl::string_view field) {
+    return envoy_dynamic_module_callback_http_get_filter_state_field_int(
+        &filter, key, {field.data(), field.size()}, &number);
+  };
+
+  EXPECT_FALSE(read_string("name"));
+  EXPECT_EQ(nullptr, text.ptr);
+  EXPECT_FALSE(read_int("count"));
+  EXPECT_EQ(42, number);
+
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  filter.setDecoderFilterCallbacks(callbacks);
+  EXPECT_FALSE(read_string("name"));
+  EXPECT_FALSE(read_int("count"));
+
+  auto object = std::make_shared<FieldObject>();
+  stream_info.filterState()->setData("object", object, StreamInfo::FilterState::FilterChain);
+  ASSERT_TRUE(read_string("name"));
+  EXPECT_EQ(object->name_.data(), text.ptr);
+  EXPECT_EQ(object->name_.size(), text.length);
+  EXPECT_FALSE(read_string("count"));
+  EXPECT_EQ(nullptr, text.ptr);
+  EXPECT_EQ(0, text.length);
+  EXPECT_TRUE(read_string("empty"));
+  EXPECT_EQ(0, text.length);
+  EXPECT_TRUE(read_int("delta"));
+  EXPECT_EQ(-4294967297, number);
+  EXPECT_FALSE(read_int("name"));
+  EXPECT_EQ(-4294967297, number);
+  EXPECT_TRUE(read_int("count"));
+  EXPECT_EQ(0, number);
+  EXPECT_FALSE(read_int("missing"));
+  EXPECT_FALSE(read_string("missing"));
+  EXPECT_EQ(0, filter.filterStateScratchSizeForTest());
+}
+
 TEST(ABIImpl, filter_state_typed) {
   Stats::SymbolTableImpl symbol_table;
   DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
@@ -2351,6 +2420,10 @@ TEST(ABIImpl, filter_state_typed) {
   // Set typed filter state.
   EXPECT_TRUE(envoy_dynamic_module_callback_http_set_filter_state_typed(
       &filter, {key_str.data(), key_str.size()}, {value_str.data(), value_str.size()}));
+
+  // A serializable object does not necessarily support field access.
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_filter_state_field_string(
+      &filter, {key_str.data(), key_str.size()}, {"name", 4}, &result_buffer));
 
   // Get typed filter state.
   EXPECT_TRUE(envoy_dynamic_module_callback_http_get_filter_state_typed(

@@ -1966,6 +1966,43 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
   return true;
 }
 
+bool envoy_dynamic_module_callback_http_get_filter_state_field_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  *result = {nullptr, 0};
+  const auto* stream_info = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr)->streamInfo();
+  if (stream_info == nullptr) {
+    return false;
+  }
+  const auto value = ContextAccessor::getFilterStateField(
+      *stream_info, envoy_dynamic_module_type_filter_state_source_Stream, key, field);
+  const auto* string_value = absl::get_if<absl::string_view>(&value);
+  if (string_value == nullptr) {
+    return false;
+  }
+  *result = {string_value->data(), string_value->size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_filter_state_field_int(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result) {
+  const auto* stream_info = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr)->streamInfo();
+  if (stream_info == nullptr) {
+    return false;
+  }
+  const auto value = ContextAccessor::getFilterStateField(
+      *stream_info, envoy_dynamic_module_type_filter_state_source_Stream, key, field);
+  const auto* int_value = absl::get_if<int64_t>(&value);
+  if (int_value == nullptr) {
+    return false;
+  }
+  *result = *int_value;
+  return true;
+}
+
 bool envoy_dynamic_module_callback_http_has_filter_state(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key) {

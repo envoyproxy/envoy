@@ -255,6 +255,43 @@ TEST(SSLTest, SSL_set_ocsp_response) {
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), nullptr, 0));
 }
 
+TEST(SSLTest, SSL_set1_group_ids) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  const uint16_t groups[]{SSL_GROUP_X25519, SSL_GROUP_SECP256R1};
+  EXPECT_TRUE(SSL_set1_group_ids(ssl.get(), groups, 2));
+
+  // An id that no group has is refused, and the groups are as they were.
+  const uint16_t unknown[]{SSL_GROUP_X25519, 0xffff};
+  EXPECT_FALSE(SSL_set1_group_ids(ssl.get(), unknown, 2));
+}
+
+TEST(SSLTest, SSL_set_options) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  // It returns the options as they are after.
+  EXPECT_TRUE(SSL_set_options(ssl.get(), SSL_OP_NO_TICKET) & SSL_OP_NO_TICKET);
+  EXPECT_TRUE(SSL_set_options(ssl.get(), SSL_OP_CIPHER_SERVER_PREFERENCE) & SSL_OP_NO_TICKET);
+}
+
+#ifdef BSSL_COMPAT
+// Handshake hints are for BoringSSL's split handshake, which OpenSSL has nothing like: nothing
+// is made, and none are taken. BoringSSL itself does, so this is only for the compat layer.
+TEST(SSLTest, handshake_hints_are_not_supported) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  bssl::ScopedCBB cbb;
+  ASSERT_TRUE(CBB_init(cbb.get(), 16));
+  EXPECT_FALSE(SSL_serialize_capabilities(ssl.get(), cbb.get()));
+
+  const uint8_t hints[]{1, 2, 3};
+  EXPECT_FALSE(SSL_set_handshake_hints(ssl.get(), hints, sizeof(hints)));
+}
+#endif // BSSL_COMPAT
+
 // The compat layer cannot send post-handshake alerts on OpenSSL; it must
 // return an error instead of terminating the process.
 TEST(SSLTest, SSL_send_fatal_alert) {

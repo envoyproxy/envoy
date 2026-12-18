@@ -2769,6 +2769,124 @@ key:
   EXPECT_TRUE(resumed);
 }
 
+// During server shutdown, ListenerManagerImpl destroys workers (and their
+// dispatchers) before active listeners (and their ScopedRdsConfigSubscription).
+// Destroying the subscription with leftover on-demand callbacks must not post
+// to already-destroyed worker dispatchers.
+TEST_F(ScopedRdsTest, OnDemandCallbackNotRunOnSubscriptionDestruction) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string eager_resource = R"EOF(
+name: eager_scope
+route_configuration_name: eager_routes
+key:
+  fragments:
+    - string_key: x-eager-key
+)EOF";
+  const std::string lazy_resource = R"EOF(
+name: lazy_scope
+route_configuration_name: lazy_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-lazy-key
+)EOF";
+  srdsUpdateWithYaml({eager_resource, lazy_resource}, "1");
+
+  auto worker_dispatcher = std::make_unique<NiceMock<Event::MockDispatcher>>();
+  bool resumed = false;
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-eager-key"}}),
+      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-lazy-key"}}),
+      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  // Simulate ListenerManagerImpl teardown order: worker dispatchers are
+  // destroyed before the listener's ScopedRdsConfigSubscription. Even without
+  // global threading shutdown, destroying the subscription must drop leftover
+  // callbacks rather than posting to dead worker dispatchers.
+  worker_dispatcher.reset();
+  provider_.reset();
+  EXPECT_FALSE(resumed);
+}
+
+// Even if a scope helper is destroyed outside subscription teardown after
+// global threading shutdown, it must not post to dead worker dispatchers.
+TEST_F(ScopedRdsTest, OnDemandCallbackNotRunOnScopeRemovalAfterShutdown) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  auto worker_dispatcher = std::make_unique<NiceMock<Event::MockDispatcher>>();
+  bool resumed = false;
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  server_factory_context_.thread_local_.shutdownGlobalThreading();
+  worker_dispatcher.reset();
+  // A late on-demand update arriving after global threading shutdown must also
+  // be dropped without posting back to a worker dispatcher.
+  EXPECT_CALL(event_dispatcher_, post(_)).Times(0);
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+      event_dispatcher_, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_OK(srds_subscription_->onConfigUpdate({}, "2"));
+  EXPECT_EQ(0UL, all_scopes_.value());
+  EXPECT_FALSE(resumed);
+}
+
+// Similarly, an RDS route configuration removal after global threading shutdown
+// must not post to dead worker dispatchers.
+TEST_F(ScopedRdsTest, OnDemandRouteConfigRemovalDoesNotRunCallbacksAfterShutdown) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  auto worker_dispatcher = std::make_unique<NiceMock<Event::MockDispatcher>>();
+  bool resumed = false;
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  server_factory_context_.thread_local_.shutdownGlobalThreading();
+  worker_dispatcher.reset();
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "foo_routes";
+  ASSERT_TRUE(rds_subscription_by_name_.contains("foo_routes"));
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
+  server_factory_context_.dispatcher_.clearDeferredDeleteList();
+  EXPECT_FALSE(resumed);
+}
+
 TEST_F(ScopedRdsTest, DanglingSubscriptionOnDemandUpdate) {
   setup();
   std::function<void(bool)> route_config_updated_cb = [](bool) {};

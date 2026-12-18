@@ -15,8 +15,6 @@
 #include "source/common/network/filter_impl.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/handshake_initiator.h"
 
-#include "absl/status/status.h"
-
 namespace Envoy {
 namespace Extensions {
 namespace Bootstrap {
@@ -62,8 +60,8 @@ public:
    * @param cluster_name the name of the cluster
    */
   RCConnectionWrapper(ReverseConnectionIOHandle& parent, Network::ClientConnectionPtr connection,
-                      Upstream::HostDescriptionConstSharedPtr host,
-                      const std::string& cluster_name);
+                      Upstream::HostDescriptionConstSharedPtr host, const std::string& cluster_name,
+                      std::string reverse_connection_id);
 
   /**
    * Destructor for RCConnectionWrapper.
@@ -83,13 +81,11 @@ public:
    * @param src_node_id the node identifier
    * @param initiation_time_ms epoch millis to advertise as the tunnel's initiation time. When
    *        absent, the current system time is used.
-   * @return ``absl::OkStatus()`` when the handshake request was dispatched, or an error status when
-   *         it failed synchronously. On a synchronous failure onConnectionDone has already run, so
-   *         the caller treats the attempt as terminal.
+   * A connect failing is expressed via callbacks.
    */
-  absl::Status connect(const std::string& src_tenant_id, const std::string& src_cluster_id,
-                       const std::string& src_node_id,
-                       std::optional<int64_t> initiation_time_ms = std::nullopt);
+  void connect(const std::string& src_tenant_id, const std::string& src_cluster_id,
+               const std::string& src_node_id,
+               std::optional<int64_t> initiation_time_ms = std::nullopt);
 
   /**
    * Release ownership of the connection.
@@ -134,6 +130,8 @@ public:
   void onHandshakeDone(HandshakeOutcome outcome,
                        std::optional<std::chrono::milliseconds> retry_after) override;
 
+  absl::string_view reverseConnectionId() const override { return reverse_connection_id_; }
+
 private:
   // Fails the handshake when the response deadline expires.
   void onHandshakeTimeout();
@@ -142,8 +140,14 @@ private:
   // own fire callback. The timer is freed with the wrapper.
   void disarmHandshakeTimer();
 
+  // Single terminal exit back to parent_.onConnectionDone(). Guarded by handshake_terminal_ so
+  // stats, timer disarm, and moving reverse_connection_id_ happen at most once; handshake teardown
+  // is deferred to shutdown() (or releaseConnection() on success).
+  void finishAttempt(HandshakeOutcome outcome, bool closed,
+                     std::optional<std::chrono::milliseconds> retry_after);
+
   // Get the downstream extension for accessing stats.
-  ReverseTunnelInitiatorExtension* getDownstreamExtension() const;
+  ReverseTunnelInitiatorExtension& getDownstreamExtension() const;
 
   ReverseConnectionIOHandle& parent_;
   Network::ClientConnectionPtr connection_;
@@ -166,6 +170,9 @@ private:
 
   // Feeds handshake bytes from the connection into handshake_.
   std::shared_ptr<SimpleConnReadFilter> read_filter_{std::make_shared<SimpleConnReadFilter>(*this)};
+
+  // The ID of the reverse connection.
+  std::string reverse_connection_id_;
 };
 
 } // namespace ReverseConnection
