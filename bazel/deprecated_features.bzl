@@ -22,15 +22,23 @@ check_removed_fips_define = rule(
     build_setting = config.string(flag = True),
 )
 
-# define name -> replacement guidance
-_REMOVED_WASM_DEFINES = {
-    "engine": "--@proxy-wasm-cpp-host//bazel:engine=<engine>",
-    "wasm": "--@proxy-wasm-cpp-host//bazel:engine=<engine> (eg =disabled, =v8, =wasmtime)",
+# define name -> (replacement, docs)
+_REMOVED_DEFINES = {
+    "engine": ("--@proxy-wasm-cpp-host//bazel:engine=<engine>", "bazel/README.md"),
+    "wasm": (
+        "--@proxy-wasm-cpp-host//bazel:engine=<engine> (eg =disabled, =v8, =wasmtime)",
+        "bazel/README.md",
+    ),
+    "sockmap": (
+        "--//bazel:enable_sockmap=True",
+        "docs/root/configuration/other_features/sockmap.rst",
+    ),
 }
 
-def _check_removed_wasm_defines_impl(ctx):
-    """Check if the removed --define wasm/engine flags are set"""
-    for name, replacement in _REMOVED_WASM_DEFINES.items():
+def _check_removed_defines_impl(ctx):
+    """Check if any removed --define flag is set"""
+    for name, guidance in _REMOVED_DEFINES.items():
+        replacement, docs = guidance
         if name in ctx.var:
             fail("""
 ================================================================================
@@ -40,12 +48,12 @@ Please use the following instead:
 
   {replacement}
 
-See bazel/README.md for more details.
+See {docs} for more details.
 ================================================================================
-""".format(name = name, replacement = replacement, value = ctx.var[name]))
+""".format(name = name, replacement = replacement, docs = docs, value = ctx.var[name]))
     return []
 
-check_removed_wasm_defines = rule(
-    implementation = _check_removed_wasm_defines_impl,
+check_removed_defines = rule(
+    implementation = _check_removed_defines_impl,
     build_setting = config.string(flag = True),
 )
