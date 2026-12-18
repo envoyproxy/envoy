@@ -10864,6 +10864,10 @@ TEST_F(RouterTest,
       .WillOnce(Return(RetryStatus::No));
   Http::ResponseHeaderMapPtr response_headers2(
       new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  // allowRequestCompleteReport() only covers the default host, and the final response comes from
+  // the fallback host.
+  EXPECT_CALL(fallback_cluster.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
   EXPECT_CALL(fallback_cluster.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   response_decoder->decodeHeaders(std::move(response_headers2), true);
@@ -11033,9 +11037,9 @@ TEST_F(RouterTest, HedgedRetryPreservesAutoSniAndTransportSocketOptions) {
   EXPECT_THAT(router_->upstreamTransportSocketOptions()->verifySubjectAltNameListOverride(),
               testing::ElementsAre("model-a.example.com"));
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
   per_try_timeout_->invokeCallback();

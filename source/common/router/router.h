@@ -639,8 +639,8 @@ private:
                                                 const Http::HeaderEntry& internal_redirect,
                                                 uint64_t status_code);
   // Result to report when an upstream request times out. Only a timeout after the last request
-  // byte was sent upstream (or, for CONNECT and upgrades, after the headers) and before the first
-  // response byte is request level.
+  // byte was sent upstream (or, for bodyless CONNECT and upgrades, after the headers) and before
+  // the first response byte is request level.
   Upstream::Outlier::Result timeoutResult(UpstreamRequest& upstream_request);
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
