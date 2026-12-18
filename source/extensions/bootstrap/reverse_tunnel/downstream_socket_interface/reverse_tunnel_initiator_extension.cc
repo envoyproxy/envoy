@@ -148,7 +148,7 @@ void ReverseTunnelInitiatorExtension::emitAccessLog(
     TimeSource& time_source, const std::string& event, const std::string& node_id,
     const std::string& cluster_id, const std::string& tenant_id,
     const std::string& upstream_cluster, const std::string& host_address,
-    const std::string& connection_key, const std::string& worker_id,
+    absl::string_view connection_key, const std::string& worker_id,
     const std::string& connection_id, const std::string& error_message) {
   if (access_logs_.empty()) {
     return;

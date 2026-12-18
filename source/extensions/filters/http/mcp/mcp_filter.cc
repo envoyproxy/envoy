@@ -901,15 +901,24 @@ Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data, bool e
 
   ENVOY_LOG(debug, "parsing complete: is_mcp={}, bytes_parsed={}", is_mcp_request_, bytes_parsed_);
 
-  // Check for duplicate keys — reject if configured and we are in reject mode.
-  if (parser_->hasDuplicateKeys() && rejectDuplicateKeys()) {
+  // Check for duplicate keys when reject_duplicate_keys is enabled.
+  // In REJECT_NO_MCP mode, reject the request with HTTP 400. In PASS_THROUGH
+  // mode, withhold all body-derived metadata, filter state, method group,
+  // header/version validation, and trace/baggage propagation so downstream
+  // consumers cannot act on ambiguous last-key-wins values, while signaling
+  // passthrough_reason="mcp_duplicate_keys".
+  const bool duplicate_keys_detected = parser_->hasDuplicateKeys() && rejectDuplicateKeys();
+  if (duplicate_keys_detected) {
     if (shouldRejectRequest()) {
       config_->stats().duplicate_keys_rejected_.inc();
       sendErrorReply("duplicate JSON keys detected", Filters::Common::Mcp::Status::DuplicateKeys);
       return Http::FilterDataStatus::StopIterationNoBuffer;
-    } else if (!passthrough_reason_.has_value()) {
-      passthrough_reason_ = Filters::Common::Mcp::Status::DuplicateKeys;
     }
+    if (!is_mcp_request_ && parser_->hasSeenMcpKey()) {
+      is_mcp_request_ = true;
+    }
+    config_->stats().duplicate_keys_passthrough_.inc();
+    passthrough_reason_ = Filters::Common::Mcp::Status::DuplicateKeys;
   }
 
   if (!is_mcp_request_ && shouldRejectRequest()) {
@@ -918,52 +927,66 @@ Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data, bool e
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
 
-  const auto version_validation = validateProtocolVersion();
+  if (!duplicate_keys_detected) {
+    const auto version_validation = validateProtocolVersion();
 
-  if (version_validation == ProtocolVersionValidationResult::Mismatch) {
-    config_->stats().header_mismatch_.inc();
+    if (version_validation == ProtocolVersionValidationResult::Mismatch) {
+      config_->stats().header_mismatch_.inc();
 
-    if (shouldRejectRequest()) {
-      sendHeaderMismatchReply("MCP-Protocol-Version header does not match request body");
+      if (shouldRejectRequest()) {
+        sendHeaderMismatchReply("MCP-Protocol-Version header does not match request body");
 
+        return Http::FilterDataStatus::StopIterationNoBuffer;
+      }
+    }
+
+    if (!verifyHeaderAttributes()) {
+      config_->stats().header_mismatch_.inc();
+
+      if (shouldRejectRequest()) {
+        sendHeaderMismatchReply("MCP header attributes do not match request body");
+
+        return Http::FilterDataStatus::StopIterationNoBuffer;
+      }
+    }
+
+    if (shouldRejectRequest() &&
+        (version_validation == ProtocolVersionValidationResult::Invalid ||
+         (version_validation == ProtocolVersionValidationResult::Missing &&
+          !parser_->isResponse() &&
+          parser_->getNestedValue(Filters::Common::Mcp::McpConstants::ID_FIELD) != nullptr))) {
+      sendJsonRpcErrorReply(
+          Filters::Common::Mcp::McpConstants::JSONRPC_INVALID_PARAMS_ERROR_CODE,
+          absl::StrCat("Missing or invalid params._meta field: ",
+                       Filters::Common::Mcp::McpConstants::MCP_META_PROTOCOL_VERSION_FIELD));
       return Http::FilterDataStatus::StopIterationNoBuffer;
     }
-  }
 
-  if (!verifyHeaderAttributes()) {
-    config_->stats().header_mismatch_.inc();
-
-    if (shouldRejectRequest()) {
-      sendHeaderMismatchReply("MCP header attributes do not match request body");
-
+    if (shouldRejectRequest() && !hasRequiredClientCapabilities()) {
+      sendJsonRpcErrorReply(
+          Filters::Common::Mcp::McpConstants::JSONRPC_INVALID_PARAMS_ERROR_CODE,
+          absl::StrCat("Missing required params._meta field: ",
+                       Filters::Common::Mcp::McpConstants::MCP_META_CLIENT_CAPABILITIES_FIELD));
       return Http::FilterDataStatus::StopIterationNoBuffer;
     }
-  }
-
-  if (shouldRejectRequest() &&
-      (version_validation == ProtocolVersionValidationResult::Invalid ||
-       (version_validation == ProtocolVersionValidationResult::Missing && !parser_->isResponse() &&
-        parser_->getNestedValue(Filters::Common::Mcp::McpConstants::ID_FIELD) != nullptr))) {
-    sendJsonRpcErrorReply(
-        Filters::Common::Mcp::McpConstants::JSONRPC_INVALID_PARAMS_ERROR_CODE,
-        absl::StrCat("Missing or invalid params._meta field: ",
-                     Filters::Common::Mcp::McpConstants::MCP_META_PROTOCOL_VERSION_FIELD));
-    return Http::FilterDataStatus::StopIterationNoBuffer;
-  }
-
-  if (shouldRejectRequest() && !hasRequiredClientCapabilities()) {
-    sendJsonRpcErrorReply(
-        Filters::Common::Mcp::McpConstants::JSONRPC_INVALID_PARAMS_ERROR_CODE,
-        absl::StrCat("Missing required params._meta field: ",
-                     Filters::Common::Mcp::McpConstants::MCP_META_CLIENT_CAPABILITIES_FIELD));
-    return Http::FilterDataStatus::StopIterationNoBuffer;
   }
 
   Protobuf::Struct metadata = parser_->metadata();
 
   std::string effective_method = parser_->getMethod();
 
-  if (use_new_spec_semantics_ &&
+  // Clear all body-derived metadata (including custom ParserConfig attributes,
+  // `method`, `params`, `id`, and `jsonrpc`) when duplicate JSON keys are
+  // detected under reject_duplicate_keys so neither dynamic metadata nor
+  // filter state exposes untrusted last-key-wins values.
+  // `setDynamicMetadataStatus()` still publishes `status`, `is_mcp_request`,
+  // and `passthrough_reason`.
+  if (duplicate_keys_detected) {
+    metadata.Clear();
+    effective_method.clear();
+  }
+
+  if (!duplicate_keys_detected && use_new_spec_semantics_ &&
       config_->attributeSource() == envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS) {
     if (!header_method_.empty()) {
       effective_method = header_method_;
@@ -979,21 +1002,22 @@ Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data, bool e
 
   // For JSON-RPC responses (no method field), set a synthetic method so the
   // router can identify and dispatch them.
-  if (is_mcp_request_ && parser_->isResponse()) {
+  if (!duplicate_keys_detected && is_mcp_request_ && parser_->isResponse()) {
     (*metadata.mutable_fields())["method"].set_string_value(
         Filters::Common::Mcp::McpConstants::Methods::JSONRPC_RESPONSE);
   }
 
   const ParserConfig& active_parser_config = parserConfig();
   const std::string& group_metadata_key = active_parser_config.groupMetadataKey();
-  if (!group_metadata_key.empty()) {
+  if (!duplicate_keys_detected && !group_metadata_key.empty()) {
     std::string method_group = active_parser_config.getMethodGroup(effective_method);
     (*metadata.mutable_fields())[group_metadata_key].set_string_value(method_group);
     ENVOY_LOG(debug, "MCP filter set method group: {}={}", group_metadata_key, method_group);
   }
 
   // Handle tracing field extraction and header injection.
-  if (config_->propagateTraceContext().has_value() || config_->propagateBaggage().has_value()) {
+  if (!duplicate_keys_detected &&
+      (config_->propagateTraceContext().has_value() || config_->propagateBaggage().has_value())) {
     const Protobuf::Value* meta_value =
         parser_->getNestedValue(Filters::Common::Mcp::McpConstants::Paths::PARAMS_META);
     auto headers = decoder_callbacks_->requestHeaders();

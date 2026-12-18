@@ -506,6 +506,10 @@ bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
   if (name.empty() || scope_key_sets_.empty()) {
     return false;
   }
+  if (array_depth_ == 0 && current_path_segments_.empty() &&
+      (name == JSONRPC_FIELD || name == METHOD_FIELD)) {
+    has_seen_mcp_key_ = true;
+  }
   auto& current_scope = scope_key_sets_.back();
   if (!current_scope.insert(std::string(name)).second) {
     has_duplicate_keys_ = true;
@@ -636,7 +640,10 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
   return this;
 }
 
-McpFieldExtractor* McpFieldExtractor::StartList(absl::string_view) {
+McpFieldExtractor* McpFieldExtractor::StartList(absl::string_view name) {
+  if (!can_stop_parsing_ && array_depth_ == 0) {
+    checkDuplicateKey(name);
+  }
   // Arrays not supported - skip
   array_depth_++;
   return this;
@@ -1047,6 +1054,8 @@ bool McpJsonParser::hasAllRequiredFields() {
 bool McpJsonParser::hasDuplicateKeys() const {
   return extractor_ && extractor_->hasDuplicateKeys();
 }
+
+bool McpJsonParser::hasSeenMcpKey() const { return extractor_ && extractor_->hasSeenMcpKey(); }
 
 const std::string& McpJsonParser::getMethod() const {
   static const std::string empty;

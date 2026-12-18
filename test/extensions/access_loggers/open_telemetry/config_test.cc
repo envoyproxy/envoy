@@ -9,6 +9,7 @@
 #include "source/extensions/access_loggers/open_telemetry/config.h"
 
 #include "test/mocks/server/factory_context.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -145,6 +146,89 @@ TEST_F(OpenTelemetryAccessLogConfigTest, ValidResourceDetectorOk) {
   envoy::extensions::tracers::opentelemetry::resource_detectors::v3::
       EnvironmentResourceDetectorConfig env_config;
   std::ignore = detector->mutable_typed_config()->PackFrom(env_config);
+  TestUtility::jsonConvert(access_log_config_, *message_);
+
+  ::Envoy::AccessLog::InstanceSharedPtr instance =
+      factory_->createAccessLogInstance(*message_, std::move(filter_), context_);
+  EXPECT_NE(nullptr, instance);
+}
+
+TEST_F(OpenTelemetryAccessLogConfigTest, ZeroBufferFlushIntervalFails) {
+  access_log_config_.mutable_grpc_service()->mutable_envoy_grpc()->set_cluster_name("bar");
+  access_log_config_.mutable_buffer_flush_interval()->set_seconds(0);
+  TestUtility::jsonConvert(access_log_config_, *message_);
+
+  EXPECT_THROW_WITH_MESSAGE(
+      factory_->createAccessLogInstance(*message_, std::move(filter_), context_), EnvoyException,
+      "OpenTelemetry access logger buffer_flush_interval must be at least 1ms.");
+}
+
+TEST_F(OpenTelemetryAccessLogConfigTest, SubMillisecondBufferFlushIntervalFails) {
+  access_log_config_.mutable_grpc_service()->mutable_envoy_grpc()->set_cluster_name("bar");
+  access_log_config_.mutable_buffer_flush_interval()->set_nanos(500000);
+  TestUtility::jsonConvert(access_log_config_, *message_);
+
+  EXPECT_THROW_WITH_MESSAGE(
+      factory_->createAccessLogInstance(*message_, std::move(filter_), context_), EnvoyException,
+      "OpenTelemetry access logger buffer_flush_interval must be at least 1ms.");
+}
+
+TEST_F(OpenTelemetryAccessLogConfigTest, NegativeBufferFlushIntervalFails) {
+  access_log_config_.mutable_grpc_service()->mutable_envoy_grpc()->set_cluster_name("bar");
+  access_log_config_.mutable_buffer_flush_interval()->set_seconds(-1);
+  TestUtility::jsonConvert(access_log_config_, *message_);
+
+  EXPECT_THROW_WITH_REGEX(
+      factory_->createAccessLogInstance(*message_, std::move(filter_), context_), EnvoyException,
+      "Invalid duration: Expected positive duration");
+}
+
+TEST_F(OpenTelemetryAccessLogConfigTest,
+       DEPRECATED_FEATURE_TEST(SubMillisecondCommonConfigBufferFlushIntervalFails)) {
+  access_log_config_.mutable_common_config()->set_log_name("foo");
+  access_log_config_.mutable_common_config()
+      ->mutable_grpc_service()
+      ->mutable_envoy_grpc()
+      ->set_cluster_name("bar");
+  access_log_config_.mutable_common_config()->mutable_buffer_flush_interval()->set_nanos(500000);
+  TestUtility::jsonConvert(access_log_config_, *message_);
+
+  EXPECT_THROW_WITH_MESSAGE(
+      factory_->createAccessLogInstance(*message_, std::move(filter_), context_), EnvoyException,
+      "OpenTelemetry access logger buffer_flush_interval must be at least 1ms.");
+}
+
+TEST_F(OpenTelemetryAccessLogConfigTest, NegativeGrpcServiceTimeoutFails) {
+  access_log_config_.mutable_grpc_service()->mutable_envoy_grpc()->set_cluster_name("bar");
+  access_log_config_.mutable_grpc_service()->mutable_timeout()->set_seconds(-1);
+  TestUtility::jsonConvert(access_log_config_, *message_);
+
+  EXPECT_THROW_WITH_REGEX(
+      factory_->createAccessLogInstance(*message_, std::move(filter_), context_), EnvoyException,
+      "Invalid duration: Expected positive duration");
+}
+
+TEST_F(OpenTelemetryAccessLogConfigTest,
+       DEPRECATED_FEATURE_TEST(NegativeCommonConfigGrpcServiceTimeoutFails)) {
+  access_log_config_.mutable_common_config()->set_log_name("foo");
+  access_log_config_.mutable_common_config()
+      ->mutable_grpc_service()
+      ->mutable_envoy_grpc()
+      ->set_cluster_name("bar");
+  access_log_config_.mutable_common_config()
+      ->mutable_grpc_service()
+      ->mutable_timeout()
+      ->set_seconds(-1);
+  TestUtility::jsonConvert(access_log_config_, *message_);
+
+  EXPECT_THROW_WITH_REGEX(
+      factory_->createAccessLogInstance(*message_, std::move(filter_), context_), EnvoyException,
+      "Invalid duration: Expected positive duration");
+}
+
+TEST_F(OpenTelemetryAccessLogConfigTest, ZeroGrpcServiceTimeoutOk) {
+  setupGrpcConfig();
+  access_log_config_.mutable_grpc_service()->mutable_timeout()->set_seconds(0);
   TestUtility::jsonConvert(access_log_config_, *message_);
 
   ::Envoy::AccessLog::InstanceSharedPtr instance =
