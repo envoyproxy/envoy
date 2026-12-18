@@ -94,6 +94,85 @@ pub extern "C" fn envoy_dynamic_module_callback_socket_interface_io_ready_delete
     .push(handle as usize);
 }
 
+thread_local! {
+  static MOCK_LOCAL_INFO_NODE_NAME: std::cell::Cell<Option<&'static [u8]>> = const {
+    std::cell::Cell::new(None)
+  };
+  static MOCK_LOCAL_INFO_NODE_CLUSTER_NAME: std::cell::Cell<Option<&'static [u8]>> = const {
+    std::cell::Cell::new(None)
+  };
+}
+
+fn write_local_info_result(
+  value: Option<&'static [u8]>,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    if let Some(value) = value {
+      if !value.is_empty() {
+        (*result).ptr = value.as_ptr() as *const _;
+        (*result).length = value.len();
+      }
+    }
+  }
+  value.is_some()
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_local_info_node_name(
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  write_local_info_result(MOCK_LOCAL_INFO_NODE_NAME.get(), result)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  write_local_info_result(MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.get(), result)
+}
+
+#[test]
+fn test_local_info_node_name_callback() {
+  MOCK_LOCAL_INFO_NODE_NAME.set(None);
+  assert_eq!(unsafe { get_local_info_node_name() }, None);
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b""));
+  assert_eq!(unsafe { get_local_info_node_name() }.as_deref(), Some(""));
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b"node-1"));
+  let name = unsafe { get_local_info_node_name() }.unwrap();
+  assert_eq!(name, "node-1");
+  MOCK_LOCAL_INFO_NODE_NAME.set(Some(b"node\0\xff"));
+  assert_eq!(
+    unsafe { get_local_info_node_name() }.as_deref(),
+    Some("node\0\u{fffd}")
+  );
+  assert_eq!(name, "node-1");
+}
+
+#[test]
+fn test_local_info_node_cluster_name_callback() {
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(None);
+  assert_eq!(unsafe { get_local_info_node_cluster_name() }, None);
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b""));
+  assert_eq!(
+    unsafe { get_local_info_node_cluster_name() }.as_deref(),
+    Some("")
+  );
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b"cluster-1"));
+  let cluster = unsafe { get_local_info_node_cluster_name() }.unwrap();
+  assert_eq!(cluster, "cluster-1");
+  MOCK_LOCAL_INFO_NODE_CLUSTER_NAME.set(Some(b"cluster\0\xff"));
+  assert_eq!(
+    unsafe { get_local_info_node_cluster_name() }.as_deref(),
+    Some("cluster\0\u{fffd}")
+  );
+  assert_eq!(cluster, "cluster-1");
+}
+
 // Mock runtime backing the runtime callbacks so the unit tests can exercise the SDK wrappers
 // without the Envoy host symbols. Keys absent from the map fall back to the caller's default,
 // mirroring the host behavior for an unknown key or an unreachable runtime.
@@ -3914,6 +3993,24 @@ fn test_network_get_dynamic_metadata_string_none() {
 // Connection State and Flow Control FFI stubs for testing.
 // =============================================================================
 
+static MOCK_CONNECTION_WRITE_BUFFER_LENGTH: std::sync::atomic::AtomicU64 =
+  std::sync::atomic::AtomicU64::new(0);
+static MOCK_WRITE_BUFFER_DRAINED_EVENTS_ENABLED: AtomicBool = AtomicBool::new(false);
+static WRITE_BUFFER_MOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// A test that fails while holding the lock poisons it; the mocks are reset by each test, so the
+// next one can still use them.
+fn lock_write_buffer_mocks() -> std::sync::MutexGuard<'static, ()> {
+  WRITE_BUFFER_MOCK_LOCK
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn reset_write_buffer_mocks() {
+  MOCK_CONNECTION_WRITE_BUFFER_LENGTH.store(0, std::sync::atomic::Ordering::SeqCst);
+  MOCK_WRITE_BUFFER_DRAINED_EVENTS_ENABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 thread_local! {
   // Per thread, so tests running in parallel do not see each other's connection state.
   static MOCK_CONNECTION_STATE: std::cell::Cell<
@@ -4007,6 +4104,28 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_above_high_waterm
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> bool {
   MOCK_ABOVE_HIGH_WATERMARK.get()
+}
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  length: *mut u64,
+) -> bool {
+  let mocked = MOCK_CONNECTION_WRITE_BUFFER_LENGTH.load(std::sync::atomic::Ordering::SeqCst);
+  if mocked == u64::MAX {
+    return false;
+  }
+  unsafe { *length = mocked };
+  true
+}
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+) -> bool {
+  if MOCK_CONNECTION_WRITE_BUFFER_LENGTH.load(std::sync::atomic::Ordering::SeqCst) == u64::MAX {
+    return false;
+  }
+  MOCK_WRITE_BUFFER_DRAINED_EVENTS_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+  true
 }
 
 // =============================================================================
@@ -4144,6 +4263,65 @@ fn test_above_high_watermark() {
   // Clear above high watermark.
   MOCK_ABOVE_HIGH_WATERMARK.set(false);
   assert!(!filter.above_high_watermark());
+}
+
+#[test]
+fn test_connection_write_buffer_length() {
+  let _guard = lock_write_buffer_mocks();
+  reset_write_buffer_mocks();
+  let filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  assert_eq!(filter.get_connection_write_buffer_length(), Some(0));
+  MOCK_CONNECTION_WRITE_BUFFER_LENGTH.store(4096, std::sync::atomic::Ordering::SeqCst);
+  assert_eq!(filter.get_connection_write_buffer_length(), Some(4096));
+  // A connection that doesn't report it, such as QUIC.
+  MOCK_CONNECTION_WRITE_BUFFER_LENGTH.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+  assert_eq!(filter.get_connection_write_buffer_length(), None);
+  reset_write_buffer_mocks();
+}
+
+#[test]
+fn test_enable_write_buffer_drained_events() {
+  let _guard = lock_write_buffer_mocks();
+  reset_write_buffer_mocks();
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  assert!(filter.enable_write_buffer_drained_events());
+  assert!(MOCK_WRITE_BUFFER_DRAINED_EVENTS_ENABLED.load(std::sync::atomic::Ordering::SeqCst));
+  reset_write_buffer_mocks();
+  MOCK_CONNECTION_WRITE_BUFFER_LENGTH.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+  assert!(!filter.enable_write_buffer_drained_events());
+  assert!(!MOCK_WRITE_BUFFER_DRAINED_EVENTS_ENABLED.load(std::sync::atomic::Ordering::SeqCst));
+  reset_write_buffer_mocks();
+}
+
+#[test]
+fn test_network_filter_write_buffer_drained_callback() {
+  struct TestNetworkFilterConfig;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TestNetworkFilterConfig {
+    fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+      Box::new(TestNetworkFilter)
+    }
+  }
+  static ON_WRITE_BUFFER_DRAINED_CALLED: AtomicBool = AtomicBool::new(false);
+  struct TestNetworkFilter;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {
+    fn on_write_buffer_drained(&mut self, _envoy_filter: &mut ENF) {
+      ON_WRITE_BUFFER_DRAINED_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+  let mut filter_config = TestNetworkFilterConfig;
+  let filter = network::envoy_dynamic_module_on_network_filter_new_impl(
+    &mut EnvoyNetworkFilterImpl {
+      raw: std::ptr::null_mut(),
+    },
+    &mut filter_config,
+  );
+  envoy_dynamic_module_on_network_filter_write_buffer_drained(std::ptr::null_mut(), filter);
+  envoy_dynamic_module_on_network_filter_destroy(filter);
+  assert!(ON_WRITE_BUFFER_DRAINED_CALLED.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[test]
@@ -7653,6 +7831,44 @@ fn test_catch_unwind_network_on_write_panic() {
 }
 
 #[test]
+fn test_catch_unwind_network_write_buffer_drained() {
+  thread_local! {
+    static DRAINED_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+  }
+  struct DrainedFilter {
+    panic: bool,
+  }
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for DrainedFilter {
+    fn on_write_buffer_drained(&mut self, _envoy_filter: &mut ENF) {
+      DRAINED_CALLS.with(|calls| calls.set(calls.get() + 1));
+      if self.panic {
+        panic!("intentional panic in on_write_buffer_drained");
+      }
+    }
+  }
+
+  let mut envoy_filter = network::EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+
+  // The wrapper passes the event on to the filter it wraps.
+  DRAINED_CALLS.with(|calls| calls.set(0));
+  let mut wrapper = CatchUnwind::new(DrainedFilter { panic: false });
+  NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
+  NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
+  assert_eq!(DRAINED_CALLS.with(std::cell::Cell::get), 2);
+
+  // A panic in the event is caught and closes the connection, and the filter isn't called again.
+  DRAINED_CALLS.with(|calls| calls.set(0));
+  NETWORK_CLOSE_CALLED.set(false);
+  let mut wrapper = CatchUnwind::new(DrainedFilter { panic: true });
+  NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
+  assert!(NETWORK_CLOSE_CALLED.get());
+  NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
+  assert_eq!(DRAINED_CALLS.with(std::cell::Cell::get), 1);
+}
+
+#[test]
 fn test_catch_unwind_listener_on_data_panic() {
   struct PanicFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for PanicFilter {
@@ -9371,7 +9587,7 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_http_callout(
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_timer_enable(
   _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
   interval_milliseconds: u64,
 ) {
@@ -9379,7 +9595,7 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_lb_config_disable_timer(
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_timer_disable(
   lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
 ) {
   LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
@@ -18495,7 +18711,7 @@ impl LoadBalancerConfig for RecordingLbConfig {
       .store(true, std::sync::atomic::Ordering::SeqCst);
   }
 
-  fn on_timer(&self, envoy_config: &dyn EnvoyLbConfig) {
+  fn on_timer_fired(&self, envoy_config: &dyn EnvoyLbConfig) {
     envoy_config.disable_timer();
     self.timer.store(true, std::sync::atomic::Ordering::SeqCst);
   }
@@ -18554,7 +18770,7 @@ fn test_lb_config_hooks_dispatch_to_the_trait() {
     assert!(!server_initialized.load(std::sync::atomic::Ordering::SeqCst));
 
     LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(0));
-    envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_on_lb_config_timer_fired(
       dummy_config_ptr,
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
     );
@@ -18595,7 +18811,7 @@ fn test_lb_config_default_hooks_are_noops() {
     None,
     None,
   );
-  inner.on_timer(&dummy_envoy_config);
+  inner.on_timer_fired(&dummy_envoy_config);
   inner.on_server_initialized(&dummy_envoy_config);
 
   let module_ptr = Box::into_raw(Box::new(inner));
@@ -18610,7 +18826,7 @@ fn test_lb_config_default_hooks_are_noops() {
       std::ptr::null(),
       0,
     );
-    envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_on_lb_config_timer_fired(
       std::ptr::null_mut(),
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
     );

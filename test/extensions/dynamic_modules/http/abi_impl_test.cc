@@ -5099,7 +5099,10 @@ TEST(ABIImpl, LabeledMetricCacheMemory) {
   }
   const size_t full_bytes = full_memory.consumedBytes();
   EXPECT_EQ(cache->sizeForTest(), ThreadLocalMetricVecCache::MaxEntries);
-  EXPECT_MEMORY_LE(full_bytes, 400 * 1024);
+  // A fill takes 409600 bytes. The total is of the whole process, so it also holds what is
+  // allocated elsewhere while the cache is filled, which was 7888 bytes at a time, up to two of
+  // them in a run. The limit is above all of that.
+  EXPECT_MEMORY_LE(full_bytes, 432 * 1024);
 }
 
 // A cached entry serves the record. A counter of another store, planted under a tuple's key, takes

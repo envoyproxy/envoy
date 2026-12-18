@@ -222,6 +222,25 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// A typical implementation would call `envoy_filter.read_disable(false)` to resume reading
   /// from the downstream connection.
   fn on_below_write_buffer_low_watermark(&mut self, _envoy_filter: &mut ENF) {}
+  /// This is called after a write to the transport socket leaves the connection's own write
+  /// buffer empty, once [`EnvoyNetworkFilter::enable_write_buffer_drained_events`] has been called.
+  /// Bytes a write filter is still holding are not in that buffer.
+  ///
+  /// Envoy delivers it on the worker thread from its event loop, after the write and any callback
+  /// it ran inside have returned, so it never runs inside another callback of this filter. A
+  /// flush from [`EnvoyNetworkFilter::start_downstream_secure_transport`] called in
+  /// [`NetworkFilter::on_read`], for example, raises it only after `on_read` returns. Writes that
+  /// empty the buffer before it runs raise it once.
+  ///
+  /// It is called only if, when it runs, the buffer is still empty and the connection is still
+  /// open. So it isn't called once the connection is closing or closed (a flushing or no-flush
+  /// close, a transport socket close or a peer reset), once both directions have ended, or while
+  /// bytes written in the meantime are still buffered.
+  ///
+  /// Whether both directions have ended is judged from the end of stream this filter sees. If a
+  /// read filter ahead of it stops iteration on the read that ends the stream, it can still be
+  /// called once just before the connection closes.
+  fn on_write_buffer_drained(&mut self, _envoy_filter: &mut ENF) {}
 }
 
 /// The trait that represents the Envoy network filter.
@@ -739,6 +758,19 @@ pub trait EnvoyNetworkFilter {
 
   /// Check if the connection is currently above the high watermark.
   fn above_high_watermark(&self) -> bool;
+  /// Get the number of bytes in the connection's own write buffer that it has not yet handed to
+  /// its transport socket. Unlike the write buffer this filter sees in
+  /// [`NetworkFilter::on_write`], this is the connection's buffer. Bytes a write filter is still
+  /// holding, and the kernel's send buffer, are not counted.
+  /// None if the connection doesn't report it, such as a QUIC connection, or once it has closed,
+  /// which discards whatever was unwritten.
+  fn get_connection_write_buffer_length(&self) -> Option<u64>;
+  /// Ask Envoy to call [`NetworkFilter::on_write_buffer_drained`] after writes to the transport
+  /// socket leave the connection's write buffer empty. Calling it again has no further
+  /// effect. A buffer that is already empty raises no event, so check
+  /// [`EnvoyNetworkFilter::get_connection_write_buffer_length`] after enabling. Returns false if
+  /// the connection doesn't report its write buffer, such as a QUIC connection, or has closed.
+  fn enable_write_buffer_drained_events(&mut self) -> bool;
 
   /// Create a new implementation of the [`EnvoyNetworkFilterScheduler`] trait.
   ///
@@ -2149,6 +2181,21 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
   fn above_high_watermark(&self) -> bool {
     unsafe { abi::envoy_dynamic_module_callback_network_filter_above_high_watermark(self.raw) }
   }
+  fn get_connection_write_buffer_length(&self) -> Option<u64> {
+    let mut length: u64 = 0;
+    let reported = unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+        self.raw,
+        &mut length,
+      )
+    };
+    reported.then_some(length)
+  }
+  fn enable_write_buffer_drained_events(&mut self) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(self.raw)
+    }
+  }
 
   fn new_scheduler(&self) -> impl EnvoyNetworkFilterScheduler + 'static {
     unsafe {
@@ -2406,5 +2453,17 @@ ffi_export! {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
     filter.on_below_write_buffer_low_watermark(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
+  }
+}
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_write_buffer_drained(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+  ) {
+    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    // Envoy delivers this event from the worker's dispatcher instead of raising it from the write
+    // path, so no other callback of this filter is running when it starts.
+    let filter = unsafe { &mut *filter };
+    filter.on_write_buffer_drained(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
   }
 }

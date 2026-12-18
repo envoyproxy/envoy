@@ -1041,6 +1041,15 @@ std::optional<uint64_t> ConnectionImpl::congestionWindowInBytes() const {
   return socket_->congestionWindowInBytes();
 }
 
+std::optional<uint64_t> ConnectionImpl::writeBufferLength() const {
+  // Closing the socket discards whatever was left unwritten, so a closed connection reports
+  // nothing rather than an empty buffer.
+  if (!socket_->isOpen()) {
+    return {};
+  }
+  return write_buffer_->length();
+}
+
 void ConnectionImpl::flushWriteBuffer() {
   if (state() == State::Open && write_buffer_->length() > 0) {
     onWriteReady();

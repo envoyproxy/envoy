@@ -134,13 +134,13 @@ def api_cc_py_proto_library(
 def api_cc_test(name, **kwargs):
     cc_test(
         name = name,
-        **kwargs
+        **kwargs,
     )
 
 def api_go_test(name, **kwargs):
     go_test(
         name = name,
-        **kwargs
+        **kwargs,
     )
 
 def api_proto_package(
