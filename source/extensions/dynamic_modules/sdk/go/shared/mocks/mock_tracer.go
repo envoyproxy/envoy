@@ -227,10 +227,10 @@ func (m *MockTracerSpanHandle) EXPECT() *MockTracerSpanHandleMockRecorder {
 }
 
 // GetContextValue mocks base method.
-func (m *MockTracerSpanHandle) GetContextValue(key string) (string, bool) {
+func (m *MockTracerSpanHandle) GetContextValue(key string) (shared.UnsafeEnvoyBuffer, bool) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetContextValue", key)
-	ret0, _ := ret[0].(string)
+	ret0, _ := ret[0].(shared.UnsafeEnvoyBuffer)
 	ret1, _ := ret[1].(bool)
 	return ret0, ret1
 }
@@ -242,10 +242,10 @@ func (mr *MockTracerSpanHandleMockRecorder) GetContextValue(key any) *gomock.Cal
 }
 
 // GetHost mocks base method.
-func (m *MockTracerSpanHandle) GetHost() (string, bool) {
+func (m *MockTracerSpanHandle) GetHost() (shared.UnsafeEnvoyBuffer, bool) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetHost")
-	ret0, _ := ret[0].(string)
+	ret0, _ := ret[0].(shared.UnsafeEnvoyBuffer)
 	ret1, _ := ret[1].(bool)
 	return ret0, ret1
 }
@@ -271,10 +271,10 @@ func (mr *MockTracerSpanHandleMockRecorder) GetLogLevel() *gomock.Call {
 }
 
 // GetMethod mocks base method.
-func (m *MockTracerSpanHandle) GetMethod() (string, bool) {
+func (m *MockTracerSpanHandle) GetMethod() (shared.UnsafeEnvoyBuffer, bool) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetMethod")
-	ret0, _ := ret[0].(string)
+	ret0, _ := ret[0].(shared.UnsafeEnvoyBuffer)
 	ret1, _ := ret[1].(bool)
 	return ret0, ret1
 }
@@ -286,10 +286,10 @@ func (mr *MockTracerSpanHandleMockRecorder) GetMethod() *gomock.Call {
 }
 
 // GetPath mocks base method.
-func (m *MockTracerSpanHandle) GetPath() (string, bool) {
+func (m *MockTracerSpanHandle) GetPath() (shared.UnsafeEnvoyBuffer, bool) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetPath")
-	ret0, _ := ret[0].(string)
+	ret0, _ := ret[0].(shared.UnsafeEnvoyBuffer)
 	ret1, _ := ret[1].(bool)
 	return ret0, ret1
 }
@@ -301,10 +301,10 @@ func (mr *MockTracerSpanHandleMockRecorder) GetPath() *gomock.Call {
 }
 
 // GetProtocol mocks base method.
-func (m *MockTracerSpanHandle) GetProtocol() (string, bool) {
+func (m *MockTracerSpanHandle) GetProtocol() (shared.UnsafeEnvoyBuffer, bool) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetProtocol")
-	ret0, _ := ret[0].(string)
+	ret0, _ := ret[0].(shared.UnsafeEnvoyBuffer)
 	ret1, _ := ret[1].(bool)
 	return ret0, ret1
 }

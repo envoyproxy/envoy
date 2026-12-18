@@ -95,7 +95,7 @@ func (c *tracerConfig) StartSpan(envoySpan shared.TracerSpanHandle, operationNam
 	span.baggage["traced"] = strconv.FormatBool(traced)
 	span.baggage["reason"] = traceReasonStrings[reason]
 	if value, ok := envoySpan.GetContextValue("x-test-header"); ok {
-		span.baggage["x-test-header"] = value
+		span.baggage["x-test-header"] = value.ToString()
 	}
 	return span
 }

@@ -155,12 +155,15 @@ func (h *dymTracerSpanHandle) IsLogLevelEnabled(level shared.LogLevel) bool {
 	))
 }
 
-func (h *dymTracerSpanHandle) GetContextValue(key string) (string, bool) {
+func (h *dymTracerSpanHandle) GetContextValue(key string) (shared.UnsafeEnvoyBuffer, bool) {
 	var valueOut C.envoy_dynamic_module_type_envoy_buffer
 	found := C.envoy_dynamic_module_callback_tracer_get_trace_context_value(
 		h.hostSpanPtr, stringToModuleBuffer(key), &valueOut)
 	runtime.KeepAlive(key)
-	return envoyBufferToGoString(valueOut, found)
+	if !bool(found) {
+		return shared.UnsafeEnvoyBuffer{}, false
+	}
+	return envoyBufferToUnsafeEnvoyBuffer(valueOut), true
 }
 
 func (h *dymTracerSpanHandle) SetContextValue(key, value string) {
@@ -175,35 +178,40 @@ func (h *dymTracerSpanHandle) RemoveContextValue(key string) {
 	runtime.KeepAlive(key)
 }
 
-func (h *dymTracerSpanHandle) GetProtocol() (string, bool) {
+func (h *dymTracerSpanHandle) GetProtocol() (shared.UnsafeEnvoyBuffer, bool) {
 	var valueOut C.envoy_dynamic_module_type_envoy_buffer
 	found := C.envoy_dynamic_module_callback_tracer_get_trace_context_protocol(h.hostSpanPtr, &valueOut)
-	return envoyBufferToGoString(valueOut, found)
+	if !bool(found) {
+		return shared.UnsafeEnvoyBuffer{}, false
+	}
+	return envoyBufferToUnsafeEnvoyBuffer(valueOut), true
 }
 
-func (h *dymTracerSpanHandle) GetHost() (string, bool) {
+func (h *dymTracerSpanHandle) GetHost() (shared.UnsafeEnvoyBuffer, bool) {
 	var valueOut C.envoy_dynamic_module_type_envoy_buffer
 	found := C.envoy_dynamic_module_callback_tracer_get_trace_context_host(h.hostSpanPtr, &valueOut)
-	return envoyBufferToGoString(valueOut, found)
+	if !bool(found) {
+		return shared.UnsafeEnvoyBuffer{}, false
+	}
+	return envoyBufferToUnsafeEnvoyBuffer(valueOut), true
 }
 
-func (h *dymTracerSpanHandle) GetPath() (string, bool) {
+func (h *dymTracerSpanHandle) GetPath() (shared.UnsafeEnvoyBuffer, bool) {
 	var valueOut C.envoy_dynamic_module_type_envoy_buffer
 	found := C.envoy_dynamic_module_callback_tracer_get_trace_context_path(h.hostSpanPtr, &valueOut)
-	return envoyBufferToGoString(valueOut, found)
+	if !bool(found) {
+		return shared.UnsafeEnvoyBuffer{}, false
+	}
+	return envoyBufferToUnsafeEnvoyBuffer(valueOut), true
 }
 
-func (h *dymTracerSpanHandle) GetMethod() (string, bool) {
+func (h *dymTracerSpanHandle) GetMethod() (shared.UnsafeEnvoyBuffer, bool) {
 	var valueOut C.envoy_dynamic_module_type_envoy_buffer
 	found := C.envoy_dynamic_module_callback_tracer_get_trace_context_method(h.hostSpanPtr, &valueOut)
-	return envoyBufferToGoString(valueOut, found)
-}
-
-func envoyBufferToGoString(buf C.envoy_dynamic_module_type_envoy_buffer, found C.bool) (string, bool) {
 	if !bool(found) {
-		return "", false
+		return shared.UnsafeEnvoyBuffer{}, false
 	}
-	return C.GoStringN((*C.char)(unsafe.Pointer(buf.ptr)), C.int(buf.length)), true
+	return envoyBufferToUnsafeEnvoyBuffer(valueOut), true
 }
 
 //export envoy_dynamic_module_on_tracer_config_new

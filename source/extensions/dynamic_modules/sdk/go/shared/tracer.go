@@ -55,8 +55,9 @@ type TracerSpanHandle interface {
 
 	// GetContextValue looks up a trace context (propagation header) value by key. Operates on
 	// whichever context is currently active: the incoming request during StartSpan, the outgoing
-	// request during InjectContext.
-	GetContextValue(key string) (string, bool)
+	// request during InjectContext. The returned buffer aliases Envoy-owned memory valid only for
+	// the duration of this call.
+	GetContextValue(key string) (UnsafeEnvoyBuffer, bool)
 
 	// SetContextValue sets a trace context value, typically used from InjectContext to write
 	// propagation headers.
@@ -66,15 +67,16 @@ type TracerSpanHandle interface {
 	RemoveContextValue(key string)
 
 	// GetProtocol returns the protocol of the traceable stream, for example "HTTP/1.1" or
-	// "HTTP/2".
-	GetProtocol() (string, bool)
+	// "HTTP/2". The returned buffer aliases Envoy-owned memory valid only for the duration of
+	// this call.
+	GetProtocol() (UnsafeEnvoyBuffer, bool)
 
-	// GetHost returns the host of the traceable stream.
-	GetHost() (string, bool)
+	// GetHost returns the host of the traceable stream. Same aliasing as GetProtocol.
+	GetHost() (UnsafeEnvoyBuffer, bool)
 
-	// GetPath returns the path of the traceable stream.
-	GetPath() (string, bool)
+	// GetPath returns the path of the traceable stream. Same aliasing as GetProtocol.
+	GetPath() (UnsafeEnvoyBuffer, bool)
 
-	// GetMethod returns the method of the traceable stream.
-	GetMethod() (string, bool)
+	// GetMethod returns the method of the traceable stream. Same aliasing as GetProtocol.
+	GetMethod() (UnsafeEnvoyBuffer, bool)
 }
