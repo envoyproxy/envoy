@@ -55,9 +55,7 @@ public:
 
   absl::Status Evaluate(absl::Span<const CelValue> arguments, CelValue* result,
                         Protobuf::Arena* arena) const override {
-    if (arguments.size() != 2 || !arguments[0].IsMap() || !arguments[1].IsString()) {
-      return absl::InvalidArgumentError("value_list expects (map, string) arguments");
-    }
+    ASSERT(arguments.size() == 2 && arguments[0].IsMap() && arguments[1].IsString());
     const auto* headers = dynamic_cast<const HeadersWrapperBase*>(arguments[0].MapOrDie());
     if (headers == nullptr) {
       *result = google::api::expr::runtime::CreateNoMatchingOverloadError(arena, ValueList);
