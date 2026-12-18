@@ -24,6 +24,21 @@ namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
 namespace LocalRateLimitFilter {
+namespace {
+
+Filters::Common::LocalRateLimit::LocalRateLimiter::Result
+evaluateLimiterDescriptors(Filters::Common::LocalRateLimit::LocalRateLimiterImpl& limiter,
+                           bool is_peek,
+                           absl::Span<const RateLimit::Descriptor> request_descriptors,
+                           std::vector<RateLimit::DescriptorStatus>* statuses) {
+  if (is_peek) {
+    return limiter.peekDescriptors(request_descriptors, statuses);
+  }
+  ASSERT(statuses == nullptr);
+  return limiter.requestAllowed(request_descriptors);
+}
+
+} // namespace
 
 const std::string& PerConnectionRateLimiter::key() {
   CONSTRUCT_ON_FIRST_USE(std::string, "per_connection_local_rate_limiter");
@@ -208,11 +223,7 @@ FilterConfig::requestAllowed(absl::Span<const RateLimit::Descriptor> request_des
 Filters::Common::LocalRateLimit::LocalRateLimiter::Result
 FilterConfig::evaluateDescriptors(absl::Span<const RateLimit::Descriptor> request_descriptors,
                                   std::vector<RateLimit::DescriptorStatus>* statuses) const {
-  if (isPeekMode()) {
-    return rate_limiter_->peekDescriptors(request_descriptors, statuses);
-  }
-  ASSERT(statuses == nullptr);
-  return rate_limiter_->requestAllowed(request_descriptors);
+  return evaluateLimiterDescriptors(*rate_limiter_, isPeekMode(), request_descriptors, statuses);
 }
 
 LocalRateLimitStats FilterConfig::generateStats(const std::string& prefix, Stats::Scope& scope) {
@@ -266,7 +277,7 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
       // rejected by the PEEK + response_consumer phase.
       result = evaluatePeekConfigs(headers, descriptors, statuses);
     } else {
-      result = evaluateByConfigs(headers);
+      result = evaluateByConfigs(headers).value();
     }
   } else {
     if (used_config_->hasDescriptors()) {
@@ -342,7 +353,8 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
       !result.allowed && (forced_reject || result.token_bucket_context == nullptr ||
                           !result.token_bucket_context->shadowMode());
   if (has_override_option && response_consumer != nullptr && !peek_enforced_reject) {
-    if (auto consume_result = evaluateConsumeConfigs(headers); consume_result.has_value()) {
+    if (auto consume_result = evaluateByConfigs(headers, /*skip_peek=*/true);
+        consume_result.has_value()) {
       const bool consume_shadow = consume_result->token_bucket_context != nullptr &&
                                   consume_result->token_bucket_context->shadowMode();
       if (!consume_result->allowed && !consume_shadow) {
@@ -505,12 +517,8 @@ Filter::evaluateDescriptors(absl::Span<const RateLimit::Descriptor> request_desc
   if (!used_config_->rateLimitPerConnection()) {
     return used_config_->evaluateDescriptors(request_descriptors, statuses);
   }
-  auto& limiter = getPerConnectionRateLimiter();
-  if (used_config_->isPeekMode()) {
-    return limiter.peekDescriptors(request_descriptors, statuses);
-  }
-  ASSERT(statuses == nullptr);
-  return limiter.requestAllowed(request_descriptors);
+  return evaluateLimiterDescriptors(getPerConnectionRateLimiter(), used_config_->isPeekMode(),
+                                    request_descriptors, statuses);
 }
 
 Filters::Common::LocalRateLimit::LocalRateLimiterImpl& Filter::getPerConnectionRateLimiter() {
@@ -590,14 +598,17 @@ void Filter::populateLevelDescriptors(const FilterConfig& config,
   logPopulatedDescriptors(descriptors);
 }
 
-Filters::Common::LocalRateLimit::LocalRateLimiter::Result
-Filter::evaluateByConfigs(const Http::RequestHeaderMap& headers) {
+std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result>
+Filter::evaluateByConfigs(const Http::RequestHeaderMap& headers, bool skip_peek) {
   ASSERT(used_config_.has_value());
   ASSERT(!used_configs_.empty());
 
   std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result> result;
   std::vector<RateLimit::Descriptor> level_descriptors;
   for (const FilterConfig& config : appliedConfigs()) {
+    if (skip_peek && config.isPeekMode()) {
+      continue;
+    }
     populateLevelDescriptors(config, headers, level_descriptors);
 
     // The per connection rate limiting is ignored and the shared token buckets are always used.
@@ -614,7 +625,7 @@ Filter::evaluateByConfigs(const Http::RequestHeaderMap& headers) {
       result = std::move(level_result);
     }
   }
-  return result.value();
+  return result;
 }
 
 Filters::Common::LocalRateLimit::LocalRateLimiter::Result
@@ -656,31 +667,6 @@ Filter::evaluatePeekConfigs(const Http::RequestHeaderMap& headers,
     }
   }
   return result.value_or(Filters::Common::LocalRateLimit::LocalRateLimiter::Result{true, nullptr});
-}
-
-std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result>
-Filter::evaluateConsumeConfigs(const Http::RequestHeaderMap& headers) {
-  std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result> result;
-  std::vector<RateLimit::Descriptor> level_descriptors;
-  for (const FilterConfig& config : appliedConfigs()) {
-    if (config.isPeekMode()) {
-      continue;
-    }
-    populateLevelDescriptors(config, headers, level_descriptors);
-
-    auto level_result = config.evaluateDescriptors(level_descriptors, /*statuses=*/nullptr);
-
-    const bool shadow = level_result.token_bucket_context != nullptr &&
-                        level_result.token_bucket_context->shadowMode();
-    if (!level_result.allowed && !shadow) {
-      return level_result;
-    }
-
-    if (!result.has_value() || (result->allowed && !level_result.allowed)) {
-      result = std::move(level_result);
-    }
-  }
-  return result;
 }
 
 void Filter::populateDescriptors(std::vector<RateLimit::Descriptor>& descriptors,

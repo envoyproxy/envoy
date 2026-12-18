@@ -238,19 +238,17 @@ private:
   absl::Span<const std::reference_wrapper<const FilterConfig>> appliedConfigs() const;
   // Consumes the apply_on_stream_done descriptors of the applied configs at completion.
   void consumeStreamDoneByConfigs();
-  // Applies the embedded rate limits of the used configs based on the override option.
-  Filters::Common::LocalRateLimit::LocalRateLimiter::Result
-  evaluateByConfigs(const Http::RequestHeaderMap& headers);
+  // Applies the embedded rate limits of the used configs based on the override option with normal
+  // short-circuiting. When skip_peek is true, PEEK-mode configs are skipped and nullopt is returned
+  // if no applied config uses CONSUME mode.
+  std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result>
+  evaluateByConfigs(const Http::RequestHeaderMap& headers, bool skip_peek = false);
   // Evaluates only PEEK-mode applied configs without short-circuiting, aggregating their
   // descriptors and per-descriptor statuses for a response_consumer.
   Filters::Common::LocalRateLimit::LocalRateLimiter::Result
   evaluatePeekConfigs(const Http::RequestHeaderMap& headers,
                       std::vector<RateLimit::Descriptor>& all_descriptors,
                       std::vector<RateLimit::DescriptorStatus>& all_statuses);
-  // Evaluates only CONSUME-mode applied configs with normal short-circuiting. Returns nullopt if
-  // no applied config uses CONSUME mode.
-  std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result>
-  evaluateConsumeConfigs(const Http::RequestHeaderMap& headers);
   void logPopulatedDescriptors(absl::Span<const RateLimit::Descriptor> descriptors) const;
   void populateLevelDescriptors(const FilterConfig& config, const Http::RequestHeaderMap& headers,
                                 std::vector<RateLimit::Descriptor>& descriptors) const;
