@@ -834,13 +834,14 @@ bool envoy_dynamic_module_callback_is_validation_mode();
 
 /**
  * envoy_dynamic_module_callback_get_local_info_node_name may be called by the dynamic module to
- * get the id of the server's node: the bootstrap's node id, or the --service-node option.
+ * get the id of the server's node. The --service-node option overrides the bootstrap's node id.
  * NOTE: This function must be called on the main thread.
  *
  * @param node_name_out is the output buffer where the node id owned by Envoy will be stored. It
- * lives as long as the server.
- * @return true if the node id was read, false if called off the main thread or before the server
- * context was initialized. On failure, node_name_out is set to an empty buffer.
+ * is valid until the end of the current event hook. Copy it if it is needed beyond that hook.
+ * @return true if the node id was read, false if called off the main thread, before the server
+ * context was initialized, or after it was cleared during shutdown. On failure, node_name_out
+ * is set to an empty buffer. These invalid calls trigger an ENVOY_BUG (aborting in debug builds).
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_get_local_info_node_name(
@@ -848,14 +849,17 @@ bool envoy_dynamic_module_callback_get_local_info_node_name(
 
 /**
  * envoy_dynamic_module_callback_get_local_info_node_cluster_name may be called by the dynamic
- * module to get the cluster of the server's node: the bootstrap's node cluster, or the
- * --service-cluster option.
+ * module to get the cluster of the server's node. The --service-cluster option overrides the
+ * bootstrap's node cluster.
  * NOTE: This function must be called on the main thread.
  *
  * @param cluster_name_out is the output buffer where the node's cluster name owned by Envoy will
- * be stored. It lives as long as the server.
- * @return true if the cluster name was read, false if called off the main thread or before the
- * server context was initialized. On failure, cluster_name_out is set to an empty buffer.
+ * be stored. It is valid until the end of the current event hook. Copy it if it is needed beyond
+ * that hook.
+ * @return true if the cluster name was read, false if called off the main thread, before the
+ * server context was initialized, or after it was cleared during shutdown. On failure,
+ * cluster_name_out is set to an empty buffer. These invalid calls trigger an ENVOY_BUG
+ * (aborting in debug builds).
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(

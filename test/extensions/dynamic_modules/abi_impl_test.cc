@@ -84,7 +84,7 @@ TEST(CommonAbiImplTest, GetLocalInfoNodeNameOffMainThreadFailsClosed) {
   EXPECT_ENVOY_BUG(
       {
         std::thread t([] {
-          envoy_dynamic_module_type_envoy_buffer buf;
+          envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
           EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_name(&buf));
           EXPECT_EQ(nullptr, buf.ptr);
           EXPECT_EQ(0, buf.length);
@@ -95,9 +95,9 @@ TEST(CommonAbiImplTest, GetLocalInfoNodeNameOffMainThreadFailsClosed) {
 }
 
 TEST(CommonAbiImplTest, GetLocalInfoNodeNameBeforeServerContextFailsClosed) {
+  envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
   EXPECT_ENVOY_BUG(
       {
-        envoy_dynamic_module_type_envoy_buffer buf;
         EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_name(&buf));
         EXPECT_EQ(nullptr, buf.ptr);
         EXPECT_EQ(0, buf.length);
@@ -121,7 +121,7 @@ TEST(CommonAbiImplTest, GetLocalInfoNodeClusterNameOffMainThreadFailsClosed) {
   EXPECT_ENVOY_BUG(
       {
         std::thread t([] {
-          envoy_dynamic_module_type_envoy_buffer buf;
+          envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
           EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_cluster_name(&buf));
           EXPECT_EQ(nullptr, buf.ptr);
           EXPECT_EQ(0, buf.length);
@@ -133,9 +133,9 @@ TEST(CommonAbiImplTest, GetLocalInfoNodeClusterNameOffMainThreadFailsClosed) {
 }
 
 TEST(CommonAbiImplTest, GetLocalInfoNodeClusterNameBeforeServerContextFailsClosed) {
+  envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
   EXPECT_ENVOY_BUG(
       {
-        envoy_dynamic_module_type_envoy_buffer buf;
         EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_cluster_name(&buf));
         EXPECT_EQ(nullptr, buf.ptr);
         EXPECT_EQ(0, buf.length);

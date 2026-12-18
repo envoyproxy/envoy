@@ -212,9 +212,15 @@ pub unsafe fn is_validation_mode() -> bool {
   unsafe { abi::envoy_dynamic_module_callback_is_validation_mode() }
 }
 
-/// Get the id of the server's node: the bootstrap's node id, or the `--service-node` option.
+/// Get the id of the server's node. The `--service-node` option overrides the bootstrap's node id.
 ///
-/// Returns None if the server context is not initialized.
+/// Returns `None` if called off the main thread, before the server context is initialized, or
+/// after it is cleared during shutdown. These invalid calls trigger an `ENVOY_BUG`, which aborts
+/// in debug builds before returning `None`.
+///
+/// The result is an owned copy; invalid UTF-8 is converted lossily. A module that needs this value
+/// on the data path should read it while its configuration is created (for example in
+/// `on_http_filter_config_new`, which runs on the main thread) and cache it in its configuration.
 ///
 /// # Safety
 ///
@@ -227,17 +233,19 @@ pub unsafe fn get_local_info_node_name() -> Option<String> {
   if !unsafe { abi::envoy_dynamic_module_callback_get_local_info_node_name(&mut buf) } {
     return None;
   }
-  if buf.ptr.is_null() || buf.length == 0 {
-    return Some(String::new());
-  }
-  let bytes = unsafe { std::slice::from_raw_parts(buf.ptr as *const u8, buf.length) };
-  Some(String::from_utf8_lossy(bytes).into_owned())
+  Some(unsafe { ffi_helpers::str_lossy_from_raw(buf.ptr as *const u8, buf.length) }.into_owned())
 }
 
-/// Get the cluster of the server's node: the bootstrap's node cluster, or the `--service-cluster`
-/// option.
+/// Get the cluster of the server's node. The `--service-cluster` option overrides the bootstrap's
+/// node cluster.
 ///
-/// Returns None if the server context is not initialized.
+/// Returns `None` if called off the main thread, before the server context is initialized, or
+/// after it is cleared during shutdown. These invalid calls trigger an `ENVOY_BUG`, which aborts
+/// in debug builds before returning `None`.
+///
+/// The result is an owned copy; invalid UTF-8 is converted lossily. A module that needs this value
+/// on the data path should read it while its configuration is created (for example in
+/// `on_http_filter_config_new`, which runs on the main thread) and cache it in its configuration.
 ///
 /// # Safety
 ///
@@ -250,11 +258,7 @@ pub unsafe fn get_local_info_node_cluster_name() -> Option<String> {
   if !unsafe { abi::envoy_dynamic_module_callback_get_local_info_node_cluster_name(&mut buf) } {
     return None;
   }
-  if buf.ptr.is_null() || buf.length == 0 {
-    return Some(String::new());
-  }
-  let bytes = unsafe { std::slice::from_raw_parts(buf.ptr as *const u8, buf.length) };
-  Some(String::from_utf8_lossy(bytes).into_owned())
+  Some(unsafe { ffi_helpers::str_lossy_from_raw(buf.ptr as *const u8, buf.length) }.into_owned())
 }
 
 /// Read a runtime value as a boolean.
