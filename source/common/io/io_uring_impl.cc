@@ -2,6 +2,7 @@
 
 #include <sys/eventfd.h>
 
+#include <algorithm>
 #include <chrono>
 
 namespace Envoy {
@@ -115,12 +116,14 @@ bool isIoUringSupported() {
 }
 
 IoUringImpl::IoUringImpl(uint32_t io_uring_size, bool use_submission_queue_polling,
-                         bool enable_multishot_receive, uint32_t multishot_buffer_size) {
+                         bool enable_multishot_receive, uint32_t multishot_buffer_size,
+                         uint32_t provided_buffer_count, bool enable_receive_batching)
+    : enable_receive_batching_(enable_receive_batching) {
   struct io_uring_params p{};
 
-  // Size the completion queue at twice the submission queue to reduce the chance of overflow.
+  // Keep the usual CQ headroom, measured from the provided buffer pool when that is larger.
   p.flags |= IORING_SETUP_CQSIZE;
-  p.cq_entries = io_uring_size * 2;
+  p.cq_entries = std::max(io_uring_size, provided_buffer_count) * 2;
 
   if (use_submission_queue_polling) {
     p.flags |= IORING_SETUP_SQPOLL;
@@ -141,12 +144,14 @@ IoUringImpl::IoUringImpl(uint32_t io_uring_size, bool use_submission_queue_polli
   // pass keeps those read re-arms within the submission queue. A larger burst is reaped across
   // later passes, which the worker re-arms while hasReadyCompletions stays true.
   cqes_.resize(io_uring_size, nullptr);
-
   // Set up the provided buffer ring for `multishot` reads when requested. A failure here means the
   // running kernel lacks provided buffer ring support, in which case `multishot` reads stay
   // disabled and the readv-based read path is used instead.
   if (enable_multishot_receive && multishot_buffer_size > 0) {
-    const uint32_t buffer_count = providedBufferCount(io_uring_size);
+    const uint32_t buffer_count =
+        provided_buffer_count == 0 ? providedBufferCount(io_uring_size) : provided_buffer_count;
+    RELEASE_ASSERT(buffer_count <= 4096 && (buffer_count & (buffer_count - 1)) == 0,
+                   "provided buffer count must be a power of two no larger than 4096");
     auto pool = std::make_shared<IoUringBufferPoolImpl>(ring_, ProvidedBufferGroupId, buffer_count,
                                                         multishot_buffer_size);
     if (pool->valid()) {
@@ -215,19 +220,7 @@ void IoUringImpl::forEveryCompletion(const CompletionCb& completion_cb) {
 
   checkCqOverflow();
   unsigned count = io_uring_peek_batch_cqe(&ring_, cqes_.data(), cqes_.size());
-  for (unsigned i = 0; i < count; ++i) {
-    struct io_uring_cqe* cqe = cqes_[i];
-    auto* req = reinterpret_cast<Request*>(cqe->user_data);
-    if (req != nullptr) {
-      // Surface the `multishot` completion metadata so the read path can recycle the provided
-      // buffer and keep the request alive while the operation stays armed.
-      req->setMoreCompletions((cqe->flags & IORING_CQE_F_MORE) != 0);
-      req->setBufferId((cqe->flags & IORING_CQE_F_BUFFER)
-                           ? static_cast<int32_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT)
-                           : -1);
-    }
-    completion_cb(req, cqe->res, false);
-  }
+  processCompletionBatch(count, completion_cb);
   io_uring_cq_advance(&ring_, count);
 
   ENVOY_LOG(trace, "the num of injected completion is {}", injected_completions_.size());
@@ -241,7 +234,33 @@ void IoUringImpl::forEveryCompletion(const CompletionCb& completion_cb) {
   }
 }
 
-bool IoUringImpl::hasReadyCompletions() const { return io_uring_cq_ready(&ring_) > 0; }
+void IoUringImpl::processCompletionBatch(unsigned count, const CompletionCb& completion_cb) {
+  for (unsigned i = 0; i < count; ++i) {
+    struct io_uring_cqe* cqe = cqes_[i];
+    auto* req = reinterpret_cast<Request*>(cqe->user_data);
+    if (req != nullptr) {
+      // Surface the `multishot` completion metadata so the read path can recycle the provided
+      // buffer and keep the request alive while the operation stays armed.
+      req->setMoreCompletions((cqe->flags & IORING_CQE_F_MORE) != 0);
+      // Only delay delivery if the next completion has data for this same persistent receive.
+      // An intervening callback may change the state of this connection or its peer.
+      const bool can_batch = enable_receive_batching_ &&
+                             req->type() == Request::RequestType::Read && cqe->res > 0 &&
+                             req->moreCompletions() && i + 1 < count;
+      req->setMoreReadsInBatch(can_batch && cqes_[i + 1]->user_data == cqe->user_data &&
+                               cqes_[i + 1]->res > 0);
+      req->setBufferId((cqe->flags & IORING_CQE_F_BUFFER)
+                           ? static_cast<int32_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT)
+                           : -1);
+    }
+    completion_cb(req, cqe->res, false);
+  }
+}
+
+bool IoUringImpl::hasReadyCompletions() const {
+  // The eventfd edge may already have been drained while completions remain in the kernel.
+  return io_uring_cq_ready(&ring_) > 0 || io_uring_cq_has_overflow(&ring_);
+}
 
 IoUringResult IoUringImpl::prepareAccept(os_fd_t fd, struct sockaddr* remote_addr,
                                          socklen_t* remote_addr_len, Request* user_data) {

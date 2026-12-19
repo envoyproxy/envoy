@@ -1574,6 +1574,106 @@ TEST(IoUringWorkerImplTest, ServerSocketMultishotCloseKeepFdOpenCopiesData) {
   delete cancel_req;
 }
 
+class IoUringReceiveBatchingTest : public testing::Test {
+public:
+  void SetUp() override {
+    buffer_pool_ = std::make_shared<FakeIoUringBufferPool>(64, 16);
+    auto io_uring = std::make_unique<testing::StrictMock<MockIoUring>>();
+    mock_ = io_uring.get();
+    EXPECT_CALL(*mock_, isMultishotEnabled()).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mock_, bufferPool()).WillRepeatedly(Return(buffer_pool_));
+    EXPECT_CALL(*mock_, registerEventfd());
+    EXPECT_CALL(*mock_, submit()).WillRepeatedly(Return(IoUringResult::Ok));
+    EXPECT_CALL(dispatcher_, createFileEvent_(_, _, Event::PlatformDefaultTriggerType,
+                                              Event::FileReadyType::Read))
+        .WillOnce(ReturnNew<NiceMock<Event::MockFileEvent>>());
+    EXPECT_CALL(dispatcher_, clearDeferredDeleteList());
+    EXPECT_CALL(*mock_, prepareReadMultishot(0, _))
+        .WillOnce(Invoke([this](os_fd_t, Request* request) {
+          read_.reset(request);
+          return IoUringResult::Ok;
+        }));
+    worker_ = std::make_unique<IoUringWorkerTestImpl>(std::move(io_uring), dispatcher_);
+    socket_ = std::make_unique<IoUringServerSocket>(
+        0, *worker_,
+        [this](uint32_t events) {
+          EXPECT_EQ(Event::FileReadyType::Read, events);
+          const ReadParam& param = socket_->getReadParam().ref();
+          results_.push_back(param.result_);
+          received_.append(param.buf_.toString());
+          param.buf_.drain(param.buf_.length());
+          if (pause_in_read_callback_) {
+            socket_->disableRead();
+          }
+          return absl::OkStatus();
+        },
+        0, 131072, 16384, false);
+    socket_->enableRead();
+    ASSERT_NE(nullptr, read_);
+  }
+
+  void TearDown() override {
+    socket_.reset();
+    read_.reset();
+    injected_.reset();
+    worker_.reset();
+  }
+
+  void positive(uint32_t slot, absl::string_view data, bool more_reads_in_batch) {
+    buffer_pool_->fill(slot, data);
+    read_->setBufferId(slot);
+    read_->setMoreCompletions(true);
+    read_->setMoreReadsInBatch(more_reads_in_batch);
+    socket_->onRead(read_.get(), data.size(), false);
+  }
+
+  testing::StrictMock<Event::MockDispatcher> dispatcher_;
+  std::shared_ptr<FakeIoUringBufferPool> buffer_pool_;
+  MockIoUring* mock_{nullptr};
+  std::unique_ptr<IoUringWorkerTestImpl> worker_;
+  std::unique_ptr<IoUringServerSocket> socket_;
+  std::unique_ptr<Request> read_;
+  std::unique_ptr<Request> injected_;
+  std::vector<int32_t> results_;
+  std::string received_;
+  bool pause_in_read_callback_{false};
+};
+
+TEST_F(IoUringReceiveBatchingTest, BatchedReceivesNotifyOnceAndReleaseEveryBuffer) {
+  positive(0, "hello", true);
+  EXPECT_TRUE(results_.empty());
+  EXPECT_TRUE(buffer_pool_->released_buffers_.empty());
+
+  positive(1, "world", false);
+  EXPECT_EQ("helloworld", received_);
+  EXPECT_EQ(std::vector<int32_t>({10}), results_);
+  EXPECT_EQ(std::vector<uint32_t>({0, 1}), buffer_pool_->released_buffers_);
+}
+
+TEST_F(IoUringReceiveBatchingTest, PauseAfterBatchedCallbackRetainsLaterData) {
+  positive(0, "first", true);
+  pause_in_read_callback_ = true;
+  positive(1, "second", false);
+  EXPECT_EQ("firstsecond", received_);
+  EXPECT_EQ(ReadDisabled, socket_->getStatus());
+
+  // Existing persistent reads remain armed while disabled; their data waits for resume.
+  positive(2, "late", false);
+  EXPECT_EQ("late", socket_->getReadBuffer().toString());
+  EXPECT_EQ(std::vector<int32_t>({11}), results_);
+  EXPECT_EQ(std::vector<uint32_t>({0, 1}), buffer_pool_->released_buffers_);
+
+  pause_in_read_callback_ = false;
+  EXPECT_CALL(*mock_, injectCompletion(0, _, -EAGAIN))
+      .WillOnce(Invoke([this](os_fd_t, Request* request, int32_t) { injected_.reset(request); }));
+  socket_->enableRead();
+  ASSERT_NE(nullptr, injected_);
+  socket_->onRead(injected_.get(), -EAGAIN, true);
+  EXPECT_EQ("firstsecondlate", received_);
+  EXPECT_EQ(std::vector<int32_t>({11, 4}), results_);
+  EXPECT_EQ(std::vector<uint32_t>({0, 1, 2}), buffer_pool_->released_buffers_);
+}
+
 } // namespace
 } // namespace Io
 } // namespace Envoy
