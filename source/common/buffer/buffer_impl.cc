@@ -1,5 +1,6 @@
 #include "source/common/buffer/buffer_impl.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -118,9 +119,9 @@ void OwnedImpl::prepend(Instance& data) {
 
 void OwnedImpl::copyOut(size_t start, uint64_t size, void* data) const {
   uint64_t bytes_to_skip = start;
-  uint8_t* dest = static_cast<uint8_t*>(data);
+  auto dest = absl::MakeSpan(static_cast<uint8_t*>(data), size);
   for (const auto& slice : slices_) {
-    if (size == 0) {
+    if (dest.empty()) {
       break;
     }
     uint64_t data_size = slice.dataSize();
@@ -130,29 +131,31 @@ void OwnedImpl::copyOut(size_t start, uint64_t size, void* data) const {
       bytes_to_skip -= data_size;
       continue;
     }
-    uint64_t copy_size = std::min(size, data_size - bytes_to_skip);
-    memcpy(dest, slice.data() + bytes_to_skip, copy_size); // NOLINT(safe-memcpy)
-    size -= copy_size;
-    dest += copy_size;
+    const auto src = absl::MakeConstSpan(slice.data(), data_size).subspan(bytes_to_skip);
+    const size_t copy_size = std::min(dest.size(), src.size());
+    const auto chunk = src.first(copy_size);
+    std::copy(chunk.begin(), chunk.end(), dest.first(copy_size).begin());
+    dest.remove_prefix(copy_size);
     // Now that we've started copying, there are no bytes left to skip over. If there
     // is any more data to be copied, the next iteration can start copying from the very
     // beginning of the next slice.
     bytes_to_skip = 0;
   }
-  ASSERT(size == 0);
+  ASSERT(dest.empty());
 }
 
 uint64_t OwnedImpl::copyOutToSlices(uint64_t size, Buffer::RawSlice* dest_slices,
                                     uint64_t num_slice) const {
+  const auto destinations = absl::MakeSpan(dest_slices, num_slice);
   uint64_t total_length_to_read = std::min(size, this->length());
   uint64_t num_bytes_read = 0;
   uint64_t num_dest_slices_read = 0;
   uint64_t num_src_slices_read = 0;
   uint64_t dest_slice_offset = 0;
   uint64_t src_slice_offset = 0;
-  while (num_dest_slices_read < num_slice && num_bytes_read < total_length_to_read) {
+  while (num_dest_slices_read < destinations.size() && num_bytes_read < total_length_to_read) {
     const Slice& src_slice = slices_[num_src_slices_read];
-    const Buffer::RawSlice& dest_slice = dest_slices[num_dest_slices_read];
+    const Buffer::RawSlice& dest_slice = destinations[num_dest_slices_read];
     uint64_t left_to_read = total_length_to_read - num_bytes_read;
     uint64_t left_data_size_in_dst_slice = dest_slice.len_ - dest_slice_offset;
     uint64_t left_data_size_in_src_slice = src_slice.dataSize() - src_slice_offset;
@@ -160,8 +163,13 @@ uint64_t OwnedImpl::copyOutToSlices(uint64_t size, Buffer::RawSlice* dest_slices
     // the dest slice available size.
     uint64_t length_to_copy =
         std::min(left_data_size_in_src_slice, std::min(left_data_size_in_dst_slice, left_to_read));
-    memcpy(static_cast<uint8_t*>(dest_slice.mem_) + dest_slice_offset, // NOLINT(safe-memcpy)
-           src_slice.data() + src_slice_offset, length_to_copy);
+    if (length_to_copy != 0) {
+      const auto src = absl::MakeConstSpan(src_slice.data(), src_slice.dataSize())
+                           .subspan(src_slice_offset, length_to_copy);
+      const auto dest = absl::MakeSpan(static_cast<uint8_t*>(dest_slice.mem_), dest_slice.len_)
+                            .subspan(dest_slice_offset, length_to_copy);
+      std::copy(src.begin(), src.end(), dest.begin());
+    }
     src_slice_offset = src_slice_offset + length_to_copy;
     dest_slice_offset = dest_slice_offset + length_to_copy;
     if (src_slice_offset == src_slice.dataSize()) {
