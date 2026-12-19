@@ -87,6 +87,7 @@ private:
   Event::FileEventPtr socket_event_;
   Event::TimerPtr udp_forwarding_retry_timer_;
   OptRef<Event::Dispatcher> dispatcher_;
+  std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_;
   std::unique_ptr<Internal> internal_;
   // Forwarded UDP datagrams handed to the child's socket, flush attempts that found it full, and
   // datagrams dropped (queue full, or the child gone). See sendHotRestartMessage().

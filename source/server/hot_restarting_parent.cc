@@ -61,7 +61,10 @@ HotRestartingParent::HotRestartingParent(int base_id, int restart_epoch,
 
 void HotRestartingParent::sendHotRestartMessage(envoy::HotRestartMessage&& msg) {
   ASSERT(dispatcher_.has_value());
-  dispatcher_->post([this, msg = std::move(msg)]() {
+  // Cover the worker-to-main post until the packet enters the RPC send queue.
+  dispatcher_->post([this, msg = std::move(msg),
+                     pending = std::make_unique<Network::HotRestartDrainTracker::Scope>(
+                         hot_restart_drain_tracker_)]() {
     if (!udp_forwarding_rpc_stream_.queueHotRestartMessage(child_address_udp_forwarding_, msg)) {
       udp_forwarding_dropped_->inc();
       ENVOY_LOG_PERIODIC(warn, std::chrono::seconds(5),
@@ -134,6 +137,8 @@ void HotRestartingParent::initialize(Event::Dispatcher& dispatcher, Server::Inst
   udp_forwarding_dropped_ = &Stats::Utility::counterFromElements(
       scope, {Stats::DynamicName("server.hot_restart_udp_forwarding_dropped")});
   dispatcher_ = dispatcher;
+  hot_restart_drain_tracker_ =
+      Network::HotRestartDrainTracker::get(server.serverFactoryContext().singletonManager());
   internal_ = std::make_unique<Internal>(&server, *this);
 }
 

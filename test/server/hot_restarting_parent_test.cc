@@ -893,12 +893,27 @@ TEST_F(HotRestartingParentUdpForwardingTest, ForwardsWithoutBlockingWhenChildSoc
 }
 
 TEST_F(HotRestartingParentUdpForwardingTest, QueuesWhenChildSocketIsFullAndRetriesOnTimer) {
+  const auto tracker =
+      Network::HotRestartDrainTracker::get(server_.serverFactoryContext().singletonManager());
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher_, post(_))
+      .WillOnce([&](Event::PostCb callback) { posted = std::move(callback); })
+      .WillRepeatedly([](Event::PostCb callback) { callback(); });
+  {
+    Network::HotRestartDrainTracker::Scope worker(tracker);
+    parent_->sendHotRestartMessage(forwardedPacket(100));
+  }
+  EXPECT_EQ(helper_->queuedDatagrams(), 0);
+  EXPECT_TRUE(tracker->hasPendingWork());
+
   // The child's socket is full: the datagram is kept and retried shortly, without waiting.
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr*, int) {
     return Api::SysCallSizeResult{-1, EAGAIN};
   });
   EXPECT_CALL(*retry_timer_, enableTimer(HotRestartingParent::UDP_FORWARDING_RETRY_INTERVAL, _));
-  parent_->sendHotRestartMessage(forwardedPacket(100));
+  posted();
+  posted = nullptr;
+  EXPECT_FALSE(tracker->hasPendingWork());
   EXPECT_EQ(helper_->queuedDatagrams(), 1);
   EXPECT_TRUE(socketIsNonBlocking());
 
