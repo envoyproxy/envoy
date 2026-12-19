@@ -133,6 +133,29 @@ TEST_F(LuaBufferWrapperTest, GetBytesInvalidParams) {
                                               "(index + length) must be <= buffer size"));
 }
 
+// Non-number args for the buffer wrapper getBytes() call.
+TEST_F(LuaBufferWrapperTest, GetBytesNonNumberArgs) {
+  const std::string SCRIPT{R"EOF(
+    function callMe(object)
+      local ok1, err1 = pcall(object.getBytes, object, "bad", 1)
+      testPrint(tostring(ok1) .. ":" .. err1)
+      local ok2, err2 = pcall(object.getBytes, object, 0, "bad")
+      testPrint(tostring(ok2) .. ":" .. err2)
+    end
+  )EOF"};
+
+  testing::InSequence s;
+  setup(SCRIPT);
+  Buffer::OwnedImpl data("hello world");
+  Http::TestRequestHeaderMapImpl headers;
+  BufferWrapper::create(coroutine_->luaState(), headers, data);
+  EXPECT_CALL(printer_, testPrint("false:bad argument #1 to 'getBytes' (number expected, got "
+                                  "string)"));
+  EXPECT_CALL(printer_, testPrint("false:bad argument #2 to 'getBytes' (number expected, got "
+                                  "string)"));
+  EXPECT_OK(start("callMe"));
+}
+
 // Basic methods test for the metadata wrapper.
 TEST_F(LuaMetadataMapWrapperTest, Methods) {
   const std::string SCRIPT{R"EOF(
