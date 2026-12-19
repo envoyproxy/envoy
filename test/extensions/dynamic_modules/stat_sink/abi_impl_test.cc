@@ -49,7 +49,7 @@ public:
   NiceMock<Stats::MockMetricSnapshot> snapshot_;
   Stats::TagVector fixed_tags_;
   NiceMock<Event::MockDispatcher> dispatcher_;
-  DynamicModuleStatsSinkFlushContext context_{snapshot_, fixed_tags_, dispatcher_};
+  DynamicModuleStatsSinkFlushContext context_{snapshot_, fixed_tags_};
 
   NiceMock<Stats::MockCounter> c0_, c1_, c2_;
   NiceMock<Stats::MockGauge> g0_, g1_;
