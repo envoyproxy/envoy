@@ -44,6 +44,7 @@ envoy_cc_extension(
         ":rate_limit_quota",
         "//envoy/grpc:async_client_manager_interface",
         "//envoy/registry",
+        "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/http/common:factory_base_lib",
         "@envoy_api//envoy/extensions/filters/http/rate_limit_quota/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/v3:pkg_cc_proto",
