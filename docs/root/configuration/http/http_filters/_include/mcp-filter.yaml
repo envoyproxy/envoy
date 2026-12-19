@@ -136,6 +136,16 @@ static_resources:
                                                     exact: notifications/initialized
                                                 - string_match:
                                                     exact: tools/list
+                                      # Deny bodies cut off by max_request_body_size: keys after the
+                                      # limit are not parsed, but the upstream server still reads them.
+                                      - not_rule:
+                                          sourced_metadata:
+                                            metadata_matcher:
+                                              filter: envoy.filters.http.mcp
+                                              path:
+                                              - key: is_exceeding_limit
+                                              value:
+                                                bool_match: true
                                   principals:
                                   - any: true
                                 allow-admins-to-call-tools:
@@ -176,6 +186,16 @@ static_resources:
                                             value:
                                               string_match:
                                                 exact: get_weather
+                                      # Deny bodies cut off by max_request_body_size: keys after the
+                                      # limit are not parsed, but the upstream server still reads them.
+                                      - not_rule:
+                                          sourced_metadata:
+                                            metadata_matcher:
+                                              filter: envoy.filters.http.mcp
+                                              path:
+                                              - key: is_exceeding_limit
+                                              value:
+                                                bool_match: true
                                   principals:
                                   - any: true
               - match:
@@ -212,6 +232,16 @@ static_resources:
                                                     exact: notifications/initialized
                                                 - string_match:
                                                     exact: tools/list
+                                      # Deny bodies cut off by max_request_body_size: keys after the
+                                      # limit are not parsed, but the upstream server still reads them.
+                                      - not_rule:
+                                          sourced_metadata:
+                                            metadata_matcher:
+                                              filter: envoy.filters.http.mcp
+                                              path:
+                                              - key: is_exceeding_limit
+                                              value:
+                                                bool_match: true
                                   principals:
                                   - any: true
                                 allow-admins-to-call-tools:
@@ -252,5 +282,15 @@ static_resources:
                                             value:
                                               string_match:
                                                 exact: get_weather
+                                      # Deny bodies cut off by max_request_body_size: keys after the
+                                      # limit are not parsed, but the upstream server still reads them.
+                                      - not_rule:
+                                          sourced_metadata:
+                                            metadata_matcher:
+                                              filter: envoy.filters.http.mcp
+                                              path:
+                                              - key: is_exceeding_limit
+                                              value:
+                                                bool_match: true
                                   principals:
                                   - any: true
