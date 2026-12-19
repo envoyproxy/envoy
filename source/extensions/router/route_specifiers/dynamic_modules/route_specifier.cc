@@ -359,7 +359,8 @@ DeclaredVirtualCluster::DeclaredVirtualCluster(
     : name_(name == CatchAllVirtualClusterName ? std::nullopt : std::optional<std::string>(name)),
       stat_name_(name, scope.symbolTable()),
       stats_(createVirtualClusterStats(scope, stat_names, virtual_host_stat_name,
-                                       stat_name_.statName())) {}
+                                       stat_name_.statName())),
+      code_stats_cache_(scope.getShared()) {}
 
 DeclaredVirtualClusterSet::DeclaredVirtualClusterSet(
     std::shared_ptr<DeclaredVirtualClusterRegistry> registry,

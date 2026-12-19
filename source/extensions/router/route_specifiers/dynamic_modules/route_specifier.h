@@ -28,6 +28,7 @@
 #include "source/common/common/logger.h"
 #include "source/common/common/statusor.h"
 #include "source/common/config/metadata.h"
+#include "source/common/http/codes.h"
 #include "source/common/router/delegating_route_impl.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -223,11 +224,13 @@ public:
   const std::optional<std::string>& name() const override { return name_; }
   Stats::StatName statName() const override { return stat_name_.statName(); }
   Envoy::Router::VirtualClusterStats& stats() const override { return stats_; }
+  Http::CodeStatsCache& codeStatsCache() const override { return code_stats_cache_; }
 
 private:
   const std::optional<std::string> name_;
   const Stats::StatNameManagedStorage stat_name_;
   mutable Envoy::Router::VirtualClusterStats stats_;
+  mutable Http::CodeStatsCache code_stats_cache_;
 };
 
 class DeclaredVirtualClusterRegistry;
