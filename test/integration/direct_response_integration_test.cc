@@ -105,6 +105,48 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, DirectResponseIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
+TEST_P(DirectResponseIntegrationTest, BodylessStatusDoesNotDesynchronizeConnection) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* virtual_host = hcm.mutable_route_config()->mutable_virtual_hosts(0);
+        virtual_host->clear_routes();
+        for (const uint32_t status : {204, 304, 200}) {
+          auto* route = virtual_host->add_routes();
+          route->mutable_match()->set_path(absl::StrCat("/", status));
+          route->mutable_direct_response()->set_status(status);
+          route->mutable_direct_response()->mutable_body()->set_inline_string(
+              status == 200 ? "ok" : "abc");
+        }
+      });
+  initialize();
+
+  auto tcp_client = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(tcp_client->write("GET /204 HTTP/1.1\r\nHost: host\r\n\r\n"
+                                "GET /304 HTTP/1.1\r\nHost: host\r\n\r\n"
+                                "GET /200 HTTP/1.1\r\nHost: host\r\nConnection: close\r\n\r\n"));
+  tcp_client->waitForDisconnect();
+
+  const std::string& response = tcp_client->data();
+  size_t offset = 0;
+  for (const absl::string_view status_line :
+       {"HTTP/1.1 204 No Content\r\n", "HTTP/1.1 304 Not Modified\r\n"}) {
+    EXPECT_EQ(response.substr(offset, status_line.size()), status_line);
+    const size_t headers_end = response.find("\r\n\r\n", offset);
+    ASSERT_NE(headers_end, std::string::npos);
+    const std::string headers = response.substr(offset, headers_end - offset);
+    EXPECT_EQ(headers.find("content-length:"), std::string::npos);
+    EXPECT_EQ(headers.find("content-type:"), std::string::npos);
+    EXPECT_EQ(headers.find("transfer-encoding:"), std::string::npos);
+    offset = headers_end + 4;
+  }
+  const std::string status_line = "HTTP/1.1 200 OK\r\n";
+  EXPECT_EQ(response.substr(offset, status_line.size()), status_line);
+  const size_t headers_end = response.find("\r\n\r\n", offset);
+  ASSERT_NE(headers_end, std::string::npos);
+  EXPECT_EQ(response.substr(headers_end + 4), "ok");
+}
+
 TEST_P(DirectResponseIntegrationTest, DefaultDirectResponseBodySize) {
   // The default of direct response body size is 4KB.
   constexpr uint32_t size_bytes = 4 * 1024;
