@@ -67,6 +67,7 @@ public:
   MOCK_METHOD(void, setIpVersionToRemove, (std::optional<Network::Address::IpVersion>));
   MOCK_METHOD(std::optional<Network::Address::IpVersion>, getIpVersionToRemove, ());
   MOCK_METHOD(void, stop, ());
+  MOCK_METHOD(void, restart, ());
 };
 
 class MockLoadDnsCacheEntryHandle : public DnsCache::LoadDnsCacheEntryHandle {
