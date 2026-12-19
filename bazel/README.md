@@ -782,9 +782,22 @@ bazel build //tools/extensions:security_profile_contrib
 cat bazel-bin/tools/extensions/security_profile_contrib.json
 ```
 
-Both reports assume trusted upstreams. They list the name, Bazel target and security
-posture of each extension that requires trusted downstreams or has an unknown,
-missing or unrecognized posture. Findings do not fail the build or change the configuration.
+These two reports assume trusted upstreams. If upstream responses also come from
+untrusted sources, use the corresponding stricter report for your binary.
+
+```console
+bazel build //tools/extensions:security_profile_untrusted_upstream
+bazel build //tools/extensions:security_profile_contrib_untrusted_upstream
+```
+
+Each target writes a JSON file with the target name under `bazel-bin/tools/extensions/`.
+Both modes report extensions that require trusted downstreams or have an unknown,
+missing or unrecognized posture. The stricter reports also include extensions rated
+`robust_to_untrusted_downstream`, since that rating assumes a trusted upstream.
+Data-plane-agnostic extensions are excluded in both modes.
+
+Each finding gives the extension name, Bazel target and security posture. Compare
+the same report across upgrades. Findings do not fail the build or change the configuration.
 
 The reports check names before platform exclusions, including the architecture and SSL
 skip lists (`*_SKIP_CONTRIB_TARGETS`). They can therefore flag extensions that your

@@ -37,51 +37,62 @@ yq(
     args = ["-o=json"],
 )
 
-jq(
-    name = "security_profile",
-    srcs = [
-        ":configured_extensions",
-        ":contrib_metadata",
-        ":core_metadata",
-    ],
-    out = "security_profile.json",
-    args = ["--slurp"],
-    filter_file = "security_profile.jq",
-)
+_TRUSTED_UPSTREAM = [
+    "--slurp",
+    "--argjson",
+    "trusted_upstream",
+    "true",
+]
 
-jq(
-    name = "security_profile_contrib",
-    srcs = [
-        ":configured_extensions_contrib",
-        ":contrib_metadata",
-        ":core_metadata",
-    ],
-    out = "security_profile_contrib.json",
-    args = ["--slurp"],
-    filter_file = "security_profile.jq",
-)
+_UNTRUSTED_UPSTREAM = [
+    "--slurp",
+    "--argjson",
+    "trusted_upstream",
+    "false",
+]
+
+[
+    jq(
+        name = report,
+        srcs = [
+            config,
+            ":contrib_metadata",
+            ":core_metadata",
+        ],
+        out = report + ".json",
+        args = profile,
+        filter_file = "security_profile.jq",
+    )
+    for report, config, profile in [
+        ("security_profile", ":configured_extensions", _TRUSTED_UPSTREAM),
+        ("security_profile_contrib", ":configured_extensions_contrib", _TRUSTED_UPSTREAM),
+        ("security_profile_untrusted_upstream", ":configured_extensions", _UNTRUSTED_UPSTREAM),
+        ("security_profile_contrib_untrusted_upstream", ":configured_extensions_contrib", _UNTRUSTED_UPSTREAM),
+    ]
+]
 
 build_test(
     name = "security_profile_build_test",
     targets = [
         ":security_profile",
         ":security_profile_contrib",
+        ":security_profile_contrib_untrusted_upstream",
+        ":security_profile_untrusted_upstream",
     ],
 )
+
+_TEST_INPUTS = [
+    "testdata/configured_extensions.json",
+    "testdata/contrib_metadata.json",
+    "testdata/core_metadata.json",
+]
 
 jq(
     name = "test_report",
     testonly = True,
-    srcs = [
-        "testdata/configured_extensions.json",
-        "testdata/contrib_metadata.json",
-        "testdata/core_metadata.json",
-    ],
+    srcs = _TEST_INPUTS,
     out = "test_report.json",
-    args = [
-        "--slurp",
-        "--binary",
-    ],
+    args = _TRUSTED_UPSTREAM + ["--binary"],
     filter_file = "security_profile.jq",
 )
 
@@ -89,4 +100,19 @@ diff_test(
     name = "security_profile_test",
     file1 = "testdata/expected_report.json",
     file2 = ":test_report",
+)
+
+jq(
+    name = "test_report_untrusted_upstream",
+    testonly = True,
+    srcs = _TEST_INPUTS,
+    out = "test_report_untrusted_upstream.json",
+    args = _UNTRUSTED_UPSTREAM + ["--binary"],
+    filter_file = "security_profile.jq",
+)
+
+diff_test(
+    name = "security_profile_untrusted_upstream_test",
+    file1 = "testdata/expected_report_untrusted_upstream.json",
+    file2 = ":test_report_untrusted_upstream",
 )
