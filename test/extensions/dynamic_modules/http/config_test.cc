@@ -11,6 +11,7 @@
 #include "source/common/stats/utility.h"
 #include "source/extensions/dynamic_modules/background_fetch_manager.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/module_registry.h"
 #include "source/extensions/filters/http/dynamic_modules/factory.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 
@@ -293,6 +294,7 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccess) {
         sha256: ")EOF",
                                                                     sha256, R"EOF("
     do_not_close: true
+    name: "remote_fetched_module"
   filter_name: "test_filter"
   )EOF"));
 
@@ -321,6 +323,14 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccess) {
   EXPECT_CALL(init_watcher_, ready());
   context_.initManager().initialize(init_watcher_);
   EXPECT_EQ(context_.initManager().state(), Init::Manager::State::Initialized);
+
+  // The module loaded from the fetched bytes is recorded under its configured name.
+  bool recorded = false;
+  for (const Extensions::DynamicModules::LoadedModule& module :
+       Extensions::DynamicModules::loadedModules()) {
+    recorded |= module.name == "remote_fetched_module";
+  }
+  EXPECT_TRUE(recorded);
 
   // Verify the factory callback installs the filter.
   NiceMock<Http::MockFilterChainFactoryCallbacks> filter_callbacks;

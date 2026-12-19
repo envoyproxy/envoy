@@ -12,6 +12,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/extensions/common/wasm/remote_async_datasource.h"
+#include "source/extensions/dynamic_modules/module_registry.h"
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -34,12 +35,22 @@ using ProtoDynamicModuleConfig = envoy::extensions::dynamic_modules::v3::Dynamic
 class DynamicModule {
 public:
   // Constructor for a dynamically loaded module (via dlopen).
-  explicit DynamicModule(void* handle) : handle_(handle) {}
+  explicit DynamicModule(void* handle)
+      : handle_(handle), on_program_get_memory_usage_(resolveOnProgramGetMemoryUsage()) {}
   // Constructor for a statically linked module. Symbols are resolved via dlsym(RTLD_DEFAULT)
   // with the module name used as a prefix: "<static_module_name>_<symbol>".
   explicit DynamicModule(absl::string_view static_module_name)
-      : handle_(nullptr), static_module_name_(static_module_name) {}
+      : handle_(nullptr), static_module_name_(static_module_name),
+        on_program_get_memory_usage_(resolveOnProgramGetMemoryUsage()) {}
   ~DynamicModule();
+
+  /**
+   * Records this object in the process-wide registry of loaded modules until it is destroyed. The
+   * loader calls it once the program init of the module succeeded. A later call does nothing.
+   * @param name the name that the registry records, if no other DynamicModule holds the loaded
+   * object.
+   */
+  void registerLoaded(absl::string_view name);
 
   /**
    * Get a function pointer from the dynamic module with a specific type.
@@ -67,11 +78,20 @@ private:
    */
   void* getSymbol(const absl::string_view symbol_ref) const;
 
+  OnProgramGetMemoryUsageType resolveOnProgramGetMemoryUsage() const;
+
+  // Removes this object from the registry of loaded modules if it registered. The destructor calls
+  // it before it closes the handle.
+  void unregisterLoaded();
+
   // The raw dlopen handle that can be used to look up symbols. nullptr for static modules.
   void* handle_;
   // Non-empty for statically linked modules. When set, getSymbol() looks up
   // "<static_module_name>_<symbol>" via dlsym(RTLD_DEFAULT) instead of using handle_.
   const std::string static_module_name_;
+  // nullptr when the module does not export envoy_dynamic_module_on_program_get_memory_usage.
+  const OnProgramGetMemoryUsageType on_program_get_memory_usage_;
+  bool registered_{false};
 };
 
 using DynamicModulePtr = std::unique_ptr<DynamicModule>;
@@ -96,10 +116,22 @@ using DynamicModulePtr = std::unique_ptr<DynamicModule>;
  * only if it failed, and never when the
  * ``envoy.reloadable_features.dynamic_modules_rerun_failed_program_init`` runtime guard is
  * disabled.
+ *
+ * @param name the configured name of the module, which the registry of loaded modules records for
+ * an object that it does not hold yet. Defaults to moduleNameFromPath() of the object file.
  */
 absl::StatusOr<DynamicModulePtr>
 newDynamicModule(const std::filesystem::path& object_file_absolute_path, const bool do_not_close,
-                 const bool load_globally = false);
+                 const bool load_globally = false, absl::string_view name = {});
+
+/**
+ * @return the name that the registry of loaded modules gives a module loaded from the given file
+ * without a configured name, which is the file name without a ``lib`` prefix and without its
+ * extension, such as ``foo`` for ``/path/libfoo.so``, or the whole file name when that leaves
+ * nothing, such as ``lib.so``.
+ * @param object_file_path the path of the object file.
+ */
+std::string moduleNameFromPath(const std::filesystem::path& object_file_path);
 
 /**
  * Creates a new DynamicModule by name under the search path specified by the environment variable
@@ -119,7 +151,8 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
  * the shared ``dynamic_modules.module_load_error`` counter (tagged with ``config_name``) is
  * incremented, so every dynamic-module extension that loads by name reports load failures
  * consistently without repeating the bookkeeping at each call site. Pass the server context
- * (``ServerFactoryContext``), NOT a listener context — see incrementLoadFailure().
+ * (``ServerFactoryContext``), NOT a listener context — see incrementLoadFailure(). It also starts
+ * the dynamic_modules.memory statistics, see MemoryStatsReporter::startIfNeeded().
  * @param stat_name the configured name of the extension instance using the module (e.g.
  * ``filter_name``, ``transport_socket_name``); used as the ``config_name`` tag. Falls back to
  * ``default`` if empty. Only used when ``context`` is provided.
@@ -152,11 +185,14 @@ absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_
  * @param load_globally if true, the dlopen will be called with RTLD_GLOBAL, so the loaded object
  * can share symbols with other dynamically loaded modules. This is useful for modules that need to
  * share symbols with other modules.
+ * @param name the configured name of the module, which the registry of loaded modules records.
+ * Defaults to moduleNameFromPath() of the temporary file, which holds the SHA-256.
  */
 absl::StatusOr<DynamicModulePtr> newDynamicModuleFromBytes(const absl::string_view module_bytes,
                                                            const absl::string_view sha256,
                                                            const bool do_not_close,
-                                                           const bool load_globally = false);
+                                                           const bool load_globally = false,
+                                                           absl::string_view name = {});
 
 /**
  * Writes module bytes to disk at the canonical cache path for the given SHA256.
@@ -237,9 +273,11 @@ struct DynamicModuleLoadResult {
  * ``filter_name``, ``transport_socket_name``, ``lb_policy_name``). Falls back to ``default`` if
  * empty.
  * @param context the factory context, used to access the singleton, cluster, dispatcher and random
- * generator needed for remote fetches and background caching. Only the members shared by all
- * extension points (CommonFactoryContext) are required. May be absent; in that case a remote source
- * is rejected with an error while local-file and by-name sources still load.
+ * generator needed for remote fetches and background caching, to count load failures and to start
+ * the dynamic_modules.memory statistics. Only the members shared by all extension points
+ * (CommonFactoryContext) are required. May be absent; in that case a remote source is rejected
+ * with an error while local-file and by-name sources still load, and a load on the main thread
+ * starts the statistics from the server factory context of the process.
  * @param init_manager the init manager used to register the asynchronous remote fetch target. May
  * be absent; in that case a remote source that is not already cached is rejected with an error.
  * @param on_loaded invoked on the main thread with the loaded module once an asynchronous remote

@@ -1,22 +1,31 @@
 #include <fstream>
+#include <optional>
+#include <vector>
 
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/hex.h"
 #include "source/common/crypto/utility.h"
+#include "source/common/stats/allocator.h"
 #include "source/common/stats/isolated_store_impl.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/module_registry.h"
 
 #include "test/extensions/dynamic_modules/util.h"
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/init/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/ascii.h"
@@ -31,6 +40,36 @@ namespace DynamicModules {
 using ::Envoy::StatusHelpers::HasStatus;
 using ::Envoy::StatusHelpers::HasStatusCode;
 using ::Envoy::StatusHelpers::HasStatusMessage;
+
+// Defined by the program_memory_usage_static test module that the test links in. A static module
+// stays loaded for the life of the process, so each test that reads its state sets it first.
+extern "C" void set_memory_usage(bool tracks, uint64_t reserved, uint64_t refused);
+extern "C" void add_refused_allocations(uint64_t refused);
+
+namespace {
+
+// Returns the object that the registry of loaded modules records under the given name.
+std::optional<LoadedModule> findLoadedModule(absl::string_view name) {
+  std::optional<LoadedModule> found;
+  for (LoadedModule& module : loadedModules()) {
+    if (module.name == name) {
+      EXPECT_FALSE(found.has_value()) << "more than one loaded object is named " << name;
+      found = std::move(module);
+    }
+  }
+  return found;
+}
+
+// Sets what the program_memory_usage test module reports.
+void setMemoryUsage(const DynamicModule& module, bool tracks_memory, uint64_t reserved_bytes,
+                    uint64_t refused_allocations) {
+  const auto set_memory_usage =
+      module.getFunctionPointer<void (*)(bool, uint64_t, uint64_t)>("set_memory_usage");
+  ASSERT_OK(set_memory_usage);
+  (*set_memory_usage)(tracks_memory, reserved_bytes, refused_allocations);
+}
+
+} // namespace
 
 TEST(DynamicModuleTestGeneral, InvalidPath) {
   EXPECT_LOG_CONTAINS("error", "Unable to load dynamic module invalid_name", {
@@ -95,6 +134,8 @@ TEST_P(RerunFailedProgramInitTest, NextLoadAfterAFailedProgramInit) {
   ASSERT_OK(get_init_calls);
   // Without the runtime guard, the next load uses the module without its program init function.
   EXPECT_EQ(GetParam() ? 2 : 1, (*get_init_calls)());
+  // Only a module whose program init succeeded is in the registry of loaded modules.
+  EXPECT_EQ(GetParam(), findLoadedModule(moduleNameFromPath(path)).has_value());
 }
 
 TEST(DynamicModuleTestGeneral, ProgramInitRunsAgainAfterTheModuleIsUnloaded) {
@@ -238,6 +279,132 @@ TEST_P(DynamicModuleTestLanguages, ABIVersionMismatch) {
   });
 }
 
+TEST(DynamicModuleMemoryUsage, ModuleReportsItsMemoryUsage) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false);
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 4096, 3);
+  std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage");
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_TRUE(loaded->memory_usage.has_value());
+  EXPECT_EQ(4096U, loaded->memory_usage->reserved_bytes);
+  EXPECT_EQ(3U, loaded->memory_usage->refused_allocations);
+
+  // A module whose hook returns false reports nothing.
+  setMemoryUsage(**module, false, 4096, 3);
+  loaded = findLoadedModule("program_memory_usage");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_FALSE(loaded->memory_usage.has_value());
+}
+
+// The Rust SDK exports the memory usage hook from every module, and it returns false until the
+// module registers a source, while the C module does not export it.
+TEST_P(DynamicModuleTestLanguages, ModuleWithoutMemoryTrackingReportsNoMemoryUsage) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("no_op", GetParam()), false);
+  ASSERT_OK(module);
+  EXPECT_EQ(GetParam() == "rust",
+            (*module)
+                ->getFunctionPointer<decltype(&envoy_dynamic_module_on_program_get_memory_usage)>(
+                    "envoy_dynamic_module_on_program_get_memory_usage")
+                .ok());
+  const std::optional<LoadedModule> loaded = findLoadedModule("no_op");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_FALSE(loaded->memory_usage.has_value());
+}
+
+TEST(LoadedModuleRegistry, ModuleNameFromPath) {
+  EXPECT_EQ("foo", moduleNameFromPath("/path/to/libfoo.so"));
+  EXPECT_EQ("foo", moduleNameFromPath("foo.so"));
+  EXPECT_EQ("library", moduleNameFromPath("liblibrary.so"));
+  EXPECT_EQ("envoy_dynamic_module_abc", moduleNameFromPath("/tmp/envoy_dynamic_module_abc.so"));
+  // A name that the prefix and the extension leave empty keeps the whole file name.
+  EXPECT_EQ("lib.so", moduleNameFromPath("/path/to/lib.so"));
+}
+
+TEST(LoadedModuleRegistry, RecordsEachLoadedObjectOnce) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  EXPECT_FALSE(findLoadedModule("program_memory_usage").has_value());
+
+  absl::StatusOr<DynamicModulePtr> first = newDynamicModule(path, false);
+  ASSERT_OK(first);
+  absl::StatusOr<DynamicModulePtr> second = newDynamicModule(path, false);
+  ASSERT_OK(second);
+  // Without a configured name, the registry names the object after its file.
+  std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage");
+  ASSERT_TRUE(loaded.has_value());
+
+  first->reset();
+  loaded = findLoadedModule("program_memory_usage");
+  ASSERT_TRUE(loaded.has_value());
+
+  // The last holder removes the object.
+  second->reset();
+  EXPECT_FALSE(findLoadedModule("program_memory_usage").has_value());
+}
+
+// The load that holds an object that no other load holds names it, so a later load of the same
+// object under another name keeps the name of the first.
+TEST(LoadedModuleRegistry, FirstLoadNamesTheObject) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  absl::StatusOr<DynamicModulePtr> first = newDynamicModule(path, false, false, "first_name");
+  ASSERT_OK(first);
+  absl::StatusOr<DynamicModulePtr> second = newDynamicModule(path, false, false, "second_name");
+  ASSERT_OK(second);
+  std::optional<LoadedModule> loaded = findLoadedModule("first_name");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_FALSE(findLoadedModule("second_name").has_value());
+
+  first->reset();
+  loaded = findLoadedModule("first_name");
+  ASSERT_TRUE(loaded.has_value());
+  second->reset();
+  EXPECT_FALSE(findLoadedModule("first_name").has_value());
+}
+
+// Registering a module again does not count another reference, which its destructor would never
+// release, so its destructor removes it.
+TEST(LoadedModuleRegistry, RegisteringAgainDoesNothing) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false);
+  ASSERT_OK(module);
+  (*module)->registerLoaded("another_name");
+  std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_FALSE(findLoadedModule("another_name").has_value());
+  module->reset();
+  EXPECT_FALSE(findLoadedModule("program_memory_usage").has_value());
+}
+
+// The last holder of a module can release it on any thread while the main thread reads the
+// registry, which calls into the module.
+TEST(LoadedModuleRegistry, HoldersReleaseTheModuleOnOtherThreads) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  constexpr uint32_t holders = 8;
+  std::vector<DynamicModulePtr> modules;
+  for (uint32_t i = 0; i < holders; ++i) {
+    absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, false);
+    ASSERT_OK(module);
+    modules.push_back(std::move(*module));
+  }
+
+  std::vector<Thread::ThreadPtr> threads;
+  for (size_t i = 0; i < modules.size(); ++i) {
+    threads.push_back(
+        Thread::threadFactoryForTest().createThread([&modules, i] { modules[i].reset(); }));
+  }
+  for (int read = 0; read < 100; ++read) {
+    const std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage");
+    if (loaded.has_value()) {
+      EXPECT_TRUE(loaded->memory_usage.has_value());
+    }
+  }
+  for (Thread::ThreadPtr& thread : threads) {
+    thread->join();
+  }
+  EXPECT_FALSE(findLoadedModule("program_memory_usage").has_value());
+}
+
 TEST(CreateDynamicModulesByName, EnvoyDynamicModulesSearchPathSet) {
   TestEnvironment::setEnvVar(
       "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
@@ -361,6 +528,26 @@ TEST(StaticModule, MultipleRustModules) {
   listener_config_destroy.value()(listener_config);
 }
 
+TEST(StaticModule, RegistryRecordsEveryLoad) {
+  set_memory_usage(true, 1234, 5);
+  absl::StatusOr<DynamicModulePtr> first = newStaticModule("program_memory_usage_static");
+  ASSERT_OK(first);
+  absl::StatusOr<DynamicModulePtr> second = newStaticModule("program_memory_usage_static");
+  ASSERT_OK(second);
+  std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage_static");
+  ASSERT_TRUE(loaded.has_value());
+  // The hook of a static module is resolved with its prefix.
+  ASSERT_TRUE(loaded->memory_usage.has_value());
+  EXPECT_EQ(1234U, loaded->memory_usage->reserved_bytes);
+  EXPECT_EQ(5U, loaded->memory_usage->refused_allocations);
+
+  // The module stays registered while the second load holds it.
+  first->reset();
+  EXPECT_TRUE(findLoadedModule("program_memory_usage_static").has_value());
+  second->reset();
+  EXPECT_FALSE(findLoadedModule("program_memory_usage_static").has_value());
+}
+
 TEST(CreateDynamicModulesByName, ModuleNotFound) {
   EXPECT_LOG_CONTAINS("error", "Unable to load dynamic module", {
     absl::StatusOr<DynamicModulePtr> module = newDynamicModuleByName("no_op", false);
@@ -385,6 +572,31 @@ TEST(CreateDynamicModulesByName, ModuleNotFoundIncrementsCounter) {
   EXPECT_EQ(1U, failureCounter(scope, ModuleLoadErrorStat, "my-bridge"));
 }
 
+TEST(CreateDynamicModulesByName, RegistryRecordsTheModuleName) {
+  DynamicModulesTestEnvironment::setModulesSearchPath();
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModuleByName("program_memory_usage", false);
+  ASSERT_OK(module);
+  EXPECT_TRUE(findLoadedModule("program_memory_usage").has_value());
+  TestEnvironment::unsetEnvVar("ENVOY_DYNAMIC_MODULES_SEARCH_PATH");
+}
+
+// A load reads the reporting interval from the bootstrap configuration through the API of its
+// context, since a bootstrap extension loads its module before the server creates its stats
+// configuration.
+TEST(CreateDynamicModulesByName, LoadWithContextStartsMemoryStatsReporter) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  envoy::config::bootstrap::v3::Bootstrap bootstrap;
+  bootstrap.mutable_stats_flush_interval()->set_seconds(3);
+  ON_CALL(context.api_, bootstrap()).WillByDefault(testing::ReturnRef(bootstrap));
+  EXPECT_CALL(context, statsConfig()).Times(0);
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(3000), testing::_));
+  EXPECT_LOG_CONTAINS("error", "Unable to load dynamic module", {
+    EXPECT_THAT(newDynamicModuleByName("no_op", false, false, context, "my-bridge"),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+  });
+}
+
 TEST(NewDynamicModuleFromBytes, Success) {
   std::filesystem::path test_lib = testSharedObjectPath("no_op", "c");
   std::ifstream input(test_lib, std::ios::binary);
@@ -399,9 +611,10 @@ TEST(NewDynamicModuleFromBytes, Success) {
   std::filesystem::remove(temp_path);
 
   absl::StatusOr<DynamicModulePtr> module =
-      newDynamicModuleFromBytes(module_bytes, sha256, false, false);
+      newDynamicModuleFromBytes(module_bytes, sha256, false, false, "remote_module");
   EXPECT_OK(module) << "Failed to load module from bytes";
   EXPECT_TRUE(std::filesystem::exists(temp_path));
+  EXPECT_TRUE(findLoadedModule("remote_module").has_value());
 
   // Cleanup.
   module->reset();
@@ -638,6 +851,37 @@ TEST_F(NewDynamicModuleByConfigTest, LocalFileSuccess) {
   EXPECT_EQ(result->async, nullptr);
 }
 
+// A local file with a configured name is recorded under that name.
+TEST_F(NewDynamicModuleByConfigTest, LocalFileRecordsTheConfiguredName) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  ProtoDynamicModuleConfig config;
+  config.set_name("configured_name");
+  config.mutable_module()->mutable_local()->set_filename(path);
+  auto result = newDynamicModuleByConfig(config, "test_module");
+  ASSERT_OK(result);
+  EXPECT_TRUE(findLoadedModule("configured_name").has_value());
+  EXPECT_FALSE(findLoadedModule("program_memory_usage").has_value());
+}
+
+// A load with a factory context starts the memory statistics at the stats flush interval of the
+// bootstrap configuration, which it reads through the API of the context, so that an extension
+// that has only a CommonFactoryContext, such as a TLS certificate validator, starts them too. It
+// does not read the stats configuration of the server.
+TEST_F(NewDynamicModuleByConfigTest, LoadWithContextStartsMemoryStatsReporter) {
+  envoy::config::bootstrap::v3::Bootstrap bootstrap;
+  bootstrap.mutable_stats_flush_interval()->set_seconds(2);
+  ON_CALL(context_.api_, bootstrap()).WillByDefault(testing::ReturnRef(bootstrap));
+  EXPECT_CALL(context_, statsConfig()).Times(0);
+  auto* timer = new NiceMock<Event::MockTimer>(&context_.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(2000), testing::_));
+  ProtoDynamicModuleConfig config;
+  config.mutable_module()->mutable_local()->set_filename(testSharedObjectPath("no_op", "c"));
+  ASSERT_OK(newDynamicModuleByConfig(config, "test_module", context_));
+  // The server keeps one reporter.
+  EXPECT_CALL(context_.dispatcher_, createTimer_(testing::_)).Times(0);
+  ASSERT_OK(newDynamicModuleByConfig(config, "test_module", context_));
+}
+
 // Local-file loading of a missing path reports a load error.
 TEST_F(NewDynamicModuleByConfigTest, LocalFileFailure) {
   ProtoDynamicModuleConfig config;
@@ -679,6 +923,31 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitLoads) {
   ASSERT_OK(result);
   EXPECT_NE(result->loaded, nullptr);
   EXPECT_EQ(result->async, nullptr);
+  // Without a configured name, a remote module is named after its cached file, which holds its
+  // SHA-256.
+  EXPECT_TRUE(findLoadedModule(absl::StrCat("envoy_dynamic_module_", sha)).has_value());
+
+  // Unload the module first, since Windows cannot delete a loaded DLL.
+  result->loaded.reset();
+  std::filesystem::remove(cached);
+}
+
+// A cached remote module with a configured name is recorded under that name.
+TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitRecordsTheConfiguredName) {
+  const std::string module_path = testSharedObjectPath("no_op", "c");
+  const std::string sha = sha256Hex(readModuleBytes(module_path));
+  const auto cached = moduleTempPath(sha);
+  std::filesystem::create_directories(cached.parent_path());
+  std::filesystem::copy_file(module_path, cached,
+                             std::filesystem::copy_options::overwrite_existing);
+  std::filesystem::permissions(cached, std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
+
+  ProtoDynamicModuleConfig config = makeRemoteConfig(sha);
+  config.set_name("remote_name");
+  auto result = newDynamicModuleByConfig(config, "test_module", context_);
+  ASSERT_OK(result);
+  EXPECT_TRUE(findLoadedModule("remote_name").has_value());
 
   // Unload the module first, since Windows cannot delete a loaded DLL.
   result->loaded.reset();
@@ -778,6 +1047,334 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteAsyncReturnsAsyncState) {
 }
 
 } // namespace
+
+TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, false, false, "memory_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 1000, 8);
+  absl::StatusOr<DynamicModulePtr> no_hook =
+      newDynamicModule(testSharedObjectPath("no_op", "c"), false, false, "no_hook_module");
+  ASSERT_OK(no_hook);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  const std::chrono::milliseconds interval(5000);
+  // Once when the reporter starts, and again after each of the seven reports below.
+  EXPECT_CALL(*timer, enableTimer(interval, testing::_)).Times(8);
+  MemoryStatsReporter reporter(dispatcher, scope, interval);
+  EXPECT_EQ(nullptr, TestUtility::findGauge(
+                         store, "dynamic_modules.memory.reserved_bytes.module_name.memory_module"));
+
+  timer->invokeCallback();
+  Stats::GaugeSharedPtr reserved = TestUtility::findGauge(
+      store, "dynamic_modules.memory.reserved_bytes.module_name.memory_module");
+  ASSERT_NE(nullptr, reserved);
+  EXPECT_EQ(1000U, reserved->value());
+  Stats::GaugeSharedPtr refused = TestUtility::findGauge(
+      store, "dynamic_modules.memory.refused_allocations.module_name.memory_module");
+  ASSERT_NE(nullptr, refused);
+  EXPECT_EQ(8U, refused->value());
+  // A hot restart does not add the memory of the parent's modules.
+  for (const Stats::GaugeSharedPtr& gauge : {reserved, refused}) {
+    EXPECT_EQ(Stats::Gauge::ImportMode::NeverImport, gauge->importMode());
+    EXPECT_THAT(gauge->tags(), testing::ElementsAre(Stats::Tag{"module_name", "memory_module"}));
+  }
+  EXPECT_EQ("dynamic_modules.memory.reserved_bytes", reserved->tagExtractedName());
+  EXPECT_EQ("dynamic_modules.memory.refused_allocations", refused->tagExtractedName());
+  // A module without the hook has no statistics.
+  EXPECT_EQ(nullptr,
+            TestUtility::findGauge(
+                store, "dynamic_modules.memory.reserved_bytes.module_name.no_hook_module"));
+  EXPECT_EQ(nullptr,
+            TestUtility::findGauge(
+                store, "dynamic_modules.memory.refused_allocations.module_name.no_hook_module"));
+
+  // Each report sets what the module reports now.
+  setMemoryUsage(**module, true, 1500, 12);
+  timer->invokeCallback();
+  EXPECT_EQ(1500U, reserved->value());
+  EXPECT_EQ(12U, refused->value());
+
+  // Another object whose name sanitizes the same adds its memory and refusals. A copy of the file
+  // is another object with its own state.
+  const std::filesystem::path copy_path =
+      TestEnvironment::temporaryPath("program_memory_usage_copy.so");
+  std::filesystem::remove(copy_path);
+  std::filesystem::copy_file(path, copy_path);
+  absl::StatusOr<DynamicModulePtr> copy =
+      newDynamicModule(copy_path, false, false, "memory_module.");
+  ASSERT_OK(copy);
+  setMemoryUsage(**copy, true, 500, 7);
+  timer->invokeCallback();
+  EXPECT_EQ(2000U, reserved->value());
+  EXPECT_EQ(19U, refused->value());
+
+  // An object that reports nothing adds nothing until it reports again.
+  setMemoryUsage(**module, false, 0, 0);
+  timer->invokeCallback();
+  EXPECT_EQ(500U, reserved->value());
+  EXPECT_EQ(7U, refused->value());
+  setMemoryUsage(**module, true, 1500, 13);
+  timer->invokeCallback();
+  EXPECT_EQ(2000U, reserved->value());
+  EXPECT_EQ(20U, refused->value());
+
+  // A count of refusals that goes down is reported as it is.
+  setMemoryUsage(**module, true, 1500, 4);
+  timer->invokeCallback();
+  EXPECT_EQ(11U, refused->value());
+
+  // Both gauges of a name whose objects are all released go back to 0.
+  module->reset();
+  copy->reset();
+  timer->invokeCallback();
+  EXPECT_EQ(0U, reserved->value());
+  EXPECT_EQ(0U, refused->value());
+  std::filesystem::remove(copy_path);
+}
+
+// The tag is the name sanitized as other stat names are, which drops a leading or trailing dot and
+// turns each "://", ":/" or ":" into one underscore.
+TEST(MemoryStatsReporter, TagIsTheSanitizedName) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false, false,
+                       ".team://memory:/usage:module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 0);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(100U, memoryReservedBytes(scope, "team_memory_usage_module"));
+}
+
+// A module that stays loaded after its last holder releases it reports nothing until a later load
+// holds it again, and then reports every refusal since it was loaded.
+TEST(MemoryStatsReporter, ResidentModuleReportsItsRefusalsSinceItWasLoaded) {
+  // A copy of its own on every run, since do_not_close keeps the module loaded for the rest of
+  // the process, and a later load from the same path reuses it.
+  static int runs = 0;
+  const std::filesystem::path path =
+      TestEnvironment::temporaryPath(absl::StrCat("program_memory_usage_resident_", ++runs, ".so"));
+  // A copy that an earlier process left behind is read-only, like the shared object that it copies.
+  std::filesystem::remove(path);
+  std::filesystem::copy_file(testSharedObjectPath("program_memory_usage", "c"), path);
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(path, /*do_not_close=*/true, false, "resident_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 10);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "resident_module"));
+
+  module->reset();
+  timer->invokeCallback();
+  EXPECT_EQ(0U, memoryRefusedAllocations(scope, "resident_module"));
+
+  // The module stays loaded, so the next load reuses it with its refusals.
+  module = newDynamicModule(path, /*do_not_close=*/true, false, "resident_module");
+  ASSERT_OK(module);
+  timer->invokeCallback();
+  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "resident_module"));
+
+  setMemoryUsage(**module, true, 100, 12);
+  timer->invokeCallback();
+  EXPECT_EQ(12U, memoryRefusedAllocations(scope, "resident_module"));
+}
+
+// A static module is part of the binary, so it reports every refusal since the process started.
+TEST(MemoryStatsReporter, StaticModuleReportsItsRefusals) {
+  set_memory_usage(true, 1234, 5);
+  absl::StatusOr<DynamicModulePtr> module = newStaticModule("program_memory_usage_static");
+  ASSERT_OK(module);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(1234U, memoryReservedBytes(scope, "program_memory_usage_static"));
+  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "program_memory_usage_static"));
+
+  // The helpers of a static test module keep their names, since only its event hooks get the
+  // prefix of the module.
+  add_refused_allocations(2);
+  timer->invokeCallback();
+  EXPECT_EQ(7U, memoryRefusedAllocations(scope, "program_memory_usage_static"));
+}
+
+// Reading the memory of the modules changes nothing, so every reporter of the process reports the
+// same values.
+TEST(MemoryStatsReporter, EveryReporterReportsTheSameMemory) {
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(
+      testSharedObjectPath("program_memory_usage", "c"), false, false, "shared_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 8);
+
+  Stats::IsolatedStoreImpl first_store;
+  testing::NiceMock<Event::MockDispatcher> first_dispatcher;
+  auto* first_timer = new testing::NiceMock<Event::MockTimer>(&first_dispatcher);
+  MemoryStatsReporter first(first_dispatcher, *first_store.rootScope(),
+                            std::chrono::milliseconds(5000));
+  Stats::IsolatedStoreImpl second_store;
+  testing::NiceMock<Event::MockDispatcher> second_dispatcher;
+  auto* second_timer = new testing::NiceMock<Event::MockTimer>(&second_dispatcher);
+  MemoryStatsReporter second(second_dispatcher, *second_store.rootScope(),
+                             std::chrono::milliseconds(5000));
+  first_timer->invokeCallback();
+  second_timer->invokeCallback();
+  for (Stats::IsolatedStoreImpl* store : {&first_store, &second_store}) {
+    EXPECT_EQ(100U, memoryReservedBytes(*store->rootScope(), "shared_module"));
+    EXPECT_EQ(8U, memoryRefusedAllocations(*store->rootScope(), "shared_module"));
+  }
+}
+
+// The statistics of a name whose objects are all released stay at 0, so a store that evicts the
+// unused statistics removes them, such as those of a remote module named after its SHA-256.
+TEST(MemoryStatsReporter, StatisticsOfReleasedModulesAreEvicted) {
+  // The store is declared after the mocks that it uses, so it is destroyed first.
+  testing::NiceMock<Event::MockDispatcher> main_thread_dispatcher;
+  testing::NiceMock<ThreadLocal::MockInstance> tls;
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator allocator(symbol_table);
+  Stats::ThreadLocalStoreImpl store(allocator);
+  store.initializeThreading(main_thread_dispatcher, tls);
+  {
+    absl::StatusOr<DynamicModulePtr> module = newDynamicModule(
+        testSharedObjectPath("program_memory_usage", "c"), false, false, "evicted_module");
+    ASSERT_OK(module);
+    setMemoryUsage(**module, true, 100, 0);
+    testing::NiceMock<Event::MockDispatcher> dispatcher;
+    auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+    MemoryStatsReporter reporter(dispatcher, *store.rootScope(), std::chrono::milliseconds(5000));
+    const auto stat_exists = [&store](absl::string_view leaf) {
+      return TestUtility::findGauge(store, absl::StrCat("dynamic_modules.memory.", leaf,
+                                                        ".module_name.evicted_module")) != nullptr;
+    };
+
+    // The statistics of a loaded module stay while a report comes between evictions, also the one
+    // at 0.
+    for (int report = 0; report < 3; ++report) {
+      timer->invokeCallback();
+      store.evictUnused();
+    }
+    EXPECT_TRUE(stat_exists("reserved_bytes"));
+    EXPECT_TRUE(stat_exists("refused_allocations"));
+
+    module->reset();
+    timer->invokeCallback();
+    store.evictUnused();
+    EXPECT_TRUE(stat_exists("reserved_bytes"));
+    EXPECT_TRUE(stat_exists("refused_allocations"));
+    timer->invokeCallback();
+    store.evictUnused();
+    EXPECT_FALSE(stat_exists("reserved_bytes"));
+    EXPECT_FALSE(stat_exists("refused_allocations"));
+  }
+  tls.shutdownGlobalThreading();
+  store.shutdownThreading();
+  tls.shutdownThread();
+}
+
+// Reports on the main thread while holders refuse allocations and release the module on other
+// threads read only loaded objects.
+TEST(MemoryStatsReporter, ReportsWhileHoldersReleaseOnOtherThreads) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  constexpr uint64_t holders = 8;
+  constexpr uint64_t refusals_per_holder = 10;
+  std::vector<DynamicModulePtr> modules;
+  for (uint64_t i = 0; i < holders; ++i) {
+    absl::StatusOr<DynamicModulePtr> module =
+        newDynamicModule(path, false, false, "concurrent_module");
+    ASSERT_OK(module);
+    modules.push_back(std::move(*module));
+  }
+  const auto add_refused_allocations =
+      modules[0]->getFunctionPointer<void (*)(uint64_t)>("add_refused_allocations");
+  ASSERT_OK(add_refused_allocations);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  setMemoryUsage(*modules[0], true, 1234, 5);
+  timer->invokeCallback();
+  EXPECT_EQ(1234U, memoryReservedBytes(scope, "concurrent_module"));
+  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "concurrent_module"));
+
+  std::vector<Thread::ThreadPtr> threads;
+  for (size_t i = 0; i < modules.size(); ++i) {
+    threads.push_back(
+        Thread::threadFactoryForTest().createThread([&modules, &add_refused_allocations, i] {
+          (*add_refused_allocations)(refusals_per_holder);
+          modules[i].reset();
+        }));
+  }
+  for (int report = 0; report < 100; ++report) {
+    timer->invokeCallback();
+    // The holders add their refusals before they release the module, so a report reads the loaded
+    // object or nothing. A report that calls into an unloaded object crashes the test.
+    EXPECT_LE(memoryRefusedAllocations(scope, "concurrent_module"),
+              5 + holders * refusals_per_holder);
+  }
+  for (Thread::ThreadPtr& thread : threads) {
+    thread->join();
+  }
+  timer->invokeCallback();
+  EXPECT_FALSE(findLoadedModule("concurrent_module").has_value());
+  EXPECT_EQ(0U, memoryReservedBytes(scope, "concurrent_module"));
+  EXPECT_EQ(0U, memoryRefusedAllocations(scope, "concurrent_module"));
+}
+
+// A load without a factory context starts the reporter from the server context of the process, as
+// the loads of a resource monitor do.
+TEST(MemoryStatsReporter, LoadWithoutContextStartsFromTheServerContextOfTheProcess) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ScopedThreadLocalServerContextSetter server_context_setter(context);
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(5000), testing::_));
+  ProtoDynamicModuleConfig config;
+  config.mutable_module()->mutable_local()->set_filename(testSharedObjectPath("no_op", "c"));
+  ASSERT_OK(newDynamicModuleByConfig(config, "resource_monitor"));
+}
+
+// The server context of the process is set only on the main thread, so a load without a context
+// on another thread, such as a worker, starts nothing.
+TEST(MemoryStatsReporter, LoadWithoutContextOnAnotherThreadStartsNothing) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ScopedThreadLocalServerContextSetter server_context_setter(context);
+  EXPECT_CALL(context.dispatcher_, createTimer_(testing::_)).Times(0);
+  ProtoDynamicModuleConfig config;
+  config.mutable_module()->mutable_local()->set_filename(testSharedObjectPath("no_op", "c"));
+  Thread::ThreadPtr thread = Thread::threadFactoryForTest().createThread(
+      [&config] { ASSERT_OK(newDynamicModuleByConfig(config, "dns_resolver")); });
+  thread->join();
+}
+
+// A load can start the reporter before the server creates its stats configuration.
+TEST(MemoryStatsReporter, StartsOncePerServer) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  EXPECT_CALL(context, statsConfig()).Times(0);
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  // Without a stats_flush_interval, the bootstrap configuration flushes every 5 seconds.
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(5000), testing::_));
+  MemoryStatsReporter::startIfNeeded(context);
+  EXPECT_CALL(context.dispatcher_, createTimer_(testing::_)).Times(0);
+  MemoryStatsReporter::startIfNeeded(context);
+}
 
 TEST(DynamicModuleStats, IncrementConfigLoadFailure) {
   Stats::IsolatedStoreImpl store;
