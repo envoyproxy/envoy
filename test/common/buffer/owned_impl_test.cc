@@ -607,8 +607,7 @@ TEST_F(OwnedImplTest, MoveSparseSlicesCoalesces) {
   for (int i = 0; i < 16; i++) {
     Buffer::OwnedImpl read_buffer;
     auto reservation = read_buffer.reserveForRead();
-    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 1024,
-                static_cast<char>('a' + i));
+    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 1024, static_cast<char>('a' + i));
     reservation.commit(1024);
     expectSlices({{1024, 15360, 16384}}, read_buffer);
     expected.append(1024, static_cast<char>('a' + i));
