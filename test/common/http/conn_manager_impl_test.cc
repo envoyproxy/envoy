@@ -2,6 +2,8 @@
 
 #include "envoy/network/proxy_protocol.h"
 
+#include "source/common/router/config_impl.h"
+
 #include "test/common/http/conn_manager_impl_test_base.h"
 #include "test/mocks/http/early_header_mutation.h"
 #include "test/test_common/logging.h"
@@ -1467,6 +1469,68 @@ TEST_F(HttpConnectionManagerImplTest, RouteShouldUseNormalizedHost) {
   conn_manager_->onData(fake_input, false);
 
   // Clean up.
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+// Stripped port on a CONNECT request is stored canonically at FilterStateIndex::OriginalConnectPort
+// so downstream route finalization can retrieve it via the static_cast indexed lookup.
+TEST_F(HttpConnectionManagerImplTest, ConnectStrippedPortStoredAsCanonicalIndexedFilterState) {
+  setup();
+  strip_port_type_ = Http::StripPortType::Any;
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host:8443"}, {":method", "CONNECT"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    return Http::okStatus();
+  });
+
+  const std::string fake_cluster_name = "fake_cluster";
+  std::shared_ptr<Router::MockRoute> route = std::make_shared<NiceMock<Router::MockRoute>>();
+  EXPECT_CALL(route->route_entry_, clusterName()).WillRepeatedly(ReturnRef(fake_cluster_name));
+
+  EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _))
+      .WillOnce([&](const Router::RouteCallback&, const Http::RequestHeaderMap& header_map,
+                    const StreamInfo::StreamInfo& stream_info, uint64_t) {
+        EXPECT_EQ("host", header_map.getHostValue());
+        const StreamInfo::FilterState& filter_state = stream_info.filterState();
+        EXPECT_TRUE(filter_state.hasIndexedData(StreamInfo::FilterStateIndex::OriginalConnectPort));
+        bool is_canonical = false;
+        const auto* raw_obj = filter_state.getIndexedDataReadOnlyCanonical(
+            StreamInfo::FilterStateIndex::OriginalConnectPort, is_canonical);
+        EXPECT_NE(nullptr, raw_obj);
+        EXPECT_TRUE(is_canonical);
+        const auto* typed_port =
+            filter_state
+                .getIndexedDataReadOnly<StreamInfo::FilterStateIndex::OriginalConnectPort>();
+        EXPECT_NE(nullptr, typed_port);
+        if (typed_port != nullptr) {
+          EXPECT_EQ(8443u, typed_port->value());
+        }
+        // Verify backward compatibility with string-keyed lookups.
+        const auto* by_name = filter_state.getDataReadOnly<Router::OriginalConnectPort>(
+            Router::OriginalConnectPort::key());
+        EXPECT_EQ(typed_port, by_name);
+        return Router::VirtualHostRoute{route->virtual_host_, route};
+      });
+  auto* filter = new MockStreamFilter();
+  EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
+  EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
+  EXPECT_CALL(*filter, decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(filter_factory_, createUpgradeFilterChain("CONNECT", _, _))
+      .WillOnce([&](absl::string_view, const FilterChainFactory::UpgradeMap*,
+                    FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.addStreamFilter(StreamFilterSharedPtr{filter});
+        return true;
+      });
+
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+
+  EXPECT_CALL(*filter, onStreamComplete());
+  EXPECT_CALL(*filter, onDestroy());
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
 }
 
