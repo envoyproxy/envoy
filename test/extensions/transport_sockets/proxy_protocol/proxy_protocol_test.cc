@@ -1591,6 +1591,37 @@ TEST_F(ProxyProtocolSocketFactoryTest, ImplementsSecureTransportCallInnerFactory
   ASSERT_TRUE(factory_->implementsSecureTransport());
 }
 
+// Test hashKey gives different keys to address pairs whose strings join alike. A shared key would
+// put both pairs in one connection pool, whose connections all carry the first pair's PROXY header.
+TEST_F(ProxyProtocolSocketFactoryTest, HashKeyDistinguishesAddressPairsThatJoinAlike) {
+  initialize();
+  auto hash_key = [this](Network::Address::InstanceConstSharedPtr src,
+                         Network::Address::InstanceConstSharedPtr dst) {
+    auto options = std::make_shared<Network::TransportSocketOptionsImpl>(
+        "", std::vector<std::string>{}, std::vector<std::string>{}, std::vector<std::string>{},
+        std::optional<Network::ProxyProtocolData>(Network::ProxyProtocolData{src, dst}));
+    std::vector<uint8_t> key;
+    factory_->hashKey(key, options);
+    return key;
+  };
+  auto ipv4 = [](const std::string& address, uint32_t port) {
+    return std::make_shared<Network::Address::Ipv4Instance>(address, port);
+  };
+  auto pipe = [](const std::string& path) {
+    return Network::Address::PipeInstance::create(path).value();
+  };
+
+  // Both join as "1.2.3.4:567.8.9.1:80".
+  EXPECT_NE(hash_key(ipv4("1.2.3.4", 5), ipv4("67.8.9.1", 80)),
+            hash_key(ipv4("1.2.3.4", 56), ipv4("7.8.9.1", 80)));
+  // Both join as "/tmp/a/b/c". A pipe path can contain any character, so no separator could tell
+  // these apart.
+  EXPECT_NE(hash_key(pipe("/tmp/a"), pipe("/b/c")), hash_key(pipe("/tmp/a/b"), pipe("/c")));
+  // The same pair still gets the same key.
+  EXPECT_EQ(hash_key(ipv4("1.2.3.4", 5), ipv4("67.8.9.1", 80)),
+            hash_key(ipv4("1.2.3.4", 5), ipv4("67.8.9.1", 80)));
+}
+
 // Test the config factory rejects an invalid TLV entry at configuration load.
 TEST_F(ProxyProtocolSocketFactoryTest, CreateFactoryRejectsInvalidTlvConfig) {
   UpstreamProxyProtocolSocketConfigFactory config_factory;
