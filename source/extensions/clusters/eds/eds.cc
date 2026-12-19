@@ -36,10 +36,29 @@ bool canRetainHost(const Host& host) {
          host.coarseHealth() == Host::Health::Healthy;
 }
 
+// Returns whether the configured locality weights of a priority assign a non-zero weight to at
+// least one locality.
+bool hasPositiveLocalityWeight(const LocalityWeightsMap& configured_locality_weights) {
+  return std::any_of(configured_locality_weights.begin(), configured_locality_weights.end(),
+                     [](const auto& locality_weight) { return locality_weight.second != 0; });
+}
+
+// Returns whether locality-weighted load balancing may route traffic to a host of a priority, i.e.
+// whether locality weighting is not active for the priority or the locality weights assign a
+// non-zero weight to the host's locality.
+bool isHostInRoutableLocality(const Host& host, const LocalityWeightsMap& locality_weights,
+                              bool locality_weighted) {
+  if (!locality_weighted) {
+    return true;
+  }
+  const auto weight = locality_weights.find(host.locality());
+  return weight != locality_weights.end() && weight->second != 0;
+}
+
 // Scales locality weights proportionally into <= UINT32_MAX when combining retained and configured
 // locality weights pushes their sum above the per-priority UINT32_MAX bound enforced by
-// validateEndpoints() for hash-based load balancers. Returns true if scaling was applied.
-bool scaleLocalityWeightsIfNeeded(LocalityWeightsMap& locality_weights_map) {
+// validateEndpoints() for hash-based load balancers.
+void scaleLocalityWeightsIfNeeded(LocalityWeightsMap& locality_weights_map) {
   constexpr uint64_t max_weight = std::numeric_limits<uint32_t>::max();
   uint64_t total_weight = 0;
   uint64_t positive_count = 0;
@@ -50,7 +69,7 @@ bool scaleLocalityWeightsIfNeeded(LocalityWeightsMap& locality_weights_map) {
     }
   }
   if (total_weight <= max_weight) {
-    return false;
+    return;
   }
   if (positive_count >= max_weight) {
     // Even assigning the minimum positive weight (1) to every positively weighted locality cannot
@@ -60,7 +79,7 @@ bool scaleLocalityWeightsIfNeeded(LocalityWeightsMap& locality_weights_map) {
         weight = 1;
       }
     }
-    return true;
+    return;
   }
   // Reserve weight 1 for each positively weighted locality so no non-zero locality rounds down to
   // 0 and loses traffic, then distribute the remaining (max_weight - positive_count) budget
@@ -74,7 +93,67 @@ bool scaleLocalityWeightsIfNeeded(LocalityWeightsMap& locality_weights_map) {
                        (total_weight - positive_count));
     }
   }
-  return true;
+}
+
+// With graceful host removal, returns the unscaled locality weights to retain for a priority so
+// that hosts retained with PENDING_DYNAMIC_REMOVAL remain reachable by locality-weighted load
+// balancing. A locality with retained hosts keeps its previous non-zero weight unless the updated
+// configuration assigns it a non-zero weight.
+LocalityWeightsMap retainedLocalityWeights(const HostVector& hosts,
+                                           const LocalityWeightsMap& configured_locality_weights,
+                                           const LocalityWeightsMap& previous_configured_weights,
+                                           const LocalityWeightsMap& previous_retained_weights) {
+  LocalityWeightsMap retained_locality_weights;
+  absl::flat_hash_set<envoy::config::core::v3::Locality, LocalityHash, LocalityEqualTo>
+      retained_localities;
+  for (const HostSharedPtr& host : hosts) {
+    if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
+      retained_localities.insert(host->locality());
+    }
+  }
+
+  for (const auto& locality : retained_localities) {
+    const auto configured_weight = configured_locality_weights.find(locality);
+    if (configured_weight != configured_locality_weights.end() && configured_weight->second != 0) {
+      continue;
+    }
+    uint32_t previous_weight = 0;
+    if (const auto prev = previous_configured_weights.find(locality);
+        prev != previous_configured_weights.end() && prev->second != 0) {
+      previous_weight = prev->second;
+    } else if (const auto prev_retained = previous_retained_weights.find(locality);
+               prev_retained != previous_retained_weights.end() && prev_retained->second != 0) {
+      previous_weight = prev_retained->second;
+    }
+    if (previous_weight != 0) {
+      retained_locality_weights[locality] = previous_weight;
+    }
+  }
+  return retained_locality_weights;
+}
+
+LocalityWeightsSharedPtr
+buildLocalityWeightsForBuckets(const std::vector<HostVector>& buckets,
+                               const LocalityWeightsMap& configured_locality_weights,
+                               const LocalityWeightsMap& retained_locality_weights) {
+  LocalityWeightsMap combined = configured_locality_weights;
+  for (const auto& [locality, weight] : retained_locality_weights) {
+    combined[locality] = weight;
+  }
+  if (!retained_locality_weights.empty()) {
+    scaleLocalityWeightsIfNeeded(combined);
+  }
+  auto weights = std::make_shared<LocalityWeights>();
+  weights->reserve(buckets.size());
+  for (const HostVector& bucket : buckets) {
+    if (bucket.empty()) {
+      weights->push_back(0);
+      continue;
+    }
+    const auto it = combined.find(bucket[0]->locality());
+    weights->push_back(it != combined.end() ? it->second : 0);
+  }
+  return weights;
 }
 
 struct PriorityWarmupState {
@@ -83,20 +162,23 @@ struct PriorityWarmupState {
   size_t max_retained_hosts{};
 };
 
-// Evaluates whether a priority has warming hosts, whether its healthy non-retained hosts meet the
-// cluster's healthy panic threshold, and how many healthy removed hosts may be retained. Including
-// warming (PENDING_ACTIVE_HC) hosts in eligible_hosts ensures that dropping retained hosts never
-// leaves the priority below the load balancer's healthy panic threshold even if all remaining
-// warming hosts fail their initial active health check. Capping retained hosts to
+// Evaluates whether a priority has warming hosts, whether its healthy non-retained routable hosts
+// meet the cluster's healthy panic threshold, and how many healthy removed hosts may be retained.
+// Including warming (PENDING_ACTIVE_HC) hosts in eligible_hosts ensures that dropping retained
+// hosts never leaves the priority below the load balancer's healthy panic threshold even if all
+// remaining warming hosts fail their initial active health check. Capping retained hosts to
 // eligible_hosts - healthy_hosts bounds retained state during rapid EDS churn while keeping healthy
 // capacity up to 100% of the priority's eligible advertised size.
-PriorityWarmupState evaluatePriorityWarmupState(const HostVector& hosts,
-                                                uint64_t panic_threshold_percent) {
+PriorityWarmupState
+evaluatePriorityWarmupState(const HostVector& hosts,
+                            const LocalityWeightsMap& configured_locality_weights,
+                            bool locality_weighted, uint64_t panic_threshold_percent) {
   PriorityWarmupState state;
   size_t eligible_hosts = 0;
   size_t healthy_hosts = 0;
   for (const HostSharedPtr& host : hosts) {
-    if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
+    if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL) ||
+        !isHostInRoutableLocality(*host, configured_locality_weights, locality_weighted)) {
       continue;
     }
     if (HostSetImpl::excludedByHealthFlags(*host)) {
@@ -601,39 +683,53 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
 
   // Hosts retained with PENDING_DYNAMIC_REMOVAL in a priority are kept while at least one host in
   // that priority is still warming up and the priority has not yet reached the healthy panic
-  // threshold, and are removed once the threshold is met, warming ends, or they are no longer
-  // healthy.
+  // threshold (or, for priorities without warming hosts of their own, while another priority in
+  // the cluster is warming up and no priority in the cluster has reached the healthy panic
+  // threshold), and are removed once the threshold is met, warming ends, or they are no longer
+  // healthy. When locality-weighted load balancing is active for a priority, hosts in localities
+  // with a zero weight are excluded from the threshold evaluation, since locality-weighted load
+  // balancing does not route traffic to them.
   const auto& host_sets = prioritySet().hostSetsPerPriority();
+  const LocalityWeightsMap no_locality_weights;
+  const auto configured_locality_weights = [&](size_t priority) -> const LocalityWeightsMap& {
+    return priority < locality_weights_map_.size() ? locality_weights_map_[priority]
+                                                   : no_locality_weights;
+  };
+  const bool cluster_locality_weighted = info_->lbConfig().has_locality_weighted_lb_config();
   std::vector<PriorityWarmupState> warmup_state;
+  bool cluster_has_warming_host = false;
+  bool cluster_meets_panic_threshold = false;
   bool has_hosts_to_remove = false;
   const auto should_remove_host_in_priority = [&](size_t priority, const Host& host) {
     if (!host.healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
       return false;
     }
     const bool retain_in_priority = health_checker_ != nullptr &&
-                                    warmup_state[priority].has_warming_host &&
-                                    !warmup_state[priority].meets_panic_threshold;
+                                    ((warmup_state[priority].has_warming_host &&
+                                      !warmup_state[priority].meets_panic_threshold) ||
+                                     (cluster_has_warming_host && !cluster_meets_panic_threshold));
     return !retain_in_priority || !canRetainHost(host);
   };
   if (has_retained_hosts_) {
     const uint64_t panic_threshold_percent = healthyPanicThresholdPercent();
     warmup_state.resize(host_sets.size());
     for (size_t priority = 0; priority < host_sets.size(); ++priority) {
+      const LocalityWeightsMap& locality_weights = configured_locality_weights(priority);
+      const bool locality_weighted =
+          cluster_locality_weighted || hasPositiveLocalityWeight(locality_weights);
+      warmup_state[priority] =
+          evaluatePriorityWarmupState(host_sets[priority]->hosts(), locality_weights,
+                                      locality_weighted, panic_threshold_percent);
+      cluster_has_warming_host =
+          cluster_has_warming_host || warmup_state[priority].has_warming_host;
+      cluster_meets_panic_threshold =
+          cluster_meets_panic_threshold || warmup_state[priority].meets_panic_threshold;
+    }
+    for (size_t priority = 0; priority < host_sets.size() && !has_hosts_to_remove; ++priority) {
       const auto& hosts = host_sets[priority]->hosts();
-      const bool priority_has_retained_host =
-          std::any_of(hosts.begin(), hosts.end(), [](const HostSharedPtr& host) {
-            return host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
-          });
-      if (!priority_has_retained_host) {
-        continue;
-      }
-      warmup_state[priority] = evaluatePriorityWarmupState(hosts, panic_threshold_percent);
-      if (!has_hosts_to_remove) {
-        has_hosts_to_remove =
-            std::any_of(hosts.begin(), hosts.end(), [&](const HostSharedPtr& host) {
-              return should_remove_host_in_priority(priority, *host);
-            });
-      }
+      has_hosts_to_remove = std::any_of(hosts.begin(), hosts.end(), [&](const HostSharedPtr& host) {
+        return should_remove_host_in_priority(priority, *host);
+      });
     }
   }
 
@@ -707,7 +803,6 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
     if (!hosts_removed.empty()) {
       ENVOY_LOG(debug, "removing {} retained hosts from priority {} of cluster {}",
                 hosts_removed.size(), priority, info_->name());
-      const auto& original_buckets = host_set->hostsPerLocality().get();
       hosts_per_locality = hosts_per_locality->filter(
           {[&](const Host& host) { return !should_remove_host_in_priority(priority, host); }})[0];
       // Also remove the localities left without any host, along with their weights, so that the
@@ -718,47 +813,28 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
           (locality_weights == nullptr || locality_weights->size() == buckets.size())) {
         std::vector<HostVector> non_empty_buckets;
         non_empty_buckets.reserve(buckets.size());
-        LocalityWeightsSharedPtr non_empty_locality_weights;
-        if (locality_weights != nullptr) {
-          non_empty_locality_weights = std::make_shared<LocalityWeights>();
-          non_empty_locality_weights->reserve(buckets.size());
-        }
         bool has_local_locality = false;
-        const bool resync_scaled_weights = priority < locality_weights_scaled_.size() &&
-                                           locality_weights_scaled_[priority] &&
-                                           priority < locality_weights_map_.size();
         for (size_t i = 0; i < buckets.size(); ++i) {
           if (buckets[i].empty()) {
-            if (priority < locality_weights_map_.size() &&
-                !locality_weights_map_[priority].empty() && !original_buckets[i].empty()) {
-              locality_weights_map_[priority].erase(original_buckets[i].front()->locality());
-            }
             continue;
           }
           if (i == 0 && hosts_per_locality->hasLocalLocality()) {
             has_local_locality = true;
           }
           non_empty_buckets.push_back(buckets[i]);
-          if (non_empty_locality_weights != nullptr && !resync_scaled_weights) {
-            non_empty_locality_weights->push_back((*locality_weights)[i]);
-          }
-        }
-        if (resync_scaled_weights) {
-          // Restore unscaled configured weights for surviving localities, re-scaling only if
-          // remaining retained localities still push the sum above UINT32_MAX.
-          LocalityWeightsMap effective_weights = locality_weights_map_[priority];
-          locality_weights_scaled_[priority] = scaleLocalityWeightsIfNeeded(effective_weights);
-          if (non_empty_locality_weights != nullptr) {
-            for (const HostVector& bucket : non_empty_buckets) {
-              const auto it = effective_weights.find(bucket.front()->locality());
-              non_empty_locality_weights->push_back(it != effective_weights.end() ? it->second : 0);
-            }
-          }
         }
         hosts_per_locality = std::make_shared<HostsPerLocalityImpl>(std::move(non_empty_buckets),
                                                                     has_local_locality);
-        locality_weights = std::move(non_empty_locality_weights);
       }
+    }
+    if (locality_weights != nullptr && priority < locality_weights_map_.size() &&
+        priority < retained_locality_weights_map_.size() &&
+        (!hosts_removed.empty() || !retained_locality_weights_map_[priority].empty())) {
+      retained_locality_weights_map_[priority] = retainedLocalityWeights(
+          *hosts, locality_weights_map_[priority], {}, retained_locality_weights_map_[priority]);
+      locality_weights =
+          buildLocalityWeightsForBuckets(hosts_per_locality->get(), locality_weights_map_[priority],
+                                         retained_locality_weights_map_[priority]);
     }
     updates.push_back({priority, HostSetImpl::partitionHosts(std::move(hosts), hosts_per_locality),
                        std::move(locality_weights), std::move(hosts_removed)});
@@ -861,8 +937,8 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
   if (locality_weights_map_.size() < priority_state.size()) {
     locality_weights_map_.resize(priority_state.size());
   }
-  if (locality_weights_scaled_.size() < priority_state.size()) {
-    locality_weights_scaled_.resize(priority_state.size(), false);
+  if (retained_locality_weights_map_.size() < priority_state.size()) {
+    retained_locality_weights_map_.resize(priority_state.size());
   }
 
   struct PriorityUpdate {
@@ -876,11 +952,16 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
     // Number of removed hosts retained with PENDING_DYNAMIC_REMOVAL in this update.
     size_t retained_count{};
     PriorityWarmupState warmup_state;
+    LocalityWeightsMap new_retained_weights;
+    LocalityWeightsMap effective_locality_weights;
   };
   std::vector<PriorityUpdate> updates(priority_state.size());
   const HostVector no_hosts;
+  const bool cluster_locality_weighted = info_->lbConfig().has_locality_weighted_lb_config();
   const uint64_t panic_threshold_percent = healthyPanicThresholdPercent();
-  bool any_warming_host = false;
+  bool cluster_has_warming_host = false;
+  bool cluster_meets_panic_threshold = false;
+  size_t remaining_cluster_deficit = 0;
   for (uint32_t priority = 0; priority < updates.size(); ++priority) {
     PriorityUpdate& update = updates[priority];
     // The host sets of new priorities are not created here, but by updateClusterPrioritySet() below
@@ -903,65 +984,159 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
         new_hosts, *update.hosts, update.hosts_added, update.hosts_removed,
         [&all_hosts](const std::string& address) { return all_hosts.findHost(address); },
         all_new_hosts);
-    update.warmup_state = evaluatePriorityWarmupState(*update.hosts, panic_threshold_percent);
-    any_warming_host = any_warming_host || update.warmup_state.has_warming_host;
+    // When locality-weighted load balancing is active for the priority, hosts in localities with a
+    // zero weight are excluded from the threshold evaluation, since locality-weighted load
+    // balancing does not route traffic to them.
+    const LocalityWeightsMap& configured_locality_weights = priority_state[priority].second;
+    const bool locality_weighted =
+        cluster_locality_weighted || hasPositiveLocalityWeight(configured_locality_weights);
+    update.warmup_state = evaluatePriorityWarmupState(*update.hosts, configured_locality_weights,
+                                                      locality_weighted, panic_threshold_percent);
+    cluster_has_warming_host = cluster_has_warming_host || update.warmup_state.has_warming_host;
+    cluster_meets_panic_threshold =
+        cluster_meets_panic_threshold || update.warmup_state.meets_panic_threshold;
+    remaining_cluster_deficit += update.warmup_state.max_retained_hosts;
   }
 
   // Retain healthy removed hosts with PENDING_DYNAMIC_REMOVAL in any priority that has warming
   // hosts in the updated configuration and has not yet reached the healthy panic threshold, capped
-  // at max_retained_hosts per priority to bound retained state under EDS churn. Removed hosts whose
-  // address is still in the configuration are replaced by a new host (e.g. because their health
-  // check configuration, hostname or locality changed) and are removed as with
+  // at max_retained_hosts per priority to bound retained state under EDS churn. When no priority
+  // in the cluster has reached the healthy panic threshold, any unused portion of the cluster-wide
+  // warming deficit is shared across priorities in priority order so priorities without warming
+  // hosts of their own (or warming priorities with extra removed hosts) can preserve capacity while
+  // other priorities warm up. Removed hosts whose address is still in the configuration either
+  // moved to another priority or are replaced by a new host (e.g. because their health check
+  // configuration, hostname or locality changed): they are removed as with
   // ignore_health_on_host_removal.
-  if (health_checker_ != nullptr && any_warming_host) {
+  if (health_checker_ != nullptr && cluster_has_warming_host && remaining_cluster_deficit > 0) {
+    struct RetentionCandidates {
+      HostVector fresh;
+      size_t fresh_offset{};
+      HostVector previously_retained;
+      size_t previously_retained_offset{};
+      HostVector non_retainable;
+      bool partitioned{};
+    };
+    std::vector<RetentionCandidates> candidates(updates.size());
+    const auto retain_host = [&](uint32_t priority, const HostSharedPtr& host) {
+      host->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
+      updates[priority].hosts->push_back(host);
+      ++updates[priority].retained_count;
+    };
+    const auto retain_up_to = [&](uint32_t priority, HostVector& pool, size_t& offset,
+                                  size_t limit) -> size_t {
+      size_t retained = 0;
+      while (offset < pool.size() && retained < limit) {
+        retain_host(priority, pool[offset++]);
+        ++retained;
+      }
+      return retained;
+    };
+
+    // Pass 1: partition candidates and satisfy each own-warming priority up to its per-priority
+    // cap, preferring freshly removed healthy hosts over previously retained hosts.
     for (uint32_t priority = 0; priority < updates.size(); ++priority) {
       PriorityUpdate& update = updates[priority];
       const size_t max_retained = update.warmup_state.max_retained_hosts;
-      if (max_retained == 0) {
+      if (max_retained == 0 && cluster_meets_panic_threshold) {
         continue;
       }
-      HostVector fresh_candidates;
-      HostVector previously_retained_candidates;
-      HostVector hosts_removed;
+      RetentionCandidates& entry = candidates[priority];
+      entry.partitioned = true;
+      const LocalityWeightsMap& configured_locality_weights = priority_state[priority].second;
+      const LocalityWeightsMap& previous_configured_weights = locality_weights_map_[priority];
+      const LocalityWeightsMap& previous_retained_weights =
+          retained_locality_weights_map_[priority];
+      const bool was_locality_weighted = cluster_locality_weighted ||
+                                         hasPositiveLocalityWeight(previous_configured_weights) ||
+                                         hasPositiveLocalityWeight(previous_retained_weights);
       for (const HostSharedPtr& host : update.hosts_removed) {
-        if (!all_new_hosts.contains(host->address()->asString()) && canRetainHost(*host)) {
+        const bool routable_if_retained =
+            !was_locality_weighted ||
+            isHostInRoutableLocality(*host, configured_locality_weights, true) ||
+            isHostInRoutableLocality(*host, previous_configured_weights, true) ||
+            isHostInRoutableLocality(*host, previous_retained_weights, true);
+        if (!all_new_hosts.contains(host->address()->asString()) && canRetainHost(*host) &&
+            routable_if_retained) {
           if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
-            previously_retained_candidates.push_back(host);
+            entry.previously_retained.push_back(host);
           } else {
-            fresh_candidates.push_back(host);
+            entry.fresh.push_back(host);
           }
         } else {
-          hosts_removed.push_back(host);
+          entry.non_retainable.push_back(host);
         }
       }
-      // Prefer freshly removed healthy hosts over previously retained hosts so stale hosts age out
-      // when EDS churns repeatedly before warming completes.
-      const auto retain_from = [&](const HostVector& candidates) {
-        for (const HostSharedPtr& host : candidates) {
-          if (update.retained_count < max_retained) {
-            host->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
-            update.hosts->push_back(host);
-            ++update.retained_count;
-          } else {
-            hosts_removed.push_back(host);
-          }
-        }
-      };
-      retain_from(fresh_candidates);
-      retain_from(previously_retained_candidates);
-      if (update.retained_count > 0) {
-        ENVOY_LOG(
-            debug,
-            "EDS retaining {} removed hosts (cap {}) in priority {} of cluster {} during warmup",
-            update.retained_count, max_retained, priority, info_->name());
+      if (max_retained > 0) {
+        size_t retained = retain_up_to(priority, entry.fresh, entry.fresh_offset, max_retained);
+        retained += retain_up_to(priority, entry.previously_retained,
+                                 entry.previously_retained_offset, max_retained - retained);
+        ASSERT(retained <= remaining_cluster_deficit);
+        remaining_cluster_deficit -= retained;
       }
-      update.hosts_removed = std::move(hosts_removed);
+    }
+
+    // Pass 2: when no priority in the cluster meets the healthy panic threshold, allocate any
+    // remaining cluster-wide warming deficit across priorities in priority order, preferring
+    // freshly removed healthy hosts over previously retained hosts.
+    if (!cluster_meets_panic_threshold && remaining_cluster_deficit > 0) {
+      for (uint32_t priority = 0; priority < updates.size() && remaining_cluster_deficit > 0;
+           ++priority) {
+        RetentionCandidates& entry = candidates[priority];
+        if (!entry.partitioned) {
+          continue;
+        }
+        remaining_cluster_deficit -=
+            retain_up_to(priority, entry.fresh, entry.fresh_offset, remaining_cluster_deficit);
+      }
+      for (uint32_t priority = 0; priority < updates.size() && remaining_cluster_deficit > 0;
+           ++priority) {
+        RetentionCandidates& entry = candidates[priority];
+        if (!entry.partitioned) {
+          continue;
+        }
+        remaining_cluster_deficit -=
+            retain_up_to(priority, entry.previously_retained, entry.previously_retained_offset,
+                         remaining_cluster_deficit);
+      }
+    }
+
+    // Finalize hosts_removed with all ineligible and remaining candidate hosts.
+    for (uint32_t priority = 0; priority < updates.size(); ++priority) {
+      RetentionCandidates& entry = candidates[priority];
+      if (!entry.partitioned) {
+        continue;
+      }
+      for (size_t i = entry.fresh_offset; i < entry.fresh.size(); ++i) {
+        entry.non_retainable.push_back(std::move(entry.fresh[i]));
+      }
+      for (size_t i = entry.previously_retained_offset; i < entry.previously_retained.size(); ++i) {
+        entry.non_retainable.push_back(std::move(entry.previously_retained[i]));
+      }
+      if (updates[priority].retained_count > 0) {
+        ENVOY_LOG(debug,
+                  "EDS retaining {} removed hosts in priority {} of cluster {} during warmup",
+                  updates[priority].retained_count, priority, info_->name());
+      }
+      updates[priority].hosts_removed = std::move(entry.non_retainable);
     }
   }
 
   uint64_t max_host_weight = 1;
   for (uint32_t priority = 0; priority < updates.size(); ++priority) {
-    for (const HostSharedPtr& host : *updates[priority].hosts) {
+    PriorityUpdate& update = updates[priority];
+    const LocalityWeightsMap& configured_locality_weights = priority_state[priority].second;
+    update.new_retained_weights = retainedLocalityWeights(
+        *update.hosts, configured_locality_weights, locality_weights_map_[priority],
+        retained_locality_weights_map_[priority]);
+    update.effective_locality_weights = configured_locality_weights;
+    for (const auto& [locality, weight] : update.new_retained_weights) {
+      update.effective_locality_weights[locality] = weight;
+    }
+    if (!update.new_retained_weights.empty()) {
+      scaleLocalityWeightsIfNeeded(update.effective_locality_weights);
+    }
+    for (const HostSharedPtr& host : *update.hosts) {
       max_host_weight = std::max<uint64_t>(max_host_weight, host->weight());
     }
   }
@@ -977,41 +1152,13 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
   const auto update_priority = [&](const uint32_t priority) {
     PriorityUpdate& update = updates[priority];
     LocalityWeightsMap& locality_weights_map = locality_weights_map_[priority];
+    LocalityWeightsMap& retained_locality_weights_map = retained_locality_weights_map_[priority];
     LocalityWeightsMap& new_locality_weights_map = priority_state[priority].second;
-    LocalityWeightsMap unscaled_locality_weights_map;
-    bool scaled_locality_weights = false;
-    // Preserve locality weights only for localities that are absent from the new assignment's
-    // hosts (not localities whose load_balancing_weight was intentionally omitted) and still have
-    // retained hosts, so locality-weighted load balancers keep routing to those retained hosts.
-    if (update.retained_count > 0 && !locality_weights_map.empty()) {
-      absl::flat_hash_set<envoy::config::core::v3::Locality, LocalityHash, LocalityEqualTo>
-          new_assignment_localities;
-      for (const HostSharedPtr& host : *update.hosts) {
-        if (!host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
-          new_assignment_localities.insert(host->locality());
-        }
-      }
-      bool preserved_locality_weight = false;
-      for (const HostSharedPtr& host : *update.hosts) {
-        if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL) &&
-            !new_assignment_localities.contains(host->locality()) &&
-            !new_locality_weights_map.contains(host->locality())) {
-          const auto it = locality_weights_map.find(host->locality());
-          if (it != locality_weights_map.end()) {
-            new_locality_weights_map.emplace(host->locality(), it->second);
-            preserved_locality_weight = true;
-          }
-        }
-      }
-      if (preserved_locality_weight) {
-        unscaled_locality_weights_map = new_locality_weights_map;
-        scaled_locality_weights = scaleLocalityWeightsIfNeeded(new_locality_weights_map);
-      }
-    }
     // A priority that had retained hosts is always rebuilt, since its retained hosts may have been
-    // removed, retained again or added back. A new priority is always created, even without hosts.
+    // removed, retained again or added back, which may change the weights of their localities. A
+    // new priority is always created, even without hosts.
     if (update.host_set != nullptr && !update.hosts_updated && !update.had_retained_hosts &&
-        !locality_weights_scaled_[priority] && !scaled_locality_weights &&
+        retained_locality_weights_map.empty() && update.new_retained_weights.empty() &&
         update.host_set->weightedPriorityHealth() == weighted_priority_health &&
         update.host_set->overprovisioningFactor() == overprovisioning_factor &&
         locality_weights_map == new_locality_weights_map) {
@@ -1019,9 +1166,10 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
     }
     ASSERT(std::all_of(update.hosts->begin(), update.hosts->end(),
                        [&](const auto& host) { return host->priority() == priority; }));
-    locality_weights_map = scaled_locality_weights ? std::move(unscaled_locality_weights_map)
-                                                   : new_locality_weights_map;
-    locality_weights_scaled_[priority] = scaled_locality_weights;
+    locality_weights_map = new_locality_weights_map;
+    retained_locality_weights_map = std::move(update.new_retained_weights);
+    // The locality weights of the priority state are used by updateClusterPrioritySet().
+    new_locality_weights_map = std::move(update.effective_locality_weights);
     ENVOY_LOG(
         debug, "EDS hosts or locality weights changed for cluster: {} current hosts {} priority {}",
         info_->name(), update.host_set != nullptr ? update.host_set->hosts().size() : 0, priority);
