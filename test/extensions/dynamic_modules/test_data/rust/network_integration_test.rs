@@ -697,7 +697,7 @@ struct ConfigTimerFilter {
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConfigTimerFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     let _ = envoy_filter.set_gauge(self.fires_gauge, u64::from(self.fires));
