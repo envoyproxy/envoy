@@ -327,6 +327,11 @@ RUNTIME_GUARD(envoy_reloadable_features_validate_retry_priority_config_at_load);
 // with an empty resource meaning the virtual host doesn't exist), answer it from the published
 // route configuration instead of sending another VHDS request and waiting for the response.
 RUNTIME_GUARD(envoy_reloadable_features_vhds_answered_alias_cache);
+// When enabled, VHDS starts its Delta xDS subscription with the '<route_config_name>/-' (or '-'
+// when the route config name is empty) placeholder resource instead of the legacy empty wildcard
+// '{}'.
+// TODO(wbpcode): flip to true once management servers have had time to adapt.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_vhds_initial_placeholder_subscription);
 RUNTIME_GUARD(envoy_reloadable_features_vhds_overrides_rds_virtual_hosts_with_same_name);
 RUNTIME_GUARD(envoy_reloadable_features_xds_continue_on_watch_update_error);
 RUNTIME_GUARD(envoy_reloadable_features_xds_failover_to_primary_enabled);

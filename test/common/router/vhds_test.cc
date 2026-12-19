@@ -828,6 +828,71 @@ vhds:
                                        nullptr);
 }
 
+TEST_F(VhdsTest, InitialSubscriptionIsLegacyWildcardByDefault) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(default_vhds_config_);
+  testing::StrictMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  ASSERT_OK(subscription_or.status());
+  Envoy::Config::MockSubscription* mock_subscription =
+      factory_context_.cluster_manager_.subscription_factory_.subscription_;
+  ASSERT_NE(nullptr, mock_subscription);
+
+  EXPECT_CALL(*mock_subscription, accept(absl::flat_hash_set<std::string>{"my_route/*"}));
+  EXPECT_CALL(*mock_subscription, start(absl::flat_hash_set<std::string>{}));
+  init_watcher_.expectReady().Times(0);
+  init_manager_.initialize(init_watcher_);
+  ::testing::Mock::VerifyAndClearExpectations(&init_watcher_);
+  init_watcher_.expectReady();
+}
+
+TEST_F(VhdsTest, InitialSubscriptionIsRouteConfigPlaceholderWithRuntimeGuardEnabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.vhds_initial_placeholder_subscription", "true"}});
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(default_vhds_config_);
+  testing::StrictMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  ASSERT_OK(subscription_or.status());
+  Envoy::Config::MockSubscription* mock_subscription =
+      factory_context_.cluster_manager_.subscription_factory_.subscription_;
+  ASSERT_NE(nullptr, mock_subscription);
+
+  // The accepted namespace is unchanged; only the initial subscription differs.
+  EXPECT_CALL(*mock_subscription, accept(absl::flat_hash_set<std::string>{"my_route/*"}));
+  EXPECT_CALL(*mock_subscription, start(absl::flat_hash_set<std::string>{"my_route/-"}));
+  init_watcher_.expectReady().Times(0);
+  init_manager_.initialize(init_watcher_);
+  ::testing::Mock::VerifyAndClearExpectations(&init_watcher_);
+  init_watcher_.expectReady();
+}
+
+TEST_F(VhdsTest, InitialSubscriptionIsBarePlaceholderForEmptyRouteConfigName) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.vhds_initial_placeholder_subscription", "true"}});
+  auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(default_vhds_config_);
+  route_config.clear_name();
+  testing::StrictMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  ASSERT_OK(subscription_or.status());
+  Envoy::Config::MockSubscription* mock_subscription =
+      factory_context_.cluster_manager_.subscription_factory_.subscription_;
+  ASSERT_NE(nullptr, mock_subscription);
+
+  EXPECT_CALL(*mock_subscription, accept(absl::flat_hash_set<std::string>{"/*"}));
+  EXPECT_CALL(*mock_subscription, start(absl::flat_hash_set<std::string>{"-"}));
+  init_watcher_.expectReady().Times(0);
+  init_manager_.initialize(init_watcher_);
+  ::testing::Mock::VerifyAndClearExpectations(&init_watcher_);
+  init_watcher_.expectReady();
+}
+
 TEST_F(VhdsTest, ExplicitWaitForWarmOnInitTrueBlocksUntilVhdsUpdateOrFailure) {
   const auto route_config =
       TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
