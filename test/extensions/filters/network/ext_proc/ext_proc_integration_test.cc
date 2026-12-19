@@ -1248,6 +1248,112 @@ TEST_P(NetworkExtProcFilterIntegrationTest, ProcessingModesWriteSkipLegacyRuntim
   tcp_client->close();
 }
 
+// With lock_step enabled, data received while a request is in flight is held in Envoy. When the
+// external processor detaches, the held data is forwarded upstream unmodified so nothing is lost.
+TEST_P(NetworkExtProcFilterIntegrationTest, LockStepDetachIsLossless) {
+  initializeWithModifier([](auto& config) {
+    config.set_lock_step(true);
+    config.mutable_message_timeout()->set_seconds(10);
+  });
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("network_ext_proc_filter"));
+  ASSERT_TRUE(tcp_client->write("chunk1", false));
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  ProcessingRequest request;
+  waitForFirstGrpcMessage(request);
+  ASSERT_TRUE(request.has_read_data());
+  EXPECT_EQ("chunk1", request.read_data().data());
+  EXPECT_FALSE(request.read_data().end_of_stream());
+
+  // The second chunk arrives while the first request is pending and is buffered in Envoy.
+  ASSERT_TRUE(tcp_client->write("chunk2", false));
+  test_server_->waitForCounter("network_ext_proc.ext_proc_prefix.read_data_buffered", Ge(1));
+
+  // The processor answers the first request and detaches.
+  ProcessingResponse response;
+  response.mutable_read_data()->set_data("chunk1_processed");
+  response.set_close_stream_to_ext_proc_server(true);
+  processor_stream_->startGrpcStream();
+  processor_stream_->sendGrpcMessage(response);
+
+  // Upstream receives the processed first chunk followed by the original second chunk.
+  std::string upstream_data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(22, &upstream_data));
+  EXPECT_EQ("chunk1_processedchunk2", upstream_data);
+  test_server_->waitForCounter("network_ext_proc.ext_proc_prefix.read_data_flushed",
+                               testing::Eq(1));
+
+  // Subsequent data bypasses the external processor.
+  ASSERT_TRUE(tcp_client->write("chunk3", true));
+  ASSERT_TRUE(fake_upstream_connection->waitForData(28, &upstream_data));
+  EXPECT_EQ("chunk1_processedchunk2chunk3", upstream_data);
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+
+  // The external processor only ever received the first request.
+  EXPECT_EQ(1, test_server_->counter("network_ext_proc.ext_proc_prefix.read_data_sent")->value());
+  EXPECT_EQ(1, test_server_->counter("network_ext_proc.ext_proc_prefix.stream_msgs_sent")->value());
+  EXPECT_EQ(1,
+            test_server_->counter("network_ext_proc.ext_proc_prefix.read_data_buffered")->value());
+
+  ASSERT_TRUE(fake_upstream_connection->close());
+  tcp_client->close();
+}
+
+// With lock_step enabled, chunks buffered while a request is in flight are sent to the external
+// processor as a single coalesced request once the in-flight request is answered. Data buffered
+// behind the coalesced request, including end of stream, is forwarded on detach.
+TEST_P(NetworkExtProcFilterIntegrationTest, LockStepCoalescesBufferedChunks) {
+  initializeWithModifier([](auto& config) {
+    config.set_lock_step(true);
+    config.mutable_message_timeout()->set_seconds(10);
+  });
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("network_ext_proc_filter"));
+  ASSERT_TRUE(tcp_client->write("chunk1", false));
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  ProcessingRequest request1;
+  waitForFirstGrpcMessage(request1);
+  EXPECT_EQ("chunk1", request1.read_data().data());
+
+  ASSERT_TRUE(tcp_client->write("chunk2", false));
+  test_server_->waitForCounter("network_ext_proc.ext_proc_prefix.read_data_buffered", Ge(1));
+  ASSERT_TRUE(tcp_client->write("chunk3", false));
+  test_server_->waitForCounter("network_ext_proc.ext_proc_prefix.read_data_buffered", Ge(2));
+
+  sendReadGrpcMessage("chunk1_processed", false, /*first_message=*/true);
+  std::string upstream_data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(16, &upstream_data));
+  EXPECT_EQ("chunk1_processed", upstream_data);
+
+  ProcessingRequest request2;
+  ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request2));
+  ASSERT_TRUE(request2.has_read_data());
+  EXPECT_EQ("chunk2chunk3", request2.read_data().data());
+  EXPECT_FALSE(request2.read_data().end_of_stream());
+
+  // Data arriving while the coalesced request is pending is buffered again.
+  ASSERT_TRUE(tcp_client->write("chunk4", true));
+  test_server_->waitForCounter("network_ext_proc.ext_proc_prefix.read_data_buffered", Ge(3));
+
+  ProcessingResponse response;
+  response.mutable_read_data()->set_data("CHUNK2CHUNK3");
+  response.set_close_stream_to_ext_proc_server(true);
+  processor_stream_->sendGrpcMessage(response);
+
+  ASSERT_TRUE(fake_upstream_connection->waitForData(34, &upstream_data));
+  EXPECT_EQ("chunk1_processedCHUNK2CHUNK3chunk4", upstream_data);
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+
+  verifyCounters({{"read_data_sent", 2}, {"read_data_injected", 2}, {"read_data_flushed", 1}});
+
+  ASSERT_TRUE(fake_upstream_connection->close());
+  tcp_client->close();
+}
+
 } // namespace ExtProc
 } // namespace NetworkFilters
 } // namespace Extensions

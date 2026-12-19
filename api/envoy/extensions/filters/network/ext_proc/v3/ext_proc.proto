@@ -32,7 +32,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 //
 // By using the filter's processing mode, you can selectively choose which data
 // directions to process (read, write or both), allowing for efficient processing.
-// [#next-free-field: 8]
+// [#next-free-field: 9]
 message NetworkExternalProcessor {
   // The gRPC service that will process network traffic.
   // This service must implement the NetworkExternalProcessor service
@@ -70,6 +70,27 @@ message NetworkExternalProcessor {
   // See the :ref:`attribute documentation <arch_overview_attributes>`
   // for the list of supported attributes and their types.
   repeated string connection_attributes = 7;
+
+  // If set to ``true``, the filter keeps at most one ``ProcessingRequest`` in flight per
+  // direction (read and write). Data that arrives while a request is awaiting its response is
+  // buffered in Envoy, and is sent to the external processor as a single request once that
+  // response has been received. Envoy also retains the bytes of the in-flight request until its
+  // response arrives.
+  //
+  // When the external processing stream ends while the connection continues, for example when the
+  // external processor sets
+  // :ref:`close_stream_to_ext_proc_server <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingResponse.close_stream_to_ext_proc_server>`,
+  // closes the stream, or the stream fails with ``failure_mode_allow`` set to ``true``, the
+  // retained bytes that have not been processed are passed unmodified to the next filter instead
+  // of being dropped. This makes detaching from the external processor lossless regardless of the
+  // application protocol.
+  //
+  // While read data is buffered beyond the connection buffer limit, Envoy stops reading from the
+  // downstream connection until the buffered data has been sent.
+  //
+  // If unset, defaults to ``false``: every chunk of data is sent to the external processor as soon
+  // as it is received.
+  bool lock_step = 8;
 }
 
 // Options for controlling processing behavior.
