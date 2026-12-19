@@ -206,6 +206,8 @@ areas:
 
   postgres_proxy:
     title: postgres_proxy
+  proto_message_extraction:
+    title: proto_message_extraction
   proxy_protocol:
     title: proxy_protocol
 

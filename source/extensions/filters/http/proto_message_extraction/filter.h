@@ -64,7 +64,12 @@ private:
 
   const FilterConfig& filter_config_;
 
-  Extractor* extractor_ = nullptr;
+  // Shared by all streams of the method (see Extractor), so it is only used through its const
+  // interface.
+  const Extractor* extractor_ = nullptr;
+
+  // This stream's extraction results.
+  ExtractedMessageResult extraction_result_;
 
   Envoy::Extensions::HttpFilters::GrpcFieldExtraction::MessageConverterPtr request_msg_converter_ =
       nullptr;
