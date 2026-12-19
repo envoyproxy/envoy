@@ -464,10 +464,10 @@ message Bootstrap {
   // Defaults to ``false``.
   bool enable_breaking_changes_observability = 45;
 
-  // Optional CEL expression configuration for components that do not have their own
-  // per-expression CEL configuration (such as the CEL input matcher).
-  // See :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>`
-  // for more details.
+  // Optional process-wide CEL expression configuration. Currently, only the CEL input
+  // matcher honors this field; other CEL consumers are unaffected.
+  // When unset, the CEL input matcher uses the default evaluation options described in
+  // :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>`.
   core.v3.CelExpressionConfig cel_config = 46;
 }
 
