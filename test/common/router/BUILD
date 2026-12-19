@@ -244,6 +244,7 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//envoy/config:worker_config_update_notifier_interface",
         "//source/common/config:utility_lib",
         "//source/common/http:rds_lib",
         "//source/common/json:json_loader_lib",
@@ -325,6 +326,7 @@ envoy_cc_test(
     },
     deps = [
         "//envoy/config:subscription_interface",
+        "//envoy/config:worker_config_update_notifier_interface",
         "//envoy/init:manager_interface",
         "//source/common/config:api_version_lib",
         "//source/common/config:null_grpc_mux_lib",
@@ -509,6 +511,7 @@ envoy_cc_test(
         "//test/mocks/ratelimit:ratelimit_mocks",
         "//test/mocks/router:router_mocks",
         "//test/mocks/server:server_factory_context_mocks",
+        "//test/test_common:registry_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
@@ -565,6 +568,7 @@ envoy_cc_test(
         "//source/common/http:context_lib",
         "//source/common/network:application_protocol_lib",
         "//source/common/network:utility_lib",
+        "//source/common/protobuf",
         "//source/common/router:router_lib",
         "//source/common/stream_info:uint32_accessor_lib",
         "//source/common/upstream:upstream_includes",
@@ -800,7 +804,9 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//source/common/network:address_lib",
         "//source/common/router:router_lib",
+        "//source/extensions/filters/http/common:pass_through_filter_lib",
         "//test/common/http:common_lib",
         "//test/common/memory:memory_test_utility_lib",
         "//test/mocks:common_lib",

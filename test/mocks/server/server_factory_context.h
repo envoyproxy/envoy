@@ -61,6 +61,7 @@ public:
 
   MOCK_METHOD(Upstream::ClusterManager&, clusterManager, ());
   MOCK_METHOD(Config::XdsManager&, xdsManager, ());
+  MOCK_METHOD(Config::WorkerConfigUpdateNotifier&, workerConfigUpdateNotifier, ());
   MOCK_METHOD(Http::HttpServerPropertiesCacheManager&, httpServerPropertiesCacheManager, ());
   MOCK_METHOD(Event::Dispatcher&, mainThreadDispatcher, ());
   MOCK_METHOD(const Server::Options&, options, ());
@@ -163,6 +164,7 @@ public:
 
   MOCK_METHOD(Upstream::ClusterManager&, clusterManager, ());
   MOCK_METHOD(Config::XdsManager&, xdsManager, ());
+  MOCK_METHOD(Config::WorkerConfigUpdateNotifier&, workerConfigUpdateNotifier, ());
   MOCK_METHOD(Http::HttpServerPropertiesCacheManager&, httpServerPropertiesCacheManager, ());
   MOCK_METHOD(Event::Dispatcher&, mainThreadDispatcher, ());
   MOCK_METHOD(const Server::Options&, options, ());

@@ -258,6 +258,11 @@ public:
   // bridge the two. Defaults to an empty OptRef for non-WebTransport streams.
   virtual OptRef<WebTransportSession> downstreamWebTransportSession() { return {}; }
 
+  // Returns the router's selected cluster info for this upstream request, or nullptr if
+  // unavailable. Stays pinned to the router's cluster even if the downstream route cache is
+  // cleared or refreshed.
+  virtual Upstream::ClusterInfoConstSharedPtr upstreamClusterInfo() const PURE;
+
   // Returns a handle to the generic upstream.
   virtual OptRef<Router::GenericUpstream> upstream() PURE;
 
@@ -407,6 +412,23 @@ public:
    * extend or transfer ownership.
    */
   virtual Router::RouteConstSharedPtr routeSharedPtr(const Router::RouteCallback& cb) PURE;
+
+  /**
+   * Evaluates the stream's snapped route configuration against the provided request headers without
+   * mutating cached route state, stream info, tracing, or timeouts.
+   *
+   * Callers should pass a full, sanitized, canonical RequestHeaderMap (typically cloned from the
+   * stream's requestHeaders() with proposed edits applied): Envoy route matching requires headers
+   * such as x-forwarded-proto (absent x-forwarded-proto causes VirtualHostImpl to return nullptr),
+   * SRDS scope-key headers, and sanitized internal headers. Headers are evaluated as-is without
+   * re-running HCM header validation or path/host normalization (matching clearRouteCache() +
+   * route()).
+   *
+   * @return RouteConstSharedPtr the matched route for the given headers, or nullptr if the route
+   * cache is blocked (after response headers are encoded), no route configuration is available, or
+   * no route matches.
+   */
+  virtual Router::RouteConstSharedPtr findRoute(const RequestHeaderMap&) const PURE;
 
   /**
    * Clears the route cache for the current request. This must be called when a filter has modified
@@ -893,8 +915,13 @@ public:
    * This routine can be called by a filter to subscribe to watermark events on the downstream
    * stream and downstream connection.
    *
-   * Immediately after subscribing, the filter will get a high watermark callback for each
-   * outstanding backed up buffer.
+   * Immediately after subscribing (or after the active callback returns if called from inside a
+   * watermark callback), the filter will get a high watermark callback for each outstanding
+   * backed up buffer.
+   *
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
    */
   virtual void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
@@ -907,6 +934,39 @@ public:
   virtual void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
   /**
+   * This routine is called by StreamFilterSidestreamWatermarkCallbacks to subscribe a side-stream
+   * (e.g., an ext_proc gRPC stream) to watermark events on the downstream stream and downstream
+   * connection only, excluding encoder filter buffer watermarks.
+   *
+   * Unlike addDownstreamWatermarkCallbacks() (which fires on both downstream connection, stream
+   * watermarks and encoder filter buffer watermarks), side-streams must not be paused when an
+   * encoder filter buffer fills up, because the encoder filter may be waiting on the side-stream
+   * response to drain its buffer (which would cause a deadlock).
+   *
+   * Immediately after subscribing (or after the active callback returns if called from inside a
+   * watermark callback), the side-stream will get a high watermark callback for each outstanding
+   * backed up downstream stream or connection buffer.
+   *
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
+   */
+  virtual void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
+
+  /**
+   * This routine is called by StreamFilterSidestreamWatermarkCallbacks to stop subscribing a
+   * side-stream to watermark events on the downstream stream and downstream connection.
+   *
+   * It is not safe to call this from under the stack of a DownstreamWatermarkCallbacks callback.
+   */
+  virtual void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
+
+  /**
+   * Check whether any downstream stream/connection high watermark events are currently active.
+   */
+  virtual bool downstreamAboveHighWatermark() const PURE;
+
+  /**
    * This routine can be called by a filter to subscribe to watermark events on the upstream request
    * path, i.e. the aggregate back-pressure raised toward the request source via
    * onDecoderFilterAboveWriteBufferHighWatermark() (notably by the router's UpstreamRequest when
@@ -917,8 +977,13 @@ public:
    * upstream is backed up, since the connection-manager's read-disable of the downstream codec does
    * not stop such a filter.
    *
-   * Immediately after subscribing, the filter will get a high watermark callback for each
-   * outstanding high watermark.
+   * Immediately after subscribing (or after the active callback returns if called from inside a
+   * watermark callback), the filter will get a high watermark callback for each outstanding high
+   * watermark.
+   *
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
    */
   virtual void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& callbacks) PURE;
 
@@ -1124,6 +1189,11 @@ public:
 
   /**
    * Called at the end of the stream, when all data has been decoded.
+   *
+   * Note: filters must not call addDecodedData(), addDecodedTrailers(), or synchronously call
+   * continueDecoding() from decodeComplete(). Calling sendLocalReply(), resetStream(), or
+   * sendGoAwayAndClose() aborts further decoder filter chain iteration, with local replies
+   * deferred until decodeComplete() returns.
    */
   virtual void decodeComplete() {}
 };
@@ -1372,6 +1442,10 @@ public:
 
   /**
    * Called at the end of the stream, when all data has been encoded.
+   *
+   * Note: filters must not call addEncodedData(), addEncodedTrailers(), or synchronously call
+   * continueEncoding() from encodeComplete(). Calling sendLocalReply(), resetStream(), or
+   * sendGoAwayAndClose() aborts further encoder filter chain iteration.
    */
   virtual void encodeComplete() {}
 };
@@ -1471,6 +1545,17 @@ public:
    * @param filter supplies the filter to add.
    */
   virtual void addStreamFilter(Http::StreamFilterSharedPtr filter) PURE;
+
+  /**
+   * Hints how many filter factories the chain about to be created runs, so the implementation can
+   * reserve storage for the filters they add. FilterChainUtility::createFilterChainForFactories()
+   * calls this once before it runs the factories, and a filter factory should not call it. The
+   * count is the factories enabled by default, those whose config is missing included. A route may
+   * enable or disable factories, and a factory may add no filter or several, so the count is a hint
+   * and never a limit. The default implementation does nothing.
+   * @param filter_count supplies the number of filter factories enabled by default.
+   */
+  virtual void reserveFilters(uint32_t /* filter_count */) {}
 
   /**
    * Add an access log handler that is called when the stream is destroyed.

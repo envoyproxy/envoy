@@ -135,6 +135,9 @@ Http::FilterTrailersStatus Filter::encodeTrailers(Http::ResponseTrailerMap& trai
 }
 
 void Filter::onStreamComplete() {
+  if (bypass_go_) {
+    return;
+  }
   // We reuse the same flag for both onStreamComplete & log to save the space,
   // since they are exclusive and serve for the access log purpose.
   req_->is_golang_processing_log = 1;
@@ -178,6 +181,9 @@ void Filter::onDestroy() {
 
 // access_log is executed before the log of the stream filter
 void Filter::log(const Formatter::Context& log_context, const StreamInfo::StreamInfo&) {
+  if (bypass_go_) {
+    return;
+  }
   uint64_t req_header_num = 0;
   uint64_t req_header_bytes = 0;
   uint64_t req_trailer_num = 0;
@@ -249,6 +255,10 @@ GolangStatus Filter::doHeadersGo(ProcessorState& state, Http::RequestOrResponseH
   ENVOY_LOG(debug, "golang filter passing header to golang, state: {}, end_stream: {}",
             state.stateStr(), end_stream);
 
+  if (bypass_go_) {
+    return GolangStatus::Continue;
+  }
+
   initRequest();
 
   auto s = dynamic_cast<processState*>(&state);
@@ -281,6 +291,10 @@ bool Filter::doDataGo(ProcessorState& state, Buffer::Instance& data, bool end_st
   state.processData(end_stream);
 
   Buffer::Instance& buffer = state.doDataList.push(data);
+
+  if (bypass_go_) {
+    return state.handleDataGolangStatus(GolangStatus::Continue);
+  }
 
   auto s = dynamic_cast<processState*>(&state);
   auto status = dynamic_lib_->envoyGoFilterOnHttpData(
@@ -333,6 +347,10 @@ bool Filter::doTrailerGo(ProcessorState& state, Http::HeaderMap& trailers) {
   ENVOY_LOG(debug, "golang filter passing trailers to golang, state: {}", state.stateStr());
 
   state.processTrailer();
+
+  if (bypass_go_) {
+    return state.handleTrailerGolangStatus(GolangStatus::Continue);
+  }
 
   auto s = dynamic_cast<processState*>(&state);
   auto status = dynamic_lib_->envoyGoFilterOnHttpHeader(s, 1, trailers.size(), trailers.byteSize());
@@ -392,7 +410,7 @@ bool Filter::doTrailer(ProcessorState& state, Http::HeaderMap& trailers) {
 /*** APIs for go call C ***/
 
 void Filter::continueStatusInternal(ProcessorState& state, GolangStatus status) {
-  ASSERT(state.isThreadSafe());
+  ASSERT(isThreadSafe());
   auto saved_state = state.filterState();
 
   auto done = state.handleGolangStatus(status);
@@ -470,7 +488,7 @@ void Filter::sendLocalReplyInternal(
     ProcessorState& state, Http::Code response_code, absl::string_view body_text,
     std::function<void(Http::ResponseHeaderMap& headers)> modify_headers,
     Grpc::Status::GrpcStatus grpc_status, absl::string_view details) {
-  ASSERT(state.isThreadSafe());
+  ASSERT(isThreadSafe());
   ENVOY_LOG(debug, "sendLocalReply Internal, state: {}, response code: {}", state.stateStr(),
             int(response_code));
 
@@ -501,9 +519,9 @@ Filter::sendLocalReply(ProcessorState& state, Http::Code response_code, std::str
   // would re-enter the C++ state machine before handle*GolangStatus consumes the
   // returned status, tripping its ASSERT (see #44704).
   auto weak_ptr = weak_from_this();
-  state.getDispatcher().post([this, &state, weak_ptr, response_code, body_text, modify_headers,
-                              grpc_status, details] {
-    if (!weak_ptr.expired() && !hasDestroyed()) {
+  postToWorker([this, &state, weak_ptr, response_code, body_text, modify_headers, grpc_status,
+                details] {
+    if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
       sendLocalReplyInternal(state, response_code, body_text, modify_headers, grpc_status, details);
     } else {
       ENVOY_LOG(debug, "golang filter has gone or destroyed in sendLocalReply");
@@ -514,6 +532,13 @@ Filter::sendLocalReply(ProcessorState& state, Http::Code response_code, std::str
 
 CAPIStatus Filter::sendPanicReply(ProcessorState& state, absl::string_view details) {
   config_->stats().panic_error_.inc();
+  if (config_->continueOnPanic()) {
+    // A plugin that panics on every request no longer ends them, so this summary is sampled. The
+    // Go shim still logs each panic with its stack trace.
+    ENVOY_LOG_EVERY_POW_2(error, "[go_plugin_http][{}] {}", config_->pluginName(),
+                          absl::StrCat("filter paniced, continuing with error details: ", details));
+    return continueAfterPanic(state);
+  }
   ENVOY_LOG(error, "[go_plugin_http][{}] {}", config_->pluginName(),
             absl::StrCat("filter paniced with error details: ", details));
   // We choose not to pass along the details in the response because
@@ -540,11 +565,61 @@ CAPIStatus Filter::continueStatus(ProcessorState& state, GolangStatus status) {
   // would re-enter the C++ state machine before handle*GolangStatus consumes the
   // returned status, tripping its ASSERT (see #44704).
   auto weak_ptr = weak_from_this();
-  state.getDispatcher().post([this, &state, weak_ptr, status] {
-    if (!weak_ptr.expired() && !hasDestroyed()) {
+  postToWorker([this, &state, weak_ptr, status] {
+    if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
+      // A continued panic may already have finished the callback that this Continue was for.
+      if (bypass_go_ && !state.isProcessingInGo()) {
+        ENVOY_LOG(debug, "golang filter ignores a continue after a continued panic");
+        return;
+      }
       continueStatusInternal(state, status);
     } else {
       ENVOY_LOG(debug, "golang filter has gone or destroyed in continueStatus event");
+    }
+  });
+  return CAPIStatus::CAPIOK;
+}
+
+// The shim reports a panic with Go still on the stack, as Running (recovered in the callback or
+// a goroutine) or LocalReply (delayed to the next callback). Both leave the state in a Processing
+// phase, so posting a Continue resumes the stream just like an async Continue from Go.
+CAPIStatus Filter::continueAfterPanic(ProcessorState& state) {
+  if (hasDestroyed()) {
+    ENVOY_LOG(debug, "golang filter has been destroyed");
+    return CAPIStatus::CAPIFilterIsDestroy;
+  }
+  if (!state.isProcessingInGo()) {
+    ENVOY_LOG(debug, "golang filter is not processing Go");
+    return CAPIStatus::CAPINotInGo;
+  }
+
+  // Set before the post, so that a callback the worker runs in the meantime, such as an early
+  // response in the other direction, does not call Go either.
+  bypass_go_ = true;
+
+  auto weak_ptr = weak_from_this();
+  postToWorker([this, &state, weak_ptr] {
+    auto self = weak_ptr.lock();
+    if (self == nullptr || hasDestroyed()) {
+      ENVOY_LOG(debug, "golang filter has gone or destroyed in continueAfterPanic event");
+      return;
+    }
+    // The plugin may have continued or sent a local reply itself before it panicked.
+    if (!state.isProcessingInGo()) {
+      return;
+    }
+    config_->stats().panic_continued_.inc();
+    continueStatusInternal(state, GolangStatus::Continue);
+    if (hasDestroyed()) {
+      return;
+    }
+    // continueStatusInternal leaves trailers that arrived with no body waiting in WaitingData
+    // (its TODO). Pass them on, so a panic does not stall the stream until it times out.
+    if (state.filterState() == FilterState::WaitingData && state.isBufferDataEmpty() &&
+        state.trailers != nullptr) {
+      if (doTrailerGo(state, *state.trailers)) {
+        state.continueProcessing();
+      }
     }
   });
   return CAPIStatus::CAPIOK;
@@ -573,7 +648,7 @@ CAPIStatus Filter::addData(ProcessorState& state, absl::string_view data, bool i
   // Off the worker thread, we cannot touch the filter-chain buffer directly, so post a copy of
   // the data to the dispatcher; the lambda re-checks hasDestroyed() under acquire ordering since
   // onDestroy may have run between post and dispatch.
-  if (state.isThreadSafe()) {
+  if (isThreadSafe()) {
     Buffer::OwnedImpl buffer;
     buffer.add(data);
     state.addData(buffer, is_streaming);
@@ -582,8 +657,8 @@ CAPIStatus Filter::addData(ProcessorState& state, absl::string_view data, bool i
 
   auto weak_ptr = weak_from_this();
   auto data_str = std::string(data);
-  state.getDispatcher().post([this, weak_ptr, &state, data_str, is_streaming] {
-    if (!weak_ptr.expired() && !hasDestroyed()) {
+  postToWorker([this, weak_ptr, &state, data_str, is_streaming] {
+    if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
       Buffer::OwnedImpl buffer;
       buffer.add(data_str);
       state.addData(buffer, is_streaming);
@@ -615,15 +690,15 @@ CAPIStatus Filter::injectData(ProcessorState& state, absl::string_view data) {
     return CAPIStatus::CAPIInvalidPhase;
   }
 
-  if (state.isThreadSafe()) {
+  if (isThreadSafe()) {
     ENVOY_LOG(error, "injectData is not supported when calling inside the callback context");
     return CAPIStatus::CAPIInvalidScene;
   }
 
   auto data_to_write = std::make_shared<Buffer::OwnedImpl>(data);
   auto weak_ptr = weak_from_this();
-  state.getDispatcher().post([this, &state, weak_ptr, data_to_write] {
-    if (!weak_ptr.expired() && !hasDestroyed()) {
+  postToWorker([this, &state, weak_ptr, data_to_write] {
+    if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
       ENVOY_LOG(debug, "golang filter inject data to filter chain, length: {}",
                 data_to_write->length());
       state.injectDataToFilterChain(*data_to_write, false);
@@ -737,7 +812,7 @@ CAPIStatus Filter::setHeader(ProcessorState& state, absl::string_view key, absl:
     return CAPIStatus::CAPIInvalidPhase;
   }
 
-  if (state.isThreadSafe()) {
+  if (isThreadSafe()) {
     // it's safe to write header in the safe thread.
     switch (act) {
     case HeaderAdd:
@@ -760,8 +835,8 @@ CAPIStatus Filter::setHeader(ProcessorState& state, absl::string_view key, absl:
     // dispatch a callback to write header in the envoy safe thread, to make the write operation
     // safety. otherwise, there might be race between reading in the envoy worker thread and writing
     // in the Go thread.
-    state.getDispatcher().post([this, headers, weak_ptr, key_str, value_str, act] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+    postToWorker([this, headers, weak_ptr, key_str, value_str, act] {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         switch (act) {
         case HeaderAdd:
           headers->addCopy(Http::LowerCaseString(key_str), value_str);
@@ -799,7 +874,7 @@ CAPIStatus Filter::removeHeader(ProcessorState& state, absl::string_view key) {
     ENVOY_LOG(debug, "invoking cgo api at invalid state: {}", __func__);
     return CAPIStatus::CAPIInvalidPhase;
   }
-  if (state.isThreadSafe()) {
+  if (isThreadSafe()) {
     // it's safe to write header in the safe thread.
     headers->remove(Http::LowerCaseString(key));
   } else {
@@ -810,8 +885,8 @@ CAPIStatus Filter::removeHeader(ProcessorState& state, absl::string_view key) {
     // dispatch a callback to write header in the envoy safe thread, to make the write operation
     // safety. otherwise, there might be race between reading in the envoy worker thread and writing
     // in the Go thread.
-    state.getDispatcher().post([this, weak_ptr, headers, key_str] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+    postToWorker([this, weak_ptr, headers, key_str] {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         headers->remove(Http::LowerCaseString(key_str));
       } else {
         ENVOY_LOG(debug, "golang filter has gone or destroyed in removeHeader");
@@ -924,7 +999,7 @@ CAPIStatus Filter::setTrailer(ProcessorState& state, absl::string_view key, absl
     ENVOY_LOG(debug, "invoking cgo api at invalid state: {}", __func__);
     return CAPIStatus::CAPIInvalidPhase;
   }
-  if (state.isThreadSafe()) {
+  if (isThreadSafe()) {
     switch (act) {
     case HeaderAdd:
       trailers->addCopy(Http::LowerCaseString(key), value);
@@ -946,8 +1021,8 @@ CAPIStatus Filter::setTrailer(ProcessorState& state, absl::string_view key, absl
     // dispatch a callback to write trailer in the envoy safe thread, to make the write operation
     // safety. otherwise, there might be race between reading in the envoy worker thread and
     // writing in the Go thread.
-    state.getDispatcher().post([this, trailers, weak_ptr, key_str, value_str, act] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+    postToWorker([this, trailers, weak_ptr, key_str, value_str, act] {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         switch (act) {
         case HeaderAdd:
           trailers->addCopy(Http::LowerCaseString(key_str), value_str);
@@ -982,7 +1057,7 @@ CAPIStatus Filter::removeTrailer(ProcessorState& state, absl::string_view key) {
     ENVOY_LOG(debug, "invoking cgo api at invalid state: {}", __func__);
     return CAPIStatus::CAPIInvalidPhase;
   }
-  if (state.isThreadSafe()) {
+  if (isThreadSafe()) {
     trailers->remove(Http::LowerCaseString(key));
   } else {
     // should deep copy the string_view before post to dispatcher callback.
@@ -992,8 +1067,8 @@ CAPIStatus Filter::removeTrailer(ProcessorState& state, absl::string_view key) {
     // dispatch a callback to write trailer in the envoy safe thread, to make the write operation
     // safety. otherwise, there might be race between reading in the envoy worker thread and writing
     // in the Go thread.
-    state.getDispatcher().post([this, trailers, weak_ptr, key_str] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+    postToWorker([this, trailers, weak_ptr, key_str] {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         trailers->remove(Http::LowerCaseString(key_str));
       } else {
         ENVOY_LOG(debug, "golang filter has gone or destroyed in removeTrailer");
@@ -1028,7 +1103,7 @@ CAPIStatus Filter::setUpstreamOverrideHost(ProcessorState& state, absl::string_v
     return CAPIStatus::CAPIInvalidIPAddress;
   }
 
-  if (state.isThreadSafe()) {
+  if (isThreadSafe()) {
     // it's safe to write header in the safe thread.
     s->setUpstreamOverrideHost(
         Upstream::LoadBalancerContext::OverrideHost{std::string(host), strict});
@@ -1040,8 +1115,8 @@ CAPIStatus Filter::setUpstreamOverrideHost(ProcessorState& state, absl::string_v
     // dispatch a callback to write header in the envoy safe thread, to make the write operation
     // safety. otherwise, there might be race between reading in the envoy worker thread and writing
     // in the Go thread.
-    state.getDispatcher().post([this, s, weak_ptr, host_str, strict] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+    postToWorker([this, s, weak_ptr, host_str, strict] {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         s->setUpstreamOverrideHost(
             Upstream::LoadBalancerContext::OverrideHost{std::string(host_str), strict});
       } else {
@@ -1063,8 +1138,8 @@ CAPIStatus Filter::clearRouteCache(bool refresh) {
   } else {
     ENVOY_LOG(debug, "golang filter posting clear route cache callback");
     auto weak_ptr = weak_from_this();
-    getDispatcher().post([this, weak_ptr, refresh] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+    postToWorker([this, weak_ptr, refresh] {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         clearRouteCacheInternal(refresh);
       } else {
         ENVOY_LOG(info, "golang filter has gone or destroyed in clearRouteCache");
@@ -1388,7 +1463,7 @@ CAPIStatus Filter::getDynamicMetadata(const std::string& filter_name, uint64_t* 
     ENVOY_LOG(debug, "golang filter getDynamicMetadata posting request to dispatcher");
     getDispatcher().post([this, weak_ptr, filter_name, buf_data, buf_len] {
       ENVOY_LOG(debug, "golang filter getDynamicMetadata request in worker thread");
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         populateSliceWithMetadata(filter_name, buf_data, buf_len);
         dynamic_lib_->envoyGoRequestSemaDec(req_);
       } else {
@@ -1427,8 +1502,8 @@ CAPIStatus Filter::setDynamicMetadata(std::string filter_name, std::string key,
     // Since go only waits for the CAPI return code we need to create a deep copy
     // of the buffer slice and pass that to the dispatcher.
     auto buff_copy = std::string(buf);
-    getDispatcher().post([this, weak_ptr, filter_name, key, buff_copy] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+    postToWorker([this, weak_ptr, filter_name, key, buff_copy] {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         ASSERT(isThreadSafe());
         setDynamicMetadataInternal(filter_name, key, buff_copy);
       } else {
@@ -1470,8 +1545,8 @@ CAPIStatus Filter::setStringFilterState(absl::string_view key, absl::string_view
     auto key_str = std::string(key);
     auto filter_state = std::make_shared<Router::StringAccessorImpl>(value);
     auto weak_ptr = weak_from_this();
-    getDispatcher().post([this, weak_ptr, key_str, filter_state, life_span, stream_sharing] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+    postToWorker([this, weak_ptr, key_str, filter_state, life_span, stream_sharing] {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         streamInfo().filterState()->setData(
             key_str, filter_state, static_cast<StreamInfo::FilterState::LifeSpan>(life_span),
             static_cast<StreamInfo::StreamSharingMayImpactPooling>(stream_sharing));
@@ -1503,7 +1578,7 @@ CAPIStatus Filter::getStringFilterState(absl::string_view key, uint64_t* value_d
     auto key_str = std::string(key);
     auto weak_ptr = weak_from_this();
     getDispatcher().post([this, weak_ptr, key_str, value_data, value_len] {
-      if (!weak_ptr.expired() && !hasDestroyed()) {
+      if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
         auto go_filter_state =
             streamInfo().filterState()->getDataReadOnly<Router::StringAccessor>(key_str);
         if (go_filter_state) {
@@ -1539,7 +1614,7 @@ CAPIStatus Filter::getStringProperty(absl::string_view path, uint64_t* value_dat
 
   auto weak_ptr = weak_from_this();
   getDispatcher().post([this, weak_ptr, path, value_data, value_len, rc] {
-    if (!weak_ptr.expired() && !hasDestroyed()) {
+    if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
       *rc = getStringPropertyCommon(path, value_data, value_len);
       dynamic_lib_->envoyGoRequestSemaDec(req_);
     } else {
@@ -1751,7 +1826,7 @@ CAPIStatus Filter::getSecret(const absl::string_view name, uint64_t* value_data,
     getDispatcher().post(
         [this, populateFilter, weak_ptr, name = std::string(name), value_data, value_len] {
           ENVOY_LOG(debug, "golang filter getSecret request in worker thread");
-          if (!weak_ptr.expired() && !hasDestroyed()) {
+          if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
             populateFilter(*this, name, value_data, value_len);
             dynamic_lib_->envoyGoRequestSemaDec(req_);
           } else {
@@ -1802,6 +1877,8 @@ FilterConfig::FilterConfig(
     : plugin_name_(proto_config.plugin_name()), so_id_(proto_config.library_id()),
       so_path_(proto_config.library_path()), plugin_config_(proto_config.plugin_config()),
       concurrency_(context.serverFactoryContext().options().concurrency()),
+      continue_on_panic_(proto_config.panic_policy() ==
+                         envoy::extensions::filters::http::golang::v3alpha::Config::CONTINUE),
       stats_(GolangFilterStats::generateStats(stats_prefix, context.scope())), dso_lib_(dso_lib),
       // The metrics that the Go plugin defines itself are named by the plugin alone and are not
       // related to the stat prefix of this filter, so they live in a scope of their own that is

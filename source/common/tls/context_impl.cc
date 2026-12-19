@@ -26,7 +26,6 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/utility.h"
-#include "source/common/tls/cert_compression.h"
 #include "source/common/tls/cert_validator/factory.h"
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
@@ -72,7 +71,11 @@ ContextImpl::ContextImpl(
     const std::vector<std::reference_wrapper<const Ssl::TlsCertificateConfig>>& tls_certificates,
     Server::Configuration::CommonFactoryContext& factory_context,
     Ssl::ContextAdditionalInitFunc additional_init, absl::Status& creation_status)
-    : scope_(scope), stats_(generateSslStats(scope)), factory_context_(factory_context),
+    : certificate_stats_scope_(
+          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_stats_scope")
+              ? scope.createScope("")
+              : nullptr),
+      scope_(scope), stats_(generateSslStats(scope)), factory_context_(factory_context),
       tls_max_version_(config.maxProtocolVersion()),
       builtin_stat_names_(getTlsBuiltinStatNames(factory_context)),
       capabilities_(config.capabilities()), tls_keylog_local_(config.tlsKeyLogLocal()),
@@ -88,8 +91,9 @@ ContextImpl::ContextImpl(
     return;
   }
 
+  // Validators only use the scope for the stats of their CA certificates.
   auto validator_or_error = cert_validator_factory->createCertValidator(
-      config.certificateValidationContext(), stats_, factory_context_, scope);
+      config.certificateValidationContext(), stats_, factory_context_, certificateStatsScope());
   SET_AND_RETURN_IF_NOT_OK(validator_or_error.status(), creation_status);
   cert_validator_ = std::move(*validator_or_error);
 
@@ -157,18 +161,10 @@ ContextImpl::ContextImpl(
           capabilities_.provides_sigalgs ? "" : config.signatureAlgorithms(), ctx.ssl_ctx_.get());
       RETURN_ONLY_IF_NOT_OK_REF(creation_status);
     }
-
-    // Register certificate compression algorithms to reduce TLS handshake size (RFC 8879).
-    // Priority: brotli > zlib (brotli generally provides best compression for certs).
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.tls_certificate_compression_brotli")) {
-      CertCompression::registerBrotli(ctx.ssl_ctx_.get());
-      CertCompression::registerZlib(ctx.ssl_ctx_.get());
-    }
   }
 
   auto verify_mode_or_error = cert_validator_->initializeSslContexts(
-      ssl_contexts, config.capabilities().provides_certificates, scope);
+      ssl_contexts, config.capabilities().provides_certificates, certificateStatsScope());
   SET_AND_RETURN_IF_NOT_OK(verify_mode_or_error.status(), creation_status);
   auto verify_mode = verify_mode_or_error.value();
 
@@ -236,7 +232,7 @@ ContextImpl::ContextImpl(
       ctx.certificate_name_ = tls_certificate.certificateName();
       Stats::Gauge& expiration_gauge =
           Extensions::TransportSockets::Tls::createCertificateExpirationGauge(
-              scope, ctx.certificate_name_);
+              certificateStatsScope(), ctx.certificate_name_);
       expiration_gauge.set(Utility::getExpirationUnixTime(ctx.cert_chain_.get()).count());
 
       // The must staple extension means the certificate promises to carry
@@ -250,6 +246,8 @@ ContextImpl::ContextImpl(
 
       bssl::UniquePtr<EVP_PKEY> public_key(X509_get_pubkey(ctx.cert_chain_.get()));
       const int pkey_id = EVP_PKEY_id(public_key.get());
+      ctx.pkey_type_ = pkey_id;
+      ctx.pkey_bits_ = EVP_PKEY_bits(public_key.get());
       switch (pkey_id) {
       case EVP_PKEY_EC: {
         // We only support P-256, P-384 or P-521 ECDSA today.
@@ -594,9 +592,12 @@ void ContextImpl::logHandshake(SSL* ssl) const {
                builtin_stat_names_->unknown_ssl_algorithm_);
   }
 
+  // The SSL objects that QUIC uses have no SslExtendedSocketInfo, so only TCP TLS connections count
+  // the local signature algorithm.
   const auto* extended_socket_info = reinterpret_cast<const Envoy::Ssl::SslExtendedSocketInfo*>(
       SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
-  const uint16_t local_sigalg_id = extended_socket_info->localSignatureAlgorithm();
+  const uint16_t local_sigalg_id =
+      extended_socket_info != nullptr ? extended_socket_info->localSignatureAlgorithm() : 0;
   if (local_sigalg_id) {
     incCounter(builtin_stat_names_->ssl_local_sigalgs_, builtin_stat_names_->ssl_sigalg_tag_name_,
                absl::NullSafeStringView(
@@ -604,8 +605,10 @@ void ContextImpl::logHandshake(SSL* ssl) const {
                builtin_stat_names_->unknown_ssl_algorithm_);
   }
 
-  bssl::UniquePtr<X509> cert(SSL_get_peer_certificate(ssl));
-  if (!cert.get()) {
+  // Check the CRYPTO_BUFFER chain rather than SSL_get_peer_certificate(): the latter is always
+  // null on the CRYPTO_BUFFER-based SSL objects that QUIC uses. BoringSSL leaves the chain null
+  // when the peer sends no certificate.
+  if (SSL_get0_peer_certificates(ssl) == nullptr) {
     stats_.no_certificate_.inc();
   }
 }
@@ -720,24 +723,21 @@ ValidationResults ContextImpl::customVerifyCertChainForQuic(
 
 namespace Ssl {
 
-bool TlsContext::isCipherEnabled(uint16_t cipher_id, uint16_t client_version) const {
+const SSL_CIPHER* TlsContext::getEnabledCipher(uint16_t cipher_id, uint16_t client_version) const {
   const SSL_CIPHER* c = SSL_get_cipher_by_value(cipher_id);
   if (c == nullptr) {
-    return false;
+    return nullptr;
   }
   // Skip TLS 1.2 only ciphersuites unless the client supports it.
   if (SSL_CIPHER_get_min_version(c) > client_version) {
-    return false;
-  }
-  if (SSL_CIPHER_get_auth_nid(c) != NID_auth_ecdsa) {
-    return false;
+    return nullptr;
   }
   for (const SSL_CIPHER* our_c : SSL_CTX_get_ciphers(ssl_ctx_.get())) {
     if (SSL_CIPHER_get_id(our_c) == SSL_CIPHER_get_id(c)) {
-      return true;
+      return c;
     }
   }
-  return false;
+  return nullptr;
 }
 
 absl::Status

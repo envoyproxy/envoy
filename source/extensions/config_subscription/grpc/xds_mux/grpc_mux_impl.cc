@@ -287,7 +287,11 @@ template <class S, class F, class RQ, class RS>
 void GrpcMuxImpl<S, F, RQ, RS>::removeWatch(const std::string& type_url, Watch* watch) {
   // Drops every name of the watch, including the wildcard, unlike updateWatch() with no names.
   setWatchInterest(type_url, watch, {});
-  watchMapFor(type_url).removeWatch(watch);
+  WatchMap& watch_map = watchMapFor(type_url);
+  watch_map.removeWatch(watch);
+  if (!watch_map.hasWatches()) {
+    subscriptionStateFor(type_url).onAllWatchesRemoved();
+  }
 }
 
 template <class S, class F, class RQ, class RS>
@@ -385,7 +389,13 @@ void GrpcMuxImpl<S, F, RQ, RS>::genericHandleResponse(const std::string& type_ur
     }
   }
 
-  pausable_ack_queue_.push(sub->second->handleResponse(response_proto));
+  // Watch callbacks may add a type, which invalidates `sub`; the state itself stays put.
+  S& sub_state = *sub->second;
+  pausable_ack_queue_.push(sub_state.handleResponse(response_proto));
+  if (!watchMapFor(type_url).hasWatches()) {
+    // The last watch may have gone during this update, or before the response arrived.
+    sub_state.onAllWatchesRemoved();
+  }
   trySendDiscoveryRequests();
   Memory::Utils::tryShrinkHeap();
 }
@@ -551,7 +561,9 @@ GrpcMuxDelta::GrpcMuxDelta(GrpcMuxContext& grpc_mux_context)
                   grpc_mux_context) {}
 
 GrpcMuxSotw::GrpcMuxSotw(GrpcMuxContext& grpc_mux_context)
-    : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(grpc_mux_context.dispatcher_),
+    : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(
+                      grpc_mux_context.dispatcher_, grpc_mux_context.scope_,
+                      grpc_mux_context.reuse_unchanged_resources_),
                   grpc_mux_context) {}
 
 Config::GrpcMuxWatchPtr NullGrpcMuxImpl::addWatch(const std::string&,
@@ -660,7 +672,8 @@ public:
         /*target_xds_authority_=*/"",
         /*eds_resources_cache_=*/std::make_unique<EdsResourcesCacheImpl>(dispatcher),
         /*skip_subsequent_node_=*/ads_config.set_node_on_first_message_only(),
-        /*load_stats_reporter_factory_=*/load_stats_reporter_factory};
+        /*load_stats_reporter_factory_=*/load_stats_reporter_factory,
+        /*reuse_unchanged_resources_=*/ads_config.reuse_unchanged_resources()};
     return std::make_shared<GrpcMuxSotw>(grpc_mux_context);
   }
 };

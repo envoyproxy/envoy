@@ -51,12 +51,16 @@ message UpstreamReverseConnectionSocketInterface {
   // socket handoff, tunnel close, and post-handoff HTTP/2 keepalive timeout observations.
   repeated config.accesslog.v3.AccessLog access_log = 6;
 
-  // Maximum number of concurrently accepted reverse connections per node (and per tenant
-  // when tenant isolation is enabled). The cap is only consulted for reverse tunnel network
-  // filters that opt in via ``enable_connection_limit``; filters that leave it disabled ignore it.
-  // The cap is enforced per worker thread, so the effective ceiling is roughly this value
-  // multiplied by the number of workers; it is also only approximate when rebalancing is enabled.
-  // Defaults to 0; combined with ``enable_connection_limit: true`` a value of 0 rejects all
-  // connections, so set a non-zero value whenever a filter enables the limit.
+  // Default maximum number of concurrently accepted reverse connections per node (and per tenant
+  // when tenant isolation is enabled). The cap applies to reverse tunnel network filters that set
+  // ``enable_connection_limit`` and leave their own :ref:`max_connections_per_node
+  // <envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.max_connections_per_node>`
+  // at ``0``; other filters ignore it. It is enforced per worker thread against the worker's count
+  // of the node's live tunnels, which every filter chain shares, so the effective ceiling is
+  // roughly this value multiplied by the number of workers. It is approximate: a tunnel counts
+  // only once its handshake response is flushed, so concurrent handshakes can all pass it, and
+  // with rebalancing a tunnel is checked on one worker and counted on another.
+  // Defaults to 0. A filter that sets ``enable_connection_limit`` with no cap of its own is
+  // rejected at load while this is 0.
   uint32 max_connections_per_node = 7;
 }

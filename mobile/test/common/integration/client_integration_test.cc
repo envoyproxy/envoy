@@ -197,6 +197,9 @@ public:
   }
 
   void basicTest();
+  // Sends a POST with a body larger than the default request body buffer limit and a 5xx retry
+  // policy, then answers the first upstream request with a 503.
+  void sendLargePostAndFailFirstAttempt();
   void trickleTest(bool final_chunk_has_data);
   void explicitFlowControlWithCancels(uint32_t body_size = 1000, bool terminate_engine = false);
 
@@ -1620,6 +1623,66 @@ TEST_P(ClientIntegrationTest, TimeoutOnResponsePath) {
   if (upstreamProtocol() != Http::CodecType::HTTP1) {
     ASSERT_TRUE(upstream_request_->waitForReset());
   }
+}
+
+void ClientIntegrationTest::sendLargePostAndFailFirstAttempt() {
+  default_request_headers_.setMethod("POST");
+  default_request_headers_.addCopy(Http::Headers::get().EnvoyRetryOn, "5xx");
+  stream_ = createNewStream(createDefaultStreamCallbacks());
+  stream_->sendHeaders(std::make_unique<Http::TestRequestHeaderMapImpl>(default_request_headers_),
+                       false);
+  stream_->sendData(std::make_unique<Buffer::OwnedImpl>(std::string(8192, 'a')));
+  stream_->close(Http::Utility::createRequestTrailerMapPtr());
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*BaseIntegrationTest::dispatcher_,
+                                                        upstream_connection_));
+  ASSERT_TRUE(
+      upstream_connection_->waitForNewStream(*BaseIntegrationTest::dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*BaseIntegrationTest::dispatcher_));
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, false);
+}
+
+// With the default request body buffer limit, a request whose body exceeds the limit is not
+// buffered for retries, so the 503 reaches the application.
+TEST_P(ClientIntegrationTest, LargePostNotRetriedWithDefaultRequestBodyBufferLimit) {
+  autonomous_upstream_ = false;
+  initialize();
+
+  ASSERT_NO_FATAL_FAILURE(sendLargePostAndFailFirstAttempt());
+  upstream_request_->encodeData(0, true);
+  terminal_callback_.waitReady();
+
+  ASSERT_EQ(cc_.on_error_calls_, 0);
+  ASSERT_EQ(cc_.status_, "503");
+  ASSERT_EQ(cc_.on_complete_calls_, 1);
+}
+
+// With the request body buffer limit raised above the body size, the same request is retried and
+// the application only sees the successful attempt.
+TEST_P(ClientIntegrationTest, LargePostRetriedWithRaisedRequestBodyBufferLimit) {
+  builder_.setRequestBodyBufferLimitBytes(16384);
+  autonomous_upstream_ = false;
+  initialize();
+
+  ASSERT_NO_FATAL_FAILURE(sendLargePostAndFailFirstAttempt());
+  if (upstreamProtocol() == Http::CodecType::HTTP1) {
+    ASSERT_TRUE(upstream_connection_->waitForDisconnect());
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*BaseIntegrationTest::dispatcher_,
+                                                          upstream_connection_));
+  } else {
+    ASSERT_TRUE(upstream_request_->waitForReset());
+  }
+  ASSERT_TRUE(
+      upstream_connection_->waitForNewStream(*BaseIntegrationTest::dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*BaseIntegrationTest::dispatcher_));
+  EXPECT_EQ(8192U, upstream_request_->bodyLength());
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  terminal_callback_.waitReady();
+
+  ASSERT_EQ(cc_.on_error_calls_, 0);
+  ASSERT_EQ(cc_.status_, "200");
+  ASSERT_EQ(cc_.on_headers_calls_, 1);
+  ASSERT_EQ(cc_.on_complete_calls_, 1);
 }
 
 TEST_P(ClientIntegrationTest, ResetWithBidiTraffic) {

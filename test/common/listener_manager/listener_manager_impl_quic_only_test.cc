@@ -224,12 +224,10 @@ filter_chain_matcher:
   auto& quic_socket_factory = dynamic_cast<const Quic::QuicServerTransportSocketFactory&>(
       filter_chain->transportSocketFactory());
   EXPECT_TRUE(quic_socket_factory.implementsSecureTransport());
-  auto [cert, key, selected_counter] = quic_socket_factory.getTlsCertificateAndKey("", nullptr);
+  auto [cert, key] =
+      quic_socket_factory.getTlsCertificateAndKey("", nullptr, /*count_selection=*/false);
   EXPECT_TRUE(cert != nullptr);
   EXPECT_TRUE(key != nullptr);
-  // Looking up the certificate does not count a selection.
-  ASSERT_NE(nullptr, selected_counter);
-  EXPECT_EQ(0, selected_counter->value());
   EXPECT_TRUE(listener_factory_.socket_->socket_is_open_);
 
   // Stop listening shouldn't close the socket.
@@ -595,7 +593,8 @@ udp_listener_config:
 
 #if defined(ENVOY_ENABLE_QUIC)
   EXPECT_THROW_WITH_REGEX(addOrUpdateListener(listener_proto), EnvoyException,
-                          "wrong transport socket config specified for quic transport socket");
+                          "Unable to unpack as "
+                          "envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport");
 #else
   EXPECT_THROW_WITH_REGEX(addOrUpdateListener(listener_proto), EnvoyException,
                           "QUIC is configured but not enabled in the build.");

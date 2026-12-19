@@ -30,6 +30,7 @@
 #include "source/common/common/cleanup.h"
 #include "source/common/common/logger_delegates.h"
 #include "source/common/common/perf_tracing.h"
+#include "source/common/config/worker_config_update_notifier_impl.h"
 #include "source/common/grpc/async_client_manager_impl.h"
 #include "source/common/grpc/context_impl.h"
 #include "source/common/http/context_impl.h"
@@ -188,6 +189,9 @@ public:
   // Configuration::ServerFactoryContext
   Upstream::ClusterManager& clusterManager() override { return server_.clusterManager(); }
   Config::XdsManager& xdsManager() override { return server_.xdsManager(); }
+  Config::WorkerConfigUpdateNotifier& workerConfigUpdateNotifier() override {
+    return *Config::WorkerConfigUpdateNotifierImpl::get(singletonManager());
+  }
   Http::HttpServerPropertiesCacheManager& httpServerPropertiesCacheManager() override {
     return server_.httpServerPropertiesCacheManager();
   }
@@ -462,51 +466,6 @@ private:
   std::unique_ptr<perfetto::TracingSession> tracing_session_{};
   os_fd_t tracing_fd_{INVALID_HANDLE};
 #endif
-};
-
-// Local implementation of Stats::MetricSnapshot used to flush metrics to sinks. We could
-// potentially have a single class instance held in a static and have a clear() method to avoid some
-// vector constructions and reservations, but I'm not sure it's worth the extra complexity until it
-// shows up in perf traces.
-// TODO(mattklein123): One thing we probably want to do is switch from returning vectors of metrics
-//                     to a lambda based callback iteration API. This would require less vector
-//                     copying and probably be a cleaner API in general.
-class MetricSnapshotImpl : public Stats::MetricSnapshot {
-public:
-  // MetricSnapshotImpl captures a snapshot of metrics by latching the delta usage, and optionally
-  // marking the stats as used.
-  explicit MetricSnapshotImpl(Stats::Store& store, Upstream::ClusterManager& cluster_manager,
-                              TimeSource& time_source);
-
-  // Stats::MetricSnapshot
-  const std::vector<CounterSnapshot>& counters() override { return counters_; }
-  const std::vector<std::reference_wrapper<const Stats::Gauge>>& gauges() override {
-    return gauges_;
-  };
-  const std::vector<std::reference_wrapper<const Stats::ParentHistogram>>& histograms() override {
-    return histograms_;
-  }
-  const std::vector<std::reference_wrapper<const Stats::TextReadout>>& textReadouts() override {
-    return text_readouts_;
-  }
-  const std::vector<Stats::PrimitiveCounterSnapshot>& hostCounters() override {
-    return host_counters_;
-  }
-  const std::vector<Stats::PrimitiveGaugeSnapshot>& hostGauges() override { return host_gauges_; }
-  SystemTime snapshotTime() const override { return snapshot_time_; }
-
-private:
-  std::vector<Stats::CounterSharedPtr> snapped_counters_;
-  std::vector<CounterSnapshot> counters_;
-  std::vector<Stats::GaugeSharedPtr> snapped_gauges_;
-  std::vector<std::reference_wrapper<const Stats::Gauge>> gauges_;
-  std::vector<Stats::ParentHistogramSharedPtr> snapped_histograms_;
-  std::vector<std::reference_wrapper<const Stats::ParentHistogram>> histograms_;
-  std::vector<Stats::TextReadoutSharedPtr> snapped_text_readouts_;
-  std::vector<std::reference_wrapper<const Stats::TextReadout>> text_readouts_;
-  std::vector<Stats::PrimitiveCounterSnapshot> host_counters_;
-  std::vector<Stats::PrimitiveGaugeSnapshot> host_gauges_;
-  SystemTime snapshot_time_;
 };
 
 } // namespace Server

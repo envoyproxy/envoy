@@ -141,6 +141,14 @@ void populateRetryAfterHeader(const Filters::Common::RateLimit::DescriptorStatus
   }
 }
 
+void removeRateLimitHeaders(Http::ResponseHeaderMap& headers) {
+  const auto& x_rl = HttpFilters::Common::RateLimit::XRateLimitHeaders::get();
+  headers.remove(x_rl.XRateLimitLimit);
+  headers.remove(x_rl.XRateLimitRemaining);
+  headers.remove(x_rl.XRateLimitReset);
+  headers.remove(HttpFilters::Common::RateLimit::RetryAfterHeaders::get().RetryAfter);
+}
+
 uint64_t XRateLimitHeaderUtils::convertRateLimitUnit(
     const envoy::service::ratelimit::v3::RateLimitResponse::RateLimit::Unit unit) {
   switch (unit) {

@@ -124,25 +124,8 @@ To establish reverse tunnels to multiple upstream clusters simultaneously, use t
 field on the listener. Each address in this list specifies an additional upstream cluster and the number
 of connections to establish to each of its resolved endpoints.
 
-.. code-block:: yaml
-
-  name: multi_cluster_listener
-  address:
-    socket_address:
-      address: "rc://node-1:downstream-cluster:tenant-a@cluster-a:2"
-      port_value: 0
-  additional_addresses:
-  - address:
-      socket_address:
-        address: "rc://node-1:downstream-cluster:tenant-a@cluster-b:3"
-        port_value: 0
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: tcp
-        cluster: dynamic_cluster
+.. yamlinclude:: _include/reverse-tunnel-initiator.yaml
+    :path: static_resources.listeners[name=multi_cluster_listener]
 
 This configuration establishes:
 
@@ -156,31 +139,13 @@ This configuration establishes:
 TLS configuration
 ~~~~~~~~~~~~~~~~~
 
-For secure reverse tunnel establishment, configure a TLS transport socket on the upstream cluster.
-The example below shows mutual TLS (mTLS) configuration with certificate pinning:
+For secure reverse tunnel establishment, configure a TLS transport socket on each upstream cluster
+the listener connects to. The example below shows mutual TLS (mTLS) configuration with certificate
+pinning on ``cluster-a`` (``cluster-b`` is configured the same way):
 
-.. code-block:: yaml
-
-  name: upstream-cluster
-  type: STRICT_DNS
-  connect_timeout: 30s
-  transport_socket:
-    name: envoy.transport_sockets.tls
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
-      common_tls_context:
-        tls_certificates:
-        - certificate_chain:
-            filename: "/etc/ssl/certs/client-cert.pem"
-          private_key:
-            filename: "/etc/ssl/private/client-key.pem"
-        validation_context:
-          trusted_ca:
-            filename: "/etc/ssl/certs/ca-cert.pem"
-          verify_certificate_spki:
-          - "NdQcW/8B5PcygH/5tnDNXeA2WS/2JzV3K1PKz7xQlKo="
-        alpn_protocols: ["http/1.1"]
-      sni: upstream-envoy.example.com
+.. yamlinclude:: _include/reverse-tunnel-initiator.yaml
+    :path: static_resources.clusters[name=cluster-a]
+    :emphasize: transport_socket
 
 This configuration provides mutual TLS authentication between the initiator and responder Envoys.
 The client certificate authenticates the initiator when the responder's tunnel listener sets
@@ -264,7 +229,10 @@ The dynamic metadata namespace is ``envoy.reverse_tunnel.lifecycle``. The emitte
 ``initiator_connection_id``, ``fd``, ``socket_state``, and, when relevant, ``handoff_kind`` or
 ``close_reason``. ``worker`` is the acceptor's own worker thread, while ``initiator_worker_id`` and
 ``initiator_connection_id`` are the worker and connection identifiers advertised by the initiator in
-the handshake (empty when the initiator does not advertise them).
+the handshake (empty when the initiator does not advertise them). Envoy's initiator advertises its
+per-connection UUID (``connection_key`` in the initiator's lifecycle logs), so the two sides can be
+joined on ``initiator_connection_id`` = ``connection_key`` (along with ``initiator_worker_id`` =
+``worker_id``).
 
 **Socket state values** (the ``socket_state`` field):
 
@@ -327,6 +295,26 @@ shutdown. An initiator that restarts or drains closes its idle tunnels, so ``idl
   idle_ping_write_failure, Counter, Idle tunnels closed because an ``RPING`` write failed.
   idle_ping_timeout, Counter, Idle tunnels closed because ``RPING`` probes went unanswered.
   idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a five-byte read that was not ``RPING``.
+
+.. _config_reverse_tunnel_idle_socket_stats:
+
+Idle socket statistics
+~~~~~~~~~~~~~~~~~~~~~~
+
+With ``enable_detailed_stats`` set, the upstream socket interface keeps a gauge per worker and cluster,
+``<stat_prefix>.<worker>.idle.cluster.<cluster>``, of the cluster's idle tunnels that a request on that
+worker can take. A request can only take an idle tunnel of its own worker, so a worker can run out of a
+cluster's tunnels while others still hold some, and these gauges show which one.
+
+A request for a cluster reaches a node through the cluster of the node's first tunnel on that worker,
+so each of the node's tunnels there counts under that cluster, while the per-worker connection gauge
+``<stat_prefix>.<worker>.cluster.<cluster>`` counts each tunnel, idle or in use, under its own cluster.
+With tenant isolation, the gauge sums every tenant's idle tunnels for the cluster, though a request
+takes only its own tenant's. Tunnels accepted by a ``reverse_tunnel`` filter with
+:ref:`skip_detailed_stats
+<envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.skip_detailed_stats>`
+set are not counted, and create no gauge. Otherwise, a worker has no idle gauge for a cluster until a
+node's first tunnel there registers under it, and the idle gauge stays at 0 once its tunnels leave.
 
 .. _config_reverse_tunnel_network_filter:
 
@@ -756,16 +744,20 @@ metadata namespace and can be referenced using the ``%DYNAMIC_METADATA(envoy.rev
      - The resolved address of the specific upstream host that this connection targets.
    * - ``connection_key``
      - string
-     - A unique identifier for this specific reverse tunnel connection instance. Useful for
-       correlating handshake and close events for the same connection.
+     - A per-connection UUID uniquely identifying this reverse tunnel connection instance. Useful for
+       correlating handshake and close events for the same connection, and advertised in the
+       handshake so it matches ``initiator_connection_id`` in the acceptor's lifecycle logs as well
+       as the ``envoy.reverse_tunnel.initiator_connection_id`` filter state on both the initiator's
+       accepted ``rc://`` listener connection and the acceptor.
    * - ``worker_id``
      - string
      - The initiator worker thread that opened this connection, as the worker dispatcher name
        (e.g. ``worker_2``). Distinguishes tunnels originating from different workers.
    * - ``connection_id``
      - string
-     - The initiator's per-connection identifier for this connection. Combined with ``worker_id``,
-       distinguishes individual tunnels from the same initiator instance.
+     - The initiator's numeric Envoy connection ID (``Network::Connection::id()``) for this
+       connection (empty if no connection was established). Useful for correlating with Envoy
+       debug logs and ``%CONNECTION_ID%``.
    * - ``error``
      - string
      - The error message describing the failure reason. Empty string on non-failure events.

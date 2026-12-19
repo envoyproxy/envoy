@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "source/common/secret/sds_api.h"
 #include "source/common/ssl/ssl.h"
 #include "source/common/stats/isolated_store_impl.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/common/tls/cert_validator/default_validator.h"
 #include "source/common/tls/context_config_impl.h"
 #include "source/common/tls/context_impl.h"
@@ -21,6 +23,7 @@
 #include "source/common/tls/server_ssl_socket.h"
 #include "source/common/tls/utility.h"
 
+#include "test/common/tls/cert_validator/timed_cert_validator.h"
 #include "test/common/tls/ocsp/test_data/good_ocsp_resp_info.h"
 #include "test/common/tls/ssl_certs_test.h"
 #include "test/common/tls/ssl_test_utility.h"
@@ -43,6 +46,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_join.h"
 #include "gtest/gtest.h"
 #include "openssl/bytestring.h"
 #include "openssl/crypto.h"
@@ -187,6 +191,94 @@ require_client_certificate: true
   EXPECT_EQ(id, session_context_id("ca_cert.pem"));
 }
 
+// Requiring a client certificate changes the session context id, so that a session established
+// without a client certificate cannot be resumed once a client certificate is required.
+TEST_F(SslContextImplTest, SessionContextIdReflectsRequireClientCertificate) {
+  auto session_context_id = [this](bool require_client_certificate) -> std::vector<uint8_t> {
+    const std::string yaml = fmt::format(R"EOF(
+common_tls_context:
+  tls_certificates:
+    certificate_chain:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_key.pem"
+  validation_context:
+    trusted_ca:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ca_cert.pem"
+require_client_certificate: {}
+)EOF",
+                                         require_client_certificate);
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+    auto config = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    Ssl::ServerContextSharedPtr context =
+        *manager_.createSslServerContext(*store_.rootScope(), *config, nullptr);
+    auto cleanup = cleanUpHelper(context);
+    const absl::Span<const uint8_t> id =
+        dynamic_cast<ServerContextImpl&>(*context).sessionContextId();
+    return {id.begin(), id.end()};
+  };
+
+  const std::vector<uint8_t> id = session_context_id(true);
+  EXPECT_FALSE(id.empty());
+  EXPECT_NE(id, session_context_id(false));
+  EXPECT_EQ(id, session_context_id(true));
+
+  // With the runtime guard disabled, `require_client_certificate` isn't hashed.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_session_context_id_covers_client_validation", "false"}});
+  EXPECT_EQ(session_context_id(true), session_context_id(false));
+}
+
+// If the certificate validator doesn't support session resumption, both stateless and stateful
+// resumption are disabled, and the session context id is left empty so that QUIC refuses
+// resumption too.
+TEST_F(SslContextImplTest, SessionResumptionDisabledByCertValidator) {
+  auto* factory = static_cast<TimedCertValidatorFactory*>(
+      Registry::FactoryRegistry<CertValidatorFactory>::getFactory(
+          "envoy.tls.cert_validator.timed_cert_validator"));
+  ASSERT_NE(factory, nullptr);
+  factory->resetForTest();
+
+  const std::string yaml = R"EOF(
+common_tls_context:
+  tls_certificates:
+    certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+  validation_context:
+    trusted_ca:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+    custom_validator_config:
+      name: "envoy.tls.cert_validator.timed_cert_validator"
+require_client_certificate: true
+session_ticket_keys:
+  keys:
+    filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+
+  for (const bool supports_session_resumption : {true, false}) {
+    factory->setSupportsSessionResumption(supports_session_resumption);
+    auto config = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    Ssl::ServerContextSharedPtr context =
+        *manager_.createSslServerContext(*store_.rootScope(), *config, nullptr);
+    auto cleanup = cleanUpHelper(context);
+    auto& server_context = dynamic_cast<ServerContextImpl&>(*context);
+    EXPECT_EQ(supports_session_resumption, !server_context.sessionContextId().empty());
+    for (const Ssl::TlsContext& ctx : server_context.getTlsContexts()) {
+      EXPECT_EQ(supports_session_resumption,
+                (SSL_CTX_get_options(ctx.ssl_ctx_.get()) & SSL_OP_NO_TICKET) == 0);
+      EXPECT_EQ(supports_session_resumption,
+                SSL_CTX_get_session_cache_mode(ctx.ssl_ctx_.get()) != SSL_SESS_CACHE_OFF);
+    }
+  }
+  factory->resetForTest();
+}
+
 // Only server contexts count the selections of their certificates. Upstream client certificates are
 // not part of the listener certificate statistics.
 TEST_F(SslContextImplTest, CertificateSelectedCounterOnlyForServers) {
@@ -227,14 +319,18 @@ common_tls_context:
 namespace {
 
 // Builds a ClientHello body (starting at legacy_version) that lists ecdsa_secp256r1_sha256 first in
-// signature_algorithms, like Java clients. `supported_versions` is the raw extension body, if any.
-std::vector<uint8_t>
-buildClientHello(const std::vector<uint16_t>& cipher_suites,
-                 const std::optional<std::vector<uint8_t>>& supported_versions) {
+// signature_algorithms by default, like Java clients, and omits signature_algorithms if
+// `signature_algorithms` is empty. `supported_versions` is the raw extension body, if any.
+std::vector<uint8_t> buildClientHello(const std::vector<uint16_t>& cipher_suites,
+                                      const std::optional<std::vector<uint8_t>>& supported_versions,
+                                      const std::vector<uint16_t>& signature_algorithms =
+                                          {SSL_SIGN_ECDSA_SECP256R1_SHA256,
+                                           SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PKCS1_SHA256},
+                                      uint16_t legacy_version = TLS1_2_VERSION) {
   bssl::ScopedCBB cbb;
   CBB ciphers, compression, extensions, ext, list;
   EXPECT_TRUE(CBB_init(cbb.get(), 128));
-  EXPECT_TRUE(CBB_add_u16(cbb.get(), TLS1_2_VERSION));
+  EXPECT_TRUE(CBB_add_u16(cbb.get(), legacy_version));
   EXPECT_TRUE(CBB_add_zeros(cbb.get(), SSL3_RANDOM_SIZE));
   EXPECT_TRUE(CBB_add_u8(cbb.get(), 0)); // session_id
   EXPECT_TRUE(CBB_add_u16_length_prefixed(cbb.get(), &ciphers));
@@ -256,12 +352,14 @@ buildClientHello(const std::vector<uint16_t>& cipher_suites,
   EXPECT_TRUE(CBB_add_u8_length_prefixed(&ext, &list));
   EXPECT_TRUE(CBB_add_u8(&list, TLSEXT_ECPOINTFORMAT_uncompressed));
 
-  EXPECT_TRUE(CBB_add_u16(&extensions, TLSEXT_TYPE_signature_algorithms));
-  EXPECT_TRUE(CBB_add_u16_length_prefixed(&extensions, &ext));
-  EXPECT_TRUE(CBB_add_u16_length_prefixed(&ext, &list));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_ECDSA_SECP256R1_SHA256));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_RSA_PSS_RSAE_SHA256));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_RSA_PKCS1_SHA256));
+  if (!signature_algorithms.empty()) {
+    EXPECT_TRUE(CBB_add_u16(&extensions, TLSEXT_TYPE_signature_algorithms));
+    EXPECT_TRUE(CBB_add_u16_length_prefixed(&extensions, &ext));
+    EXPECT_TRUE(CBB_add_u16_length_prefixed(&ext, &list));
+    for (const uint16_t signature_algorithm : signature_algorithms) {
+      EXPECT_TRUE(CBB_add_u16(&list, signature_algorithm));
+    }
+  }
 
   if (supported_versions.has_value()) {
     EXPECT_TRUE(CBB_add_u16(&extensions, TLSEXT_TYPE_supported_versions));
@@ -333,6 +431,111 @@ TEST_F(SslContextImplTest, EcdsaCapabilitiesHonorSupportedVersionsContent) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_ecdsa_selection_check_supported_versions", "false"}});
   EXPECT_TRUE(ecdsa_capable({ecdhe_rsa}, tls12_only));
+}
+
+// The key types other than ECDSA that a client supports. A client that offers TLS 1.3 to a server
+// that supports it tells them in the signature algorithms that it offers for TLS 1.3 handshake
+// signatures. Any other client supports RSA if it offers an RSA cipher suite that the server
+// enables, and an RSA signature algorithm or no signature_algorithms extension.
+TEST_F(SslContextImplTest, ClientKeyTypes) {
+  const auto create_server_context = [&](absl::string_view tls_params) {
+    const std::string yaml = absl::StrCat(R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    tls_params:
+      cipher_suites:
+      - ECDHE-ECDSA-AES128-GCM-SHA256
+      - ECDHE-RSA-AES128-GCM-SHA256
+      - ECDHE-RSA-AES128-SHA
+      - AES128-GCM-SHA256)EOF",
+                                          tls_params);
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+    auto config = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    return *manager_.createSslServerContext(*store_.rootScope(), *config, nullptr);
+  };
+  Ssl::ServerContextSharedPtr context = create_server_context("");
+  auto cleanup = cleanUpHelper(context);
+  Ssl::ServerContextSharedPtr tls12_context =
+      create_server_context("\n      tls_maximum_protocol_version: TLSv1_2");
+  auto tls12_cleanup = cleanUpHelper(tls12_context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL> ssl(SSL_new(ssl_ctx.get()));
+  const auto key_types = [&](const Ssl::ServerContextSharedPtr& server_context,
+                             const std::vector<uint16_t>& cipher_suites,
+                             const std::optional<std::vector<uint8_t>>& supported_versions,
+                             const std::vector<uint16_t>& signature_algorithms,
+                             uint16_t legacy_version = TLS1_2_VERSION) {
+    const std::vector<uint8_t> hello =
+        buildClientHello(cipher_suites, supported_versions, signature_algorithms, legacy_version);
+    SSL_CLIENT_HELLO client_hello;
+    EXPECT_TRUE(SSL_parse_client_hello(ssl.get(), &client_hello, hello.data(), hello.size()));
+    return dynamic_cast<ServerContextImpl&>(*server_context).getClientKeyTypes(client_hello);
+  };
+
+  constexpr uint16_t ecdhe_ecdsa = 0xc02b;      // ECDHE-ECDSA-AES128-GCM-SHA256
+  constexpr uint16_t ecdhe_rsa = 0xc02f;        // ECDHE-RSA-AES128-GCM-SHA256
+  constexpr uint16_t ecdhe_rsa_cbc = 0xc013;    // ECDHE-RSA-AES128-SHA
+  constexpr uint16_t ecdhe_rsa_aes256 = 0xc030; // ECDHE-RSA-AES256-GCM-SHA384, not enabled
+  constexpr uint16_t rsa = 0x009c;              // AES128-GCM-SHA256
+  constexpr uint16_t tls13_aes = 0x1301;        // TLS_AES_128_GCM_SHA256
+  const std::vector<uint8_t> tls12_only = {0x02, 0x03, 0x03};
+  const std::vector<uint8_t> tls13_and_tls12 = {0x04, 0x03, 0x04, 0x03, 0x03};
+  const std::vector<uint16_t> ecdsa_only = {SSL_SIGN_ECDSA_SECP256R1_SHA256};
+
+  // TLS 1.3: PKCS#1 v1.5 and SHA-1 do not count, as TLS 1.3 does not use them for handshake
+  // signatures, and neither do the cipher suites.
+  EXPECT_THAT(
+      key_types(context, {tls13_aes, ecdhe_rsa}, tls13_and_tls12,
+                {SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_ECDSA_SHA1, SSL_SIGN_ECDSA_SECP384R1_SHA384,
+                 SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_ED25519, SSL_SIGN_RSA_PSS_RSAE_SHA384}),
+      testing::ElementsAre(EVP_PKEY_RSA, EVP_PKEY_ED25519));
+  EXPECT_THAT(key_types(context, {tls13_aes, ecdhe_rsa}, tls13_and_tls12,
+                        {SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_ECDSA_SECP256R1_SHA256}),
+              testing::IsEmpty());
+  // TLS 1.3 requires signature_algorithms to authenticate with a certificate.
+  EXPECT_THAT(key_types(context, {tls13_aes, ecdhe_rsa}, tls13_and_tls12, {}), testing::IsEmpty());
+
+  // TLS 1.2: an RSA cipher suite is required.
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, tls12_only, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::ElementsAre(EVP_PKEY_RSA));
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, std::nullopt, {SSL_SIGN_RSA_PKCS1_SHA256}),
+              testing::ElementsAre(EVP_PKEY_RSA));
+  EXPECT_THAT(key_types(context, {ecdhe_ecdsa}, tls12_only, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::IsEmpty());
+  EXPECT_THAT(key_types(context, {ecdhe_rsa_aes256}, tls12_only, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::IsEmpty());
+  // An RSA key requires an RSA signature algorithm, which the TLS 1.3 code point of PKCS#1 v1.5 is
+  // not, or no signature_algorithms extension, which implies SHA-1.
+  EXPECT_THAT(key_types(context, {ecdhe_ecdsa, ecdhe_rsa}, tls12_only, ecdsa_only),
+              testing::IsEmpty());
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, tls12_only,
+                        {SSL_SIGN_RSA_PKCS1_SHA256_LEGACY, SSL_SIGN_ECDSA_SECP256R1_SHA256}),
+              testing::IsEmpty());
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, tls12_only, {}), testing::ElementsAre(EVP_PKEY_RSA));
+  // So does RSA key exchange, although it signs nothing.
+  EXPECT_THAT(key_types(context, {ecdhe_ecdsa, rsa}, tls12_only, ecdsa_only), testing::IsEmpty());
+  EXPECT_THAT(key_types(context, {rsa}, tls12_only, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::ElementsAre(EVP_PKEY_RSA));
+
+  // Before TLS 1.2, signature_algorithms is not used, and TLS 1.2 cipher suites cannot be.
+  EXPECT_THAT(key_types(context, {ecdhe_rsa_cbc}, std::nullopt, ecdsa_only, TLS1_VERSION),
+              testing::ElementsAre(EVP_PKEY_RSA));
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, std::nullopt, ecdsa_only, TLS1_VERSION),
+              testing::IsEmpty());
+
+  // A server that does not support TLS 1.3 uses the cipher suites of a client that offers it.
+  EXPECT_THAT(key_types(tls12_context, {tls13_aes, ecdhe_rsa}, tls13_and_tls12,
+                        {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::ElementsAre(EVP_PKEY_RSA));
+  EXPECT_THAT(
+      key_types(tls12_context, {tls13_aes}, tls13_and_tls12, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+      testing::IsEmpty());
 }
 #endif // ENVOY_SSL_OPENSSL
 
@@ -784,7 +987,8 @@ TEST_F(SslContextImplTest, TestExpiringCert) {
   auto cleanup = cleanUpHelper(context);
   // Calculate the days until test cert expires
   auto cert_expiry = TestUtility::parseTime(TEST_UNITTEST_CERT_NOT_AFTER, "%b %d %H:%M:%S %Y GMT");
-  int64_t days_until_expiry = absl::ToInt64Hours(cert_expiry - absl::Now()) / 24;
+  int64_t days_until_expiry =
+      absl::ToInt64Hours(cert_expiry - absl::FromChrono(time_system_.systemTime())) / 24;
   EXPECT_EQ(context->daysUntilFirstCertExpires().value(), days_until_expiry);
 }
 
@@ -848,7 +1052,8 @@ TEST_F(SslContextImplTest, TestContextUpdate) {
   // Validate that when the context is updated, daysUntilFirstCertExpires reflects the current
   // context expiry.
   auto cert_expiry = TestUtility::parseTime(TEST_UNITTEST_CERT_NOT_AFTER, "%b %d %H:%M:%S %Y GMT");
-  int64_t days_until_expiry = absl::ToInt64Hours(cert_expiry - absl::Now()) / 24;
+  int64_t days_until_expiry =
+      absl::ToInt64Hours(cert_expiry - absl::FromChrono(time_system_.systemTime())) / 24;
   EXPECT_EQ(new_context->daysUntilFirstCertExpires().value(), days_until_expiry);
   EXPECT_EQ(manager_.daysUntilFirstCertExpires().value(), days_until_expiry);
 
@@ -3124,6 +3329,151 @@ common_tls_context:
   ASSERT_EQ(1U, gauge_opt->tags().size());
   EXPECT_EQ("envoy.tls_certificate", gauge_opt->tags()[0].name_);
   EXPECT_EQ(actual_cert_name, gauge_opt->tags()[0].value_);
+}
+
+// The per-certificate stats of a TLS context are in a scope that is released with the context. The
+// tests use a ThreadLocalStoreImpl, which frees the stats that no scope holds, unlike the isolated
+// stores of the other tests. The parameter enables the explicit tags of the store.
+class CertificateStatsLifetimeTest : public SslContextImplTest,
+                                     public testing::WithParamInterface<bool> {
+protected:
+  CertificateStatsLifetimeTest() {
+    thread_local_store_.setUseExplicitTags(GetParam());
+    const std::string yaml = R"EOF(
+common_tls_context:
+  tls_certificates:
+    certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+  validation_context:
+    trusted_ca:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+)EOF";
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+    config_ = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+  }
+
+  // A scope like the one of a listener, which outlives the TLS contexts of its filter chains.
+  Stats::ScopeSharedPtr createListenerScope() {
+    const std::vector<Stats::TagStringView> tags{{"envoy.listener_address", "test"}};
+    return thread_local_store_.createScopeWithTaggedName("listener", tags, "listener.test.");
+  }
+
+  Ssl::ServerContextSharedPtr createContext(Stats::Scope& scope) {
+    return *manager_.createSslServerContext(scope, *config_, nullptr);
+  }
+
+  std::string certificateStat(absl::string_view metric) {
+    return absl::StrCat("listener.test.ssl.certificate.",
+                        config_->tlsCertificates()[0].get().certificateName(), ".", metric);
+  }
+
+  std::string caCertificateStat() {
+    return absl::StrCat("listener.test.ssl.certificate.",
+                        config_->certificateValidationContext()->caCertName(),
+                        ".expiration_unix_time_seconds");
+  }
+
+  // The name, tag-extracted name and tags of each per-certificate stat in the store.
+  std::vector<std::string> certificateStats() {
+    std::vector<std::string> stats;
+    auto add = [&stats](const Stats::Metric& metric) {
+      if (absl::StrContains(metric.name(), "ssl.certificate.")) {
+        std::vector<std::string> tags;
+        for (const Stats::Tag& tag : metric.tags()) {
+          tags.push_back(absl::StrCat(tag.name_, "=", tag.value_));
+        }
+        stats.push_back(absl::StrCat(metric.name(), " ", metric.tagExtractedName(), " ",
+                                     absl::StrJoin(tags, ",")));
+      }
+    };
+    for (const Stats::CounterSharedPtr& counter : thread_local_store_.counters()) {
+      add(*counter);
+    }
+    for (const Stats::GaugeSharedPtr& gauge : thread_local_store_.gauges()) {
+      add(*gauge);
+    }
+    std::sort(stats.begin(), stats.end());
+    return stats;
+  }
+
+  Stats::SymbolTableImpl symbol_table_;
+  Stats::Allocator allocator_{symbol_table_};
+  Stats::ThreadLocalStoreImpl thread_local_store_{allocator_};
+  std::unique_ptr<ServerContextConfigImpl> config_;
+};
+
+INSTANTIATE_TEST_SUITE_P(ExplicitTags, CertificateStatsLifetimeTest, testing::Bool());
+
+// The per-certificate stats are removed with the context, while the scope that the context was
+// created in keeps its other stats.
+TEST_P(CertificateStatsLifetimeTest, RemovedWithContext) {
+  Stats::ScopeSharedPtr listener_scope = createListenerScope();
+  Ssl::ServerContextSharedPtr context = createContext(*listener_scope);
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_,
+                                            certificateStat("expiration_unix_time_seconds")));
+  EXPECT_NE(nullptr, TestUtility::findCounter(thread_local_store_, certificateStat("selected")));
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_, caCertificateStat()));
+
+  manager_.removeContext(context);
+  context.reset();
+  EXPECT_EQ(nullptr, TestUtility::findGauge(thread_local_store_,
+                                            certificateStat("expiration_unix_time_seconds")));
+  EXPECT_EQ(nullptr, TestUtility::findCounter(thread_local_store_, certificateStat("selected")));
+  EXPECT_EQ(nullptr, TestUtility::findGauge(thread_local_store_, caCertificateStat()));
+  EXPECT_NE(nullptr, TestUtility::findCounter(thread_local_store_, "listener.test.ssl.handshake"));
+}
+
+// A context that replaces another one with the same certificate names, as on an SDS update, shares
+// their stats, so the values carry over.
+TEST_P(CertificateStatsLifetimeTest, SharedWithReplacingContext) {
+  Stats::ScopeSharedPtr listener_scope = createListenerScope();
+  Ssl::ServerContextSharedPtr old_context = createContext(*listener_scope);
+  TestUtility::findCounter(thread_local_store_, certificateStat("selected"))->inc();
+
+  Ssl::ServerContextSharedPtr new_context = createContext(*listener_scope);
+  auto cleanup = cleanUpHelper(new_context);
+  manager_.removeContext(old_context);
+  old_context.reset();
+  const Stats::CounterSharedPtr selected =
+      TestUtility::findCounter(thread_local_store_, certificateStat("selected"));
+  ASSERT_NE(nullptr, selected);
+  EXPECT_EQ(1, selected->value());
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_,
+                                            certificateStat("expiration_unix_time_seconds")));
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_, caCertificateStat()));
+}
+
+TEST_P(CertificateStatsLifetimeTest, KeptWithRuntimeGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_stats_scope", "false"}});
+  Stats::ScopeSharedPtr listener_scope = createListenerScope();
+  Ssl::ServerContextSharedPtr context = createContext(*listener_scope);
+  manager_.removeContext(context);
+  context.reset();
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_,
+                                            certificateStat("expiration_unix_time_seconds")));
+  EXPECT_NE(nullptr, TestUtility::findCounter(thread_local_store_, certificateStat("selected")));
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_, caCertificateStat()));
+}
+
+// The per-certificate stats have the same names, tag-extracted names and tags as when they were in
+// the scope that the context is created in.
+TEST_P(CertificateStatsLifetimeTest, NamesUnchanged) {
+  auto stats_with_runtime_guard = [this](bool enabled) {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.tls_certificate_stats_scope", enabled ? "true" : "false"}});
+    Stats::ScopeSharedPtr listener_scope = createListenerScope();
+    Ssl::ServerContextSharedPtr context = createContext(*listener_scope);
+    auto cleanup = cleanUpHelper(context);
+    return certificateStats();
+  };
+  const std::vector<std::string> stats = stats_with_runtime_guard(false);
+  EXPECT_EQ(3, stats.size());
+  EXPECT_EQ(stats, stats_with_runtime_guard(true));
 }
 
 // Certificate-level min > context max produces an effective range that can never negotiate.
