@@ -25,7 +25,7 @@ thread_local absl::InlinedVector<Slice::StoragePtr,
     OwnedImpl::OwnedImplReservationSlicesOwnerMultiple::free_list_;
 
 uint64_t Slice::prepend(const void* data, uint64_t size) {
-  const uint8_t* src = static_cast<const uint8_t*>(data);
+  const auto src = absl::MakeConstSpan(static_cast<const uint8_t*>(data), size);
   uint64_t copy_size;
   if (dataSize() == 0) {
     // There is nothing in the slice, so put the data at the very end in case the caller
@@ -42,20 +42,23 @@ uint64_t Slice::prepend(const void* data, uint64_t size) {
     copy_size = std::min(size, data_);
     data_ -= copy_size;
   }
-  memcpy(base_ + data_, src + size - copy_size, copy_size); // NOLINT(safe-memcpy)
+  if (copy_size != 0) {
+    const auto suffix = src.last(copy_size);
+    auto dest = absl::MakeSpan(base_, capacity_).subspan(data_, copy_size);
+    std::copy(suffix.begin(), suffix.end(), dest.begin());
+  }
   return copy_size;
 }
 
 void OwnedImpl::addImpl(const void* data, uint64_t size) {
-  const char* src = static_cast<const char*>(data);
+  auto src = absl::MakeConstSpan(static_cast<const uint8_t*>(data), size);
   bool new_slice_needed = slices_.empty();
-  while (size != 0) {
+  while (!src.empty()) {
     if (new_slice_needed) {
-      slices_.emplace_back(Slice(size, account_));
+      slices_.emplace_back(Slice(src.size(), account_));
     }
-    uint64_t copy_size = slices_.back().append(src, size);
-    src += copy_size;
-    size -= copy_size;
+    uint64_t copy_size = slices_.back().append(src.data(), src.size());
+    src.remove_prefix(copy_size);
     length_ += copy_size;
     new_slice_needed = true;
   }
