@@ -1,4 +1,5 @@
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "source/common/init/manager_impl.h"
@@ -52,6 +53,40 @@ public:
 
 private:
   uint32_t& live_handles_;
+};
+
+// A target handle that captures an extra handle to the manager's internal watcher during
+// initialize(), to observe when the manager releases its watcher.
+class WatcherCapturingTargetHandle : public TargetHandle {
+public:
+  WatcherCapturingTargetHandle(TargetHandlePtr&& handle, WatcherHandlePtr& captured_handle)
+      : handle_(std::move(handle)), captured_handle_(captured_handle) {}
+
+  // Init::TargetHandle
+  bool initialize(const Watcher& watcher) const override {
+    captured_handle_ = watcher.createHandle(handle_->name());
+    return handle_->initialize(watcher);
+  }
+  absl::string_view name() const override { return handle_->name(); }
+
+private:
+  const TargetHandlePtr handle_;
+  WatcherHandlePtr& captured_handle_;
+};
+
+class WatcherCapturingTargetImpl : public ExpectableTargetImpl {
+public:
+  WatcherCapturingTargetImpl(absl::string_view name, WatcherHandlePtr& captured_handle)
+      : ExpectableTargetImpl(name), captured_handle_(captured_handle) {}
+
+  // Init::Target
+  TargetHandlePtr createHandle(absl::string_view handle_name) const override {
+    return std::make_unique<WatcherCapturingTargetHandle>(
+        ExpectableTargetImpl::createHandle(handle_name), captured_handle_);
+  }
+
+private:
+  WatcherHandlePtr& captured_handle_;
 };
 
 TEST(InitManagerImplTest, AddImmediateTargetsWhenUninitialized) {
@@ -375,6 +410,82 @@ TEST(InitManagerImplTest, DumpUnreadyTargetsEmptyAfterReady) {
   m.dumpUnreadyTargets(dumps);
   ASSERT_EQ(1, dumps.unready_targets_dumps_size());
   EXPECT_EQ(0, dumps.unready_targets_dumps(0).target_names_size());
+}
+
+TEST(InitManagerImplTest, ReleaseInternalWatcherAfterReady) {
+  InSequence s;
+
+  WatcherHandlePtr captured_watcher_handle;
+  ManagerImpl m("test");
+  expectUninitialized(m);
+
+  WatcherCapturingTargetImpl t1("t1", captured_watcher_handle);
+  m.add(t1);
+
+  ExpectableWatcherImpl w;
+  t1.expectInitialize();
+  m.initialize(w);
+  expectInitializing(m);
+  ASSERT_NE(nullptr, captured_watcher_handle);
+
+  w.expectReady();
+  t1.ready();
+  expectInitialized(m);
+
+  // Once initialization completes, the manager's internal watcher has been destroyed so any
+  // remaining handles referencing it are expired.
+  EXPECT_FALSE(captured_watcher_handle->ready());
+}
+
+TEST(InitManagerImplTest, ClearAfterInitialization) {
+  InSequence s;
+
+  const std::string long_name(256, 'm');
+  ManagerImpl m(long_name);
+  expectUninitialized(m);
+
+  ExpectableTargetImpl t1("t1");
+  m.add(t1);
+
+  ExpectableWatcherImpl w;
+  t1.expectInitialize();
+  m.initialize(w);
+  expectInitializing(m);
+
+  w.expectReady();
+  t1.ready();
+  expectInitialized(m);
+
+  m.clearAfterInitialization();
+  expectInitialized(m);
+
+  envoy::admin::v3::UnreadyTargetsDumps dumps;
+  m.dumpUnreadyTargets(dumps);
+  ASSERT_EQ(1, dumps.unready_targets_dumps_size());
+  EXPECT_TRUE(dumps.unready_targets_dumps(0).name().empty());
+  EXPECT_TRUE(dumps.unready_targets_dumps(0).target_names().empty());
+}
+
+TEST(InitManagerImplTest, InitializeWithNoTargetsAndClear) {
+  InSequence s;
+
+  const std::string long_name(256, 'm');
+  ManagerImpl m(long_name);
+  expectUninitialized(m);
+
+  ExpectableWatcherImpl w;
+  w.expectReady();
+  m.initialize(w);
+  expectInitialized(m);
+
+  m.clearAfterInitialization();
+  expectInitialized(m);
+
+  envoy::admin::v3::UnreadyTargetsDumps dumps;
+  m.dumpUnreadyTargets(dumps);
+  ASSERT_EQ(1, dumps.unready_targets_dumps_size());
+  EXPECT_TRUE(dumps.unready_targets_dumps(0).name().empty());
+  EXPECT_TRUE(dumps.unready_targets_dumps(0).target_names().empty());
 }
 
 } // namespace
