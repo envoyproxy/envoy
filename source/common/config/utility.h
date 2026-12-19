@@ -445,6 +445,19 @@ public:
                                               bool is_terminal_filter,
                                               bool last_filter_in_current_config);
 
+  // Validates a list of resource names in a ResourceCollection for an xDS subscription. Each entry
+  // must be a non-empty resource name, a non-empty '<prefix>/*' glob collection, or the wildcard
+  // '*'. Entries must be unique and '*' must be the only entry if present.
+  static absl::Status
+  validateResourceCollection(const Protobuf::RepeatedPtrField<std::string>& resources);
+
+  /**
+   * @param resources the resource names of a ResourceCollection.
+   * @return true if the list consists solely of the wildcard ``*``.
+   */
+  static bool
+  isWildcardResourceCollection(const Protobuf::RepeatedPtrField<std::string>& resources);
+
   /**
    * Prepares the DNS failure refresh backoff strategy given the cluster configuration.
    * @param config the config that contains dns refresh information.

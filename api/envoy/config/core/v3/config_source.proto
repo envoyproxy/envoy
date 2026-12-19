@@ -322,3 +322,29 @@ message ExtensionConfigSource {
   // configuration updates are rejected if they do not match any type URL in the set.
   repeated string type_urls = 4 [(validate.rules).repeated = {min_items: 1}];
 }
+
+// A collection of xDS resources to subscribe to.
+//
+// This message is paired with a :ref:`ConfigSource <envoy_v3_api_msg_config.core.v3.ConfigSource>`
+// specifying where to fetch the resources from, so all non-``xdstp://`` resources listed here are
+// fetched from that same xDS stream. ``xdstp://`` resources (when supported) do not have this
+// restriction and instead come from whatever server is configured for the specified authority.
+message ResourceCollection {
+  // Resources to subscribe to in the xDS subscription (via ``DiscoveryRequest.resource_names`` for
+  // SotW or ``DeltaDiscoveryRequest.resource_names_subscribe`` for Delta). Each element is the
+  // exact resource name or collection sent on the wire, and takes one of the following forms:
+  //
+  // * An ordinary resource name.
+  // [#comment: * A prefixed glob collection ``<prefix>/*``, with a non-empty prefix.]
+  // * An ``xdstp://`` list or glob collection. Note that Envoy does not currently support
+  //   ``xdstp://`` collections here.
+  // * The wildcard collection ``*``. If set, it must be the only element in the list.
+  //
+  // Must contain at least one element when this configuration is set explicitly, to avoid
+  // falling back to legacy empty-list wildcard semantics. Elements must be unique.
+  repeated string resources = 1 [(validate.rules).repeated = {
+    min_items: 1
+    unique: true
+    items {string {min_len: 1}}
+  }];
+}

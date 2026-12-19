@@ -1,6 +1,7 @@
 #include "source/common/config/utility.h"
 
 #include <optional>
+#include <vector>
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
@@ -15,6 +16,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/protobuf/utility.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 
 namespace Envoy {
@@ -408,6 +410,36 @@ absl::Status Utility::validateTerminalFilters(const std::string& name,
                                                   name, filter_type, filter_chain_type, extra));
   }
   return absl::OkStatus();
+}
+
+absl::Status
+Utility::validateResourceCollection(const Protobuf::RepeatedPtrField<std::string>& resources) {
+  if (isWildcardResourceCollection(resources)) {
+    return absl::OkStatus();
+  }
+
+  absl::flat_hash_set<absl::string_view> seen;
+  for (const std::string& name : resources) {
+    if (name.empty()) {
+      return absl::InvalidArgumentError("resources must not contain empty entries.");
+    }
+    if (name == Wildcard) {
+      return absl::InvalidArgumentError("'*' must be the only entry in resources.");
+    }
+    if (name == "/*") {
+      return absl::InvalidArgumentError("resources entry '/*' must have a non-empty prefix.");
+    }
+    if (!seen.insert(name).second) {
+      return absl::InvalidArgumentError(
+          fmt::format("resources contains duplicate entry '{}'.", name));
+    }
+  }
+  return absl::OkStatus();
+}
+
+bool Utility::isWildcardResourceCollection(
+    const Protobuf::RepeatedPtrField<std::string>& resources) {
+  return resources.size() == 1 && resources[0] == Wildcard;
 }
 
 } // namespace Config

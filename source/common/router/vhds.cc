@@ -53,6 +53,15 @@ absl::StatusOr<VhdsSubscriptionPtr> VhdsSubscription::createVhdsSubscription(
     }
   }
 
+  if (route_config.vhds().has_default_resources()) {
+    const absl::Status validation_status = Envoy::Config::Utility::validateResourceCollection(
+        route_config.vhds().default_resources().resources());
+    if (!validation_status.ok()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("vhds: invalid default_resources: ", validation_status.message()));
+    }
+  }
+
   auto status = absl::OkStatus();
   auto ret = std::unique_ptr<VhdsSubscription>(new VhdsSubscription(
       route_config, factory_context, stat_prefix, from_rds, receiver, init_manager, status));
@@ -88,17 +97,19 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
     : receiver_(receiver), route_config_name_(route_config.name()),
       wait_for_warm_on_init_(
           PROTOBUF_GET_WRAPPED_OR_DEFAULT(route_config.vhds(), wait_for_warm_on_init, true)),
+      default_resources_(route_config.vhds().default_resources().resources().begin(),
+                         route_config.vhds().default_resources().resources().end()),
       scope_(createStatsScope(factory_context.scope(), stat_prefix, from_rds, route_config_name_)),
       stats_({ALL_VHDS_STATS(POOL_COUNTER(*scope_))}),
       init_target_(fmt::format("VhdsConfigSubscription {}", route_config_name_),
                    [this]() {
-                     // Start with no concrete subscription; virtual hosts are fetched on demand.
-                     // Accept every resource under this route configuration's namespace, so that
-                     // on-demand virtual hosts -- whose resource names are
-                     // "<route_config_name>/<vhost>" -- are routed back to this subscription's
-                     // watch without being subscribed on the wire.
+                     // Start with the configured default resources (none if unset); other
+                     // virtual hosts are fetched on demand. Accept every resource under this
+                     // route configuration's namespace, so that on-demand virtual hosts -- whose
+                     // resource names are "<route_config_name>/<vhost>" -- are routed back to
+                     // this subscription's watch without being subscribed on the wire.
                      subscription_->accept({route_config_name_ + "/*"});
-                     subscription_->start({});
+                     subscription_->start(default_resources_);
                      if (!wait_for_warm_on_init_) {
                        init_target_.ready();
                      }

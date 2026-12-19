@@ -1081,6 +1081,58 @@ TEST(UtilityTest, ValidateEmptyFactoryNameError) {
                             EnvoyException,
                             "Provided name for static registration lookup was empty.");
 }
+
+Protobuf::RepeatedPtrField<std::string> resourceList(const std::vector<std::string>& names) {
+  return Protobuf::RepeatedPtrField<std::string>(names.begin(), names.end());
+}
+
+TEST(UtilityTest, ValidateResourceCollectionAcceptsValidLists) {
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo", "bar"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "bar/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "foox/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "foo/sub/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "foo/sub/bar"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "bar", "foobar/baz"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "foo/bar"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/bar", "foo/*"})));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsEmptyEntry) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"foo", ""})),
+              HasStatusMessage("resources must not contain empty entries."));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsDuplicates) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"foo", "bar", "foo"})),
+              HasStatusMessage("resources contains duplicate entry 'foo'."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"foo/*", "foo/*"})),
+              HasStatusMessage("resources contains duplicate entry 'foo/*'."));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsWildcardWithOtherEntries) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"*", "foo"})),
+              HasStatusMessage("'*' must be the only entry in resources."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"foo", "*"})),
+              HasStatusMessage("'*' must be the only entry in resources."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"*", "*"})),
+              HasStatusMessage("'*' must be the only entry in resources."));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsCollectionWithoutPrefix) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"/*"})),
+              HasStatusMessage("resources entry '/*' must have a non-empty prefix."));
+}
+
+TEST(UtilityTest, IsWildcardResourceCollection) {
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceList({})));
+  EXPECT_TRUE(Utility::isWildcardResourceCollection(resourceList({"*"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceList({"foo"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceList({"foo", "bar"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceList({"foo/*"})));
+}
 } // namespace
 } // namespace Config
 } // namespace Envoy
