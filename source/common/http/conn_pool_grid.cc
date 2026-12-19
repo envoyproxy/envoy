@@ -112,6 +112,12 @@ bool ConnectivityGrid::WrapperCallbacks::shouldAttemptSecondHttp3Connection() {
   if (grid_.destroying_) {
     return false;
   }
+  // Don't start a new attempt once the caller has already been notified (for example, after a
+  // concurrent TCP attempt succeeds while the primary HTTP/3 attempt remains pending), since there
+  // is no request left to serve and decoder_ may already have been destroyed.
+  if (hasNotifiedCaller()) {
+    return false;
+  }
   // Make sure each wrapper callbacks only tries HTTP/3 alternate addresses
   // once.
   if (has_tried_http3_alternate_address_) {
