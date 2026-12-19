@@ -41,6 +41,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/mocks/server:health_checker_factory_context_mocks",
         "//test/test_common:environment_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
