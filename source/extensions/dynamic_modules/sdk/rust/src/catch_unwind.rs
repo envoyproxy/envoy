@@ -25,6 +25,12 @@
 /// drops the reset once the stream has completed. The reset needs the wrapper's own
 /// `on_scheduled`, so the wrapper must be the filter that Envoy calls rather than a part of one.
 ///
+/// Network data-path hooks and `on_http_callout_done`, `on_scheduled`, `on_timer_fired` and
+/// `on_write_buffer_drained` close the connection if they panic or if a nested hook poisons the
+/// wrapper while they run. Data-path hooks also return `StopIteration`. A network watermark panic
+/// raised outside one of these calls only poisons the wrapper and logs the panic; closing then
+/// requires a later data-path hook to run.
+///
 /// The filter is borrowed in place for each callback rather than moved out, so synchronous
 /// re-entrancy (Envoy calling back into the same wrapper while a callback is still on the stack,
 /// e.g. `on_stream_complete` fired inline while completing a response from `on_scheduled`) sees a
@@ -78,8 +84,10 @@ impl<F> CatchUnwind<F> {
   /// If the filter was already poisoned by a prior panic, fails closed immediately (returns
   /// `Err(())`) rather than calling into the inconsistent filter.
   ///
-  /// `&mut self` variant for the listener hooks; HTTP hooks use [`catch_ref`] and the network
-  /// hooks use [`catch_or_skip_ref`].
+  /// `&mut self` variant for the listener hooks. HTTP hooks use [`catch_ref`](Self::catch_ref)
+  /// and [`catch_or_skip_ref`](Self::catch_or_skip_ref). Network hooks that close the connection
+  /// use [`catch_network`](Self::catch_network); their notification and cleanup hooks use
+  /// [`catch_or_skip_ref`](Self::catch_or_skip_ref).
   fn catch<R>(&mut self, name: &str, f: impl FnOnce(&mut F) -> R) -> Result<R, ()> {
     if self.poisoned.get() {
       return Err(());
@@ -134,8 +142,8 @@ impl<F> CatchUnwind<F> {
     result
   }
 
-  /// `&self` counterpart to [`catch_or_skip`](Self::catch_or_skip), used by the HTTP and network
-  /// filter hooks.
+  /// `&self` counterpart to [`catch_or_skip`](Self::catch_or_skip), used by HTTP hooks and network
+  /// notification and cleanup hooks.
   fn catch_or_skip_ref<R>(&self, name: &str, f: impl FnOnce(&F) -> R) -> Result<R, CatchError> {
     if self.poisoned.get() {
       return Err(CatchError::Poisoned);
@@ -154,12 +162,12 @@ impl<F> CatchUnwind<F> {
     }
   }
 
-  /// Network status hooks fail closed even if a nested notification hook caught the panic
-  /// and the outer hook returned normally.
-  fn catch_network_status<R>(&self, name: &str, f: impl FnOnce(&F) -> R) -> Result<R, CatchError> {
+  /// Fails closed even if a nested hook caught the panic and the outer hook returned normally,
+  /// so a panic while this call ran counts as its own. A previously poisoned wrapper is skipped.
+  fn catch_network<R>(&self, name: &str, f: impl FnOnce(&F) -> R) -> Result<R, CatchError> {
     let result = self.catch_or_skip_ref(name, f)?;
     if self.poisoned.get() {
-      Err(CatchError::Poisoned)
+      Err(CatchError::Panicked)
     } else {
       Ok(result)
     }
@@ -508,7 +516,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_network_status("on_new_connection", |f| f.on_new_connection(envoy_filter))
+      .catch_network("on_new_connection", |f| f.on_new_connection(envoy_filter))
       .unwrap_or_else(|_| {
         envoy_filter
           .close(abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite);
@@ -523,7 +531,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_network_status("on_read", |f| {
+      .catch_network("on_read", |f| {
         f.on_read(envoy_filter, data_length, end_stream)
       })
       .unwrap_or_else(|_| {
@@ -540,7 +548,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_network_status("on_write", |f| {
+      .catch_network("on_write", |f| {
         f.on_write(envoy_filter, data_length, end_stream)
       })
       .unwrap_or_else(|_| {
@@ -568,7 +576,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     body_chunks: Vec<EnvoyBuffer>,
   ) {
     if matches!(
-      self.catch_or_skip_ref("on_http_callout_done", |f| {
+      self.catch_network("on_http_callout_done", |f| {
         f.on_http_callout_done(envoy_filter, callout_id, result, headers, body_chunks)
       }),
       Err(CatchError::Panicked)
@@ -583,7 +591,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
 
   fn on_scheduled(&self, envoy_filter: &mut ENF, event_id: u64) {
     if matches!(
-      self.catch_or_skip_ref("on_scheduled", |f| f.on_scheduled(envoy_filter, event_id)),
+      self.catch_network("on_scheduled", |f| f.on_scheduled(envoy_filter, event_id)),
       Err(CatchError::Panicked)
     ) {
       envoy_filter.close(abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite);
@@ -604,7 +612,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
 
   fn on_write_buffer_drained(&self, envoy_filter: &mut ENF) {
     if matches!(
-      self.catch_or_skip_ref("on_write_buffer_drained", |f| {
+      self.catch_network("on_write_buffer_drained", |f| {
         f.on_write_buffer_drained(envoy_filter)
       }),
       Err(CatchError::Panicked)
@@ -615,7 +623,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
 
   fn on_timer_fired(&self, envoy_filter: &mut ENF, timer: &dyn EnvoyNetworkFilterTimer) {
     if matches!(
-      self.catch_or_skip_ref("on_timer_fired", |f| f.on_timer_fired(envoy_filter, timer)),
+      self.catch_network("on_timer_fired", |f| f.on_timer_fired(envoy_filter, timer)),
       Err(CatchError::Panicked)
     ) {
       envoy_filter.close(abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite);

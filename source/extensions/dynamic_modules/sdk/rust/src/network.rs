@@ -144,8 +144,11 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
 /// nested hook does not find it borrowed. A conflicting `RefCell` borrow panics. The default FFI
 /// trampolines log panics and return `StopIteration` for status hooks; they do not close the
 /// connection. The opt-in [`CatchUnwind`](crate::CatchUnwind) wrapper also poisons the filter and
-/// closes the connection for status-hook panics (including a panic caught by a nested hook), as
-/// well as for panics in some void hooks such as [`NetworkFilter::on_timer_fired`].
+/// closes the connection for panics during status hooks, [`NetworkFilter::on_http_callout_done`],
+/// [`NetworkFilter::on_scheduled`], [`NetworkFilter::on_timer_fired`] and
+/// [`NetworkFilter::on_write_buffer_drained`], including panics caught by a nested hook while any
+/// of these callbacks runs. A watermark panic raised outside these callbacks only poisons the
+/// wrapper and logs the panic; a later status hook closes the connection.
 pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// This is called when a new TCP connection is established.
   ///

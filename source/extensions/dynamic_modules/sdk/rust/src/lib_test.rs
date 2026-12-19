@@ -8113,10 +8113,10 @@ fn test_catch_unwind_network_on_write_panic() {
   assert!(NETWORK_CLOSE_CALLED.get());
 }
 
-// A watermark hook can panic inside a status hook without unwinding the outer hook. The
+// A watermark hook can panic inside a data or async hook without unwinding the outer hook. The
 // outer hook must still fail closed, and subsequent callbacks must skip the poisoned filter.
 #[test]
-fn test_catch_unwind_network_status_hook_fails_closed_when_a_nested_hook_panics() {
+fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
   thread_local! {
     static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
       const { std::cell::Cell::new(std::ptr::null()) };
@@ -8166,6 +8166,29 @@ fn test_catch_unwind_network_status_hook_fails_closed_when_a_nested_hook_panics(
     ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
       self.run(envoy_filter)
     }
+    fn on_scheduled(&self, envoy_filter: &mut MockEnvoyNetworkFilter, _event_id: u64) {
+      self.run(envoy_filter);
+    }
+    fn on_http_callout_done(
+      &self,
+      envoy_filter: &mut MockEnvoyNetworkFilter,
+      _callout_id: u64,
+      _result: abi::envoy_dynamic_module_type_http_callout_result,
+      _headers: Vec<(EnvoyBuffer, EnvoyBuffer)>,
+      _body_chunks: Vec<EnvoyBuffer>,
+    ) {
+      self.run(envoy_filter);
+    }
+    fn on_timer_fired(
+      &self,
+      envoy_filter: &mut MockEnvoyNetworkFilter,
+      _timer: &dyn EnvoyNetworkFilterTimer,
+    ) {
+      self.run(envoy_filter);
+    }
+    fn on_write_buffer_drained(&self, envoy_filter: &mut MockEnvoyNetworkFilter) {
+      self.run(envoy_filter);
+    }
     fn on_above_write_buffer_high_watermark(&self, _envoy_filter: &mut MockEnvoyNetworkFilter) {
       assert!(!self.panic, "intentional panic in high watermark hook");
     }
@@ -8177,13 +8200,48 @@ fn test_catch_unwind_network_status_hook_fails_closed_when_a_nested_hook_panics(
   type Hook = fn(
     &CatchUnwind<NestedPanicFilter>,
     &mut MockEnvoyNetworkFilter,
-  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status;
-  let hooks: [Hook; 3] = [
-    |w, e| NetworkFilter::on_new_connection(w, e),
-    |w, e| NetworkFilter::on_read(w, e, 0, false),
-    |w, e| NetworkFilter::on_write(w, e, 0, false),
+  ) -> Option<abi::envoy_dynamic_module_type_on_network_filter_data_status>;
+  let hooks: [(Hook, bool); 7] = [
+    (|w, e| Some(NetworkFilter::on_new_connection(w, e)), true),
+    (|w, e| Some(NetworkFilter::on_read(w, e, 0, false)), true),
+    (|w, e| Some(NetworkFilter::on_write(w, e, 0, false)), true),
+    (
+      |w, e| {
+        NetworkFilter::on_scheduled(w, e, 1);
+        None
+      },
+      false,
+    ),
+    (
+      |w, e| {
+        NetworkFilter::on_http_callout_done(
+          w,
+          e,
+          1,
+          abi::envoy_dynamic_module_type_http_callout_result::Success,
+          vec![],
+          vec![],
+        );
+        None
+      },
+      false,
+    ),
+    (
+      |w, e| {
+        NetworkFilter::on_timer_fired(w, e, &network::MockEnvoyNetworkFilterTimer::new());
+        None
+      },
+      false,
+    ),
+    (
+      |w, e| {
+        NetworkFilter::on_write_buffer_drained(w, e);
+        None
+      },
+      false,
+    ),
   ];
-  for hook in hooks {
+  for (hook, returns_status) in hooks {
     for high_watermark in [true, false] {
       for panic in [true, false] {
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -8199,16 +8257,27 @@ fn test_catch_unwind_network_status_hook_fails_closed_when_a_nested_hook_panics(
           .with(mockall::predicate::eq(
             abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
           ))
-          .times(if panic { 2 } else { 0 })
+          .times(if panic { 1 } else { 0 })
           .return_const(());
-        let expected = if panic {
-          abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
-        } else {
-          abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
-        };
+        let expected = returns_status.then_some(
+          if panic {
+            abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+          } else {
+            abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+          },
+        );
         assert_eq!(hook(&wrapper, &mut envoy_filter), expected);
         assert_eq!(calls.get(), 1);
-        // A second callback fails closed without invoking the poisoned inner filter again.
+        envoy_filter.checkpoint();
+        envoy_filter
+          .expect_close()
+          .with(mockall::predicate::eq(
+            abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+          ))
+          .times(if panic && returns_status { 1 } else { 0 })
+          .return_const(());
+        // Later async callbacks skip the poisoned filter without closing again. Status hooks
+        // still fail closed if Envoy invokes one after poisoning.
         assert_eq!(hook(&wrapper, &mut envoy_filter), expected);
         assert_eq!(calls.get(), if panic { 1 } else { 2 });
         WRAPPER_PTR.with(|p| p.set(std::ptr::null()));
