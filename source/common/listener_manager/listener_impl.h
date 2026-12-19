@@ -25,6 +25,7 @@
 #include "source/common/listener_manager/fcds_api.h"
 #include "source/common/listener_manager/filter_chain_manager_impl.h"
 #include "source/common/listener_manager/listener_info_impl.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/quic_packet_writer_interface.h"
 #endif
@@ -491,10 +492,15 @@ private:
                Stats::ScopeSharedPtr scope, Stats::ScopeSharedPtr listener_scope,
                absl::Status& creation_status);
   struct UdpListenerConfigImpl : public Network::UdpListenerConfig {
-    UdpListenerConfigImpl(const envoy::config::listener::v3::UdpListenerConfig config)
-        : config_(config) {}
+    UdpListenerConfigImpl(const envoy::config::listener::v3::UdpListenerConfig config,
+                          Singleton::Manager& singleton_manager)
+        : config_(config),
+          hot_restart_drain_tracker_(Network::HotRestartDrainTracker::get(singleton_manager)) {}
 
     // Network::UdpListenerConfig
+    std::shared_ptr<Network::HotRestartDrainTracker> hotRestartDrainTracker() override {
+      return hot_restart_drain_tracker_;
+    }
     Network::ActiveUdpListenerFactory& listenerFactory() override { return *listener_factory_; }
     Network::UdpPacketWriterFactory& packetWriterFactory() override { return *writer_factory_; }
 #ifdef ENVOY_ENABLE_QUIC
@@ -513,6 +519,7 @@ private:
     const envoy::config::listener::v3::UdpListenerConfig& config() override { return config_; }
 
     const envoy::config::listener::v3::UdpListenerConfig config_;
+    const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_;
     Network::ActiveUdpListenerFactoryPtr listener_factory_;
     Network::UdpPacketWriterFactoryPtr writer_factory_;
 #ifdef ENVOY_ENABLE_QUIC

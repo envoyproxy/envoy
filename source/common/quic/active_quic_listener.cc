@@ -253,14 +253,31 @@ void ActiveQuicListener::onWriteReady(const Network::Socket& /*socket*/) {
 
 void ActiveQuicListener::pauseListening() { quic_dispatcher_->StopAcceptingNewConnections(); }
 
-void ActiveQuicListener::resumeListening() { quic_dispatcher_->StartAcceptingNewConnections(); }
+void ActiveQuicListener::resumeListening() {
+  // A hot restart parent being checked for drain must not accept new connections again.
+  if (!check_hot_restart_drain_) {
+    quic_dispatcher_->StartAcceptingNewConnections();
+  }
+}
 
 void ActiveQuicListener::shutdownListener(const Network::ExtraShutdownListenerOptions& options) {
+  if (options.stop_udp_reading_) {
+    // See `ActiveRawUdpListener::shutdownListener()`.
+    udp_listener_->disable();
+    listen_socket_.close();
+    return;
+  }
   non_dispatched_udp_packet_handler_ = options.non_dispatched_udp_packet_handler_;
 
   // Same as pauseListening() because all we want is to stop accepting new
   // connections.
   quic_dispatcher_->StopAcceptingNewConnections();
+  if (options.check_hot_restart_drain_) {
+    check_hot_restart_drain_ = true;
+    if (quic_dispatcher_->flushWriter() && quic_dispatcher_->isDrained()) {
+      hot_restart_drain_tracker_.reset();
+    }
+  }
 }
 
 uint32_t ActiveQuicListener::destination(const Network::UdpRecvData& data) const {

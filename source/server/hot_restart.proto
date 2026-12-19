@@ -34,6 +34,11 @@ message HotRestartMessage {
     }
     message TestConnection {
     }
+    // Sent periodically by a child started with --terminate-drained-parent.
+    message DrainStatus {
+      // The child has enabled its inherited UDP sockets.
+      bool stop_udp_listeners = 1;
+    }
     oneof request {
       PassListenSocket pass_listen_socket = 1;
       ShutdownAdmin shutdown_admin = 2;
@@ -42,6 +47,7 @@ message HotRestartMessage {
       Terminate terminate = 5;
       ForwardedUdpPacket forwarded_udp_packet = 6;
       TestConnection test_connection = 7;
+      DrainStatus drain_status = 8;
     }
   }
 
@@ -108,6 +114,13 @@ message HotRestartMessage {
       map<string, MetricTags> counter_tags = 6;
       map<string, MetricTags> gauge_tags = 7;
     }
+    message DrainStatus {
+      // TCP listening sockets are closed; connections, UDP sessions and pending work have drained.
+      // False for unsupported listener/filter types.
+      bool ready_to_terminate = 1;
+      // UDP sessions have drained; the child may enable its inherited sockets.
+      bool udp_listeners_drained = 2;
+    }
     oneof reply {
       // When this oneof is of the PassListenSocketReply type, there is a special
       // implied meaning: the recvmsg that got this proto has control data to make
@@ -115,6 +128,7 @@ message HotRestartMessage {
       PassListenSocket pass_listen_socket = 1;
       ShutdownAdmin shutdown_admin = 2;
       Stats stats = 3;
+      DrainStatus drain_status = 4;
     }
   }
 

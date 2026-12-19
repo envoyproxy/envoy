@@ -19,6 +19,7 @@ public:
   MOCK_METHOD(bool, useDynamicBaseId, (), (const));
   MOCK_METHOD(bool, skipHotRestartOnNoParent, (), (const));
   MOCK_METHOD(bool, skipHotRestartParentStats, (), (const));
+  MOCK_METHOD(bool, terminateDrainedParent, (), (const));
   MOCK_METHOD(const std::string&, baseIdPath, (), (const));
   MOCK_METHOD(uint32_t, concurrency, (), (const));
   MOCK_METHOD(const std::string&, configPath, (), (const));

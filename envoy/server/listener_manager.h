@@ -300,9 +300,12 @@ public:
    * listeners on workers. Once a listener is stopped, any listener modifications are not allowed.
    * @param stop_listeners_type indicates listeners to stop.
    * @param options additional options passed through to shutdownListener.
+   * @param completion if set, called on the main thread once every worker has stopped the
+   *        listeners.
    */
   virtual void stopListeners(StopListenersType stop_listeners_type,
-                             const Network::ExtraShutdownListenerOptions& options) PURE;
+                             const Network::ExtraShutdownListenerOptions& options,
+                             std::function<void()> completion = nullptr) PURE;
 
   /**
    * Notify the connections of active listeners that a server-wide drain sequence has begun, so that

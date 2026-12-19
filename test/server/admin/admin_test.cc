@@ -95,7 +95,8 @@ TEST_P(AdminInstanceTest, NonGracefulDrainNotifiesListeners) {
               onServerDrainStart(Network::DrainDirection::All,
                                  HasEventStrategy(Server::DrainStrategy::Gradual)));
 
-  EXPECT_CALL(server_.listener_manager_, stopListeners(ListenerManager::StopListenersType::All, _));
+  EXPECT_CALL(server_.listener_manager_,
+              stopListeners(ListenerManager::StopListenersType::All, _, _));
   EXPECT_EQ(Http::Code::OK, postCallback("/drain_listeners", header_map, data));
 
   // Inbound-only drains pass the narrower direction through, as for a graceful drain.
@@ -103,7 +104,7 @@ TEST_P(AdminInstanceTest, NonGracefulDrainNotifiesListeners) {
               onServerDrainStart(Network::DrainDirection::InboundOnly,
                                  HasEventStrategy(Server::DrainStrategy::Gradual)));
   EXPECT_CALL(server_.listener_manager_,
-              stopListeners(ListenerManager::StopListenersType::InboundOnly, _));
+              stopListeners(ListenerManager::StopListenersType::InboundOnly, _, _));
   EXPECT_EQ(Http::Code::OK, postCallback("/drain_listeners?inboundonly", header_map, data));
 }
 
@@ -116,7 +117,7 @@ TEST_P(AdminInstanceTest, NonGracefulDrainSkipExitDoesNotStopListeners) {
 
   EXPECT_CALL(server_.listener_manager_, onServerDrainStart(Network::DrainDirection::All, _));
   EXPECT_CALL(server_.drain_manager_, startDrainSequence(Network::DrainDirection::All, _));
-  EXPECT_CALL(server_.listener_manager_, stopListeners(_, _)).Times(0);
+  EXPECT_CALL(server_.listener_manager_, stopListeners(_, _, _)).Times(0);
   EXPECT_EQ(Http::Code::OK, postCallback("/drain_listeners?skip_exit", header_map, data));
 }
 
@@ -131,11 +132,12 @@ TEST_P(AdminInstanceTest, NonGracefulDrainNotifyRuntimeGuardDisabled) {
 
   EXPECT_CALL(server_.listener_manager_, onServerDrainStart(_, _)).Times(0);
   EXPECT_CALL(server_.drain_manager_, startDrainSequence(_, _)).Times(0);
-  EXPECT_CALL(server_.listener_manager_, stopListeners(ListenerManager::StopListenersType::All, _));
+  EXPECT_CALL(server_.listener_manager_,
+              stopListeners(ListenerManager::StopListenersType::All, _, _));
   EXPECT_EQ(Http::Code::OK, postCallback("/drain_listeners", header_map, data));
 
   Buffer::OwnedImpl skip_exit_data;
-  EXPECT_CALL(server_.listener_manager_, stopListeners(_, _)).Times(0);
+  EXPECT_CALL(server_.listener_manager_, stopListeners(_, _, _)).Times(0);
   EXPECT_EQ(Http::Code::BadRequest,
             postCallback("/drain_listeners?skip_exit", header_map, skip_exit_data));
   EXPECT_EQ("skip_exit requires graceful\n", skip_exit_data.toString());

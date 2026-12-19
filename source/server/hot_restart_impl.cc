@@ -146,8 +146,7 @@ std::optional<HotRestart::AdminShutdownResponse> HotRestartImpl::sendParentAdmin
 
 void HotRestartImpl::sendParentTerminateRequest() { as_child_.sendParentTerminateRequest(); }
 
-HotRestart::ServerStatsFromParent
-HotRestartImpl::mergeParentStatsIfAny(Stats::StoreRoot& stats_store) {
+HotRestart::ServerStatsFromParent HotRestartImpl::mergeParentStatsIfAny(Stats::Store& stats_store) {
   std::unique_ptr<envoy::HotRestartMessage> wrapper_msg = as_child_.getParentStats();
   ServerStatsFromParent response;
   // getParentStats() will happily and cleanly return nullptr if we have no parent.

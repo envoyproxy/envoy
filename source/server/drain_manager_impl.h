@@ -73,6 +73,8 @@ private:
   Common::CallbackHandlePtr parent_callback_handle_;
 
   Event::TimerPtr parent_shutdown_timer_;
+  // Polls the parent's drain status when running with --terminate-drained-parent.
+  Event::TimerPtr parent_drain_status_timer_;
 };
 
 } // namespace Server

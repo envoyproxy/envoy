@@ -4,7 +4,9 @@
 #include "envoy/stats/stats.h"
 
 #include "source/common/memory/stats.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/stat_merger.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/common/stats/utility.h"
@@ -164,6 +166,15 @@ void HotRestartingParent::onSocketEvent() {
       break;
     }
 
+    case HotRestartMessage::Request::kDrainStatus: {
+      HotRestartMessage wrapped_reply;
+      internal_->exportDrainStatusToChild(wrapped_reply.mutable_reply()->mutable_drain_status(),
+                                          wrapped_request->request().drain_status(),
+                                          udp_forwarding_rpc_stream_.sendQueueDatagrams() == 0);
+      main_rpc_stream_.sendHotRestartMessage(child_address_, wrapped_reply);
+      break;
+    }
+
     case HotRestartMessage::Request::kDrainListeners: {
       internal_->drainListeners();
       break;
@@ -197,7 +208,9 @@ void HotRestartingParent::shutdown() {
 
 HotRestartingParent::Internal::Internal(Server::Instance* server,
                                         HotRestartMessageSender& udp_sender)
-    : server_(server), udp_sender_(udp_sender) {
+    : server_(server), udp_sender_(udp_sender),
+      hot_restart_drain_tracker_(
+          Network::HotRestartDrainTracker::get(server->serverFactoryContext().singletonManager())) {
   Stats::Gauge& hot_restart_generation = hotRestartGeneration(*server->stats().rootScope());
   hot_restart_generation.inc();
 }
@@ -232,14 +245,19 @@ HotRestartingParent::Internal::getListenSocketsForChild(const HotRestartMessage:
         // socketTypeFromUrl should return a valid value since resolveUrl returned a valid address.
         ASSERT(socket_type.ok());
 
-        if (socket_factory->socketType() == *socket_type) {
+        // Workers close their UDP sockets once the child has taken them over.
+        if (socket_factory->socketType() == *socket_type &&
+            !(udp_stop_requested_ && *socket_type == Network::Socket::Type::Datagram)) {
           // worker_index() will default to 0 if not set which is the behavior before this field
           // was added. Thus, this should be safe for both roll forward and roll back.
           if (request.pass_listen_socket().worker_index() < server_->options().concurrency()) {
+            Network::SocketSharedPtr socket =
+                socket_factory->getListenSocket(request.pass_listen_socket().worker_index());
             wrapped_reply.mutable_reply()->mutable_pass_listen_socket()->set_fd(
-                socket_factory->getListenSocket(request.pass_listen_socket().worker_index())
-                    ->ioHandle()
-                    .fdDoNotUse());
+                socket->ioHandle().fdDoNotUse());
+            if (*socket_type == Network::Socket::Type::Datagram) {
+              udp_sockets_inherited_.insert(socket);
+            }
           }
           break;
         }
@@ -280,6 +298,78 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
   stats->set_num_connections(server_->listenerManager().numConnections());
 }
 
+void HotRestartingParent::Internal::exportDrainStatusToChild(
+    HotRestartMessage::Reply::DrainStatus* status,
+    const HotRestartMessage::Request::DrainStatus& request, bool udp_forwarding_flushed) {
+  const bool was_ready = std::exchange(ready_at_last_check_, false);
+  // The child already reads its inherited UDP sockets, so stop reading ours right away.
+  if (request.stop_udp_listeners() && !udp_stop_requested_) {
+    udp_stop_requested_ = true;
+    Network::ExtraShutdownListenerOptions options;
+    options.stop_udp_reading_ = true;
+    // Pending until every worker has stopped reading.
+    server_->listenerManager().stopListeners(
+        ListenerManager::StopListenersType::All, options,
+        [stopping = std::make_shared<Network::HotRestartDrainTracker::Scope>(
+             hot_restart_drain_tracker_)]() mutable { stopping.reset(); });
+  }
+  if (!draining_ || !udp_forwarding_flushed || server_->listenerManager().numConnections() != 0 ||
+      !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
+    return;
+  }
+  bool has_udp_listener = false;
+  for (Network::ListenerConfig& listener :
+       server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
+    // These paths need drain accounting beyond TCP connection resources.
+    if (listener.internalListenerConfig().has_value() ||
+        listener.handOffRestoredDestinationConnections()) {
+      return;
+    }
+    if (listener.udpListenerConfig().has_value()) {
+      if (!listener.udpListenerConfig()->config().has_quic_options() &&
+          !Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
+        return;
+      }
+      // Closing a socket the child did not inherit (with fewer workers, or a listener missing from
+      // its config) would drop its queued datagrams, so keep the shutdown timeout instead.
+      for (auto& factory : listener.listenSocketFactories()) {
+        for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
+          if (!udp_sockets_inherited_.contains(factory->getListenSocket(worker))) {
+            return;
+          }
+        }
+      }
+      has_udp_listener = true;
+      continue;
+    }
+    for (auto& factory : listener.listenSocketFactories()) {
+      for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
+        if (factory->getListenSocket(worker)->isOpen()) {
+          return;
+        }
+      }
+    }
+    // This includes accepted sockets still running listener filters or queued for balancing.
+    if (listener.openConnections().count() != 0) {
+      return;
+    }
+  }
+  const bool udp_listeners_active = has_udp_listener && !udp_stop_requested_;
+  if (udp_listeners_active) {
+    Network::ExtraShutdownListenerOptions options;
+    options.non_dispatched_udp_packet_handler_ = *this;
+    options.check_hot_restart_drain_ = true;
+    server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
+  }
+  if (!hot_restart_drain_tracker_->hasPendingWork()) {
+    status->set_udp_listeners_drained(udp_listeners_active);
+    ready_at_last_check_ = !udp_listeners_active;
+    // Wait one more check for async work that outlives connections, such as access logs.
+    status->set_ready_to_terminate(was_ready && ready_at_last_check_);
+  }
+}
+
 void HotRestartingParent::Internal::recordDynamics(HotRestartMessage::Reply::Stats* stats,
                                                    const std::string& name,
                                                    Stats::StatName stat_name) {
@@ -308,6 +398,7 @@ void HotRestartingParent::Internal::drainListeners() {
   Network::ExtraShutdownListenerOptions options;
   options.non_dispatched_udp_packet_handler_ = *this;
   server_->drainListeners(options);
+  draining_ = true;
 }
 
 } // namespace Server

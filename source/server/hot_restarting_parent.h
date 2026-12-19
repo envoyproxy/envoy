@@ -1,8 +1,12 @@
 #pragma once
 
+#include <memory>
+#include <set>
+
 #include "envoy/network/connection_handler.h"
 
 #include "source/common/common/hash.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/server/hot_restarting_base.h"
 
 namespace Envoy {
@@ -49,6 +53,10 @@ public:
     getListenSocketsForChild(const envoy::HotRestartMessage::Request& request);
     // 'stats' is a field in the reply protobuf to be sent to the child, which we should populate.
     void exportStatsToChild(envoy::HotRestartMessage::Reply::Stats* stats);
+    // Checks whether the parent has drained, stopping UDP listeners as the child takes them over.
+    void exportDrainStatusToChild(envoy::HotRestartMessage::Reply::DrainStatus* status,
+                                  const envoy::HotRestartMessage::Request::DrainStatus& request,
+                                  bool udp_forwarding_flushed);
     void recordDynamics(envoy::HotRestartMessage::Reply::Stats* stats, const std::string& name,
                         Stats::StatName stat_name);
     void drainListeners();
@@ -60,6 +68,12 @@ public:
   private:
     Server::Instance* const server_{};
     HotRestartMessageSender& udp_sender_;
+    const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_;
+    bool draining_{false};
+    bool udp_stop_requested_{false};
+    // UDP sockets passed to the child, keyed by owner so a freed socket never matches a new one.
+    std::set<std::weak_ptr<Network::Socket>, std::owner_less<>> udp_sockets_inherited_;
+    bool ready_at_last_check_{false};
   };
 
 private:

@@ -1,14 +1,18 @@
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 
 #include "envoy/network/connection_handler.h"
 #include "envoy/network/filter.h"
 #include "envoy/network/listen_socket.h"
 #include "envoy/network/listener.h"
 
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/server/active_listener_base.h"
@@ -57,6 +61,11 @@ protected:
   Network::UdpListenerPtr udp_listener_;
   UdpListenerStats udp_stats_;
   Network::UdpListenerWorkerRouter& udp_listener_worker_router_;
+  const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_state_;
+  std::optional<Network::HotRestartDrainTracker::Scope> hot_restart_drain_tracker_;
+  // Set once the hot restart parent starts checking this listener for drain. Other workers read it
+  // in post().
+  std::atomic<bool> check_hot_restart_drain_{false};
 };
 
 /**
@@ -97,16 +106,41 @@ public:
   void onDataWorker(Network::UdpRecvData&& data) override;
 
   // ActiveListenerImplBase
-  void pauseListening() override { udp_listener_->disable(); }
-  void resumeListening() override { udp_listener_->enable(); }
+  // Once the child reads the socket, ours is closed and overload actions must leave it alone.
+  void pauseListening() override {
+    if (!udp_reading_stopped_) {
+      udp_listener_->disable();
+    }
+  }
+  void resumeListening() override {
+    if (!udp_reading_stopped_) {
+      udp_listener_->enable();
+    }
+  }
   void shutdownListener(const Network::ExtraShutdownListenerOptions& options) override {
+    if (options.stop_udp_reading_) {
+      // Keep the listener so packets queued by other workers are still forwarded to the child.
+      // Closing our socket, which this worker owns with SO_REUSEPORT, takes it out of the group
+      // even if the child did not inherit it.
+      udp_listener_->disable();
+      listen_socket_.close();
+      udp_reading_stopped_ = true;
+      return;
+    }
     if (options.non_dispatched_udp_packet_handler_) {
-      // Keep the listener alive during hot restart drain. Forward datagrams of unknown sessions to
-      // the child only when the guard is enabled, otherwise keep serving them locally on the
-      // draining parent rather than forwarding each over the hot restart RPC.
+      // Keep the listener alive during hot restart drain, honoring the handoff kill switch.
       if (Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
+        if (options.check_hot_restart_drain_) {
+          check_hot_restart_drain_ = true;
+        }
         non_dispatched_udp_packet_handler_ = options.non_dispatched_udp_packet_handler_;
+        if (check_hot_restart_drain_ && active_sessions_.empty() &&
+            std::all_of(read_filters_.begin(), read_filters_.end(),
+                        [](const auto& filter) { return filter->isDrained(); }) &&
+            udp_packet_writer_->flush().ok()) {
+          hot_restart_drain_tracker_.reset();
+        }
       }
       return;
     }
@@ -116,6 +150,8 @@ public:
     // after deletion.
     read_filters_.clear();
     udp_listener_.reset();
+    // Without a listener, later drain checks cannot reach this one.
+    hot_restart_drain_tracker_.reset();
   }
   // These two are unreachable because a config will be rejected if it configures both this listener
   // and any L4 filter chain.
@@ -150,6 +186,7 @@ private:
   // Destroying the filters unregisters their sessions, which touches active_sessions_ above.
   std::list<Network::UdpListenerReadFilterPtr> read_filters_;
   Network::UdpPacketWriterPtr udp_packet_writer_;
+  bool udp_reading_stopped_{false};
   OptRef<Network::NonDispatchedUdpPacketHandler> non_dispatched_udp_packet_handler_;
 };
 

@@ -482,6 +482,45 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLO) {
   readFromClientSockets();
 }
 
+// A hot restart parent's drain check waits for sessions and time-wait state, and keeps the listener
+// from accepting new connections.
+TEST_P(ActiveQuicListenerTest, HotRestartDrainCheckWaitsForSessionsAndTimeWait) {
+  initialize();
+  maybeConfigureMocks(/* connection_count = */ 1);
+  quic::QuicConnectionId connection_id = quic::test::TestConnectionId(1);
+  sendCHLO(connection_id);
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+  const quic::QuicSession* session =
+      quic::test::QuicDispatcherPeer::FindSession(quic_dispatcher_, connection_id);
+  ASSERT_NE(session, nullptr);
+  readFromClientSockets();
+  Network::MockNonDispatchedUdpPacketHandler packet_handler;
+  Network::ExtraShutdownListenerOptions options;
+  options.non_dispatched_udp_packet_handler_ = packet_handler;
+  options.check_hot_restart_drain_ = true;
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
+  quic_listener_->resumeListening();
+  EXPECT_FALSE(quic_dispatcher_->accept_new_connections());
+  const_cast<quic::QuicSession*>(session)->connection()->CloseConnection(
+      quic::QUIC_NO_ERROR, "closed by test",
+      quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+  EXPECT_EQ(0, quic_dispatcher_->NumSessions());
+  EXPECT_FALSE(quic_dispatcher_->isDrained());
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
+  simulated_time_system_.advanceTimeAndRun(std::chrono::seconds(300), *dispatcher_,
+                                           Event::Dispatcher::RunType::NonBlock);
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(quic_dispatcher_->isDrained());
+  EXPECT_FALSE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
+
+  Network::ExtraShutdownListenerOptions stop;
+  stop.stop_udp_reading_ = true;
+  quic_listener_->shutdownListener(stop);
+  EXPECT_FALSE(listen_socket_->isOpen());
+}
+
 TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {
   initialize();
   Network::MockNonDispatchedUdpPacketHandler mock_packet_forwarding;

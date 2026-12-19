@@ -25,7 +25,8 @@ public:
               (OptRef<GuardDog> guard_dog, std::function<void()> callback));
   MOCK_METHOD(void, stopListeners,
               (StopListenersType listeners_type,
-               const Network::ExtraShutdownListenerOptions& options));
+               const Network::ExtraShutdownListenerOptions& options,
+               std::function<void()> completion));
   MOCK_METHOD(void, onServerDrainStart,
               (Network::DrainDirection direction, Network::ConnectionDrainEvent drain_event));
   MOCK_METHOD(void, stopWorkers, ());
