@@ -35,6 +35,7 @@ envoy_extension_cc_test(
         "//source/common/stream_info:filter_state_lib",
         "//source/extensions/filters/common/expr:evaluator_lib",
         "//source/extensions/filters/common/rbac:matchers_lib",
+        "//source/extensions/filters/common/rbac/matchers:upstream_ip_port_lib",
         "//source/extensions/filters/common/rbac/principals/mtls_authenticated:config",
         "//test/mocks/network:network_mocks",
         "//test/mocks/router:router_mocks",
@@ -101,10 +102,17 @@ envoy_extension_cc_test(
     deps = [
         "//source/common/stats:isolated_store_lib",
         "//source/extensions/filters/common/rbac:utility_lib",
+        "//source/extensions/filters/common/rbac/matchers:upstream_ip_port_lib",
+        "//source/extensions/filters/common/rbac/principals/mtls_authenticated:config",
         "//source/extensions/filters/http/rbac:rbac_filter_lib",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/test_common:logging_lib",
+        "//test/test_common:registry_lib",
+        "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
+        "@envoy_api//envoy/config/rbac/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/rbac/matchers/upstream_ip_port/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/rbac/principals/mtls_authenticated/v3:pkg_cc_proto",
     ],
 )
 

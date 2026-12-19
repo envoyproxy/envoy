@@ -23,6 +23,12 @@ public:
   virtual MatcherConstPtr create(const envoy::config::core::v3::TypedExtensionConfig& config,
                                  Server::Configuration::CommonFactoryContext& context) PURE;
 
+  /**
+   * @return the data that principals from this factory read. Filters reject a principal whose data
+   * they cannot provide. The default declares every requirement.
+   */
+  virtual CheckRequirements requirements() const { return {}; }
+
   // @brief the category of the matcher extension type for factory registration.
   std::string category() const override { return "envoy.rbac.principals"; }
 };

@@ -254,6 +254,7 @@ proto_library(
         "//envoy/extensions/filters/udp/udp_proxy/session/dynamic_forward_proxy/v3:pkg",
         "//envoy/extensions/filters/udp/udp_proxy/session/ext_authz/v3:pkg",
         "//envoy/extensions/filters/udp/udp_proxy/session/http_capsule/v3:pkg",
+        "//envoy/extensions/filters/udp/udp_proxy/session/rbac/v3:pkg",
         "//envoy/extensions/filters/udp/udp_proxy/v3:pkg",
         "//envoy/extensions/formatter/cel/v3:pkg",
         "//envoy/extensions/formatter/dynamic_modules/v3:pkg",

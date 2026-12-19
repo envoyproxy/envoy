@@ -7,6 +7,8 @@
 #include "source/common/singleton/const_singleton.h"
 #include "source/common/stats/utility.h"
 #include "source/extensions/filters/common/rbac/engine_impl.h"
+#include "source/extensions/filters/common/rbac/matcher_extension.h"
+#include "source/extensions/filters/common/rbac/principal_extension.h"
 
 #include "absl/status/status.h"
 
@@ -129,6 +131,12 @@ std::string responseDetail(absl::string_view policy_id);
  * Validate that the RBAC rules do not use HTTP header matchers.
  */
 absl::Status validateRbacRules(const envoy::config::rbac::v3::RBAC& rules);
+
+/**
+ * Validate that every check in the RBAC rules reads only the stream info, for filters that have
+ * no connection, request headers or upstream host. Unknown checks are rejected.
+ */
+absl::Status validateConnectionlessRbacRules(const envoy::config::rbac::v3::RBAC& rules);
 
 } // namespace RBAC
 } // namespace Common
