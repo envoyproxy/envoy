@@ -1528,7 +1528,7 @@ void Filter::onResponseTimeout() {
         // If this upstream request already hit a "soft" timeout, then it
         // already recorded a timeout into outlier detection. Don't do it again.
         if (!upstream_request->outlierDetectionTimeoutRecorded()) {
-          updateOutlierDetection(Upstream::Outlier::Result::LocalOriginTimeout, *upstream_request,
+          updateOutlierDetection(timeoutResult(*upstream_request), *upstream_request,
                                  std::optional<uint64_t>(enumToInt(timeout_response_code_)));
         }
 
@@ -1548,7 +1548,7 @@ void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request) {
   ASSERT(!upstream_request.retried());
   // Track this as a timeout for outlier detection purposes even though we didn't
   // cancel the request yet and might get a 2xx later.
-  updateOutlierDetection(Upstream::Outlier::Result::LocalOriginTimeout, upstream_request,
+  updateOutlierDetection(timeoutResult(upstream_request), upstream_request,
                          std::optional<uint64_t>(enumToInt(timeout_response_code_)));
   upstream_request.outlierDetectionTimeoutRecorded(true);
 
@@ -1609,7 +1609,7 @@ void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Cou
 
   upstream_request.resetStream();
 
-  updateOutlierDetection(Upstream::Outlier::Result::LocalOriginTimeout, upstream_request,
+  updateOutlierDetection(timeoutResult(upstream_request), upstream_request,
                          std::optional<uint64_t>(enumToInt(timeout_response_code_)));
 
   if (maybeRetryReset(Http::StreamResetReason::LocalReset, upstream_request, TimeoutRetry::Yes)) {
@@ -1647,6 +1647,51 @@ void Filter::onStreamMaxDurationReached(UpstreamRequest& upstream_request) {
       Http::Utility::maybeRequestTimeoutCode(downstream_decode_complete),
       "upstream max stream duration reached", modify_headers_, std::nullopt,
       StreamInfo::ResponseCodeDetails::get().UpstreamMaxStreamDurationReached);
+}
+
+// Headers that an upstream HTTP filter encodes itself (for example an ext_proc immediate response)
+// never pass through the codec bridge, which is what stamps the first response byte, so they say
+// nothing about whether the host answered.
+bool Filter::hostResponseStarted(UpstreamRequest& upstream_request) {
+  return upstream_request.streamInfo()
+      .upstreamInfo()
+      ->upstreamTiming()
+      .first_upstream_rx_byte_received_.has_value();
+}
+
+Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_request) {
+  if (!ENVOY_RUNTIME_FEATURE_ENABLED(
+          "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
+  // A request level failure needs the host to have received the whole request and not yet
+  // answered. If no request byte reached the upstream (for example an upstream filter still holds
+  // the request headers), or the last request byte hasn't been sent yet (for example an upstream
+  // filter such as ext_proc still holds the request body), the host is still waiting on us. If the
+  // first response byte already arrived (for example an upstream filter holds the response
+  // headers), the host did answer. All of these count as connection level failures.
+  const auto& timing = upstream_request.streamInfo().upstreamInfo()->upstreamTiming();
+  if (!timing.first_upstream_tx_byte_sent_.has_value() ||
+      timing.first_upstream_rx_byte_received_.has_value()) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
+  // A CONNECT or upgrade request without a body sends only its headers and then waits for the
+  // upstream to accept, so the last byte is not expected yet. If it declares a body, the router
+  // holds that body until the upstream accepts, so a host that ignores the upgrade and waits for
+  // the body is not at fault.
+  bool waiting_for_accept = false;
+  if (downstream_headers_ != nullptr) {
+    const bool declares_body = downstream_headers_->TransferEncoding() != nullptr ||
+                               (!downstream_headers_->getContentLengthValue().empty() &&
+                                downstream_headers_->getContentLengthValue() != "0");
+    waiting_for_accept = !declares_body && (downstream_headers_->getMethodValue() ==
+                                                Http::Headers::get().MethodValues.Connect ||
+                                            Http::Utility::isUpgrade(*downstream_headers_));
+  }
+  if (!waiting_for_accept && !timing.last_upstream_tx_byte_sent_.has_value()) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
+  return Upstream::Outlier::Result::LocalOriginRequestTimeout;
 }
 
 void Filter::updateOutlierDetection(Upstream::Outlier::Result result,
@@ -2163,6 +2208,24 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
     return;
   }
 
+  // An HTTP upstream that forwards response headers has answered the request, so report
+  // LocalOriginRequestComplete here, past the retry checks. It resets both the connection level and
+  // the request level failure counts, so pre-header timeouts don't pile up on a host that keeps
+  // answering. Waiting for end_stream isn't enough: an upgraded stream never ends with a normal
+  // completed response (an HTTP/1 one always ends in a reset), and a streaming response the client
+  // cancels or the host resets never reaches it. A response that ends on these headers is reported
+  // by onUpstreamComplete() instead. Require an HTTP upstream: a TCP or UDP upstream that
+  // terminates the stream reports no protocol, and its response headers are Envoy's own, so the
+  // host never answered.
+  if (!end_stream && !upstream_filter_local_reply &&
+      upstream_request.streamInfo().protocol().has_value() &&
+      hostResponseStarted(upstream_request) &&
+      ENVOY_RUNTIME_FEATURE_ENABLED(
+          "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
+    updateOutlierDetection(Upstream::Outlier::Result::LocalOriginRequestComplete, upstream_request,
+                           std::nullopt);
+  }
+
   // Only send upstream service time if we received the complete request and this is not a
   // premature response. A local reply from an upstream HTTP filter never reached the upstream.
   if (!upstream_filter_local_reply && DateUtil::timePointValid(downstream_request_complete_time_)) {
@@ -2313,6 +2376,14 @@ void Filter::onUpstreamMetadata(Http::MetadataMapPtr&& metadata_map) {
 
 void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
   const bool upstream_filter_local_reply = upstream_request.sentLocalReply();
+  // A local reply from an upstream HTTP filter never reached the host, so it says nothing about it.
+  if (!upstream_filter_local_reply && hostResponseStarted(upstream_request) &&
+      ENVOY_RUNTIME_FEATURE_ENABLED(
+          "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
+    // The upstream finished its response, so request level local origin failures are over.
+    updateOutlierDetection(Upstream::Outlier::Result::LocalOriginRequestComplete, upstream_request,
+                           std::nullopt);
+  }
   if (!downstream_end_stream_) {
     // With upstream half-close enabled, keep sending the request if the upstream finished its
     // response first. An upstream HTTP filter local reply has already reset the upstream stream,
