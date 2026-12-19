@@ -108,6 +108,7 @@ envoy_cc_library(
     srcs = ["abi_impl.cc"],
     deps = [
         ":dynamic_modules_lib",
+        "//envoy/local_info:local_info_interface",
         "//envoy/runtime:runtime_interface",
         "//envoy/server:factory_context_interface",
         "//envoy/server/overload:load_shed_point_interface",

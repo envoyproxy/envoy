@@ -66,6 +66,11 @@ void DynamicModuleNetworkFilter::destroy() {
     config_->on_network_filter_destroy_(in_module_filter_);
     in_module_filter_ = nullptr;
   }
+  // The module may delete a timer after this point, so no timer may reach the filter any more.
+  for (auto* timer : timers_) {
+    timer->detach();
+  }
+  timers_.clear();
   // Clear the cached dispatcher so any concurrent foreign-thread `commit()` short-circuits.
   cached_dispatcher_.store(nullptr, std::memory_order_release);
 }
@@ -333,6 +338,35 @@ void DynamicModuleNetworkFilter::onWriteBufferDrained() {
     return;
   }
   config_->on_network_filter_write_buffer_drained_(thisAsVoidPtr(), in_module_filter_);
+}
+
+DynamicModuleNetworkFilterTimer* DynamicModuleNetworkFilter::createTimer() {
+  if (destroyed_ || read_callbacks_ == nullptr) {
+    return nullptr;
+  }
+  auto* timer_wrapper = new DynamicModuleNetworkFilterTimer(this);
+  // The wrapper is allocated first so the callback can capture its stable heap address.
+  timer_wrapper->setTimer(read_callbacks_->connection().dispatcher().createTimer([timer_wrapper]() {
+    // A detached timer is disarmed, so the filter is live whenever this runs.
+    if (auto* filter = timer_wrapper->filter(); filter != nullptr) {
+      filter->onTimerFired(*timer_wrapper);
+    }
+  }));
+  timers_.insert(timer_wrapper);
+  return timer_wrapper;
+}
+
+void DynamicModuleNetworkFilter::onTimerFired(DynamicModuleNetworkFilterTimer& timer) {
+  HookScope hook_scope(*this);
+  if (in_module_filter_ == nullptr || config_->on_network_filter_timer_fired_ == nullptr) {
+    return;
+  }
+  timer.beginFiring();
+  config_->on_network_filter_timer_fired_(thisAsVoidPtr(), in_module_filter_,
+                                          static_cast<void*>(&timer));
+  if (timer.endFiring()) {
+    delete &timer;
+  }
 }
 
 void DynamicModuleNetworkFilter::continueReading() {

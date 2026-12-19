@@ -102,8 +102,6 @@ envoy_extension_cc_test(
         "//test/mocks/event:event_mocks",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/mocks/stats:stats_mocks",
-        "//test/mocks/thread_local:thread_local_mocks",
-        "//test/test_common:thread_factory_for_test_lib",
         "//test/test_common:utility_lib",
         "@libcircllhist",
     ],
