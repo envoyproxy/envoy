@@ -567,9 +567,9 @@ pub struct MemoryUsage {
   /// The bytes that the module has reserved for its allocations, which its memory limit caps. This
   /// can exceed its live allocations by the memory that its allocator holds in reserve, such as
   /// the idle credit of a [`TrackingAllocator`], up to two batches of 64 KiB in each of its 256
-  /// thread slots without a limit, which a slot keeps after its thread exits. A module without a
-  /// memory limit, or one that does not reserve memory for its allocations, reports its best count
-  /// of the bytes of memory that it holds.
+  /// thread slots without a limit, which a slot keeps after its thread exits. A module that does
+  /// not reserve memory for its allocations reports its best count of the bytes of memory that it
+  /// holds.
   pub reserved_bytes: u64,
   /// The allocations that the module refused under its memory limit since it was loaded.
   pub refused_allocations: u64,
@@ -618,11 +618,11 @@ static REPORTED_SOURCE: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new
 ///
 /// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` event hook for every
 /// module, and it returns false until the module calls this, so Envoy reports nothing for a module
-/// that does not. Only the first call takes effect, and a later one returns false, so a module
-/// calls this once, for example from its program init function. See [`MemoryUsageSource`] for when
-/// and how Envoy reads the source.
+/// that does not. Only the first source takes effect, and a later call returns whether it passes
+/// that source, so a module calls this from its program init function, which can run again for a
+/// static module. See [`MemoryUsageSource`] for when and how Envoy reads the source.
 pub fn report_memory_usage(source: &'static dyn MemoryUsageSource) -> bool {
-  REPORTED_SOURCE.set(source).is_ok()
+  std::ptr::addr_eq(*REPORTED_SOURCE.get_or_init(|| source), source)
 }
 
 ffi_export! {
@@ -1305,8 +1305,10 @@ mod tests {
     assert_eq!(usage, untouched);
 
     assert!(report_memory_usage(&ALLOCATOR));
-    // Only the first registration takes effect.
+    // Only the first registration takes effect, and registering it again, as a program init that
+    // runs again does, succeeds.
     assert!(!report_memory_usage(&OTHER_ALLOCATOR));
+    assert!(report_memory_usage(&ALLOCATOR));
     // An allocator that has counted nothing is not the global allocator of the module.
     assert_eq!(ALLOCATOR.memory_usage(), None);
     assert!(!unsafe { envoy_dynamic_module_on_program_get_memory_usage(&mut usage) });

@@ -252,12 +252,17 @@ holds sets to its configured
 :ref:`name <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>`,
 or else to its file name without the ``lib`` prefix and its extension, and sums the loaded
 modules whose names give the same tag. Envoy sanitizes the tag as it does other stat names, so it
-drops a leading or trailing dot and turns each ``://``, ``:/`` or ``:`` into one underscore.
-Setting ``name`` keeps the series stable when the module file changes. A remote module without a
+drops a leading or trailing dot and turns each ``://``, ``:/``, ``:`` or NUL character into one
+underscore. Setting ``name`` keeps the series stable when the module file changes. A changed
+``name`` takes effect once no load holds the module under its earlier tag, so a configuration update
+that keeps the module loaded throughout keeps the earlier tag. A remote module without a
 ``name`` gets a series for each SHA-256, since its cached file is named after it. The statistics of
-a tag whose loaded modules all stop reporting go back to 0, and Envoy removes them when
+a tag whose loaded modules all stop reporting go back to 0. When stats eviction is on, through
 :ref:`stats_eviction_interval
-<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_eviction_interval>` is set. A module built
+<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_eviction_interval>` or its runtime
+counterpart, Envoy removes them, as it removes any unused gauge at 0. A loaded module's gauge at 0
+can then also leave between two polls, such as when admin requests flush stats more often than Envoy
+polls, and the next poll sets it again. A module built
 with the Rust SDK reports these statistics once it passes a ``MemoryUsageSource``, such as its
 ``TrackingAllocator``, to ``memory::report_memory_usage``. A ``TrackingAllocator`` reports after
 its first allocation.

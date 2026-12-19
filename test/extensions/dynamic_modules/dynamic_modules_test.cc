@@ -541,7 +541,9 @@ TEST(StaticModule, RegistryRecordsEveryLoad) {
   EXPECT_EQ(1234U, loaded->memory_usage->reserved_bytes);
   EXPECT_EQ(5U, loaded->memory_usage->refused_allocations);
 
+  // The module stays registered while the second load holds it.
   first->reset();
+  EXPECT_TRUE(findLoadedModule("program_memory_usage_static").has_value());
   second->reset();
   EXPECT_FALSE(findLoadedModule("program_memory_usage_static").has_value());
 }
@@ -1252,7 +1254,7 @@ TEST(MemoryStatsReporter, StatisticsOfReleasedModulesAreEvicted) {
     absl::StatusOr<DynamicModulePtr> module = newDynamicModule(
         testSharedObjectPath("program_memory_usage", "c"), false, false, "evicted_module");
     ASSERT_OK(module);
-    setMemoryUsage(**module, true, 100, 2);
+    setMemoryUsage(**module, true, 100, 0);
     testing::NiceMock<Event::MockDispatcher> dispatcher;
     auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
     MemoryStatsReporter reporter(dispatcher, *store.rootScope(), std::chrono::milliseconds(5000));
@@ -1261,11 +1263,12 @@ TEST(MemoryStatsReporter, StatisticsOfReleasedModulesAreEvicted) {
                                                         ".module_name.evicted_module")) != nullptr;
     };
 
-    // The statistics of a loaded module stay while it reports.
-    timer->invokeCallback();
-    store.evictUnused();
-    timer->invokeCallback();
-    store.evictUnused();
+    // The statistics of a loaded module stay while a report comes between evictions, also the one
+    // at 0.
+    for (int report = 0; report < 3; ++report) {
+      timer->invokeCallback();
+      store.evictUnused();
+    }
     EXPECT_TRUE(stat_exists("reserved_bytes"));
     EXPECT_TRUE(stat_exists("refused_allocations"));
 
@@ -1306,6 +1309,10 @@ TEST(MemoryStatsReporter, ReportsWhileHoldersReleaseOnOtherThreads) {
   testing::NiceMock<Event::MockDispatcher> dispatcher;
   auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
   MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  // The module reports 5 refusals from its load.
+  timer->invokeCallback();
+  EXPECT_EQ(1234U, memoryReservedBytes(scope, "concurrent_module"));
+  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "concurrent_module"));
 
   std::vector<Thread::ThreadPtr> threads;
   for (size_t i = 0; i < modules.size(); ++i) {
@@ -1317,8 +1324,8 @@ TEST(MemoryStatsReporter, ReportsWhileHoldersReleaseOnOtherThreads) {
   }
   for (int report = 0; report < 100; ++report) {
     timer->invokeCallback();
-    // The module reports 5 refusals from its load, and the holders add theirs before they release
-    // it, so a report reads the loaded object or nothing.
+    // The holders add their refusals before they release the module, so a report reads the loaded
+    // object or nothing.
     EXPECT_LE(memoryRefusedAllocations(scope, "concurrent_module"),
               5 + holders * refusals_per_holder);
   }

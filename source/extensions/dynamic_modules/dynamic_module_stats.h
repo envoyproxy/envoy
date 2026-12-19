@@ -88,7 +88,7 @@ private:
   // before the singletons that it pins.
   const Stats::ScopeSharedPtr scope_;
   const std::chrono::milliseconds interval_;
-  // The sanitized names whose gauge the last report set.
+  // The sanitized names whose gauges the last report set.
   absl::flat_hash_set<std::string> reported_names_;
   const Event::TimerPtr timer_;
 };
