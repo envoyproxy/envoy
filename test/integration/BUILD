@@ -2835,6 +2835,7 @@ envoy_cc_test(
         "cpu:3",
     ],
     deps = [
+        ":async_round_robin_lb",
         ":fake_access_log_lib",
         ":integration_lib",
         ":socket_interface_swap_lib",
