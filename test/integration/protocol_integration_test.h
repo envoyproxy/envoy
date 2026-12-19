@@ -47,6 +47,10 @@ private:
 // downstream"?
 class DownstreamProtocolIntegrationTest : public HttpProtocolIntegrationTest {
 protected:
+  void testRejectedUnderscoreHeaders(bool enable_flag);
+  void testRejectedTrailers(bool underscore, bool enable_flag,
+                            bool stream_error_on_invalid_message = false);
+
   template <class T> void changeHeadersForStopAllTests(T& headers, bool set_buffer_limit) {
     headers.addCopy("content_size", std::to_string(count_ * size_));
     headers.addCopy("added_size", std::to_string(added_decoded_data_size_));
