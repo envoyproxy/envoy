@@ -160,6 +160,25 @@ TEST(DetectLlmProtocolTest, ResponsesIsDetectedByPathOnly) {
   }
 }
 
+TEST(DetectLlmProtocolTest, InteractionsIsDetectedByPathOnly) {
+  constexpr absl::string_view payload = R"({"model":"gemini-3.8-flash","input":"hi"})";
+  for (const absl::string_view path : {
+           "/v1beta/interactions",
+           "/v1/projects/my-project/locations/global/interactions",
+           "/v1beta1/projects/my-project/locations/us/interactions?alt=json",
+       }) {
+    EXPECT_EQ(detect(path, payload), LLMProtocol::GeminiInteractions) << path;
+  }
+  EXPECT_EQ(detect("/v1beta/interactions/int_1/cancel", "{}"), LLMProtocol::Unspecified);
+  // These keys are also generateContent markers, so `/interactions/` sub-resources are excluded.
+  for (const absl::string_view gemini_marker :
+       {R"({"generation_config":{}})", R"({"system_instruction":"hi"})"}) {
+    EXPECT_EQ(detect("/v1beta/interactions/int_1/cancel", gemini_marker), LLMProtocol::Unspecified)
+        << gemini_marker;
+  }
+  EXPECT_EQ(detect("/generate", payload), LLMProtocol::Unspecified);
+}
+
 TEST(DetectLlmProtocolTest, ExclusivePayloadMarkers) {
   EXPECT_EQ(fromPayload(R"({"contents":[{"parts":[{"text":"hi"}]}]})"),
             LLMProtocol::GeminiGenerateContent);

@@ -59,7 +59,7 @@ bool hasOpenAiOnlyRole(const nlohmann::json& messages) {
 // `/v1/messages/count_tokens` and the like take a body shaped like the API they sit under.
 bool isApiSubResource(absl::string_view path) {
   static constexpr absl::string_view ApiPaths[]{"/chat/completions/", "/responses/",
-                                                "/v1/messages/"};
+                                                "/v1/messages/", "/interactions/"};
   return absl::c_any_of(
       ApiPaths, [path](absl::string_view api_path) { return absl::StrContains(path, api_path); });
 }
@@ -82,6 +82,7 @@ LLMProtocol detectLlmProtocol(const Http::RequestHeaderMap& headers, const nlohm
       {"/v1/messages", LLMProtocol::AnthropicMessages},
       {":generateContent", LLMProtocol::GeminiGenerateContent},
       {":streamGenerateContent", LLMProtocol::GeminiGenerateContent},
+      {"/interactions", LLMProtocol::GeminiInteractions},
   };
   const absl::string_view path = Http::PathUtil::removeQueryAndFragment(headers.getPathValue());
   for (const auto& [suffix, protocol] : PathSuffixes) {

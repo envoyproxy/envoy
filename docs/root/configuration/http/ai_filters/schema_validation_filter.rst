@@ -5,8 +5,8 @@ Schema validation
 
 The schema validation AI filter validates the payload against the payload
 schema of its wire API, for APIs with a defined schema (currently
-``OPENAI_CHAT_COMPLETIONS``, ``ANTHROPIC_MESSAGES`` and
-``GEMINI_GENERATE_CONTENT``). Validation checks required fields, data
+``OPENAI_CHAT_COMPLETIONS``, ``ANTHROPIC_MESSAGES``, ``GEMINI_GENERATE_CONTENT``
+and ``GEMINI_INTERACTIONS``). Validation checks required fields, data
 types, enum values, and offload rules -- metadata fields such as ``model`` and
 ``role`` must stay inline, while large message content may reside in the
 external buffer. A payload that fails is rejected with a ``400``, or forwarded
@@ -58,7 +58,8 @@ row that matches wins:
   "Path ends with ``/responses``", ``OPENAI_RESPONSES``
   "Path ends with ``/v1/messages``", ``ANTHROPIC_MESSAGES``
   "Path ends with ``:generateContent`` or ``:streamGenerateContent``", ``GEMINI_GENERATE_CONTENT``
-  "Path goes on after one of the first three, as in ``/v1/messages/count_tokens``", None
+  "Path ends with ``/interactions``", ``GEMINI_INTERACTIONS``
+  "Path goes on after one of the first three or ``/interactions``, as in ``/v1/messages/count_tokens``", None
   "Payload has Gemini markers, but the path ends with another method, as in ``:countTokens``", None
   "Payload has Gemini markers", ``GEMINI_GENERATE_CONTENT``
   "Payload has ``messages`` and only Chat Completions markers", ``OPENAI_CHAT_COMPLETIONS``
@@ -89,7 +90,7 @@ A wrong guess rejects a valid request, so detection gives up when unsure:
   nothing, because Anthropic clients send it to every endpoint.
 * Anthropic Messages needs ``max_tokens``, which that API requires and a
   token-counting request does not carry.
-* The Responses API is detected by its path only, because
+* The Responses and Interactions APIs are detected by their paths only, because
   ``{"model": ..., "input": ...}`` is also an embeddings request.
 
 A request whose API is not detected is forwarded unvalidated and counted as
