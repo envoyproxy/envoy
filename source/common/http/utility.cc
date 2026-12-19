@@ -774,6 +774,12 @@ Utility::PreparedLocalReplyPtr Utility::prepareLocalReply(const EncodeFunctions&
         std::move(body_text), encode_functions.encode_headers_, encode_functions.encode_data_});
   }
 
+  // 204 and 304 responses cannot contain a body, regardless of the configured local reply.
+  const auto status = response_headers->getStatusValue();
+  if (status == "204" || status == "304") {
+    body_text.clear();
+  }
+
   if (!body_text.empty()) {
     response_headers->setContentLength(body_text.size());
     // If the content-type is not set, set it.
