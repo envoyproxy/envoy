@@ -44,10 +44,16 @@ DynamicModuleGenericConnPoolFactory::createClusterOptions(
       typed_config, context.messageValidationVisitor(), proto_config));
 
   // Without a factory context, newDynamicModuleByConfig rejects remote module sources, which a
-  // cluster could not wait for.
+  // cluster could not wait for. The memory limit is applied after the load, so that a module that
+  // does not accept it counts memory_limit_error, while other load failures count nothing.
   auto load_result = Envoy::Extensions::DynamicModules::newDynamicModuleByConfig(
-      proto_config.dynamic_module_config(), proto_config.bridge_name());
+      Envoy::Extensions::DynamicModules::configWithoutMemoryLimit(
+          proto_config.dynamic_module_config()),
+      proto_config.bridge_name());
   RETURN_IF_NOT_OK_REF(load_result.status());
+  RETURN_IF_NOT_OK(Envoy::Extensions::DynamicModules::applyConfiguredMemoryLimit(
+      proto_config.dynamic_module_config(), *load_result->loaded, context,
+      proto_config.bridge_name(), /*load_failure_stat=*/""));
 
   std::string bridge_config_bytes;
   if (proto_config.has_bridge_config()) {

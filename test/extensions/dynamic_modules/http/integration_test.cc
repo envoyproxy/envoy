@@ -8,7 +8,9 @@
 #include "source/common/common/base64.h"
 #include "source/common/common/cleanup.h"
 #include "source/common/common/logger.h"
+#include "source/common/json/json_loader.h"
 #include "source/common/protobuf/protobuf.h"
+#include "source/extensions/dynamic_modules/abi/abi.h"
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/integration/base_overload_integration_test.h"
@@ -262,6 +264,47 @@ TEST_P(DynamicModulesIntegrationTest, PassThrough) {
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("200", response->headers().Status()->value().getStringView());
   EXPECT_EQ(10U, response->body().size());
+}
+
+TEST_P(DynamicModulesIntegrationTest, AdminListsTheLoadedModule) {
+  DISABLE_IF_ADMIN_DISABLED;
+  initializeFilter("passthrough");
+
+  BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/dynamic_modules", "", Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("application/json", response->headers().getContentTypeValue());
+
+  const bool is_static = GetParam() == "rust_static";
+  const std::string module_name =
+      is_static ? "http_integration_test_static" : "http_integration_test";
+  absl::StatusOr<Json::ObjectSharedPtr> json = Json::Factory::loadFromString(response->body());
+  ASSERT_TRUE(json.ok()) << json.status();
+  absl::StatusOr<std::vector<Json::ObjectSharedPtr>> entries = (*json)->getObjectArray("modules");
+  ASSERT_TRUE(entries.ok()) << entries.status();
+  Json::ObjectSharedPtr module;
+  for (const Json::ObjectSharedPtr& entry : *entries) {
+    if (entry->getString("name").value_or("") == module_name) {
+      EXPECT_EQ(nullptr, module) << "more than one loaded module is named " << module_name;
+      module = entry;
+    }
+  }
+  ASSERT_NE(nullptr, module) << response->body();
+  if (is_static) {
+    EXPECT_EQ("", module->getString("path").value_or("missing"));
+  } else {
+    EXPECT_THAT(
+        module->getString("path").value_or("missing"),
+        testing::EndsWith(absl::StrCat("/test_data/", GetParam(), "/lib", module_name, ".so")));
+  }
+  EXPECT_EQ(is_static, module->getBoolean("static").value_or(!is_static));
+  EXPECT_EQ(1, module->getInteger("references").value_or(0));
+  EXPECT_EQ(ENVOY_DYNAMIC_MODULES_ABI_VERSION, module->getString("abi_version").value_or(""));
+  EXPECT_FALSE(module->getBoolean("do_not_close").value_or(true));
+  EXPECT_FALSE(module->getBoolean("load_globally").value_or(true));
+  // The module does not report its memory.
+  EXPECT_FALSE(module->hasObject("memory"));
 }
 
 TEST_P(DynamicModulesIntegrationTest, FilterConstructorFailsClosed) {
