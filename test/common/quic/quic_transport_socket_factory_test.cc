@@ -606,6 +606,21 @@ downstream_tls_context:
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
   EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(*factory));
+
+  // A configured order is used regardless of the runtime guard. The listed RSA 4096 key comes
+  // before the unlisted P-384.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  const std::string configured_order = R"EOF(
+    custom_tls_certificate_selector:
+      name: envoy.tls.certificate_selectors.default
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_selectors.default_selector.v3.Config
+        key_type_priority:
+        - RSA_4096
+)EOF";
+  EXPECT_EQ(cert("san_dns_rsa_4096_1"),
+            selected_cert(*create_factory(rsa_and_p256_certs + p384_cert + configured_order)));
 }
 
 class QuicClientTransportSocketFactoryTest : public testing::Test {

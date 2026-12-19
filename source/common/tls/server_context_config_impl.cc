@@ -210,13 +210,9 @@ ServerContextConfigImpl::ServerContextConfigImpl(
     SET_AND_RETURN_IF_NOT_OK(selector_factory.status(), creation_status);
     tls_certificate_selector_factory_ = *std::move(selector_factory);
   } else {
-    auto factory =
-        TlsCertificateSelectorConfigFactoryImpl::getDefaultTlsCertificateSelectorConfigFactory();
-    const Protobuf::Any any;
-    auto selector_factory =
-        factory->createTlsCertificateSelectorFactory(any, factory_context, *this, for_quic);
-    SET_AND_RETURN_IF_NOT_OK(selector_factory.status(), creation_status);
-    tls_certificate_selector_factory_ = *std::move(selector_factory);
+    // The default selector with its default configuration.
+    tls_certificate_selector_factory_ =
+        std::make_unique<DefaultTlsCertificateSelectorFactory>(*this);
   }
 }
 

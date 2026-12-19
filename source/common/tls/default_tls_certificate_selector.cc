@@ -1,6 +1,7 @@
 #include "source/common/tls/default_tls_certificate_selector.h"
 
 #include <algorithm>
+#include <iterator>
 
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/tls/utility.h"
@@ -19,12 +20,86 @@ bool keyPreferenceEnabled() {
   return Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_key_preference");
 }
 
+// Returns the key type of an RSA key of `bits` bits: the one with the largest size that the key
+// has, or OTHER if it's smaller than all of them.
+DefaultTlsCertificateSelectorConfig::KeyType rsaKeyType(int bits) {
+  if (bits >= 8192) {
+    return DefaultTlsCertificateSelectorConfig::RSA_8192;
+  }
+  if (bits >= 4096) {
+    return DefaultTlsCertificateSelectorConfig::RSA_4096;
+  }
+  if (bits >= 3072) {
+    return DefaultTlsCertificateSelectorConfig::RSA_3072;
+  }
+  if (bits >= 2048) {
+    return DefaultTlsCertificateSelectorConfig::RSA_2048;
+  }
+  return DefaultTlsCertificateSelectorConfig::OTHER;
+}
+
+// Returns the key type of the certificate of `ctx`, which is OTHER if it has no other value in the
+// configuration.
+DefaultTlsCertificateSelectorConfig::KeyType configKeyType(const Ssl::TlsContext& ctx) {
+  switch (ctx.ec_group_curve_name_) {
+  case Ssl::EC_CURVE_INVALID_NID:
+    break;
+  case NID_X9_62_prime256v1:
+    return DefaultTlsCertificateSelectorConfig::ECDSA_P256;
+  case NID_secp384r1:
+    return DefaultTlsCertificateSelectorConfig::ECDSA_P384;
+  case NID_secp521r1:
+    return DefaultTlsCertificateSelectorConfig::ECDSA_P521;
+  default:
+    return DefaultTlsCertificateSelectorConfig::OTHER;
+  }
+  switch (ctx.pkey_type_) {
+  case EVP_PKEY_RSA:
+    return rsaKeyType(ctx.pkey_bits_);
+  case EVP_PKEY_ED25519:
+    return DefaultTlsCertificateSelectorConfig::ED25519;
+  default:
+    return DefaultTlsCertificateSelectorConfig::OTHER;
+  }
+}
+
+// The default order of key types, highest priority first, as documented on the key_type_priority
+// field.
+constexpr DefaultTlsCertificateSelectorConfig::KeyType kDefaultKeyTypePriority[] = {
+    DefaultTlsCertificateSelectorConfig::ECDSA_P521,
+    DefaultTlsCertificateSelectorConfig::ECDSA_P384,
+    DefaultTlsCertificateSelectorConfig::RSA_8192,
+    DefaultTlsCertificateSelectorConfig::RSA_4096,
+    DefaultTlsCertificateSelectorConfig::RSA_3072,
+    DefaultTlsCertificateSelectorConfig::ECDSA_P256,
+    DefaultTlsCertificateSelectorConfig::ED25519,
+    DefaultTlsCertificateSelectorConfig::OTHER,
+    DefaultTlsCertificateSelectorConfig::RSA_2048,
+};
+static_assert(std::size(kDefaultKeyTypePriority) ==
+                  DefaultTlsCertificateSelectorConfig::KeyType_ARRAYSIZE - 1,
+              "Every key type other than KEY_TYPE_UNSPECIFIED needs a place in the default order");
+
+// Returns `configured`, followed by the key types of the default order that it doesn't list.
+KeyTypePriority withDefaultKeyTypePriority(const KeyTypePriority& configured) {
+  KeyTypePriority priority = configured;
+  for (const DefaultTlsCertificateSelectorConfig::KeyType key_type : kDefaultKeyTypePriority) {
+    if (!absl::c_linear_search(configured, key_type)) {
+      priority.push_back(key_type);
+    }
+  }
+  return priority;
+}
+
 } // namespace
 
 DefaultTlsCertificateSelector::DefaultTlsCertificateSelector(
-    const Ssl::ServerContextConfig& config, Ssl::TlsCertificateSelectorContext& selector_ctx)
+    const Ssl::ServerContextConfig& config, Ssl::TlsCertificateSelectorContext& selector_ctx,
+    const KeyTypePriority& key_type_priority)
     : server_ctx_(dynamic_cast<ServerContextImpl&>(selector_ctx)),
       tls_contexts_(selector_ctx.getTlsContexts()),
+      key_type_priority_configured_(!key_type_priority.empty()),
+      key_type_priority_(withDefaultKeyTypePriority(key_type_priority)),
       key_preference_order_(buildSelectionOrder(true)), legacy_order_(buildSelectionOrder(false)),
       ocsp_staple_policy_(config.ocspStaplePolicy()),
       full_scan_certs_on_sni_mismatch_(config.fullScanCertsOnSNIMismatch()) {
@@ -35,12 +110,24 @@ DefaultTlsCertificateSelector::DefaultTlsCertificateSelector(
 
 DefaultTlsCertificateSelector::SelectionOrder
 DefaultTlsCertificateSelector::buildSelectionOrder(bool key_preference) const {
+  // Each certificate goes in the bucket of its key's place in the order, which keeps the
+  // configuration order within a bucket. With `key_preference`, there's a bucket for each key type
+  // of key_type_priority_. Without it, ECDSA keys go before all others.
+  std::vector<std::vector<TlsContextRef>> buckets(key_preference ? key_type_priority_.size() : 2);
+  for (const Ssl::TlsContext& ctx : tls_contexts_) {
+    if (!key_preference) {
+      buckets[ctx.ec_group_curve_name_ != Ssl::EC_CURVE_INVALID_NID ? 0 : 1].push_back(ctx);
+      continue;
+    }
+    const auto it = absl::c_find(key_type_priority_, configKeyType(ctx));
+    ASSERT(it != key_type_priority_.end());
+    buckets[it - key_type_priority_.begin()].push_back(ctx);
+  }
+
   SelectionOrder order;
-  order.preference_order_.assign(tls_contexts_.begin(), tls_contexts_.end());
-  std::stable_sort(order.preference_order_.begin(), order.preference_order_.end(),
-                   [key_preference](const Ssl::TlsContext& a, const Ssl::TlsContext& b) {
-                     return keyPreference(a, key_preference) > keyPreference(b, key_preference);
-                   });
+  for (const std::vector<TlsContextRef>& bucket : buckets) {
+    order.preference_order_.insert(order.preference_order_.end(), bucket.begin(), bucket.end());
+  }
   // Populate the server names in order of preference, so that the certificates of each are too.
   for (const Ssl::TlsContext& ctx : order.preference_order_) {
     // Load DNS SAN entries and Subject Common Name as server name patterns after certificate
@@ -50,34 +137,8 @@ DefaultTlsCertificateSelector::buildSelectionOrder(bool key_preference) const {
   return order;
 }
 
-std::pair<int, int> DefaultTlsCertificateSelector::keyPreference(const Ssl::TlsContext& ctx,
-                                                                 bool key_preference) {
-  const bool ecdsa = ctx.ec_group_curve_name_ != Ssl::EC_CURVE_INVALID_NID;
-  if (!key_preference) {
-    return {ecdsa ? 1 : 0, 0};
-  }
-
-  // The classes of keys, from least to most preferred. ECDSA with P-384 or larger curves and RSA
-  // with 3072-bit or larger keys are preferred over the weaker ones, which are only used if a
-  // client supports nothing else.
-  enum KeyClass : int {
-    WeakRsa = 1,
-    OtherKeyType,
-    WeakEcdsa,
-    Rsa,
-    Ecdsa,
-  };
-  KeyClass key_class;
-  if (ecdsa) {
-    key_class = ctx.pkey_bits_ >= 384 ? Ecdsa : WeakEcdsa;
-  } else if (ctx.pkey_type_ == EVP_PKEY_RSA) {
-    key_class = ctx.pkey_bits_ >= 3072 ? Rsa : WeakRsa;
-  } else {
-    // Ed25519, which is like P-256 in strength, or a key type without a place in the order yet.
-    key_class = OtherKeyType;
-  }
-  // Of keys of the same class, larger ones are preferred.
-  return {key_class, ctx.pkey_bits_};
+bool DefaultTlsCertificateSelector::useKeyPreference() const {
+  return key_type_priority_configured_ || keyPreferenceEnabled();
 }
 
 bool DefaultTlsCertificateSelector::sameKeyType(const Ssl::TlsContext& a, const Ssl::TlsContext& b,
@@ -153,7 +214,7 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
   const Ssl::CurveNIDVector client_ecdsa_capabilities =
       server_ctx_.getClientEcdsaCapabilities(ssl_client_hello);
   const bool client_ocsp_capable = isClientOcspCapable(ssl_client_hello);
-  const bool key_preference = keyPreferenceEnabled();
+  const bool key_preference = useKeyPreference();
   const Ssl::PkeyTypeVector client_key_types =
       key_preference ? server_ctx_.getClientKeyTypes(ssl_client_hello) : Ssl::PkeyTypeVector{};
 
@@ -233,7 +294,7 @@ DefaultTlsCertificateSelector::findTlsContext(absl::string_view sni,
                                               const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                                               bool client_ocsp_capable, bool* cert_matched_sni) {
   return findTlsContextImpl(sni, client_ecdsa_capabilities, Ssl::PkeyTypeVector{EVP_PKEY_RSA},
-                            client_ocsp_capable, keyPreferenceEnabled(), cert_matched_sni);
+                            client_ocsp_capable, useKeyPreference(), cert_matched_sni);
 }
 
 std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>

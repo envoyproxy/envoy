@@ -300,7 +300,10 @@ message CommonTlsContext {
   //
   // For the downstream TLS socket, select a TLS certificate based on TLS client hello. If empty,
   // defaults to native TLS certificate selection behavior: DNS SANs or Subject Common Name in TLS
-  // certificates is extracted as server name pattern to match SNI.
+  // certificates is extracted as server name pattern to match SNI. The native selection has
+  // additional settings that can be configured by setting this to
+  // ``envoy.tls.certificate_selectors.default`` with :ref:`its configuration
+  // <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_selectors.default_selector.v3.Config>`.
   //
   // For the upstream TLS socket, select a TLS certificate based on TLS server hello and the
   // transport socket options.
