@@ -182,6 +182,7 @@ envoy_extension_cc_test(
         "//source/extensions/filters/http/jwt_authn:authenticator_lib",
         "//source/extensions/filters/http/jwt_authn:filter_config_lib",
         "//source/extensions/filters/http/jwt_authn:matchers_lib",
+        "//test/common/jwt:ml_dsa_test_vectors_lib",
         "//test/extensions/filters/http/common:mock_lib",
         "//test/extensions/filters/http/jwt_authn:test_common_lib",
         "//test/mocks/server:factory_context_mocks",
