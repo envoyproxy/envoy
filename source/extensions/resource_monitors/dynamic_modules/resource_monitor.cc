@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "source/common/common/assert.h"
+#include "source/common/common/logger.h"
 #include "source/common/common/thread.h"
 
 #include "absl/status/status.h"
@@ -125,6 +126,63 @@ void DynamicModuleResourceMonitorConfigScheduler::post(
           report(*locked_config);
         }
       });
+}
+
+std::optional<double> DynamicModuleMemoryResourceMonitor::readResourcePressure() const {
+  const std::optional<Extensions::DynamicModules::MemoryUsage> memory_usage =
+      dynamic_module_->memoryUsage();
+  if (!memory_usage.has_value()) {
+    return std::nullopt;
+  }
+  return std::min(static_cast<double>(memory_usage->reserved_bytes) /
+                      static_cast<double>(max_heap_size_bytes_),
+                  1.0);
+}
+
+Server::ResourceUsage DynamicModuleMemoryResourceMonitor::getResourceUsage() {
+  if (const std::optional<double> resource_pressure = readResourcePressure();
+      resource_pressure.has_value()) {
+    return {*resource_pressure};
+  }
+  return {last_resource_pressure_.load(std::memory_order_relaxed)};
+}
+
+void DynamicModuleMemoryResourceMonitor::updateResourceUsage(
+    Server::ResourceUpdateCallbacks& callbacks) {
+  const std::optional<double> resource_pressure = readResourcePressure();
+  if (!resource_pressure.has_value()) {
+    if (!warned_module_does_not_report_) {
+      warned_module_does_not_report_ = true;
+      ENVOY_LOG_TO_LOGGER(
+          Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), warn,
+          "The dynamic module of a memory resource monitor does not report its memory usage, so "
+          "the monitor keeps the pressure of its last successful refresh, or 0 before one, until "
+          "it does. Either the module never registered a memory usage source, such as with "
+          "memory::report_memory_usage in the Rust SDK, it has not allocated memory yet, or it "
+          "stopped reporting");
+    }
+    callbacks.onFailure(absl::InternalError("the module does not report its memory usage"));
+    return;
+  }
+  last_resource_pressure_.store(*resource_pressure, std::memory_order_relaxed);
+  callbacks.onSuccess({*resource_pressure});
+}
+
+absl::StatusOr<Server::ResourceMonitorPtr>
+newDynamicModuleMemoryResourceMonitor(Extensions::DynamicModules::DynamicModulePtr dynamic_module,
+                                      uint64_t max_heap_size_bytes) {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // The config validation of max_heap_size_bytes rejects 0, so the pressure is always finite.
+  ASSERT(max_heap_size_bytes > 0);
+  // A Rust module exports the hook whether or not it reports, so this only rejects a module that
+  // cannot report at all.
+  if (!dynamic_module->hasMemoryUsageHook()) {
+    return absl::InvalidArgumentError(
+        "Failed to create the memory resource monitor: the dynamic module does not export "
+        "envoy_dynamic_module_on_program_get_memory_usage, so it does not report its memory usage");
+  }
+  return std::make_unique<DynamicModuleMemoryResourceMonitor>(std::move(dynamic_module),
+                                                              max_heap_size_bytes);
 }
 
 absl::StatusOr<DynamicModuleResourceMonitorConfigSharedPtr>

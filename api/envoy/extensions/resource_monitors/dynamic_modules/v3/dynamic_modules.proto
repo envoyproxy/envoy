@@ -23,24 +23,67 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // pressure is the ratio of the usage of the resource to its limit. See
 // :ref:`Dynamic Modules <config_overload_manager_dynamic_modules>`.
 message DynamicModuleResourceMonitor {
+  // Derives the pressure of the resource from the memory that the module reports through its
+  // ``envoy_dynamic_module_on_program_get_memory_usage`` event hook.
+  message MemoryUsage {
+    // The heap size in bytes that the pressure is relative to, which must be greater than 0. The
+    // pressure is the bytes that the module has reserved for its allocations divided by this value,
+    // and a pressure above 1 is reported as 1.
+    uint64 max_heap_size_bytes = 1 [(validate.rules).uint64 = {gt: 0}];
+  }
+
   // Specifies the shared-object level configuration. This field is required.
   //
   // Only the ``name`` and ``module.local.filename`` sources are supported. Remote module sources
   // are not supported because resource monitors are created without a factory context.
+  //
+  // The first configuration that loads a module file sets its ``do_not_close`` and
+  // ``load_globally``, and a later configuration that names the same file reuses the loaded module,
+  // so its own settings have no effect. When the client serves, it loads resource monitors before
+  // bootstrap extensions, listeners and clusters, so this configuration usually sets them.
   envoy.extensions.dynamic_modules.v3.DynamicModuleConfig dynamic_module_config = 1
       [(validate.rules).message = {required: true}];
 
   // The name identifying the resource monitor implementation within the module. This is passed to
   // the module's resource monitor init function so that a module can host multiple
-  // implementations. This field is required.
-  string resource_monitor_name = 2 [(validate.rules).string = {min_len: 1}];
+  // implementations. This field is required unless ``memory_usage`` is set, and must be empty when
+  // it is set.
+  string resource_monitor_name = 2;
 
   // The configuration for the implementation chosen by ``resource_monitor_name``. If not
-  // specified, an empty configuration is passed to the module.
+  // specified, an empty configuration is passed to the module. Must not be set when
+  // ``memory_usage`` is set.
   //
   // ``google.protobuf.Struct`` and the ``value`` field of ``xds.type.v3.TypedStruct`` are
   // serialized as JSON before passing them to the module.
   // ``google.protobuf.BytesValue`` and ``google.protobuf.StringValue`` are passed directly without
   // the wrapper. Otherwise the serialized bytes of the configured message are passed.
   google.protobuf.Any resource_monitor_config = 3;
+
+  // Monitors the memory of the module, which needs no resource monitor implementation of its own.
+  // When set, the client reads the pressure from the
+  // ``envoy_dynamic_module_on_program_get_memory_usage`` event hook of the module, and calls none
+  // of its resource monitor event hooks.
+  //
+  // The configuration is rejected when the module does not export that event hook. This check only
+  // catches a module that does not export it at all, which excludes every module built with the
+  // Rust SDK, since the SDK exports the hook from every module and the hook reports nothing until
+  // the module calls ``memory::report_memory_usage``. The client logs a warning on the first
+  // refresh at which the module does not report its memory, and a module that never reports never
+  // sheds load, since its pressure stays 0.
+  //
+  // The monitor gives synchronous feedback, so the load shed points with a trigger on the resource
+  // read the memory of the module each time they decide whether to shed load. When the module does
+  // not report its memory, the periodic update of the resource fails, which the
+  // ``failed_updates`` statistic of the resource counts, and a load shed point keeps the pressure
+  // of the last successful update, which is 0 before the first one.
+  //
+  // The monitor loads the module from ``dynamic_module_config`` the same way that a filter does,
+  // so a monitor and the filters that name the same module file share one loaded module, and the
+  // monitor reads the memory that those filters use. A monitor and filters must name the same file
+  // for this, since a module loaded from another file is another instance with its own memory.
+  //
+  // If not specified, the module implements the resource monitor that ``resource_monitor_name``
+  // names.
+  MemoryUsage memory_usage = 4;
 }

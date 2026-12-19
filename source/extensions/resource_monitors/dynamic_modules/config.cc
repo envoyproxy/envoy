@@ -12,12 +12,39 @@ namespace Envoy {
 namespace Extensions {
 namespace ResourceMonitors {
 namespace DynamicModules {
+namespace {
+
+using DynamicModuleResourceMonitorProto =
+    envoy::extensions::resource_monitors::dynamic_modules::v3::DynamicModuleResourceMonitor;
+
+absl::StatusOr<Server::ResourceMonitorPtr>
+createMemoryResourceMonitor(const DynamicModuleResourceMonitorProto& config) {
+  if (!config.resource_monitor_name().empty() || config.has_resource_monitor_config()) {
+    return absl::InvalidArgumentError(
+        "resource_monitor_name and resource_monitor_config must not be set with memory_usage");
+  }
+
+  auto load_result =
+      Extensions::DynamicModules::newDynamicModuleByConfig(config.dynamic_module_config(), {});
+  RETURN_IF_NOT_OK_REF(load_result.status());
+  return newDynamicModuleMemoryResourceMonitor(std::move(load_result->loaded),
+                                               config.memory_usage().max_heap_size_bytes());
+}
+
+} // namespace
 
 absl::StatusOr<Server::ResourceMonitorPtr>
 DynamicModuleResourceMonitorFactory::createResourceMonitorFromProtoTyped(
     const envoy::extensions::resource_monitors::dynamic_modules::v3::DynamicModuleResourceMonitor&
         config,
     Server::Configuration::ResourceMonitorFactoryContext& context) {
+  if (config.has_memory_usage()) {
+    return createMemoryResourceMonitor(config);
+  }
+  if (config.resource_monitor_name().empty()) {
+    return absl::InvalidArgumentError("resource_monitor_name is required without memory_usage");
+  }
+
   // Resource monitors have no factory context, so only the synchronous local-file and by-name
   // module sources can succeed here. A remote source is rejected by the loader.
   auto load_result = Extensions::DynamicModules::newDynamicModuleByConfig(
