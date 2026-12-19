@@ -1,3 +1,4 @@
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -683,6 +684,94 @@ TEST_P(BootstrapExtensionValidationServerTest, ValidateConfigReturnsTrueForValid
 INSTANTIATE_TEST_SUITE_P(
     AllConfigs, BootstrapExtensionValidationServerTest,
     ::testing::ValuesIn(BootstrapExtensionValidationServerTest::getAllConfigFiles()));
+
+class TrackingThreadLocalObject : public ThreadLocal::ThreadLocalObject {
+public:
+  explicit TrackingThreadLocalObject(bool& destroyed) : destroyed_(destroyed) {}
+  ~TrackingThreadLocalObject() override { destroyed_ = true; }
+
+private:
+  bool& destroyed_;
+};
+
+class TrackingListenerManager : public ListenerManagerImpl {
+public:
+  TrackingListenerManager(Instance& server, WorkerFactory& worker_factory,
+                          bool enable_dispatcher_stats, Quic::QuicStatNames& quic_stat_names,
+                          std::function<void(Instance&)> on_destroy)
+      : ListenerManagerImpl(server, std::make_unique<ValidationListenerComponentFactory>(server),
+                            worker_factory, enable_dispatcher_stats, quic_stat_names),
+        server_(server), on_destroy_(std::move(on_destroy)) {}
+
+  ~TrackingListenerManager() override { on_destroy_(server_); }
+
+private:
+  Instance& server_;
+  std::function<void(Instance&)> on_destroy_;
+};
+
+class TrackingListenerManagerFactory : public ValidationListenerManagerFactoryImpl {
+public:
+  explicit TrackingListenerManagerFactory(std::function<void(Instance&)> on_destroy)
+      : on_destroy_(std::move(on_destroy)) {}
+
+  std::unique_ptr<ListenerManager>
+  createListenerManager(const Protobuf::Message&, Instance& server,
+                        std::unique_ptr<ListenerComponentFactory>&& factory,
+                        WorkerFactory& worker_factory, bool enable_dispatcher_stats,
+                        Quic::QuicStatNames& quic_stat_names) override {
+    ASSERT(!factory);
+    return std::make_unique<TrackingListenerManager>(
+        server, worker_factory, enable_dispatcher_stats, quic_stat_names, on_destroy_);
+  }
+
+private:
+  std::function<void(Instance&)> on_destroy_;
+};
+
+// Verify that shutdown() destroys the listener manager before shutting down the cluster manager
+// and thread-local storage, so listener-owned xDS subscriptions unsubscribe while gRPC muxes and
+// thread-local gRPC streams are still alive.
+TEST(ValidationInstanceShutdownTest, DestroysListenerManagerBeforeClusterManagerAndThreadLocal) {
+  bool listener_manager_destroyed = false;
+  bool tls_destroyed = false;
+  bool cluster_manager_shutdown_at_destroy = false;
+  bool tls_destroyed_at_destroy = false;
+
+  TrackingListenerManagerFactory factory([&](Instance& server) {
+    listener_manager_destroyed = true;
+    cluster_manager_shutdown_at_destroy = server.clusterManager().isShutdown();
+    tls_destroyed_at_destroy = tls_destroyed;
+  });
+  Registry::InjectFactory<ListenerManagerFactory> registered_factory(factory);
+
+  testing::NiceMock<MockOptions> options;
+  options.config_yaml_ = "node: {id: test}";
+  TestComponentFactory component_factory;
+  Thread::MutexBasicLockable access_log_lock;
+  Stats::IsolatedStoreImpl stats_store;
+  DangerousDeprecatedTestTime time_system;
+  ValidationInstance server(options, time_system.timeSystem(),
+                            Network::Address::InstanceConstSharedPtr(), stats_store,
+                            access_log_lock, component_factory, Thread::threadFactoryForTest(),
+                            Filesystem::fileSystemForTest());
+
+  ThreadLocal::SlotSharedPtr tls_slot = server.threadLocal().allocateSlot();
+  tls_slot->set([&](Event::Dispatcher&) {
+    return std::make_shared<TrackingThreadLocalObject>(tls_destroyed);
+  });
+
+  EXPECT_FALSE(listener_manager_destroyed);
+  EXPECT_FALSE(tls_destroyed);
+
+  server.shutdown();
+
+  EXPECT_TRUE(listener_manager_destroyed);
+  EXPECT_FALSE(cluster_manager_shutdown_at_destroy);
+  EXPECT_FALSE(tls_destroyed_at_destroy);
+  EXPECT_TRUE(server.clusterManager().isShutdown());
+  EXPECT_TRUE(tls_destroyed);
+}
 
 } // namespace
 } // namespace Server
