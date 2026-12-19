@@ -544,6 +544,7 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerCallbacksOffMainThreadAreEnvoy
 
 // A timer requested off the main thread is an Envoy bug and gets no underlying Envoy timer.
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerNewOffMainThreadIsEnvoyBug) {
+  EXPECT_CALL(main_thread_dispatcher_, createTimer_(testing::_)).Times(0);
   EXPECT_ENVOY_BUG(
       {
         auto thread = Thread::threadFactoryForTest().createThread([&] {

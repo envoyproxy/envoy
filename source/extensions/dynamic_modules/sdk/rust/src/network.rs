@@ -1169,10 +1169,10 @@ impl EnvoyNetworkFilterScheduler for Box<dyn EnvoyNetworkFilterScheduler> {
 /// Envoy bug: it aborts debug builds and does nothing in release builds.
 ///
 /// Dropping the owning handle destroys the underlying Envoy timer. Drop it only on a thread Envoy
-/// created: the main thread, or a worker thread that releases the last reference to the filter
-/// configuration, in which case Envoy posts the destruction to the main thread. The timer stops
-/// firing as soon as the handle is dropped, even before that destruction runs. Never drop it on a
-/// thread the module spawned, since that thread can outlive Envoy's main thread dispatcher.
+/// created, the main thread or a worker thread, where Envoy posts the destruction to the main
+/// thread. A fire that hasn't started when the handle is dropped never reaches the hook, even
+/// before that destruction runs, while one already under way may still call it once. Never drop it
+/// on a thread the module spawned, since that thread can outlive Envoy's main thread dispatcher.
 ///
 /// The non-owning reference passed to [`NetworkFilterConfig::on_config_timer_fired`] does not
 /// destroy the timer. If the config drops the owning handle from inside that hook, Envoy defers the

@@ -648,9 +648,10 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
 // Config Timer Test Filter
 // =============================================================================
 
-// Creates a config timer on the main thread when the config is created, re-arms it from the fired
-// hook until it has fired three times, then drops its owning handle from inside the hook. The hook
-// records each fire in a gauge through the config handle it receives.
+// Creates a config timer on the main thread when the config is created and re-arms it on every
+// fire. On the third fire, it drops the owning handle from inside the hook right after re-arming,
+// so the timer must stop even though it is armed. The hook records each fire in a gauge through the
+// config handle it receives before anything else, so a fourth fire shows up in the gauge.
 struct ConfigTimerFilterConfig {
   fires_gauge: EnvoyGaugeId,
   fires: std::sync::atomic::AtomicU32,
@@ -679,18 +680,19 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for ConfigTimerFilterConf
     envoy_config: &mut EnvoyNetworkFilterConfigImpl,
     timer: &dyn EnvoyNetworkFilterConfigTimer,
   ) {
-    let mut owned = self.timer.lock().unwrap();
-    assert_eq!(timer.id(), owned.as_ref().unwrap().id());
     let fires = self.fires.fetch_add(1, Ordering::SeqCst) + 1;
     envoy_config
       .set_gauge(self.fires_gauge, u64::from(fires))
       .unwrap();
-    if fires < 3 {
-      timer.enable(std::time::Duration::from_millis(10));
-    } else {
+    let mut owned = self.timer.lock().unwrap();
+    let Some(owned_timer) = owned.as_ref() else {
+      return;
+    };
+    assert_eq!(timer.id(), owned_timer.id());
+    timer.enable(std::time::Duration::from_millis(10));
+    if fires >= 3 {
       // Dropping the owning handle here is safe: Envoy defers the deletion until this returns.
       *owned = None;
-      assert!(!timer.enabled());
     }
   }
 }
