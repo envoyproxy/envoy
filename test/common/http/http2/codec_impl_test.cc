@@ -39,6 +39,7 @@ using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
 using testing::AnyNumber;
 using testing::AtLeast;
+using testing::Contains;
 using testing::ElementsAre;
 using testing::EndsWith;
 using testing::Eq;
@@ -125,6 +126,9 @@ class Http2CodecImplTestFixture {
 public:
   static bool slowContainsStreamId(int id, ConnectionImpl& connection) {
     return connection.slowContainsStreamId(id);
+  }
+  static uint64_t glitchScore(ConnectionImpl& connection) {
+    return connection.protocol_constraints_.glitchScore();
   }
   static std::vector<uint32_t> getActiveStreamsIds(ConnectionImpl& connection) {
     std::vector<uint32_t> stream_ids;
@@ -326,6 +330,9 @@ public:
         max_inbound_priority_frames_per_stream_);
     options.mutable_max_inbound_window_update_frames_per_data_frame_sent()->set_value(
         max_inbound_window_update_frames_per_data_frame_sent_);
+    if (glitch_threshold_ != 0) {
+      options.mutable_glitch_threshold()->set_value(glitch_threshold_);
+    }
   }
 
   // corruptMetadataFramePayload assumes data contains at least 10 bytes of the beginning of a
@@ -476,6 +483,8 @@ public:
       CommonUtility::OptionsLimits::DEFAULT_MAX_INBOUND_PRIORITY_FRAMES_PER_STREAM;
   uint32_t max_inbound_window_update_frames_per_data_frame_sent_ =
       CommonUtility::OptionsLimits::DEFAULT_MAX_INBOUND_WINDOW_UPDATE_FRAMES_PER_DATA_FRAME_SENT;
+  // Set on both the client and the server options when not 0.
+  uint32_t glitch_threshold_ = 0;
   envoy::config::core::v3::HttpProtocolOptions::HeadersWithUnderscoresAction
       headers_with_underscores_action_{envoy::config::core::v3::HttpProtocolOptions::ALLOW};
   envoy::extensions::http::header_validators::envoy_default::v3::HeaderValidatorConfig
@@ -1761,7 +1770,7 @@ TEST_P(Http2CodecImplTest, IdlePing) {
 
 TEST_P(Http2CodecImplTest, DumpsStreamlessConnectionWithoutAllocatingMemory) {
   initialize();
-  std::array<char, 1024> buffer;
+  std::array<char, 2048> buffer;
   OutputBufferStream ostream{buffer.data(), buffer.size()};
 
   Memory::TestUtil::MemoryTest memory_test;
@@ -1778,8 +1787,8 @@ TEST_P(Http2CodecImplTest, DumpsStreamlessConnectionWithoutAllocatingMemory) {
           "max_headers_kb_: 60, max_headers_count_: 100, "
           "per_stream_buffer_limit_: 16777216, allow_metadata_: 0, "
           "stream_error_on_invalid_http_messaging_: 0, is_outbound_flood_monitored_control_frame_: "
-          "0, dispatching_: 0, raised_goaway_: 0, "
-          "pending_deferred_reset_streams_.size(): 0\n"
+          "0, dispatching_: 0, raised_goaway_: 0, glitch_close_pending_: 0, "
+          "glitch_close_last_stream_id_: 0, pending_deferred_reset_streams_.size(): 0\n"
           "  &protocol_constraints_: \n"
           "    ProtocolConstraints"));
   EXPECT_THAT(
@@ -1791,7 +1800,9 @@ TEST_P(Http2CodecImplTest, DumpsStreamlessConnectionWithoutAllocatingMemory) {
                "active_streams_: 0, inbound_priority_frames_: 0, "
                "max_inbound_priority_frames_per_stream_: 100, "
                "inbound_window_update_frames_: 1, outbound_data_frames_: 0, "
-               "max_inbound_window_update_frames_per_data_frame_sent_: 10\n"
+               "max_inbound_window_update_frames_per_data_frame_sent_: 10, glitch_score_: 0, "
+               "glitch_threshold_: 0, glitch_drain_score_: 0, glitch_drain_sent_: 0, "
+               "header_block_continuation_frames_: 0, header_block_length_: 0\n"
                "  Number of active streams: 0, current_stream_id_: null Dumping 0 Active Streams:\n"
                "  current_slice_: null\n"));
 }
@@ -5588,6 +5599,769 @@ TEST_P(Http2CodecImplTest, PseudoHeaderAfterRegularHeaderAllowedWithRuntimeGuard
   // dispatch() is private in ServerConnectionImpl but public in base ConnectionImpl
   EXPECT_OK(static_cast<ConnectionImpl*>(server_.get())->dispatch(data));
   EXPECT_EQ(0, server_stats_store_.counter("http2.rx_messaging_error").value());
+}
+
+class Http2CodecGlitchScoreTest : public Http2CodecImplTest {
+protected:
+  // dispatch() is private in ServerConnectionImpl but public in base ConnectionImpl.
+  Status dispatchToServer(const std::vector<Http2Frame>& frames) {
+    Buffer::OwnedImpl data;
+    for (const Http2Frame& frame : frames) {
+      data.add(frame.data(), frame.size());
+    }
+    return static_cast<ConnectionImpl*>(server_.get())->dispatch(data);
+  }
+
+  uint64_t serverGlitchScore() { return glitchScore(*server_); }
+
+  // A request with a pseudo-header after a regular header, which is malformed.
+  static Http2Frame invalidRequest(uint32_t index) {
+    return Http2Frame::makeHeadersFrameWithHeaders(Http2Frame::makeClientStreamId(index),
+                                                   {{":method", "GET"},
+                                                    {":scheme", "http"},
+                                                    {"x-a", "b"},
+                                                    {":authority", "example.com"},
+                                                    {":path", "/"}});
+  }
+
+  // Splits the header block of `frame` into a HEADERS frame of `fragment_length` bytes and
+  // `continuations` CONTINUATION frames, each of `fragment_length` bytes but the last, which
+  // carries the rest.
+  static std::vector<Http2Frame> splitHeaderBlock(const Http2Frame& frame, uint32_t index,
+                                                  uint32_t continuations,
+                                                  size_t fragment_length = 1) {
+    const std::string block = std::string(frame).substr(Http2Frame::HeaderSize);
+    EXPECT_GT(block.size(), continuations * fragment_length);
+    const uint32_t stream_id = Http2Frame::makeClientStreamId(index);
+    std::vector<Http2Frame> frames;
+    frames.push_back(Http2Frame::makeRawFrame(Http2Frame::Type::Headers,
+                                              orFlags(Http2Frame::HeadersFlags::EndStream),
+                                              stream_id, block.substr(0, fragment_length)));
+    for (uint32_t i = 1; i < continuations; ++i) {
+      frames.push_back(
+          Http2Frame::makeRawFrame(Http2Frame::Type::Continuation, 0, stream_id,
+                                   block.substr(i * fragment_length, fragment_length)));
+    }
+    frames.push_back(Http2Frame::makeRawFrame(
+        Http2Frame::Type::Continuation, orFlags(Http2Frame::HeadersFlags::EndHeaders), stream_id,
+        block.substr(continuations * fragment_length)));
+    return frames;
+  }
+
+  struct GoAway {
+    uint32_t last_stream_id;
+    uint32_t error_code;
+  };
+
+  // Returns each GOAWAY frame the server wrote that the client has not read.
+  std::vector<GoAway> serverGoAways() {
+    std::vector<GoAway> go_aways;
+    for (const Http2Frame& frame : serverFrames()) {
+      if (frame.type() == Http2Frame::Type::GoAway && frame.payloadSize() >= 8) {
+        go_aways.push_back({read32(frame, 0) & 0x7fffffff, read32(frame, 4)});
+      }
+    }
+    return go_aways;
+  }
+
+  // Returns the stream ID and the error code of each RST_STREAM frame the server wrote that the
+  // client has not read.
+  std::vector<std::pair<uint32_t, uint32_t>> serverResets() {
+    std::vector<std::pair<uint32_t, uint32_t>> resets;
+    for (const Http2Frame& frame : serverFrames()) {
+      if (frame.type() == Http2Frame::Type::RstStream && frame.payloadSize() >= 4) {
+        resets.emplace_back(frame.streamId(), read32(frame, 0));
+      }
+    }
+    return resets;
+  }
+
+  // Returns each frame the server wrote that the client has not read.
+  std::vector<Http2Frame> serverFrames() {
+    const std::string bytes = client_wrapper_->buffer_.toString();
+    std::vector<Http2Frame> frames;
+    size_t offset = 0;
+    while (offset + Http2Frame::HeaderSize <= bytes.size()) {
+      Http2Frame frame;
+      frame.setHeader(absl::string_view(bytes).substr(offset));
+      offset += Http2Frame::HeaderSize;
+      if (offset + frame.payloadSize() > bytes.size()) {
+        ADD_FAILURE() << "partial frame in the server output";
+        break;
+      }
+      if (frame.payloadSize() > 0) {
+        frame.setPayload(absl::string_view(bytes).substr(offset));
+        offset += frame.payloadSize();
+      }
+      frames.push_back(std::move(frame));
+    }
+    return frames;
+  }
+
+  // Reads the 32-bit big-endian integer at `offset` in the payload of `frame`.
+  static uint32_t read32(const Http2Frame& frame, size_t offset) {
+    const uint8_t* p = frame.data() + Http2Frame::HeaderSize + offset;
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | p[3];
+  }
+
+  std::vector<uint32_t> serverGoAwayErrorCodes() {
+    std::vector<uint32_t> error_codes;
+    for (const GoAway& go_away : serverGoAways()) {
+      error_codes.push_back(go_away.error_code);
+    }
+    return error_codes;
+  }
+
+  void expectAnyResets() {
+    EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).Times(AnyNumber());
+    EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(AnyNumber());
+  }
+
+  // Counts the drain requests and answers each as the connection manager does, with a shutdown
+  // notice submitted from inside the codec callback that asked for the drain.
+  void countDrains(int& drains) {
+    EXPECT_CALL(server_callbacks_, onDrainRequested()).WillRepeatedly([this, &drains]() {
+      ++drains;
+      server_->shutdownNotice();
+      return true;
+    });
+  }
+
+  static constexpr uint32_t NoError = static_cast<uint32_t>(Http2Frame::ErrorCode::NoError);
+  static constexpr uint32_t EnhanceYourCalm =
+      static_cast<uint32_t>(Http2Frame::ErrorCode::EnhanceYourCalm);
+  static constexpr uint32_t RefusedStream =
+      static_cast<uint32_t>(Http2Frame::ErrorCode::RefusedStream);
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    Http2CodecGlitchScoreTest, Http2CodecGlitchScoreTest,
+    ::testing::Combine(HTTP2SETTINGS_DEFAULT_COMBINE, HTTP2SETTINGS_DEFAULT_COMBINE,
+                       ::testing::Values(Http2Impl::Nghttp2, Http2Impl::Oghttp2)));
+
+// Invalid requests reset only their own streams under the override. The glitch score counts each,
+// asks for a drain once at three quarters of the threshold and closes with ENHANCE_YOUR_CALM at
+// the threshold.
+TEST_P(Http2CodecGlitchScoreTest, InvalidMessagesDrainThenClose) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 4;
+  initialize();
+  driveToCompletion();
+
+  int drains = 0;
+  countDrains(drains);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+
+  // The drain score is (3 * 4 + 1) / 4 = 3.
+  EXPECT_OK(dispatchToServer({invalidRequest(0)}));
+  EXPECT_EQ(1, serverGlitchScore());
+  EXPECT_OK(dispatchToServer({invalidRequest(1)}));
+  EXPECT_EQ(2, serverGlitchScore());
+  EXPECT_EQ(0, drains);
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_drain").value());
+
+  EXPECT_OK(dispatchToServer({invalidRequest(2)}));
+  EXPECT_EQ(3, serverGlitchScore());
+  EXPECT_EQ(1, drains);
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_drain").value());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError));
+
+  const Status status = dispatchToServer({invalidRequest(3)});
+  EXPECT_TRUE(isBufferFloodError(status));
+  EXPECT_THAT(status, HasStatusMessage("Too many glitches"));
+  EXPECT_EQ(4, serverGlitchScore());
+  EXPECT_EQ(1, drains);
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_drain").value());
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_EQ(1, server_stats_store_.counter("http2.goaway_sent").value());
+  EXPECT_EQ(4, server_stats_store_.counter("http2.rx_messaging_error").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError, EnhanceYourCalm));
+}
+
+// A drain request that finds the connection already draining is not counted.
+TEST_P(Http2CodecGlitchScoreTest, DrainOfDrainingConnectionNotCounted) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(server_callbacks_, onDrainRequested()).WillOnce(Return(false));
+  expectAnyResets();
+  EXPECT_OK(dispatchToServer({invalidRequest(0)}));
+  EXPECT_EQ(1, serverGlitchScore());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_drain").value());
+  // The codec leaves the drain's GOAWAY to the callee, which sent none.
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre());
+}
+
+// A drain and a close in one input: the drain's GOAWAY goes out before the close's.
+TEST_P(Http2CodecGlitchScoreTest, DrainAndCloseInOneInput) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  // The connection manager answers a drain request with a shutdown notice.
+  EXPECT_CALL(server_callbacks_, onDrainRequested()).WillOnce([this]() {
+    server_->shutdownNotice();
+    return true;
+  });
+  expectAnyResets();
+  // The drain score is (3 * 2 + 1) / 4 = 1.
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer({invalidRequest(0), invalidRequest(1)})));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_drain").value());
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError, EnhanceYourCalm));
+}
+
+// Without the option the connection keeps no score.
+TEST_P(Http2CodecGlitchScoreTest, UnsetCountsNothing) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(server_callbacks_, onDrainRequested()).Times(0);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+
+  for (uint32_t i = 0; i < 20; ++i) {
+    EXPECT_OK(dispatchToServer({invalidRequest(i)}));
+  }
+  EXPECT_EQ(0, serverGlitchScore());
+  EXPECT_EQ(20, server_stats_store_.counter("http2.rx_messaging_error").value());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_drain").value());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre());
+}
+
+// Without the override an invalid message closes the connection, and the score does not count it.
+TEST_P(Http2CodecGlitchScoreTest, InvalidMessageWithoutOverrideNotCounted) {
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(server_callbacks_, onDrainRequested()).Times(0);
+  expectAnyResets();
+  const Status status = dispatchToServer({invalidRequest(0)});
+  EXPECT_TRUE(isCodecProtocolError(status));
+  EXPECT_EQ(0, serverGlitchScore());
+  EXPECT_EQ(1, server_stats_store_.counter("http2.rx_messaging_error").value());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+}
+
+// Once the score reaches the threshold, the rest of the input opens no stream, and the GOAWAY
+// names the last stream received before the close.
+TEST_P(Http2CodecGlitchScoreTest, CloseRefusesLaterStreams) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(server_callbacks_, onDrainRequested()).Times(0);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+  // Only the invalid request's stream reaches the connection manager.
+  int new_streams = 0;
+  EXPECT_CALL(server_callbacks_, newStream(_, _))
+      .WillRepeatedly([&](ResponseEncoder& encoder, bool) -> RequestDecoder& {
+        ++new_streams;
+        encoder.getStream().addCallbacks(server_stream_callbacks_);
+        return request_decoder_;
+      });
+
+  const Status status = dispatchToServer(
+      {invalidRequest(0),
+       Http2Frame::makeRequest(Http2Frame::makeClientStreamId(1), "example.com", "/")});
+  EXPECT_TRUE(isBufferFloodError(status));
+  EXPECT_EQ(1, new_streams);
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  const std::vector<GoAway> go_aways = serverGoAways();
+  ASSERT_EQ(1, go_aways.size());
+  EXPECT_EQ(EnhanceYourCalm, go_aways[0].error_code);
+  EXPECT_EQ(Http2Frame::makeClientStreamId(0), go_aways[0].last_stream_id);
+}
+
+// The stream whose header block crosses the threshold is reset without decoding its headers.
+TEST_P(Http2CodecGlitchScoreTest, CloseResetsStreamThatCrossesThreshold) {
+  expect_buffered_data_on_teardown_ = true;
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(StreamResetReason::LocalReset, _));
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(AnyNumber());
+
+  // 17 CONTINUATION frames weigh 2, which reaches the threshold before the headers decode.
+  const Http2Frame request = Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/", {{"x-pad", std::string(40, 'a')}});
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(splitHeaderBlock(request, 0, 17))));
+  EXPECT_EQ(2, serverGlitchScore());
+  expectDetailsResponse("http2.too_many_glitches");
+}
+
+// After the threshold, an open stream gets no more data from the same input.
+TEST_P(Http2CodecGlitchScoreTest, CloseStopsDataOfOpenStream) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  int drains = 0;
+  countDrains(drains);
+  expectAnyResets();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_OK(dispatchToServer(
+      {Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(0), "example.com", "/")}));
+
+  EXPECT_CALL(request_decoder_, decodeData(_, _)).Times(0);
+  EXPECT_TRUE(isBufferFloodError(
+      dispatchToServer({invalidRequest(1), invalidRequest(2),
+                        Http2Frame::makeDataFrame(Http2Frame::makeClientStreamId(0), "body")})));
+  EXPECT_EQ(1, drains);
+}
+
+// After the threshold, an open stream gets no more metadata from the same input.
+TEST_P(Http2CodecGlitchScoreTest, CloseStopsMetadataOfOpenStream) {
+  expect_buffered_data_on_teardown_ = true;
+  allow_metadata_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  int drains = 0;
+  countDrains(drains);
+  expectAnyResets();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_OK(dispatchToServer(
+      {Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(0), "example.com", "/")}));
+
+  MetadataMap metadata = {{"key", "value"}};
+  EXPECT_CALL(request_decoder_, decodeMetadata_(_)).Times(0);
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(
+      {invalidRequest(1), invalidRequest(2),
+       Http2Frame::makeMetadataFrameFromMetadataMap(Http2Frame::makeClientStreamId(0), metadata,
+                                                    Http2Frame::MetadataFlags::EndMetadata)})));
+  EXPECT_EQ(1, drains);
+  // The metadata is dropped without a reset, which the connection close makes instead.
+  const auto resets = serverResets();
+  EXPECT_THAT(resets, Contains(testing::Pair(Http2Frame::makeClientStreamId(1), _)));
+  for (const auto& reset : resets) {
+    EXPECT_NE(Http2Frame::makeClientStreamId(0), reset.first);
+  }
+}
+
+// After the threshold, connection-level metadata from the same input is dropped.
+TEST_P(Http2CodecGlitchScoreTest, CloseDropsConnectionMetadata) {
+  expect_buffered_data_on_teardown_ = true;
+  allow_metadata_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  int drains = 0;
+  countDrains(drains);
+  expectAnyResets();
+  MetadataMap metadata = {{"key", "value"}};
+  EXPECT_CALL(server_callbacks_, onMetadata(_)).Times(0);
+  EXPECT_TRUE(isBufferFloodError(
+      dispatchToServer({invalidRequest(0), invalidRequest(1),
+                        Http2Frame::makeMetadataFrameFromMetadataMap(
+                            0, metadata, Http2Frame::MetadataFlags::EndMetadata)})));
+  EXPECT_EQ(1, drains);
+}
+
+// A stream refused for exceeding the concurrent stream limit adds one point.
+TEST_P(Http2CodecGlitchScoreTest, RefusedStreamCounts) {
+  glitch_threshold_ = 3;
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  driveToCompletion();
+  EXPECT_EQ(0, serverGlitchScore());
+
+  // The next stream exceeds the limit before the client acknowledges it, and is refused.
+  submitSettings(server_, {{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 1}});
+  request_encoder_ = &client_->newStream(response_decoder_);
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  driveToCompletion();
+
+  EXPECT_EQ(1, server_stats_store_.counter("http2.stream_refused_errors").value());
+  EXPECT_EQ(1, serverGlitchScore());
+  EXPECT_OK(server_wrapper_->status_);
+}
+
+// A stream reset for exceeding the header count limit, or for a header name with an underscore,
+// adds one point each.
+TEST_P(Http2CodecGlitchScoreTest, HeaderRejectionResetsCount) {
+  expect_buffered_data_on_teardown_ = true;
+  max_request_headers_count_ = 5;
+  headers_with_underscores_action_ = envoy::config::core::v3::HttpProtocolOptions::REJECT_REQUEST;
+  glitch_threshold_ = 4;
+  initialize();
+  driveToCompletion();
+
+  int drains = 0;
+  countDrains(drains);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+
+  // Each request has six headers.
+  EXPECT_OK(dispatchToServer({Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/", {{"x-a", "b"}, {"x-b", "c"}})}));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.header_overflow").value());
+  EXPECT_EQ(1, serverGlitchScore());
+  EXPECT_OK(dispatchToServer({Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(1), "example.com", "/", {{"x-a", "b"}, {"x-b", "c"}})}));
+  EXPECT_EQ(2, server_stats_store_.counter("http2.header_overflow").value());
+  EXPECT_EQ(2, serverGlitchScore());
+#ifndef ENVOY_ENABLE_UHV
+  // The universal header validator checks underscores outside the codec.
+  EXPECT_OK(dispatchToServer({Http2Frame::makeHeadersFrameWithHeaders(
+      Http2Frame::makeClientStreamId(2), {{":method", "GET"},
+                                          {":scheme", "http"},
+                                          {":authority", "example.com"},
+                                          {":path", "/"},
+                                          {"bad_header", "x"}})}));
+  EXPECT_EQ(
+      1,
+      server_stats_store_.counter("http2.requests_rejected_with_underscores_in_headers").value());
+  EXPECT_EQ(3, serverGlitchScore());
+  // The drain score is (3 * 4 + 1) / 4 = 3.
+  EXPECT_EQ(1, drains);
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError));
+#endif
+}
+
+// A header block with several headers past the count limit resets its stream once and adds one
+// point, since the codec library reports no more headers of a stream it reset.
+TEST_P(Http2CodecGlitchScoreTest, HeaderBlockPastLimitCountsOnce) {
+  expect_buffered_data_on_teardown_ = true;
+  max_request_headers_count_ = 5;
+  glitch_threshold_ = 10;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+
+  // Nine headers, four of them past the limit.
+  EXPECT_OK(dispatchToServer({Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/",
+      {{"x-a", "b"}, {"x-b", "c"}, {"x-c", "d"}, {"x-d", "e"}, {"x-e", "f"}})}));
+  EXPECT_EQ(1, serverGlitchScore());
+}
+
+// A header list over the size limit adds one point with nghttp2. oghttp2 resets the stream itself
+// without telling the codec, so it is not counted there.
+TEST_P(Http2CodecGlitchScoreTest, HeaderListSizeResetCountsWithNghttp2) {
+  expect_buffered_data_on_teardown_ = true;
+  max_request_headers_kb_ = 2;
+  glitch_threshold_ = 3;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+
+  EXPECT_OK(
+      dispatchToServer({Http2Frame::makeRequest(Http2Frame::makeClientStreamId(0), "example.com",
+                                                "/", {{"x-big", std::string(2000, 'a')}})}));
+  EXPECT_EQ(http2_implementation_ == Http2Impl::Nghttp2 ? 1 : 0, serverGlitchScore());
+}
+
+// A header block split into more than four small CONTINUATION frames weighs one glitch per 16 of
+// them, rounded up.
+TEST_P(Http2CodecGlitchScoreTest, SplitHeaderBlockCounts) {
+  expect_buffered_data_on_teardown_ = true;
+  glitch_threshold_ = 4;
+  initialize();
+  driveToCompletion();
+
+  int drains = 0;
+  countDrains(drains);
+  int decoded = 0;
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true)).WillRepeatedly([&decoded]() {
+    ++decoded;
+  });
+  expectAnyResets();
+
+  const Http2Frame request = Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/", {{"x-pad", std::string(40, 'a')}});
+  // Four CONTINUATION frames weigh nothing.
+  EXPECT_OK(dispatchToServer(splitHeaderBlock(request, 0, 4)));
+  EXPECT_EQ(0, serverGlitchScore());
+  // Five CONTINUATION frames weigh 1.
+  EXPECT_OK(dispatchToServer(splitHeaderBlock(request, 1, 5)));
+  EXPECT_EQ(1, serverGlitchScore());
+  // 17 CONTINUATION frames weigh 2, which reaches the drain score of (3 * 4 + 1) / 4 = 3.
+  EXPECT_OK(dispatchToServer(splitHeaderBlock(request, 2, 17)));
+  EXPECT_EQ(3, serverGlitchScore());
+  EXPECT_EQ(1, drains);
+  EXPECT_EQ(3, decoded);
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError));
+  // Five more reach the threshold, and that block's headers never decode.
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(splitHeaderBlock(request, 3, 5))));
+  EXPECT_EQ(4, serverGlitchScore());
+  EXPECT_EQ(3, decoded);
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(NoError, EnhanceYourCalm));
+}
+
+// A header block adds no weight when the codec library stops passing it to Envoy before the frame
+// that ends it, as it does once a header is rejected.
+TEST_P(Http2CodecGlitchScoreTest, HeaderBlockRejectedBeforeItsLastFrameAddsNoWeight) {
+  expect_buffered_data_on_teardown_ = true;
+  max_request_headers_count_ = 1;
+  glitch_threshold_ = 10;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+  // The second header is past the limit and is rejected well before the last of the 17
+  // CONTINUATION frames, which would weigh 2, so only the rejection counts.
+  const Http2Frame request = Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/", {{"x-a", "b"}, {"x-b", "c"}});
+  EXPECT_OK(dispatchToServer(splitHeaderBlock(request, 0, 17)));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.header_overflow").value());
+  EXPECT_EQ(1, serverGlitchScore());
+}
+
+// A header block whose rejected header is in the frame that ends it adds its weight, since the
+// codec weighs the block when that frame arrives.
+TEST_P(Http2CodecGlitchScoreTest, HeaderBlockRejectedInItsLastFrameAddsItsWeight) {
+  expect_buffered_data_on_teardown_ = true;
+  max_request_headers_count_ = 5;
+  glitch_threshold_ = 10;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+  // The sixth header is the last of the block, so the last frame carries its end. The 17
+  // CONTINUATION frames weigh 2 and the rejection adds 1.
+  const Http2Frame request = Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/", {{"x-a", "b"}, {"x-b", "c"}});
+  EXPECT_OK(dispatchToServer(splitHeaderBlock(request, 0, 17)));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.header_overflow").value());
+  EXPECT_EQ(3, serverGlitchScore());
+}
+
+// A stream whose response ended but is still queued takes the deferred reset when more data
+// arrives after the threshold. The close decodes no more data and sends the GOAWAY.
+TEST_P(Http2CodecGlitchScoreTest, CloseWithDeferredResetOfQueuedResponse) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  expectAnyResets();
+  Stream* queued_stream = nullptr;
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    // Encoded during dispatch, so the response stays queued until dispatch ends.
+    queued_stream = &response_encoder_->getStream();
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(std::string(1024, 'a'));
+    response_encoder_->encodeData(body, true);
+  });
+  EXPECT_CALL(request_decoder_, decodeData(_, _)).Times(0);
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(
+      {Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(0), "example.com", "/"),
+       invalidRequest(1), Http2Frame::makeDataFrame(Http2Frame::makeClientStreamId(0), "body")})));
+  // The stream is reset for the glitch score, and its deferred reset keeps it alive.
+  ASSERT_NE(nullptr, queued_stream);
+  EXPECT_EQ("http2.too_many_glitches", queued_stream->responseDetails());
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(EnhanceYourCalm));
+}
+
+// The GOAWAY of the close never raises the last stream ID of an earlier GOAWAY, even after the
+// client sends a frame on a higher stream, which oghttp2 counts as received.
+TEST_P(Http2CodecGlitchScoreTest, CloseGoAwayKeepsEarlierLastStreamId) {
+  expect_buffered_data_on_teardown_ = true;
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  expectAnyResets();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_OK(dispatchToServer(
+      {Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(0), "example.com", "/")}));
+  server_->goAway();
+
+  // A PRIORITY frame on an idle stream past the GOAWAY, then trailers of the open stream split
+  // into 17 CONTINUATION frames, which weigh 2 and reach the threshold.
+  std::vector<Http2Frame> frames = {
+      Http2Frame::makePriorityFrame(Http2Frame::makeClientStreamId(2), 0)};
+  for (Http2Frame& frame :
+       splitHeaderBlock(Http2Frame::makeHeadersFrameWithHeaders(Http2Frame::makeClientStreamId(0),
+                                                                {{"x-pad", std::string(40, 'a')}}),
+                        0, 17)) {
+    frames.push_back(std::move(frame));
+  }
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(frames)));
+  const std::vector<GoAway> go_aways = serverGoAways();
+  ASSERT_EQ(2, go_aways.size());
+  EXPECT_EQ(NoError, go_aways[0].error_code);
+  EXPECT_EQ(Http2Frame::makeClientStreamId(0), go_aways[0].last_stream_id);
+  EXPECT_EQ(EnhanceYourCalm, go_aways[1].error_code);
+  EXPECT_EQ(go_aways[0].last_stream_id, go_aways[1].last_stream_id);
+}
+
+// A close that another flood check of the same input overtakes is counted as that flood only.
+TEST_P(Http2CodecGlitchScoreTest, CloseOvertakenByFloodIsNotCounted) {
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  expectAnyResets();
+  // The invalid request reaches the threshold, and more PRIORITY frames than one opened stream
+  // allows end the input as a PRIORITY flood.
+  std::vector<Http2Frame> frames = {invalidRequest(0)};
+  for (uint32_t i = 0;
+       i < 2 * CommonUtility::OptionsLimits::DEFAULT_MAX_INBOUND_PRIORITY_FRAMES_PER_STREAM + 1;
+       ++i) {
+    frames.push_back(Http2Frame::makePriorityFrame(Http2Frame::makeClientStreamId(2), 0));
+  }
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(frames)));
+  EXPECT_EQ(1, serverGlitchScore());
+  EXPECT_EQ(1, server_stats_store_.counter("http2.inbound_priority_frames_flood").value());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), Not(Contains(EnhanceYourCalm)));
+}
+
+// A close that the connection manager makes while the glitch close sends its resets, such as the
+// premature reset check's, is neither counted nor reported as a glitch flood.
+TEST_P(Http2CodecGlitchScoreTest, ConnectionClosedWhileGlitchCloseSendsIsNotCounted) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(AnyNumber());
+  // The invalid stream closes once its reset is sent, after the input is decoded.
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).WillOnce([&]() {
+    server_connection_.close(Network::ConnectionCloseType::Abort);
+  });
+  // The close is reported as a close while dispatching, and not as a glitch flood.
+  const Status status = dispatchToServer({invalidRequest(0)});
+  EXPECT_FALSE(isBufferFloodError(status));
+  EXPECT_THAT(status, HasStatusMessage("Connection was closed while dispatching frames"));
+  EXPECT_EQ(1, serverGlitchScore());
+  EXPECT_EQ(Network::Connection::State::Closed, server_connection_.state());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+}
+
+// After a peer GOAWAY, a close that the connection manager makes while the glitch close sends the
+// reset of the last stream is still reported as a protocol error, which the connection manager
+// closes on, and not as the graceful close the codec reports for a GOAWAY with no streams left.
+TEST_P(Http2CodecGlitchScoreTest, ConnectionClosedAfterPeerGoAwayIsProtocolError) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(server_callbacks_, onGoAway(_));
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(AnyNumber());
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).WillOnce([&]() {
+    server_connection_.close(Network::ConnectionCloseType::Abort);
+  });
+  const Status status = dispatchToServer(
+      {invalidRequest(0), Http2Frame::makeEmptyGoAwayFrame(0, Http2Frame::ErrorCode::NoError)});
+  EXPECT_TRUE(isCodecProtocolError(status));
+  EXPECT_EQ(1, serverGlitchScore());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+}
+
+// The close happens at the end of the input slice that reaches the threshold, and the slices after
+// it are not decoded.
+TEST_P(Http2CodecGlitchScoreTest, CloseDecodesNoLaterSlice) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  expectAnyResets();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  Buffer::OwnedImpl data;
+  data.appendSliceForTest(std::string(invalidRequest(0)));
+  data.appendSliceForTest(
+      std::string(Http2Frame::makeRequest(Http2Frame::makeClientStreamId(1), "example.com", "/")));
+  ASSERT_EQ(2, data.getRawSlices().size());
+  EXPECT_TRUE(isBufferFloodError(static_cast<ConnectionImpl*>(server_.get())->dispatch(data)));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverResets(), Contains(testing::Pair(Http2Frame::makeClientStreamId(0), _)));
+  // The stream of the second slice is neither created nor refused.
+  for (const auto& reset : serverResets()) {
+    EXPECT_NE(Http2Frame::makeClientStreamId(1), reset.first);
+  }
+}
+
+// A stream opened after the close is refused on the wire, and its body reaches no decoder.
+TEST_P(Http2CodecGlitchScoreTest, BodyOnStreamRefusedAfterCloseIsDropped) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(request_decoder_, decodeData(_, _)).Times(0);
+  expectAnyResets();
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(
+      {invalidRequest(0),
+       Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(1), "example.com", "/"),
+       Http2Frame::makeDataFrame(Http2Frame::makeClientStreamId(1), "body",
+                                 Http2Frame::DataFlags::EndStream)})));
+  EXPECT_THAT(serverResets(),
+              Contains(std::make_pair(Http2Frame::makeClientStreamId(1), RefusedStream)));
+}
+
+// A client connection keeps no score even when its options set a threshold.
+TEST_P(Http2CodecGlitchScoreTest, ClientKeepsNoScore) {
+  glitch_threshold_ = 1;
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  driveToCompletion();
+
+  // The response's header block is split into 17 CONTINUATION frames.
+  const Http2Frame response = Http2Frame::makeHeadersFrameWithHeaders(
+      Http2Frame::makeClientStreamId(0), {{":status", "200"}, {"x-pad", std::string(40, 'a')}});
+  Buffer::OwnedImpl data;
+  for (const Http2Frame& frame : splitHeaderBlock(response, 0, 17)) {
+    data.add(frame.data(), frame.size());
+  }
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(static_cast<ConnectionImpl*>(client_.get())->dispatch(data));
+  EXPECT_EQ(0, glitchScore(*client_));
+  EXPECT_EQ(0, client_stats_store_.counter("http2.glitch_flood").value());
+  driveToCompletion();
 }
 
 // Test client for H/2 METADATA frame edge cases.

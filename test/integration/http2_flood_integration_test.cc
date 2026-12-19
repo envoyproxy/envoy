@@ -1405,6 +1405,92 @@ TEST_P(Http2FloodMitigationTest, ZerolenHeaderAllowed) {
   EXPECT_THAT(waitForAccessLog(access_log_name_, 0, true), HasSubstr("DPE"));
 }
 
+// Verify that the glitch score drains the connection with a GOAWAY at three quarters of its
+// threshold, and closes it with a GOAWAY carrying ENHANCE_YOUR_CALM at the threshold.
+TEST_P(Http2FloodMitigationTest, GlitchScoreDrainsThenCloses) {
+#ifdef ENVOY_ENABLE_UHV
+  // TODO(#27541): the UHV build answers the invalid request differently with oghttp2, as in the
+  // zero length header test above.
+  if (std::get<1>(GetParam()) == Http2Impl::Oghttp2) {
+    return;
+  }
+#endif
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) -> void {
+        auto* options = hcm.mutable_http2_protocol_options();
+        options->mutable_override_stream_error_on_invalid_http_message()->set_value(true);
+        options->mutable_glitch_threshold()->set_value(4);
+        // Keep the drain sequence from closing the connection before the test reaches the
+        // threshold.
+        hcm.mutable_drain_timeout()->set_seconds(60);
+      });
+  beginSession();
+
+  auto read32 = [](const Http2Frame& frame, size_t offset) -> uint32_t {
+    const uint8_t* p = frame.data() + Http2Frame::HeaderSize + offset;
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | p[3];
+  };
+  // Reads frames up to and including a GOAWAY frame.
+  auto read_through_go_away = [this]() -> std::vector<Http2Frame> {
+    std::vector<Http2Frame> frames;
+    for (int i = 0; i < 10; ++i) {
+      frames.push_back(readFrame());
+      if (frames.back().type() == Http2Frame::Type::GoAway) {
+        // oghttp2 adds opaque data after the error code.
+        EXPECT_LE(8U, frames.back().payloadSize());
+        return frames;
+      }
+    }
+    ADD_FAILURE() << "no GOAWAY frame";
+    return frames;
+  };
+  auto send_invalid_request = [this](uint32_t index) {
+    sendFrame(Http2Frame::makeMalformedRequestWithZerolenHeader(
+        Http2Frame::makeClientStreamId(index), "host", "/"));
+  };
+
+  // The drain score is (3 * 4 + 1) / 4 = 3.
+  for (uint32_t i = 0; i < 2; ++i) {
+    send_invalid_request(i);
+    EXPECT_EQ(Http2Frame::Type::RstStream, readFrame().type());
+  }
+  EXPECT_EQ(0, test_server_->counter("http2.glitch_drain")->value());
+  send_invalid_request(2);
+  std::vector<Http2Frame> frames = read_through_go_away();
+  EXPECT_EQ(static_cast<uint32_t>(Http2Frame::ErrorCode::NoError), read32(frames.back(), 4));
+  test_server_->waitForCounter("http2.glitch_drain", Eq(1));
+  EXPECT_EQ(0, test_server_->counter("http2.glitch_flood")->value());
+
+  // The fourth invalid request reaches the threshold, so the valid request sent with it is refused,
+  // and the GOAWAY names the invalid request's stream as the last one received.
+  const uint32_t invalid_stream_id = Http2Frame::makeClientStreamId(3);
+  const uint32_t refused_stream_id = Http2Frame::makeClientStreamId(4);
+  const Http2Frame invalid_request =
+      Http2Frame::makeMalformedRequestWithZerolenHeader(invalid_stream_id, "host", "/");
+  const Http2Frame valid_request = Http2Frame::makeRequest(refused_stream_id, "host", "/");
+  ASSERT_TRUE(tcp_client_->write(
+      absl::StrCat(std::string(invalid_request), std::string(valid_request)), false, false));
+  frames = read_through_go_away();
+  bool refused = false;
+  for (const Http2Frame& frame : frames) {
+    if (frame.type() == Http2Frame::Type::RstStream && frame.streamId() == refused_stream_id) {
+      EXPECT_EQ(static_cast<uint32_t>(Http2Frame::ErrorCode::RefusedStream), read32(frame, 0));
+      refused = true;
+    }
+  }
+  EXPECT_TRUE(refused);
+  EXPECT_EQ(static_cast<uint32_t>(Http2Frame::ErrorCode::EnhanceYourCalm),
+            read32(frames.back(), 4));
+  EXPECT_EQ(invalid_stream_id, read32(frames.back(), 0) & 0x7fffffff);
+  tcp_client_->waitForDisconnect();
+
+  EXPECT_EQ(1, test_server_->counter("http2.glitch_drain")->value());
+  EXPECT_EQ(1, test_server_->counter("http2.glitch_flood")->value());
+  EXPECT_EQ(4, test_server_->counter("http2.rx_messaging_error")->value());
+}
+
 TEST_P(Http2FloodMitigationTest, UpstreamPingFlood) {
   initializeUpstreamFloodTest();
   floodClient(Http2Frame::makePingFrame(), ControlFrameFloodLimit + 1,
