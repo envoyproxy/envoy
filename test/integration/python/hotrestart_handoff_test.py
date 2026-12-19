@@ -22,6 +22,7 @@ import sys
 import tempfile
 from typing import Awaitable, Self
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from aiohttp import client_exceptions, web, ClientSession
 
@@ -357,12 +358,18 @@ class UdpSession(asyncio.DatagramProtocol):
         self.responses.put_nowait(data)
 
     async def request(self, payload: bytes, retry: bool = True) -> bytes:
+        async def matching_response() -> bytes:
+            while True:
+                response = await self.responses.get()
+                if response in (payload + b" via-slow", payload + b" via-fast"):
+                    return response
+
         deadline = datetime.now() + timedelta(seconds=STARTUP_TOLERANCE_SECONDS)
         while datetime.now() < deadline:
             self.transport.sendto(payload)
             try:
                 return await asyncio.wait_for(
-                    self.responses.get(), timeout=0.5 if retry else STARTUP_TOLERANCE_SECONDS)
+                    matching_response(), timeout=0.5 if retry else STARTUP_TOLERANCE_SECONDS)
             except asyncio.TimeoutError:
                 if not retry:
                     raise
@@ -370,6 +377,23 @@ class UdpSession(asyncio.DatagramProtocol):
 
     def close(self) -> None:
         self.transport.close()
+
+
+class UdpSessionTest(unittest.IsolatedAsyncioTestCase):
+
+    async def test_ignores_stale_replies_without_resending(self) -> None:
+        for retry in (True, False):
+            with self.subTest(retry=retry):
+                session = UdpSession()
+                # Keep reply ordering deterministic without network timing.
+                transport = mock.Mock()
+                session.connection_made(transport)
+                for reply in (b"hello via-slow", b"hello via-fast", b"during-drain-0 via-fast"):
+                    session.datagram_received(reply, None)
+                self.assertEqual(
+                    await session.request(b"during-drain-0", retry=retry),
+                    b"during-drain-0 via-fast")
+                transport.sendto.assert_called_once_with(b"during-drain-0")
 
 
 async def _wait_for_envoy_epoch(i: int):
