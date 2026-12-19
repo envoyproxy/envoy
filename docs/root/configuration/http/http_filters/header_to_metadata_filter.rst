@@ -20,6 +20,21 @@ A typical use case for this filter is to dynamically match requests with load ba
 subsets. For this, a given header's value would be extracted and attached to the request
 as dynamic metadata which would then be used to match a subset of endpoints.
 
+Upstream Usage
+--------------
+
+This filter can also be configured as an upstream HTTP filter, either in a cluster's
+:ref:`http_filters <envoy_v3_api_field_extensions.upstreams.http.v3.HttpProtocolOptions.http_filters>`
+or in the router's
+:ref:`upstream_http_filters <envoy_v3_api_field_extensions.filters.http.router.v3.Router.upstream_http_filters>`.
+When placed ahead of ``envoy.filters.http.upstream_codec``, response rules observe the raw response
+headers from the upstream before other upstream or downstream filters can modify or strip them.
+
+In the upstream filter chain, the filter runs once per upstream attempt and writes to the shared
+downstream stream's dynamic metadata. Because metadata entries persist across retry attempts,
+configure ``on_header_missing`` alongside ``on_header_present`` if a metadata key must be reset on
+every attempt.
+
 Statistics
 ----------
 

@@ -49,6 +49,8 @@ HeaderToMetadataConfig::createRouteSpecificFilterConfigTyped(
  * Static registration for the header-to-metadata filter. @see RegisterFactory.
  */
 REGISTER_FACTORY(HeaderToMetadataConfig, Server::Configuration::NamedHttpFilterConfigFactory);
+REGISTER_FACTORY(UpstreamHeaderToMetadataConfig,
+                 Server::Configuration::UpstreamHttpFilterConfigFactory);
 
 } // namespace HeaderToMetadataFilter
 } // namespace HttpFilters

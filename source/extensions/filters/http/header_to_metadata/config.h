@@ -37,6 +37,12 @@ private:
       Server::Configuration::ServerFactoryContext&, ProtobufMessage::ValidationVisitor&) override;
 };
 
+// REGISTER_FACTORY names its symbols after the class, so the upstream registration needs an alias.
+using UpstreamHeaderToMetadataConfig = HeaderToMetadataConfig;
+
+DECLARE_FACTORY(HeaderToMetadataConfig);
+DECLARE_FACTORY(UpstreamHeaderToMetadataConfig);
+
 } // namespace HeaderToMetadataFilter
 } // namespace HttpFilters
 } // namespace Extensions
