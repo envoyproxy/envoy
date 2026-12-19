@@ -43,6 +43,7 @@ fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkF
       envoy_filter_config,
     ))),
     "timer" => Some(Box::new(TimerFilterConfig::new(envoy_filter_config))),
+    "config_timer" => Some(Box::new(ConfigTimerFilterConfig::new(envoy_filter_config))),
     _ => panic!("unknown filter name: {name}"),
   }
 }
@@ -642,6 +643,63 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
     }
   }
 }
+
+// =============================================================================
+// Config Timer Test Filter
+// =============================================================================
+
+// Creates a config timer on the main thread when the config is created and re-arms it on every
+// fire. On the third fire, it drops the owning handle from inside the hook right after re-arming,
+// so the timer must stop even though it is armed. The hook records each fire in a gauge through the
+// config handle it receives before anything else, so a fourth fire shows up in the gauge.
+struct ConfigTimerFilterConfig {
+  fires_gauge: EnvoyGaugeId,
+  fires: std::sync::atomic::AtomicU32,
+  timer: std::sync::Mutex<Option<Box<dyn EnvoyNetworkFilterConfigTimer>>>,
+}
+
+impl ConfigTimerFilterConfig {
+  fn new<EC: EnvoyNetworkFilterConfig>(config: &mut EC) -> Self {
+    let timer = config.new_timer();
+    timer.enable(std::time::Duration::from_millis(10));
+    Self {
+      fires_gauge: config.define_gauge("config_timer_fires").unwrap(),
+      fires: std::sync::atomic::AtomicU32::new(0),
+      timer: std::sync::Mutex::new(Some(timer)),
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for ConfigTimerFilterConfig {
+  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+    Box::new(ConfigTimerFilter)
+  }
+
+  fn on_config_timer_fired(
+    &self,
+    envoy_config: &mut EnvoyNetworkFilterConfigImpl,
+    timer: &dyn EnvoyNetworkFilterConfigTimer,
+  ) {
+    let fires = self.fires.fetch_add(1, Ordering::SeqCst) + 1;
+    envoy_config
+      .set_gauge(self.fires_gauge, u64::from(fires))
+      .unwrap();
+    let mut owned = self.timer.lock().unwrap();
+    let Some(owned_timer) = owned.as_ref() else {
+      return;
+    };
+    assert_eq!(timer.id(), owned_timer.id());
+    timer.enable(std::time::Duration::from_millis(10));
+    if fires >= 3 {
+      // Dropping the owning handle here is safe: Envoy defers the deletion until this returns.
+      *owned = None;
+    }
+  }
+}
+
+struct ConfigTimerFilter;
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConfigTimerFilter {}
 
 // =============================================================================
 // Load Shed Point Test Filter
