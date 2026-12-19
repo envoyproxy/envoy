@@ -99,16 +99,14 @@ void ExtProcHttpClient::onSuccess(const Http::AsyncClient::Request&,
       }
       if (callbacks_) {
         // The callback may send the next request on this client before it returns, for example
-        // when the filter encodes a local reply on the same call stack. Clear callbacks_ before
-        // the call, and afterwards forget the completed request only if no new request replaced
-        // it. active_request_ stays set during the call so that getStreamInfo() still returns the
-        // completed request's stream info.
+        // when the filter encodes a local reply on the same call stack. Clear callbacks_ and
+        // active_request_ before the call, so that the new request is tracked and so that
+        // sendRequest() or cancel() does not cancel the request that has just completed.
+        // completed_request_ keeps it for getStreamInfo() during the call.
         RequestCallbacks* callbacks = std::exchange(callbacks_, nullptr);
-        const Http::AsyncClient::OngoingRequest* completed_request = active_request_;
+        completed_request_ = std::exchange(active_request_, nullptr);
         callbacks->onComplete(response_msg);
-        if (active_request_ == completed_request) {
-          active_request_ = nullptr;
-        }
+        completed_request_ = nullptr;
       }
     } else {
       ENVOY_LOG(error, "Response status is not OK, status: {}", status_code);
@@ -132,21 +130,23 @@ void ExtProcHttpClient::onFailure(const Http::AsyncClient::Request&,
 const Envoy::StreamInfo::StreamInfo* ExtProcHttpClient::getStreamInfo() const {
   if (active_request_ != nullptr) {
     return &active_request_->streamInfo();
-  } else {
-    return nullptr;
   }
+  if (completed_request_ != nullptr) {
+    return &completed_request_->streamInfo();
+  }
+  return nullptr;
 }
 
 void ExtProcHttpClient::onError() {
   ENVOY_LOG(error, "ext_proc HTTP client error condition happens.");
-  // As in onSuccess(), the callback may send the next request on this client.
-  const Http::AsyncClient::OngoingRequest* failed_request = active_request_;
-  if (RequestCallbacks* callbacks = std::exchange(callbacks_, nullptr); callbacks != nullptr) {
+  // As in onSuccess(), the callback may send the next request on this client, and the failed
+  // request must not be cancelled: it has already finished.
+  RequestCallbacks* callbacks = std::exchange(callbacks_, nullptr);
+  completed_request_ = std::exchange(active_request_, nullptr);
+  if (callbacks != nullptr) {
     callbacks->onError();
   }
-  if (active_request_ == failed_request) {
-    active_request_ = nullptr;
-  }
+  completed_request_ = nullptr;
 }
 
 void ExtProcHttpClient::cancel() {
