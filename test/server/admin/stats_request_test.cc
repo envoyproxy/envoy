@@ -217,6 +217,87 @@ TEST_F(StatsRequestTest, OneStatPrometheus) {
                    "reached Prometheus case in switch unexpectedly");
 }
 
+TEST_F(StatsRequestTest, PrometheusBadRequestDoesNotPauseEviction) {
+  Stats::ScopeSharedPtr scope = store_.createScope("scope", true);
+  scope->counterFromString("c1");
+  const size_t num_counters = store_.counters().size();
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(false, StatsFormat::Prometheus, StatsType::All);
+  Http::TestResponseHeaderMapImpl response_headers;
+  EXPECT_ENVOY_BUG(EXPECT_EQ(Http::Code::BadRequest, request->start(response_headers)),
+                   "reached Prometheus case in switch unexpectedly");
+
+  // The unused counter is evicted while the failed request is still alive.
+  store_.evictUnused();
+  EXPECT_EQ(num_counters - 1, store_.counters().size());
+}
+
+TEST_F(StatsRequestTest, ScopeReleasedBetweenChunks) {
+  Stats::ScopeSharedPtr scope = store_.createScope("scope");
+  Stats::Counter& c1 = scope->counterFromString("c1");
+  Stats::Counter& c2 = scope->counterFromString("c2");
+  Stats::Gauge& gauge = scope->gaugeFromString("g", Stats::Gauge::ImportMode::Accumulate);
+  scope->histogramFromString("h", Stats::Histogram::Unit::Unspecified);
+  c1.add(1);
+  c2.add(2);
+  gauge.set(3);
+
+  std::unique_ptr<StatsRequest> request = makeRequest(false, StatsFormat::Text, StatsType::All);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  EXPECT_EQ(Http::Code::OK, request->start(response_headers));
+  Buffer::OwnedImpl data;
+  EXPECT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("scope.c1: 1\n", data.toString());
+
+  // The request holds the scope, but takes no reference on the pending stats.
+  scope.reset();
+  EXPECT_EQ(1, c2.use_count());
+  EXPECT_EQ(1, gauge.use_count());
+
+  while (request->nextChunk(data)) {
+  }
+  EXPECT_EQ("scope.c1: 1\nscope.c2: 2\nscope.g: 3\nscope.h: No recorded values\n", data.toString());
+}
+
+TEST_F(StatsRequestTest, EvictionPausedUntilRequestDestroyed) {
+  Stats::ScopeSharedPtr scope = store_.createScope("scope", true);
+  scope->counterFromString("c1");
+  scope->counterFromString("c2");
+  const size_t num_counters = store_.counters().size();
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  EXPECT_EQ(Http::Code::OK, request->start(response_headers));
+  Buffer::OwnedImpl data;
+  EXPECT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("scope.c1: 0\n", data.toString());
+
+  // Both counters are unused, but eviction is skipped while the request is alive.
+  store_.evictUnused();
+  EXPECT_EQ(num_counters, store_.counters().size());
+  while (request->nextChunk(data)) {
+  }
+  EXPECT_EQ("scope.c1: 0\nscope.c2: 0\n", data.toString());
+
+  request.reset();
+  store_.evictUnused();
+  EXPECT_EQ(num_counters - 2, store_.counters().size());
+}
+
+TEST_F(StatsRequestTest, DestroyedWithoutStartDoesNotResumeEviction) {
+  Stats::ScopeSharedPtr scope = store_.createScope("scope", true);
+  scope->counterFromString("c1");
+  const size_t num_counters = store_.counters().size();
+  makeRequest(false, StatsFormat::Text, StatsType::All).reset();
+
+  // An unbalanced resume would trip an assert or leave eviction paused forever.
+  store_.evictUnused();
+  EXPECT_EQ(num_counters - 1, store_.counters().size());
+}
+
 TEST_F(StatsRequestTest, ShouldShowMetric) {
   store_.rootScope()->counterFromStatName(makeStatName("foo"));
   store_.rootScope()->counterFromStatName(makeStatName("bar"));

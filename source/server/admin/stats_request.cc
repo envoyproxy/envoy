@@ -29,6 +29,14 @@ StatsRequest::StatsRequest(Stats::Store& stats, const StatsParams& params,
   }
 }
 
+StatsRequest::~StatsRequest() {
+  // Drop the raw metric pointers before their metrics may be evicted.
+  stat_map_.clear();
+  if (eviction_paused_) {
+    stats_.resumeEviction();
+  }
+}
+
 Http::Code StatsRequest::start(Http::ResponseHeaderMap& response_headers) {
   switch (params_.format_) {
   case StatsFormat::Json:
@@ -59,7 +67,11 @@ Http::Code StatsRequest::start(Http::ResponseHeaderMap& response_headers) {
   // We will have to de-dup, but we can do that after sorting.
   //
   // First capture all the scopes and hold onto them with a SharedPtr so they
-  // can't be deleted after the initial iteration.
+  // can't be deleted after the initial iteration. Pausing eviction keeps the
+  // metrics from being removed from the held scopes, so stat_map_ can point at
+  // them without taking a reference on each one.
+  stats_.pauseEviction();
+  eviction_paused_ = true;
   stats_.forEachScope(
       [this](size_t s) { scopes_.reserve(s); },
       [this](const Stats::Scope& scope) { scopes_.emplace_back(scope.getConstShared()); });
@@ -133,29 +145,25 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
       populateStatsForCurrentPhase(absl::get<ScopeVec>(variant));
       break;
     case StatOrScopesIndex::TextReadout:
-      renderStat<Stats::TextReadoutSharedPtr>(iter->first, response, variant);
+      renderStat<Stats::TextReadout>(iter->first, response, variant);
       stat_map_.erase(iter);
       ++phase_stat_count_;
       break;
     case StatOrScopesIndex::Counter:
-      renderStat<Stats::CounterSharedPtr>(iter->first, response, variant);
+      renderStat<Stats::Counter>(iter->first, response, variant);
       stat_map_.erase(iter);
       ++phase_stat_count_;
       break;
     case StatOrScopesIndex::Gauge:
-      renderStat<Stats::GaugeSharedPtr>(iter->first, response, variant);
+      renderStat<Stats::Gauge>(iter->first, response, variant);
       stat_map_.erase(iter);
       ++phase_stat_count_;
       break;
-    case StatOrScopesIndex::Histogram: {
-      auto histogram = absl::get<Stats::HistogramSharedPtr>(variant);
-      auto parent_histogram = dynamic_cast<Stats::ParentHistogram*>(histogram.get());
-      if (parent_histogram != nullptr) {
-        render_->generate(response, iter->first, *parent_histogram);
-        ++phase_stat_count_;
-      }
+    case StatOrScopesIndex::Histogram:
+      render_->generate(response, iter->first, *absl::get<const Stats::ParentHistogram*>(variant));
       stat_map_.erase(iter);
-    }
+      ++phase_stat_count_;
+      break;
     }
   }
   return true;
@@ -172,7 +180,7 @@ void StatsRequest::startPhase() {
     if (variant.index() == absl::variant_npos) {
       variant = ScopeVec();
     }
-    absl::get<ScopeVec>(variant).emplace_back(scope);
+    absl::get<ScopeVec>(variant).emplace_back(scope.get());
   }
 }
 
@@ -190,13 +198,26 @@ void StatsRequest::populateStatsForCurrentPhase(const ScopeVec& scope_vec) {
     }
     break;
   case Phase::Histograms:
-    populateStatsFromScopes<Stats::Histogram>(scope_vec);
+    populateStatsFromScopes<Stats::ParentHistogram, Stats::Histogram>(scope_vec);
     break;
   }
 }
 
-template <class StatType> void StatsRequest::populateStatsFromScopes(const ScopeVec& scope_vec) {
-  Stats::IterateFn<StatType> check_stat = [this](const Stats::RefcountPtr<StatType>& stat) -> bool {
+template <class StatType, class ScopeStatType>
+void StatsRequest::populateStatsFromScopes(const ScopeVec& scope_vec) {
+  Stats::IterateFn<ScopeStatType> check_stat =
+      [this](const Stats::RefcountPtr<ScopeStatType>& scope_stat) -> bool {
+    const StatType* stat = nullptr;
+    if constexpr (std::is_same_v<StatType, ScopeStatType>) {
+      stat = scope_stat.get();
+    } else {
+      // Scopes hand out histograms as Stats::Histogram, but only the parent
+      // histograms can be rendered.
+      stat = dynamic_cast<const StatType*>(scope_stat.get());
+      if (stat == nullptr) {
+        return true;
+      }
+    }
     if (!params_.shouldShowMetricWithoutFilter(*stat)) {
       return true;
     }
@@ -215,7 +236,7 @@ template <class StatType> void StatsRequest::populateStatsFromScopes(const Scope
     stat_map_[name] = stat;
     return true;
   };
-  for (const Stats::ConstScopeSharedPtr& scope : scope_vec) {
+  for (const Stats::Scope* scope : scope_vec) {
     scope->iterate(check_stat);
   }
 }
@@ -243,11 +264,10 @@ void StatsRequest::renderPerHostMetrics(Buffer::Instance& response) {
       });
 }
 
-template <class SharedStatType>
+template <class StatType>
 void StatsRequest::renderStat(const std::string& name, Buffer::Instance& response,
                               StatOrScopes& variant) {
-  auto stat = absl::get<SharedStatType>(variant);
-  render_->generate(response, name, stat->value());
+  render_->generate(response, name, absl::get<const StatType*>(variant)->value());
 }
 
 } // namespace Server
