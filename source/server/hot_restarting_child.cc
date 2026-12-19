@@ -341,9 +341,9 @@ HotRestartingChild::sendParentAdminShutdownRequest() {
       wrapped_reply->reply().shutdown_admin().enable_reuse_port_default()};
 }
 
-bool HotRestartingChild::parentReadyToTerminate() {
+std::optional<bool> HotRestartingChild::parentReadyToTerminate() {
   if (parent_terminated_ || parent_unresponsive_ || parent_lacks_drain_status_) {
-    return false;
+    return std::nullopt;
   }
 
   bool stop_udp_listeners;
@@ -358,19 +358,19 @@ bool HotRestartingChild::parentReadyToTerminate() {
   if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request,
                                               /*allow_failure=*/true)) {
     onParentUnreachable("the drain status request could not be sent");
-    return false;
+    return std::nullopt;
   }
 
   std::unique_ptr<HotRestartMessage> wrapped_reply = waitForParentReply();
   if (wrapped_reply == nullptr) {
-    return false;
+    return std::nullopt;
   }
   if (!main_rpc_stream_.replyIsExpectedType(wrapped_reply.get(),
                                             HotRestartMessage::Reply::kDrainStatus)) {
     ENVOY_LOG(warn,
               "hot restart parent does not report drain status; waiting for its shutdown time");
     parent_lacks_drain_status_ = true;
-    return false;
+    return std::nullopt;
   }
   const HotRestartMessage::Reply::DrainStatus& status = wrapped_reply->reply().drain_status();
   if (status.udp_listeners_drained() && !stop_udp_listeners) {

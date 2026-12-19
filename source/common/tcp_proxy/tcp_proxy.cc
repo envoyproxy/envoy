@@ -140,6 +140,8 @@ Config::SharedConfig::SharedConfig(
           "tcp",
           {Stats::TagStringView{Envoy::Config::TagNames::get().TCP_PREFIX, config.stat_prefix()}},
           fmt::format("tcp.{}", config.stat_prefix()))),
+      hot_restart_drain_tracker_(
+          Network::HotRestartDrainTracker::get(context.serverFactoryContext().singletonManager())),
       stats_(generateStats(*stats_scope_)),
       flush_access_log_on_start_(config.access_log_options().flush_access_log_on_start()),
       proxy_protocol_tlv_merge_policy_(config.proxy_protocol_tlv_merge_policy()) {
@@ -1692,7 +1694,8 @@ Drainer::Drainer(UpstreamDrainManager& parent, const Config::SharedConfigSharedP
                  Tcp::ConnectionPool::ConnectionDataPtr&& conn_data, Event::TimerPtr&& idle_timer,
                  std::optional<std::chrono::milliseconds> idle_timeout,
                  const Upstream::HostDescriptionConstSharedPtr& upstream_host)
-    : parent_(parent), callbacks_(callbacks), upstream_conn_data_(std::move(conn_data)),
+    : hot_restart_drain_tracker_(config->hotRestartDrainTracker()), parent_(parent),
+      callbacks_(callbacks), upstream_conn_data_(std::move(conn_data)),
       idle_timer_(std::move(idle_timer)), idle_timeout_(idle_timeout),
       upstream_host_(upstream_host), config_(config) {
   ENVOY_CONN_LOG(trace, "draining the upstream connection", upstream_conn_data_->connection());

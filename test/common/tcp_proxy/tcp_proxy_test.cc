@@ -2093,11 +2093,15 @@ TEST_P(TcpProxyTest, UpstreamFlushIsHotRestartDrainWork) {
       .WillOnce(Return(Network::Connection::State::Closing));
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
   filter_.reset();
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  EXPECT_TRUE(Network::HotRestartDrainTracker::get(
+                  factory_context_.server_factory_context_.singletonManager())
+                  ->hasPendingWork());
 
   upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
   filter_callbacks_.connection_.dispatcher_.clearDeferredDeleteList();
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
+  EXPECT_FALSE(Network::HotRestartDrainTracker::get(
+                   factory_context_.server_factory_context_.singletonManager())
+                   ->hasPendingWork());
 }
 
 // Tests that upstream flush works with an idle timeout configured, but the connection

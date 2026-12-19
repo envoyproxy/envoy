@@ -76,7 +76,7 @@ public:
   bool parentStopAcceptingRequested() const { return parent_stop_accepting_requested_.load(); }
   std::optional<HotRestart::AdminShutdownResponse> sendParentAdminShutdownRequest();
   void sendParentTerminateRequest();
-  bool parentReadyToTerminate();
+  std::optional<bool> parentReadyToTerminate();
   void mergeParentStats(Stats::Store& stats_store,
                         const envoy::HotRestartMessage::Reply::Stats& stats_proto);
 

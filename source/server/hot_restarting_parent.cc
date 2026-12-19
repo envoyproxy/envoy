@@ -6,6 +6,7 @@
 #include "source/common/memory/stats.h"
 #include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/stat_merger.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/common/stats/utility.h"
@@ -207,7 +208,9 @@ void HotRestartingParent::shutdown() {
 
 HotRestartingParent::Internal::Internal(Server::Instance* server,
                                         HotRestartMessageSender& udp_sender)
-    : server_(server), udp_sender_(udp_sender) {
+    : server_(server), udp_sender_(udp_sender),
+      hot_restart_drain_tracker_(
+          Network::HotRestartDrainTracker::get(server->serverFactoryContext().singletonManager())) {
   Stats::Gauge& hot_restart_generation = hotRestartGeneration(*server->stats().rootScope());
   hot_restart_generation.inc();
 }
@@ -307,9 +310,8 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
     // Pending until every worker has stopped reading.
     server_->listenerManager().stopListeners(
         ListenerManager::StopListenersType::All, options,
-        [stopping = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
-          stopping.reset();
-        });
+        [stopping = std::make_shared<Network::HotRestartDrainTracker::Scope>(
+             hot_restart_drain_tracker_)]() mutable { stopping.reset(); });
   }
   if (!draining_ || !udp_forwarding_flushed || server_->listenerManager().numConnections() != 0 ||
       !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
@@ -324,6 +326,11 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
       return;
     }
     if (listener.udpListenerConfig().has_value()) {
+      if (!listener.udpListenerConfig()->config().has_quic_options() &&
+          !Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
+        return;
+      }
       // Closing a socket the child did not inherit (with fewer workers, or a listener missing from
       // its config) would drop its queued datagrams, so keep the shutdown timeout instead.
       for (auto& factory : listener.listenSocketFactories()) {
@@ -355,7 +362,7 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
     options.check_hot_restart_drain_ = true;
     server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
   }
-  if (!Network::HotRestartDrainTracker::hasPendingWork()) {
+  if (!hot_restart_drain_tracker_->hasPendingWork()) {
     status->set_udp_listeners_drained(udp_listeners_active);
     ready_at_last_check_ = !udp_listeners_active;
     // Wait one more check for async work that outlives connections, such as access logs.

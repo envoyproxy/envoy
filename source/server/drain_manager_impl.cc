@@ -1,5 +1,6 @@
 #include "source/server/drain_manager_impl.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -235,8 +236,13 @@ void DrainManagerImpl::startParentShutdownSequence() {
     return;
   }
   parent_drain_status_timer_ = server_.dispatcher().createTimer([this]() -> void {
-    if (!server_.hotRestart().parentReadyToTerminate()) {
-      parent_drain_status_timer_->enableTimer(server_.statsConfig().flushInterval());
+    const std::optional<bool> ready = server_.hotRestart().parentReadyToTerminate();
+    if (!ready.has_value()) {
+      return;
+    }
+    if (!ready.value()) {
+      parent_drain_status_timer_->enableTimer(
+          std::max(server_.statsConfig().flushInterval(), std::chrono::milliseconds(1000)));
       return;
     }
     ENVOY_LOG(info, "shutting down drained parent");
@@ -245,7 +251,8 @@ void DrainManagerImpl::startParentShutdownSequence() {
     server_.hotRestart().sendParentTerminateRequest();
     parent_shutdown_timer_->disableTimer();
   });
-  parent_drain_status_timer_->enableTimer(server_.statsConfig().flushInterval());
+  parent_drain_status_timer_->enableTimer(
+      std::max(server_.statsConfig().flushInterval(), std::chrono::milliseconds(1000)));
 }
 
 } // namespace Server

@@ -89,8 +89,11 @@ following are the command line options that Envoy supports.
 .. option:: --terminate-drained-parent
 
   *(optional)* In conjunction with :option:`--restart-epoch`, terminates the parent instance once
-  it reports that it has drained, instead of waiting for :option:`--parent-shutdown-time-s`. See
-  :ref:`hot restart <arch_overview_hot_restart>` for which listeners support this.
+  it reports that it has drained, instead of waiting for :option:`--parent-shutdown-time-s`.
+  Drain checks use the stats flush interval with a minimum of one second. Raw UDP listeners require
+  ``envoy.reloadable_features.udp_hot_restart_session_handoff`` to be enabled; otherwise the parent
+  keeps the shutdown timeout. See :ref:`hot restart <arch_overview_hot_restart>` for which listeners
+  support this.
 
   Has no effect if hot restarting is not in use.
 

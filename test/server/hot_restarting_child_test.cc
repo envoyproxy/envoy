@@ -457,20 +457,20 @@ TEST_F(HotRestartingChildWaitingForParentTest, ParentReadyToTerminateAfterUdpTak
   reply.mutable_reply()->mutable_drain_status()->Clear();
   replies.push_back(FakeHotRestartingParent::serialize(reply));
   EXPECT_CALL(taken_over, Call());
-  EXPECT_FALSE(hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_EQ(false, hot_restarting_child_->parentReadyToTerminate());
 
   reply.mutable_reply()->mutable_drain_status()->set_ready_to_terminate(true);
   replies.push_back(FakeHotRestartingParent::serialize(reply));
   forwarded_wire_ = std::move(forwarded);
   expectPacketDelivered();
-  EXPECT_TRUE(hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_EQ(true, hot_restarting_child_->parentReadyToTerminate());
   EXPECT_EQ(stop_udp_listeners, (std::vector<bool>{false, true, true}));
 }
 
 TEST_F(HotRestartingChildWaitingForParentTest, ParentThatExitedIsNotReadyToTerminate) {
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _))
       .WillOnce(Return(Api::SysCallSizeResult{-1, ECONNREFUSED}));
-  EXPECT_FALSE(hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
   EXPECT_TRUE(helper_->parentUnresponsive());
 }
 
@@ -487,8 +487,8 @@ TEST_F(HotRestartingChildWaitingForParentTest, OlderParentIsAskedForDrainStatusO
     }
     return FakeHotRestartingParent::deliver(reply_wire, msg);
   });
-  EXPECT_FALSE(hot_restarting_child_->parentReadyToTerminate());
-  EXPECT_FALSE(hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
   EXPECT_FALSE(helper_->parentUnresponsive());
 }
 

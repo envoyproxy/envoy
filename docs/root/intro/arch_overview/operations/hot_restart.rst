@@ -27,8 +27,8 @@ The hot restart functionality has the following general architecture:
   that the `--parent-shutdown-time-s` option is independent of the `--drain-time-s` value, and so
   the parent shutdown time should be set to a larger value.
   With :option:`--terminate-drained-parent`, the new process checks the parent's drain status at
-  the stats flush interval and terminates it once connections, UDP and QUIC sessions, and pending
-  writes have drained on two consecutive checks. Internal listeners, restored-destination handoff,
+  the stats flush interval (at least one second) and terminates it once connections, UDP and QUIC
+  sessions, and pending writes have drained on two consecutive checks. Internal listeners, restored-destination handoff,
   UDP filters without drain readiness, UDP sockets the new process does not inherit, and older
   parent binaries retain the shutdown timeout.
 * Any remaining connections to the old Envoy process are closed. The hot restart functionality

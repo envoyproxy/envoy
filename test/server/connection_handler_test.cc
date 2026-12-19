@@ -17,6 +17,7 @@
 #include "source/common/listener_manager/connection_handler_impl.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_balancer_impl.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/network/udp_listener_impl.h"
@@ -123,6 +124,11 @@ public:
           : config_(config) {}
 
       // Network::UdpListenerConfig
+      std::shared_ptr<Network::HotRestartDrainTracker> hotRestartDrainTracker() override {
+        return hot_restart_drain_tracker_;
+      }
+      const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_ =
+          std::make_shared<Network::HotRestartDrainTracker>();
       Network::ActiveUdpListenerFactory& listenerFactory() override { return *listener_factory_; }
       Network::UdpPacketWriterFactory& packetWriterFactory() override { return *writer_factory_; }
       Network::UdpListenerWorkerRouter&

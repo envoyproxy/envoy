@@ -35,7 +35,9 @@ ActiveUdpListenerBase::ActiveUdpListenerBase(uint32_t worker_index, uint32_t con
       udp_listener_(std::move(listener)),
       udp_stats_({ALL_UDP_LISTENER_STATS(POOL_COUNTER_PREFIX(config->listenerScope(), "udp"))}),
       udp_listener_worker_router_(config_->udpListenerConfig()->listenerWorkerRouter(
-          *listen_socket.connectionInfoProvider().localAddress())) {
+          *listen_socket.connectionInfoProvider().localAddress())),
+      hot_restart_drain_state_(config_->udpListenerConfig()->hotRestartDrainTracker()),
+      hot_restart_drain_tracker_(std::in_place, hot_restart_drain_state_) {
   ASSERT(worker_index_ < concurrency_);
   udp_listener_worker_router_.registerWorkerForListener(*this);
 }
@@ -51,7 +53,9 @@ void ActiveUdpListenerBase::post(Network::UdpRecvData&& data) {
   auto address = listen_socket_.connectionInfoProvider().localAddress();
   // Keep packets in flight to another worker in hot restart drain accounting.
   auto pending =
-      check_hot_restart_drain_ ? std::make_shared<Network::HotRestartDrainTracker>() : nullptr;
+      check_hot_restart_drain_
+          ? std::make_shared<Network::HotRestartDrainTracker::Scope>(hot_restart_drain_state_)
+          : nullptr;
   udp_listener_->dispatcher().post([data = std::move(data), tag = config_->listenerTag(),
                                     &parent = parent_, address,
                                     pending = std::move(pending)]() mutable {

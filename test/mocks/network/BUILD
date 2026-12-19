@@ -67,6 +67,7 @@ envoy_cc_mock(
         "//envoy/network:transport_socket_interface",
         "//envoy/server:listener_manager_interface",
         "//source/common/network:address_lib",
+        "//source/common/network:hot_restart_drain_tracker_lib",
         "//source/common/network:listener_lib",
         "//source/common/network:socket_interface_lib",
         "//source/common/network:utility_lib",

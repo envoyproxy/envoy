@@ -249,6 +249,9 @@ public:
     SharedConfig(const envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy& config,
                  Server::Configuration::FactoryContext& context);
     const TcpProxyStats& stats() { return stats_; }
+    std::shared_ptr<Network::HotRestartDrainTracker> hotRestartDrainTracker() const {
+      return hot_restart_drain_tracker_;
+    }
     const std::optional<std::chrono::milliseconds>& idleTimeout() { return idle_timeout_; }
     bool flushAccessLogOnConnected() const { return flush_access_log_on_connected_; }
     bool flushAccessLogOnStart() const { return flush_access_log_on_start_; }
@@ -303,6 +306,7 @@ public:
     // Hold a Scope for the lifetime of the configuration because connections in
     // the UpstreamDrainManager can live longer than the listener.
     const Stats::ScopeSharedPtr stats_scope_;
+    const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_;
 
     const TcpProxyStats stats_;
     bool flush_access_log_on_connected_ : 1;
@@ -839,7 +843,7 @@ public:
   Event::Dispatcher& dispatcher();
 
 private:
-  Network::HotRestartDrainTracker hot_restart_drain_tracker_;
+  Network::HotRestartDrainTracker::Scope hot_restart_drain_tracker_;
   UpstreamDrainManager& parent_;
   std::shared_ptr<Filter::UpstreamCallbacks> callbacks_;
   Tcp::ConnectionPool::ConnectionDataPtr upstream_conn_data_;
