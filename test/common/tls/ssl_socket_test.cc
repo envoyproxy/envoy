@@ -7169,6 +7169,298 @@ TEST_P(SslSocketTest, ClientAuthCrossListenerSessionResumption) {
   }
 }
 
+// Sessions cannot be resumed even though the server certificates are the same, because of the
+// different `require_client_certificate` settings.
+TEST_P(SslSocketTest, TicketSessionResumptionDifferentRequireClientCertificate) {
+  const std::string server_ctx_yaml1 = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  require_client_certificate: false
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+
+  const std::string server_ctx_yaml2 = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  require_client_certificate: true
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+
+  const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/no_san_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/no_san_key.pem"
+)EOF";
+
+  testTicketSessionResumption(server_ctx_yaml1, {}, server_ctx_yaml1, {}, client_ctx_yaml, true,
+                              version_);
+  testTicketSessionResumption(server_ctx_yaml1, {}, server_ctx_yaml2, {}, client_ctx_yaml, false,
+                              version_);
+}
+
+// A session established without a client certificate, while one is optional, cannot be resumed
+// once a client certificate is required. The full handshake then fails because the client has no
+// certificate.
+TEST_P(SslSocketTest, TicketSessionResumptionWithoutClientCertificateAfterRequired) {
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  require_client_certificate: false
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+
+  const std::string server2_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  require_client_certificate: true
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+)EOF";
+
+  const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+)EOF";
+
+  // Without a change to `require_client_certificate`, the session is resumed.
+  testTicketSessionResumption(server_ctx_yaml, {}, server_ctx_yaml, {}, client_ctx_yaml, true,
+                              version_);
+
+  for (const auto tls_version : {TlsParameters::TLSv1_2, TlsParameters::TLSv1_3}) {
+    SCOPED_TRACE(TlsParameters::TlsProtocol_Name(tls_version));
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context1;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(server_ctx_yaml), tls_context1);
+    auto server_cfg = *ServerContextConfigImpl::create(tls_context1, factory_context_, {}, false);
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context2;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(server2_ctx_yaml), tls_context2);
+    auto server2_cfg = *ServerContextConfigImpl::create(tls_context2, factory_context_, {}, false);
+    NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
+    ContextManagerImpl manager(server_factory_context);
+    Stats::TestUtil::TestStore server_stats_store;
+    auto server_ssl_socket_factory = *ServerSslSocketFactory::create(
+        std::move(server_cfg), manager, *server_stats_store.rootScope());
+    auto server2_ssl_socket_factory = *ServerSslSocketFactory::create(
+        std::move(server2_cfg), manager, *server_stats_store.rootScope());
+
+    auto socket = std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
+        Network::Test::getCanonicalLoopbackAddress(version_));
+    auto socket2 = std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
+        Network::Test::getCanonicalLoopbackAddress(version_));
+    Network::MockTcpListenerCallbacks callbacks;
+    NiceMock<Network::MockListenerConfig> listener_config;
+    Server::ThreadLocalOverloadStateOptRef overload_state;
+    Network::ListenerPtr listener =
+        createListener(socket, callbacks, runtime_, listener_config, overload_state, *dispatcher_);
+    Network::ListenerPtr listener2 =
+        createListener(socket2, callbacks, runtime_, listener_config, overload_state, *dispatcher_);
+
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(client_ctx_yaml), tls_context);
+    tls_context.mutable_common_tls_context()
+        ->mutable_tls_params()
+        ->set_tls_minimum_protocol_version(tls_version);
+    tls_context.mutable_common_tls_context()
+        ->mutable_tls_params()
+        ->set_tls_maximum_protocol_version(tls_version);
+
+    auto client_cfg = *ClientContextConfigImpl::create(tls_context, factory_context_);
+    Stats::TestUtil::TestStore client_stats_store;
+    auto ssl_socket_factory = *ClientSslSocketFactory::create(std::move(client_cfg), manager,
+                                                              *client_stats_store.rootScope());
+    Network::ClientConnectionPtr client_connection = dispatcher_->createClientConnection(
+        socket->connectionInfoProvider().localAddress(), Network::Address::InstanceConstSharedPtr(),
+        ssl_socket_factory->createTransportSocket(nullptr, nullptr), nullptr, nullptr);
+
+    Network::MockConnectionCallbacks client_connection_callbacks;
+    client_connection->addConnectionCallbacks(client_connection_callbacks);
+    client_connection->connect();
+
+    SSL_SESSION* ssl_session = nullptr;
+    Network::ConnectionPtr server_connection;
+    Network::MockConnectionCallbacks server_connection_callbacks;
+    EXPECT_CALL(callbacks, onAccept_(_))
+        .WillOnce([&](Network::ConnectionSocketPtr& accepted_socket) -> void {
+          Network::DownstreamTransportSocketFactory& tsf =
+              accepted_socket->connectionInfoProvider().localAddress() ==
+                      socket->connectionInfoProvider().localAddress()
+                  ? *server_ssl_socket_factory
+                  : *server2_ssl_socket_factory;
+          server_connection = dispatcher_->createServerConnection(
+              std::move(accepted_socket), tsf.createDownstreamTransportSocket(), stream_info_);
+          server_connection->addConnectionCallbacks(server_connection_callbacks);
+        });
+    EXPECT_CALL(callbacks, recordConnectionsAcceptedOnSocketEvent(_));
+
+    size_t connect_count = 0;
+    auto close_from_server = [&]() {
+      if (++connect_count == 2) {
+        server_connection->close(Network::ConnectionCloseType::NoFlush);
+      }
+    };
+
+    if (tls_version == TlsParameters::TLSv1_3) {
+      // With TLS 1.3, the server sends session tickets after the handshake, and the client stores
+      // them in its session cache. Close the connection from the server once both sides are
+      // connected, so that the client reads the tickets before it sees the close.
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+          .WillOnce([&](Network::ConnectionEvent) -> void { close_from_server(); });
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::LocalClose));
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+          .WillOnce([&](Network::ConnectionEvent) -> void { close_from_server(); });
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+          .WillOnce([&](Network::ConnectionEvent) -> void {
+            ssl_session = ClientContextImplPeer::cachedSession(
+                *ClientContextImplPeer::getClientContextImpl(*ssl_socket_factory),
+                tls_context.sni());
+            if (ssl_session != nullptr) {
+              SSL_SESSION_up_ref(ssl_session);
+              EXPECT_TRUE(SSL_SESSION_is_resumable(ssl_session));
+            }
+            dispatcher_->exit();
+          });
+    } else {
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::Connected));
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::LocalClose));
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+          .WillOnce([&](Network::ConnectionEvent) -> void {
+            const SslHandshakerImpl* ssl_socket =
+                dynamic_cast<const SslHandshakerImpl*>(client_connection->ssl().get());
+            ssl_session = SSL_get1_session(ssl_socket->ssl());
+            EXPECT_TRUE(SSL_SESSION_is_resumable(ssl_session));
+            server_connection->close(Network::ConnectionCloseType::NoFlush);
+            client_connection->close(Network::ConnectionCloseType::NoFlush);
+            dispatcher_->exit();
+          });
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::LocalClose));
+    }
+
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+    ASSERT_NE(nullptr, ssl_session);
+
+    EXPECT_EQ(1UL, server_stats_store.counter("ssl.handshake").value());
+    EXPECT_EQ(1UL, server_stats_store.counter("ssl.no_certificate").value());
+
+    client_connection = dispatcher_->createClientConnection(
+        socket2->connectionInfoProvider().localAddress(),
+        Network::Address::InstanceConstSharedPtr(),
+        ssl_socket_factory->createTransportSocket(nullptr, nullptr), nullptr, nullptr);
+    client_connection->addConnectionCallbacks(client_connection_callbacks);
+    const SslHandshakerImpl* ssl_socket =
+        dynamic_cast<const SslHandshakerImpl*>(client_connection->ssl().get());
+    SSL_set_session(ssl_socket->ssl(), ssl_session);
+    SSL_SESSION_free(ssl_session);
+
+    client_connection->connect();
+
+    EXPECT_CALL(callbacks, onAccept_(_))
+        .WillOnce([&](Network::ConnectionSocketPtr& accepted_socket) -> void {
+          Network::DownstreamTransportSocketFactory& tsf =
+              accepted_socket->connectionInfoProvider().localAddress() ==
+                      socket->connectionInfoProvider().localAddress()
+                  ? *server_ssl_socket_factory
+                  : *server2_ssl_socket_factory;
+          server_connection = dispatcher_->createServerConnection(
+              std::move(accepted_socket), tsf.createDownstreamTransportSocket(), stream_info_);
+          server_connection->addConnectionCallbacks(server_connection_callbacks);
+        });
+    EXPECT_CALL(callbacks, recordConnectionsAcceptedOnSocketEvent(_));
+    // The second server doesn't resume the session and requires a client certificate, which the
+    // client doesn't have. With TLS 1.3, the client completes its handshake before the server
+    // rejects the missing client certificate.
+    if (tls_version == TlsParameters::TLSv1_3) {
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::Connected));
+    }
+    EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose));
+    EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+    EXPECT_EQ(1UL, server_stats_store.counter("ssl.fail_verify_no_cert").value());
+    // With TLS 1.3, closing the connected client calls SSL_shutdown(). OpenSSL fails that call
+    // after the fatal alert, counting a second error.
+    EXPECT_EQ(tls_version == TlsParameters::TLSv1_3 ? SSL_SELECT(1UL, 2UL) : 1UL,
+              client_stats_store.counter("ssl.connection_error").value());
+    EXPECT_EQ(0UL, server_stats_store.counter("ssl.session_reused").value());
+    EXPECT_EQ(0UL, client_stats_store.counter("ssl.session_reused").value());
+  }
+}
+
+// A certificate validator that doesn't support session resumption refuses a session that a
+// context with the same session context id issued, while a validator that supports it resumes the
+// session. The config of the timed test validator, which decides whether it supports resumption,
+// isn't part of the session context id.
+TEST_P(SslSocketTest, TicketSessionResumptionCertValidatorOptOut) {
+  const auto server_ctx_yaml = [](absl::string_view validator_config) {
+    return fmt::format(R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ca_cert.pem"
+      custom_validator_config:
+        name: "envoy.tls.cert_validator.timed_cert_validator"
+        typed_config:
+          "@type": type.googleapis.com/test.common.config.DummyConfig
+          a: "{}"
+  session_ticket_keys:
+    keys:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ticket_key_a"
+)EOF",
+                       validator_config);
+  };
+  const std::string client_ctx_yaml = R"EOF(
+    common_tls_context:
+  )EOF";
+
+  testTicketSessionResumption(server_ctx_yaml("first"), {}, server_ctx_yaml("second"), {},
+                              client_ctx_yaml, /*expect_reuse=*/true, version_);
+  testTicketSessionResumption(server_ctx_yaml("first"), {},
+                              server_ctx_yaml(TimedCertValidatorFactory::NoSessionResumption), {},
+                              client_ctx_yaml, /*expect_reuse=*/false, version_);
+}
+
 void SslSocketTest::testClientSessionResumption(const std::string& server_ctx_yaml,
                                                 const std::string& client_ctx_yaml,
                                                 bool expect_reuse,
@@ -11001,82 +11293,73 @@ BORINGSSL_TEST_P(SslSocketTest, AsyncCustomCertValidatorFails) {
                                  .setExpectedVerifyErrorCode(X509_V_ERR_CERT_REVOKED));
 }
 
-// Test that TLS handshakes succeed when certificate compression is enabled via runtime flag.
-// This verifies the certificate compression feature (RFC 8879) integration with brotli, zstd,
-// and zlib algorithms when the runtime flag is enabled.
-TEST_P(SslSocketTest, CertificateCompressionEnabled) {
+void testCertificateCompression(Network::Address::IpVersion version,
+                                absl::string_view server_compression,
+                                absl::string_view client_compression) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+  auto* server_common_context = server_tls_context.mutable_common_tls_context();
+  auto* server_cert = server_common_context->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  if (!server_compression.empty()) {
+    TestUtility::loadFromYaml(std::string(server_compression),
+                              *server_common_context->mutable_certificate_compression());
+  }
+  updateFilterChain(server_tls_context, *listener.add_filter_chains());
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
+  if (!client_compression.empty()) {
+    TestUtility::loadFromYaml(
+        std::string(client_compression),
+        *client_tls_context.mutable_common_tls_context()->mutable_certificate_compression());
+  }
+  TestUtilOptionsV2 test_options(listener, client_tls_context, true, version);
+  testUtilV2(test_options.setClientTlsVersion(TlsParameters::TLSv1_3));
+}
+
+BORINGSSL_TEST_P(SslSocketTest, CertificateCompressionBothAlgorithms) {
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
+                                  {"trace", "Cert brotli decompression successful"}}),
+      {
+        testCertificateCompression(version_, "{brotli: true, zlib: true}",
+                                   "{brotli: true, zlib: true}");
+      });
+}
+
+TEST_P(SslSocketTest, CertificateCompressionNoSharedAlgorithm) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful", {
+    testCertificateCompression(version_, "{brotli: true, zlib: false}",
+                               "{brotli: false, zlib: true}");
+  });
+}
+
+TEST_P(SslSocketTest, CertificateCompressionDefaultBehavior) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful",
+                          { testCertificateCompression(version_, "", ""); });
+}
+
+BORINGSSL_TEST_P(SslSocketTest, CertificateCompressionRuntimeEnabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_certificate_compression_brotli", "true"}});
-
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed with compression algorithms registered.
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
+                                  {"trace", "Cert brotli decompression successful"}}),
+      { testCertificateCompression(version_, "", ""); });
 }
 
-// Test that TLS handshakes succeed with certificate compression disabled (default behavior).
-// This verifies backward compatibility when the runtime flag is disabled.
-TEST_P(SslSocketTest, CertificateCompressionDisabled) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.tls_certificate_compression_brotli", "false"}});
-
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed without compression algorithms (backward compatibility).
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, CertificateCompressionIgnoredWithOpenSsl) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful", {
+    testCertificateCompression(version_, "{brotli: true, zlib: true}",
+                               "{brotli: true, zlib: true}");
+  });
 }
-
-// Test that TLS handshakes succeed under the production default, without any runtime override.
-// The brotli certificate compression runtime flag defaults to disabled, so this verifies that
-// the default (no override) code path produces a working handshake and guards against an
-// accidental re-flip of the runtime guard.
-TEST_P(SslSocketTest, CertificateCompressionDefaultBehavior) {
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed using the default (brotli compression disabled) configuration.
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
-}
+#endif
 
 #if ENVOY_PLATFORM_ENABLE_SEND_RST
 // Verify that when a peer aborts the connection with a TCP RST (via Network::ConnectionCloseType::

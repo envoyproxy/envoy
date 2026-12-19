@@ -212,7 +212,7 @@ private:
       const envoy::extensions::common::dynamic_forward_proxy::v3::DnsCacheConfig& config);
   PrimaryHostInfo* createHost(const std::string& host, uint16_t default_port);
   std::optional<Network::DnsResponse> parseValue(absl::string_view value,
-                                                 std::optional<MonotonicTime>& resolution_time);
+                                                 uint64_t& resolved_at_seconds);
 
   Event::Dispatcher& main_thread_dispatcher_;
   const envoy::extensions::common::dynamic_forward_proxy::v3::DnsCacheConfig config_;

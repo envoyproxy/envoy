@@ -51,34 +51,40 @@ bool contentTypeMatches(absl::string_view content_type, absl::string_view expect
   return absl::EqualsIgnoreCase(normalized, expected);
 }
 
-// application/json or any +json structured-syntax suffix; parameters and
-// case are ignored.
-bool isJsonContentType(absl::string_view content_type) {
+// Unframed HTTP JSON (`application/json` or any `+json` structured-syntax suffix),
+// excluding length-prefixed framed RPC envelopes (`application/grpc+json`,
+// `application/grpc-web+json`, `application/connect+json`). Parameters and case
+// are ignored.
+bool isUnframedJsonContentType(absl::string_view content_type) {
   const absl::string_view normalized = StringUtil::trim(StringUtil::cropRight(content_type, ";"));
-  return absl::EqualsIgnoreCase(normalized, "application/json") ||
-         absl::EndsWithIgnoreCase(normalized, "+json");
+  if (absl::EqualsIgnoreCase(normalized, "application/json")) {
+    return true;
+  }
+  if (!absl::EndsWithIgnoreCase(normalized, "+json")) {
+    return false;
+  }
+  return !absl::StartsWithIgnoreCase(normalized, "application/grpc+") &&
+         !absl::StartsWithIgnoreCase(normalized, "application/grpc-web+") &&
+         !absl::StartsWithIgnoreCase(normalized, "application/connect+");
 }
 
-// Whether an unconfigured route's request can be held to end of stream.
-//
-// Holding the headers is only safe if the client finishes its request before it
-// wants a response. A full-duplex stream -- gRPC or Connect streaming, an
-// upgrade, CONNECT -- may instead wait on a response the held upstream cannot
-// produce, and stall until it times out.
-bool canHoldRequest(const Http::RequestHeaderMap& headers) {
+// Whether the request carries an unframed HTTP JSON body that can be held to
+// end of stream without stalling. A full-duplex or tunnel stream -- gRPC or
+// Connect streaming, an upgrade, CONNECT -- may wait on a response the held
+// upstream cannot produce, and non-JSON media types (e.g. multipart/form-data,
+// form-encoded, binary uploads) cannot be parsed by the JSON parser.
+bool canHoldJsonRequest(const Http::RequestHeaderMap& headers) {
   if (Grpc::Common::isGrpcRequestHeaders(headers) ||
-      Grpc::Common::isConnectStreamingRequestHeaders(headers)) {
+      Grpc::Common::isConnectStreamingRequestHeaders(headers) ||
+      Http::Utility::isUpgrade(headers) || Http::HeaderUtility::isConnect(headers)) {
     return false;
   }
-  if (Http::Utility::isUpgrade(headers) || Http::HeaderUtility::isConnect(headers)) {
-    return false;
-  }
-  return isJsonContentType(headers.getContentTypeValue());
+  return isUnframedJsonContentType(headers.getContentTypeValue());
 }
 
 // Whether a response carries an unframed unary JSON body (`application/json`
-// or a `+json` structured-syntax suffix, excluding gRPC / Connect streaming
-// envelopes and upgraded connections).
+// or a `+json` structured-syntax suffix, excluding gRPC / gRPC-Web / Connect
+// streaming envelopes and upgraded connections).
 bool isJsonResponse(const Http::ResponseHeaderMap& headers, bool end_stream) {
   if (Grpc::Common::isGrpcResponseHeaders(headers, end_stream) ||
       Grpc::Common::isConnectStreamingResponseHeaders(headers)) {
@@ -87,7 +93,7 @@ bool isJsonResponse(const Http::ResponseHeaderMap& headers, bool end_stream) {
   if (Http::Utility::isUpgrade(headers)) {
     return false;
   }
-  return isJsonContentType(headers.getContentTypeValue());
+  return isUnframedJsonContentType(headers.getContentTypeValue());
 }
 
 // Extraction requires an unencoded body: every entry and comma-separated
@@ -299,13 +305,23 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
     return Http::FilterHeadersStatus::Continue;
   }
 
-  // Copy what the route declared; see the note on route_has_request_ for why the
+  // Only hold unframed HTTP JSON payloads: full-duplex/tunnel streams (gRPC,
+  // Connect streaming, upgrades, CONNECT) can stall if held, and non-JSON
+  // content types (e.g. multipart/form-data, form-encoded, binary uploads)
+  // cannot be parsed by the JSON parser.
+  if (!canHoldJsonRequest(headers)) {
+    ENVOY_LOG(trace, "ai_protocol_manager: skipping non-JSON, full-duplex, or tunnel request");
+    return Http::FilterHeadersStatus::Continue;
+  }
+
+  // Copy what the route declared; see the note on request_mode_ for why the
   // config is not held by pointer.
   const RouteConfig* route_config =
       Http::Utility::resolveMostSpecificPerFilterConfig<RouteConfig>(decoder_callbacks_);
+  const bool route_has_request = route_config != nullptr && route_config->hasRequest();
+  const LLMProtocol route_api =
+      route_has_request ? route_config->requestProtocol() : LLMProtocol::Unspecified;
   if (route_config != nullptr) {
-    route_has_request_ = route_config->hasRequest();
-    request_protocol_ = route_config->requestProtocol();
     route_response_protocol_ = route_config->responseProtocol();
     route_request_binding_ = route_config->requestBinding();
     route_response_binding_ = route_config->responseBinding();
@@ -314,37 +330,37 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
   // Check if an earlier filter set the request API in filter state. It overrides a
   // route-level API, or marks the request as an AI endpoint on unconfigured routes.
   StreamInfo::FilterState& filter_state = *decoder_callbacks_->streamInfo().filterState();
-  const LLMProtocol named = RequestLlmProtocol::fromFilterState(filter_state);
-  if (route_has_request_) {
-    if (named != LLMProtocol::Unspecified) {
-      request_protocol_ = named;
-    } else if (request_protocol_ != LLMProtocol::Unspecified) {
+  const LLMProtocol filter_state_api = RequestLlmProtocol::fromFilterState(filter_state);
+  request_protocol_ = filter_state_api != LLMProtocol::Unspecified ? filter_state_api : route_api;
+
+  // Classify how to handle this JSON request:
+  // - Named wire API (from route or filter state) -> Strict (malformed JSON -> 400).
+  // - Unnamed per-route `request {}` or `parse_unconfigured_routes` -> BestEffort
+  //   (malformed JSON fails open).
+  // - Otherwise -> Skip.
+  if (request_protocol_ != LLMProtocol::Unspecified) {
+    request_mode_ = RequestMode::Strict;
+    if (filter_state_api == LLMProtocol::Unspecified) {
       // Write the route's API to filter state so an upstream filter chain instance
       // (which cannot access per-route config) can still read the client's API.
       filter_state.setData(FilterStateKeys::LlmProtocolRequest,
-                           std::make_shared<RequestLlmProtocol>(request_protocol_),
+                           std::make_shared<RequestLlmProtocol>(route_api),
                            StreamInfo::FilterState::LifeSpan::FilterChain);
-    }
-    // The route's binding is how its clients carry the route's API, so it lapses for another.
-    if (request_protocol_ != route_config->requestProtocol()) {
+    } else if (route_api != LLMProtocol::Unspecified && filter_state_api != route_api) {
+      // The route's binding is how its clients carry the route's API, so it lapses for another.
       route_request_binding_ = nullptr;
     }
-    ENVOY_LOG(debug, "ai_protocol_manager: AI endpoint with request API {}",
+    ENVOY_LOG(debug, "ai_protocol_manager: strict AI endpoint with request API {}",
               llmProtocolName(request_protocol_));
-  } else if (named != LLMProtocol::Unspecified && canHoldRequest(headers)) {
-    // Filter state alone marks the request as an AI endpoint (for dynamic classifiers
-    // or upstream filter chains), provided the request can be buffered without stalling.
-    route_has_request_ = true;
-    request_protocol_ = named;
-    ENVOY_LOG(debug, "ai_protocol_manager: AI endpoint with request API {} from filter state",
-              llmProtocolName(request_protocol_));
+  } else if (route_has_request || config_->parseUnconfiguredRoutes()) {
+    request_mode_ = RequestMode::BestEffort;
+  } else {
+    request_mode_ = RequestMode::Skip;
   }
 
-  // Declared AI endpoints are parsed strictly; other routes are only parsed if
-  // parse_unconfigured_routes is enabled and the request can be buffered without stalling.
   // TODO(penguingao): on best-effort parse failure, flush buffered headers/body immediately
   // and stream the rest through instead of buffering until end-of-stream.
-  if (!isAiEndpoint() && (!config_->parseUnconfiguredRoutes() || !canHoldRequest(headers))) {
+  if (request_mode_ == RequestMode::Skip) {
     ENVOY_LOG(trace, "ai_protocol_manager: route has no payload to inspect, passing through");
     return Http::FilterHeadersStatus::Continue;
   }
@@ -413,10 +429,10 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
 }
 
 uint32_t AiProtocolManagerFilter::inlineStringThresholdBytes() const {
-  // The filter's configured value is the default. A declared endpoint's payload
+  // The filter's configured value is the default. A declared API's payload
   // schema may pin its own, because what has to stay inline for the payload to
   // validate is a property of the wire API, not of the deployment.
-  if (isAiEndpoint()) {
+  if (request_protocol_ != LLMProtocol::Unspecified) {
     if (const PayloadSchema* payload_schema = AdapterRegistry::get(request_protocol_).schema();
         payload_schema != nullptr) {
       if (const std::optional<uint32_t> pinned =
@@ -449,7 +465,7 @@ bool AiProtocolManagerFilter::feedParser(const Buffer::Instance& data, bool end_
   }
 
   if (!status.ok()) {
-    if (isAiEndpoint()) {
+    if (request_mode_ == RequestMode::Strict) {
       config_->stats().request_parse_error_.inc();
       rejectInvalidPayload(status);
       return false;
@@ -641,14 +657,12 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::encodeHeaders(Http::ResponseH
       config_->tokenUsageEnabled() &&
       (route_config != nullptr || filter_state_request_api != LLMProtocol::Unspecified ||
        config_->includeUnconfiguredRoutes());
-  // TODO(penguingao): consider add request only / response only AI filter chain
-  // when there is a need. Currently, all AI filters handle both request and
-  // response.
-  // A response runs the AI filters when its request was an AI call: a declared endpoint, or one
-  // whose API a filter named.
-  const bool can_filter_response =
-      filter_manager_ != nullptr && !payload_rejected_ &&
-      (isAiEndpoint() || filter_state_request_api != LLMProtocol::Unspecified);
+  // A response runs the AI filters when its request was a strict AI call (a named endpoint, or
+  // one whose API a filter named/detected) and at least one filter in the chain handles responses.
+  const bool can_filter_response = filter_manager_ != nullptr &&
+                                   filter_manager_->hasResponseFilters() && !payload_rejected_ &&
+                                   (request_mode_ == RequestMode::Strict ||
+                                    filter_state_request_api != LLMProtocol::Unspecified);
 
   if (!can_filter_response && !want_token_usage) {
     return Http::FilterHeadersStatus::Continue;

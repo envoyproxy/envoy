@@ -113,6 +113,7 @@ categories:
 - envoy.quic.server.crypto_stream
 - envoy.quic.server_preferred_address
 - envoy.rate_limit_descriptors
+- envoy.rate_limit_response_consumers
 - envoy.regex_engines
 - envoy.request_id
 - envoy.resource_monitors

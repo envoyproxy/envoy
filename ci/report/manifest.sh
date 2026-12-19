@@ -33,7 +33,7 @@ for attempt in $(seq "$ATTEMPTS"); do
             exit 1 ;;
     esac
     # The bucket's own hash of each file, as it lists them, of what the site reads.
-    for prefix in stats/month/ stats/badge/ junit/months/ oncall/; do
+    for prefix in stats/month/ stats/year/ stats/badge/ stats/checked.json junit/months/ oncall/; do
         curl -sSf --retry 3 "${API}?prefix=${prefix}&fields=items(name,md5Hash),nextPageToken" \
             | jq -e 'if .nextPageToken then error("more than a page of \(.items | length)") else .items // [] end'
     done | jq -s 'add | map({(.name): .md5Hash}) | add // {}' > files.json
