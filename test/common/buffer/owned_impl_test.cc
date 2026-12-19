@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -595,6 +596,44 @@ TEST_F(OwnedImplTest, MoveDrainTrackersWhenCopying) {
   EXPECT_CALL(done, Call());
   buffer1.drain(1);
   done.Call();
+}
+
+TEST_F(OwnedImplTest, MoveSparseSlicesCoalesces) {
+  // Simulate a body buffered from many small reads: each read commits 1KiB into a 16KiB
+  // slice. Moving those slices into the destination buffer must copy and pack the data
+  // rather than retaining one mostly-empty 16KiB slice per read.
+  Buffer::OwnedImpl buffer;
+  std::string expected;
+  for (int i = 0; i < 16; i++) {
+    Buffer::OwnedImpl read_buffer;
+    auto reservation = read_buffer.reserveForRead();
+    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 1024, static_cast<char>('a' + i));
+    reservation.commit(1024);
+    expectSlices({{1024, 15360, 16384}}, read_buffer);
+    expected.append(1024, static_cast<char>('a' + i));
+    buffer.move(read_buffer);
+    EXPECT_EQ(0, read_buffer.length());
+  }
+  EXPECT_EQ(16384, buffer.length());
+  expectSlices({{4096, 0, 4096}, {4096, 0, 4096}, {4096, 0, 4096}, {4096, 0, 4096}}, buffer);
+  EXPECT_EQ(expected, buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveDenseSliceTransfersOwnership) {
+  // A slice that is at least a quarter full is moved as-is, without copying.
+  Buffer::OwnedImpl read_buffer;
+  {
+    auto reservation = read_buffer.reserveForRead();
+    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 8192, 'x');
+    reservation.commit(8192);
+  }
+  expectSlices({{8192, 8192, 16384}}, read_buffer);
+
+  Buffer::OwnedImpl buffer;
+  buffer.move(read_buffer);
+  EXPECT_EQ(8192, buffer.length());
+  expectSlices({{8192, 8192, 16384}}, buffer);
+  EXPECT_EQ(std::string(8192, 'x'), buffer.toString());
 }
 
 TEST_F(OwnedImplTest, PartialMoveDrainTrackers) {
