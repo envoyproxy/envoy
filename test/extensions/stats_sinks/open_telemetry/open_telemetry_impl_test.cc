@@ -1,4 +1,6 @@
+#include <chrono>
 #include <map>
+#include <optional>
 
 #include "envoy/grpc/async_client.h"
 
@@ -6,6 +8,7 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/stats/histogram_impl.h"
 #include "source/common/tracing/null_span_impl.h"
+#include "source/extensions/stat_sinks/open_telemetry/config.h"
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_impl.h"
 
 #include "test/mocks/common.h"
@@ -203,8 +206,69 @@ public:
 };
 
 TEST_F(OpenTelemetryGrpcMetricsExporterImplTest, SendExportRequest) {
-  EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _));
+  EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+        EXPECT_EQ(options.timeout, std::nullopt);
+        return nullptr;
+      });
   exporter_->send(std::make_unique<MetricsExportRequest>());
+}
+
+TEST_F(OpenTelemetryGrpcMetricsExporterImplTest, SendExportRequestWithTimeout) {
+  auto* mock_client = new NiceMock<Grpc::MockAsyncClient>();
+  OpenTelemetryGrpcMetricsExporterImpl exporter(
+      otlpOptions(), Grpc::RawAsyncClientSharedPtr{mock_client}, std::chrono::milliseconds(5000));
+  EXPECT_CALL(*mock_client, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+        EXPECT_EQ(options.timeout, std::chrono::milliseconds(5000));
+        return nullptr;
+      });
+  exporter.send(std::make_unique<MetricsExportRequest>());
+}
+
+TEST_F(OpenTelemetryStatsSinkTests, FactoryPropagatesGrpcTimeout) {
+  addGaugeToSnapshot("test_gauge", 1);
+
+  auto verify_timeout = [this](const std::string& timeout_yaml,
+                               std::optional<std::chrono::milliseconds> expected_timeout) {
+    NiceMock<Server::Configuration::MockServerFactoryContext> server;
+    auto mock_client = std::make_shared<NiceMock<Grpc::MockAsyncClient>>();
+    EXPECT_CALL(server.cluster_manager_.async_client_manager_, getOrCreateRawAsyncClient(_, _, _))
+        .WillOnce(Return(mock_client));
+
+    envoy::extensions::stat_sinks::open_telemetry::v3::SinkConfig sink_config;
+    TestUtility::loadFromYaml(fmt::format(R"EOF(
+      grpc_service:
+        envoy_grpc:
+          cluster_name: otlp_grpc
+        {}
+    )EOF",
+                                          timeout_yaml),
+                              sink_config);
+
+    OpenTelemetrySinkFactory factory;
+    Stats::SinkPtr sink = factory.createStatsSink(sink_config, server).value();
+    ASSERT_NE(sink, nullptr);
+
+    EXPECT_CALL(*mock_client, sendRaw(_, _, _, _, _, _))
+        .WillOnce([expected_timeout](
+                      absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                      Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                      const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+          EXPECT_EQ(options.timeout, expected_timeout);
+          return nullptr;
+        });
+    sink->flush(snapshot_, {});
+  };
+
+  verify_timeout("", std::nullopt);
+  verify_timeout("timeout: 0s", std::nullopt);
+  verify_timeout("timeout: 0.250s", std::chrono::milliseconds(250));
+  verify_timeout("timeout: 0.0005s", std::chrono::milliseconds(1));
 }
 
 TEST_F(OpenTelemetryGrpcMetricsExporterImplTest, PartialSuccess) {

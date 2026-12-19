@@ -130,6 +130,18 @@ func (mr *MockNetworkFilterMockRecorder) OnWrite(data, endOfStream any) *gomock.
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnWrite", reflect.TypeOf((*MockNetworkFilter)(nil).OnWrite), data, endOfStream)
 }
 
+// OnWriteBufferDrained mocks base method.
+func (m *MockNetworkFilter) OnWriteBufferDrained() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "OnWriteBufferDrained")
+}
+
+// OnWriteBufferDrained indicates an expected call of OnWriteBufferDrained.
+func (mr *MockNetworkFilterMockRecorder) OnWriteBufferDrained() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnWriteBufferDrained", reflect.TypeOf((*MockNetworkFilter)(nil).OnWriteBufferDrained))
+}
+
 // MockNetworkFilterFactory is a mock of NetworkFilterFactory interface.
 type MockNetworkFilterFactory struct {
 	ctrl     *gomock.Controller
