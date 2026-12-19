@@ -41,6 +41,7 @@ envoy_cc_library(
         "//source/common/http:headers_lib",
         "//source/common/json:json_loader_lib",
         "//source/common/matcher:matcher_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/extensions/filters/http/common:pass_through_filter_lib",
     ],
 )
