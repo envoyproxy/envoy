@@ -1999,6 +1999,20 @@ func (mr *MockHttpFilterConfigHandleMockRecorder) DefineHistogram(name any, tagK
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DefineHistogram", reflect.TypeOf((*MockHttpFilterConfigHandle)(nil).DefineHistogram), varargs...)
 }
 
+// DisableHooks mocks base method.
+func (m *MockHttpFilterConfigHandle) DisableHooks(hooks shared.SkippableHttpFilterHook) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DisableHooks", hooks)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// DisableHooks indicates an expected call of DisableHooks.
+func (mr *MockHttpFilterConfigHandleMockRecorder) DisableHooks(hooks any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DisableHooks", reflect.TypeOf((*MockHttpFilterConfigHandle)(nil).DisableHooks), hooks)
+}
+
 // GetGenericSecret mocks base method.
 func (m *MockHttpFilterConfigHandle) GetGenericSecret(id shared.GenericSecretID) (shared.UnsafeEnvoyBuffer, bool) {
 	m.ctrl.T.Helper()

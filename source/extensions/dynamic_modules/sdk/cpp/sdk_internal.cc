@@ -1295,6 +1295,32 @@ public:
         host_config_ptr_, envoy_dynamic_module_type_module_buffer{name.data(), name.size()}));
   }
 
+  // The SDK's hook values are the ABI's, so a set passes on as is.
+  static_assert(
+      SkippableHttpFilterHook::RequestBody ==
+      static_cast<uint64_t>(envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody));
+  static_assert(
+      SkippableHttpFilterHook::RequestTrailers ==
+      static_cast<uint64_t>(envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers));
+  static_assert(
+      SkippableHttpFilterHook::ResponseHeaders ==
+      static_cast<uint64_t>(envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders));
+  static_assert(
+      SkippableHttpFilterHook::ResponseBody ==
+      static_cast<uint64_t>(envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody));
+  static_assert(
+      SkippableHttpFilterHook::ResponseTrailers ==
+      static_cast<uint64_t>(envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers));
+  static_assert(
+      SkippableHttpFilterHook::StreamComplete ==
+      static_cast<uint64_t>(envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete));
+
+  bool disableHooks(uint64_t hooks) override {
+    // Passed on as is, so a value with a bit Envoy does not define disables nothing there, rather
+    // than the bits this SDK defines.
+    return envoy_dynamic_module_callback_http_filter_config_disable_hooks(host_config_ptr_, hooks);
+  }
+
   bool logEnabled(LogLevel level) override {
     return envoy_dynamic_module_callback_log_enabled(
         static_cast<envoy_dynamic_module_type_log_level>(level));

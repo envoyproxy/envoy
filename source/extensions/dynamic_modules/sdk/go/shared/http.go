@@ -346,7 +346,10 @@ type HttpFilterHandle interface {
 	GetData(key string) any
 
 	// SetData sets internal data for cross-phase communication.
-	// This data is not included in DynamicMetadata responses.
+	// This data is not included in DynamicMetadata responses. The SDK releases it when the stream
+	// completes, and what is stored after that or for a filter that gets no stream complete call,
+	// such as an upstream filter or one whose configuration disables the hook, when the filter is
+	// destroyed.
 	SetData(key string, value any)
 
 	// SendLocalResponse sends a local reply to the client and terminates the stream.
@@ -644,6 +647,20 @@ type HttpFilterHandle interface {
 	GetGenericSecret(id GenericSecretID) (UnsafeEnvoyBuffer, bool)
 }
 
+// SkippableHttpFilterHook names a per-stream HttpFilter hook that
+// HttpFilterConfigHandle.DisableHooks can disable. Each value is one bit, so a set of hooks is the
+// bitwise OR of their values. OnRequestHeaders cannot be disabled.
+type SkippableHttpFilterHook uint64
+
+const (
+	SkippableHttpFilterHookRequestBody      SkippableHttpFilterHook = 0x1
+	SkippableHttpFilterHookRequestTrailers  SkippableHttpFilterHook = 0x2
+	SkippableHttpFilterHookResponseHeaders  SkippableHttpFilterHook = 0x4
+	SkippableHttpFilterHookResponseBody     SkippableHttpFilterHook = 0x8
+	SkippableHttpFilterHookResponseTrailers SkippableHttpFilterHook = 0x10
+	SkippableHttpFilterHookStreamComplete   SkippableHttpFilterHook = 0x20
+)
+
 // HttpFilterConfigHandle is the per-filter-config handle exposed to HttpFilterConfig
 // implementations. It supports config-scoped logging, metric definition, generic secret
 // subscription, and async I/O via HttpCallout / StartHttpStream from the main thread.
@@ -782,4 +799,28 @@ type HttpFilterConfigHandle interface {
 	// such as those of a per-route filter chain, and filters of a filter chain that FCDS delivers
 	// do not see the bypass and get the load shed point.
 	GetLoadShedPoint(name string) LoadShedPoint
+
+	// DisableHooks tells Envoy not to call some per-stream hooks for every filter created from
+	// this configuration, so a hook that a filter keeps as a no-op costs no call into the plugin.
+	// A call adds its hooks to those that earlier calls disabled.
+	//
+	// Envoy goes on with the stream as if a disabled hook had returned Continue, so disable only a
+	// hook whose implementation always returns Continue and does nothing else, since the work of
+	// any other is silently lost, including the end of stream that the body, trailers and response
+	// headers hooks report. A disabled hook continues its direction, so a filter that can stop
+	// a direction, such as one whose OnRequestHeaders waits for a callout, must not disable that
+	// direction's later hooks. A filter whose OnStreamComplete is disabled learns that the stream
+	// ended only from OnDestroy. The hooks stay disabled for every filter of the configuration,
+	// whatever per-route configuration it resolves.
+	//
+	// This can only be called while the filter config is being created, i.e. from
+	// HttpFilterConfigFactory.Create, and only on that thread, and Envoy reports a call off that
+	// thread as a bug. A plugin built with this SDK needs
+	// an Envoy that defines the callback, as it does for every callback the SDK binds.
+	//
+	// The hooks are the bitwise OR of the SkippableHttpFilterHook values to disable, passed on to
+	// Envoy as is. It returns true if Envoy accepted the call, including for 0, and false if it
+	// disabled none of the hooks, because the configuration was already created, the call was made
+	// off that thread, or hooks holds a bit that the Envoy running the plugin does not define.
+	DisableHooks(hooks SkippableHttpFilterHook) bool
 }

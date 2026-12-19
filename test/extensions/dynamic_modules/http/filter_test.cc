@@ -398,6 +398,13 @@ public:
           "http_disabled_hooks_last_disable_result");
       RELEASE_ASSERT(last_disable_result.ok(), std::string(last_disable_result.status().message()));
       last_disable_result_ = last_disable_result.value();
+      if (language == "go") {
+        auto unreleased_data_seen = dynamic_module.value()->getFunctionPointer<uint64_t (*)()>(
+            "http_disabled_hooks_unreleased_data_seen");
+        RELEASE_ASSERT(unreleased_data_seen.ok(),
+                       std::string(unreleased_data_seen.status().message()));
+        unreleased_data_seen_ = unreleased_data_seen.value();
+      }
     }
     auto config = newDynamicModuleHttpFilterConfig(
         "disabled_hooks", filter_config, DefaultMetricsNamespace, false,
@@ -435,6 +442,8 @@ public:
     filter->onStreamComplete();
     const uint64_t calls = skippable_calls_() - before;
     filter->onDestroy();
+    // Runs the destroy hook, which onDestroy defers onto the dispatcher.
+    decoder_callbacks_.dispatcher_.clearDeferredDeleteList();
     return calls;
   }
 
@@ -455,6 +464,46 @@ public:
     }
   }
 
+  // Expects the SDK of the language to bind the callback: a configuration disables the hooks it
+  // names, the SDK's constant for each hook disables that hook alone, and a value with an undefined
+  // bit, which the SDK passes on as is, disables nothing.
+  void expectSdkDisablesHooks(const std::string& language) {
+    auto disabling = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook), language);
+    EXPECT_TRUE(last_disable_result_());
+    EXPECT_EQ(EverySkippableHook, disabling->disabled_hooks_);
+    EXPECT_EQ(nullptr, disabling->on_http_filter_request_body_);
+    EXPECT_EQ(nullptr, disabling->on_http_filter_request_trailers_);
+    EXPECT_EQ(nullptr, disabling->on_http_filter_response_headers_);
+    EXPECT_EQ(nullptr, disabling->on_http_filter_response_body_);
+    EXPECT_EQ(nullptr, disabling->on_http_filter_response_trailers_);
+    EXPECT_EQ(nullptr, disabling->on_http_filter_stream_complete_);
+    EXPECT_EQ(0U, skippableCallsOfStream(disabling));
+
+    const std::vector<std::pair<std::string, uint64_t>> named_hooks = {
+        {"RequestBody", envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody},
+        {"RequestTrailers", envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers},
+        {"ResponseHeaders", envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders},
+        {"ResponseBody", envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody},
+        {"ResponseTrailers", envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers},
+        {"StreamComplete", envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete},
+    };
+    for (const auto& [name, hook] : named_hooks) {
+      SCOPED_TRACE(name);
+      auto config = newConfig("http_disabled_hooks", name, language);
+      EXPECT_TRUE(last_disable_result_());
+      EXPECT_EQ(hook, config->disabled_hooks_);
+      EXPECT_EQ(5U, skippableCallsOfStream(config));
+    }
+
+    for (const uint64_t hooks : {uint64_t{0}, std::numeric_limits<uint64_t>::max()}) {
+      SCOPED_TRACE(hooks);
+      auto keeping = newConfig("http_disabled_hooks", std::to_string(hooks), language);
+      EXPECT_EQ(hooks == 0, last_disable_result_());
+      expectEveryHook(*keeping);
+      EXPECT_EQ(6U, skippableCallsOfStream(keeping));
+    }
+  }
+
   // Expects every hook a configuration can disable to be resolved.
   static void expectEveryHook(const DynamicModuleHttpFilterConfig& config) {
     EXPECT_NE(nullptr, config.on_http_filter_request_body_);
@@ -471,6 +520,7 @@ public:
   NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
   uint64_t (*skippable_calls_)() = nullptr;
   bool (*last_disable_result_)() = nullptr;
+  uint64_t (*unreleased_data_seen_)() = nullptr;
 };
 
 TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHooksAreNotCalled) {
@@ -625,6 +675,47 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, RustModuleDisablesTheHooksItsConfigur
     expectEveryHook(*keeping);
     EXPECT_EQ(6U, skippableCallsOfStream(keeping));
   }
+}
+
+#ifndef __SANITIZE_ADDRESS__
+// The C++ SDK's HttpFilterConfigHandle::disableHooks reaches Envoy. The C++ test modules are left
+// out of address sanitizer builds, as in the language tests below.
+TEST_F(DynamicModuleHttpDisabledHooksTest, CppModuleDisablesTheHooksItsConfigurationNames) {
+  expectSdkDisablesHooks("cpp");
+}
+#endif
+
+// The Go SDK's HttpFilterConfigHandle.DisableHooks reaches Envoy.
+TEST_F(DynamicModuleHttpDisabledHooksTest, GoModuleDisablesTheHooksItsConfigurationNames) {
+  expectSdkDisablesHooks("go");
+}
+
+// The Go SDK releases the data a filter stored with SetData when its stream completes, and what it
+// stored from then on, in the module's stream complete hook here, when the filter is destroyed. A
+// configuration that disables the stream complete hook gets no such call, so the SDK releases the
+// data when the filter is destroyed, and the next stream does not find it. The same holds for a
+// filter that Envoy destroys without completing its stream, as it destroys an upstream filter. The
+// fixture's filters share one stream info, so each stream reads the metadata the one before wrote.
+TEST_F(DynamicModuleHttpDisabledHooksTest, GoSdkReleasesStoredDataWithoutTheStreamCompleteHook) {
+  for (const char* hooks : {"0", "StreamComplete"}) {
+    SCOPED_TRACE(hooks);
+    auto config = newConfig("http_disabled_hooks", hooks, "go");
+    const uint64_t before = unreleased_data_seen_();
+    skippableCallsOfStream(config);
+    skippableCallsOfStream(config);
+    EXPECT_EQ(before, unreleased_data_seen_());
+  }
+
+  auto config = newConfig("http_disabled_hooks", "0", "go");
+  const uint64_t before = unreleased_data_seen_();
+  for (int i = 0; i < 2; i++) {
+    auto filter = newFilter(config);
+    TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, true));
+    filter->onDestroy();
+    decoder_callbacks_.dispatcher_.clearDeferredDeleteList();
+  }
+  EXPECT_EQ(before, unreleased_data_seen_());
 }
 
 // A disabled hook leaves its direction continued, as a hook that returned Continue does, so a
