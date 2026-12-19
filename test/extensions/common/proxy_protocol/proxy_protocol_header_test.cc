@@ -442,6 +442,89 @@ TEST(ProxyProtocolHeaderTest, LowLevelGenerateV2HeaderRejectsOverflow) {
       "v2 PROXY protocol header length would overflow uint16_t");
 }
 
+// A scoped (zone id) IPv6 source address must not crash v2 header generation. The zone id
+// has no wire representation and is dropped; the address bytes are written as-is.
+TEST(ProxyProtocolHeaderTest, GeneratesV2HeaderWithScopedIPv6Source) {
+  sockaddr_in6 addr6;
+  memset(&addr6, 0, sizeof(addr6));
+  addr6.sin6_family = AF_INET6;
+  ASSERT_EQ(1, inet_pton(AF_INET6, "fe80::1", &addr6.sin6_addr));
+  addr6.sin6_port = htons(4242);
+  addr6.sin6_scope_id = 1;
+  const Network::Address::Ipv6Instance src_addr(addr6);
+  ASSERT_EQ("fe80::1%1", src_addr.ip()->addressAsString());
+  const Network::Address::Ipv6Instance dst_addr("2001:db8::1", 443);
+
+  const uint8_t ExpectedHeader[] = {
+      0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+      0x21, 0x00, 0x24, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10, 0x92, 0x01, 0xbb};
+  const Buffer::OwnedImpl expected_buff(ExpectedHeader, sizeof(ExpectedHeader));
+  Buffer::OwnedImpl buff{};
+  generateV2Header(*src_addr.ip(), *dst_addr.ip(), buff);
+  EXPECT_TRUE(TestUtility::buffersEqual(expected_buff, buff));
+}
+
+// Same as above through the ProxyProtocolData overload used by the upstream transport socket.
+TEST(ProxyProtocolHeaderTest, GeneratesV2HeaderWithScopedIPv6SourceAndTLVs) {
+  sockaddr_in6 addr6;
+  memset(&addr6, 0, sizeof(addr6));
+  addr6.sin6_family = AF_INET6;
+  ASSERT_EQ(1, inet_pton(AF_INET6, "fe80::1", &addr6.sin6_addr));
+  addr6.sin6_port = htons(4242);
+  addr6.sin6_scope_id = 1;
+  auto src_addr =
+      Network::Address::InstanceConstSharedPtr(new Network::Address::Ipv6Instance(addr6));
+  auto dst_addr = Network::Address::InstanceConstSharedPtr(
+      new Network::Address::Ipv6Instance("2001:db8::1", 443));
+  Network::ProxyProtocolData proxy_proto_data{src_addr, dst_addr, {}};
+
+  const uint8_t ExpectedHeader[] = {
+      0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+      0x21, 0x00, 0x24, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10, 0x92, 0x01, 0xbb};
+  const Buffer::OwnedImpl expected_buff(ExpectedHeader, sizeof(ExpectedHeader));
+  Buffer::OwnedImpl buff{};
+  ASSERT_TRUE(generateV2Header(proxy_proto_data, buff, true, {}, {}));
+  EXPECT_TRUE(TestUtility::buffersEqual(expected_buff, buff));
+}
+
+// Mixed address families: an IPv4 source with an IPv6 destination is written as AF_INET6
+// with the source in IPv4-mapped form.
+TEST(ProxyProtocolHeaderTest, GeneratesV2HeaderWithIPv4SourceAndIPv6Dest) {
+  const Network::Address::Ipv4Instance src_addr("1.2.3.4", 773);
+  const Network::Address::Ipv6Instance dst_addr("2001:db8::1", 443);
+
+  const uint8_t ExpectedHeader[] = {
+      0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+      0x21, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xff, 0xff, 0x01, 0x02, 0x03, 0x04, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x05, 0x01, 0xbb};
+  const Buffer::OwnedImpl expected_buff(ExpectedHeader, sizeof(ExpectedHeader));
+  Buffer::OwnedImpl buff{};
+  generateV2Header(*src_addr.ip(), *dst_addr.ip(), buff);
+  EXPECT_TRUE(TestUtility::buffersEqual(expected_buff, buff));
+}
+
+// Mixed address families: an IPv6 source with an IPv4 destination is written as AF_INET6
+// with the destination in IPv4-mapped form.
+TEST(ProxyProtocolHeaderTest, GeneratesV2HeaderWithIPv6SourceAndIPv4Dest) {
+  const Network::Address::Ipv6Instance src_addr("2001:db8::1", 4242);
+  const Network::Address::Ipv4Instance dst_addr("5.6.7.8", 443);
+
+  const uint8_t ExpectedHeader[] = {
+      0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+      0x21, 0x00, 0x24, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0xff, 0xff, 0x05, 0x06, 0x07, 0x08, 0x10, 0x92, 0x01, 0xbb};
+  const Buffer::OwnedImpl expected_buff(ExpectedHeader, sizeof(ExpectedHeader));
+  Buffer::OwnedImpl buff{};
+  generateV2Header(*src_addr.ip(), *dst_addr.ip(), buff);
+  EXPECT_TRUE(TestUtility::buffersEqual(expected_buff, buff));
+}
+
 TEST(ProxyProtocolHeaderTest, MissingAddrsDoesNotCrash) {
   Buffer::OwnedImpl buf;
   Network::ProxyProtocolData no_dst{
