@@ -1244,11 +1244,12 @@ TEST(MemoryStatsReporter, EveryReporterReportsTheSameMemory) {
 // The statistics of a name whose objects are all released stay at 0, so a store that evicts the
 // unused statistics removes them, such as those of a remote module named after its SHA-256.
 TEST(MemoryStatsReporter, StatisticsOfReleasedModulesAreEvicted) {
+  // The store is declared after the mocks that it uses, so it is destroyed first.
+  testing::NiceMock<Event::MockDispatcher> main_thread_dispatcher;
+  testing::NiceMock<ThreadLocal::MockInstance> tls;
   Stats::SymbolTableImpl symbol_table;
   Stats::Allocator allocator(symbol_table);
   Stats::ThreadLocalStoreImpl store(allocator);
-  testing::NiceMock<Event::MockDispatcher> main_thread_dispatcher;
-  testing::NiceMock<ThreadLocal::MockInstance> tls;
   store.initializeThreading(main_thread_dispatcher, tls);
   {
     absl::StatusOr<DynamicModulePtr> module = newDynamicModule(
