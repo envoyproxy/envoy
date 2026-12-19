@@ -381,7 +381,7 @@ void ConnectionManagerUtility::cleanInternalHeaders(
   request_headers.removeEnvoyIpTags();
   request_headers.removeEnvoyOriginalUrl();
   request_headers.removeEnvoyHedgeOnPerTryTimeout();
-  if (Runtime::runtimeFeatureEnabled(
+  if (ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.sanitize_upstream_stream_duration_header")) {
     request_headers.removeEnvoyUpstreamStreamDurationMs();
   }
@@ -737,8 +737,7 @@ void ConnectionManagerUtility::mutateResponseHeaders(ResponseHeaderMap& response
     // Only preserve Keep-Alive for HTTP/1.x downstream connections when the feature is enabled.
     // Keep-Alive is an HTTP/1.1 hop-by-hop header with no meaning in HTTP/2 or HTTP/3.
     const auto protocol = stream_info.protocol();
-    if (!Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.preserve_downstream_keepalive") ||
+    if (!ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.preserve_downstream_keepalive") ||
         !protocol.has_value() || *protocol >= Protocol::Http2) {
       response_headers.removeKeepAlive();
     }
