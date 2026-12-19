@@ -124,6 +124,7 @@ envoy_cc_test(
         "//source/common/listener_manager:connection_handler_lib",
         "//source/common/network:address_lib",
         "//source/common/network:connection_balancer_lib",
+        "//source/common/network:hot_restart_drain_tracker_lib",
         "//source/common/network:udp_packet_writer_handler_lib",
         "//source/common/stats:stats_lib",
         "//test/mocks/access_log:access_log_mocks",

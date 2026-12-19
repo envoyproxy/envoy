@@ -124,9 +124,11 @@ public:
   /**
    * Ask our parent process whether it has drained and can be terminated early. While the parent
    * drains, this also hands its UDP listeners over to us.
-   * @return true if the parent can be terminated now.
+   * @return true if the parent can be terminated now, false if it is still draining, or nullopt
+   * if there is no responsive parent supporting drain status. The caller should stop polling
+   * on nullopt.
    */
-  virtual bool parentReadyToTerminate() PURE;
+  virtual std::optional<bool> parentReadyToTerminate() PURE;
 
   /**
    * Retrieve stats from our parent process and merges them into stats_store, taking into account

@@ -32,7 +32,7 @@ public:
     return std::nullopt;
   }
   void sendParentTerminateRequest() override {}
-  bool parentReadyToTerminate() override { return false; }
+  std::optional<bool> parentReadyToTerminate() override { return std::nullopt; }
   ServerStatsFromParent mergeParentStatsIfAny(Stats::Store&) override { return {}; }
   void shutdown() override {}
   uint32_t baseId() override { return 0; }

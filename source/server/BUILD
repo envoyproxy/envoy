@@ -212,6 +212,7 @@ envoy_cc_library(
         "//source/common/common:hash_lib",
         "//source/common/memory:stats_lib",
         "//source/common/network:hot_restart_drain_tracker_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:stat_merger_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",

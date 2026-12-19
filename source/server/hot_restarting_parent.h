@@ -6,6 +6,7 @@
 #include "envoy/network/connection_handler.h"
 
 #include "source/common/common/hash.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/server/hot_restarting_base.h"
 
 namespace Envoy {
@@ -67,6 +68,7 @@ public:
   private:
     Server::Instance* const server_{};
     HotRestartMessageSender& udp_sender_;
+    const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_;
     bool draining_{false};
     bool udp_stop_requested_{false};
     // UDP sockets passed to the child, keyed by owner so a freed socket never matches a new one.

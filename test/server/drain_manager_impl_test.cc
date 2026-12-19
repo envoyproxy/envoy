@@ -116,6 +116,34 @@ TEST_F(DrainManagerImplTest, TerminatesDrainedParentEarly) {
   status_timer->invokeCallback();
 }
 
+TEST_F(DrainManagerImplTest, ParentPollIntervalHasOneSecondFloor) {
+  ON_CALL(server_.options_, terminateDrainedParent()).WillByDefault(Return(true));
+  ON_CALL(*server_.stats_config_, flushInterval())
+      .WillByDefault(Return(std::chrono::milliseconds(1)));
+  DrainManagerImpl drain_manager(server_, envoy::config::listener::v3::Listener::DEFAULT,
+                                 server_.dispatcher());
+  Event::MockTimer* status_timer = new Event::MockTimer(&server_.dispatcher_);
+  Event::MockTimer* shutdown_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*shutdown_timer, enableTimer(std::chrono::milliseconds(900000), _));
+  EXPECT_CALL(*status_timer, enableTimer(std::chrono::milliseconds(1000), _)).Times(2);
+  drain_manager.startParentShutdownSequence();
+  EXPECT_CALL(server_.hot_restart_, parentReadyToTerminate()).WillOnce(Return(false));
+  status_timer->invokeCallback();
+}
+
+TEST_F(DrainManagerImplTest, StopsPollingMissingOrIncompatibleParent) {
+  ON_CALL(server_.options_, terminateDrainedParent()).WillByDefault(Return(true));
+  DrainManagerImpl drain_manager(server_, envoy::config::listener::v3::Listener::DEFAULT,
+                                 server_.dispatcher());
+  Event::MockTimer* status_timer = new Event::MockTimer(&server_.dispatcher_);
+  Event::MockTimer* shutdown_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*shutdown_timer, enableTimer(std::chrono::milliseconds(900000), _));
+  EXPECT_CALL(*status_timer, enableTimer(_, _));
+  drain_manager.startParentShutdownSequence();
+  EXPECT_CALL(server_.hot_restart_, parentReadyToTerminate()).WillOnce(Return(std::nullopt));
+  status_timer->invokeCallback();
+}
+
 TEST_F(DrainManagerImplTest, Default) {
   InSequence s;
   DrainManagerImpl drain_manager(server_, envoy::config::listener::v3::Listener::DEFAULT,

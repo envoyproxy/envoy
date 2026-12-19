@@ -33,6 +33,7 @@ namespace Network {
 constexpr uint32_t DefaultMaxConnectionsToAcceptPerSocketEvent = UINT32_MAX;
 
 class ActiveUdpListenerFactory;
+class HotRestartDrainTracker;
 class UdpListenerWorkerRouter;
 
 class ListenSocketFactory;
@@ -111,6 +112,9 @@ public:
    * @return factory for creating a listener.
    */
   virtual ActiveUdpListenerFactory& listenerFactory() PURE;
+
+  // Shared drain accounting for this listener's server, resolved on the main thread.
+  virtual std::shared_ptr<HotRestartDrainTracker> hotRestartDrainTracker() PURE;
 
   /**
    * @return factory for writing to a UDP socket.

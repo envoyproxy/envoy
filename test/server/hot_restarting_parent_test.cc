@@ -652,13 +652,32 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForDrainAndConnections) {
 TEST_F(HotRestartingParentReadinessTest, WaitsForPendingWorkAndUdpForwarding) {
   hot_restarting_parent_.drainListeners();
   {
-    Network::HotRestartDrainTracker pending;
+    Network::HotRestartDrainTracker::Scope pending(
+        Network::HotRestartDrainTracker::get(server_.serverFactoryContext().singletonManager()));
     EXPECT_FALSE(readyToTerminate());
   }
   udp_forwarding_flushed_ = false;
   EXPECT_FALSE(readyToTerminate());
   udp_forwarding_flushed_ = true;
   EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, OtherServerDrainWorkDoesNotDelayTermination) {
+  NiceMock<MockInstance> other_server;
+  Network::HotRestartDrainTracker::Scope pending(
+      Network::HotRestartDrainTracker::get(other_server.serverFactoryContext().singletonManager()));
+  hot_restarting_parent_.drainListeners();
+  EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, DisabledUdpHandoffKeepsShutdownTimeout) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"}});
+  hot_restarting_parent_.drainListeners();
+  passUdpSocketToChild();
+  EXPECT_CALL(server_.listener_manager_, stopListeners(_, _, _)).Times(0);
+  EXPECT_FALSE(readyToTerminate());
+  EXPECT_FALSE(drainStatus().udp_listeners_drained());
 }
 
 TEST_F(HotRestartingParentReadinessTest, WaitsForWarmingListeners) {
@@ -672,7 +691,8 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForWarmingListeners) {
 TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
   hot_restarting_parent_.drainListeners();
   passUdpSocketToChild();
-  auto worker = std::make_unique<Network::HotRestartDrainTracker>();
+  auto worker = std::make_unique<Network::HotRestartDrainTracker::Scope>(
+      Network::HotRestartDrainTracker::get(server_.serverFactoryContext().singletonManager()));
   EXPECT_CALL(server_.listener_manager_,
               stopListeners(ListenerManager::StopListenersType::All, _, _))
       .WillOnce([](auto, const Network::ExtraShutdownListenerOptions& options, auto) {

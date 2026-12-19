@@ -499,7 +499,7 @@ TEST_P(ActiveQuicListenerTest, HotRestartDrainCheckWaitsForSessionsAndTimeWait) 
   options.non_dispatched_udp_packet_handler_ = packet_handler;
   options.check_hot_restart_drain_ = true;
   quic_listener_->shutdownListener(options);
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  EXPECT_TRUE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
   quic_listener_->resumeListening();
   EXPECT_FALSE(quic_dispatcher_->accept_new_connections());
   const_cast<quic::QuicSession*>(session)->connection()->CloseConnection(
@@ -508,12 +508,12 @@ TEST_P(ActiveQuicListenerTest, HotRestartDrainCheckWaitsForSessionsAndTimeWait) 
   EXPECT_EQ(0, quic_dispatcher_->NumSessions());
   EXPECT_FALSE(quic_dispatcher_->isDrained());
   quic_listener_->shutdownListener(options);
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  EXPECT_TRUE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
   simulated_time_system_.advanceTimeAndRun(std::chrono::seconds(300), *dispatcher_,
                                            Event::Dispatcher::RunType::NonBlock);
   quic_listener_->shutdownListener(options);
   EXPECT_TRUE(quic_dispatcher_->isDrained());
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
+  EXPECT_FALSE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
 
   Network::ExtraShutdownListenerOptions stop;
   stop.stop_udp_reading_ = true;
