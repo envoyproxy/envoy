@@ -10554,5 +10554,180 @@ TEST_F(RouterTest, NoHealthyUpstreamOnRetryInvokesOnRetryCompleteBeforeOnRespons
   router_->onDestroy();
 }
 
+TEST_F(RouterTest, DisableRetryBodyBufferingSkipsDecodingBufferAndInitiatesRetry) {
+  for (bool with_trailers : {false, true}) {
+    SCOPED_TRACE(with_trailers ? "with_trailers" : "without_trailers");
+    callbacks_.route_->route_entry_.retry_policy_->disable_request_body_buffering_ = true;
+
+    NiceMock<Http::MockRequestEncoder> encoder1;
+    Http::ResponseDecoder* response_decoder = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+    expectResponseTimerCreate();
+
+    Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"},
+                                           {"x-envoy-internal", "true"}};
+    HttpTestUtility::addDefaultHeaders(headers);
+    router_->decodeHeaders(headers, false);
+    ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+    // Router must not buffer body in FilterManager::decodingBuffer().
+    EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+    EXPECT_CALL(encoder1, encodeData(BufferString("hello world"), !with_trailers));
+    Buffer::OwnedImpl body("hello world");
+    router_->decodeData(body, !with_trailers);
+
+    Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "yes"}};
+    if (with_trailers) {
+      EXPECT_CALL(encoder1, encodeTrailers(HeaderMapEqualRef(&trailers)));
+      router_->decodeTrailers(trailers);
+    }
+
+    router_->retry_state_->expectHeadersRetry();
+    Http::ResponseHeaderMapPtr response_headers1(
+        new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+    response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+    NiceMock<Http::MockRequestEncoder> encoder2;
+    Http::ResponseDecoder* response_decoder2 = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder2, &response_decoder2, Http::Protocol::Http10);
+    // Without decodingBuffer(), Attempt 2 sends end_stream on headers (or headers + trailers) so
+    // an upstream HTTP filter can inject the pre-buffered body.
+    EXPECT_CALL(encoder2, encodeHeaders(_, !with_trailers));
+    EXPECT_CALL(encoder2, encodeData(_, _)).Times(0);
+    if (with_trailers) {
+      EXPECT_CALL(encoder2, encodeTrailers(HeaderMapEqualRef(&trailers)));
+    }
+    router_->retry_state_->callback_();
+
+    EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+        .WillOnce(Return(RetryStatus::No));
+    EXPECT_CALL(*router_->retry_state_, onRetryComplete(Ref(callbacks_.stream_info_)));
+    EXPECT_CALL(callbacks_, encodeHeaders_(_, true));
+    Http::ResponseHeaderMapPtr response_headers2(
+        new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+    response_decoder2->decodeHeaders(std::move(response_headers2), true);
+    router_->onDestroy();
+    recreateFilter();
+  }
+}
+
+TEST_F(RouterTest, DisableRetryBodyBufferingAbortsOnMidUploadBackoff) {
+  for (bool redirect_enabled : {false, true}) {
+    SCOPED_TRACE(redirect_enabled ? "redirect_enabled" : "redirect_disabled");
+    callbacks_.route_->route_entry_.retry_policy_->disable_request_body_buffering_ = true;
+    ON_CALL(callbacks_.route_->route_entry_.internal_redirect_policy_, enabled())
+        .WillByDefault(Return(redirect_enabled));
+
+    NiceMock<Http::MockRequestEncoder> encoder1;
+    Http::ResponseDecoder* response_decoder = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+
+    Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"},
+                                           {"x-envoy-internal", "true"}};
+    HttpTestUtility::addDefaultHeaders(headers);
+    router_->decodeHeaders(headers, false);
+    ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+    if (redirect_enabled) {
+      EXPECT_CALL(callbacks_, addDecodedData(_, true));
+    } else {
+      EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+    }
+    EXPECT_CALL(encoder1, encodeData(BufferString("chunk1"), false));
+    Buffer::OwnedImpl chunk1("chunk1");
+    router_->decodeData(chunk1, false);
+
+    // Attempt 1 resets mid-upload and enters retry backoff (upstream_requests_ is empty).
+    router_->retry_state_->expectResetRetry();
+    encoder1.stream_.resetStream(Http::StreamResetReason::ConnectionTermination);
+
+    // Chunks arriving during backoff cannot be captured by an upstream filter, so the router
+    // aborts cleanly with 503 EarlyUpstreamReset even if internal redirects are enabled.
+    EXPECT_CALL(*router_->retry_state_, onRetryComplete(Ref(callbacks_.stream_info_)));
+    EXPECT_CALL(callbacks_,
+                sendLocalReply(Http::Code::ServiceUnavailable, _, _, _,
+                               StreamInfo::ResponseCodeDetails::get().EarlyUpstreamReset));
+    Buffer::OwnedImpl chunk2("chunk2");
+    router_->decodeData(chunk2, false);
+    router_->onDestroy();
+    recreateFilter();
+  }
+}
+
+TEST_F(RouterTest, DisableRetryBodyBufferingWithInternalRedirectsSkipsDecodingBufferReplayOnRetry) {
+  callbacks_.route_->route_entry_.retry_policy_->disable_request_body_buffering_ = true;
+  enableRedirects();
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+  // Internal redirect still buffers in decodingBuffer().
+  Buffer::OwnedImpl decoding_buffer;
+  EXPECT_CALL(callbacks_, addDecodedData(_, true))
+      .WillOnce([&decoding_buffer](Buffer::Instance& data, bool) { decoding_buffer.move(data); });
+  ON_CALL(callbacks_, decodingBuffer()).WillByDefault(Return(&decoding_buffer));
+  EXPECT_CALL(encoder1, encodeData(BufferString("body"), true));
+  Buffer::OwnedImpl body("body");
+  router_->decodeData(body, true);
+
+  // When a retry fires instead of a redirect, router does NOT replay decodingBuffer() so the
+  // upstream filter won't double-send the body.
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  Http::ResponseDecoder* response_decoder2 = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder2, &response_decoder2, Http::Protocol::Http10);
+  EXPECT_CALL(encoder2, encodeHeaders(_, true));
+  EXPECT_CALL(encoder2, encodeData(_, _)).Times(0);
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(encoder2.stream_, resetStream(_));
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, DisableRetryBodyBufferingRedirectBufferOverflowDoesNotAbandonRetries) {
+  callbacks_.route_->route_entry_.retry_policy_->disable_request_body_buffering_ = true;
+  ON_CALL(callbacks_.route_->route_entry_.internal_redirect_policy_, enabled())
+      .WillByDefault(Return(true));
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(Return(4));
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+  // Exceeding the redirect buffer limit while an upstream request is active must not complete
+  // retries when retries are buffered externally.
+  EXPECT_CALL(*router_->retry_state_, onRetryComplete(_)).Times(0);
+  EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+  EXPECT_CALL(encoder1, encodeData(BufferString("exceeds-limit"), true));
+  Buffer::OwnedImpl body("exceeds-limit");
+  router_->decodeData(body, true);
+
+  // Retries remain active and trigger on 503.
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  EXPECT_CALL(*router_->retry_state_, onRetryComplete(Ref(callbacks_.stream_info_)));
+  router_->onDestroy();
+}
+
 } // namespace Router
 } // namespace Envoy

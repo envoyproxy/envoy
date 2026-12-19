@@ -838,6 +838,7 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
     cross_cluster_retry_ = effective_retry_policy->refreshClusterOnRetry() &&
                            !hedging_params_.hedge_on_per_try_timeout_ &&
                            callbacks_->downstreamCallbacks().has_value();
+    disable_retry_body_buffering_ = effective_retry_policy->disableRequestBodyBuffering();
   }
 
   absl::InlinedVector<std::reference_wrapper<const ShadowPolicy>, 2> active_shadow_policies;
@@ -1160,10 +1161,17 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
   ASSERT(upstream_requests_.size() <= 1);
 
   const bool retry_enabled = !retry_complete_ && retry_state_ && retry_state_->enabled();
+  const bool buffer_for_retry = retry_enabled && !disable_retry_body_buffering_;
   const bool redirect_enabled = route_entry_ && route_entry_->internalRedirectPolicy().enabled();
+  // When retry body buffering is disabled and no upstream request is active (mid-upload retry
+  // backoff), skip redirect buffering too so the !buffering check below aborts with
+  // EarlyUpstreamReset instead of absorbing chunks into decodingBuffer() that the next retry
+  // attempt will never replay.
+  const bool buffer_for_redirect =
+      redirect_enabled && !(disable_retry_body_buffering_ && upstream_requests_.empty());
   const uint64_t effective_buffer_limit = calculateEffectiveBufferLimit();
 
-  bool buffering = (retry_enabled || redirect_enabled) && (!request_buffer_overflowed_) &&
+  bool buffering = (buffer_for_retry || buffer_for_redirect) && (!request_buffer_overflowed_) &&
                    !responseCompletedWithoutUpstreamRequest();
 
   // Check if we would exceed buffer limits, regardless of current buffering state
@@ -1182,7 +1190,9 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
               "Giving up on buffering.",
               payload_length, effective_buffer_limit);
     cluster_->trafficStats()->retry_or_shadow_abandoned_.inc();
-    completeRetry();
+    if (!disable_retry_body_buffering_) {
+      completeRetry();
+    }
     ENVOY_LOG(debug, "retry or redirect buffer overflow: skipping buffering");
     buffering = false;
     request_buffer_overflowed_ = true;
@@ -2804,15 +2814,17 @@ void Filter::continueDoRetry(bool can_send_early_data, bool can_use_http3,
                                    *downstream_headers_, !config_->suppress_envoy_headers_,
                                    grpc_request_, hedging_params_.hedge_on_per_try_timeout_);
 
+  const bool replay_decoding_buffer =
+      !disable_retry_body_buffering_ && callbacks_->decodingBuffer() != nullptr;
   UpstreamRequest* upstream_request_tmp = upstream_request.get();
   LinkedList::moveIntoList(std::move(upstream_request), upstream_requests_);
   upstream_requests_.front()->acceptHeadersFromRouter(
-      !callbacks_->decodingBuffer() && !downstream_trailers_ && downstream_end_stream_);
+      !replay_decoding_buffer && !downstream_trailers_ && downstream_end_stream_);
   // It's possible we got immediately reset which means the upstream request we just
   // added to the front of the list might have been removed, so we need to check to make
   // sure we don't send data on the wrong request.
   if (!upstream_requests_.empty() && (upstream_requests_.front().get() == upstream_request_tmp)) {
-    if (callbacks_->decodingBuffer()) {
+    if (replay_decoding_buffer) {
       // If we are doing a retry we need to make a copy.
       Buffer::OwnedImpl copy(*callbacks_->decodingBuffer());
       upstream_requests_.front()->acceptDataFromRouter(copy, !downstream_trailers_ &&
