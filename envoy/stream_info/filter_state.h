@@ -458,6 +458,17 @@ protected:
   friend class FilterStateImpl;
 
   /**
+   * Forwards a canonical indexed write from a FilterState subclass (e.g. a wrapper or overlay)
+   * to a wrapped target without exposing setIndexedDataGeneric() to external callers.
+   */
+  static void setIndexedDataGenericOn(
+      FilterState& target, FilterStateIndex index, std::shared_ptr<Object> data,
+      LifeSpan life_span = LifeSpan::FilterChain,
+      StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) {
+    target.setIndexedDataGeneric(index, std::move(data), life_span, stream_sharing);
+  }
+
+  /**
    * Stores an object already converted to the canonical IndexedFilterStateType<Index>'s own
    * FilterState::Object base subobject by compile-time setIndexedData<Index>().
    * Defaults to setIndexedData() so external subclasses and mocks do not need to override it.

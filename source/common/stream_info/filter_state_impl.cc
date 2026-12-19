@@ -1,5 +1,7 @@
 #include "source/common/stream_info/filter_state_impl.h"
 
+#include <cstddef>
+
 #include "envoy/common/exception.h"
 
 #include "source/common/common/compiled_string_map.h"
@@ -209,6 +211,113 @@ FilterState::ObjectsPtr FilterStateImpl::objectsSharedWithUpstreamConnection() c
     }
   }
   return objects;
+}
+
+FilterStateSharedPtr FilterStateImpl::ensureParent() {
+  maybeCreateParent(nullptr);
+  return parent_;
+}
+
+const FilterStateImpl::StoredObject*
+FilterStateImpl::findLocalObject(absl::string_view data_name) const {
+  if (const auto index = FilterState::nameToIndex(data_name); index.has_value()) {
+    return findLocalIndexedObject(index.value());
+  }
+  const auto it = data_storage_.find(data_name);
+  return it != data_storage_.end() ? &it->second : nullptr;
+}
+
+const FilterStateImpl::StoredObject*
+FilterStateImpl::findLocalIndexedObject(FilterStateIndex index) const {
+  const size_t idx = static_cast<size_t>(index);
+  return idx < FilterStateIndexCount ? indexed_data_storage_[idx].get() : nullptr;
+}
+
+bool FilterStateImpl::hasLocalDataWithName(absl::string_view data_name) const {
+  return findLocalObject(data_name) != nullptr;
+}
+
+bool FilterStateImpl::hasLocalIndexedData(FilterStateIndex index) const {
+  return findLocalIndexedObject(index) != nullptr;
+}
+
+std::optional<const FilterState::Object*>
+FilterStateImpl::getLocalDataReadOnlyGeneric(absl::string_view data_name) const {
+  const auto* obj = findLocalObject(data_name);
+  return obj != nullptr ? std::optional<const Object*>(obj->data_.get()) : std::nullopt;
+}
+
+std::optional<std::shared_ptr<FilterState::Object>>
+FilterStateImpl::getLocalDataSharedMutableGeneric(absl::string_view data_name) {
+  const auto* obj = findLocalObject(data_name);
+  return obj != nullptr ? std::optional<std::shared_ptr<Object>>(obj->data_) : std::nullopt;
+}
+
+std::optional<const FilterState::Object*>
+FilterStateImpl::getLocalIndexedDataReadOnlyGeneric(FilterStateIndex index) const {
+  const auto* obj = findLocalIndexedObject(index);
+  return obj != nullptr ? std::optional<const Object*>(obj->data_.get()) : std::nullopt;
+}
+
+std::optional<std::shared_ptr<FilterState::Object>>
+FilterStateImpl::getLocalIndexedDataSharedMutableGeneric(FilterStateIndex index) {
+  const auto* obj = findLocalIndexedObject(index);
+  return obj != nullptr ? std::optional<std::shared_ptr<Object>>(obj->data_) : std::nullopt;
+}
+
+std::optional<const FilterState::Object*>
+FilterStateImpl::getLocalIndexedDataReadOnlyCanonical(FilterStateIndex index,
+                                                      bool& is_canonical) const {
+  const auto* obj = findLocalIndexedObject(index);
+  if (obj == nullptr) {
+    return std::nullopt;
+  }
+  is_canonical = obj->is_canonical_;
+  return obj->data_.get();
+}
+
+std::optional<FilterState::Object*>
+FilterStateImpl::getLocalIndexedDataMutableCanonical(FilterStateIndex index, bool& is_canonical) {
+  const auto* obj = findLocalIndexedObject(index);
+  if (obj == nullptr) {
+    return std::nullopt;
+  }
+  is_canonical = obj->is_canonical_;
+  return obj->data_.get();
+}
+
+void FilterStateImpl::moveLocalInto(FilterState& target) {
+  if (&target == this) {
+    return;
+  }
+  const bool has_string_data = !data_storage_.empty();
+  const bool has_indexed_data = indexed_count_ > 0;
+  if (!has_string_data && !has_indexed_data) {
+    return;
+  }
+  auto local_data = has_string_data ? std::exchange(data_storage_, {})
+                                    : absl::flat_hash_map<std::string, StoredObject>{};
+  auto local_indexed = has_indexed_data
+                           ? std::exchange(indexed_data_storage_, {})
+                           : std::array<std::unique_ptr<StoredObject>, FilterStateIndexCount>{};
+  indexed_count_ = 0;
+
+  for (auto& [name, obj] : local_data) {
+    target.setData(name, std::move(obj.data_), life_span_, obj.stream_sharing_);
+  }
+  if (has_indexed_data) {
+    for (size_t i = 0; i < FilterStateIndexCount; ++i) {
+      if (auto& obj = local_indexed[i]; obj != nullptr) {
+        const auto index = static_cast<FilterStateIndex>(i);
+        if (obj->is_canonical_) {
+          target.setIndexedDataGeneric(index, std::move(obj->data_), life_span_,
+                                       obj->stream_sharing_);
+        } else {
+          target.setIndexedData(index, std::move(obj->data_), life_span_, obj->stream_sharing_);
+        }
+      }
+    }
+  }
 }
 
 bool FilterStateImpl::hasDataWithNameInternally(absl::string_view data_name) const {
