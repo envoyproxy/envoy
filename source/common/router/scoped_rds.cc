@@ -264,8 +264,8 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::transferOnDemand
     on_demand_requests_.resolveAll(Http::RouteConfigUpdateResult(true));
     return;
   }
+  // The successor starts loading once its scope is in place, see addOrUpdateScopes().
   on_demand_requests_.transferTo(successor.on_demand_requests_);
-  successor.maybeInitRdsConfigProvider();
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::initRdsConfigProvider(
@@ -467,6 +467,13 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
     }
     scope_name_by_hash_[scoped_route_info->scopeKey().hash()] = scoped_route_info->scopeName();
     scoped_route_map_[scoped_route_info->scopeName()] = scoped_route_info;
+    // Requests handed over to an on-demand scope start loading its route table, which needs the
+    // scope's new route configuration name.
+    if (auto helper = route_provider_by_scope_.find(scoped_route_info->scopeName());
+        helper != route_provider_by_scope_.end() && helper->second != nullptr &&
+        helper->second->hasOnDemandRequests()) {
+      helper->second->maybeInitRdsConfigProvider();
+    }
     updated_scopes.push_back(scoped_route_info);
     any_applied = true;
     ENVOY_LOG(debug, "srds: queueing add/update of scoped_route '{}', version: {}",

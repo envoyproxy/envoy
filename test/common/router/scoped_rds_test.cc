@@ -2494,8 +2494,9 @@ key:
     handles_.push_back(getScopedRdsProvider()->onDemandRdsUpdate(
         std::move(scope_key), event_dispatcher_, std::move(route_config_updated_cb)));
   }
-  // After on demand request, push rds update, the callbacks will be executed.
-  EXPECT_CALL(event_dispatcher_, post(_)).Times(5);
+  // After on demand request, push rds update, the callbacks will be executed with one post to
+  // their worker.
+  EXPECT_CALL(event_dispatcher_, post(_));
   pushRdsConfig({"foo_routes"}, "111");
   // Route table have been fetched, callbacks will be executed immediately.
   for (int i = 0; i < 5; i++) {

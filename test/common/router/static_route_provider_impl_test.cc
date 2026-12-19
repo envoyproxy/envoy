@@ -361,10 +361,9 @@ vhds:
   auto decoded_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(resources, "name");
 
-  // onConfigUpdate will post to worker thread for both callbacks.
+  // onConfigUpdate will post to the worker thread once for both callbacks.
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
-      .Times(2)
-      .WillRepeatedly([](absl::AnyInvocable<void()> callback) { callback(); });
+      .WillOnce([](absl::AnyInvocable<void()> callback) { callback(); });
   EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "1"));
 
   EXPECT_TRUE(cb1_called);

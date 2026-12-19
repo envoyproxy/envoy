@@ -188,6 +188,8 @@ private:
     // configuration, otherwise when its RDS update arrives.
     void transferOnDemandUpdateCallbacksTo(RdsRouteConfigProviderHelper& successor);
 
+    bool hasOnDemandRequests() const { return !on_demand_requests_.empty(); }
+
     // If route provider has not been initialized, initialize it.
     void maybeInitRdsConfigProvider();
 
