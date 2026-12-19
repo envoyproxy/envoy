@@ -20,7 +20,6 @@ namespace DynamicModules {
 namespace {
 
 using testing::_;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::ReturnRef;
 
@@ -44,7 +43,8 @@ public:
   envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshotHandle() { return &context_; }
 
   NiceMock<Stats::MockMetricSnapshot> snapshot_;
-  DynamicModuleStatsSinkFlushContext context_{snapshot_};
+  Stats::TagVector fixed_tags_;
+  DynamicModuleStatsSinkFlushContext context_{snapshot_, fixed_tags_};
 
   NiceMock<Stats::MockCounter> c0_, c1_, c2_;
   NiceMock<Stats::MockGauge> g0_, g1_;
@@ -351,6 +351,81 @@ TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagExtractedNameAndTags) {
     EXPECT_EQ(expected[i].name, written(tag_name, tag_name_size, sizeof(tag_name)));
     EXPECT_EQ(expected[i].value, written(tag_value, tag_value_size, sizeof(tag_value)));
   }
+}
+
+TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagsIncludeFixedTags) {
+  fixed_tags_ = {{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  context_.fixed_tags_ = fixed_tags_;
+  c0_.name_ = "cluster.foo.rq_total";
+  c0_.setTags({{"envoy.cluster_name", "foo"}});
+  snapshot_.counters_.push_back({/*delta=*/1, c0_});
+
+  size_t tag_count = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 0, &tag_count));
+  EXPECT_EQ(2u, tag_count);
+
+  // The counter's own envoy.cluster_name tag wins over the fixed tag with the same name.
+  struct Expected {
+    const char* name;
+    const char* value;
+  } expected[] = {{"zone", "a"}, {"envoy.cluster_name", "foo"}};
+  for (size_t i = 0; i < 2; i++) {
+    char tag_name[256];
+    char tag_value[256];
+    size_t tag_name_size = 0;
+    size_t tag_value_size = 0;
+    ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
+        snapshotHandle(), 0, i, tag_name, sizeof(tag_name), &tag_name_size, tag_value,
+        sizeof(tag_value), &tag_value_size));
+    EXPECT_EQ(expected[i].name, written(tag_name, tag_name_size, sizeof(tag_name)));
+    EXPECT_EQ(expected[i].value, written(tag_value, tag_value_size, sizeof(tag_value)));
+  }
+}
+
+TEST_F(DynamicModuleStatsSinkAbiTest, FixedTagMatchCachedPerTagName) {
+  fixed_tags_ = {{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  context_.fixed_tags_ = fixed_tags_;
+  c0_.name_ = "cluster.foo.rq_total";
+  c0_.setTags({{"envoy.cluster_name", "foo"}, {"envoy.response_code", "200"}});
+  c1_.name_ = "cluster.bar.rq_total";
+  c1_.setTags({{"envoy.cluster_name", "bar"}});
+  c2_.name_ = "rq_total";
+  snapshot_.counters_.push_back({/*delta=*/1, c0_});
+  snapshot_.counters_.push_back({/*delta=*/1, c1_});
+  snapshot_.counters_.push_back({/*delta=*/1, c2_});
+
+  size_t tag_count = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 0, &tag_count));
+  EXPECT_EQ(3u, tag_count);
+  EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 1, &tag_count));
+  EXPECT_EQ(2u, tag_count);
+  EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 2, &tag_count));
+  EXPECT_EQ(2u, tag_count);
+
+  // Each distinct own tag name is resolved once for the snapshot.
+  ASSERT_EQ(2u, context_.tag_name_to_fixed_index_.size());
+  for (const auto& [name, index] : context_.tag_name_to_fixed_index_) {
+    if (c0_.constSymbolTable().toString(name) == "envoy.cluster_name") {
+      EXPECT_EQ(0u, index);
+    } else {
+      EXPECT_EQ(DynamicModuleStatsSinkFlushContext::kNoFixedTagMatch, index);
+    }
+  }
+
+  // The second counter's own envoy.cluster_name tag still overrides the fixed one.
+  char tag_name[256];
+  char tag_value[256];
+  size_t tag_name_size = 0;
+  size_t tag_value_size = 0;
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
+      snapshotHandle(), 1, 0, tag_name, sizeof(tag_name), &tag_name_size, tag_value,
+      sizeof(tag_value), &tag_value_size));
+  EXPECT_EQ("zone", written(tag_name, tag_name_size, sizeof(tag_name)));
+  EXPECT_EQ("a", written(tag_value, tag_value_size, sizeof(tag_value)));
 }
 
 // A counter with no tags reports zero and no tag is readable.
@@ -871,9 +946,11 @@ TEST_F(DynamicModuleStatsSinkConfigAbiTest, SchedulerNewCommitDelete) {
         envoy_dynamic_module_callback_stat_sink_config_set_gauge(config_envoy_ptr, 1, event_id);
       };
 
+  // newDynamicModuleStatsSinkConfig does this for a config the module creates.
+  config_->scheduler_target_->initialize(context_.dispatcher_, config_);
   auto* scheduler = envoy_dynamic_module_callback_stat_sink_config_scheduler_new(configHandle());
   ASSERT_NE(nullptr, scheduler);
-  EXPECT_CALL(context_.dispatcher_, post(_)).WillOnce(Invoke([](Event::PostCb cb) { cb(); }));
+  EXPECT_CALL(context_.dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
   envoy_dynamic_module_callback_stat_sink_config_scheduler_commit(scheduler, 77);
   envoy_dynamic_module_callback_stat_sink_config_scheduler_delete(scheduler);
 

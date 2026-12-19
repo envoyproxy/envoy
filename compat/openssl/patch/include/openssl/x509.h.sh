@@ -5,6 +5,7 @@ set -euo pipefail
 uncomment.sh "$1" --comment -h \
   --uncomment-regex 'DEFINE_STACK_OF(X509)' \
   --uncomment-func-decl X509_up_ref \
+  --uncomment-func-decl X509_dup_ref \
   --uncomment-func-decl X509_free \
   --uncomment-func-decl d2i_X509 \
   --uncomment-func-decl i2d_X509 \
@@ -28,6 +29,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl X509_alias_get0 \
   --uncomment-regex 'DEFINE_STACK_OF(X509_CRL)' \
   --uncomment-func-decl X509_CRL_up_ref \
+  --uncomment-func-decl X509_CRL_dup_ref \
   --uncomment-func-decl X509_CRL_free \
   --uncomment-regex 'DEFINE_STACK_OF(X509_NAME_ENTRY)' \
   --uncomment-regex 'DEFINE_STACK_OF(X509_NAME)' \
@@ -42,6 +44,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl X509_NAME_ENTRY_set \
   --uncomment-func-decl X509_EXTENSION_get_data \
   --uncomment-func-decl X509_digest \
+  --uncomment-func-decl X509_CRL_digest \
   --uncomment-func-decl X509_NAME_digest \
   --uncomment-func-decl X509_STORE_CTX_set_flags \
   --uncomment-func-decl X509_STORE_CTX_get_ex_data \
@@ -91,12 +94,14 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl X509_VERIFY_PARAM_set_flags \
   --uncomment-func-decl X509_VERIFY_PARAM_clear_flags \
   --uncomment-func-decl X509_VERIFY_PARAM_set_depth \
+  --uncomment-func-decl X509_VERIFY_PARAM_set_time \
   --uncomment-func-decl X509_VERIFY_PARAM_set_time_posix \
   --uncomment-func-decl X509_NAME_ENTRY_get_object \
   --uncomment-func-decl X509_NAME_oneline \
   --uncomment-func-decl X509_CRL_get_issuer \
   --uncomment-func-decl X509_VERIFY_PARAM_get_flags \
   --uncomment-func-decl X509_STORE_CTX_get0_chain \
+  --uncomment-func-decl X509_chain_up_ref \
   --uncomment-func-decl X509_CRL_dup \
   --uncomment-func-decl X509_get_ext_count \
   --uncomment-func-decl X509_EXTENSION_get_object \

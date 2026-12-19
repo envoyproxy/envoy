@@ -1,11 +1,17 @@
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <set>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "envoy/common/logger.h"
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
@@ -13,15 +19,20 @@
 
 #include "source/common/network/address_impl.h"
 #include "source/common/router/string_accessor_impl.h"
+#include "source/common/stats/allocator.h"
+#include "source/common/stats/thread_local_store.h"
+#include "source/common/thread_local/thread_local_impl.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 #include "source/extensions/filters/http/dynamic_modules/filter_config.h"
 
+#include "test/common/memory/memory_test_utility.h"
 #include "test/common/stats/stat_test_utility.h"
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/router/mocks.h"
+#include "test/mocks/server/overload_manager.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/mocks/stream_info/mocks.h"
@@ -30,10 +41,18 @@
 #include "test/mocks/upstream/host_set.h"
 #include "test/mocks/upstream/priority_set.h"
 #include "test/mocks/upstream/thread_local_cluster.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/struct_matchers.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 
 using testing::_;
@@ -325,7 +344,7 @@ TEST_P(DynamicModuleHttpFilterHeaderTest, AddHeaderValue) {
   EXPECT_EQ(values2[0]->value().getStringView(), "value");
   EXPECT_EQ(values2[1]->value().getStringView(), value2);
 
-  // Existing multi key must be replaced by a single value.
+  // Existing multi key keeps its values and gains the new one.
   const std::string key3 = "multi";
   const std::string value3 = "new_value";
   EXPECT_TRUE(envoy_dynamic_module_callback_http_add_header(
@@ -412,6 +431,11 @@ TEST_P(DynamicModuleHttpFilterHeaderTest, SetHeaderValue) {
       filter_.get(), header_type, {remove_key.data(), remove_key.size()}, {nullptr, 0}));
   auto removed_values = header_map->get(Envoy::Http::LowerCaseString(remove_key));
   EXPECT_EQ(removed_values.size(), 0);
+
+  // An empty value removes the key too.
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_set_header(
+      filter_.get(), header_type, {key3.data(), key3.size()}, {value3.data(), 0}));
+  EXPECT_EQ(header_map->get(Envoy::Http::LowerCaseString(key3)).size(), 0);
 }
 
 TEST_P(DynamicModuleHttpFilterHeaderTest, GetHeadersCount) {
@@ -517,11 +541,11 @@ TEST_F(DynamicModuleHttpFilterTest, SendResponse) {
   }
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Envoy::Http::Code::OK, Eq(""), _, Eq(0), Eq("dynamic_module")));
-  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).WillOnce(Invoke([](auto& headers, auto) {
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).WillOnce([](auto& headers, auto) {
     EXPECT_EQ(headers.get(Http::LowerCaseString("single"))[0]->value().getStringView(), "value");
     EXPECT_EQ(headers.get(Http::LowerCaseString("multi"))[0]->value().getStringView(), "value1");
     EXPECT_EQ(headers.get(Http::LowerCaseString("multi"))[1]->value().getStringView(), "value2");
-  }));
+  });
 
   envoy_dynamic_module_callback_http_send_response(filter_.get(), 200, header_array.get(),
                                                    header_count, {nullptr, 0}, {nullptr, 0});
@@ -546,11 +570,11 @@ TEST_F(DynamicModuleHttpFilterTest, SendResponseWithBody) {
   const std::string body_str = "body";
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Envoy::Http::Code::OK, Eq("body"), _, Eq(0), Eq("dynamic_module")));
-  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).WillOnce(Invoke([](auto& headers, auto) {
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).WillOnce([](auto& headers, auto) {
     EXPECT_EQ(headers.get(Http::LowerCaseString("single"))[0]->value().getStringView(), "value");
     EXPECT_EQ(headers.get(Http::LowerCaseString("multi"))[0]->value().getStringView(), "value1");
     EXPECT_EQ(headers.get(Http::LowerCaseString("multi"))[1]->value().getStringView(), "value2");
-  }));
+  });
   envoy_dynamic_module_callback_http_send_response(
       filter_.get(), 200, header_array.get(), 3, {body_str.data(), body_str.size()}, {nullptr, 0});
 }
@@ -563,6 +587,15 @@ TEST_F(DynamicModuleHttpFilterTest, SendResponseWithCustomResponseCodeDetails) {
   envoy_dynamic_module_callback_http_send_response(filter_.get(), 200, nullptr, 0,
                                                    {body_str.data(), body_str.size()},
                                                    {test_details.data(), test_details.size()});
+}
+
+// A non-200 reply leaves the gRPC status unset, so a gRPC client gets the mapped status
+// (403 -> PERMISSION_DENIED) rather than OK.
+TEST_F(DynamicModuleHttpFilterTest, SendResponseNon200LeavesGrpcStatusUnset) {
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Envoy::Http::Code::Forbidden, Eq(""), _,
+                                                 Eq(std::nullopt), Eq("dynamic_module")));
+  envoy_dynamic_module_callback_http_send_response(filter_.get(), 403, nullptr, 0, {nullptr, 0},
+                                                   {nullptr, 0});
 }
 
 // The streaming-response ABI forwards to the encoder and sets sent_local_reply_. Each test pins the
@@ -1358,6 +1391,93 @@ TEST(ABIImpl, metadata_bool) {
       &result_bool));
 }
 
+// The batch and bool setters replace the whole value under each key they write, whatever kind of
+// value the key held, and leave every other key in the namespace as it was.
+TEST(ABIImpl, metadata_setters_replace_values_of_every_kind) {
+  Stats::SymbolTableImpl symbol_table;
+  DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  envoy::config::core::v3::Metadata metadata;
+  EXPECT_CALL(stream_info, dynamicMetadata()).WillRepeatedly(testing::ReturnRef(metadata));
+  EXPECT_CALL(testing::Const(stream_info), dynamicMetadata())
+      .WillRepeatedly(testing::ReturnRef(metadata));
+  filter.setDecoderFilterCallbacks(callbacks);
+
+  Protobuf::Struct seed;
+  TestUtility::loadFromYaml(R"EOF(
+struct: {inner: old}
+list: [old]
+number: 7
+string: old
+bool: true
+none: null
+untouched: {keep: me}
+)EOF",
+                            seed);
+  ASSERT_EQ(seed.fields().at("bool").kind_case(), Protobuf::Value::kBoolValue);
+  ASSERT_EQ(seed.fields().at("none").kind_case(), Protobuf::Value::kNullValue);
+  std::string serialized;
+  ASSERT_TRUE(seed.SerializeToString(&serialized));
+  const std::string batch_ns = "batch_ns";
+  const std::string bool_ns = "bool_ns";
+  for (const std::string& ns : {batch_ns, bool_ns}) {
+    envoy_dynamic_module_callback_http_set_dynamic_metadata_struct(
+        &filter, {ns.data(), ns.size()}, {serialized.data(), serialized.size()});
+  }
+
+  // The second entry for "struct" wins over the first.
+  std::vector<envoy_dynamic_module_type_module_key_value_pair> entries = {
+      {"struct", 6, "first", 5}, {"list", 4, "l1", 2}, {"number", 6, "n1", 2},
+      {"string", 6, "s1", 2},    {"bool", 4, "b1", 2}, {"none", 4, "z1", 2},
+      {"struct", 6, "last", 4},  {"new", 3, "v1", 2},
+  };
+  envoy_dynamic_module_callback_http_set_dynamic_metadata_string_batch(
+      &filter, {batch_ns.data(), batch_ns.size()}, entries.data(), entries.size());
+  Protobuf::Struct expected_batch;
+  TestUtility::loadFromYaml(R"EOF(
+struct: last
+list: l1
+number: n1
+string: s1
+bool: b1
+none: z1
+new: v1
+untouched: {keep: me}
+)EOF",
+                            expected_batch);
+  EXPECT_THAT(metadata.filter_metadata().at(batch_ns), ProtoEq(expected_batch));
+
+  envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
+      &filter, {bool_ns.data(), bool_ns.size()}, {"struct", 6}, true);
+  envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
+      &filter, {bool_ns.data(), bool_ns.size()}, {"list", 4}, false);
+  envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
+      &filter, {bool_ns.data(), bool_ns.size()}, {"number", 6}, true);
+  envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
+      &filter, {bool_ns.data(), bool_ns.size()}, {"string", 6}, false);
+  envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
+      &filter, {bool_ns.data(), bool_ns.size()}, {"bool", 4}, false);
+  envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
+      &filter, {bool_ns.data(), bool_ns.size()}, {"none", 4}, true);
+  envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
+      &filter, {bool_ns.data(), bool_ns.size()}, {"new", 3}, true);
+  Protobuf::Struct expected_bool;
+  TestUtility::loadFromYaml(R"EOF(
+struct: true
+list: false
+number: true
+string: false
+bool: false
+none: true
+new: true
+untouched: {keep: me}
+)EOF",
+                            expected_bool);
+  EXPECT_THAT(metadata.filter_metadata().at(bool_ns), ProtoEq(expected_bool));
+}
+
 TEST(ABIImpl, metadata_keys) {
   Stats::SymbolTableImpl symbol_table;
   DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
@@ -1597,6 +1717,205 @@ TEST(ABIImpl, metadata_string_batch) {
       &filter, envoy_dynamic_module_type_metadata_source_Dynamic, {ns.data(), ns.size()},
       {"num", 3}, &result_buffer));
   EXPECT_EQ(absl::string_view(result_buffer.ptr, result_buffer.length), "str");
+}
+
+TEST(ABIImpl, NestedMetadata) {
+  Stats::SymbolTableImpl symbol_table;
+  DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
+  const absl::string_view namespace_name = "envoy.filters.http.jwt_authn";
+  const envoy_dynamic_module_type_module_buffer ns = {namespace_name.data(), namespace_name.size()};
+  const auto source = envoy_dynamic_module_type_metadata_source_Dynamic;
+  using PathComponent = envoy_dynamic_module_type_module_metadata_path_component;
+  constexpr auto Key = envoy_dynamic_module_type_metadata_path_component_kind_Key;
+  constexpr auto Index = envoy_dynamic_module_type_metadata_path_component_kind_Index;
+  auto make_path = [](std::initializer_list<absl::string_view> keys) {
+    std::vector<PathComponent> path;
+    for (auto key : keys) {
+      path.push_back({Key, {key.data(), key.size()}, 0});
+    }
+    return path;
+  };
+  double number = -1;
+  bool boolean = true;
+  size_t size = 99;
+  envoy_dynamic_module_type_envoy_buffer str = {"sentinel", 8};
+
+  // Every failure must leave the output arguments untouched.
+  auto expect_failure = [&](const std::vector<PathComponent>& path) {
+    EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+        &filter, source, ns, path.data(), path.size(), &str));
+    EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+        &filter, source, ns, path.data(), path.size(), &number));
+    EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+        &filter, source, ns, path.data(), path.size(), &boolean));
+    EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+        &filter, source, ns, path.data(), path.size(), &size));
+    EXPECT_EQ(number, -1);
+    EXPECT_TRUE(boolean);
+    EXPECT_EQ(size, 99);
+    EXPECT_EQ(absl::string_view(str.ptr, str.length), "sentinel");
+  };
+  expect_failure({});
+  expect_failure(make_path({"claims", "sub"})); // No callbacks.
+
+  testing::StrictMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  testing::StrictMock<StreamInfo::MockStreamInfo> stream_info;
+  envoy::config::core::v3::Metadata metadata;
+  EXPECT_CALL(callbacks, dispatcher()).WillRepeatedly(testing::ReturnRef(callbacks.dispatcher_));
+  EXPECT_CALL(callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  EXPECT_CALL(stream_info, dynamicMetadata()).WillRepeatedly(testing::ReturnRef(metadata));
+  filter.setDecoderFilterCallbacks(callbacks);
+  expect_failure(make_path({"claims", "sub"})); // Missing namespace.
+
+  TestUtility::loadFromJson(R"EOF({
+    "claims": {
+      "sub": "user-123", "exp": 123, "active": false, "verified": true,
+      "profile": {"role.name": "admin", "": "empty-key", "0": "numeric-key"},
+      "values": ["admin", 42, false, {"items": [["nested"]]}, null, []],
+      "empty": [], "null": null
+    },
+    "claims.sub": "literal", "top": "top-level", "": "empty-key"
+  })EOF",
+                            (*metadata.mutable_filter_metadata())["envoy.filters.http.jwt_authn"]);
+
+  for (const auto& keys :
+       {make_path({"claims"}), make_path({"claims", "null"}), make_path({"missing"}),
+        make_path({"missing", "sub"}), make_path({"claims", "missing"}),
+        make_path({"claims", "sub", "child"}), make_path({"claims", "values", "0"}),
+        make_path({"claims", "null", "child"})}) {
+    expect_failure(keys);
+  }
+  expect_failure({});
+
+  auto path = make_path({"claims", "sub"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, source, ns, path.data(), path.size(), &str));
+  EXPECT_EQ(absl::string_view(str.ptr, str.length), "user-123");
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+      &filter, source, ns, path.data(), path.size(), &number));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+      &filter, source, ns, path.data(), path.size(), &boolean));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+      &filter, source, ns, path.data(), path.size(), &size));
+
+  path = make_path({"claims", "exp"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+      &filter, source, ns, path.data(), path.size(), &number));
+  EXPECT_EQ(number, 123);
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, source, ns, path.data(), path.size(), &str));
+  path = make_path({"claims", "active"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+      &filter, source, ns, path.data(), path.size(), &boolean));
+  EXPECT_FALSE(boolean);
+  path = make_path({"claims", "verified"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+      &filter, source, ns, path.data(), path.size(), &boolean));
+  EXPECT_TRUE(boolean);
+
+  const absl::string_view role_key = absl::string_view("role.name.suffix").substr(0, 9);
+  const absl::string_view empty_key;
+  for (const auto& entry : std::vector<std::pair<std::vector<PathComponent>, absl::string_view>>{
+           {make_path({"claims", "profile", role_key}), "admin"},
+           {make_path({"claims", "profile", ""}), "empty-key"},
+           {make_path({"claims", "profile", empty_key}), "empty-key"},
+           {make_path({"claims", "profile", "0"}), "numeric-key"},
+           {make_path({"claims.sub"}), "literal"},
+           {make_path({"top"}), "top-level"},
+           {make_path({empty_key}), "empty-key"}}) {
+    EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+        &filter, source, ns, entry.first.data(), entry.first.size(), &str));
+    EXPECT_EQ(absl::string_view(str.ptr, str.length), entry.second);
+  }
+
+  path = make_path({"claims", "values"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+      &filter, source, ns, path.data(), path.size(), &size));
+  EXPECT_EQ(size, 6);
+  path.push_back({Index, {"unused", 6}, 0});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, source, ns, path.data(), path.size(), &str));
+  EXPECT_EQ(absl::string_view(str.ptr, str.length), "admin");
+  path.back().index = 1;
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+      &filter, source, ns, path.data(), path.size(), &number));
+  EXPECT_EQ(number, 42);
+  path.back().index = 2;
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+      &filter, source, ns, path.data(), path.size(), &boolean));
+  EXPECT_FALSE(boolean);
+
+  for (size_t index : {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5}, size_t{6},
+                       std::numeric_limits<size_t>::max()}) {
+    path.back().index = index;
+    if (index != 0) {
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+          &filter, source, ns, path.data(), path.size(), &str));
+    }
+    if (index != 1) {
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+          &filter, source, ns, path.data(), path.size(), &number));
+    }
+    if (index != 2) {
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+          &filter, source, ns, path.data(), path.size(), &boolean));
+    }
+  }
+
+  // Traverse a struct in a list, then a list in that struct, then another list.
+  path.back().index = 3;
+  path.push_back({Key, {"items", 5}, 99});
+  path.push_back({Index, {}, 0});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+      &filter, source, ns, path.data(), path.size(), &size));
+  EXPECT_EQ(size, 1);
+  path.push_back({Index, {}, 0});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, source, ns, path.data(), path.size(), &str));
+  EXPECT_EQ(absl::string_view(str.ptr, str.length), "nested");
+
+  // Invalid traversal leaves every output unchanged.
+  number = -1;
+  boolean = true;
+  size = 99;
+  str = {"sentinel", 8};
+  expect_failure({{Index, {}, 0}}); // Namespace is a struct.
+  path = make_path({"claims", "sub"});
+  const auto unknown_kind = static_cast<envoy_dynamic_module_type_metadata_path_component_kind>(2);
+  path.insert(path.begin() + 1, {unknown_kind, {}, 0});
+  expect_failure(path);
+  for (const auto& keys :
+       {make_path({"claims"}), make_path({"claims", "sub"}), make_path({"claims", "empty"})}) {
+    path = keys;
+    path.push_back({Index, {}, 0});
+    expect_failure(path);
+  }
+  path = make_path({"claims", "values"});
+  path.push_back({Index, {}, std::numeric_limits<size_t>::max()});
+  expect_failure(path);
+  path.back().index = 4; // A null value cannot be traversed.
+  path.push_back({Index, {}, 0});
+  expect_failure(path);
+
+  path = make_path({"claims", "empty"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+      &filter, source, ns, path.data(), path.size(), &size));
+  EXPECT_EQ(size, 0);
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_string(&filter, source, ns,
+                                                                             nullptr, 0, &str));
+
+  // Nested traversal applies to route metadata as well as dynamic metadata.
+  auto route = std::make_shared<testing::StrictMock<Router::MockRoute>>();
+  TestUtility::loadFromJson(R"EOF({"claims":{"sub":"route-subject"}})EOF",
+                            (*route->metadata_.mutable_filter_metadata())[namespace_name]);
+  EXPECT_CALL(stream_info, route())
+      .WillRepeatedly(testing::Return(OptRef<const Router::Route>(*route)));
+  EXPECT_CALL(*route, metadata()).WillRepeatedly(testing::ReturnRef(route->metadata_));
+  path = make_path({"claims", "sub"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, envoy_dynamic_module_type_metadata_source_Route, ns, path.data(), path.size(),
+      &str));
+  EXPECT_EQ(absl::string_view(str.ptr, str.length), "route-subject");
 }
 
 TEST(ABIImpl, metadata_list) {
@@ -1945,7 +2264,7 @@ TEST(ABIImpl, filter_state_value_conflicting_life_span) {
       .WillRepeatedly(testing::ReturnRef(stream_info.filter_state_));
   filter.setDecoderFilterCallbacks(callbacks);
 
-  const std::string key_str = "envoy.test.bytes";
+  const std::string key_str = "envoy.test.http_typed_object";
   const std::string val1 = "val1";
   const std::string val2 = "val2";
   EXPECT_TRUE(envoy_dynamic_module_callback_http_set_filter_state_value(
@@ -1953,18 +2272,20 @@ TEST(ABIImpl, filter_state_value_conflicting_life_span) {
       envoy_dynamic_module_type_filter_state_life_span_Request,
       envoy_dynamic_module_type_filter_state_stream_sharing_None));
 
+  // The key is held at Request, so storing it at any other life span fails and keeps the value.
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_set_filter_state_value(
+      &filter, {key_str.data(), key_str.size()}, {val2.data(), val2.size()},
+      envoy_dynamic_module_type_filter_state_life_span_Connection,
+      envoy_dynamic_module_type_filter_state_stream_sharing_None));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_set_filter_state_bytes(
+      &filter, {key_str.data(), key_str.size()}, {val2.data(), val2.size()}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_set_filter_state_typed(
+      &filter, {key_str.data(), key_str.size()}, {val2.data(), val2.size()}));
+
   envoy_dynamic_module_type_envoy_buffer result_buffer = {nullptr, 0};
-  EXPECT_ENVOY_BUG(
-      {
-        EXPECT_TRUE(envoy_dynamic_module_callback_http_set_filter_state_value(
-            &filter, {key_str.data(), key_str.size()}, {val2.data(), val2.size()},
-            envoy_dynamic_module_type_filter_state_life_span_Connection,
-            envoy_dynamic_module_type_filter_state_stream_sharing_None));
-        EXPECT_TRUE(envoy_dynamic_module_callback_http_get_filter_state_bytes(
-            &filter, {key_str.data(), key_str.size()}, &result_buffer));
-        EXPECT_EQ(std::string(result_buffer.ptr, result_buffer.length), val1);
-      },
-      "conflicting life_span");
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_filter_state_bytes(
+      &filter, {key_str.data(), key_str.size()}, &result_buffer));
+  EXPECT_EQ(std::string(result_buffer.ptr, result_buffer.length), val1);
 }
 
 TEST(ABIImpl, filter_state_value_unknown_enums) {
@@ -2005,6 +2326,75 @@ TEST(ABIImpl, filter_state_value_unknown_enums) {
       "unknown filter state stream_sharing");
 }
 
+TEST(ABIImpl, filter_state_fields) {
+  class FieldObject : public StreamInfo::FilterState::Object {
+  public:
+    bool hasFieldSupport() const override { return true; }
+    FieldType getField(absl::string_view field) const override {
+      if (field == "name") {
+        return absl::string_view(name_);
+      }
+      if (field == "empty") {
+        return absl::string_view{};
+      }
+      if (field == "count") {
+        return int64_t{0};
+      }
+      if (field == "delta") {
+        return int64_t{-4294967297};
+      }
+      return absl::monostate{};
+    }
+    const std::string name_ = "example";
+  };
+
+  Stats::SymbolTableImpl symbol_table;
+  DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
+  const envoy_dynamic_module_type_module_buffer key{"object", 6};
+  envoy_dynamic_module_type_envoy_buffer text{"stale", 5};
+  int64_t number = 42;
+  auto read_string = [&](absl::string_view field) {
+    return envoy_dynamic_module_callback_http_get_filter_state_field_string(
+        &filter, key, {field.data(), field.size()}, &text);
+  };
+  auto read_int = [&](absl::string_view field) {
+    return envoy_dynamic_module_callback_http_get_filter_state_field_int(
+        &filter, key, {field.data(), field.size()}, &number);
+  };
+
+  EXPECT_FALSE(read_string("name"));
+  EXPECT_EQ(nullptr, text.ptr);
+  EXPECT_FALSE(read_int("count"));
+  EXPECT_EQ(42, number);
+
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  filter.setDecoderFilterCallbacks(callbacks);
+  EXPECT_FALSE(read_string("name"));
+  EXPECT_FALSE(read_int("count"));
+
+  auto object = std::make_shared<FieldObject>();
+  stream_info.filterState()->setData("object", object, StreamInfo::FilterState::FilterChain);
+  ASSERT_TRUE(read_string("name"));
+  EXPECT_EQ(object->name_.data(), text.ptr);
+  EXPECT_EQ(object->name_.size(), text.length);
+  EXPECT_FALSE(read_string("count"));
+  EXPECT_EQ(nullptr, text.ptr);
+  EXPECT_EQ(0, text.length);
+  EXPECT_TRUE(read_string("empty"));
+  EXPECT_EQ(0, text.length);
+  EXPECT_TRUE(read_int("delta"));
+  EXPECT_EQ(-4294967297, number);
+  EXPECT_FALSE(read_int("name"));
+  EXPECT_EQ(-4294967297, number);
+  EXPECT_TRUE(read_int("count"));
+  EXPECT_EQ(0, number);
+  EXPECT_FALSE(read_int("missing"));
+  EXPECT_FALSE(read_string("missing"));
+  EXPECT_EQ(0, filter.filterStateScratchSizeForTest());
+}
+
 TEST(ABIImpl, filter_state_typed) {
   Stats::SymbolTableImpl symbol_table;
   DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
@@ -2030,6 +2420,10 @@ TEST(ABIImpl, filter_state_typed) {
   // Set typed filter state.
   EXPECT_TRUE(envoy_dynamic_module_callback_http_set_filter_state_typed(
       &filter, {key_str.data(), key_str.size()}, {value_str.data(), value_str.size()}));
+
+  // A serializable object does not necessarily support field access.
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_filter_state_field_string(
+      &filter, {key_str.data(), key_str.size()}, {"name", 4}, &result_buffer));
 
   // Get typed filter state.
   EXPECT_TRUE(envoy_dynamic_module_callback_http_get_filter_state_typed(
@@ -2326,20 +2720,14 @@ TEST(ABIImpl, filter_state_object_conflicting_life_span) {
       &filter, {key_str.data(), key_str.size()}, first, filterStateObjectDestructor,
       envoy_dynamic_module_type_filter_state_life_span_Request));
 
-  // Re-storing the same key at a different life_span does not store (an ENVOY_BUG in FilterState).
-  // The new object is freed, the call reports failure, and the original entry is untouched. All
-  // assertions live inside EXPECT_ENVOY_BUG because in debug the ENVOY_BUG aborts inside setData,
-  // so the graceful-return path only exists in release/coverage where the macro runs in-process.
-  EXPECT_ENVOY_BUG(
-      {
-        EXPECT_FALSE(envoy_dynamic_module_callback_http_set_filter_state_object(
-            &filter, {key_str.data(), key_str.size()}, new int(2), filterStateObjectDestructor,
-            envoy_dynamic_module_type_filter_state_life_span_Connection));
-        EXPECT_EQ(1, filter_state_object_destructor_calls);
-        EXPECT_EQ(first, envoy_dynamic_module_callback_http_get_filter_state_object(
-                             &filter, {key_str.data(), key_str.size()}));
-      },
-      "conflicting life_span");
+  // Re-storing the same key at a different life_span does not store. The new object is freed, the
+  // call reports failure, and the original entry is untouched.
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_set_filter_state_object(
+      &filter, {key_str.data(), key_str.size()}, new int(2), filterStateObjectDestructor,
+      envoy_dynamic_module_type_filter_state_life_span_Connection));
+  EXPECT_EQ(1, filter_state_object_destructor_calls);
+  EXPECT_EQ(first, envoy_dynamic_module_callback_http_get_filter_state_object(
+                       &filter, {key_str.data(), key_str.size()}));
 }
 
 TEST(ABIImpl, filter_state_object_no_filter_state) {
@@ -2519,10 +2907,10 @@ TEST(ABIImpl, BufferedRequestBody) {
   Buffer::OwnedImpl buffer;
   EXPECT_CALL(callbacks, decodingBuffer()).WillRepeatedly(testing::Return(&buffer));
   EXPECT_CALL(callbacks, modifyDecodingBuffer(_))
-      .WillRepeatedly(Invoke(
-          [&](std::function<void(Buffer::Instance&)> callback) -> void { callback(buffer); }));
+      .WillRepeatedly(
+          [&](std::function<void(Buffer::Instance&)> callback) -> void { callback(buffer); });
   EXPECT_CALL(callbacks, addDecodedData(_, true))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data, bool) -> void { buffer.add(data); }));
+      .WillRepeatedly([&](Buffer::Instance& data, bool) -> void { buffer.add(data); });
 
   // Empty buffer should return size 0 and drain should return work without problems.
   EXPECT_EQ(envoy_dynamic_module_callback_http_get_body_chunks_size(
@@ -2742,10 +3130,10 @@ TEST(ABIImpl, BufferedResponseBody) {
   Buffer::OwnedImpl buffer;
   EXPECT_CALL(callbacks, encodingBuffer()).WillRepeatedly(testing::Return(&buffer));
   EXPECT_CALL(callbacks, modifyEncodingBuffer(_))
-      .WillRepeatedly(Invoke(
-          [&](std::function<void(Buffer::Instance&)> callback) -> void { callback(buffer); }));
+      .WillRepeatedly(
+          [&](std::function<void(Buffer::Instance&)> callback) -> void { callback(buffer); });
   EXPECT_CALL(callbacks, addEncodedData(_, true))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data, bool) -> void { buffer.add(data); }));
+      .WillRepeatedly([&](Buffer::Instance& data, bool) -> void { buffer.add(data); });
 
   // Empty buffer should return size 0 and drain should return work without problems.
   EXPECT_EQ(envoy_dynamic_module_callback_http_get_body_chunks_size(
@@ -2819,6 +3207,110 @@ TEST(ABIImpl, BufferedResponseBody) {
   EXPECT_EQ(envoy_dynamic_module_callback_http_get_body_size(
                 &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody),
             4);
+}
+
+// Adding an empty buffer creates the buffered body, and the filter manager then turns a header-only
+// request or response into one with an empty body. So an empty append to a buffered body that does
+// not exist yet must not add data, while a non-empty append still does.
+TEST(ABIImpl, BufferedBodyEmptyAppendAddsNoBody) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto filter_config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  DynamicModuleHttpFilter filter{filter_config, stats_scope.symbolTable(), 0};
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(decoder_callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  EXPECT_CALL(encoder_callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  filter.setDecoderFilterCallbacks(decoder_callbacks);
+  filter.setEncoderFilterCallbacks(encoder_callbacks);
+  EXPECT_CALL(decoder_callbacks, decodingBuffer()).WillRepeatedly(testing::ReturnNull());
+  EXPECT_CALL(encoder_callbacks, encodingBuffer()).WillRepeatedly(testing::ReturnNull());
+
+  const std::string empty;
+  EXPECT_CALL(decoder_callbacks, addDecodedData(_, _)).Times(0);
+  EXPECT_CALL(encoder_callbacks, addEncodedData(_, _)).Times(0);
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody,
+      {empty.data(), empty.size()}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody,
+      {empty.data(), empty.size()}));
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks);
+  testing::Mock::VerifyAndClearExpectations(&encoder_callbacks);
+
+  // An empty append to a body that is buffered already leaves it as it is.
+  Buffer::OwnedImpl decoding_buffer("req");
+  Buffer::OwnedImpl encoding_buffer("resp");
+  EXPECT_CALL(decoder_callbacks, decodingBuffer())
+      .WillRepeatedly(testing::Return(&decoding_buffer));
+  EXPECT_CALL(encoder_callbacks, encodingBuffer())
+      .WillRepeatedly(testing::Return(&encoding_buffer));
+  EXPECT_CALL(decoder_callbacks, modifyDecodingBuffer(_)).Times(0);
+  EXPECT_CALL(encoder_callbacks, modifyEncodingBuffer(_)).Times(0);
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {nullptr, 0}));
+  EXPECT_EQ(decoding_buffer.toString(), "req");
+  EXPECT_EQ(encoding_buffer.toString(), "resp");
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks);
+  testing::Mock::VerifyAndClearExpectations(&encoder_callbacks);
+
+  const std::string data = "foo";
+  EXPECT_CALL(decoder_callbacks, decodingBuffer()).WillRepeatedly(testing::ReturnNull());
+  EXPECT_CALL(encoder_callbacks, encodingBuffer()).WillRepeatedly(testing::ReturnNull());
+  EXPECT_CALL(decoder_callbacks, addDecodedData(_, true))
+      .WillOnce([&](Buffer::Instance& added, bool) { EXPECT_EQ(added.toString(), data); });
+  EXPECT_CALL(encoder_callbacks, addEncodedData(_, true))
+      .WillOnce([&](Buffer::Instance& added, bool) { EXPECT_EQ(added.toString(), data); });
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody,
+      {data.data(), data.size()}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody,
+      {data.data(), data.size()}));
+
+  // Once the stream completed it takes no body changes, so an empty append still fails.
+  filter.onStreamComplete();
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {nullptr, 0}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {nullptr, 0}));
+}
+
+// With the runtime guard off, an empty append to a buffered body that does not exist yet still adds
+// an empty buffer, as before the guard.
+TEST(ABIImpl, BufferedBodyEmptyAppendWithTheGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.dynamic_modules_skip_empty_buffered_append", "false"}});
+  Stats::SymbolTableImpl symbol_table;
+  DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(decoder_callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  EXPECT_CALL(encoder_callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  filter.setDecoderFilterCallbacks(decoder_callbacks);
+  filter.setEncoderFilterCallbacks(encoder_callbacks);
+  EXPECT_CALL(decoder_callbacks, decodingBuffer()).WillRepeatedly(testing::ReturnNull());
+  EXPECT_CALL(encoder_callbacks, encodingBuffer()).WillRepeatedly(testing::ReturnNull());
+
+  EXPECT_CALL(decoder_callbacks, addDecodedData(_, true))
+      .WillOnce([](Buffer::Instance& added, bool) { EXPECT_EQ(0, added.length()); });
+  EXPECT_CALL(encoder_callbacks, addEncodedData(_, true))
+      .WillOnce([](Buffer::Instance& added, bool) { EXPECT_EQ(0, added.length()); });
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {nullptr, 0}));
 }
 
 // destroy() clears the stream callbacks before it hands the in-module filter to the dispatcher, so
@@ -3763,6 +4255,35 @@ TEST_F(ABIImplGenericSecretTest, ReadUnknownId) {
   EXPECT_EQ(getSecret(id + 1), std::nullopt);
 }
 
+TEST(ABIImpl, GetLoadShedPoint) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  testing::StrictMock<Server::MockOverloadManager> overload_manager;
+  auto filter_config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context,
+      std::nullopt, overload_manager);
+
+  testing::StrictMock<Server::MockLoadShedPoint> load_shed_point;
+  EXPECT_CALL(overload_manager, getLoadShedPoint(absl::string_view("some_point")))
+      .WillOnce(testing::Return(&load_shed_point));
+  const std::string name = "some_point";
+  EXPECT_EQ(&load_shed_point, envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
+                                  filter_config.get(), {name.data(), name.size()}));
+}
+
+TEST(ABIImpl, GetLoadShedPointWithoutProvider) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto filter_config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+
+  const std::string name = "some_point";
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
+                         filter_config.get(), {name.data(), name.size()}));
+}
+
 TEST(ABIImpl, Stats) {
   Stats::TestUtil::TestStore stats_store;
   Stats::TestUtil::TestScope stats_scope{"", stats_store};
@@ -4235,6 +4756,777 @@ TEST(ABIImpl, ConfigStats) {
       envoy_dynamic_module_type_metrics_result_InvalidLabels);
 }
 
+namespace {
+
+using DefineMetricFn = decltype(&envoy_dynamic_module_callback_http_filter_config_define_counter);
+using RecordFilterMetricFn = decltype(&envoy_dynamic_module_callback_http_filter_increment_counter);
+using RecordConfigMetricFn =
+    decltype(&envoy_dynamic_module_callback_http_filter_config_increment_counter);
+
+// Builds module buffers that point into `values`, which must outlive them.
+std::vector<envoy_dynamic_module_type_module_buffer>
+moduleBuffers(const std::vector<std::string>& values) {
+  std::vector<envoy_dynamic_module_type_module_buffer> buffers;
+  buffers.reserve(values.size());
+  for (const std::string& value : values) {
+    buffers.push_back(moduleBuffer(value));
+  }
+  return buffers;
+}
+
+size_t defineMetric(DefineMetricFn define, DynamicModuleHttpFilterConfig& config,
+                    const std::string& name, const std::vector<std::string>& label_names) {
+  auto names = moduleBuffers(label_names);
+  size_t id = 0;
+  EXPECT_EQ(define(&config, {name.data(), name.size()}, names.data(), names.size(), &id),
+            envoy_dynamic_module_type_metrics_result_Success);
+  return id;
+}
+
+envoy_dynamic_module_type_metrics_result
+recordOnFilter(RecordFilterMetricFn record, DynamicModuleHttpFilter& filter, size_t id,
+               const std::vector<std::string>& label_values, uint64_t value) {
+  auto values = moduleBuffers(label_values);
+  return record(&filter, id, values.data(), values.size(), value);
+}
+
+envoy_dynamic_module_type_metrics_result
+recordOnConfig(RecordConfigMetricFn record, DynamicModuleHttpFilterConfig& config, size_t id,
+               const std::vector<std::string>& label_values, uint64_t value) {
+  auto values = moduleBuffers(label_values);
+  return record(&config, id, values.data(), values.size(), value);
+}
+
+uint64_t counterValue(const Stats::TestUtil::TestStore& store, const std::string& name) {
+  Stats::CounterOptConstRef counter = store.findCounterByString(name);
+  EXPECT_TRUE(counter.has_value()) << name;
+  return counter.has_value() ? counter->value() : 0;
+}
+
+// The key the cache stores for metric `id` and `label_values`.
+std::string cacheKey(size_t id, const std::vector<std::string>& label_values) {
+  auto values = moduleBuffers(label_values);
+  char buffer[ThreadLocalMetricVecCache::MaxKeyLength];
+  return std::string(ThreadLocalMetricVecCache::makeKey(id, values.data(), values.size(), buffer));
+}
+
+// Reads a histogram's recorded values, and fails the test rather than the binary when there are
+// none.
+std::vector<uint64_t> histogramValuesIfRecorded(Stats::TestUtil::TestStore& store,
+                                                const std::string& name) {
+  const bool recorded = store.histogramRecordedValues(name);
+  EXPECT_TRUE(recorded) << name;
+  return recorded ? store.histogramValues(name, false) : std::vector<uint64_t>{};
+}
+
+uint64_t gaugeValue(const Stats::TestUtil::TestStore& store, const std::string& name) {
+  Stats::GaugeOptConstRef gauge = store.findGaugeByString(name);
+  EXPECT_TRUE(gauge.has_value()) << name;
+  return gauge.has_value() ? gauge->value() : 0;
+}
+
+// A thread local instance that registers the test thread as the main thread, as a server does.
+class TestThreadLocal {
+public:
+  TestThreadLocal()
+      : api_(Api::createApiForTest()), dispatcher_(api_->allocateDispatcher("test_thread")) {
+    tls_.registerThread(*dispatcher_, true);
+  }
+  ~TestThreadLocal() {
+    tls_.shutdownGlobalThreading();
+    tls_.shutdownThread();
+  }
+  ThreadLocal::InstanceImpl& tls() { return tls_; }
+
+private:
+  Api::ApiPtr api_;
+  Event::DispatcherPtr dispatcher_;
+  ThreadLocal::InstanceImpl tls_;
+};
+
+} // namespace
+
+// The filter path, which caches each child per thread, records the same values as the config
+// path, which resolves every child through the stats store, for every metric type with and without
+// labels. The tuples include two that a key without length prefixes would confuse, two with an
+// empty value, one given once as an empty string and once as a null buffer, and one tuple recorded
+// on two metrics with the same label names.
+TEST(ABIImpl, CachedLabeledMetricsMatchStoreResolvedMetrics) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto cached = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", "cached", nullptr, stats_scope, context);
+  auto reference = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", "reference", nullptr, stats_scope, context);
+
+  const DefineMetricFn counter = envoy_dynamic_module_callback_http_filter_config_define_counter;
+  const DefineMetricFn gauge = envoy_dynamic_module_callback_http_filter_config_define_gauge;
+  const DefineMetricFn histogram =
+      envoy_dynamic_module_callback_http_filter_config_define_histogram;
+  struct Metric {
+    DefineMetricFn define;
+    std::string name;
+    std::vector<std::string> label_names;
+  };
+  const std::vector<Metric> metrics = {
+      {counter, "c0", {}},
+      {counter, "c1", {"k1"}},
+      {counter, "c1b", {"k1"}},
+      {counter, "c2", {"k1", "k2"}},
+      {counter, "c3", {"k1", "k2", "k3"}},
+      {gauge, "g0", {}},
+      {gauge, "g2", {"k1", "k2"}},
+      {histogram, "h0", {}},
+      {histogram, "h2", {"k1", "k2"}},
+  };
+  std::vector<size_t> ids;
+  for (const Metric& metric : metrics) {
+    ids.push_back(defineMetric(metric.define, *cached, metric.name, metric.label_names));
+    EXPECT_EQ(defineMetric(metric.define, *reference, metric.name, metric.label_names), ids.back());
+  }
+
+  const RecordFilterMetricFn add = envoy_dynamic_module_callback_http_filter_increment_counter;
+  const RecordConfigMetricFn config_add =
+      envoy_dynamic_module_callback_http_filter_config_increment_counter;
+  const RecordFilterMetricFn inc = envoy_dynamic_module_callback_http_filter_increment_gauge;
+  const RecordConfigMetricFn config_inc =
+      envoy_dynamic_module_callback_http_filter_config_increment_gauge;
+  const RecordFilterMetricFn dec = envoy_dynamic_module_callback_http_filter_decrement_gauge;
+  const RecordConfigMetricFn config_dec =
+      envoy_dynamic_module_callback_http_filter_config_decrement_gauge;
+  const RecordFilterMetricFn set = envoy_dynamic_module_callback_http_filter_set_gauge;
+  const RecordConfigMetricFn config_set =
+      envoy_dynamic_module_callback_http_filter_config_set_gauge;
+  const RecordFilterMetricFn record =
+      envoy_dynamic_module_callback_http_filter_record_histogram_value;
+  const RecordConfigMetricFn config_record =
+      envoy_dynamic_module_callback_http_filter_config_record_histogram_value;
+  struct Record {
+    RecordFilterMetricFn on_filter;
+    RecordConfigMetricFn on_config;
+    size_t metric;
+    std::vector<std::string> label_values;
+    uint64_t value;
+  };
+  const std::vector<Record> records = {
+      {add, config_add, 0, {}, 3},
+      {add, config_add, 1, {"x"}, 1},
+      {add, config_add, 2, {"x"}, 5},
+      {add, config_add, 1, {"x"}, 2},
+      {add, config_add, 3, {"a", "bc"}, 1},
+      {add, config_add, 3, {"ab", "c"}, 10},
+      {add, config_add, 3, {"a", "bc"}, 100},
+      {add, config_add, 3, {"x", ""}, 4},
+      {add, config_add, 4, {"p", "q", "r"}, 7},
+      {add, config_add, 4, {"p", "q", "s"}, 8},
+      {add, config_add, 4, {"p", "q", "r"}, 9},
+      {inc, config_inc, 5, {}, 4},
+      {inc, config_inc, 6, {"a", "bc"}, 10},
+      {dec, config_dec, 6, {"a", "bc"}, 3},
+      {inc, config_inc, 6, {"ab", "c"}, 5},
+      {set, config_set, 6, {"ab", "c"}, 42},
+      {dec, config_dec, 6, {"ab", "c"}, 2},
+      {inc, config_inc, 6, {"a", "bc"}, 1},
+      {record, config_record, 7, {}, 11},
+      {record, config_record, 8, {"a", "bc"}, 10},
+      {record, config_record, 8, {"ab", "c"}, 20},
+      {record, config_record, 8, {"a", "bc"}, 30},
+  };
+  // Two streams take turns, so a child that one stream cached serves the other.
+  DynamicModuleHttpFilter first{cached, stats_scope.symbolTable(), 0};
+  DynamicModuleHttpFilter second{cached, stats_scope.symbolTable(), 0};
+  for (size_t i = 0; i < records.size(); i++) {
+    const Record& r = records[i];
+    EXPECT_EQ(recordOnFilter(r.on_filter, i % 2 == 0 ? first : second, ids[r.metric],
+                             r.label_values, r.value),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(recordOnConfig(r.on_config, *reference, ids[r.metric], r.label_values, r.value),
+              envoy_dynamic_module_type_metrics_result_Success);
+  }
+  ASSERT_NE(cached->metricVecCache(), nullptr);
+  // One entry per distinct labeled tuple so far. Unlabeled metrics never reach the cache.
+  EXPECT_EQ(cached->metricVecCache()->sizeForTest(), 11);
+  // A module may pass a null buffer for an empty value. Recorded first, the tuple takes a new
+  // entry, and the same tuple given as an empty string then hits that entry.
+  envoy_dynamic_module_type_module_buffer null_first[] = {{nullptr, 0}, {"x", 1}};
+  EXPECT_EQ(envoy_dynamic_module_callback_http_filter_increment_counter(&second, ids[3], null_first,
+                                                                        2, 2),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(envoy_dynamic_module_callback_http_filter_config_increment_counter(
+                reference.get(), ids[3], null_first, 2, 2),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(cached->metricVecCache()->sizeForTest(), 12);
+  EXPECT_EQ(recordOnFilter(add, first, ids[3], {"", "x"}, 1),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(recordOnConfig(config_add, *reference, ids[3], {"", "x"}, 1),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(cached->metricVecCache()->sizeForTest(), 12);
+  // Every counter and gauge of one config has a twin with the same value in the other.
+  absl::flat_hash_map<std::string, uint64_t> cached_values;
+  absl::flat_hash_map<std::string, uint64_t> reference_values;
+  std::vector<uint64_t> c2_values;
+  for (const Stats::CounterSharedPtr& counter : stats_store.counters()) {
+    const std::string name = counter->name();
+    if (absl::StartsWith(name, "cached.")) {
+      cached_values[name.substr(strlen("cached."))] = counter->value();
+      if (absl::StartsWith(name, "cached.c2.")) {
+        c2_values.push_back(counter->value());
+      }
+    } else if (absl::StartsWith(name, "reference.")) {
+      reference_values[name.substr(strlen("reference."))] = counter->value();
+    }
+  }
+  for (const Stats::GaugeSharedPtr& gauge : stats_store.gauges()) {
+    const std::string name = gauge->name();
+    if (absl::StartsWith(name, "cached.")) {
+      cached_values[name.substr(strlen("cached."))] = gauge->value();
+    } else if (absl::StartsWith(name, "reference.")) {
+      reference_values[name.substr(strlen("reference."))] = gauge->value();
+    }
+  }
+  EXPECT_EQ(cached_values.size(), 12);
+  EXPECT_EQ(cached_values, reference_values);
+  // The four tuples of `c2`, with the null-buffer record counted in the empty-first one.
+  std::sort(c2_values.begin(), c2_values.end());
+  EXPECT_EQ(c2_values, (std::vector<uint64_t>{3, 4, 10, 101}));
+  for (const char* name : {"c0", "c1.k1.x", "c1b.k1.x", "c2.k1.a.k2.bc", "c2.k1.ab.k2.c",
+                           "c3.k1.p.k2.q.k3.r", "c3.k1.p.k2.q.k3.s"}) {
+    EXPECT_EQ(counterValue(stats_store, absl::StrCat("cached.", name)),
+              counterValue(stats_store, absl::StrCat("reference.", name)))
+        << name;
+  }
+  EXPECT_EQ(counterValue(stats_store, "cached.c1.k1.x"), 3);
+  EXPECT_EQ(counterValue(stats_store, "cached.c1b.k1.x"), 5);
+  EXPECT_EQ(counterValue(stats_store, "cached.c2.k1.a.k2.bc"), 101);
+  EXPECT_EQ(counterValue(stats_store, "cached.c2.k1.ab.k2.c"), 10);
+  for (const char* name : {"g0", "g2.k1.a.k2.bc", "g2.k1.ab.k2.c"}) {
+    EXPECT_EQ(gaugeValue(stats_store, absl::StrCat("cached.", name)),
+              gaugeValue(stats_store, absl::StrCat("reference.", name)))
+        << name;
+  }
+  EXPECT_EQ(gaugeValue(stats_store, "cached.g2.k1.a.k2.bc"), 8);
+  EXPECT_EQ(gaugeValue(stats_store, "cached.g2.k1.ab.k2.c"), 40);
+  for (const char* name : {"h0", "h2.k1.a.k2.bc", "h2.k1.ab.k2.c"}) {
+    EXPECT_EQ(histogramValuesIfRecorded(stats_store, absl::StrCat("cached.", name)),
+              histogramValuesIfRecorded(stats_store, absl::StrCat("reference.", name)))
+        << name;
+  }
+  EXPECT_EQ(histogramValuesIfRecorded(stats_store, "cached.h2.k1.a.k2.bc"),
+            (std::vector<uint64_t>{10, 30}));
+}
+
+// After the first record of a tuple, later records of it on any stream of the thread reuse the
+// cached child and retain no heap bytes, where the uncached path interns every label value into the
+// stream's pool on every call. `EXPECT_MEMORY_EQ` reads the allocator's heap counter, so a build
+// without allocator stats, such as a sanitizer build, compares nothing.
+TEST(ABIImpl, RepeatedLabelTupleReusesOneCachedChild) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  const size_t counter_id =
+      defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter, *config,
+                   "result", {"result", "reason"});
+  const size_t gauge_id =
+      defineMetric(envoy_dynamic_module_callback_http_filter_config_define_gauge, *config,
+                   "inflight", {"result", "reason"});
+  const std::vector<std::string> tuple = {"allow", "residual"};
+  auto values = moduleBuffers(tuple);
+
+  DynamicModuleHttpFilter first{config, stats_scope.symbolTable(), 0};
+  DynamicModuleHttpFilter second{config, stats_scope.symbolTable(), 0};
+  EXPECT_EQ(recordOnFilter(envoy_dynamic_module_callback_http_filter_increment_counter, first,
+                           counter_id, tuple, 1),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(recordOnFilter(envoy_dynamic_module_callback_http_filter_increment_counter, second,
+                           counter_id, tuple, 1),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(recordOnFilter(envoy_dynamic_module_callback_http_filter_set_gauge, second, gauge_id,
+                           tuple, 1),
+            envoy_dynamic_module_type_metrics_result_Success);
+  ASSERT_NE(config->metricVecCache(), nullptr);
+  EXPECT_EQ(config->metricVecCache()->sizeForTest(), 2);
+
+  // The loop calls the ABI with buffers built above, so only the records themselves can hold heap
+  // bytes after it.
+  size_t failures = 0;
+  Memory::TestUtil::MemoryTest memory_test;
+  for (uint64_t i = 0; i < 100; i++) {
+    DynamicModuleHttpFilter& filter = i % 2 == 0 ? first : second;
+    if (envoy_dynamic_module_callback_http_filter_increment_counter(
+            &filter, counter_id, values.data(), values.size(), 1) !=
+        envoy_dynamic_module_type_metrics_result_Success) {
+      failures++;
+    }
+    if (envoy_dynamic_module_callback_http_filter_set_gauge(&filter, gauge_id, values.data(),
+                                                            values.size(), i) !=
+        envoy_dynamic_module_type_metrics_result_Success) {
+      failures++;
+    }
+  }
+  EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
+  EXPECT_EQ(failures, 0);
+  EXPECT_EQ(config->metricVecCache()->sizeForTest(), 2);
+  EXPECT_EQ(counterValue(stats_store, "dynamicmodulescustom.result.result.allow.reason.residual"),
+            102);
+  EXPECT_EQ(gaugeValue(stats_store, "dynamicmodulescustom.inflight.result.allow.reason.residual"),
+            99);
+}
+
+// The cache object a labeled config creates on every registered thread up front, with the
+// `std::make_shared` block the slot initializer allocates it in, stays within 128 bytes, since its
+// maps hold no table until the first insert. A cache full of the longest keys stays within the
+// bound the cap sets. The figures need tcmalloc and are skipped without it.
+TEST(ABIImpl, LabeledMetricCacheMemory) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::Counter& counter = stats_store.counterFromString("planted");
+  std::string value(ThreadLocalMetricVecCache::MaxLabelValueLength, 'v');
+  char buffer[ThreadLocalMetricVecCache::MaxKeyLength];
+
+  Memory::TestUtil::MemoryTest object_memory;
+  auto cache = std::make_shared<ThreadLocalMetricVecCache>();
+  const size_t object_bytes = object_memory.consumedBytes();
+  EXPECT_MEMORY_LE(object_bytes, 128);
+
+  Memory::TestUtil::MemoryTest full_memory;
+  for (size_t i = 0; i < ThreadLocalMetricVecCache::MaxEntries; i++) {
+    const std::string index = absl::StrCat(i);
+    value.replace(0, index.size(), index);
+    envoy_dynamic_module_type_module_buffer label{value.data(), value.size()};
+    cache->insert(ThreadLocalMetricVecCache::makeKey(1, &label, 1, buffer), counter);
+  }
+  const size_t full_bytes = full_memory.consumedBytes();
+  EXPECT_EQ(cache->sizeForTest(), ThreadLocalMetricVecCache::MaxEntries);
+  // A fill takes 409600 bytes. The total is of the whole process, so it also holds what is
+  // allocated elsewhere while the cache is filled, which was 7888 bytes at a time, up to two of
+  // them in a run. The limit is above all of that.
+  EXPECT_MEMORY_LE(full_bytes, 432 * 1024);
+}
+
+// A cached entry serves the record. A counter of another store, planted under a tuple's key, takes
+// the record, and the config's own store never creates the tuple's counter. This needs no heap
+// counter, unlike `RepeatedLabelTupleReusesOneCachedChild`.
+TEST(ABIImpl, LabeledMetricCacheServesTheCachedChild) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  const size_t id = defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter,
+                                 *config, "requests", {"result"});
+  DynamicModuleHttpFilter filter{config, stats_scope.symbolTable(), 0};
+  Stats::TestUtil::TestStore other_store;
+  Stats::Counter& planted = other_store.counterFromString("planted");
+  ASSERT_NE(config->metricVecCache(), nullptr);
+  config->metricVecCache()->insert(cacheKey(id, {"sentinel"}), planted);
+
+  EXPECT_EQ(recordOnFilter(envoy_dynamic_module_callback_http_filter_increment_counter, filter, id,
+                           {"sentinel"}, 3),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(planted.value(), 3);
+  EXPECT_FALSE(
+      stats_store.findCounterByString("dynamicmodulescustom.requests.result.sentinel").has_value());
+}
+
+// The key refuses an ID past four bytes and a label length past the room left, even SIZE_MAX,
+// keeps apart two tuples whose values join to the same bytes, and names a null buffer and an empty
+// string as the same empty value.
+TEST(ABIImpl, LabeledMetricCacheKey) {
+  char buffer[ThreadLocalMetricVecCache::MaxKeyLength];
+  envoy_dynamic_module_type_module_buffer x{"x", 1};
+  const size_t widest_id = std::numeric_limits<uint32_t>::max();
+  EXPECT_TRUE(ThreadLocalMetricVecCache::makeKey(widest_id + 1, &x, 1, buffer).empty());
+  EXPECT_EQ(ThreadLocalMetricVecCache::makeKey(widest_id, &x, 1, buffer).size(), 6);
+  envoy_dynamic_module_type_module_buffer widest_length{"x", std::numeric_limits<size_t>::max()};
+  EXPECT_TRUE(ThreadLocalMetricVecCache::makeKey(1, &widest_length, 1, buffer).empty());
+  EXPECT_NE(cacheKey(1, {"x"}), cacheKey(2, {"x"}));
+  EXPECT_NE(cacheKey(1, {"a", "bc"}), cacheKey(1, {"ab", "c"}));
+
+  envoy_dynamic_module_type_module_buffer null_value{nullptr, 0};
+  envoy_dynamic_module_type_module_buffer empty_value{"", 0};
+  const std::string null_key(ThreadLocalMetricVecCache::makeKey(1, &null_value, 1, buffer));
+  const std::string empty_key(ThreadLocalMetricVecCache::makeKey(1, &empty_value, 1, buffer));
+  EXPECT_EQ(null_key.size(), 5);
+  EXPECT_EQ(null_key, empty_key);
+}
+
+// Once the cache is full, a tuple it does not hold is resolved through the stats store on every
+// call and still counts, while the cached tuples keep their entries.
+TEST(ABIImpl, LabeledMetricCacheStopsGrowingAtItsCap) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  const size_t id = defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter,
+                                 *config, "requests", {"peer"});
+  const size_t gauge_id = defineMetric(
+      envoy_dynamic_module_callback_http_filter_config_define_gauge, *config, "inflight", {"peer"});
+  const size_t histogram_id =
+      defineMetric(envoy_dynamic_module_callback_http_filter_config_define_histogram, *config,
+                   "latency", {"peer"});
+  DynamicModuleHttpFilter filter{config, stats_scope.symbolTable(), 0};
+  const RecordFilterMetricFn add = envoy_dynamic_module_callback_http_filter_increment_counter;
+
+  // Filling the cache logs once, naming the filter, and no record past the cap logs again, whether
+  // it misses, hits or misses on another metric type.
+  EXPECT_LOG_CONTAINS_N_TIMES("debug", "cache of filter some_name on this thread is full", 1, {
+    for (size_t i = 0; i < ThreadLocalMetricVecCache::MaxEntries; i++) {
+      EXPECT_EQ(recordOnFilter(add, filter, id, {absl::StrCat("p", i)}, 1),
+                envoy_dynamic_module_type_metrics_result_Success);
+    }
+    EXPECT_EQ(recordOnFilter(add, filter, id, {"overflow"}, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(recordOnFilter(add, filter, id, {"overflow"}, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(recordOnFilter(add, filter, id, {"p0"}, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    // The cap spans every metric type of the config.
+    EXPECT_EQ(recordOnFilter(envoy_dynamic_module_callback_http_filter_set_gauge, filter, gauge_id,
+                             {"p0"}, 7),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(recordOnFilter(envoy_dynamic_module_callback_http_filter_record_histogram_value,
+                             filter, histogram_id, {"p0"}, 9),
+              envoy_dynamic_module_type_metrics_result_Success);
+  });
+  ASSERT_NE(config->metricVecCache(), nullptr);
+  ThreadLocalMetricVecCache& cache = *config->metricVecCache();
+  EXPECT_EQ(cache.sizeForTest(), ThreadLocalMetricVecCache::MaxEntries);
+  EXPECT_EQ(cache.find<Stats::Counter>(cacheKey(id, {"overflow"})), nullptr);
+  EXPECT_NE(cache.find<Stats::Counter>(cacheKey(id, {"p0"})), nullptr);
+  EXPECT_EQ(cache.find<Stats::Gauge>(cacheKey(gauge_id, {"p0"})), nullptr);
+  EXPECT_EQ(cache.find<Stats::Histogram>(cacheKey(histogram_id, {"p0"})), nullptr);
+  EXPECT_EQ(counterValue(stats_store, "dynamicmodulescustom.requests.peer.overflow"), 2);
+  EXPECT_EQ(counterValue(stats_store, "dynamicmodulescustom.requests.peer.p0"), 2);
+  EXPECT_EQ(gaugeValue(stats_store, "dynamicmodulescustom.inflight.peer.p0"), 7);
+  EXPECT_EQ(histogramValuesIfRecorded(stats_store, "dynamicmodulescustom.latency.peer.p0"),
+            (std::vector<uint64_t>{9}));
+}
+
+// A tuple whose key would exceed `MaxKeyLength`, such as one that carries a long request header,
+// is resolved through the stats store on every call and still counts. A tuple at the limit is
+// cached. The bound applies to the whole key, so two labels that each fit can still be too long.
+TEST(ABIImpl, LabeledMetricCacheSkipsTuplesWithLongKeys) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  const size_t id = defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter,
+                                 *config, "requests", {"agent"});
+  const size_t pair_id =
+      defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter, *config,
+                   "pairs", {"first", "second"});
+  DynamicModuleHttpFilter filter{config, stats_scope.symbolTable(), 0};
+  const RecordFilterMetricFn add = envoy_dynamic_module_callback_http_filter_increment_counter;
+  const size_t longest_value = ThreadLocalMetricVecCache::MaxLabelValueLength;
+  // Two-label keys of 258 and 250 bytes, after the four-byte ID and the two length bytes.
+  const std::vector<std::string> too_long_pair = {std::string(126, 'c'), std::string(126, 'd')};
+  const std::vector<std::string> fitting_pair = {std::string(122, 'e'), std::string(122, 'f')};
+  const std::string at_limit(longest_value, 'a');
+  const std::string past_limit(longest_value + 1, 'b');
+
+  for (int i = 0; i < 2; i++) {
+    EXPECT_EQ(recordOnFilter(add, filter, id, {at_limit}, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(recordOnFilter(add, filter, id, {past_limit}, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(recordOnFilter(add, filter, pair_id, too_long_pair, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(recordOnFilter(add, filter, pair_id, fitting_pair, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+  }
+  ASSERT_NE(config->metricVecCache(), nullptr);
+  EXPECT_EQ(config->metricVecCache()->sizeForTest(), 2);
+  EXPECT_EQ(cacheKey(pair_id, too_long_pair), "");
+  EXPECT_EQ(cacheKey(pair_id, fitting_pair).size(), 250);
+  EXPECT_NE(config->metricVecCache()->find<Stats::Counter>(cacheKey(pair_id, fitting_pair)),
+            nullptr);
+  EXPECT_EQ(counterValue(stats_store, absl::StrCat("dynamicmodulescustom.pairs.first.",
+                                                   too_long_pair[0], ".second.", too_long_pair[1])),
+            2);
+  EXPECT_EQ(counterValue(stats_store, absl::StrCat("dynamicmodulescustom.pairs.first.",
+                                                   fitting_pair[0], ".second.", fitting_pair[1])),
+            2);
+  EXPECT_EQ(
+      counterValue(stats_store, absl::StrCat("dynamicmodulescustom.requests.agent.", at_limit)), 2);
+  EXPECT_EQ(
+      counterValue(stats_store, absl::StrCat("dynamicmodulescustom.requests.agent.", past_limit)),
+      2);
+}
+
+// Two filter configs that define the same metric get the same ID, and each config's records still
+// land in its own scope, since each config holds its own cache.
+TEST(ABIImpl, LabeledMetricCacheIsPerFilterConfig) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto first = std::make_shared<DynamicModuleHttpFilterConfig>("some_name", "some_config", "first",
+                                                               nullptr, stats_scope, context);
+  auto second = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", "second", nullptr, stats_scope, context);
+  const DefineMetricFn define = envoy_dynamic_module_callback_http_filter_config_define_counter;
+  const size_t id = defineMetric(define, *first, "requests", {"result"});
+  ASSERT_EQ(defineMetric(define, *second, "requests", {"result"}), id);
+
+  DynamicModuleHttpFilter first_filter{first, stats_scope.symbolTable(), 0};
+  DynamicModuleHttpFilter second_filter{second, stats_scope.symbolTable(), 0};
+  const RecordFilterMetricFn add = envoy_dynamic_module_callback_http_filter_increment_counter;
+  EXPECT_EQ(recordOnFilter(add, first_filter, id, {"allow"}, 1),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(recordOnFilter(add, second_filter, id, {"allow"}, 10),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(recordOnFilter(add, first_filter, id, {"allow"}, 1),
+            envoy_dynamic_module_type_metrics_result_Success);
+
+  EXPECT_EQ(counterValue(stats_store, "first.requests.result.allow"), 2);
+  EXPECT_EQ(counterValue(stats_store, "second.requests.result.allow"), 10);
+  ASSERT_NE(first->metricVecCache(), nullptr);
+  ASSERT_NE(second->metricVecCache(), nullptr);
+  EXPECT_EQ(first->metricVecCache()->sizeForTest(), 1);
+  EXPECT_EQ(second->metricVecCache()->sizeForTest(), 1);
+}
+
+// Each registered thread keeps its own module cache for a config. The two threads record
+// overlapping tuples, and each thread's cache holds only the tuples that thread recorded.
+TEST(ABIImpl, LabeledMetricCacheIsPerThread) {
+  TestThreadLocal thread_local_instance;
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr worker_dispatcher = api->allocateDispatcher("worker_0");
+  thread_local_instance.tls().registerThread(*worker_dispatcher, false);
+  std::thread worker(
+      [&worker_dispatcher]() { worker_dispatcher->run(Event::Dispatcher::RunType::RunUntilExit); });
+  // Stops and joins the worker even when an assertion below returns early.
+  absl::Cleanup stop_worker = [&worker_dispatcher, &worker]() {
+    worker_dispatcher->post([&worker_dispatcher]() { worker_dispatcher->exit(); });
+    worker.join();
+  };
+  // Runs `fn` on the worker and waits for it to return.
+  auto on_worker = [&worker_dispatcher](std::function<void()> fn) {
+    absl::Notification done;
+    worker_dispatcher->post([&fn, &done]() {
+      fn();
+      done.Notify();
+    });
+    done.WaitForNotification();
+  };
+
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  {
+    NiceMock<Server::Configuration::MockServerFactoryContext> context;
+    ON_CALL(context, threadLocal()).WillByDefault(testing::ReturnRef(thread_local_instance.tls()));
+    auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
+        "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+    const size_t id = defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter,
+                                   *config, "requests", {"result"});
+    const RecordFilterMetricFn add = envoy_dynamic_module_callback_http_filter_increment_counter;
+    DynamicModuleHttpFilter main_filter{config, stats_scope.symbolTable(), 0};
+    auto worker_filter =
+        std::make_unique<DynamicModuleHttpFilter>(config, stats_scope.symbolTable(), 1);
+    // The results whose tuple a thread's cache holds.
+    auto cached_results = [id](ThreadLocalMetricVecCache& cache) {
+      std::vector<std::string> results;
+      for (const char* result : {"allow", "deny", "error"}) {
+        if (cache.find<Stats::Counter>(cacheKey(id, {result})) != nullptr) {
+          results.push_back(result);
+        }
+      }
+      return results;
+    };
+
+    size_t failures = 0;
+    for (const char* result : {"allow", "allow", "deny"}) {
+      if (recordOnFilter(add, main_filter, id, {result}, 1) !=
+          envoy_dynamic_module_type_metrics_result_Success) {
+        failures++;
+      }
+    }
+    size_t worker_failures = 0;
+    size_t worker_size = 0;
+    bool worker_has_cache = false;
+    std::vector<std::string> worker_results;
+    on_worker([&]() {
+      for (const char* result : {"allow", "error", "error"}) {
+        if (recordOnFilter(add, *worker_filter, id, {result}, 10) !=
+            envoy_dynamic_module_type_metrics_result_Success) {
+          worker_failures++;
+        }
+      }
+      ThreadLocalMetricVecCache* cache = config->metricVecCache();
+      worker_has_cache = cache != nullptr;
+      if (worker_has_cache) {
+        worker_size = cache->sizeForTest();
+        worker_results = cached_results(*cache);
+      }
+      worker_filter.reset();
+    });
+
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(worker_failures, 0);
+    EXPECT_TRUE(worker_has_cache);
+    EXPECT_EQ(worker_size, 2);
+    EXPECT_EQ(worker_results, (std::vector<std::string>{"allow", "error"}));
+    ASSERT_NE(config->metricVecCache(), nullptr);
+    EXPECT_EQ(config->metricVecCache()->sizeForTest(), 2);
+    EXPECT_EQ(cached_results(*config->metricVecCache()),
+              (std::vector<std::string>{"allow", "deny"}));
+    EXPECT_EQ(counterValue(stats_store, "dynamicmodulescustom.requests.result.allow"), 12);
+    EXPECT_EQ(counterValue(stats_store, "dynamicmodulescustom.requests.result.deny"), 1);
+    EXPECT_EQ(counterValue(stats_store, "dynamicmodulescustom.requests.result.error"), 20);
+  }
+}
+
+// A thread's slot entry that holds no cache, as during the thread's thread local teardown, sends
+// the record through the stats store, and the cache serves records again once the entry holds it.
+TEST(ABIImpl, LabeledMetricCacheIgnoresAnEmptySlotEntry) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ThreadLocal::MockInstance& tls = context.thread_local_;
+  auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  const size_t id = defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter,
+                                 *config, "requests", {"result"});
+  const uint32_t slot = tls.current_slot_ - 1;
+  ASSERT_NE(config->metricVecCache(), nullptr);
+  const ThreadLocal::ThreadLocalObjectSharedPtr cache = tls.data_[slot];
+  DynamicModuleHttpFilter filter{config, stats_scope.symbolTable(), 0};
+  const RecordFilterMetricFn add = envoy_dynamic_module_callback_http_filter_increment_counter;
+
+  tls.data_[slot].reset();
+  EXPECT_EQ(config->metricVecCache(), nullptr);
+  EXPECT_EQ(recordOnFilter(add, filter, id, {"allow"}, 100),
+            envoy_dynamic_module_type_metrics_result_Success);
+
+  tls.data_[slot] = cache;
+  ASSERT_NE(config->metricVecCache(), nullptr);
+  EXPECT_EQ(config->metricVecCache()->sizeForTest(), 0);
+  EXPECT_EQ(recordOnFilter(add, filter, id, {"allow"}, 1),
+            envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(config->metricVecCache()->sizeForTest(), 1);
+  EXPECT_EQ(counterValue(stats_store, "dynamicmodulescustom.requests.result.allow"), 101);
+}
+
+// The module's scope is not evictable, so a store eviction pass never frees a child the cache
+// holds, and a record after it reaches the same counter.
+TEST(ABIImpl, LabeledMetricCacheSurvivesStoreEviction) {
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator alloc(symbol_table);
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_thread");
+  ThreadLocal::InstanceImpl tls;
+  Stats::ThreadLocalStoreImpl store(alloc);
+  tls.registerThread(*dispatcher, true);
+  store.initializeThreading(*dispatcher, tls);
+  // Shuts threading down even when an assertion below returns early.
+  absl::Cleanup shutdown = [&]() {
+    tls.shutdownGlobalThreading();
+    store.shutdownThreading();
+    tls.shutdownThread();
+    dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  };
+  {
+    NiceMock<Server::Configuration::MockServerFactoryContext> context;
+    ON_CALL(context, threadLocal()).WillByDefault(testing::ReturnRef(tls));
+    auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
+        "some_name", "some_config", DefaultMetricsNamespace, nullptr, *store.rootScope(), context);
+    const size_t id = defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter,
+                                   *config, "requests", {"result"});
+    DynamicModuleHttpFilter filter{config, symbol_table, 0};
+    const RecordFilterMetricFn add = envoy_dynamic_module_callback_http_filter_increment_counter;
+    EXPECT_EQ(recordOnFilter(add, filter, id, {"allow"}, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    ASSERT_NE(config->metricVecCache(), nullptr);
+    EXPECT_EQ(config->metricVecCache()->sizeForTest(), 1);
+
+    // An evictable scope marks an unused stat on the first pass and frees it on the second.
+    for (int i = 0; i < 2; i++) {
+      store.evictUnused();
+      dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+    }
+    EXPECT_EQ(recordOnFilter(add, filter, id, {"allow"}, 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    Stats::CounterSharedPtr counter =
+        TestUtility::findCounter(store, "dynamicmodulescustom.requests.result.allow");
+    ASSERT_NE(counter, nullptr);
+    EXPECT_EQ(counter->value(), 2);
+  }
+}
+
+// A thread without thread local storage, such as one a module starts, records a labeled metric
+// through the stats store and leaves the cache alone. The store here is an isolated test store,
+// which keeps no thread local state of its own.
+TEST(ABIImpl, LabeledMetricOnThreadWithoutThreadLocalStorageIsNotCached) {
+  TestThreadLocal thread_local_instance;
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context, threadLocal()).WillByDefault(testing::ReturnRef(thread_local_instance.tls()));
+  auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  const size_t id = defineMetric(envoy_dynamic_module_callback_http_filter_config_define_counter,
+                                 *config, "requests", {"result"});
+  DynamicModuleHttpFilter filter{config, stats_scope.symbolTable(), 0};
+
+  envoy_dynamic_module_type_metrics_result result = envoy_dynamic_module_type_metrics_result_Frozen;
+  std::thread module_thread([&]() {
+    result = recordOnFilter(envoy_dynamic_module_callback_http_filter_increment_counter, filter, id,
+                            {"allow"}, 1);
+  });
+  module_thread.join();
+
+  EXPECT_EQ(result, envoy_dynamic_module_type_metrics_result_Success);
+  EXPECT_EQ(counterValue(stats_store, "dynamicmodulescustom.requests.result.allow"), 1);
+  ASSERT_NE(config->metricVecCache(), nullptr);
+  EXPECT_EQ(config->metricVecCache()->sizeForTest(), 0);
+}
+
+// The cache takes one thread local slot per config, once the module defines a labeled metric of any
+// type, and only on the main thread, since allocating a slot anywhere else is unsafe.
+TEST(ABIImpl, LabeledMetricCacheSlotAllocation) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  const DefineMetricFn counter = envoy_dynamic_module_callback_http_filter_config_define_counter;
+  const DefineMetricFn gauge = envoy_dynamic_module_callback_http_filter_config_define_gauge;
+  const DefineMetricFn histogram =
+      envoy_dynamic_module_callback_http_filter_config_define_histogram;
+  auto make_config = [&](absl::string_view metrics_namespace) {
+    return std::make_shared<DynamicModuleHttpFilterConfig>(
+        "some_name", "some_config", metrics_namespace, nullptr, stats_scope, context);
+  };
+
+  EXPECT_CALL(context.thread_local_, allocateSlot()).Times(0);
+  auto unlabeled = make_config("unlabeled");
+  defineMetric(counter, *unlabeled, "c", {});
+  defineMetric(gauge, *unlabeled, "g", {});
+  defineMetric(histogram, *unlabeled, "h", {});
+  EXPECT_EQ(unlabeled->metricVecCache(), nullptr);
+
+  auto off_main = make_config("off_main");
+  std::thread module_thread([&]() { defineMetric(counter, *off_main, "c", {"k"}); });
+  module_thread.join();
+  EXPECT_EQ(off_main->metricVecCache(), nullptr);
+  testing::Mock::VerifyAndClearExpectations(&context.thread_local_);
+
+  EXPECT_CALL(context.thread_local_, allocateSlot()).Times(3);
+  auto every_type = make_config("every_type");
+  defineMetric(counter, *every_type, "c", {"k"});
+  defineMetric(gauge, *every_type, "g", {"k"});
+  defineMetric(histogram, *every_type, "h", {"k"});
+  auto gauge_only = make_config("gauge_only");
+  defineMetric(gauge, *gauge_only, "g", {"k"});
+  auto histogram_only = make_config("histogram_only");
+  defineMetric(histogram, *histogram_only, "h", {"k"});
+  for (const auto& config : {every_type, gauge_only, histogram_only}) {
+    ASSERT_NE(config->metricVecCache(), nullptr);
+    EXPECT_EQ(config->metricVecCache()->sizeForTest(), 0);
+  }
+}
+
 TEST_F(DynamicModuleHttpFilterTest, GetConcurrency) {
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
   NiceMock<Server::MockOptions> options;
@@ -4473,6 +5765,19 @@ TEST_F(DynamicModuleHttpFilterTest, SpanGetSpanId) {
   EXPECT_EQ(std::string(result.ptr, result.length), "span789");
 }
 
+TEST_F(DynamicModuleHttpFilterTest, SpanIsSampled) {
+  NiceMock<Tracing::MockSpan> mock_span;
+  EXPECT_CALL(decoder_callbacks_, activeSpan()).WillOnce(testing::ReturnRef(mock_span));
+
+  auto* span = envoy_dynamic_module_callback_http_get_active_span(filter_.get());
+  ASSERT_NE(span, nullptr);
+
+  EXPECT_CALL(mock_span, exportedSpan()).WillOnce(testing::Return(true));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_span_is_sampled(span));
+  EXPECT_CALL(mock_span, exportedSpan()).WillOnce(testing::Return(false));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_span_is_sampled(span));
+}
+
 TEST_F(DynamicModuleHttpFilterTest, SpanSpawnChild) {
   NiceMock<Tracing::MockSpan> mock_span;
   NiceMock<Tracing::MockSpan>* child_span = new NiceMock<Tracing::MockSpan>();
@@ -4521,6 +5826,7 @@ TEST_F(DynamicModuleHttpFilterTest, TracingCallbacksWithNullSpan) {
       nullptr, {key.data(), key.size()}, &result));
   EXPECT_FALSE(envoy_dynamic_module_callback_http_span_get_trace_id(nullptr, &result));
   EXPECT_FALSE(envoy_dynamic_module_callback_http_span_get_span_id(nullptr, &result));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_span_is_sampled(nullptr));
   EXPECT_EQ(envoy_dynamic_module_callback_http_span_spawn_child(nullptr, nullptr,
                                                                 {key.data(), key.size()}),
             nullptr);
@@ -4620,10 +5926,10 @@ TEST_F(DynamicModuleHttpFilterTest, SetUpstreamOverrideHostInvalidHost) {
 TEST_F(DynamicModuleHttpFilterTest, SetUpstreamOverrideHostSuccess) {
   std::string host = "10.0.0.1:8080";
   EXPECT_CALL(decoder_callbacks_, setUpstreamOverrideHost(_))
-      .WillOnce(testing::Invoke([&host](Upstream::LoadBalancerContext::OverrideHost override_host) {
+      .WillOnce([&host](Upstream::LoadBalancerContext::OverrideHost override_host) {
         EXPECT_EQ(override_host.host, host);
         EXPECT_TRUE(override_host.strict);
-      }));
+      });
 
   EXPECT_TRUE(envoy_dynamic_module_callback_http_set_upstream_override_host(
       filter_.get(), {host.data(), host.size()}, true));
@@ -4632,10 +5938,10 @@ TEST_F(DynamicModuleHttpFilterTest, SetUpstreamOverrideHostSuccess) {
 TEST_F(DynamicModuleHttpFilterTest, SetUpstreamOverrideHostNonStrict) {
   std::string host = "192.168.1.1:9000";
   EXPECT_CALL(decoder_callbacks_, setUpstreamOverrideHost(_))
-      .WillOnce(testing::Invoke([&host](Upstream::LoadBalancerContext::OverrideHost override_host) {
+      .WillOnce([&host](Upstream::LoadBalancerContext::OverrideHost override_host) {
         EXPECT_EQ(override_host.host, host);
         EXPECT_FALSE(override_host.strict);
-      }));
+      });
 
   EXPECT_TRUE(envoy_dynamic_module_callback_http_set_upstream_override_host(
       filter_.get(), {host.data(), host.size()}, false));
@@ -5061,8 +6367,8 @@ TEST_F(DynamicModuleHttpFilterLifecycleTest, WatermarkSyncReplayDoesNotFireBefor
   testing::Mock::VerifyAndClearExpectations(&decoder_callbacks);
 
   EXPECT_CALL(decoder_callbacks, addDownstreamWatermarkCallbacks(testing::Ref(*filter)))
-      .WillOnce(testing::Invoke(
-          [](Http::DownstreamWatermarkCallbacks& cb) { cb.onAboveWriteBufferHighWatermark(); }));
+      .WillOnce(
+          [](Http::DownstreamWatermarkCallbacks& cb) { cb.onAboveWriteBufferHighWatermark(); });
   filter->initializeInModuleFilter();
   testing::Mock::VerifyAndClearExpectations(&decoder_callbacks);
 
@@ -5201,6 +6507,16 @@ TEST_F(DynamicModuleHttpFilterTest, ClearRouteClusterCacheNoCallbacks) {
   envoy_dynamic_module_callback_http_clear_route_cluster_cache(filter_no_callbacks.get());
 }
 
+TEST_F(DynamicModuleHttpFilterTest, DrainConnectionUponCompletion) {
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setShouldDrainConnectionUponCompletion(true));
+  envoy_dynamic_module_callback_http_drain_connection_upon_completion(filter_.get());
+}
+
+TEST_F(DynamicModuleHttpFilterTest, DrainConnectionUponCompletionNoCallbacks) {
+  auto filter_no_callbacks = std::make_unique<DynamicModuleHttpFilter>(nullptr, symbol_table_, 3);
+  envoy_dynamic_module_callback_http_drain_connection_upon_completion(filter_no_callbacks.get());
+}
+
 // ----------------------------- Config-Level HTTP Callout ABI Tests -----------------------------
 
 TEST_F(DynamicModuleHttpFilterWithConfigTest, HttpFilterConfigHttpCallout_MissingRequiredHeaders) {
@@ -5243,7 +6559,7 @@ TEST_F(DynamicModuleHttpFilterWithConfigTest, HttpFilterConfigHttpCallout_Succes
   Http::AsyncClient::Callbacks* captured_callbacks = nullptr;
   NiceMock<Http::MockAsyncClientRequest> mock_request(&thread_local_cluster_.async_client_);
   EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cbs,
               const Http::AsyncClient::RequestOptions& options) -> Http::AsyncClient::Request* {
             EXPECT_EQ(message->headers().Method()->value().getStringView(), "GET");
@@ -5256,7 +6572,7 @@ TEST_F(DynamicModuleHttpFilterWithConfigTest, HttpFilterConfigHttpCallout_Succes
             EXPECT_EQ(message->headers().ContentLength()->value().getStringView(), "4");
             captured_callbacks = &cbs;
             return &mock_request;
-          }));
+          });
 
   char method_key[] = ":method";
   char method_val[] = "GET";
@@ -5325,11 +6641,11 @@ TEST_F(DynamicModuleHttpFilterWithConfigTest, HttpFilterConfigStartHttpStream_Su
   Http::AsyncClient::StreamCallbacks* captured_stream_callbacks = nullptr;
   NiceMock<Http::MockAsyncClientStream> mock_stream;
   EXPECT_CALL(thread_local_cluster_.async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& cbs,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& cbs,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_stream_callbacks = &cbs;
         return &mock_stream;
-      }));
+      });
   // No body, end_stream=true → sendHeaders(headers, true).
   EXPECT_CALL(mock_stream, sendHeaders(_, true));
 
@@ -5386,11 +6702,11 @@ TEST_F(DynamicModuleHttpFilterWithConfigTest, HttpFilterConfigStream_SendDataAnd
   Http::AsyncClient::StreamCallbacks* captured_stream_callbacks = nullptr;
   NiceMock<Http::MockAsyncClientStream> mock_stream;
   EXPECT_CALL(thread_local_cluster_.async_client_, start(_, _))
-      .WillOnce(Invoke([&](Http::AsyncClient::StreamCallbacks& cbs,
-                           const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& cbs,
+                    const Http::AsyncClient::StreamOptions&) -> Http::AsyncClient::Stream* {
         captured_stream_callbacks = &cbs;
         return &mock_stream;
-      }));
+      });
   // end_stream=false: sendHeaders with end_stream=false (module will send body separately).
   EXPECT_CALL(mock_stream, sendHeaders(_, false));
 
@@ -5529,9 +6845,9 @@ TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerCommitPostsToWor
   ASSERT_NE(nullptr, scheduler);
 
   Event::PostCb captured_cb;
-  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
-  }));
+  });
 
   envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 123);
   ASSERT_TRUE(captured_cb);
@@ -5583,15 +6899,58 @@ TEST_F(DynamicModuleHttpFilterSchedulerTest,
   envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
 }
 
+TEST_F(DynamicModuleHttpFilterSchedulerTest,
+       HttpFilterSchedulerCreatedBeforeDecoderCallbacksPostsOnceCallbacksAreSet) {
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  EXPECT_CALL(worker_thread_dispatcher_, post(_));
+  envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 123);
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerCreatedAfterOnDestroyIsNoOp) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->onDestroy();
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  ASSERT_NE(nullptr, scheduler);
+
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 123);
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerTargetIsCreatedOnFirstScheduler) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  EXPECT_EQ(nullptr, filter_->schedulerTargetForTest());
+
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  const auto target = filter_->schedulerTargetForTest();
+  ASSERT_NE(nullptr, target);
+  auto* other_scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  EXPECT_EQ(target, filter_->schedulerTargetForTest());
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(other_scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterWithoutSchedulerHasNoTarget) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->onDestroy();
+  EXPECT_EQ(nullptr, filter_->schedulerTargetForTest());
+}
+
 // Verifies that the config scheduler `commit` posts to the main thread dispatcher.
 TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterConfigSchedulerCommitPostsToMainDispatcher) {
   auto* scheduler = envoy_dynamic_module_callback_http_filter_config_scheduler_new(configPtr());
   ASSERT_NE(nullptr, scheduler);
 
   Event::PostCb captured_cb;
-  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
-  }));
+  });
 
   envoy_dynamic_module_callback_http_filter_config_scheduler_commit(scheduler, 456);
   ASSERT_TRUE(captured_cb);
@@ -5635,8 +6994,7 @@ TEST_F(DynamicModuleHttpFilterSchedulerTest,
   envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
 }
 
-// Verifies `commit()` from a foreign thread before destroy posts via the cached dispatcher and
-// that the lambda re-locks the weak_ptr correctly.
+// Verifies `commit()` from a foreign thread before destroy posts via the cached dispatcher.
 TEST_F(DynamicModuleHttpFilterSchedulerTest,
        HttpFilterSchedulerCommitFromForeignThreadBeforeDestroyPosts) {
   filter_->setDecoderFilterCallbacks(decoder_callbacks_);
@@ -5645,9 +7003,9 @@ TEST_F(DynamicModuleHttpFilterSchedulerTest,
   ASSERT_NE(nullptr, scheduler);
 
   Event::PostCb captured_cb;
-  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
-  }));
+  });
 
   std::thread foreign(
       [&]() { envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 42); });
@@ -5657,6 +7015,148 @@ TEST_F(DynamicModuleHttpFilterSchedulerTest,
   captured_cb();
 
   envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerDoesNotExtendFilterLifetime) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  std::weak_ptr<DynamicModuleHttpFilter> weak_filter = filter_;
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  std::thread module_thread(
+      [&]() { envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 7); });
+  module_thread.join();
+  ASSERT_TRUE(captured_cb);
+
+  // The filter is destroyed on this thread as soon as its last reference is dropped.
+  filter_.reset();
+  EXPECT_TRUE(weak_filter.expired());
+  captured_cb();
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterScheduledEventAfterOnDestroyIsDropped) {
+  // The hook is a C function pointer, so it reaches the flag through a static.
+  static bool hook_ran = false;
+  hook_ran = false;
+  filter_config_->on_http_filter_scheduled_ = [](envoy_dynamic_module_type_http_filter_envoy_ptr,
+                                                 envoy_dynamic_module_type_http_filter_module_ptr,
+                                                 uint64_t) { hook_ran = true; };
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 7);
+  ASSERT_TRUE(captured_cb);
+
+  filter_->onDestroy();
+  captured_cb();
+  EXPECT_FALSE(hook_ran);
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerCommitRacesOnDestroy) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+
+  absl::Mutex mutex;
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    absl::MutexLock lock(mutex);
+    posted.push_back(std::move(cb));
+  });
+  std::atomic<bool> started{false};
+  std::thread module_thread([&]() {
+    for (uint64_t i = 0; i < 1000; ++i) {
+      envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, i);
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+  }
+  filter_->onDestroy();
+  filter_.reset();
+  module_thread.join();
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+
+  // Every event posted before the teardown is dropped when it runs.
+  absl::MutexLock lock(mutex);
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterConfigSchedulerDoesNotExtendConfigLifetime) {
+  // The hook is a C function pointer, so it reaches the flag through a static.
+  static bool hook_ran = false;
+  hook_ran = false;
+  filter_config_->on_http_filter_config_scheduled_ =
+      [](envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+         envoy_dynamic_module_type_http_filter_config_module_ptr, uint64_t) { hook_ran = true; };
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_config_scheduler_new(configPtr());
+  filter_.reset();
+  std::weak_ptr<DynamicModuleHttpFilterConfig> weak_config = filter_config_;
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  std::thread module_thread(
+      [&]() { envoy_dynamic_module_callback_http_filter_config_scheduler_commit(scheduler, 7); });
+  module_thread.join();
+  ASSERT_TRUE(captured_cb);
+
+  // The config is destroyed on this thread as soon as its last reference is dropped.
+  filter_config_.reset();
+  EXPECT_TRUE(weak_config.expired());
+
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_http_filter_config_scheduler_commit(scheduler, 8);
+  captured_cb();
+  EXPECT_FALSE(hook_ran);
+
+  envoy_dynamic_module_callback_http_filter_config_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest,
+       HttpFilterConfigSchedulerCommitRacesConfigDestruction) {
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_config_scheduler_new(configPtr());
+  filter_.reset();
+  std::weak_ptr<DynamicModuleHttpFilterConfig> weak_config = filter_config_;
+
+  absl::Mutex mutex;
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    absl::MutexLock lock(mutex);
+    posted.push_back(std::move(cb));
+  });
+  std::atomic<bool> started{false};
+  std::thread module_thread([&]() {
+    for (uint64_t i = 0; i < 1000; ++i) {
+      envoy_dynamic_module_callback_http_filter_config_scheduler_commit(scheduler, i);
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+  }
+  filter_config_.reset();
+  EXPECT_TRUE(weak_config.expired());
+  module_thread.join();
+  envoy_dynamic_module_callback_http_filter_config_scheduler_delete(scheduler);
+
+  // Every event posted before the config was destroyed is dropped when it runs.
+  absl::MutexLock lock(mutex);
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
 }
 
 } // namespace HttpFilters

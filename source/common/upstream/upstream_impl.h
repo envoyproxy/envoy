@@ -120,12 +120,22 @@ public:
  */
 class LoadMetricStatsImpl : public LoadMetricStats {
 public:
+  LoadMetricStatsImpl() = default;
+  /**
+   * @param host_load_updates the host load updates of the host's cluster, which are marked after
+   *        every add() if envoy.restart_features.lrs_skip_idle_clusters is enabled, see
+   *        HostLoadUpdates.
+   */
+  explicit LoadMetricStatsImpl(HostLoadUpdates& host_load_updates)
+      : host_load_updates_(host_load_updates.enabled() ? &host_load_updates : nullptr) {}
+
   void add(const absl::string_view key, double value) override;
   StatMapPtr latch() override;
 
 private:
   absl::Mutex mu_;
   StatMapPtr map_ ABSL_GUARDED_BY(mu_);
+  HostLoadUpdates* const host_load_updates_{nullptr};
 };
 
 /**
@@ -183,7 +193,10 @@ public:
     return endpoint_metadata_;
   }
   std::size_t metadataHash() const override {
-    absl::ReaderMutexLock lock(metadata_mutex_);
+    absl::MutexLock lock(metadata_mutex_);
+    if (endpoint_metadata_hash_ == 0 && endpoint_metadata_ != nullptr) {
+      endpoint_metadata_hash_ = MessageUtil::hash(*endpoint_metadata_);
+    }
     return endpoint_metadata_hash_;
   }
   void metadata(MetadataConstSharedPtr new_metadata) override {
@@ -191,7 +204,7 @@ public:
     {
       absl::WriterMutexLock lock(metadata_mutex_);
       endpoint_metadata_ = new_metadata;
-      endpoint_metadata_hash_ = new_metadata ? MessageUtil::hash(*new_metadata) : 0;
+      endpoint_metadata_hash_ = 0;
       // Update data members dependent on metadata.
       socket_factory_ = new_socket_factory;
     }
@@ -300,7 +313,8 @@ private:
   std::atomic<bool> canary_;
   mutable absl::Mutex metadata_mutex_;
   MetadataConstSharedPtr endpoint_metadata_ ABSL_GUARDED_BY(metadata_mutex_);
-  std::size_t endpoint_metadata_hash_ ABSL_GUARDED_BY(metadata_mutex_){0};
+  // Zero until metadataHash() computes it.
+  mutable std::size_t endpoint_metadata_hash_ ABSL_GUARDED_BY(metadata_mutex_){0};
   const MetadataConstSharedPtr locality_metadata_;
   const std::shared_ptr<const envoy::config::core::v3::Locality> locality_;
   Stats::StatNameDynamicStorage locality_zone_stat_name_;
@@ -435,6 +449,13 @@ public:
     return status == 0 ? std::nullopt : std::make_optional(status);
   }
 
+  void setHealthCheckMetadata(absl::flat_hash_map<std::string, std::string>&& metadata) override {
+    hc_metadata_ = std::move(metadata);
+  }
+  const absl::flat_hash_map<std::string, std::string>& healthCheckMetadata() const override {
+    return hc_metadata_;
+  }
+
   Host::HealthStatus healthStatus() const override {
     // Evaluate active health status first.
 
@@ -542,6 +563,8 @@ private:
       envoy::config::core::v3::HealthStatus::UNKNOWN};
   // 0 indicates no status has been set.
   std::atomic<uint64_t> last_hc_http_status_{0};
+  // Main thread only.
+  absl::flat_hash_map<std::string, std::string> hc_metadata_;
 
   struct HostHandleImpl : HostHandle {
     HostHandleImpl(const std::shared_ptr<const HostImplBase>& parent) : parent_(parent) {
@@ -707,11 +730,18 @@ public:
   static PrioritySet::UpdateHostsParams
   partitionHosts(HostVectorConstSharedPtr hosts, HostsPerLocalityConstSharedPtr hosts_per_locality);
 
-  void updateHosts(PrioritySet::UpdateHostsParams&& update_hosts_params,
-                   LocalityWeightsConstSharedPtr locality_weights, const HostVector& hosts_added,
-                   const HostVector& hosts_removed,
-                   std::optional<bool> weighted_priority_health = std::nullopt,
-                   std::optional<uint32_t> overprovisioning_factor = std::nullopt);
+  virtual void updateHosts(PrioritySet::UpdateHostsParams&& update_hosts_params,
+                           LocalityWeightsConstSharedPtr locality_weights,
+                           const HostVector& hosts_added, const HostVector& hosts_removed,
+                           std::optional<bool> weighted_priority_health = std::nullopt,
+                           std::optional<uint32_t> overprovisioning_factor = std::nullopt);
+
+  // Returns update params that carry only `snapshot`, for a host set to adopt.
+  static PrioritySet::UpdateHostsParams
+  snapshotUpdateHostsParams(HostSetSnapshotConstSharedPtr snapshot);
+
+  // Whether `host`'s health flags place it in the excluded view, as partitionHosts() decides.
+  static bool excludedByHealthFlags(const Host& host);
 
 protected:
   virtual void runUpdateCallbacks(const HostVector& hosts_added, const HostVector& hosts_removed) {
@@ -738,6 +768,20 @@ private:
 };
 
 using HostSetImplPtr = std::unique_ptr<HostSetImpl>;
+// Creates a host set of a cluster-specific type.
+using HostSetFactory = HostSetImplPtr (*)(uint32_t priority,
+                                          std::optional<bool> weighted_priority_health,
+                                          std::optional<uint32_t> overprovisioning_factor);
+
+/**
+ * A host set's hosts in a form other than flat vectors, produced by a host set created through a
+ * HostSetFactory and adopted by the host sets the same factory creates on workers. It is published
+ * once on the main thread and read concurrently on every worker, so it must be immutable.
+ */
+class HostSetSnapshot {
+public:
+  virtual ~HostSetSnapshot() = default;
+};
 
 /**
  * A class for management of the set of hosts in a given cluster.
@@ -777,14 +821,16 @@ public:
     return cross_priority_host_map_;
   }
 
+  // Creates every host set with `factory`. Must be called before any host set exists, since other
+  // components may hold references to host sets.
+  void setHostSetFactory(HostSetFactory factory);
+  HostSetFactory hostSetFactory() const { return host_set_factory_; }
+
 protected:
   // Allows subclasses of PrioritySetImpl to create their own type of HostSetImpl.
   virtual HostSetImplPtr createHostSet(uint32_t priority,
                                        std::optional<bool> weighted_priority_health,
-                                       std::optional<uint32_t> overprovisioning_factor) {
-    return std::make_unique<HostSetImpl>(priority, weighted_priority_health,
-                                         overprovisioning_factor);
-  }
+                                       std::optional<uint32_t> overprovisioning_factor);
 
   virtual void runUpdateCallbacks(const HostVector& hosts_added, const HostVector& hosts_removed) {
     member_update_cb_helper_.runCallbacks(hosts_added, hosts_removed);
@@ -811,6 +857,7 @@ private:
       member_update_cb_helper_;
   mutable Common::CallbackManager<void, uint32_t, const HostVector&, const HostVector&>
       priority_update_cb_helper_;
+  HostSetFactory host_set_factory_{};
   bool batch_update_ : 1 = false;
 
   // Helper class to maintain state as we perform multiple host updates. Keeps track of all hosts
@@ -852,6 +899,7 @@ public:
                    std::optional<bool> weighted_priority_health = std::nullopt,
                    std::optional<uint32_t> overprovisioning_factor = std::nullopt,
                    HostLookupMapConstSharedPtr cross_priority_host_map = nullptr) override;
+  void batchHostUpdate(BatchUpdateCb& callback) override;
   HostLookupMapConstSharedPtr crossPriorityHostMap() const override;
 
   /**
@@ -874,6 +922,10 @@ private:
   // Persistent backing of the cross priority host map, used after
   // usePersistentCrossPriorityHostMap() is called. A snapshot is published on every update.
   PersistentHostMap persistent_cross_priority_host_map_;
+  // Hosts added during an active batch update whose address was still owned by another priority at
+  // the time of the add. Promoted into the map if that priority removes its host later in the
+  // batch.
+  HostMap pending_cross_priority_hosts_added_;
   bool use_persistent_cross_priority_host_map_{false};
 };
 
@@ -926,8 +978,13 @@ public:
   // `OptionalTimeouts` manages various `optional` values. We pack them in a separate data
   // structure for memory efficiency -- avoiding overhead of `std::optional` per variable, and
   // avoiding overhead of storing unset timeouts.
-  enum class OptionalTimeoutNames { IdleTimeout = 0, TcpPoolIdleTimeout, MaxConnectionDuration };
-  using OptionalTimeouts = PackedStruct<std::chrono::milliseconds, 3, OptionalTimeoutNames>;
+  enum class OptionalTimeoutNames {
+    IdleTimeout = 0,
+    TcpPoolIdleTimeout,
+    MaxConnectionDuration,
+    PendingRqTimeout
+  };
+  using OptionalTimeouts = PackedStruct<std::chrono::milliseconds, 4, OptionalTimeoutNames>;
 
   const std::optional<std::chrono::milliseconds> idleTimeout() const override {
     auto timeout = optional_timeouts_.get<OptionalTimeoutNames::IdleTimeout>();
@@ -950,6 +1007,13 @@ public:
     }
     return std::nullopt;
   }
+  const std::optional<std::chrono::milliseconds> pendingRqTimeout() const override {
+    auto timeout = optional_timeouts_.get<OptionalTimeoutNames::PendingRqTimeout>();
+    if (timeout.has_value()) {
+      return *timeout;
+    }
+    return std::nullopt;
+  }
 
   float perUpstreamPreconnectRatio() const override { return per_upstream_preconnect_ratio_; }
   float peekaheadRatio() const override { return peekahead_ratio_; }
@@ -965,7 +1029,7 @@ public:
     return *http_protocol_options_;
   }
   absl::Status configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                   Server::Configuration::ServerFactoryContext& context);
+                                   Server::Configuration::UpstreamFactoryContext& context);
   ProtocolOptionsConfigConstSharedPtr
   extensionProtocolOptions(const std::string& name) const override;
   OptRef<const Http::ClientCodecFactory> upstreamHttpClientCodecFactory() const override {
@@ -1018,6 +1082,8 @@ public:
 
   ClusterLoadReportStats& loadReportStats() const override { return load_report_stats_; }
 
+  HostLoadUpdates& hostLoadUpdates() const override { return host_load_updates_; }
+
   ClusterTimeoutBudgetStatsOptRef timeoutBudgetStats() const override {
     if (optional_cluster_stats_ == nullptr ||
         optional_cluster_stats_->timeout_budget_stats_ == nullptr) {
@@ -1055,10 +1121,12 @@ public:
   }
 
   bool drainConnectionsOnHostRemoval() const override { return drain_connections_on_host_removal_; }
+  bool gracefulHostRemoval() const override { return graceful_host_removal_; }
   bool connectionPoolPerDownstreamConnection() const override {
     return connection_pool_per_downstream_connection_;
   }
   bool warmHosts() const override { return warm_hosts_; }
+  bool waitForWarmOnInit() const override { return wait_for_warm_on_init_; }
   bool setLocalInterfaceNameOnUpstreamConnections() const override {
     return set_local_interface_name_on_upstream_connections_;
   }
@@ -1180,6 +1248,7 @@ private:
   mutable ClusterEndpointStats endpoint_stats_;
   Stats::IsolatedStoreImpl load_report_stats_store_;
   mutable ClusterLoadReportStats load_report_stats_;
+  mutable HostLoadUpdates host_load_updates_;
   const std::unique_ptr<OptionalClusterStats> optional_cluster_stats_;
   const uint64_t features_;
   mutable ResourceManagers resource_managers_;
@@ -1225,8 +1294,10 @@ private:
   const std::optional<uint16_t> max_response_headers_kb_;
   const envoy::config::cluster::v3::Cluster::DiscoveryType type_;
   const bool drain_connections_on_host_removal_ : 1;
+  const bool graceful_host_removal_ : 1;
   const bool connection_pool_per_downstream_connection_ : 1;
   const bool warm_hosts_ : 1;
+  const bool wait_for_warm_on_init_ : 1;
   const bool set_local_interface_name_on_upstream_connections_ : 1;
   const bool added_via_api_ : 1;
   const bool per_endpoint_stats_ : 1;
@@ -1304,8 +1375,10 @@ public:
   void setDropCategory(absl::string_view drop_category) override { drop_category_ = drop_category; }
 
 protected:
+  // `host_set_factory`, if set, creates every host set of this cluster and of its worker copies.
   ClusterImplBase(const envoy::config::cluster::v3::Cluster& cluster,
-                  ClusterFactoryContext& cluster_context, absl::Status& creation_status);
+                  ClusterFactoryContext& cluster_context, absl::Status& creation_status,
+                  HostSetFactory host_set_factory = nullptr);
 
   /**
    * Overridden by every concrete cluster. The cluster should do whatever pre-init is needed.
@@ -1346,7 +1419,6 @@ protected:
                                    // initialized first and destroyed last.
   HealthCheckerSharedPtr health_checker_;
   Outlier::DetectorSharedPtr outlier_detector_;
-  const bool wait_for_warm_on_init_;
 
   Server::Configuration::TransportSocketFactoryContextImplPtr transport_factory_context_;
 
@@ -1364,6 +1436,7 @@ private:
 
   void finishInitialization();
   void reloadHealthyHosts(const HostSharedPtr& host);
+  void updateMembershipStats();
 
   std::function<absl::Status()> initialization_complete_callback_;
   uint64_t pending_initialize_health_checks_{};

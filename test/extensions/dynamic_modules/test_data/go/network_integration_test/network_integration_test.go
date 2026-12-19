@@ -8,10 +8,13 @@ import (
 
 func init() {
 	sdk.RegisterNetworkFilterConfigFactories(map[string]shared.NetworkFilterConfigFactory{
-		"flow_control":     &flowControlConfigFactory{},
-		"connection_state": &connectionStateConfigFactory{},
-		"half_close":       &halfCloseConfigFactory{},
-		"buffer_limits":    &bufferLimitsConfigFactory{},
+		"flow_control":         &flowControlConfigFactory{},
+		"connection_state":     &connectionStateConfigFactory{},
+		"half_close":           &halfCloseConfigFactory{},
+		"buffer_limits":        &bufferLimitsConfigFactory{},
+		"dynamic_metadata":     &dynamicMetadataConfigFactory{},
+		"load_shed_point":      &loadShedPointConfigFactory{},
+		"write_buffer_drained": &writeBufferDrainedConfigFactory{},
 	})
 }
 
@@ -173,4 +176,124 @@ func (f *bufferLimitsFilter) OnNewConnection() shared.NetworkFilterStatus {
 		panic("expected updated buffer limit")
 	}
 	return shared.NetworkFilterStatusContinue
+}
+
+type dynamicMetadataConfigFactory struct {
+	shared.EmptyNetworkFilterConfigFactory
+}
+
+func (f *dynamicMetadataConfigFactory) Create(shared.NetworkFilterConfigHandle, []byte) (shared.NetworkFilterFactory, error) {
+	return &dynamicMetadataFactory{}, nil
+}
+
+type dynamicMetadataFactory struct {
+	shared.EmptyNetworkFilterFactory
+}
+
+func (f *dynamicMetadataFactory) Create(handle shared.NetworkFilterHandle) shared.NetworkFilter {
+	return &dynamicMetadataFilter{handle: handle}
+}
+
+type dynamicMetadataFilter struct {
+	handle shared.NetworkFilterHandle
+	shared.EmptyNetworkFilter
+}
+
+func (f *dynamicMetadataFilter) OnNewConnection() shared.NetworkFilterStatus {
+	// A serialized google.protobuf.Struct with "k" set to "v".
+	if !f.handle.SetMetadataStruct("dynamic_modules.struct",
+		[]byte{0x0a, 0x08, 0x0a, 0x01, 0x6b, 0x12, 0x03, 0x1a, 0x01, 0x76}) {
+		panic("expected the struct to be merged")
+	}
+	if value, ok := f.handle.GetMetadataString("dynamic_modules.struct", "k"); !ok || value.ToUnsafeString() != "v" {
+		panic("expected struct metadata")
+	}
+
+	// A serialized google.protobuf.Any with type URL "t/x" and value 0x01 0x02.
+	if !f.handle.SetTypedMetadata("dynamic_modules.typed",
+		[]byte{0x0a, 0x03, 0x74, 0x2f, 0x78, 0x12, 0x02, 0x01, 0x02}) {
+		panic("expected the typed metadata to be set")
+	}
+
+	// A struct that does not parse and an Any without a type URL are rejected.
+	if f.handle.SetMetadataStruct("dynamic_modules.struct", []byte{0x0f}) ||
+		f.handle.SetTypedMetadata("dynamic_modules.typed", nil) {
+		panic("expected the invalid buffers to be rejected")
+	}
+	return shared.NetworkFilterStatusContinue
+}
+
+// loadShedPointConfigFactory creates filters that close a new connection when the load shed point
+// named in the filter config sheds it.
+type loadShedPointConfigFactory struct {
+	shared.EmptyNetworkFilterConfigFactory
+}
+
+func (f *loadShedPointConfigFactory) Create(handle shared.NetworkFilterConfigHandle, config []byte) (shared.NetworkFilterFactory, error) {
+	return &loadShedPointFactory{loadShedPoint: handle.GetLoadShedPoint(string(config))}, nil
+}
+
+type loadShedPointFactory struct {
+	shared.EmptyNetworkFilterFactory
+	loadShedPoint shared.LoadShedPoint
+}
+
+func (f *loadShedPointFactory) Create(handle shared.NetworkFilterHandle) shared.NetworkFilter {
+	return &loadShedPointFilter{
+		handle:   handle,
+		shedLoad: f.loadShedPoint != nil && f.loadShedPoint.ShouldShedLoad(),
+	}
+}
+
+type loadShedPointFilter struct {
+	handle   shared.NetworkFilterHandle
+	shedLoad bool
+	shared.EmptyNetworkFilter
+}
+
+func (f *loadShedPointFilter) OnNewConnection() shared.NetworkFilterStatus {
+	if !f.shedLoad {
+		return shared.NetworkFilterStatusContinue
+	}
+	f.handle.Close(shared.NetworkConnectionCloseTypeNoFlush)
+	return shared.NetworkFilterStatusStop
+}
+
+// writeBufferDrainedConfigFactory creates filters that enable the write buffer drained event on
+// new connection and count each event that finds the connection's write buffer empty.
+type writeBufferDrainedConfigFactory struct {
+	shared.EmptyNetworkFilterConfigFactory
+}
+
+func (f *writeBufferDrainedConfigFactory) Create(handle shared.NetworkFilterConfigHandle, _ []byte) (shared.NetworkFilterFactory, error) {
+	drainedTotal, _ := handle.DefineCounter("write_buffer_drained_total")
+	return &writeBufferDrainedFactory{drainedTotal: drainedTotal}, nil
+}
+
+type writeBufferDrainedFactory struct {
+	shared.EmptyNetworkFilterFactory
+	drainedTotal shared.MetricID
+}
+
+func (f *writeBufferDrainedFactory) Create(handle shared.NetworkFilterHandle) shared.NetworkFilter {
+	return &writeBufferDrainedFilter{handle: handle, drainedTotal: f.drainedTotal}
+}
+
+type writeBufferDrainedFilter struct {
+	handle       shared.NetworkFilterHandle
+	drainedTotal shared.MetricID
+	shared.EmptyNetworkFilter
+}
+
+func (f *writeBufferDrainedFilter) OnNewConnection() shared.NetworkFilterStatus {
+	if !f.handle.EnableWriteBufferDrainedEvents() {
+		panic("expected write buffer drained events to be enabled")
+	}
+	return shared.NetworkFilterStatusContinue
+}
+
+func (f *writeBufferDrainedFilter) OnWriteBufferDrained() {
+	if length, ok := f.handle.GetConnectionWriteBufferLength(); ok && length == 0 {
+		f.handle.IncrementCounterValue(f.drainedTotal, 1)
+	}
 }

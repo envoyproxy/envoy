@@ -24,6 +24,7 @@ func init() {
 		"send_response":                    &sendResponseConfigFactory{},
 		"dynamic_metadata_callbacks":       &dynamicMetadataCallbacksConfigFactory{},
 		"filter_state_callbacks":           &filterStateCallbacksConfigFactory{},
+		"filter_state_object_callbacks":    &filterStateObjectCallbacksConfigFactory{},
 		"body_callbacks":                   &bodyCallbacksConfigFactory{},
 		"config_init_failure":              &configInitFailureConfigFactory{},
 	})
@@ -165,6 +166,7 @@ func (p *headerCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 	endOfStream bool) shared.HeadersStatus {
 	p.handle.ClearRouteCache()
 	p.handle.RefreshRouteCluster()
+	p.handle.DrainConnectionUponCompletion()
 
 	testHeaders(headers)
 
@@ -472,6 +474,7 @@ func (p *spanCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 		span.SetBaggage("key", "value")
 		_, _ = span.GetTraceID()
 		_, _ = span.GetSpanID()
+		headers.Set("x-span-sampled", fmt.Sprintf("%t", span.IsSampled()))
 		if child := span.SpawnChild("child"); child != nil {
 			child.SetTag("child-key", "child-value")
 			child.Finish()
@@ -789,15 +792,37 @@ func (f *filterStateCallbacksFactory) Create(handle shared.HttpFilterHandle) sha
 func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 	endOfStream bool) shared.HeadersStatus {
 	p.testFilterState("req_header_key", "req_header_value")
-	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_rust"); ok {
+	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_sdk"); ok {
 		panic(fmt.Sprintf("unexpected typed filter state: %s", val.ToUnsafeString()))
 	}
-	if !p.handle.SetFilterStateTyped("envoy.test.http_typed_object_for_rust", []byte("typed_value")) {
+	if !p.handle.SetFilterStateTyped("envoy.test.http_typed_object_for_sdk", []byte("typed_value")) {
 		panic("failed to set typed filter state")
 	}
-	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_rust"); !ok ||
+	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_sdk"); !ok ||
 		val.ToUnsafeString() != "typed_value" {
 		panic(fmt.Sprintf("typed filter state mismatch: ok=%v val=%q", ok, val.ToUnsafeString()))
+	}
+	const typedKey = "envoy.test.http_typed_object_for_sdk"
+	if val, ok := p.handle.GetFilterStateFieldString(typedKey, "value"); !ok || val.ToUnsafeString() != "typed_value" {
+		panic("unexpected string field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "length"); !ok || val != int64(len("typed_value")) {
+		panic("unexpected integer field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldString(typedKey, "empty"); !ok || val.Len != 0 {
+		panic("expected a present empty string field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "zero"); !ok || val != 0 {
+		panic("expected a present zero integer field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "delta"); !ok || val != -42 {
+		panic("expected a negative integer field")
+	}
+	if _, ok := p.handle.GetFilterStateFieldString(typedKey, "length"); ok {
+		panic("read integer field as string")
+	}
+	if _, ok := p.handle.GetFilterStateFieldInt(typedKey, "missing"); ok {
+		panic("read missing field as integer")
 	}
 	if !p.handle.SetFilterStateValue("shared_filter_state_key", []byte("shared_filter_state_value"),
 		shared.FilterStateLifeSpanConnection, shared.FilterStateStreamSharingSharedWithUpstreamConnection) {
@@ -807,7 +832,7 @@ func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 		val.ToUnsafeString() != "shared_filter_state_value" {
 		panic(fmt.Sprintf("shared filter state mismatch: ok=%v val=%q", ok, val.ToUnsafeString()))
 	}
-	if !p.handle.HasFilterState("envoy.test.http_typed_object_for_rust") {
+	if !p.handle.HasFilterState("envoy.test.http_typed_object_for_sdk") {
 		panic("expected HasFilterState to return true for existing key")
 	}
 	if p.handle.HasFilterState("nonexistent_key") {
@@ -853,6 +878,107 @@ func (p *filterStateCallbacksFilter) testFilterState(key, value string) {
 	if _, ok := p.handle.GetFilterState("key"); ok {
 		panic("filter state key found")
 	}
+}
+
+// --- filter_state_object_callbacks ---
+type filterStateObjectCallbacksConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+type filterStateObjectCallbacksFactory struct {
+	shared.EmptyHttpFilterFactory
+	configHandle shared.HttpFilterConfigHandle
+}
+
+func (f *filterStateObjectCallbacksConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	config []byte) (shared.HttpFilterFactory, error) {
+	return &filterStateObjectCallbacksFactory{configHandle: handle}, nil
+}
+
+type filterStateObjectCallbacksFilter struct {
+	handle       shared.HttpFilterHandle
+	configHandle shared.HttpFilterConfigHandle
+	shared.EmptyHttpFilter
+}
+
+func (f *filterStateObjectCallbacksFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
+	filter := &filterStateObjectCallbacksFilter{handle: handle, configHandle: f.configHandle}
+	// No stream info yet, so the store fails.
+	rejected := filter.newTracked("rejected")
+	if handle.SetFilterStateObject("go_object", rejected, shared.FilterStateLifeSpanRequest) {
+		panic("store without stream info unexpectedly succeeded")
+	}
+	if !rejected.destroyed {
+		panic("rejected filter state object not destroyed")
+	}
+	return filter
+}
+
+type trackedObject struct {
+	name         string
+	destroyed    bool
+	configHandle shared.HttpFilterConfigHandle
+}
+
+func (o *trackedObject) OnFilterStateObjectDestroy() {
+	if o.destroyed {
+		panic(fmt.Sprintf("filter state object %s destroyed twice", o.name))
+	}
+	o.destroyed = true
+	o.configHandle.Log(shared.LogLevelInfo, "filter state object %s destroyed", o.name)
+}
+
+type panickingObject struct{}
+
+func (panickingObject) OnFilterStateObjectDestroy() {
+	panic("filter state object destructor panic")
+}
+
+func (p *filterStateObjectCallbacksFilter) newTracked(name string) *trackedObject {
+	return &trackedObject{name: name, configHandle: p.configHandle}
+}
+
+func (p *filterStateObjectCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
+	endOfStream bool) shared.HeadersStatus {
+	if _, ok := p.handle.GetFilterStateObject("go_object"); ok {
+		panic("unexpected filter state object before store")
+	}
+
+	first := p.newTracked("first")
+	if !p.handle.SetFilterStateObject("go_object", first, shared.FilterStateLifeSpanRequest) {
+		panic("failed to store first filter state object")
+	}
+	if got, ok := p.handle.GetFilterStateObject("go_object"); !ok || got != any(first) {
+		panic(fmt.Sprintf("filter state object mismatch after store: ok=%v got=%v", ok, got))
+	}
+
+	second := p.newTracked("second")
+	if !p.handle.SetFilterStateObject("go_object", second, shared.FilterStateLifeSpanRequest) {
+		panic("failed to overwrite filter state object")
+	}
+	if !first.destroyed {
+		panic("first filter state object not destroyed on overwrite")
+	}
+	if got, ok := p.handle.GetFilterStateObject("go_object"); !ok || got != any(second) {
+		panic(fmt.Sprintf("filter state object mismatch after overwrite: ok=%v got=%v", ok, got))
+	}
+
+	if !p.handle.SetFilterStateObject("go_plain_object", "plain", shared.FilterStateLifeSpanRequest) {
+		panic("failed to store plain filter state object")
+	}
+	if got, ok := p.handle.GetFilterStateObject("go_plain_object"); !ok || got != "plain" {
+		panic(fmt.Sprintf("plain filter state object mismatch: ok=%v got=%v", ok, got))
+	}
+
+	if !p.handle.SetFilterStateObject("go_panicking_object", panickingObject{},
+		shared.FilterStateLifeSpanFilterChain) {
+		panic("failed to store panicking filter state object")
+	}
+
+	p.handle.SetFilterState("go_bytes", []byte("bytes"))
+	if _, ok := p.handle.GetFilterStateObject("go_bytes"); ok {
+		panic("bytes filter state returned as an object")
+	}
+	return shared.HeadersStatusContinue
 }
 
 // --- body_callbacks ---

@@ -71,8 +71,9 @@ Tracer::ThreadLocalTracer::~ThreadLocalTracer() {
 Tracer::Tracer(const std::string& collector_cluster, const std::string& collector_reference_host,
                const datadog::tracing::TracerConfig& config,
                Upstream::ClusterManager& cluster_manager, Stats::Scope& scope,
-               ThreadLocal::SlotAllocator& thread_local_slot_allocator, TimeSource& time_source)
-    : tracer_stats_(makeTracerStats(scope)),
+               ThreadLocal::SlotAllocator& thread_local_slot_allocator, TimeSource& time_source,
+               const std::string& service_name_override_tag)
+    : tracer_stats_(makeTracerStats(scope)), service_name_override_tag_(service_name_override_tag),
       thread_local_slot_(
           ThreadLocal::TypedSlot<ThreadLocalTracer>::makeUnique(thread_local_slot_allocator)) {
   const bool allow_added_via_api = true;
@@ -128,7 +129,7 @@ Tracing::SpanPtr Tracer::startSpan(const Tracing::Config&, Tracing::TraceContext
         int(datadog::tracing::SamplingPriority::USER_DROP));
   }
 
-  return std::make_unique<Span>(std::move(span), use_local_decision);
+  return std::make_unique<Span>(std::move(span), use_local_decision, service_name_override_tag_);
 }
 
 datadog::tracing::Span Tracer::extractOrCreateSpan(datadog::tracing::Tracer& tracer,
@@ -141,10 +142,12 @@ datadog::tracing::Span Tracer::extractOrCreateSpan(datadog::tracing::Tracer& tra
     // error occurred during extraction.
     //
     // Either way, we're going to create a new root span, but if an error
-    // occurred we're going to log the error.
+    // occurred we're going to count it. Clients control the trace context
+    // headers, so the error is only logged at debug level.
     if (error->code != datadog::tracing::Error::NO_SPAN_TO_EXTRACT) {
+      tracer_stats_.extraction_errors_.inc();
       ENVOY_LOG(
-          error,
+          debug,
           "Unable to extract span context. Creating a new trace instead. Error [error {}]: {}",
           int(error->code), error->message);
     }

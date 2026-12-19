@@ -19,7 +19,6 @@
 using testing::_;
 using testing::Contains;
 using testing::InSequence;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Return;
 
@@ -159,24 +158,24 @@ public:
 
   void expectStreamStart(MockAccessLogStream& stream, AccessLogCallbacks** callbacks_to_set) {
     EXPECT_CALL(*async_client_, startRaw(_, _, _, _))
-        .WillOnce(Invoke([&stream, callbacks_to_set](absl::string_view, absl::string_view,
-                                                     Grpc::RawAsyncStreamCallbacks& callbacks,
-                                                     const Http::AsyncClient::StreamOptions&) {
+        .WillOnce([&stream, callbacks_to_set](absl::string_view, absl::string_view,
+                                              Grpc::RawAsyncStreamCallbacks& callbacks,
+                                              const Http::AsyncClient::StreamOptions&) {
           *callbacks_to_set = dynamic_cast<AccessLogCallbacks*>(&callbacks);
           return &stream;
-        }));
+        });
   }
 
   void expectFlushedLogEntriesCount(MockAccessLogStream& stream, const std::string& key,
                                     int count) {
     EXPECT_CALL(stream, isAboveWriteBufferHighWatermark()).WillOnce(Return(false));
     EXPECT_CALL(stream, sendMessageRaw_(_, false))
-        .WillOnce(Invoke([key, count](Buffer::InstancePtr& request, bool) {
+        .WillOnce([key, count](Buffer::InstancePtr& request, bool) {
           Protobuf::Struct message;
           Buffer::ZeroCopyInputStreamImpl request_stream(std::move(request));
           EXPECT_TRUE(message.ParseFromZeroCopyStream(&request_stream));
           EXPECT_THAT(message.fields(), Contains(IsStructNumber(key, count)));
-        }));
+        });
   }
 
   Stats::IsolatedStoreImpl stats_store_;
@@ -295,13 +294,12 @@ TEST_F(StreamingGrpcAccessLogTest, StreamFailure) {
   initLogger(FlushInterval, 0);
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _))
-      .WillOnce(
-          Invoke([](absl::string_view, absl::string_view, Grpc::RawAsyncStreamCallbacks& callbacks,
-                    const Http::AsyncClient::StreamOptions& options) {
-            EXPECT_FALSE(options.retry_policy.has_value());
-            callbacks.onRemoteClose(Grpc::Status::Internal, "bad");
-            return nullptr;
-          }));
+      .WillOnce([](absl::string_view, absl::string_view, Grpc::RawAsyncStreamCallbacks& callbacks,
+                   const Http::AsyncClient::StreamOptions& options) {
+        EXPECT_FALSE(options.retry_policy.has_value());
+        callbacks.onRemoteClose(Grpc::Status::Internal, "bad");
+        return nullptr;
+      });
   logger_->log(mockHttpEntry());
   EXPECT_EQ(1, logger_->numInits());
   EXPECT_EQ(0, TestUtility::findCounter(stats_store_, "mock_access_log_prefix.grpc_entries_flushed")
@@ -320,14 +318,13 @@ TEST_F(StreamingGrpcAccessLogTest, StreamFailureAndRetry) {
   initLogger(FlushInterval, 1);
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _))
-      .WillOnce(
-          Invoke([](absl::string_view, absl::string_view, Grpc::RawAsyncStreamCallbacks&,
-                    const Http::AsyncClient::StreamOptions& options) -> Grpc::RawAsyncStream* {
-            EXPECT_TRUE(options.retry_policy.has_value());
-            EXPECT_TRUE(options.retry_policy.value().has_num_retries());
-            EXPECT_EQ(PROTOBUF_GET_WRAPPED_REQUIRED(options.retry_policy.value(), num_retries), 2);
-            return nullptr;
-          }));
+      .WillOnce([](absl::string_view, absl::string_view, Grpc::RawAsyncStreamCallbacks&,
+                   const Http::AsyncClient::StreamOptions& options) -> Grpc::RawAsyncStream* {
+        EXPECT_TRUE(options.retry_policy.has_value());
+        EXPECT_TRUE(options.retry_policy.value().has_num_retries());
+        EXPECT_EQ(PROTOBUF_GET_WRAPPED_REQUIRED(options.retry_policy.value(), num_retries), 2);
+        return nullptr;
+      });
   logger_->log(mockHttpEntry());
 }
 
@@ -418,12 +415,11 @@ TEST_F(StreamingGrpcAccessLogTest, GrpcEntriesFlushFailedOnStreamCreationFailure
   initLogger(FlushInterval, 0);
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _))
-      .WillOnce(
-          Invoke([](absl::string_view, absl::string_view, Grpc::RawAsyncStreamCallbacks& callbacks,
-                    const Http::AsyncClient::StreamOptions&) {
-            callbacks.onRemoteClose(Grpc::Status::Internal, "bad");
-            return nullptr;
-          }));
+      .WillOnce([](absl::string_view, absl::string_view, Grpc::RawAsyncStreamCallbacks& callbacks,
+                   const Http::AsyncClient::StreamOptions&) {
+        callbacks.onRemoteClose(Grpc::Status::Internal, "bad");
+        return nullptr;
+      });
   logger_->log(mockHttpEntry());
   EXPECT_EQ(0, TestUtility::findCounter(stats_store_, "mock_access_log_prefix.grpc_entries_flushed")
                    ->value());
@@ -446,12 +442,11 @@ public:
 
 TEST_F(StreamingGrpcAccessLogClientTest, ReturnsFalseOnStreamCreationFailure) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _))
-      .WillOnce(
-          Invoke([](absl::string_view, absl::string_view, Grpc::RawAsyncStreamCallbacks& callbacks,
-                    const Http::AsyncClient::StreamOptions&) {
-            callbacks.onRemoteClose(Grpc::Status::Internal, "bad");
-            return nullptr;
-          }));
+      .WillOnce([](absl::string_view, absl::string_view, Grpc::RawAsyncStreamCallbacks& callbacks,
+                   const Http::AsyncClient::StreamOptions&) {
+        callbacks.onRemoteClose(Grpc::Status::Internal, "bad");
+        return nullptr;
+      });
   EXPECT_FALSE(client_->log(Protobuf::Struct{}));
 }
 
@@ -482,16 +477,15 @@ public:
 
   void expectFlushedLogEntriesCount(const std::string& key, int count) {
     EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
-        .WillOnce(
-            Invoke([key, count](absl::string_view, absl::string_view, Buffer::InstancePtr&& request,
-                                Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
-                                const Http::AsyncClient::RequestOptions&) {
-              Protobuf::Struct message;
-              Buffer::ZeroCopyInputStreamImpl request_stream(std::move(request));
-              EXPECT_TRUE(message.ParseFromZeroCopyStream(&request_stream));
-              EXPECT_THAT(message.fields(), Contains(IsStructNumber(key, count)));
-              return nullptr; // We don't care about the returned request.
-            }));
+        .WillOnce([key, count](absl::string_view, absl::string_view, Buffer::InstancePtr&& request,
+                               Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                               const Http::AsyncClient::RequestOptions&) {
+          Protobuf::Struct message;
+          Buffer::ZeroCopyInputStreamImpl request_stream(std::move(request));
+          EXPECT_TRUE(message.ParseFromZeroCopyStream(&request_stream));
+          EXPECT_THAT(message.fields(), Contains(IsStructNumber(key, count)));
+          return nullptr; // We don't care about the returned request.
+        });
   }
 
   Stats::IsolatedStoreImpl stats_store_;
@@ -536,14 +530,14 @@ TEST_F(UnaryGrpcAccessLogTest, FailureAndRetry) {
       ->set_seconds(1);
   initLogger(FlushInterval, 1);
   EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
-      .WillOnce(Invoke([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
-                          Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
-                          const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
         EXPECT_TRUE(options.retry_policy.has_value());
         EXPECT_TRUE(options.retry_policy.value().has_num_retries());
         EXPECT_EQ(PROTOBUF_GET_WRAPPED_REQUIRED(options.retry_policy.value(), num_retries), 2);
         return nullptr;
-      }));
+      });
   logger_->log(mockHttpEntry());
 }
 
@@ -591,6 +585,128 @@ TEST_F(UnaryGrpcAccessLogTest, Flushing) {
   timer_->invokeCallback();
 }
 
+TEST_F(UnaryGrpcAccessLogTest, ExplicitBufferConfigConstructor) {
+  constexpr std::chrono::milliseconds CustomFlushInterval(250);
+  const Protobuf::Struct entry = mockHttpEntry();
+  const uint64_t custom_buffer_size = entry.ByteSizeLong() + 1;
+
+  timer_ = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer_, enableTimer(CustomFlushInterval, _));
+
+  // Verify the explicit (buffer_flush_interval, max_buffer_size_bytes) constructor overload
+  // honors the provided values directly.
+  class DirectExplicitBufferLogger
+      : public Common::GrpcAccessLogger<Protobuf::Struct, Protobuf::Empty, Protobuf::Struct,
+                                        Protobuf::Struct>,
+        public Grpc::AsyncRequestCallbacks<Protobuf::Struct> {
+  public:
+    DirectExplicitBufferLogger(std::chrono::milliseconds flush_interval, uint64_t buffer_size_bytes,
+                               const Grpc::RawAsyncClientSharedPtr& client,
+                               Event::Dispatcher& dispatcher, Stats::Scope& scope)
+        : GrpcAccessLogger(
+              flush_interval, buffer_size_bytes, dispatcher, scope, std::nullopt,
+              std::make_unique<
+                  Common::UnaryGrpcAccessLogClient<Protobuf::Struct, Protobuf::Struct>>(
+                  client, mockMethodDescriptor(), std::nullopt,
+                  [this]() -> DirectExplicitBufferLogger& { return *this; })) {}
+
+    void onSuccess(Grpc::ResponsePtr<Protobuf::Struct>&&, Tracing::Span&) override {}
+    void onCreateInitialMetadata(Http::RequestHeaderMap&) override {}
+    void onFailure(Grpc::Status::GrpcStatus, const std::string&, Tracing::Span&) override {}
+
+  private:
+    void addEntry(Protobuf::Struct&&) override {
+      auto& fields = *message_.mutable_fields();
+      fields[MOCK_HTTP_LOG_FIELD_NAME].set_number_value(
+          fields[MOCK_HTTP_LOG_FIELD_NAME].number_value() + 1);
+    }
+    void addEntry(Protobuf::Empty&&) override {}
+    bool isEmpty() override { return message_.fields().empty(); }
+    void initMessage() override {}
+    uint32_t countLogEntries() const override {
+      return static_cast<uint32_t>(message_.fields().at(MOCK_HTTP_LOG_FIELD_NAME).number_value());
+    }
+  };
+
+  DirectExplicitBufferLogger logger(CustomFlushInterval, custom_buffer_size,
+                                    Grpc::RawAsyncClientPtr{async_client_}, dispatcher_,
+                                    *stats_store_.rootScope());
+
+  // First entry fits under custom_buffer_size, so it is buffered without flushing.
+  logger.log(mockHttpEntry());
+
+  // Second entry crosses custom_buffer_size and flushes both entries together.
+  expectFlushedLogEntriesCount(MOCK_HTTP_LOG_FIELD_NAME, 2);
+  logger.log(mockHttpEntry());
+}
+
+class UnaryGrpcAccessLogClientTest : public testing::Test {
+public:
+  class NoopCallbacks : public Grpc::AsyncRequestCallbacks<Protobuf::Struct> {
+  public:
+    void onCreateInitialMetadata(Http::RequestHeaderMap&) override {}
+    void onSuccess(Grpc::ResponsePtr<Protobuf::Struct>&&, Tracing::Span&) override {}
+    void onFailure(Grpc::Status::GrpcStatus, const std::string&, Tracing::Span&) override {}
+  };
+
+  Grpc::MockAsyncClient* async_client_{new Grpc::MockAsyncClient()};
+  NoopCallbacks callbacks_;
+};
+
+TEST_F(UnaryGrpcAccessLogClientTest, TimeoutUnsetByDefault) {
+  Common::UnaryGrpcAccessLogClient<Protobuf::Struct, Protobuf::Struct> client(
+      Grpc::RawAsyncClientSharedPtr{async_client_}, mockMethodDescriptor(), std::nullopt,
+      [this]() -> NoopCallbacks& { return callbacks_; });
+
+  EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_FALSE(options.timeout.has_value());
+        return nullptr;
+      });
+  EXPECT_TRUE(client.log(Protobuf::Struct{}));
+}
+
+TEST_F(UnaryGrpcAccessLogClientTest, TimeoutSetWhenConfigured) {
+  Common::UnaryGrpcAccessLogClient<Protobuf::Struct, Protobuf::Struct> client(
+      Grpc::RawAsyncClientSharedPtr{async_client_}, mockMethodDescriptor(), std::nullopt,
+      [this]() -> NoopCallbacks& { return callbacks_; }, std::chrono::milliseconds(5000));
+
+  EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_TRUE(options.timeout.has_value());
+        EXPECT_EQ(std::chrono::milliseconds(5000), options.timeout.value());
+        return nullptr;
+      });
+  EXPECT_TRUE(client.log(Protobuf::Struct{}));
+}
+
+TEST_F(UnaryGrpcAccessLogClientTest, TimeoutAndRetryPolicyCombined) {
+  envoy::config::core::v3::RetryPolicy retry_policy;
+  retry_policy.mutable_num_retries()->set_value(3);
+  retry_policy.mutable_retry_back_off()->mutable_base_interval()->set_seconds(1);
+
+  Common::UnaryGrpcAccessLogClient<Protobuf::Struct, Protobuf::Struct> client(
+      Grpc::RawAsyncClientSharedPtr{async_client_}, mockMethodDescriptor(), retry_policy,
+      [this]() -> NoopCallbacks& { return callbacks_; }, std::chrono::milliseconds(2500));
+
+  EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_TRUE(options.timeout.has_value());
+        EXPECT_EQ(std::chrono::milliseconds(2500), options.timeout.value());
+        EXPECT_TRUE(options.retry_policy.has_value());
+        EXPECT_EQ(3, PROTOBUF_GET_WRAPPED_REQUIRED(options.retry_policy.value(), num_retries));
+        EXPECT_TRUE(options.buffer_body_for_retry);
+        return nullptr;
+      });
+  EXPECT_TRUE(client.log(Protobuf::Struct{}));
+}
+
 class MockGrpcAccessLoggerCache
     : public Common::GrpcAccessLoggerCache<
           MockGrpcAccessLoggerImpl,
@@ -624,12 +740,12 @@ public:
     factory_ = new Grpc::MockAsyncClientFactory;
     async_client_ = new Grpc::MockAsyncClient;
     EXPECT_CALL(async_client_manager_, factoryForGrpcService(_, _, true))
-        .WillOnce(Invoke([this](const envoy::config::core::v3::GrpcService&, Stats::Scope&, bool) {
-          EXPECT_CALL(*factory_, createUncachedRawAsyncClient()).WillOnce(Invoke([this] {
+        .WillOnce([this](const envoy::config::core::v3::GrpcService&, Stats::Scope&, bool) {
+          EXPECT_CALL(*factory_, createUncachedRawAsyncClient()).WillOnce([this] {
             return Grpc::RawAsyncClientPtr{async_client_};
-          }));
+          });
           return Grpc::AsyncClientFactoryPtr{factory_};
-        }));
+        });
   }
 
   NiceMock<ThreadLocal::MockInstance> tls_;

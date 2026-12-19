@@ -58,6 +58,7 @@ ECN
 ECS
 EdDSA
 EKS
+LEB
 Millicores
 NID
 NIST
@@ -134,6 +135,7 @@ decrypted
 decrypts
 gperf
 gperftools
+gpt
 HEXDIG
 HEXDIGIT
 HPE
@@ -196,6 +198,7 @@ DESC
 DFATAL
 DGRAM
 DLOG
+DMA
 DNS
 DQUOTE
 DS
@@ -209,6 +212,7 @@ ECDHE
 ECDS
 ECDSA
 sigalgs
+ECONNABORTED
 ECONNREFUSED
 ECONNRESET
 EDESTRUCTION
@@ -284,6 +288,8 @@ HDS
 HEXPIRE
 HEXPIREAT
 HEXPIRETIME
+HGETDEL
+HGETEX
 HMAC
 HOL
 HPACK
@@ -292,6 +298,7 @@ HPEXPIRE
 HPEXPIREAT
 HPEXPIRETIME
 HPTTL
+HSETEX
 HTAB
 HTML
 HTTL
@@ -331,6 +338,7 @@ JWT
 JWTs
 alg
 aud
+audiobook
 crv
 iat
 iss
@@ -469,6 +477,7 @@ Prereq
 QDCOUNT
 QPACK
 QUIC
+QUIC's
 QUICHE
 QoS
 qat
@@ -556,6 +565,7 @@ SUBCOMMAND
 SVG
 SVID
 SXG
+Sym
 Symbolizer
 TBD
 TCLAP
@@ -577,6 +587,7 @@ TTLs
 TX
 TXT
 UA
+UB
 UAF
 UBSAN
 UDP
@@ -603,6 +614,7 @@ VM
 VPN
 WAITFORONE
 WASM
+WGS
 WIP
 WKT
 WRONGPASS
@@ -649,7 +661,7 @@ alls
 alphanumerics
 amongst
 anno
-Anthropic
+anthropic
 anonymization
 anonymizing
 anys
@@ -745,6 +757,7 @@ canonicalizer
 canonicalizes
 canonicalizing
 cardinality
+cartesian
 casted
 cfg
 charset
@@ -830,6 +843,7 @@ decrypt
 dedup
 dedupe
 deduplicate
+deduplicated
 deduplicates
 deduplication
 deflater
@@ -956,6 +970,7 @@ functors
 gRPC
 gateway
 gcov
+gemini
 genrule
 geolocation
 geo
@@ -1223,7 +1238,7 @@ oob
 opcode
 openid
 openssl
-OpenAI
+openai
 opentracing
 optimizations
 optname
@@ -1288,6 +1303,7 @@ precompile
 precompiled
 precompute
 precomputed
+precomputing
 preconnect
 preconnected
 preconnecting
@@ -1333,6 +1349,7 @@ quantiles
 querydetails
 quiesce
 quitquitquit
+quota
 qvalue
 radix
 radixtree
@@ -1388,6 +1405,7 @@ rele
 releasor
 reloadable
 remoting
+renormalize
 renderers
 reparse
 repeatability
@@ -1541,6 +1559,7 @@ subnets
 subobject
 suboptimal
 subprocess
+subregion
 subsecond
 subseconds
 subsegment
@@ -1562,6 +1581,7 @@ superroot
 superset
 supportability
 svc
+symbolizer
 symlink
 symlinked
 symlinks
@@ -1614,6 +1634,7 @@ tos
 traceid
 traceparent
 tracestate
+tracestates
 transcode
 transcoded
 transcoder
@@ -1670,13 +1691,16 @@ util
 utils
 va
 valgrind
+valkey
 validator
 validators
+valkey
 vanishingly
 varchar
 variadic
 varint
 Vcluster
+vcluster
 vec
 vectorize
 VBC
@@ -1771,6 +1795,12 @@ cgroupv1
 cgroupv2
 cgroupsv1
 cgroupsv2
+cgroups
+cgroupfs
+kubelet
+kubepods
+systemd
+burstable
 usage_usec
 usec
 nsec
@@ -1790,6 +1820,8 @@ ztunnel
 UID
 UIDs
 configurability
+configurator
+configurators
 WDS
 OIDC
 Bredband
@@ -1805,6 +1837,7 @@ kbps
 dataset
 datasets
 smartptr
+JA
 JA3
 JA4
 AiProtocolManager
@@ -1841,7 +1874,40 @@ MLKEM
 PQC
 quantum
 X25519MLKEM768
+JIT
+checkint
+checkinteger
+checklstring
+checknumber
+checkstring
+checktype
+checkudata
+coercible
+optlstring
+optstring
 cpaths
 SynchronousFeedbackResourceMonitor
 bernoulli
 vendored
+reparent
+reparents
+reparenting
+acyclic
+acyclicity
+al
+bijection
+Choudhury
+disjointness
+et
+evictor
+flooders
+Hahne
+livelocks
+Lyapunov
+monotonicity
+NSDI
+TTAS
+Zhang
+EMFILE
+lookahead
+linearizing

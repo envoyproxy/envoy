@@ -20,7 +20,6 @@ namespace Tracers {
 namespace OpenTelemetry {
 
 using testing::_;
-using testing::Invoke;
 using testing::Return;
 using testing::ReturnRef;
 
@@ -88,32 +87,31 @@ TEST_F(OpenTelemetryHttpTraceExporterTest, CreateExporterAndExportSpan) {
                     Http::AsyncClient::RequestOptions()
                         .setTimeout(std::chrono::milliseconds(250))
                         .setDiscardResponseBody(true)))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& callbacks,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callback = &callbacks;
+      .WillOnce([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callback = &callbacks;
 
-            EXPECT_EQ(Http::Headers::get().MethodValues.Post, message->headers().getMethodValue());
-            EXPECT_EQ(message->headers().getUserAgentValue(),
-                      "OTel-OTLP-Exporter-Envoy/" + Envoy::VersionInfo::version());
-            EXPECT_EQ(Http::Headers::get().ContentTypeValues.Protobuf,
-                      message->headers().getContentTypeValue());
+        EXPECT_EQ(Http::Headers::get().MethodValues.Post, message->headers().getMethodValue());
+        EXPECT_EQ(message->headers().getUserAgentValue(),
+                  "OTel-OTLP-Exporter-Envoy/" + Envoy::VersionInfo::version());
+        EXPECT_EQ(Http::Headers::get().ContentTypeValues.Protobuf,
+                  message->headers().getContentTypeValue());
 
-            EXPECT_EQ("/otlp/v1/traces", message->headers().getPathValue());
-            EXPECT_EQ("some-o11y.com", message->headers().getHostValue());
+        EXPECT_EQ("/otlp/v1/traces", message->headers().getPathValue());
+        EXPECT_EQ("some-o11y.com", message->headers().getHostValue());
 
-            // Custom headers provided in the configuration
-            EXPECT_EQ("auth-token", message->headers()
-                                        .get(Http::LowerCaseString("authorization"))[0]
-                                        ->value()
-                                        .getStringView());
-            EXPECT_EQ("custom-value", message->headers()
-                                          .get(Http::LowerCaseString("x-custom-header"))[0]
-                                          ->value()
-                                          .getStringView());
+        // Custom headers provided in the configuration
+        EXPECT_EQ("auth-token", message->headers()
+                                    .get(Http::LowerCaseString("authorization"))[0]
+                                    ->value()
+                                    .getStringView());
+        EXPECT_EQ("custom-value", message->headers()
+                                      .get(Http::LowerCaseString("x-custom-header"))[0]
+                                      ->value()
+                                      .getStringView());
 
-            return &request;
-          }));
+        return &request;
+      });
 
   opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest
       export_trace_service_request;
@@ -163,25 +161,24 @@ TEST_F(OpenTelemetryHttpTraceExporterTest, FormattedHeaders) {
   Http::AsyncClient::Callbacks* callback;
 
   EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillOnce(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& callbacks,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callback = &callbacks;
+      .WillOnce([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callback = &callbacks;
 
-            // Formatted header should be evaluated.
-            EXPECT_EQ("Bearer my-secret-token", message->headers()
-                                                    .get(Http::LowerCaseString("authorization"))[0]
-                                                    ->value()
-                                                    .getStringView());
+        // Formatted header should be evaluated.
+        EXPECT_EQ("Bearer my-secret-token", message->headers()
+                                                .get(Http::LowerCaseString("authorization"))[0]
+                                                ->value()
+                                                .getStringView());
 
-            // Static header should also be present.
-            EXPECT_EQ("static-value", message->headers()
-                                          .get(Http::LowerCaseString("x-static-header"))[0]
-                                          ->value()
-                                          .getStringView());
+        // Static header should also be present.
+        EXPECT_EQ("static-value", message->headers()
+                                      .get(Http::LowerCaseString("x-static-header"))[0]
+                                      ->value()
+                                      .getStringView());
 
-            return &request;
-          }));
+        return &request;
+      });
 
   opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest
       export_trace_service_request;
@@ -193,6 +190,35 @@ TEST_F(OpenTelemetryHttpTraceExporterTest, FormattedHeaders) {
   Http::ResponseMessagePtr msg(new Http::ResponseMessageImpl(
       Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
   callback->onSuccess(request, std::move(msg));
+}
+
+TEST_F(OpenTelemetryHttpTraceExporterTest, FormattedHeadersWithWatchDirectory) {
+  const std::string token_path =
+      TestEnvironment::writeStringToFileForTest("otel_watch_token.txt", "watched-secret-token");
+  const std::string watch_dir = TestEnvironment::temporaryDirectory();
+
+  envoy::config::core::v3::HttpService http_service;
+  TestUtility::loadFromYaml(R"EOF(
+  http_uri:
+    uri: "https://some-o11y.com/otlp/v1/traces"
+    cluster: "my_o11y_backend"
+    timeout: 0.250s
+  formatters:
+  - name: envoy.formatter.file_content
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.formatter.file_content.v3.FileContent
+  )EOF",
+                            http_service);
+  auto* header = http_service.add_request_headers_to_add()->mutable_header();
+  header->set_key("authorization");
+  header->set_value(fmt::format("Bearer %FILE_CONTENT({}:{})%", token_path, watch_dir));
+
+  auto applicator = Http::HttpServiceHeadersApplicator::createOrThrow(
+      http_service, context_.server_factory_context_);
+  Http::TestRequestHeaderMapImpl headers;
+  applicator->apply(headers);
+  EXPECT_EQ("Bearer watched-secret-token",
+            headers.get(Http::LowerCaseString("authorization"))[0]->value().getStringView());
 }
 
 // Test export is aborted when cluster is not found

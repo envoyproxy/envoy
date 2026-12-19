@@ -27,13 +27,18 @@ Currently, dynamic modules are supported at the following extension points:
 * As a :ref:`formatter <envoy_v3_api_msg_extensions.formatter.dynamic_modules.v3.DynamicModuleFormatter>`.
 * As a :ref:`stats sink <envoy_v3_api_msg_extensions.stat_sinks.dynamic_modules.v3.DynamicModuleStatsSink>`
   (:ref:`configuration <config_stat_sinks_dynamic_modules>`).
+* As a :ref:`resource monitor <envoy_v3_api_msg_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor>`
+  (:ref:`configuration <config_overload_manager_dynamic_modules>`).
+* As the :ref:`default socket interface <envoy_v3_api_msg_extensions.network.socket_interface.dynamic_modules.v3.DynamicModuleSocketInterface>`,
+  which creates the sockets of every listener and cluster except the admin listener's.
 * As a :ref:`network filter <envoy_v3_api_msg_extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter>`.
 * As an :ref:`HTTP filter <envoy_v3_api_msg_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter>`.
 * As an :ref:`HTTP early header mutation <envoy_v3_api_msg_extensions.http.early_header_mutation.dynamic_modules.v3.DynamicModuleEarlyHeaderMutation>`.
 * As an :ref:`HTTP/1 header formatter <envoy_v3_api_msg_extensions.http.header_formatters.dynamic_modules.v3.DynamicModuleHeaderFormatter>`.
 * As an :ref:`HTTP matching data input <envoy_v3_api_msg_extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput>`.
 * As an :ref:`input matcher <envoy_v3_api_msg_extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher>`.
-* As a :ref:`TLS certificate selector <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_selectors.dynamic_modules.v3.DynamicModuleTlsCertificateSelector>`.
+* As a :ref:`TLS certificate selector <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_selectors.dynamic_modules.v3.DynamicModuleTlsCertificateSelector>`
+  (:ref:`configuration <config_tls_certificate_selectors_dynamic_modules>`).
 * As a :ref:`TLS certificate validator <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_validator.dynamic_modules.v3.DynamicModuleCertValidatorConfig>`.
 * As a :ref:`TLS handshaker <envoy_v3_api_msg_extensions.transport_sockets.tls.handshakers.dynamic_modules.v3.DynamicModuleTlsHandshaker>`.
 * As a :ref:`transport socket <envoy_v3_api_msg_extensions.transport_sockets.dynamic_modules.v3.DynamicModuleTransportSocket>`.
@@ -49,6 +54,7 @@ Currently, dynamic modules are supported at the following extension points:
 * As a :ref:`DNS resolver <envoy_v3_api_msg_extensions.network.dns_resolver.hickory.v3.HickoryDnsResolverConfig>`
   (:ref:`architecture <arch_overview_dns_resolution>`). The Hickory resolver is implemented as a
   builtin dynamic module; the ABI and SDKs also support custom DNS resolvers.
+* As a :ref:`local address selector <envoy_v3_api_msg_extensions.local_address_selectors.dynamic_modules.v3.DynamicModuleLocalAddressSelector>`.
 
 There are a few design goals for the dynamic modules:
 
@@ -78,29 +84,6 @@ The SDK's init macros use the same prefix in the module crate. Hand-written ABI 
 instead of ``#[no_mangle]``. Rust handles platform-specific symbol decoration, including the
 leading underscore on macOS. Shared modules and ordinary Cargo SDK builds keep unprefixed hook
 names by default.
-
-HTTP stream timing
-------------------
-
-HTTP filters can read stream timing through ``TimingInfo`` in the C++, Go, and Rust SDKs. The
-:repo:`ABI header <source/extensions/dynamic_modules/abi/abi.h>` lists the markers in
-``envoy_dynamic_module_type_timing_info_v2``. Access loggers can read these markers with
-``envoy_dynamic_module_callback_access_logger_get_timing_info_v2``. The original
-``envoy_dynamic_module_callback_access_logger_get_timing_info`` remains available without the new
-markers.
-
-``start_time_unix_ns`` is a Unix timestamp in nanoseconds. The other numeric timing fields are
-nanosecond offsets from the request's monotonic start time. Check the ``has_*`` fields in the C ABI
-or ``Has*`` fields in Go to distinguish recorded values from unavailable markers. When a flag is
-false, its numeric field contains ``-1``. C++ and Rust use optional values instead. Zero and
-negative offsets are valid.
-
-``last_downstream_header_rx_byte_received_ns`` marks receipt of all request headers, while
-``last_downstream_rx_byte_received_ns`` marks receipt of the full request. For a header-only
-request, the latter is recorded when the headers end the stream. Envoy records
-``downstream_connection_end_ns`` only if the request is active when the connection closes. It
-records ``last_downstream_ack_received_ns`` when it tracks the final ACK, currently for QUIC. The
-markers do not by themselves measure body buffering or processing.
 
 Compatibility
 --------------------------
@@ -185,8 +168,39 @@ and returns a fail-closed default:
 
 The SDK always guards each callback at the FFI boundary so a panic can never unwind into
 Envoy and corrupt the process, regardless of whether ``CatchUnwind`` is used. The wrapper
-adds graceful filter-level teardown on top of that guard. The affected request or
-connection is terminated. Other traffic is unaffected.
+adds graceful filter-level teardown on top of that guard. An HTTP filter is also torn down by the
+guard without the wrapper, as described below. The affected request or connection is terminated.
+Other traffic is unaffected.
+
+For an HTTP filter the guard fails closed without the wrapper. After a request-path, response-path
+or asynchronous callback panics, the SDK does not call the filter again and returns the stop status
+of each later callback that has one and that the configuration did not disable, and it ends the
+stream once. A request-path callback sends a 500 response, unless a local reply was already sent
+for the stream, and a response-path or asynchronous callback resets the stream. The filter is not
+called again, which includes its stream complete and callout callbacks, so a module that releases
+a resource in one of them cannot rely on it after a panic. A panic in a notification callback, such
+as a watermark or the local reply callback, is only logged, and the filter keeps running.
+
+Error handling (C++ SDK)
+--------------------------
+The C++ SDK catches every exception that a callback throws at the ABI boundary and logs it, so an
+exception never unwinds into Envoy. An HTTP filter fails closed much as the Rust SDK guard does.
+After a request-path, response-path or asynchronous callback throws, the SDK does not call the
+filter again and returns the stop status of each later callback that has one and that the
+configuration did not disable, and it ends the stream once. A request-path callback sends a 500
+response with the response code details ``dynamic_module_filter_exception``, unless the filter sent
+its own local reply, which it then keeps, and a response-path or asynchronous callback resets the
+stream. The SDK never calls the filter's stream complete or callout callbacks after an exception, so
+a resource that one of them releases is released in ``onDestroy`` or the filter's destructor
+instead, which still run. An exception in a notification callback, such as a watermark or the local
+reply callback, is only logged, and the filter keeps running.
+
+A callback that runs inside a notification callback, such as a callout stream callback when the
+module resets that stream from it, cannot end the stream from there when it throws. Inside a
+watermark callback of one of the module's filters, Envoy walks the stream's watermark callbacks, so
+the SDK ends the stream from a scheduled event instead. Inside the local reply callback, the dynamic
+modules filter drops a reset or a reply, so the SDK answers the local reply with a reset, unless the
+filter sent that reply itself and its local reply callback did not ask for a reset.
 
 Getting started
 --------------------------
@@ -199,7 +213,7 @@ Statistics
 
 Dynamic-module extension types that receive a factory context emit the following statistics in the shared ``dynamic_modules.`` namespace.
 These stats track failures encountered while loading the extension's configuration. Extension points created without a factory context, such
-as config validators and the upstream HTTP TCP bridge, cannot emit these shared counters. Each one is tagged with
+as config validators, resource monitors and the upstream HTTP TCP bridge, cannot emit these shared counters. Each one is tagged with
 ``config_name``, set to the configured name of the dynamic-module extension instance — for example the
 :ref:`filter_name
 <envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.filter_name>`

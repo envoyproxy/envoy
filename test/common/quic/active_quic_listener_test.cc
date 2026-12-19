@@ -51,7 +51,6 @@
 #include "quiche/quic/test_tools/quic_dispatcher_peer.h"
 #include "quiche/quic/test_tools/quic_test_utils.h"
 
-using testing::Invoke;
 using testing::Return;
 using testing::ReturnRef;
 using testing::StrictMock;
@@ -101,7 +100,8 @@ protected:
         runtime, worker_index, concurrency, dispatcher, parent, std::move(listen_socket),
         listener_config, quic_config, kernel_worker_routing, enabled, quic_stat_names,
         packets_to_read_to_connection_count_ratio, crypto_server_stream_factory,
-        proof_source_factory, std::move(cid_generator), testWorkerSelector, std::nullopt);
+        proof_source_factory, std::move(cid_generator), testWorkerSelector, std::nullopt,
+        cert_compression_);
   }
 };
 
@@ -181,16 +181,16 @@ protected:
     ON_CALL(udp_listener_config_, packetWriterFactory())
         .WillByDefault(ReturnRef(udp_packet_writer_factory_));
     ON_CALL(udp_packet_writer_factory_, createUdpPacketWriter(_, _, _, _))
-        .WillByDefault(
-            Invoke([&](Network::IoHandle& io_handle, Stats::Scope& scope, Envoy::Event::Dispatcher&,
-                       absl::AnyInvocable<void() &&>) -> Network::UdpPacketWriterPtr {
+        .WillByDefault([&](Network::IoHandle& io_handle, Stats::Scope& scope,
+                           Envoy::Event::Dispatcher&,
+                           absl::AnyInvocable<void() &&>) -> Network::UdpPacketWriterPtr {
 #if UDP_GSO_BATCH_WRITER_COMPILETIME_SUPPORT
-              return std::make_unique<Quic::UdpGsoBatchWriter>(io_handle, scope);
+          return std::make_unique<Quic::UdpGsoBatchWriter>(io_handle, scope);
 #else
-              UNREFERENCED_PARAMETER(scope);
-              return std::make_unique<Network::UdpDefaultWriter>(io_handle);
+          UNREFERENCED_PARAMETER(scope);
+          return std::make_unique<Network::UdpDefaultWriter>(io_handle);
 #endif
-            }));
+        });
   }
 
   void initialize() {
@@ -228,6 +228,7 @@ protected:
     absl::Status creation_status = absl::OkStatus();
     auto factory = std::make_unique<TestActiveQuicListenerFactory>(
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
         creation_status);
     EXPECT_OK(creation_status);
     return factory;
@@ -243,12 +244,12 @@ protected:
         .WillRepeatedly(Return(true));
     EXPECT_CALL(listener_config_.filter_chain_factory_, createNetworkFilterChain(_, _))
         .Times(connection_count)
-        .WillRepeatedly(Invoke([](Network::Connection& connection,
-                                  const Filter::NetworkFilterFactoriesList& filter_factories) {
+        .WillRepeatedly([](Network::Connection& connection,
+                           const Filter::NetworkFilterFactoriesList& filter_factories) {
           EXPECT_EQ(1u, filter_factories.size());
           Server::Configuration::FilterChainUtility::buildFilterChain(connection, filter_factories);
           return true;
-        }));
+        });
     EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose))
         .Times(connection_count);
 
@@ -763,6 +764,7 @@ protected:
     absl::Status creation_status = absl::OkStatus();
     auto factory = std::make_unique<ActiveQuicListenerFactory>(
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, listener_context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
         creation_status);
     EXPECT_OK(creation_status);
     return factory;
@@ -812,24 +814,24 @@ protected:
         options.mutable_connection_id_generator_config()->mutable_typed_config()->PackFrom(
             test::common::config::DummyConfig());
 
-    return std::make_unique<ActiveQuicListenerFactory>(options, concurrency, quic_stat_names_,
-                                                       validation_visitor_, listener_context_,
-                                                       creation_status);
+    return std::make_unique<ActiveQuicListenerFactory>(
+        options, concurrency, quic_stat_names_, validation_visitor_, listener_context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
+        creation_status);
   }
 
   void makeCidGeneratorFactory(absl::StatusOr<Network::Socket::OptionConstSharedPtr> option) {
-    EXPECT_CALL(config_factory_, createQuicConnectionIdGeneratorFactory)
-        .WillOnce(Invoke([this, option]() {
-          auto result = std::make_unique<StrictMock<MockEnvoyQuicConnectionIdGeneratorFactory>>();
-          cid_generator_factory_ = result.get();
+    EXPECT_CALL(config_factory_, createQuicConnectionIdGeneratorFactory).WillOnce([this, option]() {
+      auto result = std::make_unique<StrictMock<MockEnvoyQuicConnectionIdGeneratorFactory>>();
+      cid_generator_factory_ = result.get();
 
-          EXPECT_CALL(*cid_generator_factory_, createCompatibleLinuxBpfSocketOption(2u))
-              .WillOnce(Return(option));
-          EXPECT_CALL(*cid_generator_factory_, getCompatibleConnectionIdWorkerSelector(2u))
-              .WillOnce(Return(default_cid_worker_selector_));
+      EXPECT_CALL(*cid_generator_factory_, createCompatibleLinuxBpfSocketOption(2u))
+          .WillOnce(Return(option));
+      EXPECT_CALL(*cid_generator_factory_, getCompatibleConnectionIdWorkerSelector(2u))
+          .WillOnce(Return(default_cid_worker_selector_));
 
-          return result;
-        }));
+      return result;
+    });
   }
 
   Network::MockListenSocketFactory*
@@ -917,11 +919,11 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, PostsSocketOptions)
   std::vector<Network::Socket*> setopt_sockets;
   EXPECT_CALL(*mock_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_BOUND))
       .Times(2)
-      .WillRepeatedly(Invoke([&setopt_sockets](Network::Socket& socket,
-                                               envoy::config::core::v3::SocketOption::SocketState) {
+      .WillRepeatedly([&setopt_sockets](Network::Socket& socket,
+                                        envoy::config::core::v3::SocketOption::SocketState) {
         setopt_sockets.push_back(&socket);
         return true;
-      }));
+      });
 
   EXPECT_OK(factory_->initializeWorkerRouting(socket_factories_));
 
@@ -948,6 +950,18 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, PostsSocketOptionsF
                           "cannot apply listener factory socket options on socket: ")));
   EXPECT_THAT(status, StatusHelpers::HasStatusMessage(testing::HasSubstr(
                           sockets.back()->connectionInfoProvider().localAddress()->asString())));
+}
+
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, ValidateModeSkipsSockets) {
+  ON_CALL(listener_context_.server_factory_context_.options_, mode())
+      .WillByDefault(Return(Server::Mode::Validate));
+
+  const auto mock_option = std::make_shared<StrictMock<Network::MockSocketOption>>();
+  makeCidGeneratorFactory(mock_option);
+  std::ignore = makeListenSocketFactory({});
+
+  EXPECT_OK(factory_->initializeWorkerRouting(socket_factories_));
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_), cid_generator_factory_);
 }
 
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, InitInCtorWhenFlagOff) {
@@ -1024,12 +1038,12 @@ TEST_P(ActiveQuicListenerTest, DirectQuicPacketWriterCreation) {
   // Expect createQuicPacketWriter to be called, and return our dummy writer.
   FakeQuicPacketWriter* raw_writer = nullptr;
   EXPECT_CALL(quic_packet_writer_factory, createQuicPacketWriter(_, _, _, _, _))
-      .WillOnce(Invoke([&raw_writer](Network::IoHandle&, Stats::Scope&, Envoy::Event::Dispatcher&,
-                                     absl::AnyInvocable<void()>, uint32_t) -> QuicPacketWriterPtr {
+      .WillOnce([&raw_writer](Network::IoHandle&, Stats::Scope&, Envoy::Event::Dispatcher&,
+                              absl::AnyInvocable<void()>, uint32_t) -> QuicPacketWriterPtr {
         auto writer = std::make_unique<FakeQuicPacketWriter>();
         raw_writer = writer.get();
         return writer;
-      }));
+      });
 
   // Initialize the listener. This will trigger createQuicPacketWriter.
   initialize();
@@ -1051,7 +1065,7 @@ TEST_P(ActiveQuicListenerTest, DirectQuicPacketWriterCreationNullWriter) {
   // Expect createQuicPacketWriter to return nullptr.
   EXPECT_CALL(quic_packet_writer_factory, createQuicPacketWriter(_, _, _, _, _))
       .Times(testing::AnyNumber())
-      .WillRepeatedly(testing::InvokeWithoutArgs([]() -> QuicPacketWriterPtr { return nullptr; }));
+      .WillRepeatedly([]() -> QuicPacketWriterPtr { return nullptr; });
 
   listener_factory_ = createQuicListenerFactory(yamlForQuicConfig());
   EXPECT_CALL(listener_config_, filterChainManager())

@@ -39,6 +39,7 @@
 #include "source/common/network/upstream_socket_options_filter_state.h"
 #include "source/common/router/metadatamatchcriteria_impl.h"
 #include "source/common/router/shadow_writer_impl.h"
+#include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/common/stream_info/stream_id_provider_impl.h"
 #include "source/common/stream_info/uint64_accessor_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
@@ -919,6 +920,9 @@ void Filter::onGenericPoolFailure(ConnectionPool::PoolFailureReason reason,
   switch (reason) {
   case ConnectionPool::PoolFailureReason::Overflow:
   case ConnectionPool::PoolFailureReason::LocalConnectionFailure:
+  // A pending timeout does not show that the host failed, so it is a local close, which charges no
+  // host and may be retried within max_connect_attempts.
+  case ConnectionPool::PoolFailureReason::PendingTimeout:
     upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
     break;
   case ConnectionPool::PoolFailureReason::RemoteConnectionFailure:
@@ -951,6 +955,7 @@ void Filter::onGenericPoolReady(StreamInfo::StreamInfo* info,
         upstream_timing.upstream_connect_complete_;
   }
   upstream_ = std::move(upstream);
+  upstream_accounts_for_bytes_ = upstream_->accountsForUpstreamBytes();
   generic_conn_pool_.reset();
   read_callbacks_->upstreamHost(host);
   // No need to set information using address_provider in case routing via Router::UpstreamRequest
@@ -962,6 +967,12 @@ void Filter::onGenericPoolReady(StreamInfo::StreamInfo* info,
   }
   upstream_info.setUpstreamHost(host);
   upstream_info.setUpstreamSslConnection(ssl_info);
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.internal_listener_propagate_close_details")) {
+    // Clear any failure reason recorded by an earlier failed connect attempt so it is not reported
+    // if this established connection later closes.
+    upstream_info.setUpstreamTransportFailureReason("");
+  }
 
   onUpstreamConnection();
   read_callbacks_->continueReading();
@@ -1028,8 +1039,9 @@ TunnelingConfigHelperImpl::TunnelingConfigHelperImpl(
       route_stat_name_storage_("tcpproxy_tunneling", context.scope().symbolTable()),
       // TODO(vikaschoudhary16): figure out which of the following router_config_ members are
       // not required by tcp_proxy and move them to a different class
-      router_config_(context.serverFactoryContext(), route_stat_name_storage_.statName(),
-                     stats_scope, context.serverFactoryContext().clusterManager(),
+      router_config_(context.serverFactoryContext(), stats_scope,
+                     route_stat_name_storage_.statName(), stats_scope,
+                     context.serverFactoryContext().clusterManager(),
                      context.serverFactoryContext().runtime(),
                      context.serverFactoryContext().api().randomGenerator(),
                      std::make_unique<Router::ShadowWriterImpl>(
@@ -1078,14 +1090,24 @@ std::string TunnelingConfigHelperImpl::host(const StreamInfo::StreamInfo& stream
 }
 
 void TunnelingConfigHelperImpl::propagateResponseHeaders(
-    Http::ResponseHeaderMapPtr&& headers,
-    const StreamInfo::FilterStateSharedPtr& filter_state) const {
+    Http::ResponseHeaderMapPtr&& headers, const StreamInfo::FilterStateSharedPtr& filter_state,
+    bool tunnel_established) const {
   if (!propagate_response_headers_) {
     return;
   }
-  filter_state->setData(TunnelResponseHeaders::key(),
-                        std::make_shared<TunnelResponseHeaders>(std::move(headers)),
+  auto response = std::make_shared<TunnelResponseHeaders>(std::move(headers));
+  filter_state->setData(TunnelResponseHeaders::key(), response,
                         StreamInfo::FilterState::LifeSpan::Connection);
+  // On an internal listener, an established tunnel's headers also go to the connection's tunnel
+  // state, where requests using the internal connection read them.
+  if (!tunnel_established) {
+    return;
+  }
+  if (auto* tunnel_state = filter_state->getDataMutable<StreamInfo::InternalConnectionTunnelState>(
+          StreamInfo::InternalConnectionTunnelState::serverKey());
+      tunnel_state != nullptr) {
+    tunnel_state->setResponseHeaders(std::move(response));
+  }
 }
 
 void TunnelingConfigHelperImpl::propagateResponseTrailers(
@@ -1128,7 +1150,9 @@ Network::FilterStatus Filter::onData(Buffer::Instance& data, bool end_stream) {
   }
 
   if (upstream_) {
-    getStreamInfo().getUpstreamBytesMeter()->addWireBytesSent(data.length());
+    if (!upstream_accounts_for_bytes_) {
+      getStreamInfo().getUpstreamBytesMeter()->addWireBytesSent(data.length());
+    }
     upstream_->encodeData(data, end_stream);
     resetIdleTimer(); // TODO(ggreenway) PERF: do we need to reset timer on both send and receive?
   } else if (receive_before_connect_) {
@@ -1162,6 +1186,23 @@ Network::FilterStatus Filter::onData(Buffer::Instance& data, bool end_stream) {
           return Network::FilterStatus::StopIteration;
         }
       }
+    } else if (connect_mode_ == UpstreamConnectMode::ON_DOWNSTREAM_DATA &&
+               !initial_data_received_ && end_stream && early_data_buffer_.length() == 0) {
+      // ON_DOWNSTREAM_DATA never connects upstream for a downstream that half-closes before
+      // sending data. Half-close is enabled, so that FIN is not a RemoteClose, and the session
+      // would otherwise stay open until idle_timeout or max_downstream_connection_duration ends
+      // it, or indefinitely when idle_timeout is 0s and no duration is set.
+      //
+      // Other modes have already started or scheduled an upstream connect, and they flush the
+      // buffered end_stream to it once it connects.
+      ENVOY_CONN_LOG(debug,
+                     "Downstream closed without data before upstream connect; closing connection",
+                     read_callbacks_->connection());
+      config_->stats().downstream_cx_closed_without_data_.inc();
+      read_callbacks_->connection().close(
+          Network::ConnectionCloseType::FlushWrite,
+          StreamInfo::LocalCloseReasons::get().TcpProxyDownstreamClosedWithoutData);
+      return Network::FilterStatus::StopIteration;
     }
 
     // Read-disable downstream when receiving early data to prevent excessive buffering.
@@ -1208,7 +1249,11 @@ Network::FilterStatus Filter::onNewConnection() {
           getStreamInfo().filterState()->getDataReadOnly<StreamInfo::UInt64Accessor>(
               PerConnectionIdleTimeoutMs);
       per_connection_idle_timeout != nullptr) {
-    idle_timeout_ = std::chrono::milliseconds(per_connection_idle_timeout->value());
+    if (per_connection_idle_timeout->value() == 0) {
+      idle_timeout_.reset();
+    } else {
+      idle_timeout_ = std::chrono::milliseconds(per_connection_idle_timeout->value());
+    }
   }
 
   if (idle_timeout_) {
@@ -1325,7 +1370,9 @@ void Filter::onDownstreamEvent(Network::ConnectionEvent event) {
 void Filter::onUpstreamData(Buffer::Instance& data, bool end_stream) {
   ENVOY_CONN_LOG(trace, "upstream connection received {} bytes, end_stream={}",
                  read_callbacks_->connection(), data.length(), end_stream);
-  getStreamInfo().getUpstreamBytesMeter()->addWireBytesReceived(data.length());
+  if (!upstream_accounts_for_bytes_) {
+    getStreamInfo().getUpstreamBytesMeter()->addWireBytesReceived(data.length());
+  }
   getStreamInfo().getDownstreamBytesMeter()->addWireBytesSent(data.length());
   read_callbacks_->connection().write(data, end_stream);
   ASSERT(0 == data.length());
@@ -1409,9 +1456,7 @@ void Filter::onUpstreamEvent(Network::ConnectionEvent event) {
     } else {
       if (read_callbacks_->connection().state() == Network::Connection::State::Open) {
         // Propagate upstream RST to downstream.
-        if (upstream_detected_close_type == StreamInfo::DetectedCloseType::RemoteReset &&
-            Runtime::runtimeFeatureEnabled("envoy.reloadable_features."
-                                           "propagate_upstream_rst_through_tunneled_tcp_proxy")) {
+        if (upstream_detected_close_type == StreamInfo::DetectedCloseType::RemoteReset) {
           ENVOY_CONN_LOG(trace, "TCP:onUpstreamEvent(): propagating upstream RST to downstream",
                          read_callbacks_->connection());
           getStreamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRemoteReset);
@@ -1445,7 +1490,7 @@ void Filter::onUpstreamConnection() {
     // Early data should only happen when receive_before_connect is enabled.
     ASSERT(receive_before_connect_);
 
-    if (early_data_buffer_.length() > 0) {
+    if (early_data_buffer_.length() > 0 && !upstream_accounts_for_bytes_) {
       getStreamInfo().getUpstreamBytesMeter()->addWireBytesSent(early_data_buffer_.length());
     }
     upstream_->encodeData(early_data_buffer_, early_data_end_stream_);

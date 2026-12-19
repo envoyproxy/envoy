@@ -12,6 +12,7 @@
 #include <ossl.h> // For ossl_SSL_SESSION_get0_hostname() (no BoringSSL equivalent exists).
 #endif
 
+#include <atomic>
 #include <future>
 #include <thread>
 
@@ -72,7 +73,7 @@ TEST(SSLTest, test_SSL_CTX_set_select_certificate_cb) {
 
     // Install the callback.
     SSL_CTX_set_select_certificate_cb(
-        ctx.get(), [](const SSL_CLIENT_HELLO* client_hello) -> enum ssl_select_cert_result_t {
+        ctx.get(), [](const SSL_CLIENT_HELLO* client_hello)->enum ssl_select_cert_result_t {
           std::set<uint16_t>* received_ext_types = static_cast<std::set<uint16_t>*>(
               SSL_CTX_get_ex_data(SSL_get_SSL_CTX(client_hello->ssl), 0));
 
@@ -179,19 +180,19 @@ TEST(SSLTest, SSL_CIPHER_get_min_version) {
       {"ECDHE-ECDSA-CHACHA20-POLY1305", TLS1_2_VERSION},
       {"ECDHE-RSA-CHACHA20-POLY1305", TLS1_2_VERSION},
       {"ECDHE-PSK-CHACHA20-POLY1305", TLS1_2_VERSION},
-      {"ECDHE-ECDSA-AES128-SHA", SSL3_VERSION},
-      {"ECDHE-RSA-AES128-SHA", SSL3_VERSION},
-      {"ECDHE-PSK-AES128-CBC-SHA", SSL3_VERSION},
-      {"ECDHE-ECDSA-AES256-SHA", SSL3_VERSION},
-      {"ECDHE-RSA-AES256-SHA", SSL3_VERSION},
-      {"ECDHE-PSK-AES256-CBC-SHA", SSL3_VERSION},
+      {"ECDHE-ECDSA-AES128-SHA", TLS1_VERSION},
+      {"ECDHE-RSA-AES128-SHA", TLS1_VERSION},
+      {"ECDHE-PSK-AES128-CBC-SHA", TLS1_VERSION},
+      {"ECDHE-ECDSA-AES256-SHA", TLS1_VERSION},
+      {"ECDHE-RSA-AES256-SHA", TLS1_VERSION},
+      {"ECDHE-PSK-AES256-CBC-SHA", TLS1_VERSION},
       {"AES128-GCM-SHA256", TLS1_2_VERSION},
       {"AES256-GCM-SHA384", TLS1_2_VERSION},
-      {"AES128-SHA", SSL3_VERSION},
-      {"PSK-AES128-CBC-SHA", SSL3_VERSION},
-      {"AES256-SHA", SSL3_VERSION},
-      {"PSK-AES256-CBC-SHA", SSL3_VERSION},
-      {"DES-CBC3-SHA", SSL3_VERSION},
+      {"AES128-SHA", TLS1_VERSION},
+      {"PSK-AES128-CBC-SHA", TLS1_VERSION},
+      {"AES256-SHA", TLS1_VERSION},
+      {"PSK-AES256-CBC-SHA", TLS1_VERSION},
+      {"DES-CBC3-SHA", TLS1_VERSION},
   };
 
   bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
@@ -252,6 +253,52 @@ TEST(SSLTest, SSL_set_ocsp_response) {
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), response1, sizeof(response1)));
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), response2, sizeof(response2)));
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), nullptr, 0));
+}
+
+TEST(SSLTest, SSL_set1_group_ids) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  const uint16_t groups[]{SSL_GROUP_X25519, SSL_GROUP_SECP256R1};
+  EXPECT_TRUE(SSL_set1_group_ids(ssl.get(), groups, 2));
+
+  // An id that no group has is refused, and the groups are as they were.
+  const uint16_t unknown[]{SSL_GROUP_X25519, 0xffff};
+  EXPECT_FALSE(SSL_set1_group_ids(ssl.get(), unknown, 2));
+}
+
+TEST(SSLTest, SSL_set_options) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  // It returns the options as they are after.
+  EXPECT_TRUE(SSL_set_options(ssl.get(), SSL_OP_NO_TICKET) & SSL_OP_NO_TICKET);
+  EXPECT_TRUE(SSL_set_options(ssl.get(), SSL_OP_CIPHER_SERVER_PREFERENCE) & SSL_OP_NO_TICKET);
+}
+
+#ifdef BSSL_COMPAT
+// Handshake hints are for BoringSSL's split handshake, which OpenSSL has nothing like: nothing
+// is made, and none are taken. BoringSSL itself does, so this is only for the compat layer.
+TEST(SSLTest, handshake_hints_are_not_supported) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  bssl::ScopedCBB cbb;
+  ASSERT_TRUE(CBB_init(cbb.get(), 16));
+  EXPECT_FALSE(SSL_serialize_capabilities(ssl.get(), cbb.get()));
+
+  const uint8_t hints[]{1, 2, 3};
+  EXPECT_FALSE(SSL_set_handshake_hints(ssl.get(), hints, sizeof(hints)));
+}
+#endif // BSSL_COMPAT
+
+// The compat layer cannot send post-handshake alerts on OpenSSL; it must
+// return an error instead of terminating the process.
+TEST(SSLTest, SSL_send_fatal_alert) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  EXPECT_EQ(-1, SSL_send_fatal_alert(ssl.get(), SSL_AD_ACCESS_DENIED));
 }
 
 TEST(SSLTest, SSL_SESSION_should_be_single_use) {
@@ -375,7 +422,6 @@ TEST(SSLTest, test_SSL_CTX_set_strict_cipher_list) {
   ASSERT_EQ(0, SSL_CTX_set_strict_cipher_list(ctx.get(), "rubbish:garbage"));
 }
 
-
 // Check that SSL_CTX_set_strict_cipher_list() accepts BoringSSL's Equal
 // Preference Group syntax (the []| characters).
 //
@@ -392,11 +438,10 @@ TEST(SSLTest, test_SSL_CTX_set_strict_cipher_list) {
 TEST(SSLTest, test_SSL_CTX_set_strict_cipher_list_equal_preference_groups) {
   bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
 
-  const std::string input =
-    "[ECDHE-ECDSA-AES128-GCM-SHA256|ECDHE-ECDSA-CHACHA20-POLY1305]:"
-    "[ECDHE-RSA-AES128-GCM-SHA256|ECDHE-RSA-CHACHA20-POLY1305]:"
-    "ECDHE-ECDSA-AES256-GCM-SHA384:"
-    "ECDHE-RSA-AES256-GCM-SHA384:";
+  const std::string input = "[ECDHE-ECDSA-AES128-GCM-SHA256|ECDHE-ECDSA-CHACHA20-POLY1305]:"
+                            "[ECDHE-RSA-AES128-GCM-SHA256|ECDHE-RSA-CHACHA20-POLY1305]:"
+                            "ECDHE-ECDSA-AES256-GCM-SHA384:"
+                            "ECDHE-RSA-AES256-GCM-SHA384:";
 
   ASSERT_EQ(1, SSL_CTX_set_strict_cipher_list(ctx.get(), input.c_str()));
 
@@ -578,7 +623,7 @@ struct Curves {
 
 class SSLTestWithCurves : public testing::TestWithParam<Curves> {};
 
-TEST_P(SSLTestWithCurves, test_SSL_get_curve_id) {
+TEST_P(SSLTestWithCurves, TestSslGetCurveId) {
   TempFile server_2_key_pem{server_2_key_pem_str};
   TempFile server_2_cert_chain_pem{server_2_cert_chain_pem_str};
 
@@ -658,11 +703,10 @@ TEST_P(SSLTestWithCurves, test_SSL_get_curve_id) {
 
 INSTANTIATE_TEST_SUITE_P(
     SSLTestWithCurves, SSLTestWithCurves,
-    ::testing::Values(
-        Curves{SN_secp384r1 ":" SN_secp521r1 ":" SN_X25519 ":" SN_X9_62_prime256v1,
-               SN_secp521r1, SSL_CURVE_SECP521R1},
-        Curves{SN_secp384r1 ":" SN_secp521r1 ":" SN_X25519 ":" SN_X9_62_prime256v1,
-               SN_X9_62_prime256v1, SSL_CURVE_SECP256R1}));
+    ::testing::Values(Curves{SN_secp384r1 ":" SN_secp521r1 ":" SN_X25519 ":" SN_X9_62_prime256v1,
+                             SN_secp521r1, SSL_CURVE_SECP521R1},
+                      Curves{SN_secp384r1 ":" SN_secp521r1 ":" SN_X25519 ":" SN_X9_62_prime256v1,
+                             SN_X9_62_prime256v1, SSL_CURVE_SECP256R1}));
 
 TEST(SSLTest, test_SSL_get_curve_name) {
   EXPECT_STREQ("P-256", SSL_get_curve_name(SSL_CURVE_SECP256R1));
@@ -688,7 +732,9 @@ struct Sigalgs {
 
 class SSLTestWithSigalgs : public testing::TestWithParam<Sigalgs> {};
 
-TEST_P(SSLTestWithSigalgs, test_SSL_get_peer_signature_algorithm) {
+static std::atomic<uint16_t> server_sigalg_used{0};
+
+TEST_P(SSLTestWithSigalgs, TestSSLGetPeerSignatureAlgorithm) {
   TempFile server_2_key_pem{server_2_key_pem_str};
   TempFile server_2_cert_chain_pem{server_2_cert_chain_pem_str};
 
@@ -708,6 +754,12 @@ TEST_P(SSLTestWithSigalgs, test_SSL_get_peer_signature_algorithm) {
       ASSERT_EQ(1, SSL_CTX_set1_sigalgs_list(ctx.get(), sigalgs.server_sigalgs))
           << ERR_error_string(ERR_get_error(), nullptr);
     }
+    server_sigalg_used = 0;
+    SSL_CTX_set_info_callback(ctx.get(), [](const SSL* ssl, int type, int) {
+      if (type == SSL_CB_HANDSHAKE_DONE) {
+        server_sigalg_used = SSL_get_signature_algorithm_used(ssl);
+      }
+    });
     bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
 
     struct sockaddr_in addr;
@@ -728,6 +780,7 @@ TEST_P(SSLTestWithSigalgs, test_SSL_get_peer_signature_algorithm) {
     ASSERT_EQ(1, SSL_set_fd(ssl.get(), client));
     ASSERT_EQ(1, SSL_accept(ssl.get())) << ERR_error_string(ERR_get_error(), nullptr);
     ASSERT_EQ(1, SSL_is_server(ssl.get()));
+    ASSERT_EQ(sigalgs.expected_sigalg, server_sigalg_used);
 
     char buf[sizeof(MESSAGE)];
     ASSERT_EQ(sizeof(MESSAGE), SSL_read(ssl.get(), buf, sizeof(buf)));
@@ -1170,14 +1223,13 @@ TEST(SSLTest, test_SSL_set1_curves_list) {
   struct {
     const char* curves;
     int expected_result;
-  } test_strings[]{
-      {SN_secp384r1 ":" SN_secp521r1 ":" SN_X25519 ":" SN_X9_62_prime256v1, 1},
-      {"P-521:P-256:X25519", 1},
-      {"P-521:P-25:X25519", 0},
-      {"no:valid:curves", 0},
-      {":", 0},
-      {":::", 0},
-      {"", 0}};
+  } test_strings[]{{SN_secp384r1 ":" SN_secp521r1 ":" SN_X25519 ":" SN_X9_62_prime256v1, 1},
+                   {"P-521:P-256:X25519", 1},
+                   {"P-521:P-25:X25519", 0},
+                   {"no:valid:curves", 0},
+                   {":", 0},
+                   {":::", 0},
+                   {"", 0}};
 
   for (const auto& test_string : test_strings) {
     bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_server_method()));
@@ -2033,7 +2085,7 @@ TEST(SSLTest, test_SSL_CTX_set_custom_verify_alert_codes) {
     // specified TLS alert to the server and cause a handshake failure.
     SSL_CTX_set_custom_verify(
         client_ctx.get(), SSL_VERIFY_PEER,
-        [](SSL * ssl, uint8_t * out_alert) -> enum ssl_verify_result_t {
+        [](SSL * ssl, uint8_t* out_alert)->enum ssl_verify_result_t {
           *out_alert = *static_cast<uint8_t*>(SSL_get_app_data(ssl));
           return ssl_verify_invalid;
         });
@@ -2183,15 +2235,14 @@ TEST(SSLTest, test_SSL_get_all_group_names) {
   }
 }
 
-
 struct SSLFunc {
-  const char *name;
-  void (*func)(SSL *ssl);
+  const char* name;
+  void (*func)(SSL* ssl);
 };
 
 class SSLTestWithSSLFunc : public testing::TestWithParam<SSLFunc> {};
 
-TEST_P(SSLTestWithSSLFunc, test_func_clears_error_queue) {
+TEST_P(SSLTestWithSSLFunc, TestFuncClearsErrorQueue) {
   bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
   bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
 
@@ -2208,7 +2259,7 @@ TEST_P(SSLTestWithSSLFunc, test_func_clears_error_queue) {
   // none of them are our stale SSL_R_BAD_SIGNATURE error.
   while (unsigned long e = ERR_get_error()) {
     EXPECT_NE(ERR_GET_REASON(e), SSL_R_BAD_SIGNATURE)
-     << GetParam().name << " did not clear the stale error";
+        << GetParam().name << " did not clear the stale error";
   }
 }
 
@@ -2223,34 +2274,24 @@ TEST_P(SSLTestWithSSLFunc, test_func_clears_error_queue) {
 // - SSL_key_update()
 // - DTLSv1_handle_timeout()
 INSTANTIATE_TEST_SUITE_P(SSLTestWithSSLFunc, SSLTestWithSSLFunc,
-  ::testing::Values(
-    SSLFunc {
-      "SSL_do_handshake()",
-      [](SSL *ssl) {
-        SSL_do_handshake(ssl);
-      },
-    },
-    SSLFunc {
-      "SSL_read()",
-      [](SSL *ssl) {
-        char buf[1];
-        SSL_read(ssl, buf, sizeof(buf));
-      },
-    },
-    SSLFunc {
-      "SSL_write()",
-      [](SSL *ssl) {
-        char buf[1];
-        SSL_write(ssl, buf, sizeof(buf));
-      }
-    },
-    SSLFunc {
-      "SSL_shutdown()",
-      [](SSL *ssl) {
-        SSL_shutdown(ssl);
-      }
-    }
-));
+                         ::testing::Values(
+                             SSLFunc{
+                                 "SSL_do_handshake()",
+                                 [](SSL* ssl) { SSL_do_handshake(ssl); },
+                             },
+                             SSLFunc{
+                                 "SSL_read()",
+                                 [](SSL* ssl) {
+                                   char buf[1];
+                                   SSL_read(ssl, buf, sizeof(buf));
+                                 },
+                             },
+                             SSLFunc{"SSL_write()",
+                                     [](SSL* ssl) {
+                                       char buf[1];
+                                       SSL_write(ssl, buf, sizeof(buf));
+                                     }},
+                             SSLFunc{"SSL_shutdown()", [](SSL* ssl) { SSL_shutdown(ssl); }}));
 
 // A custom BIO backed by a raw fd. This mimics Envoy's io_handle_bio pattern.
 // The read callback returns 0 on EOF without setting any OpenSSL-specific EOF
@@ -2361,7 +2402,7 @@ TEST(SSLTest, test_custom_bio_eof) {
   // The error should be either SYSCALL (BoringSSL's typical EOF indication,
   // with errno 0) or ZERO_RETURN (clean shutdown).
   EXPECT_TRUE((err == SSL_ERROR_SYSCALL) || (err == SSL_ERROR_ZERO_RETURN))
-                    << "SSL_get_error returned " << err;
+      << "SSL_get_error returned " << err;
 
   // The error stack must be empty — a transport EOF is not a protocol error.
   // SSL_ERROR_SSL would push errors onto the stack; EOF should not.

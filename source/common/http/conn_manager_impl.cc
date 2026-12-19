@@ -231,9 +231,7 @@ ConnectionManagerImpl::ConnectionManagerImpl(
           runtime_.snapshot().getInteger(ConnectionManagerImpl::MaxRequestsPerIoCycle, UINT32_MAX)),
       direction_(direction), server_context_(server_context),
       use_connection_event_drain_(
-          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.use_connection_event_drain")),
-      allow_upstream_half_close_(Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.allow_multiplexed_upstream_half_close")) {
+          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.use_connection_event_drain")) {
   ENVOY_LOG_ONCE_IF(
       trace, accept_new_http_stream_ == nullptr,
       "LoadShedPoint envoy.load_shed_points.http_connection_manager_decode_headers is not "
@@ -529,6 +527,7 @@ RequestDecoder& ConnectionManagerImpl::newStream(ResponseEncoder& response_encod
       *this, response_encoder.getStream().bufferLimit(), std::move(downstream_stream_account));
 
   accumulated_requests_++;
+  idle_since_drain_start_ = false;
   if (config_->maxRequestsPerConnection() > 0 &&
       accumulated_requests_ >= config_->maxRequestsPerConnection()) {
     if (codec_->protocol() < Protocol::Http2) {
@@ -982,7 +981,12 @@ void ConnectionManagerImpl::onDrainTimeout() {
   ASSERT(drain_state_ != DrainState::NotDraining);
   codec_->goAway();
   drain_state_ = DrainState::Closing;
-  checkForDeferredClose(false);
+  // An HTTP/1 connection that carried no request while draining has no response for the client to
+  // read, so delaying the close would only hold the socket open and ignore any request sent on it.
+  checkForDeferredClose(
+      /*skip_delay_close=*/idle_since_drain_start_ && codec_->protocol() < Protocol::Http2 &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain"));
   // Only once the end of the drain window is near: a drain sequence started earlier (e.g. by a
   // response) must not cut the tunneling streams short while other traffic on the connection can
   // still complete normally.
@@ -1938,6 +1942,7 @@ void ConnectionManagerImpl::ActiveStream::disarmRequestTimeout() {
 void ConnectionManagerImpl::startDrainSequence() {
   ASSERT(drain_state_ == DrainState::NotDraining);
   drain_state_ = DrainState::Draining;
+  idle_since_drain_start_ = streams_.empty();
   codec_->shutdownNotice();
   drain_timer_ = dispatcher_->createTimer([this]() -> void { onDrainTimeout(); });
   drain_timer_->enableTimer(config_->drainTimeout());
@@ -2591,6 +2596,27 @@ ConnectionManagerImpl::ActiveStream::routeSharedPtr(const Router::RouteCallback&
   return cached_route_.value();
 }
 
+Router::RouteConstSharedPtr
+ConnectionManagerImpl::ActiveStream::findRoute(const RequestHeaderMap& headers) const {
+  if (route_cache_blocked_) {
+    return nullptr;
+  }
+  Router::ConfigConstSharedPtr route_config = snapped_route_config_;
+  if (connection_manager_.config_->isRoutable() &&
+      connection_manager_.config_->scopedRouteConfigProvider() != nullptr &&
+      connection_manager_.config_->scopeKeyBuilder().has_value()) {
+    if (snapped_scoped_routes_config_ == nullptr) {
+      return nullptr;
+    }
+    auto scope_key = connection_manager_.config_->scopeKeyBuilder()->computeScopeKey(headers);
+    route_config = snapped_scoped_routes_config_->getRouteConfig(scope_key);
+  }
+  if (route_config == nullptr) {
+    return nullptr;
+  }
+  return route_config->route(nullptr, headers, filter_manager_.streamInfo(), stream_id_).route;
+}
+
 void ConnectionManagerImpl::ActiveStream::setRoute(Router::RouteConstSharedPtr route) {
   Router::VirtualHostRoute vhost_route;
   if (route != nullptr) {
@@ -2790,12 +2816,8 @@ void ConnectionManagerImpl::ActiveStream::recreateStream(
   ENVOY_EXECUTION_SCOPE(trackedStream(), active_span_.get());
   ResponseEncoder* response_encoder = response_encoder_;
 
-  Buffer::InstancePtr request_data = std::make_unique<Buffer::OwnedImpl>();
-  const auto& buffered_request_data = filter_manager_.bufferedRequestData();
-  const bool proxy_body = buffered_request_data != nullptr && buffered_request_data->length() > 0;
-  if (proxy_body) {
-    request_data->move(*buffered_request_data);
-  }
+  Buffer::InstancePtr request_data = filter_manager_.takeBufferedRequestData();
+  const bool proxy_body = request_data != nullptr && request_data->length() > 0;
 
   // Null after move(): draining the WatermarkBuffer may synchronously fire
   // onDecoderFilterBelowWriteBufferLowWatermark which needs a valid encoder.

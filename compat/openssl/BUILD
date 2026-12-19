@@ -1,8 +1,49 @@
+load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("//bazel:toolchains.bzl", "LIBCLANG_CPP", "LIBLLVM")
-load("//compat/openssl:bazel/rules.bzl", "mapping_func_filegroup", "patched_bssl_filegroup")
+load("//compat/openssl:bazel/rules.bzl", "mapping_func_filegroup", "openssl_include_dir", "patched_bssl_filegroup")
 
 licenses(["notice"])  # Apache 2
+
+# Must match the major version of the @openssl module, as ossl_dlopen() loads
+# libcrypto.so.<major> and libssl.so.<major>.
+OPENSSL_SOVERSION = "3"
+
+# OpenSSL shared libraries, built from the @openssl module's static libraries.
+# They are only loaded at runtime with dlopen() (see source/ossl_dlutil.c), so
+# they are a *data* dependency of :bssl-compat, never a link dependency.
+cc_shared_library(
+    name = "libcrypto",
+    shared_lib_name = "libcrypto.so." + OPENSSL_SOVERSION,
+    user_link_flags = ["-Wl,-soname,libcrypto.so." + OPENSSL_SOVERSION],
+    visibility = ["//visibility:private"],
+    deps = ["@openssl//:crypto"],
+)
+
+cc_shared_library(
+    name = "libssl",
+    dynamic_deps = [":libcrypto"],
+    shared_lib_name = "libssl.so." + OPENSSL_SOVERSION,
+    user_link_flags = ["-Wl,-soname,libssl.so." + OPENSSL_SOVERSION],
+    visibility = ["//visibility:private"],
+    deps = ["@openssl//:ssl"],
+)
+
+filegroup(
+    name = "openssl_libs",
+    srcs = [
+        ":libcrypto",
+        ":libssl",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+# Directory containing OpenSSL's public headers as openssl/*.h, for the prefixer.
+openssl_include_dir(
+    name = "openssl_include",
+    lib = "@openssl//:ssl",
+    visibility = ["//visibility:private"],
+)
 
 # This genrule runs the prefixer tool to process OpenSSL headers.
 # It generates:
@@ -12,7 +53,7 @@ licenses(["notice"])  # Apache 2
 genrule(
     name = "prefixed_ossl_source",
     srcs = [
-        "@openssl//:include",
+        ":openssl_include",
         "@llvm_toolchain_llvm//:include",
     ],
     outs = [
@@ -180,7 +221,7 @@ genrule(
 
         # Run the prefixer with absolute source path and relative output path
         $(location //compat/openssl/prefixer:prefixer) \
-            --src-path "$(location @openssl//:include)" \
+            --src-path "$(location :openssl_include)" \
             --src-incl "openssl/*.h" \
             --src-skip "openssl/asn1_mac.h" \
             --src-skip "openssl/opensslconf-*.h" \
@@ -295,6 +336,7 @@ patched_bssl_filegroup(
         "include/openssl/srtp.h",
         "include/openssl/ssl.h",
         "include/openssl/ssl3.h",
+        "include/openssl/ssl_deprecated.h",
         "include/openssl/stack.h",
         "include/openssl/target.h",
         "include/openssl/thread.h",
@@ -364,6 +406,7 @@ mapping_func_filegroup(
         "BIO_ctrl_get_read_request",
         "BIO_ctrl_get_write_guarantee",
         "BIO_ctrl",
+        "BIO_dup_ref",
         "BIO_eof",
         "BIO_free_all",
         "BIO_free",
@@ -374,6 +417,7 @@ mapping_func_filegroup(
         "BIO_get_shutdown",
         "BIO_gets",
         "BIO_mem_contents",
+        "BIO_meth_free",
         "BIO_meth_new",
         "BIO_meth_set_create",
         "BIO_meth_set_ctrl",
@@ -418,6 +462,7 @@ mapping_func_filegroup(
         "BN_add_word",
         "BN_bin2bn",
         "BN_bn2bin_padded",
+        "BN_bn2binpad",
         "BN_bn2dec",
         "BN_bn2hex",
         "BN_cmp_word",
@@ -524,6 +569,7 @@ mapping_func_filegroup(
         "EVP_PKEY_CTX_set_rsa_mgf1_md",
         "EVP_PKEY_CTX_set_rsa_oaep_md",
         "EVP_PKEY_CTX_set_rsa_padding",
+        "EVP_PKEY_dup_ref",
         "EVP_PKEY_encrypt_init",
         "EVP_PKEY_encrypt",
         "EVP_PKEY_free",
@@ -682,8 +728,10 @@ mapping_func_filegroup(
         "SSL_CTX_set_custom_verify",
         "SSL_CTX_set_reverify_on_resume",
         "SSL_CTX_set_ex_data",
+        "SSL_CTX_set_info_callback",
         "SSL_CTX_set_keylog_callback",
         "SSL_CTX_set_max_proto_version",
+        "SSL_CTX_set_max_send_fragment",
         "SSL_CTX_set_min_proto_version",
         "SSL_CTX_set_next_proto_select_cb",
         "SSL_CTX_set_next_protos_advertised_cb",
@@ -748,6 +796,7 @@ mapping_func_filegroup(
         "SSL_get_signature_algorithm_digest",
         "SSL_get_signature_algorithm_key_type",
         "SSL_get_signature_algorithm_name",
+        "SSL_get_signature_algorithm_used",
         "SSL_get_SSL_CTX",
         "SSL_get_verify_result",
         "SSL_get_version",
@@ -765,6 +814,7 @@ mapping_func_filegroup(
         "SSL_read",
         "SSL_select_next_proto",
         "SSL_send_fatal_alert",
+        "SSL_serialize_capabilities",
         "SSL_SESSION_free",
         "SSL_SESSION_from_bytes",
         "SSL_SESSION_get_id",
@@ -788,10 +838,12 @@ mapping_func_filegroup(
         "SSL_set_connect_state",
         "SSL_set_ex_data",
         "SSL_set_fd",
+        "SSL_set_handshake_hints",
         "SSL_set_info_callback",
         "SSL_set_max_proto_version",
         "SSL_set_min_proto_version",
         "SSL_set_ocsp_response",
+        "SSL_set_options",
         "SSL_set_quiet_shutdown",
         "SSL_set_renegotiate_mode",
         "SSL_set_session_id_context",
@@ -804,10 +856,12 @@ mapping_func_filegroup(
         "SSL_set0_rbio",
         "SSL_set0_wbio",
         "SSL_set1_curves_list",
+        "SSL_set1_group_ids",
         "SSL_set1_sigalgs_list",
         "SSL_shutdown",
         "SSL_state_string_long",
         "SSL_state_string",
+        "SSL_used_hello_retry_request",
         "SSL_version",
         "SSL_write",
         "TLS_client_method",
@@ -817,10 +871,13 @@ mapping_func_filegroup(
         "TLS_with_buffers_method",
         "X509_add1_ext_i2d",
         "X509_alias_get0",
+        "X509_chain_up_ref",
         "X509_cmp",
         "X509_cmp_current_time",
         "X509_CRL_cmp",
+        "X509_CRL_digest",
         "X509_CRL_dup",
+        "X509_CRL_dup_ref",
         "X509_CRL_free",
         "X509_CRL_get_ext_by_NID",
         "X509_CRL_get_ext",
@@ -829,6 +886,7 @@ mapping_func_filegroup(
         "X509_CRL_up_ref",
         "X509_CRL_verify",
         "X509_digest",
+        "X509_dup_ref",
         "X509_EXTENSION_get_data",
         "X509_EXTENSION_get_object",
         "X509_free",
@@ -907,6 +965,7 @@ mapping_func_filegroup(
         "X509_VERIFY_PARAM_get_flags",
         "X509_VERIFY_PARAM_set_depth",
         "X509_VERIFY_PARAM_set_flags",
+        "X509_VERIFY_PARAM_set_time",
         "X509_VERIFY_PARAM_set_time_posix",
         "X509_VERIFY_PARAM_set1",
         "X509_verify",
@@ -926,9 +985,12 @@ cc_library(
         "source/CRYPTO_BUFFER.h",
         "source/SSL_CTX_set_select_certificate_cb.h",
         "source/SSL_get_curve_name.cc",
-        "source/ssl_compliance_policy.h",
+        "source/custom_bio.cc",
+        "source/custom_bio.h",
         "source/err.cc",
         "source/ext_SSL_get_all_async_fds.c",
+        "source/group_ids.c",
+        "source/group_ids.h",
         "source/iana_2_ossl_names.cc",
         "source/iana_2_ossl_names.h",
         "source/internal.h",
@@ -938,15 +1000,17 @@ cc_library(
         "source/ossl_dlutil.h",
         "source/override.cc",
         "source/override.h",
+        "source/sigalg_from_nids.c",
+        "source/sigalg_from_nids.h",
+        "source/ssl_compliance_policy.h",
         "source/stack.c",
-        "source/custom_bio.h",
-        "source/custom_bio.cc",
     ],
+    copts = ["-fvisibility=hidden"],
 
     # Add the OpenSSL shared libraries as a *data* dependency, so they get
     # propagated to dependant targets, and made available in their runfiles
     # directory when they run, so libbssl-compat.a can dlopen() them.
-    data = ["@openssl//:libs"],
+    data = [":openssl_libs"],
     includes = [
         ".",
         "include",
@@ -954,6 +1018,12 @@ cc_library(
     ],
     linkopts = ["-ldl"],
     linkstatic = True,
+    local_defines = [
+        'OSSL_RUNFILES_LIB_DIR=\\"%s/%s\\"' % (
+            repo_name() or "_main",
+            package_name(),
+        ),
+    ],
     visibility = ["//visibility:public"],
 )
 

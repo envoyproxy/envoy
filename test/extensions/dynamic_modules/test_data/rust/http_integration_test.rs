@@ -42,14 +42,14 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
     "http_callouts" => Some(Box::new(HttpCalloutsFilterConfig {
       cluster_name: String::from_utf8(config.to_owned()).unwrap(),
     })),
+    "load_shed_point" => Some(Box::new(LoadShedPointFilterConfig {
+      load_shed_point: envoy_filter_config
+        .get_load_shed_point(std::str::from_utf8(config).unwrap()),
+    })),
     "send_response" => Some(Box::new(SendResponseHttpFilterConfig::new(config))),
     "http_filter_scheduler" => Some(Box::new(HttpFilterSchedulerConfig {})),
+    "continue_replay_stops_again" => Some(Box::new(ContinueReplayStopsAgainConfig {})),
     "span_across_callbacks" => Some(Box::new(SpanAcrossCallbacksConfig {})),
-    "early_response_during_upload" => Some(Box::new(EarlyResponseDuringUploadConfig {
-      response_pause_total: envoy_filter_config
-        .define_counter("response_pause_total")
-        .unwrap(),
-    })),
     "fake_external_cache" => Some(Box::new(FakeExternalCachingFilterConfig {})),
     "stats_callbacks" => {
       let config = String::from_utf8(config.to_owned()).unwrap();
@@ -219,7 +219,10 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
   }
 }
 
-fn new_http_filter_per_route_config_fn(name: &str, config: &[u8]) -> Option<Box<dyn Any>> {
+fn new_http_filter_per_route_config_fn(
+  name: &str,
+  config: &[u8],
+) -> Option<Box<dyn Any + Send + Sync>> {
   match name {
     "per_route_config" => Some(Box::new(PerRoutePerRouteFilterConfig {
       value: String::from_utf8(config.to_owned()).unwrap(),
@@ -924,7 +927,7 @@ impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for PerRouteFilterConfig {
 }
 struct PerRouteFilter {
   value: String,
-  per_route_config: RefCell<Option<std::sync::Arc<dyn Any>>>,
+  per_route_config: RefCell<Option<std::sync::Arc<dyn Any + Send + Sync>>>,
 }
 
 struct PerRoutePerRouteFilterConfig {
@@ -1115,6 +1118,50 @@ impl Drop for BodyCallbacksFilter {
   fn drop(&mut self) {
     assert!(self.seen_request_body.get());
     assert!(self.seen_response_body.get());
+  }
+}
+
+/// Creates filters that send a local reply when the load shed point named in the filter config
+/// sheds the request. Otherwise the filters tell the upstream in a request header whether they got
+/// the load shed point.
+struct LoadShedPointFilterConfig {
+  load_shed_point: Option<Box<dyn EnvoyLoadShedPoint>>,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for LoadShedPointFilterConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(LoadShedPointFilter {
+      has_load_shed_point: self.load_shed_point.is_some(),
+      shed_load: self
+        .load_shed_point
+        .as_ref()
+        .is_some_and(|load_shed_point| load_shed_point.should_shed_load()),
+    })
+  }
+}
+
+struct LoadShedPointFilter {
+  has_load_shed_point: bool,
+  shed_load: bool,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for LoadShedPointFilter {
+  fn on_request_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    if !self.shed_load {
+      let presence: &[u8] = if self.has_load_shed_point {
+        b"present"
+      } else {
+        b"absent"
+      };
+      envoy_filter.set_request_header("x-load-shed-point", presence);
+      return envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue;
+    }
+    envoy_filter.send_response(503, &[], Some(b"shed"), None);
+    envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
   }
 }
 
@@ -1355,6 +1402,96 @@ impl Drop for HttpFilterScheduler {
   }
 }
 
+struct ContinueReplayStopsAgainConfig {}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for ContinueReplayStopsAgainConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(ContinueReplayStopsAgainFilter {
+      scheduler: RefCell::new(None),
+      ticker: RefCell::new(None),
+      continued: Arc::new(AtomicBool::new(false)),
+      in_continue: Cell::new(false),
+      replayed_body_stops: Cell::new(0),
+    })
+  }
+}
+
+/// The size of the request body the test sends.
+const CONTINUE_REPLAY_BODY_SIZE: usize = 10;
+
+/// This stops all iteration at the request headers and continues once the whole request body is
+/// buffered, so Envoy replays the body into on_request_body from inside the continue. That hook
+/// appends one byte, so the upstream sees that the replay ran, stops the request again and
+/// schedules a second continue, which has to reach Envoy for the request to go upstream.
+struct ContinueReplayStopsAgainFilter {
+  scheduler: RefCell<Option<Box<dyn EnvoyHttpFilterScheduler>>>,
+  // Commits event 1 every millisecond until the filter continues. Committing it again from
+  // on_scheduled would run it again in the same event loop iteration, before the worker reads
+  // the rest of the body.
+  ticker: RefCell<Option<std::thread::JoinHandle<()>>>,
+  continued: Arc<AtomicBool>,
+  in_continue: Cell<bool>,
+  replayed_body_stops: Cell<u32>,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for ContinueReplayStopsAgainFilter {
+  fn on_request_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    *self.scheduler.borrow_mut() = Some(Box::new(envoy_filter.new_scheduler()));
+    let ticker_scheduler = envoy_filter.new_scheduler();
+    let continued = self.continued.clone();
+    *self.ticker.borrow_mut() = Some(std::thread::spawn(move || {
+      while !continued.load(Ordering::SeqCst) {
+        ticker_scheduler.commit(1);
+        std::thread::sleep(Duration::from_millis(1));
+      }
+    }));
+    envoy_dynamic_module_type_on_http_filter_request_headers_status::StopAllIterationAndBuffer
+  }
+
+  fn on_request_body(
+    &self,
+    envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_body_status {
+    if self.in_continue.get() && self.replayed_body_stops.get() == 0 {
+      self.replayed_body_stops.set(1);
+      envoy_filter.append_received_request_body(b"x");
+      if let Some(scheduler) = self.scheduler.borrow().as_ref() {
+        scheduler.commit(2);
+      }
+      return envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationAndBuffer;
+    }
+    envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
+  }
+
+  fn on_scheduled(&self, envoy_filter: &mut EHF, event_id: u64) {
+    if event_id == 1 {
+      if self.continued.load(Ordering::SeqCst)
+        || envoy_filter.get_buffered_request_body_size() < CONTINUE_REPLAY_BODY_SIZE
+      {
+        return;
+      }
+      self.continued.store(true, Ordering::SeqCst);
+    }
+    self.in_continue.set(true);
+    envoy_filter.continue_decoding();
+    self.in_continue.set(false);
+  }
+}
+
+impl Drop for ContinueReplayStopsAgainFilter {
+  fn drop(&mut self) {
+    self.continued.store(true, Ordering::SeqCst);
+    if let Some(ticker) = self.ticker.borrow_mut().take() {
+      ticker.join().expect("Failed to join thread");
+    }
+  }
+}
+
 struct SpanAcrossCallbacksConfig {}
 
 impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for SpanAcrossCallbacksConfig {
@@ -1403,65 +1540,6 @@ impl Drop for SpanAcrossCallbacksFilter {
   fn drop(&mut self) {
     if let Some(thread) = self.thread_handle.borrow_mut().take() {
       thread.join().expect("Failed to join thread");
-    }
-  }
-}
-
-const EVENT_RESUME_ENCODING: u64 = 1;
-
-struct EarlyResponseDuringUploadConfig {
-  response_pause_total: EnvoyCounterId,
-}
-
-impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for EarlyResponseDuringUploadConfig {
-  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
-    Box::new(EarlyResponseDuringUploadFilter {
-      response_pause_total: self.response_pause_total,
-      resume_scheduled: Cell::new(false),
-    })
-  }
-}
-
-/// Reproduces the early-response-during-upload wedge. The upstream response is held at
-/// on_response_headers while the client keeps uploading. A request body chunk then continues the
-/// decode direction, after which the held response is resumed from on_scheduled via
-/// continue_encoding. A single shared continue flag let the decode-side continue suppress that
-/// resume and wedge the held response.
-struct EarlyResponseDuringUploadFilter {
-  response_pause_total: EnvoyCounterId,
-  resume_scheduled: Cell<bool>,
-}
-
-impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for EarlyResponseDuringUploadFilter {
-  fn on_request_body(
-    &self,
-    envoy_filter: &mut EHF,
-    _end_of_stream: bool,
-  ) -> envoy_dynamic_module_type_on_http_filter_request_body_status {
-    // Post the resume instead of calling it inline so it runs after this body returns Continue and
-    // the decode direction is marked continued. An inline resume would not reproduce the wedge.
-    if !self.resume_scheduled.get() {
-      self.resume_scheduled.set(true);
-      envoy_filter.new_scheduler().commit(EVENT_RESUME_ENCODING);
-    }
-    envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
-  }
-
-  fn on_response_headers(
-    &self,
-    envoy_filter: &mut EHF,
-    _end_of_stream: bool,
-  ) -> envoy_dynamic_module_type_on_http_filter_response_headers_status {
-    // Hold the response so the test can interleave a request body continue before it is resumed.
-    envoy_filter
-      .increment_counter(self.response_pause_total, 1)
-      .unwrap();
-    envoy_dynamic_module_type_on_http_filter_response_headers_status::StopIteration
-  }
-
-  fn on_scheduled(&self, envoy_filter: &mut EHF, event_id: u64) {
-    if event_id == EVENT_RESUME_ENCODING {
-      envoy_filter.continue_encoding();
     }
   }
 }

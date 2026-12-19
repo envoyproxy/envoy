@@ -207,6 +207,18 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "upstream_factory_context_interface",
+    hdrs = ["upstream_factory_context.h"],
+    deps = [
+        "//envoy/common:optref_lib",
+        "//envoy/common:pure_lib",
+        "//envoy/init:manager_interface",
+        "//envoy/stats:scope_interface",
+        "@abseil-cpp//absl/strings:strings",
+    ],
+)
+
+envoy_cc_library(
     name = "factory_context_interface",
     hdrs = ["factory_context.h"],
     deps = [
@@ -216,10 +228,12 @@ envoy_cc_library(
         ":lifecycle_notifier_interface",
         ":options_interface",
         ":process_context_interface",
+        ":upstream_factory_context_interface",
         "//envoy/access_log:access_log_interface",
         "//envoy/api:api_interface",
         "//envoy/config:typed_config_interface",
         "//envoy/config:typed_metadata_interface",
+        "//envoy/config:worker_config_update_notifier_interface",
         "//envoy/config:xds_manager_interface",
         "//envoy/grpc:context_interface",
         "//envoy/http:codes_interface",

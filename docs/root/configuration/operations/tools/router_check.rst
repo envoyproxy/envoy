@@ -71,24 +71,12 @@ and verifies that the route with the matching dynamic metadata condition is sele
 
 The corresponding route configuration would need to include a dynamic metadata matcher:
 
-.. code-block:: yaml
-
-  virtual_hosts:
-  - name: default
-    domains:
-    - 'api.lyft.com'
-    routes:
-    - route:
-        cluster: cluster2
-      match:
-        path: /example
-        dynamic_metadata:
-          - filter: example.meta
-            path:
-             - key: foo
-            value:
-              string_match:
-                exact: bar
+.. yamlinclude:: _include/router-check-dynamic-metadata.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=default]
 
 Available test parameters
 -------------------------
@@ -254,7 +242,7 @@ The router check tool will report route coverage at the end of a successful test
 
 .. code:: bash
 
-  > bazel-bin/test/tools/router_check/router_check_tool --config-path ... --test-path ...
+  > bazel-bin/tools/router_check/router_check_tool --config-path ... --test-path ...
   Current route coverage: 0.0744863
 
 This reporting can be leveraged to enforce a minimum coverage percentage by using
@@ -263,7 +251,7 @@ run will fail.
 
 .. code:: bash
 
-  > bazel-bin/test/tools/router_check/router_check_tool --config-path ... --test-path ... --fail-under 8
+  > bazel-bin/tools/router_check/router_check_tool --config-path ... --test-path ... --fail-under 8
   Current route coverage: 7.44863%
   Failed to meet coverage requirement: 8%
 
@@ -276,6 +264,6 @@ fields that could be tested.
 
 .. code:: bash
 
-  > bazel-bin/test/tools/router_check/router_check_tool --config-path ... --test-path ... --f 7 --covall
+  > bazel-bin/tools/router_check/router_check_tool --config-path ... --test-path ... --f 7 --covall
   Current route coverage: 6.2948%
   Failed to meet coverage requirement: 7%

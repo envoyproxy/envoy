@@ -39,6 +39,7 @@ envoy_cc_library(
         "//source/common/common:radix_tree_lib",
         "//source/common/http:codes_lib",
         "//source/common/http:header_map_lib",
+        "//source/common/http:path_utility_lib",
         "//source/extensions/common/async_files",
         "//source/extensions/filters/http/common:pass_through_filter_lib",
         "@envoy_api//envoy/extensions/filters/http/file_server/v3:pkg_cc_proto",
