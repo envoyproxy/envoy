@@ -1,13 +1,16 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <vector>
 
 #include "envoy/api/api.h"
+#include "envoy/common/callback.h"
 #include "envoy/config/overload/v3/overload.pb.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/scaled_range_timer_manager.h"
 #include "envoy/protobuf/message_validator.h"
+#include "envoy/runtime/runtime.h"
 #include "envoy/server/options.h"
 #include "envoy/server/overload/overload_manager.h"
 #include "envoy/server/resource_monitor.h"
@@ -25,13 +28,18 @@
 namespace Envoy {
 namespace Server {
 
+// Node storage keeps each shared threshold's address stable as triggers are added.
+using RuntimeThresholds = absl::node_hash_map<std::string, std::atomic<double>>;
+
 absl::StatusOr<TriggerPtr>
-createTriggerFromConfig(const envoy::config::overload::v3::Trigger& trigger_config);
+createTriggerFromConfig(const envoy::config::overload::v3::Trigger& trigger_config,
+                        RuntimeThresholds& runtime_thresholds);
 
 class OverloadAction {
 public:
   static absl::StatusOr<std::unique_ptr<OverloadAction>>
-  create(const envoy::config::overload::v3::OverloadAction& config, Stats::Scope& stats_scope);
+  create(const envoy::config::overload::v3::OverloadAction& config, Stats::Scope& stats_scope,
+         RuntimeThresholds& runtime_thresholds);
 
   // Updates the current pressure for the given resource and returns whether the action
   // has changed state.
@@ -42,7 +50,8 @@ public:
 
 private:
   OverloadAction(const envoy::config::overload::v3::OverloadAction& config,
-                 Stats::Scope& stats_scope, absl::Status& creation_status);
+                 Stats::Scope& stats_scope, RuntimeThresholds& runtime_thresholds,
+                 absl::Status& creation_status);
 
   absl::node_hash_map<std::string, TriggerPtr> triggers_;
   OverloadActionState state_;
@@ -62,7 +71,8 @@ public:
   static absl::StatusOr<std::unique_ptr<LoadShedPointImpl>>
   create(const envoy::config::overload::v3::LoadShedPoint& config, Stats::Scope& stats_scope,
          Random::RandomGenerator& random_generator,
-         const SynchronousFeedbackResourceMonitorMap& synchronous_feedback_resources);
+         const SynchronousFeedbackResourceMonitorMap& synchronous_feedback_resources,
+         RuntimeThresholds& runtime_thresholds);
   LoadShedPointImpl(const LoadShedPointImpl&) = delete;
   LoadShedPointImpl& operator=(const LoadShedPointImpl&) = delete;
 
@@ -81,7 +91,7 @@ private:
   LoadShedPointImpl(const envoy::config::overload::v3::LoadShedPoint& config,
                     Stats::Scope& stats_scope, Random::RandomGenerator& random_generator,
                     const SynchronousFeedbackResourceMonitorMap& synchronous_feedback_resources,
-                    absl::Status& creation_status);
+                    RuntimeThresholds& runtime_thresholds, absl::Status& creation_status);
 
   // Helper to handle updating the probability to shed load given the triggers.
   void updateProbabilityShedLoad();
@@ -214,10 +224,12 @@ private:
                               FlushEpochId flush_epoch);
   // Flushes any enqueued action state updates to all worker threads.
   void flushResourceUpdates();
+  void refreshRuntimeThresholds();
 
   bool started_{false};
   Event::Dispatcher& dispatcher_;
   TimeSource& time_source_;
+  Runtime::Loader& runtime_;
   ThreadLocal::TypedSlot<ThreadLocalOverloadStateImpl> tls_;
   NamedOverloadActionSymbolTable action_symbol_table_;
   const std::chrono::milliseconds refresh_interval_;
@@ -230,6 +242,8 @@ private:
   absl::node_hash_map<std::string, Resource> resources_;
   std::shared_ptr<absl::node_hash_map<OverloadProactiveResourceName, ProactiveResource>>
       proactive_resources_;
+
+  RuntimeThresholds runtime_thresholds_;
 
   absl::node_hash_map<NamedOverloadActionSymbolTable::Symbol, std::unique_ptr<OverloadAction>>
       actions_;
@@ -256,6 +270,7 @@ private:
   ActionToCallbackMap action_to_callbacks_;
 
   std::optional<envoy::config::overload::v3::ShrinkHeapConfig> shrink_heap_config_;
+  Common::CallbackHandlePtr runtime_update_handle_;
 };
 
 } // namespace Server
