@@ -1,6 +1,7 @@
 #pragma once
 
 #include "envoy/config/typed_config.h"
+#include "envoy/network/listener.h"
 #include "envoy/network/socket.h"
 #include "envoy/server/factory_context.h"
 
@@ -45,6 +46,15 @@ public:
    */
   virtual QuicConnectionIdWorkerSelector
   getCompatibleConnectionIdWorkerSelector(uint32_t concurrency) PURE;
+
+  /**
+   * Called once per worker listen socket after the socket option of the reuseport group has been
+   * applied.
+   */
+  virtual absl::Status registerWorkerSocket(uint32_t /*worker_index*/,
+                                            const Network::Socket& /*socket*/) {
+    return absl::OkStatus();
+  }
 };
 
 using EnvoyQuicConnectionIdGeneratorFactoryPtr =
@@ -55,12 +65,29 @@ public:
   std::string category() const override { return "envoy.quic.connection_id_generator"; }
 
   /**
+   * @returns true if this connection id generator provides stable packet routing across hot-restart
+   * epochs and LDS listener swaps, false otherwise.
+   */
+  virtual bool isStateful() const { return false; }
+
+  /**
    * Returns a connection ID factory based on the given config.
    */
   virtual EnvoyQuicConnectionIdGeneratorFactoryPtr
   createQuicConnectionIdGeneratorFactory(const Protobuf::Message& config,
                                          ProtobufMessage::ValidationVisitor& validation_visitor,
                                          Server::Configuration::FactoryContext& context) PURE;
+
+  /**
+   * Returns a connection ID factory for the reuseport group of the listen socket factory.
+   */
+  virtual absl::StatusOr<EnvoyQuicConnectionIdGeneratorFactoryPtr>
+  createQuicConnectionIdGeneratorFactoryForReuseportGroup(
+      const Protobuf::Message& config, Server::Configuration::FactoryContext& context,
+      Network::ListenSocketFactory&) {
+    return createQuicConnectionIdGeneratorFactory(config, context.messageValidationVisitor(),
+                                                  context);
+  }
 };
 
 } // namespace Quic
