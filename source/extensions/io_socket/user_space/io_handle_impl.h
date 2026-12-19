@@ -115,11 +115,7 @@ public:
     receive_data_end_stream_ = true;
     setNewDataAvailable();
   }
-  void setRst() override {
-    receive_data_reset_ = true;
-    receive_data_end_stream_ = true;
-    setNewDataAvailable();
-  }
+  void setRst() override;
   void setNewDataAvailable() override {
     ENVOY_LOG(trace, "{} on socket {}", __FUNCTION__, static_cast<void*>(this));
     if (user_file_event_) {
@@ -189,6 +185,9 @@ private:
   // pending data to drain.
   bool receive_data_end_stream_{false};
   bool receive_data_reset_{false};
+  // Set when the peer reset after already sending EOF (TCP_CLOSE_WAIT / SOCK_DONE): reads still
+  // return clean EOF after draining pending data, while writes return EPIPE.
+  bool write_broken_pipe_{false};
   // Set by onPeerDestroy() when the in-process peer fully closed (close(), not shutdown(WR)).
   // Reads still drain pending data and return a normal EOF, while ConnectionImpl queries
   // wasPeerFullyClosed() to close half-close-enabled connections cleanly after end_stream.

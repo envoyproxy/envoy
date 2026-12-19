@@ -319,6 +319,11 @@ RUNTIME_GUARD(envoy_reloadable_features_use_stats_prefix_scope_for_http_filter);
 // When enabled, user-space sockets drain any pending received data before returning ECONNRESET
 // after an abortive close from the peer. Disable to return ECONNRESET immediately.
 RUNTIME_GUARD(envoy_reloadable_features_user_space_socket_read_pending_data_before_rst);
+// When enabled, closing a user-space socket while unread bytes remain in its receive buffer
+// propagates a TCP-style RST to the peer (matching RFC 1122 section 4.2.2.13), draining any
+// already-queued peer bytes first and reporting EPIPE on write when the peer is in CLOSE_WAIT.
+// Disable to emit a normal EOF close instead.
+RUNTIME_GUARD(envoy_reloadable_features_user_space_socket_rst_on_unread_data);
 // When enabled, PreviousPrioritiesRetryPriorityFactory validates its config once at config-load
 // time instead of downcasting and validating on every request on the data path. Disable to restore
 // the legacy deferred validation behavior.
