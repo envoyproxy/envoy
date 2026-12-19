@@ -154,6 +154,17 @@ impl<F> CatchUnwind<F> {
     }
   }
 
+  /// Network status hooks fail closed even if a nested notification hook caught the panic
+  /// and the outer hook returned normally.
+  fn catch_network_status<R>(&self, name: &str, f: impl FnOnce(&F) -> R) -> Result<R, CatchError> {
+    let result = self.catch_or_skip_ref(name, f)?;
+    if self.poisoned.get() {
+      Err(CatchError::Poisoned)
+    } else {
+      Ok(result)
+    }
+  }
+
   /// Like [`catch`](Self::catch), but reports skip vs panic separately.
   ///
   /// This is intended for async, event, and cleanup callbacks that Envoy may still
@@ -497,7 +508,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_or_skip_ref("on_new_connection", |f| f.on_new_connection(envoy_filter))
+      .catch_network_status("on_new_connection", |f| f.on_new_connection(envoy_filter))
       .unwrap_or_else(|_| {
         envoy_filter
           .close(abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite);
@@ -512,7 +523,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_or_skip_ref("on_read", |f| {
+      .catch_network_status("on_read", |f| {
         f.on_read(envoy_filter, data_length, end_stream)
       })
       .unwrap_or_else(|_| {
@@ -529,7 +540,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_or_skip_ref("on_write", |f| {
+      .catch_network_status("on_write", |f| {
         f.on_write(envoy_filter, data_length, end_stream)
       })
       .unwrap_or_else(|_| {

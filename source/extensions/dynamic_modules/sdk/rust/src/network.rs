@@ -136,11 +136,16 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
 /// [`NetworkFilter::on_above_write_buffer_high_watermark`] as well, as
 /// [`EnvoyNetworkFilter::inject_write_data`] can. Starting secure transport writes the buffered
 /// clear-text bytes first, which can run the watermark hooks or close the connection and run
-/// [`NetworkFilter::on_event`]. A module keeps the state that its hooks change in a
+/// [`NetworkFilter::on_event`]. [`EnvoyNetworkFilter::set_buffer_limits`] can also run a watermark
+/// hook before returning, and [`EnvoyNetworkFilter::close_with_details`] can run `on_event` when
+/// it closes the connection immediately. A module keeps the state that its hooks change in a
 /// [`Cell`](std::cell::Cell) or a [`RefCell`](std::cell::RefCell), and holds no borrow of that
-/// state across `close`, `write`, `inject_write_data` or a secure transport switch, so a nested
-/// hook does not find it borrowed. A nested hook that does panics, which the SDK turns into a
-/// close of the connection for the hooks that return a status, and logs for the others.
+/// state across any call that can re-enter the filter, including these connection methods, so a
+/// nested hook does not find it borrowed. A conflicting `RefCell` borrow panics. The default FFI
+/// trampolines log panics and return `StopIteration` for status hooks; they do not close the
+/// connection. The opt-in [`CatchUnwind`](crate::CatchUnwind) wrapper also poisons the filter and
+/// closes the connection for status-hook panics (including a panic caught by a nested hook), as
+/// well as for panics in some void hooks such as [`NetworkFilter::on_timer_fired`].
 pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// This is called when a new TCP connection is established.
   ///
