@@ -1741,6 +1741,19 @@ envoy_control_plane_identifier{cluster="c1",text_value="cp-1"} 0
   EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
 }
 
+TEST_F(StatsHandlerPrometheusDefaultTest, PrometheusEndpointRendersStatSharedByScopesOnce) {
+  Stats::ScopeSharedPtr parent = store_->createScope("a");
+  Stats::ScopeSharedPtr child = store_->createScope("a.b");
+  Stats::Counter& counter = parent->counterFromString("b.c");
+  counter.add(1);
+  // Both scopes hold the same counter.
+  EXPECT_EQ(&counter, &child->counterFromString("c"));
+
+  const CodeResponse code_response = handlerStats("/stats/prometheus", true);
+  EXPECT_EQ(Http::Code::OK, code_response.first);
+  EXPECT_EQ("# TYPE envoy_a_b_c counter\nenvoy_a_b_c{} 1\n", code_response.second);
+}
+
 TEST_F(StatsHandlerPrometheusDefaultTest, PrometheusEndpointInvalidRegex) {
   const CodeResponse code_response = handlerStats("/stats/prometheus?filter=(+invalid)", true);
   EXPECT_EQ(Http::Code::BadRequest, code_response.first);
