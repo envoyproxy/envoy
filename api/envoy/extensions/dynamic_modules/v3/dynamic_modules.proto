@@ -4,7 +4,10 @@ package envoy.extensions.dynamic_modules.v3;
 
 import "envoy/config/core/v3/base.proto";
 
+import "google/protobuf/wrappers.proto";
+
 import "udpa/annotations/status.proto";
+import "validate/validate.proto";
 
 option java_package = "io.envoyproxy.envoy.extensions.dynamic_modules.v3";
 option java_outer_classname = "DynamicModulesProto";
@@ -31,7 +34,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // the ABI is stabilized, this restriction will be revisited. Until then, Envoy checks the hash of
 // the ABI header files to ensure that the dynamic modules are built against the same version of the
 // ABI.
-// [#next-free-field: 8]
+// [#next-free-field: 9]
 message DynamicModuleConfig {
   // The name of the dynamic module.
   //
@@ -45,6 +48,11 @@ message DynamicModuleConfig {
   //
   // This field is optional if the ``module`` field is set. When both ``name`` and ``module`` are
   // specified, the ``module`` field takes precedence.
+  //
+  // The name also tags the :ref:`memory statistics <arch_overview_dynamic_modules_stats>` of the
+  // module, including when ``module`` is set, so setting it keeps those series stable. A load that
+  // holds a module that no other load holds sets its tag. If not specified, the tag is the file
+  // name of the module without the ``lib`` prefix and its extension.
   //
   // .. note::
   //   There is some remaining work to make the search path configurable via command line options.
@@ -112,4 +120,44 @@ message DynamicModuleConfig {
   //
   // Defaults to ``false``.
   bool nack_on_cache_miss = 7;
+
+  // The memory limit in bytes that this configuration requests for the module, which the allocator
+  // of the module enforces. The client passes limits to the module through the
+  // ``envoy_dynamic_module_on_program_set_memory_limit`` event hook of the module. A module that
+  // reaches its limit refuses the allocations that would exceed it. The value must be greater than
+  // 0 and at most 4611686018427387904 (2^62).
+  //
+  // Every configuration that loads the same module requests its own limit for as long as the client
+  // keeps that configuration, and the module enforces the strictest limit that these
+  // configurations request. A configuration that requests a stricter limit applies it when the
+  // client creates the configuration, before any extension of that configuration uses the module.
+  // So a valid update that lowers the limit takes effect while the configuration it replaces
+  // drains, and a configuration that is still warming, or that the client rejects later for
+  // another reason, enforces its limit on live traffic until the client destroys it. When the
+  // client releases a configuration, the limit returns to the strictest limit that the remaining
+  // configurations request, or the module has no limit when none of them requests one, unless the
+  // module refuses to raise or remove its limit, which the client logs. The client keeps the most
+  // recent dynamic module TLS handshaker configuration, and so its request, until another dynamic
+  // module TLS handshaker configuration replaces it, including one that fails to load.
+  //
+  // A configuration that requests a stricter limit fails when the module does not support memory
+  // limits or rejects the value, for example because it already holds more memory than the limit.
+  // The memory that a module counts against its limit can exceed its live allocations, for
+  // example by the memory that its allocator reserves for each thread, so set the limit with
+  // headroom above the memory that the module uses. When a configuration that loads the module
+  // synchronously, including from a cached ``module.remote``, fails this way, the client rejects
+  // it, except that a TLS handshaker, which cannot reject its configuration, closes the connections
+  // that it would serve. When a module is fetched asynchronously from ``module.remote``, the
+  // client applies the limit once the module is fetched, and a failure leaves the extension
+  // uninstalled like a failed fetch.
+  //
+  // .. note::
+  //   A module may abort the client when its limit refuses an allocation that the module cannot
+  //   handle. See the documentation of the SDK that the module is built with.
+  //
+  // If not set, this configuration requests no limit. The limit of the module is the strictest
+  // limit that a configuration the client keeps requests, or none, unless the module refused to
+  // raise or remove its limit.
+  google.protobuf.UInt64Value memory_limit_bytes = 8
+      [(validate.rules).uint64 = {lte: 4611686018427387904 gt: 0}];
 }

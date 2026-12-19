@@ -1,6 +1,12 @@
+#include <filesystem>
+#include <fstream>
+
 #include "envoy/extensions/transport_sockets/tls/cert_validator/dynamic_modules/v3/dynamic_modules.pb.h"
 #include "envoy/router/string_accessor.h"
 
+#include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/hex.h"
+#include "source/common/crypto/utility.h"
 #include "source/common/tls/cert_validator/cert_validator.h"
 #include "source/common/tls/stats.h"
 #include "source/extensions/transport_sockets/tls/cert_validator/dynamic_modules/config.h"
@@ -90,6 +96,7 @@ protected:
 // =============================================================================
 
 // Pull the shared dynamic-modules test helper into scope.
+using ::Envoy::Extensions::DynamicModules::appliedMemoryLimit;
 using ::Envoy::Extensions::DynamicModules::failureCounter;
 
 TEST_F(DynamicModuleCertValidatorTest, ConfigNewSuccess) {
@@ -469,7 +476,8 @@ typed_config:
   ASSERT_THAT(result, IsOkAndHolds(::testing::NotNull()));
 }
 
-// Remote module sources are not supported for cert validators (no init manager is wired up).
+// Remote module sources are not supported for cert validators, which have no server factory
+// context.
 TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorRemoteSourceRejected) {
   const std::string yaml = R"EOF(
 name: envoy.tls.cert_validator.dynamic_modules
@@ -493,6 +501,55 @@ typed_config:
   auto result = factory.createCertValidator(&validation_config, stats_, factory_context_,
                                             *store_.rootScope());
   EXPECT_THAT(result, Not(IsOk()));
+  EXPECT_EQ(1U, failureCounter(factory_context_.serverScope(), "remote_fetch_error", "test"));
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test"));
+}
+
+// A remote module source is rejected even when a module with its SHA-256 is already cached.
+TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorCachedRemoteSourceRejected) {
+  const std::string module_path =
+      Envoy::Extensions::DynamicModules::testSharedObjectPath("cert_validator_no_op", "c");
+  std::ifstream input(module_path, std::ios::binary);
+  ASSERT_TRUE(input.good());
+  Buffer::OwnedImpl module_bytes(
+      std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+  const std::string sha256 =
+      Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(module_bytes));
+  const std::filesystem::path cached = Envoy::Extensions::DynamicModules::moduleTempPath(sha256);
+  std::filesystem::create_directories(cached.parent_path());
+  std::filesystem::copy_file(module_path, cached,
+                             std::filesystem::copy_options::overwrite_existing);
+  // The copy keeps the read-only attribute of the Bazel output on Windows, which would prevent
+  // removing the cached file later.
+  std::filesystem::permissions(cached, std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
+
+  const std::string yaml = fmt::format(R"EOF(
+name: envoy.tls.cert_validator.dynamic_modules
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_validator.dynamic_modules.v3.DynamicModuleCertValidatorConfig
+  dynamic_module_config:
+    module:
+      remote:
+        http_uri:
+          uri: https://example.com/module.so
+          cluster: cluster_1
+          timeout: 5s
+        sha256: {}
+  validator_name: test
+)EOF",
+                                       sha256);
+  envoy::config::core::v3::TypedExtensionConfig typed_conf;
+  TestUtility::loadFromYaml(yaml, typed_conf);
+  TestCertificateValidationContextConfig validation_config(typed_conf);
+
+  DynamicModuleCertValidatorFactory factory;
+  auto result = factory.createCertValidator(&validation_config, stats_, factory_context_,
+                                            *store_.rootScope());
+  EXPECT_THAT(result, HasStatusMessage(testing::HasSubstr("does not support remote module")));
+  EXPECT_EQ(1U, failureCounter(factory_context_.serverScope(), "remote_fetch_error", "test"));
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test"));
+  std::filesystem::remove(cached);
 }
 
 TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorWithValidatorConfig) {
@@ -565,6 +622,56 @@ typed_config:
 
   // The module loads fine but its config creation fails, counted as config_init_error.
   EXPECT_EQ(1U, failureCounter(factory_context_.serverScope(), "config_init_error", "test"));
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test"));
+}
+
+TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorMemoryLimitAccepted) {
+  const std::string yaml = R"EOF(
+name: envoy.tls.cert_validator.dynamic_modules
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_validator.dynamic_modules.v3.DynamicModuleCertValidatorConfig
+  dynamic_module_config:
+    name: cert_validator_no_op
+    memory_limit_bytes: 1048576
+  validator_name: test
+)EOF";
+  envoy::config::core::v3::TypedExtensionConfig typed_conf;
+  TestUtility::loadFromYaml(yaml, typed_conf);
+  TestCertificateValidationContextConfig validation_config(typed_conf);
+
+  DynamicModuleCertValidatorFactory factory;
+  auto result = factory.createCertValidator(&validation_config, stats_, factory_context_,
+                                            *store_.rootScope());
+  ASSERT_THAT(result, IsOkAndHolds(::testing::NotNull()));
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "memory_limit_error", "test"));
+  // The validator holds the limit that its configuration requests for as long as it lives.
+  EXPECT_EQ(1U << 20, appliedMemoryLimit("cert_validator_no_op"));
+  result->reset();
+  EXPECT_EQ(0U, appliedMemoryLimit("cert_validator_no_op").value_or(0));
+}
+
+TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorMemoryLimitUnsupported) {
+  const std::string yaml = R"EOF(
+name: envoy.tls.cert_validator.dynamic_modules
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_validator.dynamic_modules.v3.DynamicModuleCertValidatorConfig
+  dynamic_module_config:
+    name: cert_validator_fail
+    memory_limit_bytes: 1048576
+  validator_name: test
+)EOF";
+  envoy::config::core::v3::TypedExtensionConfig typed_conf;
+  TestUtility::loadFromYaml(yaml, typed_conf);
+  TestCertificateValidationContextConfig validation_config(typed_conf);
+
+  DynamicModuleCertValidatorFactory factory;
+  auto result = factory.createCertValidator(&validation_config, stats_, factory_context_,
+                                            *store_.rootScope());
+  ASSERT_THAT(result, HasStatusMessage(testing::HasSubstr(
+                          "does not export envoy_dynamic_module_on_program_set_memory_limit")));
+
+  // The module loads fine but does not accept the limit, counted as memory_limit_error.
+  EXPECT_EQ(1U, failureCounter(factory_context_.serverScope(), "memory_limit_error", "test"));
   EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test"));
 }
 

@@ -56,6 +56,16 @@ test_program(name = "program_init_fail")
 
 test_program(name = "program_init_fail_once")
 
+test_program(name = "program_memory_limit")
+
+test_program(name = "program_memory_usage")
+
+test_program(
+    name = "program_memory_usage_untracked",
+    src = "program_memory_usage.c",
+    copts = ["-DPROGRAM_MEMORY_USAGE_STARTS_UNTRACKED"],
+)
+
 test_program(name = "abi_version_mismatch")
 
 test_program(name = "no_http_config_new")
