@@ -160,6 +160,21 @@ FilterHeadersStatus TestContext::onRequestHeaders(uint32_t, bool) {
     } else {
       return FilterHeadersStatus::Continue;
     }
+  } else if (test == "generic_secret") {
+    // Forwards the current value of the generic secret "api_key" in a request header.
+    const std::string function = "get_generic_secret";
+    const std::string name = "api_key";
+    char* value = nullptr;
+    size_t value_size = 0;
+    if (proxy_call_foreign_function(function.data(), function.size(), name.data(), name.size(),
+                                    &value, &value_size) == WasmResult::Ok) {
+      addRequestHeader("x-generic-secret",
+                       std::string_view(value == nullptr ? "" : value, value_size));
+    } else {
+      logError("get_generic_secret failed");
+    }
+    ::free(value);
+    return FilterHeadersStatus::Continue;
   } else if (test == "metadata") {
     std::string value;
     if (!getValue({"xds", "node", "metadata", "wasm_node_get_key"}, &value)) {
