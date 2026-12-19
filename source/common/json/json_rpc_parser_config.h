@@ -46,6 +46,13 @@ public:
    */
   const absl::flat_hash_set<std::string>& getAlwaysExtract() const { return always_extract_; }
 
+  /**
+   * @return whether the extractor may stop parsing once all configured fields are collected.
+   * When this is false, the whole root object is parsed, so a key repeated later in the body
+   * (for example a second "method") updates the extracted value instead of being skipped.
+   */
+  bool earlyStopEnabled() const { return early_stop_enabled_; }
+
 protected:
   virtual void initializeDefaults() = 0;
 
@@ -54,6 +61,9 @@ protected:
 
   // Global fields to always extract
   absl::flat_hash_set<std::string> always_extract_;
+
+  // Whether parsing may stop before the root object closes.
+  bool early_stop_enabled_{true};
 };
 
 } // namespace Json

@@ -80,9 +80,11 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::EndObject() {
     }
   }
 
-  // When we finish the root object, do selective extraction
+  // When we finish the root object, do selective extraction. The root object is complete, so no
+  // more top-level fields can appear and parsing can stop even when early stop is disabled.
   if (depth_ == 0 && !can_stop_parsing_) {
     finalizeExtraction();
+    can_stop_parsing_ = true;
   }
 
   return this;
@@ -314,6 +316,10 @@ void JsonRpcFieldExtractor::storeField(const std::string& path, const Protobuf::
 }
 
 void JsonRpcFieldExtractor::checkEarlyStop() {
+  if (!config_.earlyStopEnabled()) {
+    return;
+  }
+
   // Can't stop if we haven't seen the method yet
   if (!has_jsonrpc_ || !has_method_) {
     return;
