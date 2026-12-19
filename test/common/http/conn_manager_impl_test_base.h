@@ -218,6 +218,7 @@ public:
   bool shouldMergeSlashes() const override { return merge_slashes_; }
   bool shouldStripTrailingHostDot() const override { return strip_trailing_host_dot_; }
   bool recordRouteResolutionStats() const override { return record_route_resolution_stats_; }
+  bool emitPerWorkerStats() const override { return emit_per_worker_stats_; }
   Http::StripPortType stripPortType() const override { return strip_port_type_; }
   const RequestIDExtensionSharedPtr& requestIDExtension() override { return request_id_extension_; }
   envoy::config::core::v3::HttpProtocolOptions::HeadersWithUnderscoresAction
@@ -388,6 +389,7 @@ public:
               KEEP_UNCHANGED};
   bool strip_trailing_host_dot_ = false;
   bool record_route_resolution_stats_ = false;
+  bool emit_per_worker_stats_ = false;
   std::unique_ptr<HttpConnectionManagerProto::ProxyStatusConfig> proxy_status_config_;
   NiceMock<MockHeaderValidatorFactory> header_validator_factory_;
   NiceMock<MockHeaderValidatorStats> header_validator_stats_;
