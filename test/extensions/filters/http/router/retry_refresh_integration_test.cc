@@ -1,3 +1,4 @@
+#include <atomic>
 #include <memory>
 #include <string>
 #include <utility>
@@ -6,6 +7,8 @@
 #include "envoy/config/cluster/v3/cluster.pb.h"
 #include "envoy/config/core/v3/protocol.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
+#include "envoy/extensions/filters/http/router/v3/router.pb.h"
+#include "envoy/extensions/filters/http/upstream_codec/v3/upstream_codec.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 #include "envoy/router/retry.h"
 
@@ -636,6 +639,253 @@ TEST_P(RetryRefreshIntegrationTest, RuntimeGuardDisablesLbMetadataRefreshOnRetry
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("200", response->headers().getStatusValue());
 
+  cleanupUpstreamAndDownstream();
+}
+
+// Upstream HTTP filter that mutates request headers only on Attempt 1 so retries can directly
+// assert that Attempt 1's upstream filter mutations were rolled back.
+class MutateAttempt1UpstreamFilter : public Http::PassThroughFilter {
+public:
+  constexpr static char name[] = "mutate-attempt1-upstream-filter";
+
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers, bool) override {
+    if (++attempt_count_ == 1) {
+      headers.setPath("/mutated-by-attempt1-upstream-filter");
+      headers.setCopy(Http::LowerCaseString("authorization"), "Bearer attempt1-upstream-token");
+      headers.setCopy(Http::LowerCaseString("x-upstream-filter-mutated"), "yes");
+    }
+    return Http::FilterHeadersStatus::Continue;
+  }
+
+  static void reset() { attempt_count_.store(0); }
+
+private:
+  static std::atomic<int> attempt_count_;
+};
+
+std::atomic<int> MutateAttempt1UpstreamFilter::attempt_count_{0};
+
+void addWeightedClusterConfig(
+    envoy::config::route::v3::WeightedCluster::ClusterWeight* cluster_weight,
+    absl::string_view cluster_name, absl::string_view tag, absl::string_view host_rewrite,
+    absl::string_view header_to_remove) {
+  cluster_weight->set_name(std::string(cluster_name));
+  cluster_weight->mutable_weight()->set_value(50);
+  cluster_weight->set_host_rewrite_literal(std::string(host_rewrite));
+
+  auto* append_hdr = cluster_weight->add_request_headers_to_add();
+  append_hdr->set_append_action(
+      envoy::config::core::v3::HeaderValueOption::APPEND_IF_EXISTS_OR_ADD);
+  append_hdr->mutable_header()->set_key("x-cluster-append");
+  append_hdr->mutable_header()->set_value(absl::StrCat("from-", tag));
+
+  auto* add_if_absent = cluster_weight->add_request_headers_to_add();
+  add_if_absent->set_append_action(envoy::config::core::v3::HeaderValueOption::ADD_IF_ABSENT);
+  add_if_absent->mutable_header()->set_key("x-add-if-absent");
+  add_if_absent->mutable_header()->set_value(absl::StrCat(tag, "-default"));
+
+  auto* formatted = cluster_weight->add_request_headers_to_add();
+  formatted->set_append_action(
+      envoy::config::core::v3::HeaderValueOption::OVERWRITE_IF_EXISTS_OR_ADD);
+  formatted->mutable_header()->set_key("x-formatted-meta");
+  formatted->mutable_header()->set_value(
+      absl::StrCat(tag, ":attempt=%REQ(x-envoy-attempt-count)%:"
+                        "timeout=%REQ(x-envoy-expected-rq-timeout-ms)%:"
+                        "istimeout=%REQ(x-envoy-is-timeout-retry)%"));
+
+  cluster_weight->add_request_headers_to_remove(std::string(header_to_remove));
+}
+
+TEST_P(RetryRefreshIntegrationTest,
+       WeightedClusterCrossClusterMultiRetryRestoresAndReFinalizesHeaders) {
+  MutateAttempt1UpstreamFilter::reset();
+  UniqueSimpleFilterConfig<MutateAttempt1UpstreamFilter, Protobuf::StringValue>
+      upstream_filter_factory;
+  Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory>
+      upstream_filter_registration(upstream_filter_factory);
+
+  upstream_configs_ = {{/*is_tls=*/true, /*autonomous=*/false},
+                       {/*is_tls=*/true, /*autonomous=*/false}};
+  setUpstreamCount(2);
+  setUpstreamProtocol(Http::CodecType::HTTP1);
+
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* static_resources = bootstrap.mutable_static_resources();
+    auto* cluster_0 = static_resources->mutable_clusters(0);
+    configureClusterTls(*cluster_0, /*auto_sni=*/true, /*auto_san_validation=*/true,
+                        /*use_alpn=*/false);
+
+    auto* cluster_1 = static_resources->add_clusters();
+    cluster_1->CopyFrom(*cluster_0);
+    cluster_1->set_name("cluster_1");
+    cluster_1->mutable_load_assignment()->set_cluster_name("cluster_1");
+  });
+
+  config_helper_.addConfigModifier([](envoy::extensions::filters::network::http_connection_manager::
+                                          v3::HttpConnectionManager& hcm) {
+    auto* vhost = hcm.mutable_route_config()->mutable_virtual_hosts(0);
+    vhost->set_include_request_attempt_count(true);
+    vhost->set_include_is_timeout_retry_header(true);
+
+    auto* route_action = vhost->mutable_routes(0)->mutable_route();
+    route_action->clear_cluster();
+    auto* weighted = route_action->mutable_weighted_clusters();
+    addWeightedClusterConfig(weighted->add_clusters(), "cluster_0", "c0", "c0.lyft.com",
+                             "x-strip-on-c0");
+    addWeightedClusterConfig(weighted->add_clusters(), "cluster_1", "c1", "c1.lyft.com",
+                             "x-strip-on-c1");
+
+    auto* retry_policy = route_action->mutable_retry_policy();
+    retry_policy->set_retry_on("5xx");
+    retry_policy->mutable_num_retries()->set_value(2);
+    retry_policy->mutable_retry_back_off()->mutable_base_interval()->set_nanos(1000000);
+    retry_policy->set_refresh_cluster_on_retry(true);
+    retry_policy->set_restore_request_headers_on_retry(true);
+
+    // Attach the upstream HTTP filter to the router filter chain.
+    auto* router_filter_config = hcm.mutable_http_filters(hcm.http_filters_size() - 1);
+    envoy::extensions::filters::http::router::v3::Router router_filter;
+    std::ignore = router_filter_config->typed_config().UnpackTo(&router_filter);
+    auto* mutator = router_filter.add_upstream_http_filters();
+    mutator->set_name(MutateAttempt1UpstreamFilter::name);
+    std::ignore = mutator->mutable_typed_config()->PackFrom(Protobuf::StringValue());
+    auto* codec = router_filter.add_upstream_http_filters();
+    codec->set_name("envoy.filters.http.upstream_codec");
+    std::ignore = codec->mutable_typed_config()->PackFrom(
+        envoy::extensions::filters::http::upstream_codec::v3::UpstreamCodec::default_instance());
+    std::ignore = router_filter_config->mutable_typed_config()->PackFrom(router_filter);
+  });
+
+  HttpIntegrationTest::initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
+      {":method", "GET"},
+      {":path", "/v1/chat"},
+      {":scheme", "http"},
+      {":authority", "original.example.com"},
+      {"authorization", "Bearer client-token"},
+      {"x-cluster-append", "client"},
+      {"x-strip-on-c0", "present-for-c1"},
+      {"x-strip-on-c1", "present-for-c0"},
+      {"x-envoy-upstream-stream-duration-ms", "60000"},
+      {"x-envoy-upstream-rq-timeout-ms", "15000"},
+      {"x-envoy-upstream-alt-stat-name", "alt_stat_test"},
+  });
+
+  auto cluster_tag = [](uint64_t idx) -> std::string { return idx == 0 ? "c0" : "c1"; };
+  auto cluster_host = [](uint64_t idx) -> std::string {
+    return idx == 0 ? "c0.lyft.com" : "c1.lyft.com";
+  };
+  auto get_header = [](const Http::RequestHeaderMap& hdrs, absl::string_view key) -> std::string {
+    const auto vals = hdrs.get(Http::LowerCaseString(key));
+    std::string out;
+    for (size_t i = 0; i < vals.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      out.append(vals[i]->value().getStringView());
+    }
+    return out;
+  };
+  auto verify_no_control_headers = [](const Http::RequestHeaderMap& hdrs) {
+    EXPECT_EQ(nullptr, hdrs.EnvoyRetryOn());
+    EXPECT_EQ(nullptr, hdrs.EnvoyMaxRetries());
+    EXPECT_EQ(nullptr, hdrs.EnvoyUpstreamStreamDurationMs());
+    EXPECT_EQ(nullptr, hdrs.EnvoyUpstreamRequestTimeoutMs());
+    EXPECT_EQ(nullptr, hdrs.EnvoyUpstreamRequestPerTryTimeoutMs());
+    EXPECT_EQ(nullptr, hdrs.EnvoyUpstreamAltStatName());
+  };
+
+  // Attempt 1 lands on either cluster_0 or cluster_1.
+  FakeHttpConnectionPtr conn1;
+  auto first_idx_opt = waitForNextUpstreamConnection({0, 1}, TestUtility::DefaultTimeout, conn1);
+  ASSERT_TRUE(first_idx_opt.has_value());
+  const uint64_t first_idx = *first_idx_opt;
+  const uint64_t second_idx = 1 - first_idx;
+
+  FakeStreamPtr req1;
+  ASSERT_TRUE(conn1->waitForNewStream(*dispatcher_, req1));
+  ASSERT_TRUE(req1->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(cluster_host(first_idx), conn1->connection().ssl()->sni());
+  EXPECT_EQ(cluster_host(first_idx), req1->headers().getHostValue());
+  // Upstream filter mutated Attempt 1's path/authorization/marker header.
+  EXPECT_EQ("/mutated-by-attempt1-upstream-filter", req1->headers().getPathValue());
+  EXPECT_EQ("Bearer attempt1-upstream-token", get_header(req1->headers(), "authorization"));
+  EXPECT_EQ("yes", get_header(req1->headers(), "x-upstream-filter-mutated"));
+  EXPECT_EQ(absl::StrCat("client,from-", cluster_tag(first_idx)),
+            get_header(req1->headers(), "x-cluster-append"));
+  EXPECT_EQ(absl::StrCat(cluster_tag(first_idx), "-default"),
+            get_header(req1->headers(), "x-add-if-absent"));
+  EXPECT_EQ(absl::StrCat(cluster_tag(first_idx), ":attempt=1:timeout=15000:istimeout="),
+            get_header(req1->headers(), "x-formatted-meta"));
+  EXPECT_TRUE(req1->headers()
+                  .get(Http::LowerCaseString(absl::StrCat("x-strip-on-", cluster_tag(first_idx))))
+                  .empty());
+  EXPECT_EQ(absl::StrCat("present-for-", cluster_tag(first_idx)),
+            get_header(req1->headers(), absl::StrCat("x-strip-on-", cluster_tag(second_idx))));
+  verify_no_control_headers(req1->headers());
+  req1->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
+
+  // Attempt 2 deterministically fails over to the other weighted cluster.
+  FakeHttpConnectionPtr conn2;
+  FakeStreamPtr req2;
+  ASSERT_TRUE(fake_upstreams_[second_idx]->waitForHttpConnection(*dispatcher_, conn2));
+  ASSERT_TRUE(conn2->waitForNewStream(*dispatcher_, req2));
+  ASSERT_TRUE(req2->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(cluster_host(second_idx), conn2->connection().ssl()->sni());
+  EXPECT_EQ(cluster_host(second_idx), req2->headers().getHostValue());
+  // Attempt 1's upstream filter mutations and cluster_first headers must be rolled back.
+  EXPECT_EQ("/v1/chat", req2->headers().getPathValue());
+  EXPECT_EQ("Bearer client-token", get_header(req2->headers(), "authorization"));
+  EXPECT_TRUE(req2->headers().get(Http::LowerCaseString("x-upstream-filter-mutated")).empty());
+  EXPECT_EQ(absl::StrCat("client,from-", cluster_tag(second_idx)),
+            get_header(req2->headers(), "x-cluster-append"));
+  EXPECT_EQ(absl::StrCat(cluster_tag(second_idx), "-default"),
+            get_header(req2->headers(), "x-add-if-absent"));
+  EXPECT_THAT(get_header(req2->headers(), "x-formatted-meta"),
+              testing::StartsWith(absl::StrCat(cluster_tag(second_idx), ":attempt=2:timeout=")));
+  EXPECT_THAT(get_header(req2->headers(), "x-formatted-meta"),
+              testing::EndsWith(":istimeout=false"));
+  EXPECT_EQ(absl::StrCat("present-for-", cluster_tag(second_idx)),
+            get_header(req2->headers(), absl::StrCat("x-strip-on-", cluster_tag(first_idx))));
+  EXPECT_TRUE(req2->headers()
+                  .get(Http::LowerCaseString(absl::StrCat("x-strip-on-", cluster_tag(second_idx))))
+                  .empty());
+  verify_no_control_headers(req2->headers());
+  req2->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
+
+  // Attempt 3 deterministically wraps back to first_idx without duplicating APPEND_IF_EXISTS_OR_ADD
+  // headers or leaking second_idx headers.
+  FakeStreamPtr req3;
+  ASSERT_TRUE(conn1->waitForNewStream(*dispatcher_, req3));
+  ASSERT_TRUE(req3->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(cluster_host(first_idx), req3->headers().getHostValue());
+  EXPECT_EQ("/v1/chat", req3->headers().getPathValue());
+  EXPECT_EQ("Bearer client-token", get_header(req3->headers(), "authorization"));
+  EXPECT_EQ(absl::StrCat("client,from-", cluster_tag(first_idx)),
+            get_header(req3->headers(), "x-cluster-append"));
+  EXPECT_EQ(absl::StrCat(cluster_tag(first_idx), "-default"),
+            get_header(req3->headers(), "x-add-if-absent"));
+  EXPECT_THAT(get_header(req3->headers(), "x-formatted-meta"),
+              testing::StartsWith(absl::StrCat(cluster_tag(first_idx), ":attempt=3:timeout=")));
+  EXPECT_THAT(get_header(req3->headers(), "x-formatted-meta"),
+              testing::EndsWith(":istimeout=false"));
+  EXPECT_TRUE(req3->headers()
+                  .get(Http::LowerCaseString(absl::StrCat("x-strip-on-", cluster_tag(first_idx))))
+                  .empty());
+  EXPECT_EQ(absl::StrCat("present-for-", cluster_tag(first_idx)),
+            get_header(req3->headers(), absl::StrCat("x-strip-on-", cluster_tag(second_idx))));
+  verify_no_control_headers(req3->headers());
+  req3->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  ASSERT_TRUE(conn1->close());
+  ASSERT_TRUE(conn1->waitForDisconnect());
+  ASSERT_TRUE(conn2->close());
+  ASSERT_TRUE(conn2->waitForDisconnect());
   cleanupUpstreamAndDownstream();
 }
 

@@ -48,6 +48,9 @@ public:
       ON_CALL(*retry_state_, wouldRetryFromRetriableStatusCode(Http::Code::TooEarly))
           .WillByDefault(Return(true));
     }
+    if (retry_enabled_) {
+      ON_CALL(*retry_state_, enabled()).WillByDefault(Return(true));
+    }
     return RetryStatePtr{retry_state_};
   }
 
@@ -64,6 +67,7 @@ public:
   MockRetryState* retry_state_{};
   bool reject_all_hosts_ = false;
   bool retry_425_response_ = false;
+  bool retry_enabled_ = false;
   bool downstream_connection_is_null_ = false;
 };
 
