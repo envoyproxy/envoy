@@ -1,13 +1,22 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <utility>
 
 #include "envoy/common/pure.h"
 
 #include "source/common/common/assert.h"
 
 namespace Envoy {
+namespace Server {
+class MetricSnapshotImpl;
+} // namespace Server
+
 namespace Stats {
+
+class Allocator;
+class ThreadLocalStoreImpl;
 
 // Implements a reference-counted pointer to a class, so that its external usage
 // model is identical to std::shared_ptr, but the reference count itself is held
@@ -18,6 +27,11 @@ namespace Stats {
 // It may implement them by delegating to RefcountHelper (see below), or by
 // inheriting from RefcountInterface (see below).
 //
+// A new object is wrapped with make(). Only the classes that own stats may take a
+// reference on an existing object from a raw pointer or reference, so code
+// elsewhere cannot extend the lifetime of a stat it only borrows, such as one
+// handed out by a snapshot or an iteration callback.
+//
 // TODO(jmarantz): replace this with an absl or std implementation when
 // available. See https://github.com/abseil/abseil-cpp/issues/344, issued June
 // 26, 2019, and http://wg21.link/p0406, issued 2017. Note that the turnaround
@@ -26,19 +40,11 @@ namespace Stats {
 template <class T> class RefcountPtr {
 public:
   RefcountPtr() : ptr_(nullptr) {}
+  RefcountPtr(std::nullptr_t) : ptr_(nullptr) {}
 
-  // Constructing a reference-counted object from a pointer; this is safe to
-  // do when the reference-count is held in the object. For example, this code
-  // crashes:
-  //   {
-  //     std::shared_ptr<std::string> a = std::make_shared<std::string>("x");
-  //     std::shared_ptr<std::string> b(a.get());
-  //   }
-  // whereas the analogous code for RefcountPtr works fine.
-  RefcountPtr(T* ptr) : ptr_(ptr) {
-    if (ptr_ != nullptr) {
-      ptr_->incRefCount();
-    }
+  // Constructs a new T from args and returns the first reference to it.
+  template <class... Args> static RefcountPtr make(Args&&... args) {
+    return RefcountPtr(new T(std::forward<Args>(args)...));
   }
 
   RefcountPtr(const RefcountPtr& src) : RefcountPtr(src.get()) {}
@@ -99,6 +105,30 @@ public:
   }
 
 private:
+  // The classes that own stats. Histograms are owned by ThreadLocalStoreImpl
+  // rather than the Allocator.
+  friend class Allocator;
+  friend class ThreadLocalStoreImpl;
+  // TODO(jmarantz): remove this once
+  // https://github.com/envoyproxy/envoy/pull/43958 lands, which makes the flush
+  // snapshot hold scopes rather than a reference on every stat. At that point
+  // MetricSnapshotImpl can be put into an anonymous namespace.
+  friend class Server::MetricSnapshotImpl;
+
+  // Constructing a reference-counted object from a pointer; this is safe to
+  // do when the reference-count is held in the object. For example, this code
+  // crashes:
+  //   {
+  //     std::shared_ptr<std::string> a = std::make_shared<std::string>("x");
+  //     std::shared_ptr<std::string> b(a.get());
+  //   }
+  // whereas the analogous code for RefcountPtr works fine.
+  RefcountPtr(T* ptr) : ptr_(ptr) {
+    if (ptr_ != nullptr) {
+      ptr_->incRefCount();
+    }
+  }
+
   // Like reset() but does not bother to clear ptr_, as it is about to be
   // overwritten or destroyed.
   void resetInternal() {

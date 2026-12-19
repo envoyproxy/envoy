@@ -112,13 +112,13 @@ public:
   }
 
   void initialize(const envoy::extensions::access_loggers::stats::v3::Config& config) {
-    auto* gauge = new NiceMock<MockGaugeWithTags>();
-    gauge_ = gauge;
+    auto gauge = Stats::RefcountPtr<NiceMock<MockGaugeWithTags>>::make();
+    gauge_ = gauge.get();
     // Arbitrary non-zero value to represent an active gauge.
     ON_CALL(*gauge_, value()).WillByDefault(testing::Return(10));
     // Prevent eviction.
     ON_CALL(*gauge_, used()).WillByDefault(testing::Return(true));
-    gauge_ptr_ = Stats::GaugeSharedPtr(gauge_);
+    gauge_ptr_ = gauge;
     gauge_->name_ = "gauge";
     gauge_->setTagExtractedName("gauge");
     ON_CALL(store_, gauge(_, _)).WillByDefault(testing::ReturnRef(*gauge_));

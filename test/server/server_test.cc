@@ -118,7 +118,8 @@ TEST(ServerInstanceUtil, flushHelper) {
 
   // Histograms don't currently work with the isolated store so test those with a mock store.
   NiceMock<Stats::MockStore> mock_store;
-  Stats::ParentHistogramSharedPtr parent_histogram(new Stats::MockParentHistogram());
+  Stats::ParentHistogramSharedPtr parent_histogram =
+      Stats::RefcountPtr<Stats::MockParentHistogram>::make();
   std::vector<Stats::ParentHistogramSharedPtr> parent_histograms = {parent_histogram};
   ON_CALL(mock_store, forEachSinkedHistogram)
       .WillByDefault([&](std::function<void(std::size_t)> f_size,
