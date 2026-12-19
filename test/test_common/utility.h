@@ -1399,6 +1399,9 @@ MATCHER_P(Percent, rhs, "") {
 
 #endif
 
+// Matches a non-null Network::Address::InstanceConstSharedPtr whose asString() equals expected.
+MATCHER_P(AddressStringIs, expected, "") { return arg != nullptr && arg->asString() == expected; }
+
 #ifdef ENVOY_ENABLE_YAML
 MATCHER_P(JsonStringEq, expected, "") {
   const bool equal = TestUtility::jsonStringEqual(arg, expected);

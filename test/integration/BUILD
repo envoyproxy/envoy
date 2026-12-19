@@ -3709,6 +3709,8 @@ envoy_cc_test(
     deps = [
         ":http_integration_lib",
         ":integration_lib",
+        "//source/common/network:socket_lib",
+        "//source/common/network:utility_lib",
         "//source/common/upstream:multi_health_checker_lib",
         "//test/common/http/http2:http2_frame",
         "//test/config:v2_link_hacks",
