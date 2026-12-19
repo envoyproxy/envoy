@@ -395,6 +395,18 @@ public:
    */
   virtual absl::Status initializeWorkerRouting(
       absl::Span<const Network::ListenSocketFactoryPtr> listen_socket_factories) PURE;
+
+  /**
+   * Selects the worker for a packet that a hot restart parent forwarded to this instance. Called on
+   * the main thread, possibly before initializeWorkerRouting().
+   * @param packet supplies the UDP payload.
+   * @param parent_worker_index supplies the index of the parent's worker that forwarded the packet.
+   * The parent may have more workers than this instance.
+   * @return the index of the worker to deliver the packet to, or parent_worker_index if the packet
+   * does not determine one.
+   */
+  virtual uint32_t selectForwardedPacketWorker(const Buffer::Instance& packet,
+                                               uint32_t parent_worker_index) const PURE;
 };
 
 using ActiveUdpListenerFactoryPtr = std::unique_ptr<ActiveUdpListenerFactory>;

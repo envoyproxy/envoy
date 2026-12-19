@@ -194,6 +194,7 @@ envoy_cc_library(
     hdrs = envoy_select_hot_restart(["hot_restarting_child.h"]),
     deps = [
         ":hot_restarting_base",
+        "//envoy/network:connection_handler_interface",
         "//envoy/network:parent_drained_callback_registrar_interface",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:stat_merger_lib",
