@@ -14,6 +14,7 @@ public:
   MockEdsResourcesCache();
   ~MockEdsResourcesCache() override = default;
 
+  using EdsResourcesCache::setResource;
   MOCK_METHOD(void, setResource,
               (absl::string_view resource_name,
                const envoy::config::endpoint::v3::ClusterLoadAssignment& resource));

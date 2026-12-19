@@ -199,6 +199,16 @@ void GrpcSubscriptionImpl::onConfigUpdateFailed(ConfigUpdateFailureReason reason
   stats_.update_attempt_.inc();
 }
 
+void GrpcSubscriptionImpl::onConfigUpdateUnchanged(const std::string& version_info) {
+  disableInitFetchTimeoutTimer();
+  stats_.update_success_.inc();
+  stats_.update_attempt_.inc();
+  stats_.update_time_.set(DateUtil::nowToMilliseconds(dispatcher_.timeSource()));
+  stats_.version_.set(HashUtil::xxHash64(version_info));
+  stats_.version_text_.set(version_info);
+  ENVOY_LOG(debug, "gRPC config for {} unchanged with version {}", type_url_, version_info);
+}
+
 ScopedResume GrpcSubscriptionImpl::pause() { return grpc_mux_->pause(type_url_); }
 
 void GrpcSubscriptionImpl::disableInitFetchTimeoutTimer() {

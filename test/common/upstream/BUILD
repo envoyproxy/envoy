@@ -76,6 +76,7 @@ envoy_cc_test(
     },
     deps = [
         ":utility_lib",
+        "//source/common/config:decoded_resource_lib",
         "//source/common/config:utility_lib",
         "//source/common/protobuf:utility_lib",
         "//source/common/upstream:cds_api_lib",

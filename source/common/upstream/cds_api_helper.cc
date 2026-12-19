@@ -33,6 +33,18 @@ CdsApiHelper::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& adde
     // This is needed for the CATCH clause below.
     absl::string_view cluster_name = EMPTY_STRING;
     TRY_ASSERT_MAIN_THREAD {
+      if (resource.get().isUnchanged()) {
+        cluster_name = resource.get().name();
+        if (!cluster_names.insert(std::string(cluster_name)).second) {
+          const std::string msg =
+              fmt::format("{}: duplicate cluster {} found", cluster_name, cluster_name);
+          ENVOY_LOG(warn, "cds: cluster '{}' config rejected: {}", cluster_name, msg);
+          exception_msgs.push_back(msg);
+          continue;
+        }
+        ++skipped;
+        continue;
+      }
       const envoy::config::cluster::v3::Cluster& cluster =
           Envoy::Protobuf::DynamicCastMessage<envoy::config::cluster::v3::Cluster>(
               resource.get().resource());

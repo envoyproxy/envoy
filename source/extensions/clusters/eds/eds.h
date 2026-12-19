@@ -170,6 +170,9 @@ private:
 
   // Tracks whether a cached resource is used as the current EDS resource.
   bool using_cached_resource_{false};
+
+  // Raw wire payload fingerprint of the last applied non-LEDS ClusterLoadAssignment.
+  std::optional<Config::RawPayloadHash> last_cla_raw_hash_;
 };
 
 using EdsClusterImplSharedPtr = std::shared_ptr<EdsClusterImpl>;

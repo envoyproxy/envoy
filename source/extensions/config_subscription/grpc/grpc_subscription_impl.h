@@ -42,6 +42,10 @@ public:
                               const Protobuf::RepeatedPtrField<std::string>& removed_resources,
                               const std::string& system_version_info) override;
   void onConfigUpdateFailed(ConfigUpdateFailureReason reason, const EnvoyException* e) override;
+  void onConfigUpdateUnchanged(const std::string& version_info) override;
+  bool supportsUnchangedResources() const override {
+    return callbacks_.supportsUnchangedResources();
+  }
 
   GrpcMuxSharedPtr grpcMux() { return grpc_mux_; }
 
