@@ -330,7 +330,9 @@ absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDn
   ENVOY_LOG(debug, "DNS hosts have changed for {}", dns_address_);
   if (parent_.skip_draining_on_resolution_ && logical_host_ != nullptr) {
     // Update the existing logical host in place to avoid draining its connection pools.
+    const Network::Address::InstanceConstSharedPtr old_address = logical_host_->address();
     logical_host_->setNewAddresses(parsed.primary_address, parsed.address_list, lb_endpoint_);
+    parent_.priority_set_.updateCrossPriorityHostAddress(logical_host_, old_address);
   } else {
     auto logical_host_or_error =
         LogicalHost::create(parent_.info_, hostname_, parsed.primary_address, parsed.address_list,

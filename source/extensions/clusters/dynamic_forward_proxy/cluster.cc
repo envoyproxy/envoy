@@ -274,6 +274,8 @@ absl::Status Cluster::addOrUpdateHost(
     const Extensions::Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info,
     Upstream::HostVector& hosts_added, Upstream::HostVector& hosts_removed) {
   Upstream::LogicalHostSharedPtr emplaced_host;
+  Upstream::LogicalHostSharedPtr moved_host;
+  Network::Address::InstanceConstSharedPtr old_address;
   {
     absl::WriterMutexLock lock{host_map_lock_};
 
@@ -304,32 +306,44 @@ absl::Status Cluster::addOrUpdateHost(
         //                     cluster would create multiple logical hosts based on those addresses.
         //                     We will leave this is a follow up depending on need.
         ENVOY_LOG(debug, "updating dfproxy cluster host address '{}'", host);
-        host_map_it->second.logical_host_->setNewAddresses(
-            host_info->address(), host_info->addressList(), dummy_lb_endpoint_);
-        return absl::OkStatus();
+        moved_host = host_map_it->second.logical_host_;
+        old_address = moved_host->address();
+        moved_host->setNewAddresses(host_info->address(), host_info->addressList(),
+                                    dummy_lb_endpoint_);
+      } else {
+        ENVOY_LOG(debug, "replacing dfproxy cluster host '{}' on address change", host);
       }
-      ENVOY_LOG(debug, "replacing dfproxy cluster host '{}' on address change", host);
     } else {
       ENVOY_LOG(debug, "adding new dfproxy cluster host '{}'", host);
     }
 
-    auto host_or_error = Upstream::LogicalHost::create(
-        info(), std::string{host}, host_info->address(), host_info->addressList(),
-        dummy_locality_lb_endpoint_, dummy_lb_endpoint_, nullptr);
-    RETURN_IF_NOT_OK_REF(host_or_error.status());
+    if (moved_host == nullptr) {
+      auto host_or_error = Upstream::LogicalHost::create(
+          info(), std::string{host}, host_info->address(), host_info->addressList(),
+          dummy_locality_lb_endpoint_, dummy_lb_endpoint_, nullptr);
+      RETURN_IF_NOT_OK_REF(host_or_error.status());
 
-    if (host_map_it != host_map_.end()) {
-      // Publish the replaced host as removed so that workers drain its connection pools. The
-      // replacement is only done after the new host is successfully created, so a creation
-      // failure leaves the existing host in place.
-      hosts_removed.emplace_back(host_map_it->second.logical_host_);
-      host_map_.erase(host_map_it);
+      if (host_map_it != host_map_.end()) {
+        // Publish the replaced host as removed so that workers drain its connection pools. The
+        // replacement is only done after the new host is successfully created, so a creation
+        // failure leaves the existing host in place.
+        hosts_removed.emplace_back(host_map_it->second.logical_host_);
+        host_map_.erase(host_map_it);
+      }
+      emplaced_host =
+          host_map_
+              .try_emplace(host, host_info,
+                           std::shared_ptr<Upstream::LogicalHost>(host_or_error->release()))
+              .first->second.logical_host_;
     }
-    emplaced_host =
-        host_map_
-            .try_emplace(host, host_info,
-                         std::shared_ptr<Upstream::LogicalHost>(host_or_error->release()))
-            .first->second.logical_host_;
+  }
+
+  if (moved_host != nullptr) {
+    // Moving the host's cross priority host map entry can copy that map, so it runs once the host
+    // map lock that worker host lookups take is released. It runs on the main thread, as this
+    // function does.
+    priority_set_.updateCrossPriorityHostAddress(moved_host, old_address);
+    return absl::OkStatus();
   }
 
   ASSERT(emplaced_host);
