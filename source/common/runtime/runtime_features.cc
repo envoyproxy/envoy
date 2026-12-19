@@ -255,6 +255,7 @@ RUNTIME_GUARD(envoy_reloadable_features_re2_use_latin1_mode);
 // ssl_socket_report_connection_reset is also true.
 RUNTIME_GUARD(envoy_reloadable_features_report_connection_aborted_as_reset);
 RUNTIME_GUARD(envoy_reloadable_features_report_load_for_non_zero_stats);
+RUNTIME_GUARD(envoy_reloadable_features_require_client_certificate_without_ca);
 RUNTIME_GUARD(envoy_reloadable_features_response_headers_to_remove_on_1xx);
 // On a cluster update, reuse the previous version's transport socket factory for each named
 // transport_socket_matches entry whose transport_socket config is unchanged. Disable to build a
