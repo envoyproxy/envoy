@@ -178,7 +178,7 @@ protected:
 // thread's releases of the scopes' stats. Afterwards, no references remain.
 TEST_F(ReleaseOnMainThreadIfLastThreadsTest, ModuleThreadsReleaseWhileScopesChurn) {
   startModuleThreads();
-  for (uint32_t i = 0; i < NumIters && elapsedTime() < std::chrono::seconds(5); ++i) {
+  for (uint32_t i = 0; i < NumIters && (i == 0 || elapsedTime() < std::chrono::seconds(5)); ++i) {
     runOnAllWorkersBlocking([this]() { createScopesWithStats(); });
     waitForCleanup();
   }
