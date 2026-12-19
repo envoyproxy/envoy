@@ -27,9 +27,11 @@
 ///
 /// Network data-path hooks and `on_http_callout_done`, `on_scheduled`, `on_timer_fired` and
 /// `on_write_buffer_drained` close the connection if they panic or if a nested hook poisons the
-/// wrapper while they run. Data-path hooks also return `StopIteration`. Network watermark panics
-/// schedule a close instead, so the connection fails closed even if no later data-path hook runs,
-/// without closing it during a write-buffer notification. A data-path or asynchronous hook that
+/// wrapper while they run. Data-path hooks also return `StopIteration`. Panics in network
+/// watermark hooks or `on_event` while the connection is open schedule a close instead, so the
+/// connection fails closed even if no later data-path hook runs, without closing it during a
+/// write-buffer or connection-event notification. Panic closes use `Abort`, discarding buffered
+/// output instead of waiting for a stalled peer to drain it. A data-path or asynchronous hook that
 /// closes the connection takes over any pending close. Connection-close events cancel the pending
 /// close too, and Envoy drops scheduled events after the filter is destroyed. As with HTTP, the
 /// wrapper must receive its own `on_scheduled` calls.
@@ -531,16 +533,17 @@ impl<F> CatchUnwind<F> {
 
   /// Takes over a pending scheduled close. Set the guard before closing, since close can
   /// synchronously re-enter the wrapper through a connection event or watermark notification.
+  /// Abort discards buffered output so a poisoned connection cannot wait on a stalled peer.
   fn close_network_now<ENF: EnvoyNetworkFilter>(&self, envoy: &mut ENF) {
     self.network_close_scheduled.set(false);
     if !self.network_close_started.replace(true) {
-      envoy.close(abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite);
+      envoy.close(abi::envoy_dynamic_module_type_network_connection_close_type::Abort);
     }
   }
 }
 
 impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for CatchUnwind<F> {
-  // Data-path panics: close the connection (FlushWrite) to terminate gracefully.
+  // Data-path panics: abort the connection without writing buffered output.
   // After close, Envoy fires on_event(LocalClose) and on_destroy as cleanup.
   fn on_new_connection(
     &self,
@@ -600,7 +603,12 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
       self.network_close_scheduled.set(false);
       self.network_close_started.set(true);
     }
-    let _ = self.catch_or_skip_ref("on_event", |f| f.on_event(envoy_filter, event));
+    if matches!(
+      self.catch_or_skip_ref("on_event", |f| f.on_event(envoy_filter, event)),
+      Err(CatchError::Panicked)
+    ) {
+      self.schedule_network_close(envoy_filter);
+    }
   }
 
   fn on_http_callout_done(

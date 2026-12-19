@@ -8113,6 +8113,79 @@ fn test_catch_unwind_network_on_write_panic() {
   assert!(NETWORK_CLOSE_CALLED.get());
 }
 
+// Connection events can be the last callback on an idle connection. A panic must schedule
+// closing an open connection, while LocalClose and RemoteClose must not schedule another close.
+#[test]
+fn test_catch_unwind_network_connection_event_panic_schedules_close() {
+  struct EventFilter {
+    panic: bool,
+    calls: std::rc::Rc<std::cell::Cell<usize>>,
+  }
+  impl NetworkFilter<MockEnvoyNetworkFilter> for EventFilter {
+    fn on_event(
+      &self,
+      _envoy: &mut MockEnvoyNetworkFilter,
+      _event: abi::envoy_dynamic_module_type_network_connection_event,
+    ) {
+      self.calls.set(self.calls.get() + 1);
+      assert!(!self.panic, "intentional connection-event panic");
+    }
+  }
+
+  use abi::envoy_dynamic_module_type_network_connection_event as Event;
+  for event in [
+    Event::Connected,
+    Event::ConnectedZeroRtt,
+    Event::LocalClose,
+    Event::RemoteClose,
+  ] {
+    for panic in [true, false] {
+      let already_closed = matches!(event, Event::LocalClose | Event::RemoteClose);
+      let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+      let wrapper = CatchUnwind::new(EventFilter {
+        panic,
+        calls: calls.clone(),
+      });
+      let mut envoy = MockEnvoyNetworkFilter::default();
+      envoy.expect_close().times(0);
+      envoy
+        .expect_new_scheduler()
+        .times(if panic && !already_closed { 1 } else { 0 })
+        .returning(|| {
+          let mut scheduler = network::MockEnvoyNetworkFilterScheduler::new();
+          scheduler
+            .expect_commit()
+            .with(mockall::predicate::eq(0))
+            .times(1)
+            .return_const(());
+          Box::new(scheduler)
+        });
+      NetworkFilter::on_event(&wrapper, &mut envoy, event);
+      NetworkFilter::on_event(&wrapper, &mut envoy, event);
+      assert_eq!(calls.get(), if panic { 1 } else { 2 });
+      envoy.checkpoint();
+
+      envoy
+        .expect_close()
+        .with(mockall::predicate::eq(
+          abi::envoy_dynamic_module_type_network_connection_close_type::Abort,
+        ))
+        .times(if panic && !already_closed { 1 } else { 0 })
+        .return_const(());
+      // The connection closes from the scheduled event, without waiting for another data hook.
+      NetworkFilter::on_scheduled(&wrapper, &mut envoy, 0);
+      NetworkFilter::on_scheduled(&wrapper, &mut envoy, 0);
+      if panic {
+        assert_eq!(
+          NetworkFilter::on_read(&wrapper, &mut envoy, 0, false),
+          abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+        );
+      }
+      assert_eq!(calls.get(), if panic { 1 } else { 2 });
+    }
+  }
+}
+
 // A watermark raised by another filter's write has no enclosing wrapper hook to close the
 // connection. It must schedule a close even when no more data ever reaches this filter.
 #[test]
@@ -8168,7 +8241,7 @@ fn test_catch_unwind_network_watermark_panic_schedules_close() {
       envoy
         .expect_close()
         .with(mockall::predicate::eq(
-          abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+          abi::envoy_dynamic_module_type_network_connection_close_type::Abort,
         ))
         .times(if already_closed { 0 } else { 1 })
         .return_const(());
@@ -8243,7 +8316,7 @@ fn test_catch_unwind_network_nested_watermarks_schedule_at_most_one_close() {
     envoy
       .expect_close()
       .with(mockall::predicate::eq(
-        abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+        abi::envoy_dynamic_module_type_network_connection_close_type::Abort,
       ))
       .times(if closed_before_panic { 0 } else { 1 })
       .returning(|_| {
@@ -8426,7 +8499,7 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
         envoy_filter
           .expect_close()
           .with(mockall::predicate::eq(
-            abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+            abi::envoy_dynamic_module_type_network_connection_close_type::Abort,
           ))
           .times(if panic { 1 } else { 0 })
           .return_const(());
@@ -8443,7 +8516,7 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
         envoy_filter
           .expect_close()
           .with(mockall::predicate::eq(
-            abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+            abi::envoy_dynamic_module_type_network_connection_close_type::Abort,
           ))
           .times(0)
           .return_const(());
