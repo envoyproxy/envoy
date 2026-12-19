@@ -1753,6 +1753,8 @@ envoy_dynamic_module_callback_network_filter_config_timer_new(
   }
   timer_wrapper->setTimer(config->main_thread_dispatcher_.createTimer(
       [weak_config = config->weak_from_this(), timer_wrapper]() {
+        // Released last, when the callback returns. If it is the last reference, that runs the
+        // config's destroy hook, which may delete this timer, so nothing below may run after it.
         auto config_shared = weak_config.lock();
         if (config_shared == nullptr || config_shared->in_module_config_ == nullptr ||
             config_shared->on_network_filter_config_timer_fired_ == nullptr) {

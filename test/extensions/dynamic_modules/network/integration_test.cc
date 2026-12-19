@@ -123,38 +123,16 @@ TEST_P(DynamicModulesNetworkIntegrationTest, FilterTimerFiresOnWorker) {
 }
 
 // The config timer runs on the main thread. The filter config creates it, re-arms it from the fired
-// hook twice and then drops it from inside the hook on the third fire. The hook has no metrics
-// handle, so each new connection reports how often the timer has fired through a gauge.
+// hook twice and then drops it from inside the hook on the third fire. The hook records each fire
+// in a gauge through the config handle it receives.
 TEST_P(DynamicModulesNetworkIntegrationTest, ConfigTimerFiresOnMainThread) {
   initializeFilter("config_timer", "network_integration_test",
                    "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
 
-  // Each new connection sets the gauge to the fire count its filter saw when it was created.
-  const auto read_fires = [this]() -> uint64_t {
-    IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
-    EXPECT_TRUE(tcp_client->connected());
-    FakeRawConnectionPtr fake_upstream_connection;
-    EXPECT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
-    test_server_->waitForGauge("dynamicmodulescustom.config_timer_fires", testing::Ge(0));
-    const uint64_t fires = test_server_->gauge("dynamicmodulescustom.config_timer_fires")->value();
-    EXPECT_TRUE(tcp_client->write("", true));
-    EXPECT_TRUE(fake_upstream_connection->waitForHalfClose());
-    EXPECT_TRUE(fake_upstream_connection->close());
-    tcp_client->waitForHalfClose();
-    tcp_client->close();
-    return fires;
-  };
-
-  uint64_t fires = read_fires();
-  for (int attempt = 0; attempt < 100 && fires < 3; ++attempt) {
-    timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(50));
-    fires = read_fires();
-  }
-  ASSERT_EQ(3, fires);
-
+  test_server_->waitForGauge("dynamicmodulescustom.config_timer_fires", testing::Eq(3));
   // The timer stays stopped after the third fire, well past several of its 10ms periods.
   timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(200));
-  EXPECT_EQ(3, read_fires());
+  EXPECT_EQ(3, test_server_->gauge("dynamicmodulescustom.config_timer_fires")->value());
 }
 
 TEST_P(DynamicModulesNetworkIntegrationTest, PassThrough) {

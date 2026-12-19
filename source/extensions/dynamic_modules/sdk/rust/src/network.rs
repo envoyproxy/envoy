@@ -103,11 +103,10 @@ pub trait EnvoyNetworkFilterConfig {
   /// [`NetworkFilterConfig::on_config_timer_fired`] is called on the main thread as long as the
   /// filter configuration is still alive.
   ///
-  /// This must only be called on the main thread. In practice that means while the filter
-  /// configuration is being created, since no later hook receives an [`EnvoyNetworkFilterConfig`].
-  /// Dropping the returned handle destroys the timer. A filter configuration
-  /// can be released by a worker thread, in which case Envoy posts the destruction to the main
-  /// thread.
+  /// This must only be called on the main thread, e.g. while the filter configuration is being
+  /// created or from [`NetworkFilterConfig::on_config_timer_fired`]. Dropping the returned handle
+  /// destroys the timer. See [`EnvoyNetworkFilterConfigTimer`] for the threads it may be dropped
+  /// on.
   fn new_timer(&self) -> Box<dyn EnvoyNetworkFilterConfigTimer>;
 }
 
@@ -135,14 +134,20 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
   /// This is called on the main thread when a timer created by
   /// [`EnvoyNetworkFilterConfig::new_timer`] fires.
   ///
+  /// * `envoy_config` can be used to interact with the underlying Envoy filter config object, for
+  ///   example to emit the metrics defined on it or to create another timer.
+  /// * `timer` is a non-owning reference to the timer that fired.
+  ///
   /// The timer is one-shot: re-arm it with [`EnvoyNetworkFilterConfigTimer::enable`] for periodic
   /// behavior, or stop it with [`EnvoyNetworkFilterConfigTimer::disable`]. Use
   /// [`EnvoyNetworkFilterConfigTimer::id`] to tell which timer fired when the config owns several.
   /// The default implementation does nothing.
-  ///
-  /// Unlike the C ABI hook, this does not receive an [`EnvoyNetworkFilterConfig`], so new timers
-  /// can't be created here.
-  fn on_config_timer_fired(&self, _timer: &dyn EnvoyNetworkFilterConfigTimer) {}
+  fn on_config_timer_fired(
+    &self,
+    _envoy_config: &mut EnvoyNetworkFilterConfigImpl,
+    _timer: &dyn EnvoyNetworkFilterConfigTimer,
+  ) {
+  }
 }
 
 /// The trait that corresponds to an Envoy network filter for each TCP connection
@@ -1161,9 +1166,12 @@ impl EnvoyNetworkFilterScheduler for Box<dyn EnvoyNetworkFilterScheduler> {
 /// and `enabled` must be called on the main thread, e.g. from that hook. The handle is `Send +
 /// Sync` only so it can be stored in a [`NetworkFilterConfig`], which worker threads share. Calling
 /// these methods from a worker thread, e.g. in [`NetworkFilterConfig::new_network_filter`], is an
-/// Envoy bug: it aborts debug builds and does nothing in release builds. Dropping the owning handle
-/// destroys the underlying Envoy timer; if that happens on a worker thread (a worker can release
-/// the last reference to a filter configuration), Envoy posts the destruction to the main thread.
+/// Envoy bug: it aborts debug builds and does nothing in release builds.
+///
+/// Dropping the owning handle destroys the underlying Envoy timer. Drop it only on a thread Envoy
+/// created: the main thread, or a worker thread that releases the last reference to the filter
+/// configuration, in which case Envoy posts the destruction to the main thread. Never drop it on a
+/// thread the module spawned, since that thread can outlive Envoy's main thread dispatcher.
 ///
 /// The non-owning reference passed to [`NetworkFilterConfig::on_config_timer_fired`] does not
 /// destroy the timer. If the config drops the owning handle from inside that hook, Envoy defers the
@@ -2776,7 +2784,7 @@ ffi_export! {
 
 ffi_export! {
   fn envoy_dynamic_module_on_network_filter_config_timer_fired(
-    _filter_config_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_config_envoy_ptr,
+    filter_config_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_config_envoy_ptr,
     filter_config_module_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
     timer_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
   ) {
@@ -2787,7 +2795,10 @@ ffi_export! {
     };
     // Non-owning reference so the config can re-arm the timer it already owns.
     let timer_ref = EnvoyNetworkFilterConfigTimerRef { raw_ptr: timer_ptr };
-    filter_config.on_config_timer_fired(&timer_ref);
+    filter_config.on_config_timer_fired(
+      &mut EnvoyNetworkFilterConfigImpl::new(filter_config_envoy_ptr),
+      &timer_ref,
+    );
   }
 }
 

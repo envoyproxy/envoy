@@ -649,8 +649,8 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
 // =============================================================================
 
 // Creates a config timer on the main thread when the config is created, re-arms it from the fired
-// hook until it has fired three times, then drops its owning handle from inside the hook. A new
-// connection reports how often the timer has fired, since the hook has no metrics handle.
+// hook until it has fired three times, then drops its owning handle from inside the hook. The hook
+// records each fire in a gauge through the config handle it receives.
 struct ConfigTimerFilterConfig {
   fires_gauge: EnvoyGaugeId,
   fires: std::sync::atomic::AtomicU32,
@@ -671,16 +671,21 @@ impl ConfigTimerFilterConfig {
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for ConfigTimerFilterConfig {
   fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
-    Box::new(ConfigTimerFilter {
-      fires_gauge: self.fires_gauge,
-      fires: self.fires.load(Ordering::SeqCst),
-    })
+    Box::new(ConfigTimerFilter)
   }
 
-  fn on_config_timer_fired(&self, timer: &dyn EnvoyNetworkFilterConfigTimer) {
+  fn on_config_timer_fired(
+    &self,
+    envoy_config: &mut EnvoyNetworkFilterConfigImpl,
+    timer: &dyn EnvoyNetworkFilterConfigTimer,
+  ) {
     let mut owned = self.timer.lock().unwrap();
     assert_eq!(timer.id(), owned.as_ref().unwrap().id());
-    if self.fires.fetch_add(1, Ordering::SeqCst) + 1 < 3 {
+    let fires = self.fires.fetch_add(1, Ordering::SeqCst) + 1;
+    envoy_config
+      .set_gauge(self.fires_gauge, u64::from(fires))
+      .unwrap();
+    if fires < 3 {
       timer.enable(std::time::Duration::from_millis(10));
     } else {
       // Dropping the owning handle here is safe: Envoy defers the deletion until this returns.
@@ -690,20 +695,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for ConfigTimerFilterConf
   }
 }
 
-struct ConfigTimerFilter {
-  fires_gauge: EnvoyGaugeId,
-  fires: u32,
-}
+struct ConfigTimerFilter;
 
-impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConfigTimerFilter {
-  fn on_new_connection(
-    &self,
-    envoy_filter: &mut ENF,
-  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-    let _ = envoy_filter.set_gauge(self.fires_gauge, u64::from(self.fires));
-    abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
-  }
-}
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConfigTimerFilter {}
 
 // =============================================================================
 // Load Shed Point Test Filter

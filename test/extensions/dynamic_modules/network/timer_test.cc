@@ -295,6 +295,25 @@ void deleteConfigTimerInsideHook(
       envoy_dynamic_module_callback_network_filter_config_timer_enabled(timer_ptr);
   g_config_timer_destroyed_inside_hook = *g_config_timer_destroyed;
 }
+
+DynamicModuleNetworkFilterConfigSharedPtr* g_config_to_release = nullptr;
+envoy_dynamic_module_type_network_filter_config_timer_module_ptr g_config_timer_to_delete = nullptr;
+bool g_config_destroy_ran = false;
+bool g_config_destroyed_inside_fired_hook = true;
+bool g_config_timer_destroyed_before_config_destroy = true;
+
+void releaseConfigInsideHook(envoy_dynamic_module_type_network_filter_config_envoy_ptr,
+                             envoy_dynamic_module_type_network_filter_config_module_ptr,
+                             envoy_dynamic_module_type_network_filter_config_timer_module_ptr) {
+  g_config_to_release->reset();
+  g_config_destroyed_inside_fired_hook = g_config_destroy_ran;
+}
+
+void deleteConfigTimerOnConfigDestroy(envoy_dynamic_module_type_network_filter_config_module_ptr) {
+  g_config_destroy_ran = true;
+  g_config_timer_destroyed_before_config_destroy = *g_config_timer_destroyed;
+  envoy_dynamic_module_callback_network_filter_config_timer_delete(g_config_timer_to_delete);
+}
 } // namespace
 
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiresModuleHook) {
@@ -398,6 +417,35 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedAfterItFiredIsDestroyed
   EXPECT_FALSE(timer_destroyed);
   envoy_dynamic_module_callback_network_filter_config_timer_delete(timer);
   EXPECT_TRUE(timer_destroyed);
+}
+
+// The fired hook can drop every other reference to its config. The timer callback's own reference
+// keeps the config alive until the hook has returned, and the config's destroy hook then deletes
+// the timer that fired.
+TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiredHookReleasingTheConfigDeletesTimerAfterIt) {
+  filter_config_->on_network_filter_config_timer_fired_ = releaseConfigInsideHook;
+  filter_config_->on_network_filter_config_destroy_ = deleteConfigTimerOnConfigDestroy;
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
+  bool timer_destroyed = false;
+  mock_timer->timer_destroyed_ = &timer_destroyed;
+  g_config_timer_destroyed = &timer_destroyed;
+  g_config_to_release = &filter_config_;
+  g_config_timer_to_delete =
+      envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
+  g_config_destroy_ran = false;
+  g_config_destroyed_inside_fired_hook = true;
+  g_config_timer_destroyed_before_config_destroy = true;
+
+  mock_timer->enabled_ = true;
+  mock_timer->invokeCallback();
+  EXPECT_EQ(nullptr, filter_config_);
+  EXPECT_FALSE(g_config_destroyed_inside_fired_hook);
+  EXPECT_TRUE(g_config_destroy_ran);
+  EXPECT_FALSE(g_config_timer_destroyed_before_config_destroy);
+  EXPECT_TRUE(timer_destroyed);
+  g_config_timer_destroyed = nullptr;
+  g_config_to_release = nullptr;
+  g_config_timer_to_delete = nullptr;
 }
 
 // A worker thread can release the last reference to a config and so delete its timers. The

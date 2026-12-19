@@ -2234,13 +2234,22 @@ fn test_network_filter_config_timer_fired_callback() {
     .unwrap_or_else(|e| e.into_inner());
   reset_config_timer_mocks();
   static FIRED_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+  static FIRED_CONFIG_ENVOY_PTR: AtomicUsize = AtomicUsize::new(0);
   struct TestNetworkFilterConfig;
   impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TestNetworkFilterConfig {
     fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
       Box::new(TestNetworkFilter)
     }
 
-    fn on_config_timer_fired(&self, timer: &dyn EnvoyNetworkFilterConfigTimer) {
+    fn on_config_timer_fired(
+      &self,
+      envoy_config: &mut EnvoyNetworkFilterConfigImpl,
+      timer: &dyn EnvoyNetworkFilterConfigTimer,
+    ) {
+      FIRED_CONFIG_ENVOY_PTR.store(
+        envoy_config.raw as usize,
+        std::sync::atomic::Ordering::SeqCst,
+      );
       FIRED_TIMER_ID.store(timer.id(), std::sync::atomic::Ordering::SeqCst);
       // Re-arming through the non-owning reference keeps the timer periodic.
       timer.enable(std::time::Duration::from_millis(40));
@@ -2260,14 +2269,20 @@ fn test_network_filter_config_timer_fired_callback() {
     &new_fn,
   );
   let timer_ptr = &MOCK_CONFIG_TIMER_BYTE as *const u8 as *mut std::ffi::c_void;
+  let config_envoy_ptr = 0x1234usize as *mut std::ffi::c_void;
   envoy_dynamic_module_on_network_filter_config_timer_fired(
-    std::ptr::null_mut(),
+    config_envoy_ptr,
     config_ptr,
     timer_ptr,
   );
   assert_eq!(
     FIRED_TIMER_ID.load(std::sync::atomic::Ordering::SeqCst),
     timer_ptr as usize
+  );
+  // The hook gets the Envoy config handle, so it can emit metrics or create timers.
+  assert_eq!(
+    FIRED_CONFIG_ENVOY_PTR.load(std::sync::atomic::Ordering::SeqCst),
+    config_envoy_ptr as usize
   );
   assert!(MOCK_CONFIG_TIMER_ENABLED.load(std::sync::atomic::Ordering::SeqCst));
   assert_eq!(
