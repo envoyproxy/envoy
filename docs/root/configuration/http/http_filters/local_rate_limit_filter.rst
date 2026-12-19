@@ -209,6 +209,31 @@ rate limit response. To account for upstream-reported usage, use a response head
 ``%RESP(x-usage)%`` that is present only when the upstream reports a cost. A missing header
 drops the descriptor and logs a warning.
 
+Non-consuming request checks and response consumers
+---------------------------------------------------
+
+Set :ref:`request_mode
+<envoy_v3_api_field_extensions.filters.http.local_ratelimit.v3.LocalRateLimit.request_mode>` to
+``PEEK`` to check matched descriptor buckets without consuming tokens or mutating wildcard caches.
+``PEEK`` ignores ``token_bucket`` and ``always_consume_default_token_bucket``, and allows requests
+when no descriptor matches a bucket. Per-route ``PEEK`` configurations can omit ``token_bucket``.
+Pair ``PEEK`` with ``apply_on_stream_done`` rules in ``rate_limits`` to deduct actual cost at
+stream completion. Without completion rules a peeked bucket never drains. Concurrent in-flight
+requests can overshoot a bucket before stream completion, and completion overdraft caps recorded
+debt at ``max_tokens``.
+
+Configure :ref:`response_consumer
+<envoy_v3_api_field_extensions.filters.http.local_ratelimit.v3.LocalRateLimit.response_consumer>`
+(supported only when ``request_mode`` is ``PEEK``, since ``CONSUME`` deducts tokens before the
+consumer runs) to inspect descriptor statuses before enforcement. The filter invokes the consumer only when ``filter_enforced`` is enabled and it
+generates at least one ``PEEK`` descriptor.
+The consumer can keep the default decision, allow an over-limit request (incrementing ``ok`` and
+``over_limit_overridden``), or force rejection. The consumer can also request a route-cache clear
+when the request continues. The filter does not re-evaluate rate limits on the request path, but it
+refreshes the route configuration before ``apply_on_stream_done`` runs. Under
+``ALL_LEVELS``, ``PEEK`` levels run first in most-specific-to-least-specific order, and ``CONSUME``
+levels run only if the request still proceeds.
+
 Statistics
 ----------
 
@@ -224,6 +249,8 @@ The local rate limit filter outputs statistics in the ``<stat_prefix>.http_local
   ok, Counter, Total under limit responses from the token bucket
   rate_limited, Counter, Total responses without an available token (but not necessarily enforced)
   enforced, Counter, Total number of requests for which rate limiting was applied (e.g.: 429 returned)
+  shadow_mode, Counter, Total number of requests that exceeded a shadow-mode descriptor bucket
+  over_limit_overridden, Counter, Total number of over-limit evaluations allowed by a ``response_consumer``
 
 .. _config_http_filters_local_rate_limit_runtime:
 
