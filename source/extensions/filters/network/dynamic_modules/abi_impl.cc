@@ -1756,7 +1756,8 @@ envoy_dynamic_module_callback_network_filter_config_timer_new(
         // Released last, when the callback returns. If it is the last reference, that runs the
         // config's destroy hook, which may delete this timer, so nothing below may run after it.
         auto config_shared = weak_config.lock();
-        if (config_shared == nullptr || config_shared->in_module_config_ == nullptr ||
+        if (config_shared == nullptr || timer_wrapper->inactive() ||
+            config_shared->in_module_config_ == nullptr ||
             config_shared->on_network_filter_config_timer_fired_ == nullptr) {
           return;
         }
@@ -1780,8 +1781,8 @@ void envoy_dynamic_module_callback_network_filter_config_timer_enable(
     return;
   }
   auto* timer = static_cast<DynamicModuleNetworkFilterConfigTimer*>(timer_ptr);
-  // A timer of a destroyed config stays disarmed.
-  if (timer->configExpired() || !timer->timer().has_value()) {
+  // A timer of a destroyed config, or one a worker deleted, stays disarmed.
+  if (timer->inactive() || !timer->timer().has_value()) {
     return;
   }
   // Keeps a huge delay from overflowing the signed time arithmetic of the dispatcher.
@@ -1813,7 +1814,7 @@ bool envoy_dynamic_module_callback_network_filter_config_timer_enabled(
   }
   auto* wrapper = static_cast<DynamicModuleNetworkFilterConfigTimer*>(timer_ptr);
   auto timer = wrapper->timer();
-  return !wrapper->configExpired() && timer.has_value() && timer->enabled();
+  return !wrapper->inactive() && timer.has_value() && timer->enabled();
 }
 
 void envoy_dynamic_module_callback_network_filter_config_timer_delete(
@@ -1824,6 +1825,8 @@ void envoy_dynamic_module_callback_network_filter_config_timer_delete(
   // the deletion is posted to the main thread from there. The posted task also decides whether a
   // fired hook is running, which only the main thread can know.
   if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    // A fire that is already due must not reach the module, which considers the timer gone.
+    timer->markDeletedOffMainThread();
     timer->mainThreadDispatcher().post([timer]() {
       if (timer->requestDelete()) {
         delete timer;

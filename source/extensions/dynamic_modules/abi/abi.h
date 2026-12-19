@@ -6789,8 +6789,9 @@ bool envoy_dynamic_module_callback_network_filter_config_timer_enabled(
  * The underlying Envoy timer is removed from the main thread dispatcher's timer list in its
  * destructor. A filter configuration can be released by a worker thread, which then runs the
  * module's configuration destroy hook, so this may be called from a worker thread: the deletion is
- * then posted to the main thread dispatcher. Do not call it from a thread that Envoy did not
- * create.
+ * then posted to the main thread dispatcher. From the moment this is called, the timer no longer
+ * fires and can't be armed, even while that deletion is still pending. Do not call it from a thread
+ * that Envoy did not create.
  *
  * If the module calls this from inside envoy_dynamic_module_on_network_filter_config_timer_fired
  * for that same timer, the deletion is deferred until that hook returns, so the timer pointer the

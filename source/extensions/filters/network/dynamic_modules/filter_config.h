@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <optional>
 
@@ -210,6 +211,12 @@ public:
   bool configExpired() const { return config_.expired(); }
   Event::Dispatcher& mainThreadDispatcher() { return main_thread_dispatcher_; }
 
+  // Set by a worker thread that deletes the timer, before it posts the deletion to the main thread.
+  // From then on the timer neither fires nor arms, though it is destroyed only later.
+  void markDeletedOffMainThread() { deleted_off_main_thread_.store(true); }
+  // True once the timer stops firing and arming: its config is gone or a worker deleted it.
+  bool inactive() const { return configExpired() || deleted_off_main_thread_.load(); }
+
   // Marks the timer as running the module's fired hook, so a delete the hook requests is deferred.
   void beginFiring() { firing_ = true; }
   // Ends the fired hook. Returns true if the module deleted the timer meanwhile, in which case the
@@ -235,6 +242,7 @@ private:
   Event::TimerPtr timer_;
   bool firing_ = false;
   bool delete_pending_ = false;
+  std::atomic<bool> deleted_off_main_thread_{false};
 };
 
 /**

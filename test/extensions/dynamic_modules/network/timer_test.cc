@@ -469,6 +469,39 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadIsPostedT
   EXPECT_TRUE(timer_destroyed);
 }
 
+// A timer that a worker thread deleted no longer fires, and can't be armed, while its deletion is
+// still pending on the main thread.
+TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadStopsBeforeItIsDestroyed) {
+  g_config_timer_fired_calls.clear();
+  filter_config_->on_network_filter_config_timer_fired_ = recordConfigTimerFired;
+  auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
+  bool timer_destroyed = false;
+  mock_timer->timer_destroyed_ = &timer_destroyed;
+  auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
+  EXPECT_CALL(*mock_timer, enableTimer(std::chrono::milliseconds(25), testing::_));
+  envoy_dynamic_module_callback_network_filter_config_timer_enable(timer, 25);
+
+  Event::PostCb posted;
+  EXPECT_CALL(main_thread_dispatcher_, post(testing::_)).WillOnce([&](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  auto thread = Thread::threadFactoryForTest().createThread(
+      [&]() { envoy_dynamic_module_callback_network_filter_config_timer_delete(timer); });
+  thread->join();
+
+  // The timer was already due, so it fires before the posted deletion runs.
+  mock_timer->invokeCallback();
+  EXPECT_TRUE(g_config_timer_fired_calls.empty());
+  // The strict mock fails the test if either call reaches the timer.
+  envoy_dynamic_module_callback_network_filter_config_timer_enable(timer, 25);
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_config_timer_enabled(timer));
+
+  EXPECT_FALSE(timer_destroyed);
+  ASSERT_NE(nullptr, posted);
+  posted();
+  EXPECT_TRUE(timer_destroyed);
+}
+
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiredWithoutModuleConfigIsNoOp) {
   g_config_timer_fired_calls.clear();
   filter_config_->on_network_filter_config_timer_fired_ = recordConfigTimerFired;
