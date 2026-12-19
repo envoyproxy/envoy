@@ -363,7 +363,8 @@ void ConnectionManagerImpl::checkForDeferredClose(bool skip_delay_close) {
   }
 }
 
-void ConnectionManagerImpl::doEndStream(ActiveStream& stream, bool check_for_deferred_close) {
+void ConnectionManagerImpl::doEndStream(ActiveStream& stream, bool check_for_deferred_close,
+                                        StreamResetReason reset_reason) {
   // The order of what happens in this routine is important and a little complicated. We first see
   // if the stream needs to be reset. If it needs to be, this will end up invoking reset callbacks
   // and then moving the stream to the deferred destruction list. If the stream has not been reset,
@@ -378,6 +379,7 @@ void ConnectionManagerImpl::doEndStream(ActiveStream& stream, bool check_for_def
   if (stream.response_encoder_ != nullptr &&
       (!stream.filter_manager_.hasLastDownstreamByteReceived() ||
        !stream.state_.codec_saw_local_complete_)) {
+    const bool response_complete = stream.filter_manager_.encoderFilterChainComplete();
     // Indicate local is complete at this point so that if we reset during a continuation, we don't
     // raise further data or trailers.
     ENVOY_STREAM_LOG(debug, "doEndStream() resetting stream", stream);
@@ -394,18 +396,23 @@ void ConnectionManagerImpl::doEndStream(ActiveStream& stream, bool check_for_def
          stream.filter_manager_.streamInfo().hasResponseFlag(
              StreamInfo::CoreResponseFlag::UpstreamConnectionTermination))) {
       stream.response_encoder_->getStream().resetStream(StreamResetReason::ConnectError);
+    } else if (stream.filter_manager_.streamInfo().hasResponseFlag(
+                   StreamInfo::CoreResponseFlag::DownstreamProtocolError)) {
+      stream.response_encoder_->getStream().resetStream(StreamResetReason::ProtocolError);
+    } else if (reset_reason == StreamResetReason::RemoteResetNoError && response_complete &&
+               Runtime::runtimeFeatureEnabled(
+                   "envoy.reloadable_features.http2_defer_no_error_reset_until_flush")) {
+      stream.response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
     } else {
-      if (stream.filter_manager_.streamInfo().hasResponseFlag(
-              StreamInfo::CoreResponseFlag::DownstreamProtocolError)) {
-        stream.response_encoder_->getStream().resetStream(StreamResetReason::ProtocolError);
-      } else {
-        stream.response_encoder_->getStream().resetStream(StreamResetReason::LocalReset);
-      }
+      stream.response_encoder_->getStream().resetStream(StreamResetReason::LocalReset);
     }
     reset_stream = true;
   }
 
-  if (!reset_stream) {
+  // If the stream was not reset, or the codec deferred the reset without synchronously invoking
+  // onResetStream() (e.g., an HTTP/2 RemoteResetNoError reset waiting for buffered response data
+  // to flush), move the stream to deferred destruction (or zombie state until codec completion).
+  if (!reset_stream || !stream.state_.on_reset_stream_called_) {
     doDeferredStreamDestroy(stream);
   }
 
@@ -2393,7 +2400,15 @@ void ConnectionManagerImpl::ActiveStream::onResetStream(StreamResetReason reset_
         StreamInfo::ResponseCodeDetails::get().Overload);
   }
   filter_manager_.onDownstreamReset();
+  const bool was_zombie = state_.is_zombie_stream_;
+  const bool skip_delay = was_zombie ? shouldSkipDeferredCloseDelay() : false;
   connection_manager_.doDeferredStreamDestroy(*this);
+  if (was_zombie && reset_reason != StreamResetReason::ConnectionTermination) {
+    // Mirror onCodecEncodeComplete() / onCodecLowLevelReset(): after reaping a zombie stream,
+    // check whether a draining connection can now close (skipping ConnectionTermination, which
+    // already runs from inside doConnectionClose()).
+    connection_manager_.checkForDeferredClose(skip_delay);
+  }
 }
 
 void ConnectionManagerImpl::ActiveStream::onAboveWriteBufferHighWatermark() {
@@ -2874,9 +2889,18 @@ void ConnectionManagerImpl::ActiveStream::onResponseDataTooLarge() {
   connection_manager_.stats_.named_.rs_too_large_.inc();
 }
 
-void ConnectionManagerImpl::ActiveStream::resetStream(Http::StreamResetReason, absl::string_view) {
-  connection_manager_.stats_.named_.downstream_rq_tx_reset_.inc();
-  connection_manager_.doEndStream(*this);
+void ConnectionManagerImpl::ActiveStream::resetStream(Http::StreamResetReason reset_reason,
+                                                      absl::string_view) {
+  const bool clean_h2_no_error_reset =
+      reset_reason == Http::StreamResetReason::RemoteResetNoError &&
+      filter_manager_.encoderFilterChainComplete() &&
+      connection_manager_.codec_->protocol() == Protocol::Http2 &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_defer_no_error_reset_until_flush");
+  if (!clean_h2_no_error_reset) {
+    connection_manager_.stats_.named_.downstream_rq_tx_reset_.inc();
+  }
+  connection_manager_.doEndStream(*this, /*check_for_deferred_close=*/true, reset_reason);
 }
 
 bool ConnectionManagerImpl::ActiveStream::onDeferredRequestProcessing() {

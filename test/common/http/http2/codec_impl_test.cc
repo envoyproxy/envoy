@@ -2168,6 +2168,513 @@ TEST_P(Http2CodecImplDeferredResetTest, NoDeferredResetServerIfResetBeforeLocalE
   EXPECT_OK(client_wrapper_->status_);
 }
 
+TEST_P(Http2CodecImplDeferredResetTest, LargeDataDeferredNoErrorResetServerWaitsForWindowUpdate) {
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  const std::string expected_body(1024 * 1024, 'a');
+  Event::MockTimer* flush_timer = nullptr;
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(expected_body);
+    EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+    EXPECT_CALL(server_stream_callbacks_, onBelowWriteBufferLowWatermark()).Times(AnyNumber());
+    flush_timer = new Event::MockTimer();
+    EXPECT_CALL(server_connection_.dispatcher_,
+                createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+        .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+          flush_timer->callback_ = cb;
+          return flush_timer;
+        });
+    EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+    response_encoder_->encodeData(body, true);
+    // Clean RemoteResetNoError deferral must not synchronously invoke reset callbacks or low-level
+    // reset; the stream waits across WINDOW_UPDATE frames until END_STREAM is sent.
+    EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).Times(0);
+    EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(0);
+    EXPECT_CALL(server_codec_event_callbacks_, onCodecEncodeComplete());
+    EXPECT_CALL(*flush_timer, disableTimer());
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  std::string received_body;
+  bool received_end_stream = false;
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, _))
+      .WillRepeatedly([&](Buffer::Instance& data, bool end_stream) {
+        received_body += data.toString();
+        received_end_stream |= end_stream;
+      });
+  EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::RemoteResetNoError, _));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+  EXPECT_TRUE(received_end_stream);
+  EXPECT_EQ(expected_body.size(), received_body.size());
+  EXPECT_EQ(expected_body, received_body);
+}
+
+TEST_P(Http2CodecImplDeferredResetTest, LargeDataDeferredNoErrorResetServerClientEndsStreamFirst) {
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  const std::string expected_body(1024 * 1024, 'b');
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(expected_body);
+    EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+    EXPECT_CALL(server_stream_callbacks_, onBelowWriteBufferLowWatermark()).Times(AnyNumber());
+    auto* flush_timer = new Event::MockTimer();
+    EXPECT_CALL(server_connection_.dispatcher_,
+                createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+        .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+          flush_timer->callback_ = cb;
+          return flush_timer;
+        });
+    EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+    response_encoder_->encodeData(body, true);
+    EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).Times(0);
+    EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(0);
+    EXPECT_CALL(server_codec_event_callbacks_, onCodecEncodeComplete());
+    EXPECT_CALL(*flush_timer, disableTimer());
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+
+  // Client ends its request side while the response is still draining behind flow control.
+  // Because both sides send END_STREAM, the stream must close cleanly with zero RST_STREAM frames.
+  Buffer::OwnedImpl empty;
+  request_encoder_->encodeData(empty, true);
+  std::string received_body;
+  bool received_end_stream = false;
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, _))
+      .WillRepeatedly([&](Buffer::Instance& data, bool end_stream) {
+        received_body += data.toString();
+        received_end_stream |= end_stream;
+      });
+  EXPECT_CALL(client_stream_callbacks, onResetStream(_, _)).Times(0);
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+  EXPECT_TRUE(received_end_stream);
+  EXPECT_EQ(expected_body.size(), received_body.size());
+  EXPECT_EQ(expected_body, received_body);
+  EXPECT_EQ(0U, server_stats_store_.counter("http2.tx_reset").value());
+}
+
+TEST_P(Http2CodecImplDeferredResetTest, LargeDataDeferredNoErrorResetServerFlushTimeout) {
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  Event::MockTimer* flush_timer = nullptr;
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(std::string(1024 * 1024, 'c'));
+    EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+    flush_timer = new Event::MockTimer();
+    EXPECT_CALL(server_connection_.dispatcher_,
+                createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+        .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+          flush_timer->callback_ = cb;
+          return flush_timer;
+        });
+    EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+    response_encoder_->encodeData(body, true);
+    EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).Times(0);
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+  ASSERT_NE(flush_timer, nullptr);
+
+  // Simulate a stalled client: fire the flush timer before the client sends any WINDOW_UPDATE.
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset());
+  flush_timer->invokeCallback();
+
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, false)).Times(AnyNumber());
+  EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::RemoteReset, _));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+  EXPECT_EQ(1U, server_stats_store_.counter("http2.tx_flush_timeout").value());
+}
+
+TEST_P(Http2CodecImplDeferredResetTest, LargeDataDeferredNoErrorResetServerClientResetsMidFlush) {
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(std::string(1024 * 1024, 'd'));
+    EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+    auto* flush_timer = new Event::MockTimer();
+    EXPECT_CALL(server_connection_.dispatcher_,
+                createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+        .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+          flush_timer->callback_ = cb;
+          return flush_timer;
+        });
+    EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+    EXPECT_CALL(*flush_timer, disableTimer());
+    response_encoder_->encodeData(body, true);
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  // Client resets the stream while the server's deferred reset is waiting for WINDOW_UPDATE.
+  // The server must still raise onResetStream(RemoteReset) so the connection manager reaps it.
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::LocalReset, _));
+  request_encoder_->getStream().resetStream(StreamResetReason::LocalReset);
+
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(StreamResetReason::RemoteReset, _));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+}
+
+TEST_P(Http2CodecImplDeferredResetTest,
+       LargeDataDeferredNoErrorResetServerOverloadManagerInterrupts) {
+  initialize();
+
+  class TestMemoryAccount : public Buffer::BufferMemoryAccount {
+  public:
+    void charge(uint64_t) override {}
+    void credit(uint64_t) override {}
+    void clearDownstream() override { cleared_ = true; }
+    void resetDownstream() override {
+      if (reset_cb_) {
+        reset_cb_();
+      }
+    }
+    std::function<void()> reset_cb_;
+    bool cleared_{false};
+  };
+
+  auto account = std::make_shared<TestMemoryAccount>();
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    response_encoder_->getStream().setAccount(account);
+    account->reset_cb_ = [this]() {
+      response_encoder_->getStream().resetStream(StreamResetReason::OverloadManager);
+    };
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(std::string(1024 * 1024, 'e'));
+    EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+    auto* flush_timer = new Event::MockTimer();
+    EXPECT_CALL(server_connection_.dispatcher_,
+                createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+        .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+          flush_timer->callback_ = cb;
+          return flush_timer;
+        });
+    EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+    EXPECT_CALL(*flush_timer, disableTimer());
+    response_encoder_->encodeData(body, true);
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  // Verify the stream remained attached to its BufferMemoryAccount while waiting to flush.
+  EXPECT_FALSE(account->cleared_);
+
+  // OverloadManager interrupts the waiting deferred reset via the account immediately.
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(StreamResetReason::OverloadManager, _));
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset());
+  account->resetDownstream();
+  EXPECT_TRUE(account->cleared_);
+
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, false)).Times(AnyNumber());
+  EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::RemoteReset, _));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+}
+
+TEST_P(Http2CodecImplDeferredResetTest,
+       LargeDataDeferredNoErrorResetServerDiscardsInboundDataAndMetadataWhenBackpressured) {
+  allow_metadata_ = true;
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  const std::string expected_body(1024 * 1024, 'f');
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    // Pause reads before the client sends data so inbound bytes accumulate in
+    // pending_recv_data_ and unconsumed_bytes_.
+    response_encoder_->getStream().readDisable(true);
+  });
+
+  // Neither inbound DATA nor METADATA should be dispatched while read-disabled or after reset.
+  EXPECT_CALL(request_decoder_, decodeData(_, _)).Times(0);
+  EXPECT_CALL(request_decoder_, decodeMetadata_(_)).Times(0);
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  // Send client DATA while read-disabled so pending_recv_data_ and unconsumed_bytes_ are non-zero
+  // when resetStream(RemoteResetNoError) is invoked.
+  Buffer::OwnedImpl pre_reset_data(std::string(16 * 1024, 'p'));
+  request_encoder_->encodeData(pre_reset_data, false);
+  driveClient();
+  driveServer();
+
+  // Now encode a 1 MiB response and defer a clean RemoteResetNoError reset.
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  response_encoder_->encodeHeaders(response_headers, false);
+  Buffer::OwnedImpl body(expected_body);
+  EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+  EXPECT_CALL(server_stream_callbacks_, onBelowWriteBufferLowWatermark()).Times(AnyNumber());
+  auto* flush_timer = new Event::MockTimer();
+  EXPECT_CALL(server_connection_.dispatcher_,
+              createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+      .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+        flush_timer->callback_ = cb;
+        return flush_timer;
+      });
+  EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+  EXPECT_CALL(*flush_timer, disableTimer());
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecEncodeComplete());
+  response_encoder_->encodeData(body, true);
+  response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+
+  // Client keeps sending DATA(END_STREAM) and METADATA while the server's response is still
+  // flushing and read-disabled.
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  MetadataMap metadata_map = {{"key", "value"}};
+  MetadataMapVector metadata_map_vector;
+  metadata_map_vector.push_back(std::make_unique<MetadataMap>(metadata_map));
+  request_encoder_->encodeMetadata(metadata_map_vector);
+  Buffer::OwnedImpl client_data(std::string(32 * 1024, 'x'));
+  request_encoder_->encodeData(client_data, true);
+
+  // Unblock reads mid-flush to verify cleared buffered state does not crash or leak.
+  response_encoder_->getStream().readDisable(false);
+
+  std::string received_body;
+  bool received_end_stream = false;
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, _))
+      .WillRepeatedly([&](Buffer::Instance& data, bool end_stream) {
+        received_body += data.toString();
+        received_end_stream |= end_stream;
+      });
+  // Both sides sent END_STREAM, so the stream closes cleanly with zero RST_STREAM frames.
+  EXPECT_CALL(client_stream_callbacks, onResetStream(_, _)).Times(0);
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+  EXPECT_TRUE(received_end_stream);
+  EXPECT_EQ(expected_body.size(), received_body.size());
+  EXPECT_EQ(0U, server_stats_store_.counter("http2.tx_reset").value());
+}
+
+TEST_P(Http2CodecImplDeferredResetTest, LargeDataDeferredNoErrorResetServerWithPendingTrailers) {
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  const std::string expected_body(1024 * 1024, 't');
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(expected_body);
+    EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+    EXPECT_CALL(server_stream_callbacks_, onBelowWriteBufferLowWatermark()).Times(AnyNumber());
+    auto* flush_timer = new Event::MockTimer();
+    EXPECT_CALL(server_connection_.dispatcher_,
+                createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+        .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+          flush_timer->callback_ = cb;
+          return flush_timer;
+        });
+    EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+    EXPECT_CALL(*flush_timer, disableTimer());
+    EXPECT_CALL(server_codec_event_callbacks_, onCodecEncodeComplete());
+    response_encoder_->encodeData(body, false);
+    TestResponseTrailerMapImpl response_trailers{{"x-trailer", "value"}};
+    response_encoder_->encodeTrailers(response_trailers);
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  std::string received_body;
+  bool received_trailers = false;
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, false))
+      .WillRepeatedly([&](Buffer::Instance& data, bool) { received_body += data.toString(); });
+  EXPECT_CALL(response_decoder_, decodeTrailers_(_)).WillOnce([&](ResponseTrailerMapPtr&) {
+    received_trailers = true;
+  });
+  EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::RemoteResetNoError, _));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+  EXPECT_TRUE(received_trailers);
+  EXPECT_EQ(expected_body.size(), received_body.size());
+}
+
+TEST_P(Http2CodecImplDeferredResetTest,
+       LargeDataDeferredNoErrorResetServerIncompleteResponseResetsWithError) {
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body("partial");
+    response_encoder_->encodeData(body, false);
+    EXPECT_CALL(server_stream_callbacks_, onResetStream(StreamResetReason::RemoteResetNoError, _));
+    EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset());
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(response_decoder_, decodeData(_, _)).Times(0);
+  EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::RemoteReset, _));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+}
+
+TEST_P(Http2CodecImplDeferredResetTest,
+       LargeDataDeferredNoErrorResetServerRuntimeGuardDisabledMidFlush) {
+  TestScopedRuntime scoped_runtime;
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(std::string(1024 * 1024, 'm'));
+    EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+    auto* flush_timer = new Event::MockTimer();
+    EXPECT_CALL(server_connection_.dispatcher_,
+                createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+        .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+          flush_timer->callback_ = cb;
+          return flush_timer;
+        });
+    EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+    EXPECT_CALL(*flush_timer, disableTimer());
+    response_encoder_->encodeData(body, true);
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  // Disable the runtime guard mid-flush: the next sendPendingFrames() must abort with
+  // INTERNAL_ERROR (LocalReset -> RemoteReset on client), never NO_ERROR on a truncated response.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http2_defer_no_error_reset_until_flush", "false"}});
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset());
+
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, false)).Times(AnyNumber());
+  EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::RemoteReset, _));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+}
+
+TEST_P(Http2CodecImplDeferredResetTest, LargeDataDeferredNoErrorResetServerRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http2_defer_no_error_reset_until_flush", "false"}});
+  initialize();
+
+  InSequence s;
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(std::string(1024 * 1024, 'g'));
+    EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).Times(AnyNumber());
+    auto* flush_timer = new Event::MockTimer();
+    EXPECT_CALL(server_connection_.dispatcher_,
+                createScaledTypedTimer_(Event::ScaledTimerType::HttpDownstreamStreamFlush, _))
+        .WillOnce([flush_timer](Event::ScaledTimerType, Event::TimerCb cb) {
+          flush_timer->callback_ = cb;
+          return flush_timer;
+        });
+    EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
+    response_encoder_->encodeData(body, true);
+    EXPECT_CALL(server_stream_callbacks_, onResetStream(StreamResetReason::RemoteResetNoError, _));
+    EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset());
+    EXPECT_CALL(*flush_timer, disableTimer());
+    response_encoder_->getStream().resetStream(StreamResetReason::RemoteResetNoError);
+  });
+
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveClient();
+  driveServer();
+
+  MockStreamCallbacks client_stream_callbacks;
+  request_encoder_->getStream().addCallbacks(client_stream_callbacks);
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, false)).Times(AnyNumber());
+  EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::RemoteReset, _));
+  driveToCompletion();
+  EXPECT_OK(client_wrapper_->status_);
+}
+
 class Http2CodecImplFlowControlTest : public Http2CodecImplTest {};
 
 // Back up the pending_sent_data_ buffer in the client connection and make sure the watermarks fire

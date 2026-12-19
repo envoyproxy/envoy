@@ -184,7 +184,7 @@ int reasonToReset(StreamResetReason reason, bool response_end_stream_sent) {
   case StreamResetReason::ConnectError:
     return OGHTTP2_CONNECT_ERROR;
   case StreamResetReason::RemoteResetNoError:
-    return OGHTTP2_NO_ERROR;
+    return response_end_stream_sent ? OGHTTP2_NO_ERROR : OGHTTP2_INTERNAL_ERROR;
   case StreamResetReason::ProtocolError:
     return OGHTTP2_PROTOCOL_ERROR;
   default:
@@ -563,7 +563,7 @@ void ConnectionImpl::StreamImpl::pendingRecvBufferHighWatermark() {
 void ConnectionImpl::StreamImpl::pendingRecvBufferLowWatermark() {
   // Due to deferred processing of backed up streams, we don't read disable on
   // high watermark, so we shouldn't read disable here.
-  if (shouldAllowPeerAdditionalStreamWindow()) {
+  if (!deferred_reset_.has_value() && shouldAllowPeerAdditionalStreamWindow()) {
     // We should grant additional stream window here, in case the
     // `pending_recv_buffer_` was blocking flow control updates
     // from going to the peer.
@@ -572,6 +572,15 @@ void ConnectionImpl::StreamImpl::pendingRecvBufferLowWatermark() {
 }
 
 void ConnectionImpl::StreamImpl::decodeData() {
+  if (deferred_reset_.has_value()) {
+    // While waiting for a deferred reset to flush, never mark inbound data as buffered (even if
+    // read-disabled) so stream close cannot be blocked on buffered inbound state.
+    if (pending_recv_data_->length() > 0) {
+      pending_recv_data_->drain(pending_recv_data_->length());
+    }
+    return;
+  }
+
   if (buffersOverrun()) {
     ENVOY_CONN_LOG(trace, "Stream {} buffering decodeData() call.", parent_.connection_,
                    stream_id_);
@@ -810,6 +819,11 @@ void ConnectionImpl::StreamImpl::onPendingFlushTimer() {
   MultiplexedStreamImplBase::onPendingFlushTimer();
   parent_.stats_.tx_flush_timeout_.inc();
   ASSERT(local_end_stream_ && !local_end_stream_sent_);
+  if (deferred_reset_.has_value()) {
+    parent_.pending_deferred_reset_streams_.erase(stream_id_);
+    deferred_reset_.reset();
+    reset_reason_ = StreamResetReason::LocalReset;
+  }
   // This will emit a reset frame for this stream and close the stream locally.
   // Only the stream adapter's reset callback should run as other higher layers
   // think the stream is already finished.
@@ -853,9 +867,26 @@ void ConnectionImpl::StreamImpl::encodeDataHelper(Buffer::Instance& data, bool e
   }
 }
 
+bool ConnectionImpl::StreamImpl::shouldDeferResetUntilFlush(StreamResetReason reason) const {
+  return useDeferredReset() && local_end_stream_ && !local_end_stream_sent_ &&
+         !stream_manager_.buffered_on_stream_close_ &&
+         reason == StreamResetReason::RemoteResetNoError &&
+         Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.http2_defer_no_error_reset_until_flush");
+}
+
+bool ConnectionImpl::StreamImpl::isDeferredResetWaitingForFlush() const {
+  return deferred_reset_.has_value() &&
+         deferred_reset_.value() == StreamResetReason::RemoteResetNoError &&
+         !local_end_stream_sent_ &&
+         Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.http2_defer_no_error_reset_until_flush");
+}
+
 void ConnectionImpl::ServerStreamImpl::resetStream(StreamResetReason reason) {
-  // Clear the downstream on the account since we're resetting the downstream.
-  if (buffer_memory_account_) {
+  // Clear the downstream on the account since we're resetting the downstream, unless the reset is
+  // deferred waiting for buffered response data to flush (keeping OverloadManager tracking active).
+  if (buffer_memory_account_ && !shouldDeferResetUntilFlush(reason)) {
     buffer_memory_account_->clearDownstream();
   }
 
@@ -868,6 +899,39 @@ ConnectionImpl::ClientStreamImpl::resetTransportFailureReason(StreamResetReason 
 }
 
 void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {
+  if (shouldDeferResetUntilFlush(reason)) {
+    ASSERT(parent_.getStreamUnchecked(stream_id_) != nullptr);
+    // Defer without invoking runResetCallbacks() so the connection manager keeps the stream in its
+    // waiting-for-codec-completion state and can still receive client or overload resets.
+    parent_.pending_deferred_reset_streams_.emplace(stream_id_, this);
+    deferred_reset_ = reason;
+    // Discard any already-buffered inbound data/trailers and replenish its flow-control window so
+    // a read-disabled stream cannot stall the connection receive window or block stream close.
+    stream_manager_.body_buffered_ = false;
+    stream_manager_.trailers_buffered_ = false;
+    process_buffered_data_callback_.reset();
+    if (pending_recv_data_->length() > 0) {
+      pending_recv_data_->drain(pending_recv_data_->length());
+    }
+    if (unconsumed_bytes_ > 0) {
+      parent_.adapter_->MarkDataConsumedForStream(stream_id_, unconsumed_bytes_);
+      unconsumed_bytes_ = 0;
+    }
+    ENVOY_CONN_LOG(trace, "deferred no-error reset stream until flush", parent_.connection_);
+    if (parent_.sendPendingFramesAndHandleError()) {
+      // Intended to check through coverage that this error case is tested
+      return;
+    }
+    return;
+  }
+
+  // If a non-deferred reset (e.g. OverloadManager) interrupts a stream waiting to flush, clear its
+  // pending deferred reset state so sendPendingFrames() does not emit a duplicate reset.
+  if (deferred_reset_.has_value()) {
+    parent_.pending_deferred_reset_streams_.erase(stream_id_);
+    deferred_reset_.reset();
+  }
+
   reset_reason_ = reason;
 
   // Higher layers expect calling resetStream() to immediately raise reset callbacks.
@@ -922,7 +986,8 @@ void ConnectionImpl::StreamImpl::resetStreamWorker(StreamResetReason reason) {
     ASSERT(status.ok());
     return;
   }
-  if (codec_callbacks_) {
+  if (codec_callbacks_ &&
+      !(local_end_stream_sent_ && reason == StreamResetReason::RemoteResetNoError)) {
     // TODO(wbpcode): this ensure that onCodecLowLevelReset is only called once. But
     // we should replace this with a better design later.
     // See https://github.com/envoyproxy/envoy/issues/42264 for why we need this.
@@ -1172,6 +1237,12 @@ ConnectionImpl::StreamImpl* ConnectionImpl::getStreamUnchecked(int32_t stream_id
 int ConnectionImpl::onData(int32_t stream_id, const uint8_t* data, size_t len) {
   ASSERT(connection_.state() == Network::Connection::State::Open);
   StreamImpl* stream = getStream(stream_id);
+  // If a clean reset is deferred waiting for buffered response data to flush, discard inbound data
+  // immediately without buffering and credit flow control so the connection window cannot stall.
+  if (stream->isDeferredResetWaitingForFlush()) {
+    adapter_->MarkDataConsumedForStream(stream_id, len);
+    return 0;
+  }
   // If this results in buffering too much data, the watermark buffer will call
   // pendingRecvBufferHighWatermark, resulting in ++read_disable_count_
   stream->pending_recv_data_->add(data, len);
@@ -1580,12 +1651,11 @@ Status ConnectionImpl::onStreamClose(StreamImpl* stream, uint32_t error_code) {
       should_reset_stream = should_reset_stream || stream->remote_rst_;
     }
 
-    if (should_reset_stream) {
+    if (should_reset_stream && !stream->reset_reason_.has_value()) {
       // RFC 9113 Section 8.1: A server MAY send RST_STREAM(NO_ERROR) after sending
       // a complete response. The complete response MUST NOT be discarded.
       if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http_preserve_rst_no_error") &&
-          stream->remote_end_stream_ && error_code == OGHTTP2_NO_ERROR &&
-          !stream->reset_reason_.has_value()) {
+          stream->remote_end_stream_ && error_code == OGHTTP2_NO_ERROR) {
         if (stream->stream_manager_.hasBufferedBodyOrTrailers()) {
           ENVOY_CONN_LOG(debug, "buffered onStreamClose for stream: {}", connection_, stream_id);
           stream->stream_manager_.buffered_on_stream_close_ = true;
@@ -1618,7 +1688,7 @@ Status ConnectionImpl::onStreamClose(StreamImpl* stream, uint32_t error_code) {
         stream->runResetCallbacks(reason, absl::string_view());
       }
 
-    } else if (!stream->reset_reason_.has_value() &&
+    } else if (!stream->reset_reason_.has_value() && !stream->deferred_reset_.has_value() &&
                stream->stream_manager_.hasBufferedBodyOrTrailers()) {
       ENVOY_CONN_LOG(debug, "buffered onStreamClose for stream: {}", connection_, stream_id);
       // Buffer the call, rely on the stream->process_buffered_data_callback_
@@ -1661,7 +1731,7 @@ int ConnectionImpl::onMetadataReceived(int32_t stream_id, const uint8_t* data, s
   }
 
   StreamImpl* stream = getStreamUnchecked(stream_id);
-  if (!stream || stream->remote_end_stream_) {
+  if (!stream || stream->remote_end_stream_ || stream->deferred_reset_.has_value()) {
     if (!stream) {
       ENVOY_CONN_LOG(debug, "no stream for stream_id {} while receiving METADATA", connection_,
                      stream_id);
@@ -1683,7 +1753,7 @@ int ConnectionImpl::onMetadataFrameComplete(int32_t stream_id, bool end_metadata
   }
 
   StreamImpl* stream = getStreamUnchecked(stream_id);
-  if (!stream || stream->remote_end_stream_) {
+  if (!stream || stream->remote_end_stream_ || stream->deferred_reset_.has_value()) {
     if (!stream) {
       ENVOY_CONN_LOG(debug, "no stream for stream_id {} while completing METADATA", connection_,
                      stream_id);
@@ -1789,24 +1859,41 @@ Status ConnectionImpl::sendPendingFrames() {
   // deal. Furthermore, queueing a reset frame does not actually invoke the close stream callback.
   // This is only done when the reset frame is sent. Thus, it's safe to work directly with the
   // stream map.
-  // NOTE: The way we handle deferred reset is essentially best effort. If we intend to do a
-  //       deferred reset, we try to finish the stream, including writing any pending data frames.
-  //       If we cannot do this (potentially due to not enough window), we just reset the stream.
-  //       In general this behavior occurs only when we are trying to send immediate error messages
-  //       to short circuit requests. In the best effort case, we complete the stream before
-  //       resetting. In other cases, we just do the reset now which will blow away pending data
-  //       frames and release any memory associated with the stream.
+  // NOTE: For non-graceful deferred resets, handling is best effort: if we cannot finish the
+  //       stream immediately (e.g., due to exhausted flow-control window), we reset it now and
+  //       discard pending data frames. For clean RemoteResetNoError resets (when enabled by
+  //       runtime guard), we keep the stream in pending_deferred_reset_streams_ across
+  //       WINDOW_UPDATE frames until local END_STREAM is actually sent on the wire (bounded by
+  //       stream_flush_timeout and OverloadManager).
   if (!pending_deferred_reset_streams_.empty()) {
-    while (!pending_deferred_reset_streams_.empty()) {
-      auto it = pending_deferred_reset_streams_.begin();
+    absl::InlinedVector<std::pair<StreamImpl*, StreamResetReason>, 4> ready_resets;
+    for (auto it = pending_deferred_reset_streams_.begin();
+         it != pending_deferred_reset_streams_.end();) {
       auto* stream = it->second;
       // Sanity check: the stream's id matches the map key.
       ASSERT(it->first == stream->stream_id_);
-      pending_deferred_reset_streams_.erase(it);
       ASSERT(stream->deferred_reset_);
-      stream->resetStreamWorker(stream->deferred_reset_.value());
+      if (stream->isDeferredResetWaitingForFlush()) {
+        ++it;
+        continue;
+      }
+      it = pending_deferred_reset_streams_.erase(it);
+      StreamResetReason reason = stream->deferred_reset_.value();
+      stream->deferred_reset_.reset();
+      if (reason == StreamResetReason::RemoteResetNoError && !stream->local_end_stream_sent_) {
+        // Guard against emitting NO_ERROR on an incomplete response (e.g. if the runtime guard was
+        // disabled mid-flush).
+        reason = StreamResetReason::LocalReset;
+      }
+      stream->reset_reason_ = reason;
+      ready_resets.emplace_back(stream, reason);
     }
-    RETURN_IF_ERROR(sendPendingFrames());
+    if (!ready_resets.empty()) {
+      for (const auto& [stream, reason] : ready_resets) {
+        stream->resetStreamWorker(reason);
+      }
+      RETURN_IF_ERROR(sendPendingFrames());
+    }
   }
 
   // After all pending frames have been written into the outbound buffer check if any of

@@ -2376,6 +2376,218 @@ TEST_F(HttpConnectionManagerImplTest, ZombieStreamClosesConnectionOnCodecLowLeve
   response_encoder_.stream_.codec_callbacks_->onCodecLowLevelReset();
 }
 
+// Verify that when a filter calls resetStream(RemoteResetNoError) and the codec defers the reset
+// without synchronously invoking onResetStream(), HCM keeps the stream in zombie state until
+// onCodecEncodeComplete(), does not increment downstream_rq_tx_reset_, and closes a draining
+// connection only after encoding completes.
+TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetKeepsZombieStreamUntilCodecComplete) {
+  max_requests_per_connection_ = 1;
+  EXPECT_CALL(*codec_, protocol()).WillRepeatedly(Return(Protocol::Http2));
+  setup();
+  setupFilterChain(1, 0);
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "POST"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    return Http::okStatus();
+  });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  Event::MockTimer* drain_timer = setUpTimer();
+  EXPECT_CALL(*drain_timer, enableTimer(_, _));
+  EXPECT_CALL(*codec_, shutdownNotice());
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  // Enable half-close, send 200 headers + end_stream data without calling onCodecEncodeComplete().
+  decoder_filters_[0]->callbacks_->downstreamCallbacks()->enableHalfClose();
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+  decoder_filters_[0]->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
+  EXPECT_CALL(response_encoder_, encodeData(_, true));
+  Buffer::OwnedImpl body("data");
+  decoder_filters_[0]->callbacks_->encodeData(body, true);
+
+  // Codec defers RemoteResetNoError without invoking onResetStream().
+  EXPECT_CALL(response_encoder_.stream_, resetStream(StreamResetReason::RemoteResetNoError))
+      .WillOnce(Return());
+  decoder_filters_[0]->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
+  EXPECT_EQ(0U, stats_.named_.downstream_rq_tx_reset_.value());
+
+  // Drain timer fires (GOAWAY + Closing) while the zombie stream is still flushing: connection
+  // must remain open until onCodecEncodeComplete() reaps the zombie.
+  EXPECT_CALL(*codec_, goAway());
+  drain_timer->invokeCallback();
+
+  EXPECT_CALL(*decoder_filters_[0], onStreamComplete());
+  EXPECT_CALL(*decoder_filters_[0], onDestroy());
+  EXPECT_CALL(*drain_timer, disableTimer());
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWriteAndDelay, _));
+  response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
+}
+
+// Verify that if the client sends RST_STREAM while a deferred RemoteResetNoError zombie stream is
+// waiting to flush on a draining connection, the zombie is reaped and the connection closes.
+TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetZombieStreamReapedOnClientReset) {
+  max_requests_per_connection_ = 1;
+  EXPECT_CALL(*codec_, protocol()).WillRepeatedly(Return(Protocol::Http2));
+  setup();
+  setupFilterChain(1, 0);
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "POST"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    return Http::okStatus();
+  });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  Event::MockTimer* drain_timer = setUpTimer();
+  EXPECT_CALL(*drain_timer, enableTimer(_, _));
+  EXPECT_CALL(*codec_, shutdownNotice());
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  decoder_filters_[0]->callbacks_->downstreamCallbacks()->enableHalfClose();
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+  decoder_filters_[0]->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
+  EXPECT_CALL(response_encoder_, encodeData(_, true));
+  Buffer::OwnedImpl body("data");
+  decoder_filters_[0]->callbacks_->encodeData(body, true);
+
+  EXPECT_CALL(response_encoder_.stream_, resetStream(StreamResetReason::RemoteResetNoError))
+      .WillOnce(Return());
+  decoder_filters_[0]->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
+
+  // Drain timer fires while the zombie stream is waiting to flush; connection stays open until the
+  // client resets mid-flush.
+  EXPECT_CALL(*codec_, goAway());
+  drain_timer->invokeCallback();
+
+  EXPECT_CALL(response_encoder_.stream_, resetStream(StreamResetReason::RemoteReset));
+  EXPECT_CALL(*decoder_filters_[0], onStreamComplete());
+  EXPECT_CALL(*decoder_filters_[0], onDestroy());
+  EXPECT_CALL(*drain_timer, disableTimer());
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWriteAndDelay, _));
+  response_encoder_.stream_.resetStream(StreamResetReason::RemoteReset);
+}
+
+// Verify that disabling the runtime guard restores the legacy LocalReset + tx_reset stat behavior.
+TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http2_defer_no_error_reset_until_flush", "false"}});
+  EXPECT_CALL(*codec_, protocol()).WillRepeatedly(Return(Protocol::Http2));
+  setup();
+  setupFilterChain(1, 0);
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "POST"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    return Http::okStatus();
+  });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  EXPECT_CALL(response_encoder_.stream_, resetStream(StreamResetReason::LocalReset));
+  EXPECT_CALL(*decoder_filters_[0], onStreamComplete());
+  EXPECT_CALL(*decoder_filters_[0], onDestroy());
+  decoder_filters_[0]->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
+  EXPECT_EQ(1U, stats_.named_.downstream_rq_tx_reset_.value());
+}
+
+// Verify that RemoteClose on a draining connection with a deferred RemoteResetNoError zombie
+// stream does not invoke connection_.close() again.
+TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetZombieStreamRemoteCloseDoesNotReenter) {
+  max_requests_per_connection_ = 1;
+  EXPECT_CALL(*codec_, protocol()).WillRepeatedly(Return(Protocol::Http2));
+  setup();
+  setupFilterChain(1, 0);
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "POST"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    return Http::okStatus();
+  });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  Event::MockTimer* drain_timer = setUpTimer();
+  EXPECT_CALL(*drain_timer, enableTimer(_, _));
+  EXPECT_CALL(*codec_, shutdownNotice());
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  decoder_filters_[0]->callbacks_->downstreamCallbacks()->enableHalfClose();
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+  decoder_filters_[0]->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
+  EXPECT_CALL(response_encoder_, encodeData(_, true));
+  Buffer::OwnedImpl body("data");
+  decoder_filters_[0]->callbacks_->encodeData(body, true);
+
+  EXPECT_CALL(response_encoder_.stream_, resetStream(StreamResetReason::RemoteResetNoError))
+      .WillOnce(Return());
+  decoder_filters_[0]->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
+
+  EXPECT_CALL(*codec_, goAway());
+  drain_timer->invokeCallback();
+
+  // RemoteClose must reap the zombie without invoking connection_.close() again.
+  EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(0);
+  EXPECT_CALL(*decoder_filters_[0], onStreamComplete());
+  EXPECT_CALL(*decoder_filters_[0], onDestroy());
+  EXPECT_CALL(*drain_timer, disableTimer());
+  conn_manager_->onEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+// Verify that RemoteResetNoError before the response has finished encoding falls back to
+// LocalReset and increments downstream_rq_tx_reset_.
+TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetIncompleteResponseFallsBackToLocalReset) {
+  EXPECT_CALL(*codec_, protocol()).WillRepeatedly(Return(Protocol::Http2));
+  setup();
+  setupFilterChain(1, 0);
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "POST"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    return Http::okStatus();
+  });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+  decoder_filters_[0]->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
+
+  // Response end_stream has not been encoded yet: must fall back to LocalReset.
+  EXPECT_CALL(response_encoder_.stream_, resetStream(StreamResetReason::LocalReset));
+  EXPECT_CALL(*decoder_filters_[0], onStreamComplete());
+  EXPECT_CALL(*decoder_filters_[0], onDestroy());
+  decoder_filters_[0]->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
+  EXPECT_EQ(1U, stats_.named_.downstream_rq_tx_reset_.value());
+}
+
 // Verify that drain_timeout_jitter extends the drain grace period.
 TEST_F(HttpConnectionManagerImplTest, DrainTimeoutJitter) {
   max_connection_duration_ = std::chrono::milliseconds(10000);
