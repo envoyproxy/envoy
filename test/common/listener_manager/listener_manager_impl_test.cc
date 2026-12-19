@@ -11697,11 +11697,44 @@ on_no_match:
     EXPECT_THAT(manager_->addOrUpdateFilterChain(filter_chain), IsOkAndHolds(true));
   }
 
+  // The listener of fcdsListenerProto() that keeps its connections when FCDS updates a filter
+  // chain.
+  envoy::config::listener::v3::Listener
+  keepingFcdsListenerProto(absl::string_view port_1_filter_chain, absl::string_view filter_chain) {
+    auto listener_proto = fcdsListenerProto(port_1_filter_chain, filter_chain);
+    listener_proto.mutable_fcds_config()->set_update_mode(
+        envoy::config::listener::v3::Listener::FcdsConfig::KEEP_CONNECTIONS);
+    return listener_proto;
+  }
+
+  // Delivers a version of the FCDS filter chain with the name that differs by its timeout.
+  void deliverChangedFcdsFilterChain(const std::string& name, uint32_t connect_timeout_seconds) {
+    EXPECT_CALL(listener_factory_, createNetworkFilterFactoryList(_, _))
+        .WillOnce(Return(Filter::NetworkFilterFactoriesList{}));
+    envoy::config::listener::v3::FilterChain changed;
+    changed.set_name(name);
+    changed.mutable_transport_socket_connect_timeout()->set_seconds(connect_timeout_seconds);
+    const auto decoded_resources = TestUtility::decodeResources({changed});
+    EXPECT_OK(fcds_callbacks_.at(name)->onConfigUpdate(
+        decoded_resources.refvec_, Protobuf::RepeatedPtrField<std::string>(), "2"));
+    fcds_tls_update_cb_->invokeCallback();
+  }
+
+  // The owner that a connection of a worker holds for the active FCDS filter chain with the name.
+  std::shared_ptr<const void> connectionOnFcdsFilterChain(const std::string& name) {
+    return manager_->fcdsSharedFilterChainManager()->activeFilterChain(name)->ownerForConnections();
+  }
+
   // Adds the listener of fcdsListenerProto() and delivers its FCDS filter chains.
   ListenerHandle* addActiveFcdsListener() {
+    return addActiveFcdsListener(fcdsListenerProto("dynamic_1", "dynamic_2"));
+  }
+
+  // Adds a listener that uses the FCDS filter chains dynamic_1 and dynamic_2, and delivers them.
+  ListenerHandle* addActiveFcdsListener(const envoy::config::listener::v3::Listener& proto) {
     expectListenSocket("127.0.0.1:1234");
     ListenerHandle* listener_handle = expectListenerCreate(false, true);
-    EXPECT_TRUE(addOrUpdateListener(fcdsListenerProto("dynamic_1", "dynamic_2")));
+    EXPECT_TRUE(addOrUpdateListener(proto));
     deliverFcdsFilterChain("dynamic_1");
     EXPECT_CALL(*worker_, addListener(Eq(std::nullopt), _, _, _, _));
     dynamic_2_context_ = &deliverFcdsFilterChain("dynamic_2");
@@ -12003,6 +12036,115 @@ TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, FcdsRemovalOfDroppedFcdsFilterC
   EXPECT_EQ(0, filterChainsDraining());
 
   EXPECT_CALL(*listener_foo, onDestroy());
+}
+
+// A listener that keeps its connections does not drain an FCDS filter chain that an update
+// replaces. The removal of the filter chain drains the active version and the replaced version that
+// a connection still uses, but not the one that no connection uses.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, FcdsUpdateKeepsConnectionsOfReplacedFilterChain) {
+  startWorkers();
+  ListenerHandle* listener_foo =
+      addActiveFcdsListener(keepingFcdsListenerProto("dynamic_1", "dynamic_2"));
+  const std::shared_ptr<const void> connection = connectionOnFcdsFilterChain("dynamic_1");
+  ASSERT_NE(connection, nullptr);
+
+  deliverChangedFcdsFilterChain("dynamic_1", 5);
+  EXPECT_EQ(0, filterChainsDraining());
+  deliverChangedFcdsFilterChain("dynamic_1", 6);
+  EXPECT_EQ(0, filterChainsDraining());
+
+  std::vector<Event::MockTimer*> drain_timers;
+  for (int i = 0; i < 2; i++) {
+    drain_timers.push_back(new Event::MockTimer(&server_.dispatcher_));
+    EXPECT_CALL(*drain_timers.back(), enableTimer(_, _));
+  }
+  EXPECT_CALL(*worker_,
+              onFilterChainDrain(
+                  _, ElementsAre(Pointee(Property(&Network::FilterChain::name, "dynamic_1"))), _))
+      .Times(2);
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  removed_resources.Add(std::string("dynamic_1"));
+  EXPECT_OK(fcds_callbacks_.at("dynamic_1")->onConfigUpdate({}, removed_resources, "3"));
+  EXPECT_EQ(2, filterChainsDraining());
+
+  for (Event::MockTimer* timer : drain_timers) {
+    EXPECT_CALL(
+        *worker_,
+        removeFilterChains(
+            _, ElementsAre(Pointee(Property(&Network::FilterChain::name, "dynamic_1"))), _));
+    timer->invokeCallback();
+    worker_->callDrainFilterChainsComplete();
+  }
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
+// A listener that drains its connections on an update, which is the default, does not keep the
+// replaced version of an FCDS filter chain.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, FcdsUpdateDrainsConnectionsByDefault) {
+  startWorkers();
+  ListenerHandle* listener_foo = addActiveFcdsListener();
+  const std::shared_ptr<const void> connection = connectionOnFcdsFilterChain("dynamic_1");
+
+  auto* replace_drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*replace_drain_timer, enableTimer(_, _));
+  EXPECT_CALL(*worker_,
+              onFilterChainDrain(
+                  _, ElementsAre(Pointee(Property(&Network::FilterChain::name, "dynamic_1"))), _));
+  deliverChangedFcdsFilterChain("dynamic_1", 5);
+  EXPECT_EQ(1, filterChainsDraining());
+  EXPECT_THAT(manager_->fcdsSharedFilterChainManager()->retiredFilterChains("dynamic_1"),
+              IsEmpty());
+
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _));
+  replace_drain_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
+// An in place update that drops an FCDS filter chain also drains the replaced versions of it whose
+// connections the listener kept.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, InPlaceUpdateDrainsRetiredFcdsFilterChain) {
+  startWorkers();
+  ListenerHandle* listener_foo =
+      addActiveFcdsListener(keepingFcdsListenerProto("dynamic_1", "dynamic_2"));
+  const std::shared_ptr<const void> connection = connectionOnFcdsFilterChain("dynamic_2");
+  deliverChangedFcdsFilterChain("dynamic_2", 5);
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(
+      *worker_,
+      onFilterChainDrain(_,
+                         ElementsAre(Pointee(Property(&Network::FilterChain::name, "dynamic_2")),
+                                     Pointee(Property(&Network::FilterChain::name, "dynamic_2"))),
+                         _));
+  auto* drain_timer = updateInPlace(keepingFcdsListenerProto("dynamic_1", "dynamic_1"));
+  EXPECT_EQ(2, filterChainsDraining());
+
+  EXPECT_CALL(
+      *worker_,
+      removeFilterChains(_,
+                         ElementsAre(Pointee(Property(&Network::FilterChain::name, "dynamic_2")),
+                                     Pointee(Property(&Network::FilterChain::name, "dynamic_2"))),
+                         _));
+  drain_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
+// A change of the FCDS update mode replaces the listener instead of updating it in place.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, FcdsUpdateModeChangeIsNotInPlace) {
+  auto listener =
+      listenerWithBoundAddresses(fcdsListenerProto("dynamic_1", "dynamic_2"), {"127.0.0.1:1234"});
+  EXPECT_EQ(InPlaceUpdate::FilterChains,
+            listener->supportUpdateFilterChain(fcdsListenerProto("dynamic_1", "dynamic_1"), true));
+  EXPECT_EQ(InPlaceUpdate::None, listener->supportUpdateFilterChain(
+                                     keepingFcdsListenerProto("dynamic_1", "dynamic_2"), true));
 }
 
 // An in place update drains an FCDS filter chain once, even when several actions of the matcher

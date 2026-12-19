@@ -89,6 +89,10 @@ public:
       // Setup dynamic FCDS config on the listener template via ADS.
       auto* fcds_config = listener_config_.mutable_fcds_config();
       fcds_config->mutable_config_source()->mutable_ads();
+      if (keep_connections_on_update_) {
+        fcds_config->set_update_mode(
+            envoy::config::listener::v3::Listener::FcdsConfig::KEEP_CONNECTIONS);
+      }
 
       // Add a dynamic filter chain reference.
       listener_config_.mutable_filter_chains()->Clear();
@@ -415,6 +419,8 @@ public:
   envoy::config::listener::v3::Listener listener_config_;
   envoy::config::listener::v3::Listener listener_config2_;
   bool two_listeners_{false};
+  // Whether the listener keeps its connections when FCDS updates a filter chain.
+  bool keep_connections_on_update_{false};
   std::string listener_name_{"testing-listener-0"};
   // The sockets that hold the ports of freePort().
   std::vector<Network::SocketPtr> port_sockets_;
@@ -489,6 +495,60 @@ TEST_P(ListenerFcdsIntegrationTest, BasicFcdsInPlaceUpdate) {
   // Assert that the listener was NOT added or created again (meaning no reconstruction).
   // Total added must remain 1.
   EXPECT_EQ(1, test_server_->counter("listener_manager.listener_added")->value());
+}
+
+// A listener that keeps its connections on an FCDS update serves the existing connection with the
+// previous version of the filter chain, without draining it, and new connections with the new
+// version. The removal of the filter chain closes the connections of both versions.
+TEST_P(ListenerFcdsIntegrationTest, FcdsUpdateKeepsConnections) {
+  keep_connections_on_update_ = true;
+  // The immediate strategy closes a draining connection after its next response, so the test would
+  // see a drain of the kept connection.
+  setDrainTime(std::chrono::seconds(5));
+  drain_strategy_ = Server::DrainStrategy::Immediate;
+
+  on_server_init_function_ = [&]() {
+    waitXdsStream();
+    sendFcdsResponse({buildFilterChain("dynamic_filter_chain_1", 200)}, "1");
+  };
+  initialize();
+
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
+  registerTestServerPorts({listener_name_});
+
+  IntegrationCodecClientPtr codec_client = makeHttpConnection(lookupPort(listener_name_));
+  sendRequest(*codec_client, "200");
+
+  // The update changes the status of the direct response to 404.
+  sendFcdsResponse({buildFilterChain("dynamic_filter_chain_1", 404)}, "2");
+  ASSERT_TRUE(waitForFcdsUpdate("2"));
+
+  // A new connection uses the new version.
+  IntegrationCodecClientPtr codec_client2 = makeHttpConnection(lookupPort(listener_name_));
+  sendRequest(*codec_client2, "404");
+
+  // The existing connection keeps the previous version and is not drained.
+  sendRequest(*codec_client, "200");
+  sendRequest(*codec_client, "200");
+  EXPECT_TRUE(codec_client->connected());
+  EXPECT_EQ(0, test_server_->gauge("listener_manager.total_filter_chains_draining")->value());
+  EXPECT_EQ(1, test_server_->counter("listener_manager.listener_added")->value());
+
+  // SotW gRPC subscriptions do not support the removal of a resource by an empty response.
+  if (this->sotwOrDelta() == Grpc::SotwOrDelta::Sotw ||
+      this->sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    codec_client->close();
+    codec_client2->close();
+    return;
+  }
+
+  // The removal drains both versions, and closes their connections once the drain completes.
+  sendFcdsResponse({}, {"dynamic_filter_chain_1"}, "3");
+  ASSERT_TRUE(waitForFcdsUpdate("3"));
+  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(2));
+  ASSERT_TRUE(codec_client->waitForDisconnect());
+  ASSERT_TRUE(codec_client2->waitForDisconnect());
+  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
 }
 
 // A listener without an FCDS config source finds a filter chain that a local caller adds to the
