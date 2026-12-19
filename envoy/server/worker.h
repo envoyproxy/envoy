@@ -19,6 +19,8 @@
 #include "envoy/server/overload/overload_manager.h"
 #include "envoy/stats/scope.h"
 
+#include "absl/container/flat_hash_set.h"
+
 namespace Envoy {
 namespace Server {
 
@@ -169,6 +171,18 @@ public:
    * @param listener supplies the listener passed to stopListenerAddresses().
    */
   virtual void removeListenerAddresses(const Network::ListenerConfig& listener) PURE;
+
+  /**
+   * Count the connections of the listener with the given tag that use one of the filter chains.
+   * @param listener_tag supplies the tag passed to addListener().
+   * @param filter_chains supplies the filter chains to count the connections of.
+   * @param on_count supplies the callback that receives the count. It is called on the worker
+   * thread. No locking is performed by the worker.
+   */
+  virtual void countFilterChainConnections(
+      uint64_t listener_tag,
+      std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>> filter_chains,
+      std::function<void(uint64_t)> on_count) PURE;
 };
 
 using WorkerPtr = std::unique_ptr<Worker>;

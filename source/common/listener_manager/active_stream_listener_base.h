@@ -214,6 +214,20 @@ public:
                                Network::ConnectionDrainEvent drain_event) override;
   void onListenerDrainStart(Network::ConnectionDrainEvent drain_event) override;
 
+  /**
+   * @return the number of connections that use one of the given filter chains.
+   */
+  uint64_t numConnectionsOnFilterChains(
+      const absl::flat_hash_set<const Network::FilterChain*>& filter_chains) const {
+    uint64_t connections = 0;
+    for (const auto& [filter_chain, collection] : connections_by_context_) {
+      if (filter_chains.contains(filter_chain)) {
+        connections += collection->connections_.size();
+      }
+    }
+    return connections;
+  }
+
 protected:
   /**
    * Return the active connections container attached to the given filter chain.

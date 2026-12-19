@@ -251,6 +251,7 @@ RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
 // re-serialization behavior.
 RUNTIME_GUARD(envoy_reloadable_features_rds_reuse_serialized_route_config);
 RUNTIME_GUARD(envoy_reloadable_features_re2_use_latin1_mode);
+RUNTIME_GUARD(envoy_reloadable_features_release_idle_draining_filter_chains);
 // Reports ECONNABORTED as a connection reset. On TLS sockets this takes effect only while
 // ssl_socket_report_connection_reset is also true.
 RUNTIME_GUARD(envoy_reloadable_features_report_connection_aborted_as_reset);
