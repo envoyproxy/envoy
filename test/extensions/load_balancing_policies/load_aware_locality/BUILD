@@ -47,6 +47,8 @@ envoy_extension_cc_test(
         },
     },
     deps = [
+        "//source/common/stats:allocator_lib",
+        "//source/common/stats:thread_local_store_lib",
         "//source/common/upstream:host_utility_lib",
         "//source/extensions/load_balancing_policies/common:orca_weight_manager_lib",
         "//source/extensions/load_balancing_policies/load_aware_locality:config",

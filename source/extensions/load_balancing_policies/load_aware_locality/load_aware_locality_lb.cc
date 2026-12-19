@@ -39,8 +39,13 @@ LoadAwareLocalityLoadBalancer::LoadAwareLocalityLoadBalancer(
     OptRef<const Upstream::LoadBalancerConfig> lb_config, const Upstream::ClusterInfo& cluster_info,
     const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
     Envoy::Random::RandomGenerator& random, TimeSource& time_source)
-    : priority_set_(priority_set), lb_stats_{ALL_LOAD_AWARE_LOCALITY_STATS(POOL_COUNTER_PREFIX(
-                                       cluster_info.statsScope(), "load_aware_locality"))},
+    : priority_set_(priority_set), stats_scope_(cluster_info.statsScope()),
+      lb_stats_{
+          ALL_LOAD_AWARE_LOCALITY_STATS(POOL_COUNTER_PREFIX(stats_scope_, "load_aware_locality"))},
+      stat_name_pool_(stats_scope_.symbolTable()),
+      utilization_stat_name_(stat_name_pool_.add("utilization")),
+      routing_share_stat_name_(stat_name_pool_.add("routing_share")),
+      reporting_hosts_stat_name_(stat_name_pool_.add("reporting_hosts")),
       time_source_(time_source) {
   const auto* typed_config = dynamic_cast<const LoadAwareLocalityLbConfig*>(lb_config.ptr());
   ASSERT(typed_config != nullptr);
@@ -120,6 +125,7 @@ void LoadAwareLocalityLoadBalancer::computeLocalityRoutingWeights() {
   for (auto& per_source_state : ewma_state_) {
     per_source_state.resize(host_sets.size());
   }
+  locality_gauges_.resize(host_sets.size());
 
   const MonotonicTime now = time_source_.monotonicTime();
 
@@ -139,6 +145,7 @@ void LoadAwareLocalityLoadBalancer::computeLocalityRoutingWeights() {
       for (auto& per_source_state : ewma_state_) {
         per_source_state[priority].clear();
       }
+      locality_gauges_[priority].clear();
       continue;
     }
 
@@ -155,6 +162,7 @@ void LoadAwareLocalityLoadBalancer::computeLocalityRoutingWeights() {
     const auto degraded_result =
         run_source(SelectionSource::Degraded, host_set->degradedHostsPerLocality().get());
     const auto all_hosts_result = run_source(SelectionSource::AllHosts, locality_hosts);
+    updateLocalityGauges(priority, hosts_per_locality, healthy_result);
 
     tick_all_overloaded |= healthy_result.all_overloaded || degraded_result.all_overloaded ||
                            all_hosts_result.all_overloaded;
@@ -327,7 +335,62 @@ LoadAwareLocalityLoadBalancer::computeSourceWeights(
     weights_map[locality_hosts[i][0]->locality()] = weights[i];
   }
 
+  result.utilizations = std::move(utilizations);
+  result.reporting_hosts = std::move(valid_counts);
+  result.weights = std::move(weights);
   return result;
+}
+
+void LoadAwareLocalityLoadBalancer::updateLocalityGauges(
+    uint32_t priority, const Upstream::HostsPerLocality& hosts_per_locality,
+    const SourceComputeResult& healthy_result) {
+  const auto& locality_hosts = hosts_per_locality.get();
+  const double total_weight =
+      std::accumulate(healthy_result.weights.begin(), healthy_result.weights.end(), 0.0);
+  const auto to_percent = [](double fraction) {
+    return static_cast<uint64_t>(std::lround(std::clamp(fraction, 0.0, 1.0) * 100.0));
+  };
+
+  // Carry over gauges for localities still present; any left in `current` afterwards belong to
+  // localities that left this priority and are released with their scope.
+  LocalityGaugesMap& current = locality_gauges_[priority];
+  LocalityGaugesMap next;
+  next.reserve(locality_hosts.size());
+  for (size_t i = 0; i < locality_hosts.size(); ++i) {
+    if (locality_hosts[i].empty()) {
+      continue; // No identity to tag the gauges with.
+    }
+    const auto& locality = locality_hosts[i][0]->locality();
+    auto node = current.extract(locality);
+    LocalityGauges gauges =
+        node.empty() ? makeLocalityGauges(priority, locality) : std::move(node.mapped());
+    gauges.utilization->set(to_percent(healthy_result.utilizations[i]));
+    gauges.routing_share->set(
+        to_percent(total_weight > 0.0 ? healthy_result.weights[i] / total_weight : 0.0));
+    gauges.reporting_hosts->set(healthy_result.reporting_hosts[i]);
+    next.emplace(locality, std::move(gauges));
+  }
+  current = std::move(next);
+}
+
+LoadAwareLocalityLoadBalancer::LocalityGauges LoadAwareLocalityLoadBalancer::makeLocalityGauges(
+    uint32_t priority, const envoy::config::core::v3::Locality& locality) {
+  const std::string priority_value = absl::StrCat(priority);
+  const std::string locality_value =
+      absl::StrCat(locality.region(), "/", locality.zone(), "/", locality.sub_zone());
+  const std::array<Stats::TagStringView, 2> tags{
+      {{"envoy.priority", priority_value}, {"envoy.locality", locality_value}}};
+  LocalityGauges gauges;
+  gauges.scope = stats_scope_.createScopeWithTaggedName(
+      "load_aware_locality", tags,
+      absl::StrCat("load_aware_locality.priority.", priority_value, ".locality.", locality_value));
+  const auto make_gauge = [&gauges](Stats::StatName name) {
+    return &gauges.scope->gaugeFromStatName(name, Stats::Gauge::ImportMode::NeverImport);
+  };
+  gauges.utilization = make_gauge(utilization_stat_name_);
+  gauges.routing_share = make_gauge(routing_share_stat_name_);
+  gauges.reporting_hosts = make_gauge(reporting_hosts_stat_name_);
+  return gauges;
 }
 
 // --- WorkerLocalLbFactory ---
