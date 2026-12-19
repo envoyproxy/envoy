@@ -63,9 +63,12 @@ envoy_extension_cc_dyn_module_test(
     size = "large",
     srcs = ["integration_test.cc"],
     data = [
+        "//test/extensions/dynamic_modules/test_data/go:http",
+        "//test/extensions/dynamic_modules/test_data/go:memory_usage_integration_test",
         "//test/extensions/dynamic_modules/test_data/rust:memory_tracking_integration_test",
         "//test/extensions/dynamic_modules/test_data/rust:resource_monitor_test",
     ],
+    env = {"GODEBUG": "cgocheck=0"},
     extension_names = [
         "envoy.filters.http.dynamic_modules",
         "envoy.resource_monitors.dynamic_modules",
