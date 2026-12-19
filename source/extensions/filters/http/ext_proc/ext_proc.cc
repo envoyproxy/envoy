@@ -746,6 +746,28 @@ void Filter::updateDownstreamWatermarkPushback() {
                                                              request_end_stream_for_duplex);
 }
 
+void Filter::updateSidestreamWatermarkPushback() {
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.ext_proc_directional_sidestream_flow_control")) {
+    return;
+  }
+
+  // FC1 (side-stream -> downstream): disable when processing is complete, when downstream
+  // end_stream has been received, or when no further request external processing will happen.
+  const bool no_further_request_process =
+      processing_complete_ || decoding_state_.completeBodyAvailable() ||
+      decoding_state_.noMoreExternalProcess();
+  watermark_callbacks_.setSidestreamToDownstreamPushbackEnabled(!no_further_request_process);
+
+  // FC2 (side-stream -> upstream): only enable once upstream response headers have arrived,
+  // and disable when processing is complete, when upstream end_stream has been received, or
+  // when no further response external processing will happen.
+  const bool no_further_response_process =
+      processing_complete_ || !response_headers_received_ ||
+      encoding_state_.completeBodyAvailable() || encoding_state_.noMoreExternalProcess();
+  watermark_callbacks_.setSidestreamToUpstreamPushbackEnabled(!no_further_response_process);
+}
+
 void Filter::recordDownstreamPushbackSkippedStats(const absl::Status& status) {
   if (downstream_pushback_skipped_recorded_) {
     // Only record stats once per-stream, not per-data-chunk.
@@ -786,6 +808,7 @@ void Filter::setEncoderFilterCallbacks(Http::StreamEncoderFilterCallbacks& callb
   Http::PassThroughFilter::setEncoderFilterCallbacks(callbacks);
   encoding_state_.setEncoderFilterCallbacks(callbacks);
   watermark_callbacks_.setEncoderFilterCallbacks(&callbacks);
+  updateSidestreamWatermarkPushback();
 }
 
 void Filter::sendRequest(const ProcessorState& state, ProcessingRequest&& req, bool end_stream) {
@@ -885,6 +908,7 @@ Filter::StreamOpenState Filter::openStream() {
 }
 
 void Filter::closeStream() {
+  updateSidestreamWatermarkPushback();
   if (!config_->grpcService().has_value()) {
     return;
   }
@@ -928,6 +952,7 @@ void Filter::deferredCloseStream() {
 
 void Filter::closeStreamMaybeGraceful() {
   processing_complete_ = true;
+  updateSidestreamWatermarkPushback();
   if (config_->gracefulGrpcClose()) {
     halfCloseAndWaitForRemoteClose();
   } else {
@@ -941,6 +966,7 @@ void Filter::onDestroy() {
   // Make doubly-sure we no longer use the stream, as
   // per the filter contract.
   processing_complete_ = true;
+  updateSidestreamWatermarkPushback();
   decoding_state_.stopMessageTimer();
   encoding_state_.stopMessageTimer();
 
@@ -998,13 +1024,14 @@ FilterHeadersStatus Filter::decodeHeaders(RequestHeaderMap& headers, bool end_st
   ENVOY_STREAM_LOG(trace, "decodeHeaders: end_stream = {}", *decoder_callbacks_, end_stream);
   mergePerRouteConfig();
 
+  if (end_stream) {
+    decoding_state_.setCompleteBodyAvailable(true);
+  }
+  updateSidestreamWatermarkPushback();
+
   // Send headers in observability mode.
   if (decoding_state_.sendHeaders() && config_->observabilityMode()) {
     return sendHeadersInObservabilityMode(headers, decoding_state_, end_stream);
-  }
-
-  if (end_stream) {
-    decoding_state_.setCompleteBodyAvailable(true);
   }
 
   // Set the request headers on decoding and encoding state in case they are
@@ -1025,6 +1052,7 @@ FilterHeadersStatus Filter::decodeHeaders(RequestHeaderMap& headers, bool end_st
     headers.removeContentLength();
   }
   updateDownstreamWatermarkPushback();
+  updateSidestreamWatermarkPushback();
   return status;
 }
 
@@ -1159,12 +1187,13 @@ FilterDataStatus Filter::onData(ProcessorState& state, Buffer::Instance& data, b
     state.setBodyReceived(true);
   }
 
-  if (config_->observabilityMode()) {
-    return sendDataInObservabilityMode(data, state, end_stream);
-  }
-
   if (end_stream) {
     state.setCompleteBodyAvailable(true);
+    updateSidestreamWatermarkPushback();
+  }
+
+  if (config_->observabilityMode()) {
+    return sendDataInObservabilityMode(data, state, end_stream);
   }
   if (state.bodyReplaced()) {
     ENVOY_STREAM_LOG(trace, "Clearing body chunk because CONTINUE_AND_REPLACE was returned",
@@ -1344,6 +1373,7 @@ FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_stream) {
                    end_stream);
   const auto status = onData(decoding_state_, data, end_stream);
   updateDownstreamWatermarkPushback();
+  updateSidestreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "decodeData returning {}", *decoder_callbacks_, static_cast<int>(status));
   return status;
 }
@@ -1356,6 +1386,7 @@ FilterTrailersStatus Filter::onTrailers(ProcessorState& state, Http::HeaderMap& 
 
   // Send trailer in observability mode.
   if (state.shouldSendTrailers().send_trailers && config_->observabilityMode()) {
+    state.setCompleteBodyAvailable(true);
     switch (openStream()) {
     case StreamOpenState::Error:
       return FilterTrailersStatus::StopIteration;
@@ -1440,6 +1471,7 @@ FilterTrailersStatus Filter::decodeTrailers(RequestTrailerMap& trailers) {
   ENVOY_STREAM_LOG(trace, "decodeTrailers", *decoder_callbacks_);
   const auto status = onTrailers(decoding_state_, trailers);
   updateDownstreamWatermarkPushback();
+  updateSidestreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "decodeTrailers returning {}", *decoder_callbacks_,
                    static_cast<int>(status));
   return status;
@@ -1451,12 +1483,14 @@ FilterHeadersStatus Filter::encodeHeaders(ResponseHeaderMap& headers, bool end_s
   // local reply.
   mergePerRouteConfig();
 
-  if (encoding_state_.sendHeaders() && config_->observabilityMode()) {
-    return sendHeadersInObservabilityMode(headers, encoding_state_, end_stream);
-  }
-
+  response_headers_received_ = true;
   if (end_stream) {
     encoding_state_.setCompleteBodyAvailable(true);
+  }
+  updateSidestreamWatermarkPushback();
+
+  if (encoding_state_.sendHeaders() && config_->observabilityMode()) {
+    return sendHeadersInObservabilityMode(headers, encoding_state_, end_stream);
   }
 
   FilterHeadersStatus status = FilterHeadersStatus::Continue;
@@ -1482,6 +1516,7 @@ FilterHeadersStatus Filter::encodeHeaders(ResponseHeaderMap& headers, bool end_s
   if (encoding_state_.noExternalProcess() && decoding_state_.noMoreExternalProcess()) {
     closeStreamMaybeGraceful();
   }
+  updateSidestreamWatermarkPushback();
 
   return status;
 }
@@ -1490,6 +1525,7 @@ FilterDataStatus Filter::encodeData(Buffer::Instance& data, bool end_stream) {
   ENVOY_STREAM_LOG(trace, "encodeData({}): end_stream = {}", *decoder_callbacks_, data.length(),
                    end_stream);
   const auto status = onData(encoding_state_, data, end_stream);
+  updateSidestreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "encodeData returning {}", *decoder_callbacks_, static_cast<int>(status));
   return status;
 }
@@ -1497,6 +1533,7 @@ FilterDataStatus Filter::encodeData(Buffer::Instance& data, bool end_stream) {
 FilterTrailersStatus Filter::encodeTrailers(ResponseTrailerMap& trailers) {
   ENVOY_STREAM_LOG(trace, "encodeTrailers", *decoder_callbacks_);
   const auto status = onTrailers(encoding_state_, trailers);
+  updateSidestreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "encodeTrailers returning {}", *decoder_callbacks_,
                    static_cast<int>(status));
   return status;
@@ -1958,6 +1995,7 @@ void Filter::closeGrpcStreamIfLastRespReceived(const ProcessingResponse& respons
     closeStreamMaybeGraceful();
   } else {
     updateDownstreamWatermarkPushback();
+    updateSidestreamWatermarkPushback();
   }
 }
 
@@ -2009,6 +2047,7 @@ void Filter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>&& r) {
       decoding_state_.setProcessingMode(mode_override);
       encoding_state_.setProcessingMode(mode_override);
       updateDownstreamWatermarkPushback();
+      updateSidestreamWatermarkPushback();
 
       // If the response case is not set, this response message is for overriding the
       // processing mode only.
