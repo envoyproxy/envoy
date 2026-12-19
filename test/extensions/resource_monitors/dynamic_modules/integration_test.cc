@@ -226,10 +226,11 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Eq(100));
   test_server_->waitForGauge(MemoryReservedBytesStat, Ge(1572864));
 
-  // The module stays loaded between the tests of this binary, and the counter counts only the
-  // refusals since this server loaded it.
+  // The module stays loaded between the tests of this binary, so the gauge also holds the refusals
+  // of the earlier tests. The report that set the reserved bytes also set it.
+  const uint64_t refused_before = test_server_->gauge(MemoryRefusedAllocationsStat)->value();
   expectReply("x-retain-bytes", "1048576", "507");
-  test_server_->waitForCounter(MemoryRefusedAllocationsStat, Eq(1));
+  test_server_->waitForGauge(MemoryRefusedAllocationsStat, Eq(refused_before + 1));
   expectReply("x-release", "true", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }

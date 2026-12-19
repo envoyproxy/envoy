@@ -29,11 +29,11 @@ uint64_t memoryReservedBytes(Stats::Scope& scope, absl::string_view module_name)
 uint64_t memoryRefusedAllocations(Stats::Scope& scope, absl::string_view module_name) {
   Stats::StatNameDynamicPool pool(scope.symbolTable());
   Stats::StatNameTagVector tags{{pool.add("module_name"), pool.add(module_name)}};
-  return Stats::Utility::counterFromElements(scope,
-                                             {Stats::DynamicName("dynamic_modules"),
-                                              Stats::DynamicName("memory"),
-                                              Stats::DynamicName("refused_allocations")},
-                                             tags)
+  return Stats::Utility::gaugeFromElements(scope,
+                                           {Stats::DynamicName("dynamic_modules"),
+                                            Stats::DynamicName("memory"),
+                                            Stats::DynamicName("refused_allocations")},
+                                           Stats::Gauge::ImportMode::NeverImport, tags)
       .value();
 }
 

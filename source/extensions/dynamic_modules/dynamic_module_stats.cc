@@ -1,6 +1,5 @@
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 
-#include <optional>
 #include <utility>
 
 #include "envoy/singleton/manager.h"
@@ -58,28 +57,22 @@ Stats::Gauge& reservedBytesGauge(Stats::Scope& scope, absl::string_view stat_mod
                                            Stats::Gauge::ImportMode::NeverImport, stat_name.tags);
 }
 
-Stats::Counter& refusedAllocationsCounter(Stats::Scope& scope, absl::string_view stat_module_name) {
+Stats::Gauge& refusedAllocationsGauge(Stats::Scope& scope, absl::string_view stat_module_name) {
   const MemoryStatName stat_name(scope, MemoryRefusedAllocationsStat, stat_module_name);
-  return Stats::Utility::counterFromElements(scope, stat_name.elements, stat_name.tags);
+  return Stats::Utility::gaugeFromElements(scope, stat_name.elements,
+                                           Stats::Gauge::ImportMode::NeverImport, stat_name.tags);
 }
 
 } // namespace
 
 MemoryStatsReporter::MemoryStatsReporter(Event::Dispatcher& main_thread_dispatcher,
                                          Stats::Scope& scope, std::chrono::milliseconds interval)
-    : scope_(scope.getShared()), interval_(interval),
+    : scope_(scope.createScope("", /*evictable=*/true)), interval_(interval),
       timer_(main_thread_dispatcher.createTimer([this] {
         report();
         timer_->enableTimer(interval_);
       })) {
   timer_->enableTimer(interval_);
-}
-
-MemoryStatsReporter::~MemoryStatsReporter() {
-  // Drops the refusals that this server did not report, so that a later server in this process
-  // does not count them. The refusals of a module released after this still reach the later
-  // server.
-  takeModuleMemoryReports();
 }
 
 void MemoryStatsReporter::startIfNeeded(
@@ -94,6 +87,8 @@ void MemoryStatsReporter::startIfNeeded(
   if (common_context == nullptr) {
     return;
   }
+  // The singleton manager is main thread only. A load that has a context runs on the main thread.
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
   common_context->singletonManager().getTyped<MemoryStatsReporter>(
       SINGLETON_MANAGER_REGISTERED_NAME(dynamic_module_memory_stats_reporter),
       [common_context] {
@@ -107,30 +102,27 @@ void MemoryStatsReporter::startIfNeeded(
 
 void MemoryStatsReporter::report() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  struct NameUsage {
-    std::optional<uint64_t> reserved_bytes;
-    uint64_t new_refused_allocations{};
-  };
-  absl::flat_hash_map<std::string, NameUsage> usage_by_stat_name;
-  for (const ModuleMemoryReport& module_report : takeModuleMemoryReports()) {
-    NameUsage& usage = usage_by_stat_name[Stats::Utility::sanitizeStatsName(module_report.name)];
-    if (module_report.reserved_bytes.has_value()) {
-      usage.reserved_bytes = usage.reserved_bytes.value_or(0) + *module_report.reserved_bytes;
+  absl::flat_hash_map<std::string, MemoryUsage> usage_by_stat_name;
+  for (const LoadedModule& module : loadedModules()) {
+    if (!module.memory_usage.has_value()) {
+      continue;
     }
-    usage.new_refused_allocations += module_report.new_refused_allocations;
+    MemoryUsage& usage = usage_by_stat_name[Stats::Utility::sanitizeStatsName(module.name)];
+    usage.reserved_bytes += module.memory_usage->reserved_bytes;
+    usage.refused_allocations += module.memory_usage->refused_allocations;
   }
 
   absl::flat_hash_set<std::string> reported_names;
   for (const auto& [stat_name, usage] : usage_by_stat_name) {
-    refusedAllocationsCounter(*scope_, stat_name).add(usage.new_refused_allocations);
-    if (usage.reserved_bytes.has_value()) {
-      reservedBytesGauge(*scope_, stat_name).set(*usage.reserved_bytes);
-      reported_names.insert(stat_name);
-    }
+    reservedBytesGauge(*scope_, stat_name).set(usage.reserved_bytes);
+    refusedAllocationsGauge(*scope_, stat_name).set(usage.refused_allocations);
+    reported_names.insert(stat_name);
   }
+  // A name whose objects all stopped reporting goes back to 0, which lets its gauges be evicted.
   for (const std::string& stat_name : reported_names_) {
     if (!reported_names.contains(stat_name)) {
       reservedBytesGauge(*scope_, stat_name).set(0);
+      refusedAllocationsGauge(*scope_, stat_name).set(0);
     }
   }
   reported_names_ = std::move(reported_names);

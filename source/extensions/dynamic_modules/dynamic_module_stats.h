@@ -54,21 +54,22 @@ void incrementLoadFailure(OptRef<Server::Configuration::CommonFactoryContext> co
 constexpr absl::string_view MemoryStatPrefix = "memory";
 // The bytes that the modules of a name have reserved for their allocations.
 constexpr absl::string_view MemoryReservedBytesStat = "reserved_bytes";
-// The allocations that the modules of a name refused under their memory limits.
+// The allocations that the loaded modules of a name refused under their memory limits since each
+// was loaded.
 constexpr absl::string_view MemoryRefusedAllocationsStat = "refused_allocations";
 
 /**
- * Sets the ``dynamic_modules.memory.`` statistics from the memory that each loaded module reports
+ * Sets the ``dynamic_modules.memory.`` gauges from the memory that each loaded module reports
  * through envoy_dynamic_module_on_program_get_memory_usage, on a main thread timer of its own. Each
- * statistic is tagged with ``module_name``, the sanitized name in the registry of loaded modules,
- * and sums the objects whose names sanitize alike. A server has one reporter, which polls every
- * loaded module of the process.
+ * gauge is tagged with ``module_name``, the sanitized name in the registry of loaded modules, and
+ * sums the objects whose names sanitize alike. A server has one reporter, which polls every loaded
+ * module of the process. The gauges live in an evictable scope, so that a store that evicts unused
+ * statistics removes those of a name whose objects are all released.
  */
 class MemoryStatsReporter : public Singleton::Instance {
 public:
   MemoryStatsReporter(Event::Dispatcher& main_thread_dispatcher, Stats::Scope& scope,
                       std::chrono::milliseconds interval);
-  ~MemoryStatsReporter() override;
 
   /**
    * Creates the reporter of the server on the first call with a factory context, which is the
@@ -83,7 +84,8 @@ public:
 private:
   void report();
 
-  // Shared, since the server destroys its server scope before the singletons that it pins.
+  // An evictable scope of the server scope, shared since the server destroys its server scope
+  // before the singletons that it pins.
   const Stats::ScopeSharedPtr scope_;
   const std::chrono::milliseconds interval_;
   // The sanitized names whose gauge the last report set.

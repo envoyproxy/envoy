@@ -579,12 +579,11 @@ pub struct MemoryUsage {
 ///
 /// Envoy calls [`MemoryUsageSource::memory_usage`] through the
 /// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of the
-/// module succeeded, on any thread that loads or releases the module and on the main thread, so it
-/// can only call the callbacks that any thread can call, such as the logging callbacks. Envoy never
-/// runs two calls of it at once, but a call can run while other hooks of the module run on other
-/// threads. The last call, when Envoy releases the module, comes before Envoy unloads it. Loading
-/// and releasing any module wait while it runs, so it must return promptly, must not load or
-/// release a module, and must not wait for a lock that the module holds while it calls Envoy.
+/// module succeeded and only while it holds the module. A call can run on any thread, at the same
+/// time as other calls of it and other hooks of the module, so it can only call the callbacks that
+/// any thread can call, such as the logging callbacks. Loading and releasing any module can wait
+/// while it runs, so it must return promptly, must not load or release a module, and must not wait
+/// for a lock that the module holds while it calls Envoy.
 pub trait MemoryUsageSource: Sync {
   /// Returns the memory of the module, or `None` when it has none to report, so that Envoy reports
   /// nothing for the module.
@@ -613,8 +612,8 @@ static REPORTED_SOURCE: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new
 
 /// Reports the memory of `source` to Envoy, which can be any [`MemoryUsageSource`], such as the
 /// [`TrackingAllocator`] that the module declares as its global allocator, which reports after its
-/// first allocation. Envoy sets the `dynamic_modules.memory.reserved_bytes` gauge and adds to the
-/// `dynamic_modules.memory.refused_allocations` counter of the module from it, also for a module
+/// first allocation. Envoy sets the `dynamic_modules.memory.reserved_bytes` and
+/// `dynamic_modules.memory.refused_allocations` gauges of the module from it, also for a module
 /// that only a resource monitor loads.
 ///
 /// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` event hook for every

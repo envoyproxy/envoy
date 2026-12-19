@@ -49,10 +49,8 @@ public:
    * loader calls it once the program init of the module succeeded. A later call does nothing.
    * @param name the name that the registry records, if no other DynamicModule holds the loaded
    * object.
-   * @param newly_loaded whether the loader knows that no earlier load counted the refusals of the
-   * loaded object, as registerLoadedModule() takes it.
    */
-  void registerLoaded(absl::string_view name, bool newly_loaded);
+  void registerLoaded(absl::string_view name);
 
   /**
    * Get a function pointer from the dynamic module with a specific type.
