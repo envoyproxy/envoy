@@ -11,9 +11,12 @@ namespace Router {
 
 class UpstreamToDownstreamImplBase : public UpstreamToDownstream {
 public:
-  UpstreamToDownstreamImplBase() : live_trackable_(std::make_shared<bool>(true)) {}
-
   Http::ResponseDecoderHandlePtr createResponseDecoderHandle() override {
+    // Allocated on the first handle request. A handle observes the liveness of this object only
+    // through a weak reference, and no handle exists before the first call.
+    if (live_trackable_ == nullptr) {
+      live_trackable_ = std::make_shared<bool>(true);
+    }
     return std::make_unique<Http::ResponseDecoderHandleImpl>(live_trackable_, *this);
   }
 

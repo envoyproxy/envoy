@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <utility>
 
 #include "envoy/common/time.h"
 #include "envoy/config/core/v3/base.pb.h"
@@ -183,7 +185,9 @@ struct StreamInfoImpl : public StreamInfo {
                                                                 start_time_monotonic_);
   }
 
-  void setUpstreamInfo(std::shared_ptr<UpstreamInfo> info) override { upstream_info_ = info; }
+  void setUpstreamInfo(std::shared_ptr<UpstreamInfo> info) override {
+    upstream_info_ = std::move(info);
+  }
 
   std::shared_ptr<UpstreamInfo> upstreamInfo() override { return upstream_info_; }
 
@@ -193,6 +197,10 @@ struct StreamInfoImpl : public StreamInfo {
     }
     return *upstream_info_;
   }
+
+  // Returns the upstream info without the reference count updates that upstreamInfo() makes by
+  // copying the shared pointer, for an owner that holds this type. Empty until setUpstreamInfo().
+  OptRef<UpstreamInfo> upstreamInfoRef() { return makeOptRefFromPtr(upstream_info_.get()); }
 
   std::optional<std::chrono::nanoseconds> currentDuration() const override {
     if (!final_time_) {

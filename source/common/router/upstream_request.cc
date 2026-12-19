@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/timer.h"
@@ -60,14 +61,11 @@ public:
                         bool proxy_100_continue, uint32_t buffer_limit, UpstreamRequest& request)
       : FilterManager(filter_manager_callbacks, dispatcher, connection, stream_id, account,
                       proxy_100_continue, buffer_limit),
-        upstream_request_(request) {}
+        upstream_request_(request),
+        downstream_stream_info_(request.parent_.callbacks()->streamInfo()) {}
 
-  StreamInfo::StreamInfo& streamInfo() override {
-    return upstream_request_.parent_.callbacks()->streamInfo();
-  }
-  const StreamInfo::StreamInfo& streamInfo() const override {
-    return upstream_request_.parent_.callbacks()->streamInfo();
-  }
+  StreamInfo::StreamInfo& streamInfo() override { return downstream_stream_info_; }
+  const StreamInfo::StreamInfo& streamInfo() const override { return downstream_stream_info_; }
   // Route local replies through the upstream HTTP encoder filter chain and then to the router,
   // which handles them like an upstream response (retries included, see sentLocalReply()).
   // Otherwise, local replies are sent via the downstream HTTP filter manager and are not seen by
@@ -122,7 +120,10 @@ public:
     // and the caller checks for that before creating the UpstreamRequest.
     Upstream::HostDescriptionConstSharedPtr host = upstream_request_.conn_pool_->host();
     ASSERT(host != nullptr);
-    for (auto* callback : upstream_request_.upstream_callbacks_) {
+    // Index the callbacks rather than iterate them, since a callback may add another callback and
+    // grow the vector.
+    for (size_t i = 0; i < upstream_request_.upstream_callbacks_.size(); ++i) {
+      Http::UpstreamCallbacks* callback = upstream_request_.upstream_callbacks_[i];
       {
         // Defer any local reply sent from onHostSelected() until the callback returns, because
         // encoding the reply can complete or retry the upstream request and destroy the filters.
@@ -138,7 +139,10 @@ public:
   // Notifies all upstream callbacks that the upstream connection has been established, returning
   // true if the request was aborted by one of them.
   bool notifyUpstreamConnectionEstablished() {
-    for (auto* callback : upstream_request_.upstream_callbacks_) {
+    // Index the callbacks rather than iterate them, since a callback may add another callback and
+    // grow the vector.
+    for (size_t i = 0; i < upstream_request_.upstream_callbacks_.size(); ++i) {
+      Http::UpstreamCallbacks* callback = upstream_request_.upstream_callbacks_[i];
       {
         // Defer any local reply sent from onUpstreamConnectionEstablished() until the callback
         // returns, while still allowing the callback to call continueDecoding().
@@ -162,6 +166,12 @@ protected:
   StreamInfo::StreamInfo& localReplyStreamInfo() override {
     return upstream_request_.localReplyStreamInfo();
   }
+
+private:
+  // The parent's downstream stream info, resolved once since the parent's decoder filter callbacks
+  // and their stream info do not change for the life of the parent, which outlives this filter
+  // manager.
+  StreamInfo::StreamInfo& downstream_stream_info_;
 };
 
 UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
@@ -229,7 +239,7 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
 
   stream_info_.setUpstreamInfo(std::make_shared<StreamInfo::UpstreamInfoImpl>());
   stream_info_.route_ = parent_.callbacks()->routeSharedPtr();
-  stream_info_.upstreamInfo()->setUpstreamHost(upstream_host);
+  upstreamInfo().setUpstreamHost(upstream_host);
   parent_.callbacks()->streamInfo().setUpstreamInfo(stream_info_.upstreamInfo());
 
   stream_info_.healthCheck(parent_.callbacks()->streamInfo().healthCheck());
@@ -512,8 +522,7 @@ void UpstreamRequest::maybeEndDecode(bool end_stream) {
 
 void UpstreamRequest::onUpstreamHostSelected(Upstream::HostDescriptionConstSharedPtr host,
                                              bool pool_success) {
-  StreamInfo::UpstreamInfo& upstream_info = *streamInfo().upstreamInfo();
-  upstream_info.setUpstreamHost(host);
+  upstreamInfo().setUpstreamHost(host);
   upstream_host_ = host;
   parent_.onUpstreamHostSelected(host, pool_success);
 }
@@ -642,10 +651,10 @@ void UpstreamRequest::onResetStream(Http::StreamResetReason reason,
   // that fails before the stream is attached to it. The EnvoyInternal check keeps non-internal
   // reset details (such as QUIC close details) from altering %UPSTREAM_TRANSPORT_FAILURE_REASON%.
   if (Http::Utility::isConnectionResetReason(reason) && !transport_failure_reason.empty() &&
-      isInternalListenerAddress(stream_info_.upstreamInfo()->upstreamRemoteAddress()) &&
+      isInternalListenerAddress(upstreamInfo().upstreamRemoteAddress()) &&
       Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.internal_listener_propagate_close_details")) {
-    stream_info_.upstreamInfo()->setUpstreamTransportFailureReason(transport_failure_reason);
+    upstreamInfo().setUpstreamTransportFailureReason(transport_failure_reason);
   }
   clearRequestEncoder();
   awaiting_headers_ = false;
@@ -765,7 +774,7 @@ void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,
     PANIC_DUE_TO_CORRUPT_ENUM;
   }(reason);
 
-  stream_info_.upstreamInfo()->setUpstreamTransportFailureReason(transport_failure_reason);
+  upstreamInfo().setUpstreamTransportFailureReason(transport_failure_reason);
 
   if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
     // A long wait in the pool's queue does not show that the host failed. The retry state still
@@ -807,13 +816,19 @@ void UpstreamRequest::onPoolReady(std::unique_ptr<GenericUpstream>&& upstream,
     paused_for_generic_upgrade_ = false;
   }
 
-  StreamInfo::UpstreamInfo& upstream_info = *stream_info_.upstreamInfo();
-  if (info.upstreamInfo()) {
-    auto& upstream_timing = info.upstreamInfo()->upstreamTiming();
-    upstreamTiming().upstream_connect_start_ = upstream_timing.upstream_connect_start_;
-    upstreamTiming().upstream_connect_complete_ = upstream_timing.upstream_connect_complete_;
-    upstreamTiming().upstream_handshake_complete_ = upstream_timing.upstream_handshake_complete_;
-    upstream_info.setUpstreamNumStreams(info.upstreamInfo()->upstreamNumStreams());
+  StreamInfo::UpstreamInfo& upstream_info = upstreamInfo();
+  // Only read from the connection's upstream info, so use the const overload, which returns a
+  // reference rather than a copy of the shared pointer.
+  if (const OptRef<const StreamInfo::UpstreamInfo> connection_upstream_info =
+          std::as_const(info).upstreamInfo();
+      connection_upstream_info.has_value()) {
+    const StreamInfo::UpstreamTiming& connection_timing =
+        connection_upstream_info->upstreamTiming();
+    StreamInfo::UpstreamTiming& upstream_timing = upstream_info.upstreamTiming();
+    upstream_timing.upstream_connect_start_ = connection_timing.upstream_connect_start_;
+    upstream_timing.upstream_connect_complete_ = connection_timing.upstream_connect_complete_;
+    upstream_timing.upstream_handshake_complete_ = connection_timing.upstream_handshake_complete_;
+    upstream_info.setUpstreamNumStreams(connection_upstream_info->upstreamNumStreams());
   }
 
   // Upstream HTTP filters might have already created/set a filter state.

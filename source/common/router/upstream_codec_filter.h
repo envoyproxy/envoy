@@ -11,6 +11,7 @@
 #include "envoy/http/conn_pool.h"
 #include "envoy/http/filter.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 #include "source/common/config/well_known_names.h"
 #include "source/common/router/upstream_to_downstream_impl_base.h"
@@ -114,10 +115,21 @@ private:
   };
 
   StreamInfo::UpstreamTiming& upstreamTiming() {
-    return callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo()->upstreamTiming();
+    // The upstream request sets its upstream info before it creates the filter chain and does not
+    // replace it, so the first read serves the rest of the stream.
+    if (upstream_info_ == nullptr) {
+      upstream_info_ = callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo();
+    }
+    ASSERT(upstream_info_.get() == static_cast<const StreamInfo::StreamInfo&>(
+                                       callbacks_->upstreamCallbacks()->upstreamStreamInfo())
+                                       .upstreamInfo()
+                                       .ptr());
+    return upstream_info_->upstreamTiming();
   }
   bool maybeHandleDeferredReset();
   std::string deferredResetDetails() const;
+  // The upstream stream info's upstream info, read on the first upstreamTiming() call.
+  std::shared_ptr<StreamInfo::UpstreamInfo> upstream_info_;
   // Number of readDisable(true) calls applied to the upstream stream by this filter.
   uint32_t upstream_read_disable_count_{0};
   // High watermarks observed while no upstream stream existed (pre-onPoolReady or post-clear), so

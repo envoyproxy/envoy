@@ -477,6 +477,7 @@ envoy_cc_library(
         "//source/extensions/common/proxy_protocol:proxy_protocol_header_lib",
         "//source/extensions/filters/http/common:factory_base_lib",
         "//source/server:generic_factory_context_lib",
+        "@abseil-cpp//absl/container:inlined_vector",
         "@envoy_api//envoy/extensions/filters/http/router/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/upstream_codec/v3:pkg_cc_proto",
     ],

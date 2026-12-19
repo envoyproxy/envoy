@@ -29,6 +29,8 @@
 #include "source/common/tracing/null_span_impl.h"
 #include "source/extensions/filters/http/common/factory_base.h"
 
+#include "absl/container/inlined_vector.h"
+
 namespace Envoy {
 namespace Router {
 
@@ -207,9 +209,12 @@ private:
   friend class UpstreamFilterManager;
   friend class UpstreamCodecFilter;
   friend class UpstreamRequestFilterManagerCallbacks;
-  StreamInfo::UpstreamTiming& upstreamTiming() {
-    return stream_info_.upstreamInfo()->upstreamTiming();
+  // The upstream info the constructor sets on stream_info_, read in place.
+  StreamInfo::UpstreamInfo& upstreamInfo() {
+    ASSERT(stream_info_.upstreamInfoRef().has_value());
+    return *stream_info_.upstreamInfoRef();
   }
+  StreamInfo::UpstreamTiming& upstreamTiming() { return upstreamInfo().upstreamTiming(); }
   // Records the latency from when the upstream request was first created to
   // when the pool callback fires. This latency can be useful to track excessive
   // queuing.
@@ -248,7 +253,8 @@ private:
   Http::ResponseHeaderMapPtr upstream_headers_;
   Http::ResponseTrailerMapPtr upstream_trailers_;
   OptRef<UpstreamToDownstream> upstream_interface_;
-  std::list<Http::UpstreamCallbacks*> upstream_callbacks_;
+  // The default upstream filter chain registers exactly one callback, the codec filter's.
+  absl::InlinedVector<Http::UpstreamCallbacks*, 1> upstream_callbacks_;
 
   Event::TimerPtr max_stream_duration_timer_;
 

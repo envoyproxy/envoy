@@ -1,5 +1,7 @@
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "envoy/http/codec.h"
 #include "envoy/http/filter.h"
@@ -10,19 +12,23 @@
 #include "source/common/network/utility.h"
 #include "source/common/router/upstream_codec_filter.h"
 #include "source/common/router/upstream_request.h"
+#include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/common/pass_through_filter.h"
 
 #include "test/common/http/common.h"
 #include "test/common/memory/memory_test_utility.h"
 #include "test/mocks/http/mocks.h"
+#include "test/mocks/router/mocks.h"
 #include "test/mocks/router/router_filter_interface.h"
 #include "test/test_common/test_runtime.h"
 
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 using ::testing::_;
 using ::testing::AnyNumber;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::HasSubstr;
 using ::testing::NiceMock;
@@ -1545,6 +1551,186 @@ TEST_F(UpstreamRequestWatermarkTest, UpstreamCodecFilterChargesStatsToParentClus
       other_cluster->stats_store_.counter("upstream_flow_control_resumed_reading_total").value());
 
   upstream_request_.reset();
+}
+
+// Records the upstream notifications it receives, and registers further upstream callbacks when the
+// host is selected or the connection is established.
+class RecordingUpstreamCallbacks : public Http::UpstreamCallbacks {
+public:
+  RecordingUpstreamCallbacks(std::vector<std::string>& events, std::string name)
+      : events_(events), name_(std::move(name)) {}
+
+  void onHostSelected(const Upstream::HostDescriptionConstSharedPtr&) override {
+    events_.push_back(absl::StrCat(name_, ":host"));
+    for (Http::UpstreamCallbacks* callbacks : add_on_host_selected_) {
+      upstream_stream_callbacks_->addUpstreamCallbacks(*callbacks);
+    }
+  }
+  void onUpstreamConnectionEstablished() override {
+    events_.push_back(absl::StrCat(name_, ":connected"));
+    for (Http::UpstreamCallbacks* callbacks : add_on_connected_) {
+      upstream_stream_callbacks_->addUpstreamCallbacks(*callbacks);
+    }
+  }
+
+  std::vector<std::string>& events_;
+  const std::string name_;
+  Http::UpstreamStreamFilterCallbacks* upstream_stream_callbacks_{};
+  std::vector<Http::UpstreamCallbacks*> add_on_host_selected_;
+  std::vector<Http::UpstreamCallbacks*> add_on_connected_;
+};
+
+// A decoder filter that registers the given upstream callbacks when the filter chain is created.
+class RegisteringUpstreamFilter : public Http::PassThroughDecoderFilter {
+public:
+  explicit RegisteringUpstreamFilter(RecordingUpstreamCallbacks& upstream_callbacks)
+      : upstream_callbacks_(upstream_callbacks) {}
+
+  void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
+    Http::PassThroughDecoderFilter::setDecoderFilterCallbacks(callbacks);
+    upstream_callbacks_.upstream_stream_callbacks_ = &callbacks.upstreamCallbacks().ref();
+    callbacks.upstreamCallbacks()->addUpstreamCallbacks(upstream_callbacks_);
+  }
+
+  Http::StreamDecoderFilterCallbacks* callbacks() { return decoder_callbacks_; }
+
+private:
+  RecordingUpstreamCallbacks& upstream_callbacks_;
+};
+
+// Upstream callbacks that one callback registers while the host selection is notified are notified
+// of it too, after the earlier ones and in the order they were added, and every callback is then
+// notified of the established connection in the same order. A callback registered while the
+// connection is notified hears of the connection too.
+TEST_F(UpstreamRequestTest, UpstreamCallbacksAddedDuringHostSelectionAreNotified) {
+  std::vector<std::string> events;
+  RecordingUpstreamCallbacks first(events, "first");
+  RecordingUpstreamCallbacks second(events, "second");
+  RecordingUpstreamCallbacks third(events, "third");
+  RecordingUpstreamCallbacks fourth(events, "fourth");
+  first.add_on_host_selected_ = {&second, &third};
+  auto filter = std::make_shared<RegisteringUpstreamFilter>(first);
+
+  EXPECT_CALL(*router_filter_interface_.cluster_info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.addStreamDecoderFilter(filter);
+        callbacks.addStreamDecoderFilter(std::make_shared<UpstreamCodecFilter>());
+        return true;
+      });
+  initialize();
+
+  GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+  EXPECT_CALL(*conn_pool_, newStream(_)).WillOnce([&](GenericConnectionPoolCallbacks* callbacks) {
+    pool_callbacks = callbacks;
+  });
+  upstream_request_->acceptHeadersFromRouter(false);
+  EXPECT_THAT(events, ElementsAre("first:host", "second:host", "third:host"));
+
+  ASSERT_NE(pool_callbacks, nullptr);
+  // Only the filter's own callbacks learned the stream's upstream callbacks, so share them.
+  second.upstream_stream_callbacks_ = first.upstream_stream_callbacks_;
+  second.add_on_connected_ = {&fourth};
+  pool_callbacks->onPoolReady(std::make_unique<NiceMock<MockGenericUpstream>>(), host_,
+                              connection_info_provider_, stream_info_, std::nullopt);
+  EXPECT_THAT(events, ElementsAre("first:host", "second:host", "third:host", "first:connected",
+                                  "second:connected", "third:connected", "fourth:connected"));
+}
+
+// An upstream HTTP filter's stream info is the router's downstream stream info.
+TEST_F(UpstreamRequestTest, UpstreamFilterStreamInfoIsDownstreamStreamInfo) {
+  std::vector<std::string> events;
+  RecordingUpstreamCallbacks upstream_callbacks(events, "filter");
+  auto filter = std::make_shared<RegisteringUpstreamFilter>(upstream_callbacks);
+
+  EXPECT_CALL(*router_filter_interface_.cluster_info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.addStreamDecoderFilter(filter);
+        callbacks.addStreamDecoderFilter(std::make_shared<UpstreamCodecFilter>());
+        return true;
+      });
+  initialize();
+
+  ASSERT_NE(filter->callbacks(), nullptr);
+  EXPECT_EQ(&filter->callbacks()->streamInfo(), &router_filter_interface_.callbacks_.streamInfo());
+  EXPECT_NE(&filter->callbacks()->streamInfo(), &upstream_request_->streamInfo());
+}
+
+// onPoolReady() copies the connect and handshake times and the stream count of the connection's
+// upstream info to the request's upstream info.
+TEST_F(UpstreamRequestTest, OnPoolReadyCopiesConnectionUpstreamInfo) {
+  auto connection_upstream_info = std::make_shared<StreamInfo::UpstreamInfoImpl>();
+  const MonotonicTime connect_start{std::chrono::milliseconds(1)};
+  const MonotonicTime connect_complete{std::chrono::milliseconds(2)};
+  const MonotonicTime handshake_complete{std::chrono::milliseconds(3)};
+  connection_upstream_info->upstreamTiming().upstream_connect_start_ = connect_start;
+  connection_upstream_info->upstreamTiming().upstream_connect_complete_ = connect_complete;
+  connection_upstream_info->upstreamTiming().upstream_handshake_complete_ = handshake_complete;
+  connection_upstream_info->setUpstreamNumStreams(7);
+  stream_info_.upstream_info_ = connection_upstream_info;
+
+  MockGenericUpstream* mock_upstream = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  setupUpstreamAndGetBridge(mock_upstream, bridge);
+
+  const StreamInfo::UpstreamInfo& upstream_info = *upstream_request_->streamInfo().upstreamInfo();
+  EXPECT_EQ(upstream_info.upstreamTiming().upstream_connect_start_, connect_start);
+  EXPECT_EQ(upstream_info.upstreamTiming().upstream_connect_complete_, connect_complete);
+  EXPECT_EQ(upstream_info.upstreamTiming().upstream_handshake_complete_, handshake_complete);
+  EXPECT_EQ(upstream_info.upstreamNumStreams(), 7);
+}
+
+// onPoolReady() leaves the request's connect times and stream count unset when the connection's
+// stream info has no upstream info.
+TEST_F(UpstreamRequestTest, OnPoolReadyWithoutConnectionUpstreamInfo) {
+  stream_info_.upstream_info_ = nullptr;
+
+  MockGenericUpstream* mock_upstream = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  setupUpstreamAndGetBridge(mock_upstream, bridge);
+
+  const StreamInfo::UpstreamInfo& upstream_info = *upstream_request_->streamInfo().upstreamInfo();
+  EXPECT_FALSE(upstream_info.upstreamTiming().upstream_connect_start_.has_value());
+  EXPECT_FALSE(upstream_info.upstreamTiming().upstream_connect_complete_.has_value());
+  EXPECT_FALSE(upstream_info.upstreamTiming().upstream_handshake_complete_.has_value());
+  EXPECT_EQ(upstream_info.upstreamNumStreams(), 0);
+}
+
+// The codec filter records the request's send and receive times on the request's upstream info,
+// which the downstream stream info shares.
+TEST_F(UpstreamRequestTest, CodecFilterRecordsTimingOnRequestUpstreamInfo) {
+  MockGenericUpstream* mock_upstream = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  setupUpstreamAndGetBridge(mock_upstream, bridge);
+
+  const StreamInfo::UpstreamTiming& timing =
+      upstream_request_->streamInfo().upstreamInfo()->upstreamTiming();
+  EXPECT_TRUE(timing.first_upstream_tx_byte_sent_.has_value());
+  EXPECT_FALSE(timing.first_upstream_rx_byte_received_.has_value());
+
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(200, _, _, true));
+  bridge->decodeHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(
+                            Http::TestResponseHeaderMapImpl({{":status", "200"}})),
+                        true);
+  EXPECT_TRUE(timing.first_upstream_rx_byte_received_.has_value());
+  EXPECT_TRUE(timing.last_upstream_rx_byte_received_.has_value());
+  EXPECT_EQ(router_filter_interface_.callbacks_.streamInfo().upstreamInfo().get(),
+            upstream_request_->streamInfo().upstreamInfo().get());
+}
+
+// Every response decoder handle reaches its decoder until the decoder is destroyed, including
+// handles created after the first.
+TEST(UpstreamToDownstreamImplBaseTest, ResponseDecoderHandlesTrackDecoderLiveness) {
+  auto decoder = std::make_unique<NiceMock<MockUpstreamToDownstream>>();
+  Http::ResponseDecoderHandlePtr first = decoder->createResponseDecoderHandle();
+  Http::ResponseDecoderHandlePtr second = decoder->createResponseDecoderHandle();
+  ASSERT_TRUE(first->get().has_value());
+  ASSERT_TRUE(second->get().has_value());
+  EXPECT_EQ(&first->get().ref(), decoder.get());
+  EXPECT_EQ(&second->get().ref(), decoder.get());
+
+  decoder.reset();
+  EXPECT_FALSE(first->get().has_value());
+  EXPECT_FALSE(second->get().has_value());
 }
 
 } // namespace

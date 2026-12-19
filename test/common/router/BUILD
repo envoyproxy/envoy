@@ -793,6 +793,37 @@ envoy_cc_test(
     ],
 )
 
+envoy_cc_benchmark_binary(
+    name = "upstream_request_benchmark",
+    srcs = ["upstream_request_benchmark.cc"],
+    rbe_pool = {"build": "linux_x64_small"},
+    deps = [
+        "//envoy/http:protocol_interface",
+        "//source/common/event:libevent_lib",
+        "//source/common/http:header_map_lib",
+        "//source/common/http:status_lib",
+        "//source/common/network:utility_lib",
+        "//source/common/router:router_lib",
+        "//source/common/router:upstream_codec_filter_lib",
+        "//source/common/stream_info:stream_info_lib",
+        "//source/common/tracing:null_span_lib",
+        "//test/common/http:common_lib",
+        "//test/mocks/http:http_mocks",
+        "//test/mocks/network:network_mocks",
+        "//test/mocks/router:router_filter_interface",
+        "//test/mocks/router:router_mocks",
+        "//test/mocks/upstream:host_mocks",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:utility_lib",
+        "@benchmark",
+    ],
+)
+
+envoy_benchmark_test(
+    name = "upstream_request_benchmark_test",
+    benchmark_binary = "upstream_request_benchmark",
+)
+
 envoy_cc_test(
     name = "upstream_request_test",
     srcs = ["upstream_request_test.cc"],
@@ -811,6 +842,7 @@ envoy_cc_test(
         "//test/common/memory:memory_test_utility_lib",
         "//test/mocks:common_lib",
         "//test/mocks/router:router_filter_interface",
+        "//test/mocks/router:router_mocks",
         "//test/test_common:test_runtime_lib",
     ],
 )
