@@ -189,8 +189,6 @@ void InstanceBase::failHealthcheck(bool fail) {
   server_stats_->live_.set(live_.load());
 }
 
-namespace {
-
 // Local implementation of Stats::MetricSnapshot used to flush metrics to sinks. We could
 // potentially have a single class instance held in a static and have a clear() method to avoid some
 // vector constructions and reservations, but I'm not sure it's worth the extra complexity until it
@@ -198,6 +196,10 @@ namespace {
 // TODO(mattklein123): One thing we probably want to do is switch from returning vectors of metrics
 //                     to a lambda based callback iteration API. This would require less vector
 //                     copying and probably be a cleaner API in general.
+//
+// This is not in an anonymous namespace because Stats::RefcountPtr names it as a friend, so that it
+// can take a reference on each stat, until https://github.com/envoyproxy/envoy/pull/43958 removes
+// those references.
 class MetricSnapshotImpl : public Stats::MetricSnapshot {
 public:
   // MetricSnapshotImpl captures a snapshot of metrics by latching the delta usage.
@@ -285,8 +287,6 @@ private:
   std::vector<Stats::PrimitiveGaugeSnapshot> host_gauges_;
   SystemTime snapshot_time_;
 };
-
-} // namespace
 
 void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, Stats::Store& store,
                                        Upstream::ClusterManager& cm, TimeSource& time_source) {
