@@ -605,25 +605,16 @@ bool OwnedImpl::startsWith(absl::string_view data) const {
     return true;
   }
 
-  const uint8_t* prefix = reinterpret_cast<const uint8_t*>(data.data());
-  size_t size = data.length();
   for (const auto& slice : slices_) {
-    uint64_t slice_size = slice.dataSize();
-    const uint8_t* slice_start = slice.data();
-
-    if (slice_size >= size) {
-      // The remaining size bytes of data are in this slice.
-      return memcmp(prefix, slice_start, size) == 0;
+    const absl::string_view bytes(reinterpret_cast<const char*>(slice.data()), slice.dataSize());
+    if (bytes.size() >= data.size()) {
+      return bytes.substr(0, data.size()) == data;
     }
 
-    // Slice is smaller than data, see if the prefix matches.
-    if (memcmp(prefix, slice_start, slice_size) != 0) {
+    if (data.substr(0, bytes.size()) != bytes) {
       return false;
     }
-
-    // Prefix matched. Continue looking at the next slice.
-    prefix += slice_size;
-    size -= slice_size;
+    data.remove_prefix(bytes.size());
   }
 
   // Less data in slices than length() reported.
