@@ -63,6 +63,7 @@ envoy_cc_library(
         "//source/extensions/dynamic_modules:abi_context_accessors_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/dynamic_modules:scheduler_lib",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
