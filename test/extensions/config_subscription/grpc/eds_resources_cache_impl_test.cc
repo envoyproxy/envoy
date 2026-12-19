@@ -44,6 +44,24 @@ TEST_F(EdsResourcesCacheImplTest, AddSuccess) {
   EXPECT_EQ(1, resources_cache_.cacheSizeForTest());
 }
 
+// Validates that the version given to setResource() is kept with the resource.
+TEST_F(EdsResourcesCacheImplTest, ResourceVersion) {
+  ClusterLoadAssignment resource;
+  resource.set_cluster_name("foo");
+  EXPECT_EQ("", resources_cache_.resourceVersion("foo_cla"));
+
+  resources_cache_.setResource("foo_cla", resource, "v1");
+  EXPECT_EQ("v1", resources_cache_.resourceVersion("foo_cla"));
+
+  // Setting it without a version clears the old one.
+  resources_cache_.setResource("foo_cla", resource);
+  EXPECT_EQ("", resources_cache_.resourceVersion("foo_cla"));
+
+  resources_cache_.setResource("foo_cla", resource, "v2");
+  resources_cache_.removeResource("foo_cla");
+  EXPECT_EQ("", resources_cache_.resourceVersion("foo_cla"));
+}
+
 // Validates that simple addition and update works.
 TEST_F(EdsResourcesCacheImplTest, AddAndSetSuccess) {
   EXPECT_EQ(0, resources_cache_.cacheSizeForTest());
