@@ -16,6 +16,14 @@ AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
 
 AdminResponse::~AdminResponse() {
   cancel();
+  {
+    absl::MutexLock lock(mutex_);
+    // Hand off the request before termination can complete and destroy the server.
+    // Requests may contain stats, which must be released on the main thread.
+    if (!terminated_ && request_ != nullptr) {
+      server_.dispatcher().post([req = std::move(request_)]() mutable { req.reset(); });
+    }
+  }
   shared_response_set_->detachResponse(this);
 }
 

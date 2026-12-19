@@ -123,6 +123,7 @@ envoy_cc_test(
         "//source/extensions/clusters/dns:dns_cluster_lib",
         "//test/test_common:contention_lib",
         "//test/test_common:environment_lib",
+        "//test/test_common:thread_factory_for_test_lib",
     ],
 )
 

@@ -98,6 +98,21 @@ public:
     ptr_ = nullptr;
   }
 
+  /**
+   * Drops this reference if it is not the last one to the object, leaving this pointer null.
+   * Unlike reset(), this never destroys the object. The object must implement
+   * decRefCountIfNotLast(), as RefcountInterface does.
+   * @return true if the reference was dropped, or false if this may hold the last reference, in
+   *         which case nothing changes.
+   */
+  bool resetIfNotLast() {
+    if (ptr_ != nullptr && ptr_->decRefCountIfNotLast()) {
+      ptr_ = nullptr;
+      return true;
+    }
+    return false;
+  }
+
 private:
   // Like reset() but does not bother to clear ptr_, as it is about to be
   // overwritten or destroyed.
@@ -141,6 +156,14 @@ public:
    * @return true if the reference count has gone to zero, so the object should be freed.
    */
   virtual bool decRefCount() PURE;
+
+  /**
+   * Decrements the reference count unless this may be the last reference, so it never frees the
+   * object. Implementations can make this lock-free with tryDecRefCountFastPath(). The default
+   * never decrements, which is always correct but leaves every release to decRefCount().
+   * @return true if the reference count was decremented, or false if it was left unchanged.
+   */
+  virtual bool decRefCountIfNotLast() { return false; }
 
   /**
    * @return the number of references to the object.

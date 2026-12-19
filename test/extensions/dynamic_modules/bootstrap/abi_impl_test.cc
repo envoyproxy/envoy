@@ -1045,6 +1045,50 @@ TEST_F(BootstrapAbiImplTest, IterateGauges) {
   EXPECT_EQ(data.count, 2);
 }
 
+// A module may iterate on any thread. Off the main thread, each snapshot reference that is not the
+// last one to its stat is dropped right away; only the last references, to stats whose scopes were
+// removed during the iteration, are released on the main thread. The store holds these stats, so
+// nothing is posted to the main thread, however many iterations run.
+TEST_F(BootstrapAbiImplTest, IterateOffMainThreadDropsSnapshotReferences) {
+  Stats::Counter& counter = context_.store_.counterFromString("counter.one");
+  Stats::Gauge& gauge =
+      context_.store_.gaugeFromString("gauge.one", Stats::Gauge::ImportMode::Accumulate);
+
+  auto dynamic_module =
+      Extensions::DynamicModules::newDynamicModule(testDataDir() + "/libbootstrap_no_op.so", false);
+  ASSERT_OK(dynamic_module);
+  auto config = newDynamicModuleBootstrapExtensionConfig("test", "config", DefaultMetricsNamespace,
+                                                         std::move(dynamic_module.value()),
+                                                         dispatcher_, context_, context_.store_);
+  ASSERT_OK(config);
+  auto extension = std::make_unique<DynamicModuleBootstrapExtension>(config.value());
+  extension->initializeInModuleExtension();
+
+  const uint32_t counter_refs = counter.use_count();
+  const uint32_t gauge_refs = gauge.use_count();
+  EXPECT_CALL(dispatcher_, post(_)).Times(0);
+  auto count = [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+                  void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    ++*static_cast<int*>(user_data);
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  int counters_seen = 0;
+  int gauges_seen = 0;
+  std::thread thread([&]() {
+    for (int i = 0; i < 2; ++i) {
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+          static_cast<void*>(extension.get()), count, &counters_seen);
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+          static_cast<void*>(extension.get()), count, &gauges_seen);
+    }
+  });
+  thread.join();
+  EXPECT_EQ(2, counters_seen);
+  EXPECT_EQ(2, gauges_seen);
+  EXPECT_EQ(counter_refs, counter.use_count());
+  EXPECT_EQ(gauge_refs, gauge.use_count());
+}
+
 // iterate_counters honors a Stop return by ending iteration immediately.
 TEST_F(BootstrapAbiImplTest, IterateCountersHonorsStop) {
   context_.store_.counterFromString("counter.one").add(1);
