@@ -219,6 +219,16 @@ RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_no_recreate_stream);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_require_route_match);
 RUNTIME_GUARD(envoy_reloadable_features_orca_accept_unpadded_base64);
 RUNTIME_GUARD(envoy_reloadable_features_orca_weight_manager_use_named_metrics_first);
+// When enabled, outlier detection counts the streams that one upstream connection close resets with
+// ConnectionTermination as one locally originated failure instead of one per stream. Disabled by
+// default because success rate and failure percentage detection then lose the failures of the
+// other streams, which count only as connect successes in split mode, and in split mode the connect
+// success of any later stream to the host resets the consecutive count.
+// TODO(#50203): replace the skipped reports with one that each detector counts in its own way,
+// so that success rate and failure percentage detection count every stream a lost connection
+// resets and in split mode a host whose every connection closes while carrying streams still
+// reaches a consecutive local origin failure threshold above 1, then flip to true.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_outlier_detection_count_connection_termination_once);
 RUNTIME_GUARD(envoy_reloadable_features_p384_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_pqc_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_preserve_downstream_keepalive);

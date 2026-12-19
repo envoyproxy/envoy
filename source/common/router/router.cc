@@ -69,6 +69,44 @@ bool schemeIsHttp(const Http::RequestHeaderMap& downstream_headers,
 
 constexpr uint64_t TimeoutPrecisionFactor = 100;
 
+// Internal to the router. Marks an upstream connection whose termination outlier detection has
+// already counted.
+constexpr absl::string_view ConnectionTerminationCountedFilterStateName =
+    "envoy.router.outlier_detection_connection_termination_counted";
+
+class ConnectionTerminationCounted : public StreamInfo::FilterState::Object {};
+
+// Returns true if outlier detection has already counted the termination of the upstream connection
+// the request ran on, and marks that connection as counted otherwise. Every in-tree upstream that
+// raises ConnectionTermination hands onPoolReady the stream info of its upstream connection, so
+// every stream on that connection shares its filter state, and of the streams that one close resets
+// only the first counts. This relies on ConnectionTermination being raised only when the connection
+// closes, since a marked connection counts no later termination, so an upstream filter that resets
+// one stream of an open connection with ConnectionTermination leaves that connection's later close
+// uncounted. No in-tree upstream filter resets with that reason. On HTTP/3 the per-stream mapping
+// of QUIC_STREAM_CONNECTION_ERROR keeps to that, since quiche decodes no IETF RESET_STREAM or
+// STOP_SENDING code to it and Envoy does not negotiate RESET_STREAM_AT.
+bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request) {
+  const StreamInfo::FilterStateSharedPtr& filter_state =
+      upstream_request.streamInfo().upstreamInfo()->upstreamFilterState();
+  // Defensive. Every in-tree upstream raises ConnectionTermination after onPoolReady, which sets
+  // the upstream filter state. Only an upstream filter that resets its stream with
+  // ConnectionTermination before then finds a null one, which counts as before.
+  if (filter_state == nullptr) {
+    return false;
+  }
+  if (filter_state->getDataReadOnly<ConnectionTerminationCounted>(
+          ConnectionTerminationCountedFilterStateName) != nullptr) {
+    return true;
+  }
+  // This replaces an object of another type under this name, which only config or a loaded
+  // extension can set.
+  filter_state->setData(ConnectionTerminationCountedFilterStateName,
+                        std::make_shared<ConnectionTerminationCounted>(),
+                        StreamInfo::FilterState::LifeSpan::Connection);
+  return false;
+}
+
 } // namespace
 
 absl::StatusOr<std::unique_ptr<FilterConfig>>
@@ -1811,13 +1849,25 @@ void Filter::onUpstreamReset(Http::StreamResetReason reset_reason,
 
   const bool dropped = reset_reason == Http::StreamResetReason::Overflow;
 
+  // A closing upstream connection resets every stream it carries, so count the lost connection
+  // once rather than once per stream.
+  const bool connection_termination_counted =
+      reset_reason == Http::StreamResetReason::ConnectionTermination &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.outlier_detection_count_connection_termination_once") &&
+      checkAndMarkConnectionTerminationCounted(upstream_request);
+  if (connection_termination_counted) {
+    ENVOY_STREAM_LOG(debug, "upstream connection termination already counted for outlier detection",
+                     *callbacks_);
+  }
+
   // Ignore upstream reset caused by a resource overflow.
   // Currently, circuit breakers can only produce this reset reason.
   // It means that this reason is cluster-wise, not upstream-related.
   // Therefore removing an upstream in the case of an overloaded cluster
   // would make the situation even worse.
   // https://github.com/envoyproxy/envoy/issues/25487
-  if (!dropped) {
+  if (!dropped && !connection_termination_counted) {
     // TODO: The reset may also come from upstream over the wire. In this case it should be
     // treated as external origin error and distinguished from local origin error.
     // This matters only when running OutlierDetection with split_external_local_origin_errors
