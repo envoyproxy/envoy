@@ -1309,7 +1309,7 @@ TEST(MemoryStatsReporter, ReportsWhileHoldersReleaseOnOtherThreads) {
   testing::NiceMock<Event::MockDispatcher> dispatcher;
   auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
   MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
-  // The module reports 5 refusals from its load.
+  setMemoryUsage(*modules[0], true, 1234, 5);
   timer->invokeCallback();
   EXPECT_EQ(1234U, memoryReservedBytes(scope, "concurrent_module"));
   EXPECT_EQ(5U, memoryRefusedAllocations(scope, "concurrent_module"));
@@ -1325,7 +1325,7 @@ TEST(MemoryStatsReporter, ReportsWhileHoldersReleaseOnOtherThreads) {
   for (int report = 0; report < 100; ++report) {
     timer->invokeCallback();
     // The holders add their refusals before they release the module, so a report reads the loaded
-    // object or nothing.
+    // object or nothing. A report that calls into an unloaded object crashes the test.
     EXPECT_LE(memoryRefusedAllocations(scope, "concurrent_module"),
               5 + holders * refusals_per_holder);
   }

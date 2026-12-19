@@ -619,8 +619,9 @@ static REPORTED_SOURCE: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new
 /// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` event hook for every
 /// module, and it returns false until the module calls this, so Envoy reports nothing for a module
 /// that does not. Only the first source takes effect, and a later call returns whether it passes
-/// that source, so a module calls this from its program init function, which can run again for a
-/// static module. See [`MemoryUsageSource`] for when and how Envoy reads the source.
+/// a source at the same address, so a module calls this from its program init function, which can
+/// run again for a static module. See [`MemoryUsageSource`] for when and how Envoy reads the
+/// source.
 pub fn report_memory_usage(source: &'static dyn MemoryUsageSource) -> bool {
   std::ptr::addr_eq(*REPORTED_SOURCE.get_or_init(|| source), source)
 }

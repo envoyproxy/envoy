@@ -260,9 +260,9 @@ that keeps the module loaded throughout keeps the earlier tag. A remote module w
 a tag whose loaded modules all stop reporting go back to 0. When stats eviction is on, through
 :ref:`stats_eviction_interval
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_eviction_interval>` or its runtime
-counterpart, Envoy removes them, as it removes any unused gauge at 0. A loaded module's gauge at 0
-can then also leave between two polls, such as when admin requests flush stats more often than Envoy
-polls, and the next poll sets it again. A module built
+counterpart, Envoy removes them, as eviction removes every unused gauge at 0 in the scopes it
+covers. A loaded module's gauge at 0 can then also leave between two polls, such as when admin
+requests flush stats more often than Envoy polls, and the next poll sets it again. A module built
 with the Rust SDK reports these statistics once it passes a ``MemoryUsageSource``, such as its
 ``TrackingAllocator``, to ``memory::report_memory_usage``. A ``TrackingAllocator`` reports after
 its first allocation.
@@ -272,7 +272,7 @@ its first allocation.
   :widths: 1, 1, 2
 
   reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. This includes the memory that its allocator holds in reserve, such as the idle credit of the Rust SDK's ``TrackingAllocator``, up to two batches of 64 KiB in each of its 256 thread slots without a limit, which a slot keeps after its thread exits. It returns to 0 when none of the loaded objects of the module reports its memory, such as when no loaded object holds the module, even if the module stays resident."
-  refused_allocations, Gauge, "Allocations that the module refused under its memory limit since it was loaded. A module that stays resident keeps its count when no loaded object holds it, and reports it again when a later load holds it. It returns to 0 as ``reserved_bytes`` does."
+  refused_allocations, Gauge, "Allocations that the module refused under its memory limit since it was loaded. A module that stays resident keeps its count when no loaded object holds it, and reports it again when a later load holds it. It returns to 0 as ``reserved_bytes`` does, so it is not a counter, and a rate over it is wrong across an unload."
 
 Logging
 ---------------------------
