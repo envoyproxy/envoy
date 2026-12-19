@@ -1,5 +1,6 @@
 #include "envoy/config/core/v3/grpc_service.pb.h"
 
+#include "source/common/common/base64.h"
 #include "source/common/grpc/async_client_impl.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/socket_impl.h"
@@ -307,8 +308,12 @@ TEST_F(EnvoyAsyncClientImplTest, HostIsOverrideByConfig) {
   EXPECT_EQ(grpc_stream, nullptr);
 }
 
-// Validates that "*-bin" client init metadata are based64 encoded.
+// Validates that "*-bin" client init metadata are base64 encoded when the legacy behavior is
+// enabled via runtime guard.
 TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64Escaped) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "false"}});
   envoy::config::core::v3::GrpcService config;
   config.mutable_envoy_grpc()->set_cluster_name("test_cluster");
   config.mutable_envoy_grpc()->set_authority("demo.com");
@@ -365,6 +370,54 @@ TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64Es
   auto grpc_stream =
       grpc_client_->start(*method_descriptor_, grpc_callbacks, Http::AsyncClient::StreamOptions());
   EXPECT_EQ(grpc_stream, nullptr);
+}
+
+// Validates https://github.com/envoyproxy/envoy/issues/49627: a tracer injecting an
+// already-Base64-encoded grpc-trace-bin header is not double-Base64-encoded by EnvoyGrpc.
+TEST_F(EnvoyAsyncClientImplTest, TracerInjectedGrpcTraceBinNotDoubleEncoded) {
+  const std::string raw_trace_bin("\0foo", 4);
+  const std::string single_encoded = Base64::encode(raw_trace_bin.data(), raw_trace_bin.size());
+
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  Http::AsyncClient::StreamCallbacks* http_callbacks = nullptr;
+  StreamInfo::StreamInfoImpl stream_info{context_.time_system_, nullptr,
+                                         StreamInfo::FilterState::LifeSpan::FilterChain};
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  ON_CALL(Const(http_stream), streamInfo()).WillByDefault(ReturnRef(stream_info));
+  EXPECT_CALL(http_client_, start(_, _))
+      .WillOnce([&http_callbacks, &http_stream](Http::AsyncClient::StreamCallbacks& callbacks,
+                                                const Http::AsyncClient::StreamOptions&) {
+        http_callbacks = &callbacks;
+        return &http_stream;
+      });
+
+  Tracing::MockSpan parent_span;
+  auto* child_span = new Tracing::MockSpan(); // `spawnChild_()` takes ownership.
+  EXPECT_CALL(parent_span, spawnChild_(_, _, _)).WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*child_span, setSampled(_));
+  EXPECT_CALL(*child_span, injectContext(_, _))
+      .WillOnce(
+          [&single_encoded](Tracing::TraceContext& trace_context, const Tracing::UpstreamContext&) {
+            trace_context.set("grpc-trace-bin", single_encoded);
+          });
+  EXPECT_CALL(*child_span, finishSpan());
+
+  std::string sent_trace_bin;
+  EXPECT_CALL(http_stream, sendHeaders(_, _))
+      .WillOnce([&http_callbacks, &sent_trace_bin](Http::RequestHeaderMap& headers, bool) {
+        auto result = headers.get(Http::LowerCaseString("grpc-trace-bin"));
+        ASSERT_FALSE(result.empty());
+        sent_trace_bin = std::string(result[0]->value().getStringView());
+        http_callbacks->onReset();
+      });
+
+  auto stream_options = Http::AsyncClient::StreamOptions().setParentSpan(parent_span);
+  auto grpc_stream = grpc_client_->start(*method_descriptor_, grpc_callbacks, stream_options);
+  EXPECT_EQ(grpc_stream, nullptr);
+
+  EXPECT_EQ(sent_trace_bin, single_encoded);
+  EXPECT_EQ(Base64::decodeWithoutPadding(sent_trace_bin), raw_trace_bin);
 }
 
 // Validates that "*-bin" server init metadata are NOT based64 decoded.

@@ -115,8 +115,9 @@ GoogleAsyncClientFactoryImpl::GoogleAsyncClientFactoryImpl(
       return;
     }
 
-    // Validate value
-    // Binary base64 encoded - handled by the GRPC library
+    // Validate value.
+    // Binary metadata ("-bin") values are Base64-encoded (or legacy raw UTF-8 when
+    // envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map is disabled).
     if (!::absl::EndsWith(header.key(), "-bin") &&
         !validateGrpcCompatibleAsciiHeaderValue(header.value())) {
       creation_status = absl::InvalidArgumentError(fmt::format(
