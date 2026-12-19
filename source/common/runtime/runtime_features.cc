@@ -200,6 +200,9 @@ RUNTIME_GUARD(envoy_reloadable_features_match_headers_individually);
 RUNTIME_GUARD(envoy_reloadable_features_metadata_formatter_only_truncate_string);
 RUNTIME_GUARD(envoy_reloadable_features_mobile_use_network_observer_registry);
 RUNTIME_GUARD(envoy_reloadable_features_network_ext_proc_enforce_processing_mode);
+// When enabled, the RBAC network filter evaluates QUIC connections at handshake completion and
+// before the first early-data request stream.
+RUNTIME_GUARD(envoy_reloadable_features_network_rbac_enforce_on_quic);
 // When enabled, a non-graceful admin drain (/drain_listeners without `graceful`) also starts a
 // drain sequence and notifies the connections of the covered listeners that a drain has begun,
 // instead of only stopping the listeners, and accepts `skip_exit` to drain without stopping them.
@@ -232,6 +235,9 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_quic_enable_reset_ssl_after_handsh
 RUNTIME_GUARD(envoy_reloadable_features_quic_hot_restart_time_wait_before_forward);
 RUNTIME_GUARD(envoy_reloadable_features_quic_mtls_resumption_disabled_by_default);
 RUNTIME_GUARD(envoy_reloadable_features_quic_mtls_server_enabled);
+// When enabled, QUIC server connections raise ConnectedZeroRtt before the first early-data request
+// stream, and a close requested from a Connected callback runs later in the same loop iteration.
+RUNTIME_GUARD(envoy_reloadable_features_quic_network_filter_handshake_events);
 RUNTIME_GUARD(envoy_reloadable_features_quic_report_zero_stream_limit_before_handshake);
 // Ignore the automated "remove this flag" issue: we should keep this for 1 year. Confirm with
 // @danzh2010 or @RyanTheOptimist before removing.
