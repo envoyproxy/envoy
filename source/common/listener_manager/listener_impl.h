@@ -397,6 +397,10 @@ public:
   // parent's initManager, which happens either during construction or in
   // ListenerManagerImpl::addOrUpdateListenerInternal.
   void registerInitTargetIfWorkersNotStarted();
+  bool udpHasStatefulPacketRouting() const {
+    return udp_listener_config_ != nullptr &&
+           udp_listener_config_->listener_factory_->hasStatefulPacketRouting();
+  }
 
   // Network::ListenerConfig
   Network::FilterChainManager& filterChainManager() override { return *filter_chain_manager_; }

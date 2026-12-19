@@ -1,5 +1,7 @@
 #ifdef WIN32
 #include <fcntl.h> // Needed for `O_CREAT` and `O_RDWR` on Win32.
+#else
+#include <sys/file.h>
 
 #endif
 
@@ -67,6 +69,28 @@ TEST(OsSyscallsTest, OpenPwritePreadFstatCloseStatUnlink) {
   EXPECT_EQ(unlink_result.errno_, 0);
   TestEnvironment::removePath(path);
 }
+
+#ifndef WIN32
+TEST(OsSyscallsTest, Flock) {
+  auto& os_syscalls = Api::OsSysCallsSingleton::get();
+  const std::string path{TestEnvironment::temporaryPath("envoy_flock_test")};
+  TestEnvironment::createPath(path);
+  const Api::SysCallIntResult first = os_syscalls.open(path.c_str(), O_RDONLY);
+  const Api::SysCallIntResult second = os_syscalls.open(path.c_str(), O_RDONLY);
+  ASSERT_NE(first.return_value_, -1);
+  ASSERT_NE(second.return_value_, -1);
+
+  EXPECT_EQ(os_syscalls.flock(first.return_value_, LOCK_EX).return_value_, 0);
+  const Api::SysCallIntResult contended =
+      os_syscalls.flock(second.return_value_, LOCK_EX | LOCK_NB);
+  EXPECT_EQ(contended.return_value_, -1);
+  EXPECT_EQ(contended.errno_, EWOULDBLOCK);
+
+  os_syscalls.close(first.return_value_);
+  os_syscalls.close(second.return_value_);
+  TestEnvironment::removePath(path);
+}
+#endif
 
 TEST(OsSyscallsTest, SupportsIpTransparent) {
   // Some environments support this and some don't; just call the function to make sure nothing

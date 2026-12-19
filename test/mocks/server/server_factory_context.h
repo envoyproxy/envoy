@@ -86,6 +86,7 @@ public:
   MOCK_METHOD(ProcessContextOptRef, processContext, ());
   envoy::config::bootstrap::v3::Bootstrap& bootstrap() override { return bootstrap_; }
   MOCK_METHOD(Server::DrainManager&, drainManager, ());
+  MOCK_METHOD(Server::HotRestart&, hotRestart, ());
   MOCK_METHOD(Init::Manager&, initManager, ());
   MOCK_METHOD(ServerLifecycleNotifier&, lifecycleNotifier, ());
   Regex::Engine& regexEngine() override { return regex_engine_; }
@@ -104,6 +105,7 @@ public:
   testing::NiceMock<Upstream::MockClusterManager> cluster_manager_;
   testing::NiceMock<Event::MockDispatcher> dispatcher_;
   testing::NiceMock<MockDrainManager> drain_manager_;
+  testing::NiceMock<MockHotRestart> hot_restart_;
   testing::NiceMock<LocalInfo::MockLocalInfo> local_info_;
   testing::NiceMock<Envoy::Runtime::MockLoader> runtime_loader_;
   testing::NiceMock<Stats::MockIsolatedStatsStore> store_;
@@ -187,6 +189,7 @@ public:
   MOCK_METHOD(ProcessContextOptRef, processContext, ());
   MOCK_METHOD(envoy::config::bootstrap::v3::Bootstrap&, bootstrap, ());
   MOCK_METHOD(Server::DrainManager&, drainManager, ());
+  MOCK_METHOD(Server::HotRestart&, hotRestart, ());
   MOCK_METHOD(Init::Manager&, initManager, ());
   MOCK_METHOD(ServerLifecycleNotifier&, lifecycleNotifier, ());
   MOCK_METHOD(Regex::Engine&, regexEngine, ());
