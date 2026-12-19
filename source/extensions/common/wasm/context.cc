@@ -53,6 +53,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include "include/proxy-wasm/exports.h"
 #include "include/proxy-wasm/pairs_util.h"
 #include "openssl/bytestring.h"
 #include "openssl/hmac.h"
@@ -881,6 +882,21 @@ void Context::onUpstreamConnectionClose(CloseType close_type) {
   }
 }
 
+Tracing::Span* Context::parentSpanForAsyncCall() {
+  if (!plugin()->wasmConfig().config().emit_async_call_spans()) {
+    return nullptr;
+  }
+  // The proxy-wasm host dispatches the HTTP and gRPC calls on the root context, so the stream that
+  // made the call is the one currently executing in the VM (or its effective context).
+  auto* stream_context = static_cast<Context*>(proxy_wasm::contextOrEffectiveContext());
+  // Only HTTP stream contexts have a span. Both the decoder and encoder callbacks are always set
+  // for them, so the decoder callbacks are used for requests made on either direction.
+  if (stream_context == nullptr || stream_context->decoder_callbacks_ == nullptr) {
+    return nullptr;
+  }
+  return &stream_context->decoder_callbacks_->activeSpan();
+}
+
 // Async call via HTTP
 WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_headers,
                              std::string_view request_body, const Pairs& request_trailers,
@@ -929,6 +945,9 @@ WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_head
   hash_policy.Add()->mutable_header()->set_header_name(Http::Headers::get().Host.get());
   options.setHashPolicy(hash_policy);
   options.setSendXff(false);
+  if (auto* parent_span = parentSpanForAsyncCall(); parent_span != nullptr) {
+    options.setParentSpan(*parent_span).setSampled(std::nullopt);
+  }
   auto http_request =
       thread_local_cluster->httpAsyncClient().send(std::move(message), handler, options);
   if (!http_request) {
@@ -976,10 +995,14 @@ WasmResult Context::grpcCall(std::string_view grpc_service, std::string_view ser
   options.setHashPolicy(hash_policy);
   options.setSendXff(false);
 
-  auto grpc_request =
-      grpc_client->sendRaw(toAbslStringView(service_name), toAbslStringView(method_name),
-                           std::make_unique<::Envoy::Buffer::OwnedImpl>(toAbslStringView(request)),
-                           handler, Tracing::NullSpan::instance(), options);
+  // The gRPC async client spawns the child span from the span passed to sendRaw(), so the parent
+  // span must not also be set in the options, otherwise two spans would be created.
+  auto* parent_span = parentSpanForAsyncCall();
+  grpc_initial_metadata_traced_ = parent_span != nullptr;
+  auto grpc_request = grpc_client->sendRaw(
+      toAbslStringView(service_name), toAbslStringView(method_name),
+      std::make_unique<::Envoy::Buffer::OwnedImpl>(toAbslStringView(request)), handler,
+      parent_span != nullptr ? *parent_span : Tracing::NullSpan::instance(), options);
   if (!grpc_request) {
     grpc_call_request_.erase(token);
     return WasmResult::InternalFailure;
@@ -1023,6 +1046,12 @@ WasmResult Context::grpcStream(std::string_view grpc_service, std::string_view s
   hash_policy.Add()->mutable_header()->set_header_name(Http::Headers::get().Host.get());
   options.setHashPolicy(hash_policy);
   options.setSendXff(false);
+  if (auto* parent_span = parentSpanForAsyncCall(); parent_span != nullptr) {
+    options.setParentSpan(*parent_span).setSampled(std::nullopt);
+    grpc_initial_metadata_traced_ = true;
+  } else {
+    grpc_initial_metadata_traced_ = false;
+  }
 
   auto grpc_stream = grpc_client->startRaw(toAbslStringView(service_name),
                                            toAbslStringView(method_name), handler, options);
@@ -1041,9 +1070,23 @@ WasmResult Context::grpcStream(std::string_view grpc_service, std::string_view s
 void Context::onGrpcCreateInitialMetadata(uint32_t /* token */,
                                           Http::RequestHeaderMap& initial_metadata) {
   if (grpc_initial_metadata_) {
+    if (grpc_initial_metadata_traced_) {
+      // The gRPC client has already injected the trace context of the call span. Headers set by
+      // Envoy take precedence over the ones supplied by the plugin, so that forwarding e.g.
+      // ``traceparent`` does not result in duplicated propagation headers.
+      std::vector<Http::LowerCaseString> existing_keys;
+      initial_metadata.iterate([&existing_keys](const Http::HeaderEntry& header) {
+        existing_keys.emplace_back(std::string(header.key().getStringView()));
+        return Http::HeaderMap::Iterate::Continue;
+      });
+      for (const auto& key : existing_keys) {
+        grpc_initial_metadata_->remove(key);
+      }
+    }
     Http::HeaderMapImpl::copyFrom(initial_metadata, *grpc_initial_metadata_);
     grpc_initial_metadata_.reset();
   }
+  grpc_initial_metadata_traced_ = false;
 }
 
 // StreamInfo

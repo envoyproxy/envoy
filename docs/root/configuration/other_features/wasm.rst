@@ -48,3 +48,17 @@ adds up the instances of all workers, each sampled the last time the plugin was 
 instances, so each of them reports the full size of the shared instances, and the sum over plugins
 can exceed ``wasm.<runtime>.memory_size``. ``wasm.<runtime>.memory_size`` counts every instance
 once, including the ones that serve no requests, and is the total memory used by the runtime.
+
+Tracing of HTTP and gRPC calls
+------------------------------
+
+When tracing is enabled for a request and
+:ref:`emit_async_call_spans <envoy_v3_api_field_extensions.wasm.v3.PluginConfig.emit_async_call_spans>`
+is set, the HTTP and gRPC calls that an HTTP Wasm filter makes while processing it (``proxy_http_call``, ``proxy_grpc_call`` and ``proxy_grpc_stream``) are traced. Each call
+creates an egress span, named ``async <cluster> egress`` for HTTP calls and
+``async <service>.<method> egress`` for gRPC calls, as a child of the active span of the request. The trace
+context is also injected in the headers of the call, so that the upstream can continue the trace. Calls made
+outside of a request, for example from the root context, are not traced. For traced gRPC calls and
+streams, the initial metadata supplied by the plugin does not override the headers set by Envoy,
+including the trace context.
+This is disabled by default.

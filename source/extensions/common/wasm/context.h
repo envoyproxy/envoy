@@ -296,6 +296,12 @@ protected:
   void addAfterVmCallAction(std::function<void()> f);
   void onCloseTCP();
 
+  // Returns the active tracing span of the stream that is making an HTTP or gRPC call, to be used
+  // as the parent of the span created for it. The calls are dispatched on the root context, so the
+  // stream is looked up from the context executing in the VM. Returns nullptr if the caller has no
+  // HTTP stream (e.g. root and network contexts).
+  Tracing::Span* parentSpanForAsyncCall();
+
   struct AsyncClientHandler : public Http::AsyncClient::Callbacks {
     // Http::AsyncClient::Callbacks
     void onSuccess(const Http::AsyncClient::Request&,
@@ -431,6 +437,9 @@ protected:
 
   // Only available (non-nullptr) during grpcCall and grpcStream.
   Http::RequestHeaderMapPtr grpc_initial_metadata_;
+  // True if the pending gRPC call or stream creates a span, in which case the gRPC client injects
+  // the trace context in the initial metadata before it is merged with ``grpc_initial_metadata_``.
+  bool grpc_initial_metadata_traced_{false};
 
   // Access log state.
   bool access_log_phase_ = false;
