@@ -283,7 +283,7 @@ TEST_F(A2aFilterTest, ParsingAlreadyComplete) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
-  // Use a method with scalar params to ensure early stop works reliably
+  // A complete request: parsing finishes when the root object closes.
   const std::string json =
       R"({ "jsonrpc": "2.0", "method": "tasks/pushNotificationConfig/delete", "id": "1", "params": {"id": "t1", "pushNotificationConfigId": "c1"} })";
   Buffer::OwnedImpl buffer(json);
@@ -357,6 +357,83 @@ TEST_F(A2aFilterTest, DecodeDataSetsDynamicMetadata) {
   EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _));
 
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+}
+
+// A "method" key repeated after every field the filter extracts for the first method must still be
+// parsed: a last-key-wins upstream acts on the later value, so the metadata has to reflect it.
+TEST_F(A2aFilterTest, RepeatedMethodAfterAllFieldsIsParsed) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(
+      R"({"jsonrpc":"2.0","id":4,"method":"tasks/get",)"
+      R"("params":{"id":"task-1","historyLength":1,"metadata":{}},"x":1,"method":"tasks/cancel"})");
+
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+  EXPECT_EQ("tasks/cancel", captured.fields().at("method").string_value());
+}
+
+// The same request split so the repeated "method" arrives in a later data chunk. The filter must
+// not finish after the first chunk, or the later key would never be parsed.
+TEST_F(A2aFilterTest, RepeatedMethodInLaterChunkIsParsed) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl first(R"({"jsonrpc":"2.0","id":4,"method":"tasks/get",)"
+                          R"("params":{"id":"task-1","historyLength":1,"metadata":{}},"x":1)");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(first, false));
+
+  Buffer::OwnedImpl second(
+      R"(,"method":"tasks/pushNotificationConfig/set","params":{"taskId":)"
+      R"("task-1","pushNotificationConfig":{"url":"https://example.com/hook"}}})");
+
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(second, true));
+  ASSERT_EQ("tasks/pushNotificationConfig/set", captured.fields().at("method").string_value());
+  EXPECT_EQ("https://example.com/hook", captured.fields()
+                                            .at("params")
+                                            .struct_value()
+                                            .fields()
+                                            .at("pushNotificationConfig")
+                                            .struct_value()
+                                            .fields()
+                                            .at("url")
+                                            .string_value());
+}
+
+// A body larger than max_request_body_size is rejected even when every extracted field comes before
+// the limit, since the rest of the body, which may repeat a key, cannot be parsed.
+TEST_F(A2aFilterTest, BodyOverLimitAfterAllFieldsIsRejected) {
+  envoy::extensions::filters::http::a2a::v3::A2a proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::a2a::v3::A2a::PASS_THROUGH);
+  proto_config.mutable_max_request_body_size()->set_value(120);
+  config_ = std::make_shared<A2aFilterConfig>(proto_config, "test_prefix", *scope_.rootScope());
+  filter_ = std::make_unique<A2aFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  // The fields for tasks/get end at byte 101, inside the 120 byte limit.
+  std::string json = R"({"jsonrpc":"2.0","id":4,"method":"tasks/get",)"
+                     R"("params":{"id":"task-1","historyLength":1,"metadata":{}},"x":1,"pad":")";
+  json.append(200, 'a');
+  json.append(R"(","method":"tasks/cancel"})");
+  Buffer::OwnedImpl buffer(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::PayloadTooLarge, "request body is too large.", _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+  EXPECT_EQ(1, config_->stats().body_too_large_.value());
 }
 
 } // namespace

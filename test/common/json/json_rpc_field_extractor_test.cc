@@ -17,6 +17,7 @@ namespace {
 class ExtractorTestJsonRpcParserConfig : public JsonRpcParserConfig {
 public:
   ExtractorTestJsonRpcParserConfig() { initializeDefaultsImpl(); }
+  void disableEarlyStop() { early_stop_enabled_ = false; }
 
 protected:
   void initializeDefaults() override { initializeDefaultsImpl(); }
@@ -288,6 +289,40 @@ TEST_F(JsonRpcFieldExtractorTest, EarlyStop) {
                   IsStructString("jsonrpc", "2.0"), IsStructString("method", "early_stop_method"),
                   IsStructNumber("id", 6),
                   IsStructStruct("params", UnorderedElementsAre(IsStructString("foo", "bar")))));
+}
+
+TEST_F(JsonRpcFieldExtractorTest, EarlyStopDisabledParsesWholeObject) {
+  ExtractorTestJsonRpcParserConfig config;
+  config.addMethodConfig("early_stop_method", {AttributeExtractionRule("params.foo")});
+  config.disableEarlyStop();
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.RenderString("method", "early_stop_method");
+  extractor.StartObject("params");
+  extractor.RenderString("foo", "bar");
+  extractor.EndObject();
+  extractor.RenderInt32("id", 6);
+  // Every field for the method is collected, but parsing continues.
+  EXPECT_FALSE(extractor.shouldStopParsing());
+  // A repeated key later in the object is still seen.
+  extractor.RenderString("method", "method1");
+  extractor.StartObject("params");
+  extractor.RenderString("param1", "value1");
+  extractor.EndObject();
+  extractor.EndObject();
+  // The root object is complete.
+  EXPECT_TRUE(extractor.shouldStopParsing());
+
+  EXPECT_TRUE(extractor.isValidJsonRpc());
+  EXPECT_EQ("method1", extractor.getMethod());
+  EXPECT_THAT(metadata.fields(),
+              UnorderedElementsAre(IsStructString("jsonrpc", "2.0"),
+                                   IsStructString("method", "method1"), IsStructNumber("id", 6),
+                                   IsStructStruct("params", UnorderedElementsAre(IsStructString(
+                                                                "param1", "value1")))));
 }
 
 TEST_F(JsonRpcFieldExtractorTest, EarlyStopNotification) {
