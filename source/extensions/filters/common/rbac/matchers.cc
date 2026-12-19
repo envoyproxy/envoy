@@ -144,7 +144,7 @@ AndMatcher::AndMatcher(const envoy::config::rbac::v3::Principal::Set& set,
   }
 }
 
-bool AndMatcher::matches(const Network::Connection& connection,
+bool AndMatcher::matches(OptRef<const Network::Connection> connection,
                          const Envoy::Http::RequestHeaderMap& headers,
                          const StreamInfo::StreamInfo& info) const {
   for (const auto& matcher : matchers_) {
@@ -267,11 +267,11 @@ OrMatcher::OrMatcher(const Protobuf::RepeatedPtrField<envoy::config::rbac::v3::P
   }
 }
 
-bool OrMatcher::matches(const Network::Connection& connection,
+bool OrMatcher::matches(OptRef<const Network::Connection> connection,
                         const Envoy::Http::RequestHeaderMap& headers,
                         const StreamInfo::StreamInfo& info) const {
-  if (authenticated_principal_index_ != nullptr &&
-      authenticated_principal_index_->matches(connection)) {
+  if (authenticated_principal_index_ != nullptr && connection.has_value() &&
+      authenticated_principal_index_->matches(*connection)) {
     return true;
   }
 
@@ -284,7 +284,7 @@ bool OrMatcher::matches(const Network::Connection& connection,
   return false;
 }
 
-bool NotMatcher::matches(const Network::Connection& connection,
+bool NotMatcher::matches(OptRef<const Network::Connection> connection,
                          const Envoy::Http::RequestHeaderMap& headers,
                          const StreamInfo::StreamInfo& info) const {
   return !matcher_->matches(connection, headers, info);
@@ -294,7 +294,7 @@ HeaderMatcher::HeaderMatcher(const envoy::config::route::v3::HeaderMatcher& matc
                              Server::Configuration::CommonFactoryContext& context)
     : header_(Http::HeaderUtility::createHeaderData(matcher, context)) {}
 
-bool HeaderMatcher::matches(const Network::Connection&,
+bool HeaderMatcher::matches(OptRef<const Network::Connection>,
                             const Envoy::Http::RequestHeaderMap& headers,
                             const StreamInfo::StreamInfo&) const {
   return header_->matchesHeadersIndividually(headers);
@@ -355,11 +355,12 @@ IPMatcher::IPMatcher(std::unique_ptr<Network::LcTrie::LcTrie<bool>> trie, Type t
     : trie_(std::move(trie)), type_(type) {}
 
 const Network::Address::InstanceConstSharedPtr&
-IPMatcher::extractIpAddress(const Network::Connection& connection,
+IPMatcher::extractIpAddress(OptRef<const Network::Connection> connection,
                             const StreamInfo::StreamInfo& info) const {
   switch (type_) {
   case ConnectionRemote:
-    return connection.connectionInfoProvider().remoteAddress();
+    ASSERT(connection.has_value());
+    return connection->connectionInfoProvider().remoteAddress();
   case DownstreamLocal:
     return info.downstreamAddressProvider().localAddress();
   case DownstreamDirectRemote:
@@ -370,8 +371,12 @@ IPMatcher::extractIpAddress(const Network::Connection& connection,
   PANIC_DUE_TO_CORRUPT_ENUM;
 }
 
-bool IPMatcher::matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap&,
+bool IPMatcher::matches(OptRef<const Network::Connection> connection,
+                        const Envoy::Http::RequestHeaderMap&,
                         const StreamInfo::StreamInfo& info) const {
+  if (type_ == ConnectionRemote && !connection.has_value()) {
+    return false;
+  }
   // Extract IP address using reference to avoid shared_ptr copies.
   const auto& address = extractIpAddress(connection, info);
   // Guard against non-IP addresses (e.g., pipe) or missing address.
@@ -385,7 +390,7 @@ bool IPMatcher::matches(const Network::Connection& connection, const Envoy::Http
   return trie_->getDataSet(address).has_value();
 }
 
-bool PortMatcher::matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+bool PortMatcher::matches(OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                           const StreamInfo::StreamInfo& info) const {
   const Envoy::Network::Address::Ip* ip =
       info.downstreamAddressProvider().localAddress().get()->ip();
@@ -408,7 +413,8 @@ PortRangeMatcher::PortRangeMatcher(const ::envoy::type::v3::Int32Range& range)
   }
 }
 
-bool PortRangeMatcher::matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+bool PortRangeMatcher::matches(OptRef<const Network::Connection>,
+                               const Envoy::Http::RequestHeaderMap&,
                                const StreamInfo::StreamInfo& info) const {
   const Envoy::Network::Address::Ip* ip =
       info.downstreamAddressProvider().localAddress().get()->ip();
@@ -420,10 +426,13 @@ bool PortRangeMatcher::matches(const Network::Connection&, const Envoy::Http::Re
   }
 }
 
-bool AuthenticatedMatcher::matches(const Network::Connection& connection,
+bool AuthenticatedMatcher::matches(OptRef<const Network::Connection> connection,
                                    const Envoy::Http::RequestHeaderMap&,
                                    const StreamInfo::StreamInfo&) const {
-  const auto& ssl = connection.ssl();
+  if (!connection.has_value()) {
+    return false;
+  }
+  const auto& ssl = connection->ssl();
   if (!ssl) { // connection was not authenticated
     return false;
   } else if (!matcher_.has_value()) { // matcher allows any subject
@@ -448,7 +457,8 @@ bool AuthenticatedMatcher::matches(const Network::Connection& connection,
   return matcher_.value().match(ssl->subjectPeerCertificate());
 }
 
-bool MetadataMatcher::matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+bool MetadataMatcher::matches(OptRef<const Network::Connection>,
+                              const Envoy::Http::RequestHeaderMap&,
                               const StreamInfo::StreamInfo& info) const {
   if (metadata_source_ == envoy::config::rbac::v3::MetadataSource::ROUTE) {
     // Return false if there's no route since we can't match its metadata
@@ -463,12 +473,13 @@ FilterStateMatcher::FilterStateMatcher(const envoy::type::matcher::v3::FilterSta
     : matcher_(THROW_OR_RETURN_VALUE(Envoy::Matchers::FilterStateMatcher::create(matcher, context),
                                      Envoy::Matchers::FilterStateMatcherPtr)) {}
 
-bool FilterStateMatcher::matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+bool FilterStateMatcher::matches(OptRef<const Network::Connection>,
+                                 const Envoy::Http::RequestHeaderMap&,
                                  const StreamInfo::StreamInfo& info) const {
   return matcher_->match(info.filterState());
 }
 
-bool PolicyMatcher::matches(const Network::Connection& connection,
+bool PolicyMatcher::matches(OptRef<const Network::Connection> connection,
                             const Envoy::Http::RequestHeaderMap& headers,
                             const StreamInfo::StreamInfo& info) const {
   return permissions_.matches(connection, headers, info) &&
@@ -476,13 +487,17 @@ bool PolicyMatcher::matches(const Network::Connection& connection,
          (expr_ ? expr_->matches(info, headers) : true);
 }
 
-bool RequestedServerNameMatcher::matches(const Network::Connection& connection,
+bool RequestedServerNameMatcher::matches(OptRef<const Network::Connection> connection,
                                          const Envoy::Http::RequestHeaderMap&,
                                          const StreamInfo::StreamInfo&) const {
-  return match(connection.requestedServerName());
+  if (!connection.has_value()) {
+    return false;
+  }
+  return match(connection->requestedServerName());
 }
 
-bool PathMatcher::matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap& headers,
+bool PathMatcher::matches(OptRef<const Network::Connection>,
+                          const Envoy::Http::RequestHeaderMap& headers,
                           const StreamInfo::StreamInfo& info) const {
   if (headers.Path() == nullptr) {
     return false;
@@ -502,7 +517,7 @@ bool PathMatcher::matches(const Network::Connection&, const Envoy::Http::Request
   return path_matcher_.match(path);
 }
 
-bool UriTemplateMatcher::matches(const Network::Connection&,
+bool UriTemplateMatcher::matches(OptRef<const Network::Connection>,
                                  const Envoy::Http::RequestHeaderMap& headers,
                                  const StreamInfo::StreamInfo& info) const {
   std::string path_without_parameters;
