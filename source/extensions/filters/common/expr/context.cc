@@ -1,10 +1,17 @@
 #include "source/extensions/filters/common/expr/context.h"
 
+#include <cstddef>
+#include <utility>
+#include <vector>
+
+#include "envoy/http/header_map.h"
 #include "envoy/upstream/host_description.h"
 
 #include "source/common/grpc/common.h"
 #include "source/common/http/header_map_impl.h"
+#include "source/common/http/header_utility.h"
 #include "source/common/http/utility.h"
+#include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/common/expr/cel_state.h"
 
 #include "absl/strings/numbers.h"
@@ -578,6 +585,31 @@ const XDSLookupValues& XDSLookupValues::get() {
 }
 
 // Wrapper implementations
+const google::api::expr::runtime::CelList*
+HeadersWrapperBase::valueList(Protobuf::Arena& arena, absl::string_view key) const {
+  const Http::HeaderMap* headers = rawHeaders();
+  if (headers == nullptr || key.empty() || !Http::HeaderUtility::headerNameIsValid(key)) {
+    return &WrapperFields::get().Empty;
+  }
+  const auto header_values = headers->get(::Envoy::Http::LowerCaseString(key));
+  if (header_values.empty()) {
+    return &WrapperFields::get().Empty;
+  }
+  std::vector<CelValue> values;
+  values.reserve(header_values.size());
+  for (size_t i = 0; i < header_values.size(); ++i) {
+    for (absl::string_view token : Http::HeaderUtility::parseCommaDelimitedHeader(
+             header_values[i]->value().getStringView())) {
+      values.push_back(CelValue::CreateStringView(token));
+    }
+  }
+  if (values.empty()) {
+    return &WrapperFields::get().Empty;
+  }
+  return Protobuf::Arena::Create<google::api::expr::runtime::ContainerBackedListImpl>(
+      &arena, std::move(values));
+}
+
 std::optional<CelValue> RequestWrapper::operator[](CelValue key) const {
   if (!key.IsString()) {
     return {};

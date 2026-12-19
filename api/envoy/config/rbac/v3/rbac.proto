@@ -203,8 +203,7 @@ message Policy {
       [(udpa.annotations.field_migrate).oneof_promotion = "expression_specifier"];
 
   // CEL expression configuration that modifies the evaluation behavior of the ``condition`` field.
-  // If specified, string conversion, concatenation, and manipulation functions may be enabled
-  // for the CEL expression. See :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>`
+  // See :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>`
   // for more details.
   core.v3.CelExpressionConfig cel_config = 5;
 }
