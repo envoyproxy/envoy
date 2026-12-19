@@ -219,14 +219,10 @@ message Vhds {
   google.protobuf.BoolValue wait_for_warm_on_init = 2
       [(xds.annotations.v3.field_status).work_in_progress = true];
 
-  // Optional configuration for VHDS resource discovery behavior.
-  //
-  // Entries in :ref:`default_resources
-  // <envoy_v3_api_field_config.core.v3.DiscoveryConfig.default_resources>` are sent verbatim in
-  // ``DeltaDiscoveryRequest.resource_names_subscribe``. Entries usually use the enclosing
-  // :ref:`RouteConfiguration.name <envoy_v3_api_field_config.route.v3.RouteConfiguration.name>`
-  // as a ``<route_config_name>/`` prefix (for example, ``my_route/example.com``), though users
-  // may omit the prefix or use a different prefix if desired.
-  core.v3.DiscoveryConfig discovery_config = 3
+  // Optional collection of virtual host resources to subscribe to by default. Entries in
+  // :ref:`resources <envoy_v3_api_field_config.core.v3.ResourceCollection.resources>` are sent
+  // verbatim in ``DeltaDiscoveryRequest.resource_names_subscribe``. When unset, VHDS starts with
+  // an empty resource list.
+  core.v3.ResourceCollection default_resources = 3
       [(xds.annotations.v3.field_status).work_in_progress = true];
 }

@@ -412,35 +412,34 @@ absl::Status Utility::validateTerminalFilters(const std::string& name,
   return absl::OkStatus();
 }
 
-absl::Status Utility::validateDefaultResources(
-    const Protobuf::RepeatedPtrField<std::string>& default_resources) {
-  if (isWildcardDefaultResources(default_resources)) {
+absl::Status
+Utility::validateResourceCollection(const Protobuf::RepeatedPtrField<std::string>& resources) {
+  if (isWildcardResourceCollection(resources)) {
     return absl::OkStatus();
   }
 
   absl::flat_hash_set<absl::string_view> seen;
-  for (const std::string& name : default_resources) {
+  for (const std::string& name : resources) {
     if (name.empty()) {
-      return absl::InvalidArgumentError("default_resources must not contain empty entries.");
+      return absl::InvalidArgumentError("resources must not contain empty entries.");
     }
     if (name == Wildcard) {
-      return absl::InvalidArgumentError("'*' must be the only entry in default_resources.");
+      return absl::InvalidArgumentError("'*' must be the only entry in resources.");
     }
     if (name == "/*") {
-      return absl::InvalidArgumentError(
-          "default_resources entry '/*' must have a non-empty prefix.");
+      return absl::InvalidArgumentError("resources entry '/*' must have a non-empty prefix.");
     }
     if (!seen.insert(name).second) {
       return absl::InvalidArgumentError(
-          fmt::format("default_resources contains duplicate entry '{}'.", name));
+          fmt::format("resources contains duplicate entry '{}'.", name));
     }
   }
   return absl::OkStatus();
 }
 
-bool Utility::isWildcardDefaultResources(
-    const Protobuf::RepeatedPtrField<std::string>& default_resources) {
-  return default_resources.size() == 1 && default_resources[0] == Wildcard;
+bool Utility::isWildcardResourceCollection(
+    const Protobuf::RepeatedPtrField<std::string>& resources) {
+  return resources.size() == 1 && resources[0] == Wildcard;
 }
 
 } // namespace Config

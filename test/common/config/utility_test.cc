@@ -1082,56 +1082,56 @@ TEST(UtilityTest, ValidateEmptyFactoryNameError) {
                             "Provided name for static registration lookup was empty.");
 }
 
-Protobuf::RepeatedPtrField<std::string> defaultResources(const std::vector<std::string>& names) {
+Protobuf::RepeatedPtrField<std::string> resourceList(const std::vector<std::string>& names) {
   return Protobuf::RepeatedPtrField<std::string>(names.begin(), names.end());
 }
 
-TEST(UtilityTest, ValidateDefaultResourcesAcceptsValidLists) {
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo", "bar"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"*"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "bar/*"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "foox/*"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "foo/sub/*"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "foo/sub/bar"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "bar", "foobar/baz"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/*", "foo/bar"})));
-  EXPECT_OK(Utility::validateDefaultResources(defaultResources({"foo/bar", "foo/*"})));
+TEST(UtilityTest, ValidateResourceCollectionAcceptsValidLists) {
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo", "bar"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "bar/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "foox/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "foo/sub/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "foo/sub/bar"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "bar", "foobar/baz"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/*", "foo/bar"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceList({"foo/bar", "foo/*"})));
 }
 
-TEST(UtilityTest, ValidateDefaultResourcesRejectsEmptyEntry) {
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"foo", ""})),
-              HasStatusMessage("default_resources must not contain empty entries."));
+TEST(UtilityTest, ValidateResourceCollectionRejectsEmptyEntry) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"foo", ""})),
+              HasStatusMessage("resources must not contain empty entries."));
 }
 
-TEST(UtilityTest, ValidateDefaultResourcesRejectsDuplicates) {
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"foo", "bar", "foo"})),
-              HasStatusMessage("default_resources contains duplicate entry 'foo'."));
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"foo/*", "foo/*"})),
-              HasStatusMessage("default_resources contains duplicate entry 'foo/*'."));
+TEST(UtilityTest, ValidateResourceCollectionRejectsDuplicates) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"foo", "bar", "foo"})),
+              HasStatusMessage("resources contains duplicate entry 'foo'."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"foo/*", "foo/*"})),
+              HasStatusMessage("resources contains duplicate entry 'foo/*'."));
 }
 
-TEST(UtilityTest, ValidateDefaultResourcesRejectsWildcardWithOtherEntries) {
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"*", "foo"})),
-              HasStatusMessage("'*' must be the only entry in default_resources."));
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"foo", "*"})),
-              HasStatusMessage("'*' must be the only entry in default_resources."));
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"*", "*"})),
-              HasStatusMessage("'*' must be the only entry in default_resources."));
+TEST(UtilityTest, ValidateResourceCollectionRejectsWildcardWithOtherEntries) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"*", "foo"})),
+              HasStatusMessage("'*' must be the only entry in resources."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"foo", "*"})),
+              HasStatusMessage("'*' must be the only entry in resources."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"*", "*"})),
+              HasStatusMessage("'*' must be the only entry in resources."));
 }
 
-TEST(UtilityTest, ValidateDefaultResourcesRejectsCollectionWithoutPrefix) {
-  EXPECT_THAT(Utility::validateDefaultResources(defaultResources({"/*"})),
-              HasStatusMessage("default_resources entry '/*' must have a non-empty prefix."));
+TEST(UtilityTest, ValidateResourceCollectionRejectsCollectionWithoutPrefix) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceList({"/*"})),
+              HasStatusMessage("resources entry '/*' must have a non-empty prefix."));
 }
 
-TEST(UtilityTest, IsWildcardDefaultResources) {
-  EXPECT_FALSE(Utility::isWildcardDefaultResources(defaultResources({})));
-  EXPECT_TRUE(Utility::isWildcardDefaultResources(defaultResources({"*"})));
-  EXPECT_FALSE(Utility::isWildcardDefaultResources(defaultResources({"foo"})));
-  EXPECT_FALSE(Utility::isWildcardDefaultResources(defaultResources({"foo", "bar"})));
-  EXPECT_FALSE(Utility::isWildcardDefaultResources(defaultResources({"foo/*"})));
+TEST(UtilityTest, IsWildcardResourceCollection) {
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceList({})));
+  EXPECT_TRUE(Utility::isWildcardResourceCollection(resourceList({"*"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceList({"foo"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceList({"foo", "bar"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceList({"foo/*"})));
 }
 } // namespace
 } // namespace Config

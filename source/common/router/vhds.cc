@@ -53,12 +53,12 @@ absl::StatusOr<VhdsSubscriptionPtr> VhdsSubscription::createVhdsSubscription(
     }
   }
 
-  if (route_config.vhds().has_discovery_config()) {
-    const absl::Status validation_status = Envoy::Config::Utility::validateDefaultResources(
-        route_config.vhds().discovery_config().default_resources());
+  if (route_config.vhds().has_default_resources()) {
+    const absl::Status validation_status = Envoy::Config::Utility::validateResourceCollection(
+        route_config.vhds().default_resources().resources());
     if (!validation_status.ok()) {
       return absl::InvalidArgumentError(
-          absl::StrCat("vhds: invalid discovery_config: ", validation_status.message()));
+          absl::StrCat("vhds: invalid default_resources: ", validation_status.message()));
     }
   }
 
@@ -97,8 +97,8 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
     : receiver_(receiver), route_config_name_(route_config.name()),
       wait_for_warm_on_init_(
           PROTOBUF_GET_WRAPPED_OR_DEFAULT(route_config.vhds(), wait_for_warm_on_init, true)),
-      default_resources_(route_config.vhds().discovery_config().default_resources().begin(),
-                         route_config.vhds().discovery_config().default_resources().end()),
+      default_resources_(route_config.vhds().default_resources().resources().begin(),
+                         route_config.vhds().default_resources().resources().end()),
       scope_(createStatsScope(factory_context.scope(), stat_prefix, from_rds, route_config_name_)),
       stats_({ALL_VHDS_STATS(POOL_COUNTER(*scope_))}),
       init_target_(fmt::format("VhdsConfigSubscription {}", route_config_name_),
