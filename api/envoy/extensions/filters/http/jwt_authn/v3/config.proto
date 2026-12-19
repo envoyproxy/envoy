@@ -253,6 +253,10 @@ message JwtProvider {
   // If false, the JWT is removed in the request after a success verification. If true, the JWT is
   // not removed in the request. Default value is false.
   // caveat: only works for from_header/from_params & has no effect for JWTs extracted through from_cookies.
+  //
+  // This only applies to JWTs that were successfully verified. With
+  // :ref:`extract_only_without_validation <envoy_v3_api_msg_extensions.filters.http.jwt_authn.v3.ExtractOnlyWithoutValidation>`
+  // nothing is verified, so the JWT is never removed regardless of this setting.
   bool forward = 5;
 
   // Two fields below define where to extract the JWT from an HTTP request.
@@ -679,22 +683,39 @@ message JwtRequirement {
 
 // Configuration for extract-only mode without JWT signature validation.
 //
-// When this mode is active and a JWT is present in the request but fails
-// signature verification, a verification status header is set on the request
-// to signal to downstream filters (RBAC, ext_authz) that the JWT claims were
-// NOT cryptographically verified. The header is not set when the JWT is valid
-// or when no JWT is present.
+// When this mode is active, any JWT that is present and can be parsed is decoded
+// and its claims are forwarded (via ``forward_payload_header``, ``claim_to_headers``,
+// ``header_in_metadata`` and ``payload_in_metadata``) WITHOUT any signature,
+// expiration, audience or issuer validation. A JWT is decoded even if its ``alg`` is not
+// one this filter can verify. The request is always allowed to proceed.
+//
+// The provider whose extraction settings are used is selected without enforcing the issuer:
+// the provider whose ``issuer`` matches the token's ``iss`` (or, failing that, a provider with
+// no ``issuer`` set) is used; if none matches, the single configured provider is used. If the
+// configuration has several providers and none of them matches, the JWT is still left on the
+// request but no claims are extracted.
+//
+// A JWT is never removed from the request in this mode, regardless of the provider's
+// ``forward`` setting, because nothing was verified: a downstream verifier must still be
+// able to see and reject it.
+//
+// The provider configuration still has to be valid, so a ``local_jwks`` or ``remote_jwks``
+// must still be configured, but it is never used to verify the JWT.
+//
+// Because no verification is ever performed, a verification status header is set on
+// the request whenever a JWT is present, to signal to downstream filters (RBAC,
+// ext_authz) that the forwarded JWT claims were NOT cryptographically verified. The
+// header is not set when no JWT is present.
 //
 message ExtractOnlyWithoutValidation {
-  // Name of the HTTP header set to "false" when a JWT is present but fails
-  // signature verification. The header is NOT set when:
+  // Name of the HTTP header set to "false" whenever a JWT is present (and therefore
+  // forwarded without verification). The header is NOT set when no JWT is present in
+  // the request.
   //
-  // - The JWT is valid (verification succeeded), or
-  // - No JWT is present in the request.
-  //
-  // This means the header's presence is a meaningful signal to downstream
-  // filters: if set, the JWT was present but could not be verified, and any
-  // extracted claim headers should not be trusted for authorization.
+  // Because extract-only mode never verifies signatures, the header is a meaningful
+  // signal to downstream filters: if set, a JWT was forwarded but could not be (and
+  // was not) verified, so any extracted claim headers must not be trusted for
+  // authorization.
   //
   // Downstream filters (RBAC, ext_authz) SHOULD check for the absence of this
   // header (or its non-"false" value) before trusting JWT-derived claim headers
@@ -709,8 +730,7 @@ message ExtractOnlyWithoutValidation {
   // runtime flag (default on). If removal is needed downstream, use header
   // mutation in a subsequent filter.
   //
-  // Example: when a JWT is present in the request but fails signature
-  // verification, the request will carry:
+  // Example: when a JWT is present in the request, the request will carry:
   //
   // .. code-block:: yaml
   //
