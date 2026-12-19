@@ -2964,7 +2964,11 @@ TEST_P(DownstreamProtocolIntegrationTest, InvalidContentLength) {
     test_server_->waitForCounter("http.config_test.downstream_rq_4xx", Ge(1));
   } else {
     ASSERT_TRUE(response->reset());
-    EXPECT_EQ(Http::StreamResetReason::ConnectionTermination, response->resetReason());
+    // nghttp2 sends GOAWAY(PROTOCOL_ERROR) before closing the connection, which the client may
+    // process before the connection is closed.
+    EXPECT_THAT(response->resetReason(),
+                testing::AnyOf(Http::StreamResetReason::ConnectionTermination,
+                               Http::StreamResetReason::ProtocolError));
   }
 }
 
@@ -3017,7 +3021,11 @@ TEST_P(DownstreamProtocolIntegrationTest, MultipleContentLengths) {
     EXPECT_EQ("400", response->headers().getStatusValue());
   } else {
     ASSERT_TRUE(response->reset());
-    EXPECT_EQ(Http::StreamResetReason::ConnectionTermination, response->resetReason());
+    // nghttp2 sends GOAWAY(PROTOCOL_ERROR) before closing the connection, which the client may
+    // process before the connection is closed.
+    EXPECT_THAT(response->resetReason(),
+                testing::AnyOf(Http::StreamResetReason::ConnectionTermination,
+                               Http::StreamResetReason::ProtocolError));
   }
 }
 
@@ -5419,7 +5427,11 @@ TEST_P(ProtocolIntegrationTest, ValidateUpstreamMixedCaseHeaders) {
   } else {
     ASSERT_TRUE(response->waitForEndStream());
     EXPECT_TRUE(response->complete());
-    EXPECT_EQ("503", response->headers().getStatusValue());
+    // An nghttp2 upstream rejects the request with GOAWAY(PROTOCOL_ERROR), which is reported as a
+    // protocol error rather than a connection termination.
+    const bool nghttp2_upstream = upstreamProtocol() == Http::CodecType::HTTP2 &&
+                                  GetParam().http2_implementation == Http2Impl::Nghttp2;
+    EXPECT_EQ(nghttp2_upstream ? "502" : "503", response->headers().getStatusValue());
   }
 }
 
@@ -5788,7 +5800,11 @@ TEST_P(DownstreamProtocolIntegrationTest, InvalidRequestHeaderName) {
     test_server_->waitForCounter("http.config_test.downstream_rq_4xx", Ge(1));
   } else {
     // H/2 codec does not send 400 on protocol errors
-    EXPECT_EQ(Http::StreamResetReason::ConnectionTermination, response->resetReason());
+    // nghttp2 sends GOAWAY(PROTOCOL_ERROR) before closing the connection, which the client may
+    // process before the connection is closed.
+    EXPECT_THAT(response->resetReason(),
+                testing::AnyOf(Http::StreamResetReason::ConnectionTermination,
+                               Http::StreamResetReason::ProtocolError));
   }
 }
 
@@ -6135,7 +6151,11 @@ TEST_P(DownstreamProtocolIntegrationTest, InvalidTrailer) {
     ASSERT_TRUE(response->waitForReset());
     codec_client_->close();
     ASSERT_TRUE(response->reset());
-    EXPECT_EQ(Http::StreamResetReason::ConnectionTermination, response->resetReason());
+    // nghttp2 sends GOAWAY(PROTOCOL_ERROR) before closing the connection, which the client may
+    // process before the connection is closed.
+    EXPECT_THAT(response->resetReason(),
+                testing::AnyOf(Http::StreamResetReason::ConnectionTermination,
+                               Http::StreamResetReason::ProtocolError));
   }
 
   if (!use_universal_header_validator_) {

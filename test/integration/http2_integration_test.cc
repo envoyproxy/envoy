@@ -173,6 +173,51 @@ protected:
            (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
   }
 
+  // Verifies that `frame` is a GOAWAY frame with `last_stream_id` and `error_code`.
+  static void expectGoAway(const Http2Frame& frame, uint32_t last_stream_id,
+                           Http2Frame::ErrorCode error_code) {
+    ASSERT_FALSE(frame.empty()) << "connection closed without a GOAWAY frame";
+    ASSERT_EQ(Http2Frame::Type::GoAway, frame.type());
+    ASSERT_GE(frame.size(), Http2Frame::HeaderSize + 8);
+    const uint8_t* p = frame.data() + Http2Frame::HeaderSize;
+    const auto read_uint32 = [](const uint8_t* q) {
+      return (static_cast<uint32_t>(q[0]) << 24) | (static_cast<uint32_t>(q[1]) << 16) |
+             (static_cast<uint32_t>(q[2]) << 8) | static_cast<uint32_t>(q[3]);
+    };
+    EXPECT_EQ(last_stream_id, read_uint32(p) & 0x7fffffff);
+    EXPECT_EQ(static_cast<uint32_t>(error_code), read_uint32(p + 4));
+  }
+
+  // Reads frames until a GOAWAY frame arrives. Returns an empty frame if the connection is closed
+  // first.
+  Http2Frame readGoAwayFrame() {
+    for (Http2Frame frame = readNextStreamOrGoAwayFrame(); !frame.empty();
+         frame = readNextStreamOrGoAwayFrame()) {
+      if (frame.type() == Http2Frame::Type::GoAway) {
+        return frame;
+      }
+    }
+    return {};
+  }
+
+  // Sends a complete request on stream 1 and reads its response, then sends a request on stream 3
+  // that is malformed because a pseudo-header follows a regular header (RFC 9113 section 8.3).
+  void sendRequestThenMalformedRequest() {
+    autonomous_upstream_ = true;
+    beginSession();
+
+    sendFrame(Http2Frame::makeRequest(Http2Frame::makeClientStreamId(0), "host", "/"));
+    const Http2Frame response = readNextStreamOrGoAwayFrame();
+    ASSERT_EQ(Http2Frame::Type::Headers, response.type());
+
+    sendFrame(Http2Frame::makeHeadersFrameWithHeaders(Http2Frame::makeClientStreamId(1),
+                                                      {{":method", "GET"},
+                                                       {":scheme", "http"},
+                                                       {":authority", "host"},
+                                                       {"x-a", "b"},
+                                                       {":path", "/"}}));
+  }
+
   // Returns the first RST_STREAM frame for `stream_id` in `data`, which holds the raw bytes written
   // by an HTTP/2 client starting with the connection preface. Returns an empty frame if there is no
   // such frame yet.
@@ -635,6 +680,52 @@ TEST_P(Http2FrameIntegrationTest, DownstreamPseudoHeaderAfterRegularHeader) {
   EXPECT_EQ("0 http2.invalid.header.field", waitForAccessLog(access_log_name_));
   test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
   EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+}
+
+// RFC 9113 section 5.4.1: when a malformed request is treated as a connection error (the default),
+// the connection is closed after a GOAWAY frame with PROTOCOL_ERROR.
+TEST_P(Http2FrameIntegrationTest, DownstreamMalformedRequestSendsGoAway) {
+  sendRequestThenMalformedRequest();
+
+  expectGoAway(readGoAwayFrame(), Http2Frame::makeClientStreamId(1),
+               Http2Frame::ErrorCode::ProtocolError);
+  tcp_client_->waitForDisconnect();
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(1, test_server_->counter("http2.goaway_sent")->value());
+}
+
+TEST_P(Http2FrameIntegrationTest, DownstreamMalformedRequestNoGoAwayWithGuardDisabled) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_goaway_on_invalid_http_message", "false");
+  sendRequestThenMalformedRequest();
+
+  EXPECT_TRUE(readGoAwayFrame().empty());
+  tcp_client_->waitForDisconnect();
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(0, test_server_->counter("http2.goaway_sent")->value());
+}
+
+// With override_stream_error_on_invalid_http_message, only the malformed stream is reset.
+TEST_P(Http2FrameIntegrationTest, DownstreamMalformedRequestStreamErrorNoGoAway) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        hcm.mutable_http2_protocol_options()
+            ->mutable_override_stream_error_on_invalid_http_message()
+            ->set_value(true);
+      });
+  sendRequestThenMalformedRequest();
+
+  Http2Frame frame = readNextStreamOrGoAwayFrame();
+  while (!frame.empty() && frame.type() != Http2Frame::Type::RstStream) {
+    ASSERT_NE(Http2Frame::Type::GoAway, frame.type());
+    frame = readNextStreamOrGoAwayFrame();
+  }
+  ASSERT_FALSE(frame.empty());
+  EXPECT_EQ(Http2Frame::makeClientStreamId(1), frame.streamId());
+  EXPECT_TRUE(tcp_client_->connected());
+  EXPECT_EQ(0, test_server_->counter("http2.goaway_sent")->value());
+  tcp_client_->close();
 }
 
 // A response with a pseudo-header after a regular header is malformed (RFC 9113 section 8.3).
