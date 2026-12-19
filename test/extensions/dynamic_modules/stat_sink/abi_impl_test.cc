@@ -1,15 +1,11 @@
 #include <string>
-#include <thread>
 
 #include "source/common/stats/histogram_impl.h"
-#include "source/common/stats/thread_local_store.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/stat_sinks/dynamic_modules/flush_context.h"
 #include "source/extensions/stat_sinks/dynamic_modules/sink_config.h"
 
-#include "test/common/stats/stat_test_utility.h"
 #include "test/extensions/dynamic_modules/stat_sink/test_util.h"
-#include "test/mocks/event/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stats/mocks.h"
 #include "test/test_common/utility.h"
@@ -48,7 +44,6 @@ public:
 
   NiceMock<Stats::MockMetricSnapshot> snapshot_;
   Stats::TagVector fixed_tags_;
-  NiceMock<Event::MockDispatcher> dispatcher_;
   DynamicModuleStatsSinkFlushContext context_{snapshot_, fixed_tags_};
 
   NiceMock<Stats::MockCounter> c0_, c1_, c2_;
