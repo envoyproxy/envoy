@@ -356,6 +356,9 @@ RUNTIME_GUARD(envoy_restart_features_worker_threads_watchdog_fix);
 // The unified xDS mux tracks a subscription to every resource of a type as the "*" wildcard
 // instead of an empty interest. Read when each unified xDS mux is created.
 RUNTIME_GUARD(envoy_restart_features_xds_explicit_wildcard_interest);
+// Delta xDS treats a non-xdstp "<prefix>/*" resource name as a single-level glob collection
+// subscription. Read when each WatchMap and delta subscription state is created.
+RUNTIME_GUARD(envoy_restart_features_xds_prefix_glob_subscription);
 // Begin false flags. Most of them should come with a TODO to flip true.
 
 // Opt in to reverse-tunnel listener drain handling and responder exclusion of draining nodes.

@@ -1,5 +1,7 @@
 #include "source/extensions/config_subscription/grpc/xds_mux/delta_subscription_state.h"
 
+#include <utility>
+
 #include "envoy/event/dispatcher.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
@@ -20,7 +22,9 @@ DeltaSubscriptionState::DeltaSubscriptionState(std::string type_url,
       // TODO(snowp): Hard coding VHDS here is temporary until we can move it away from relying on
       // empty resources as updates.
       supports_heartbeats_(type_url_ != "envoy.config.route.v3.VirtualHost"),
-      explicit_wildcard_interest_(explicit_wildcard_interest) {}
+      explicit_wildcard_interest_(explicit_wildcard_interest),
+      enable_prefix_glob_subscription_(
+          Runtime::runtimeFeatureEnabled("envoy.restart_features.xds_prefix_glob_subscription")) {}
 
 DeltaSubscriptionState::~DeltaSubscriptionState() = default;
 
@@ -31,12 +35,20 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
     if (in_initial_legacy_wildcard_ && a != Wildcard) {
       in_initial_legacy_wildcard_ = false;
     }
-    // If the requested resource existed as a wildcard resource,
-    // transition it to requested. Otherwise mark it as a resource
-    // waiting for the server to receive the version.
-    if (auto it = wildcard_resource_state_.find(a); it != wildcard_resource_state_.end()) {
+    if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(a)) {
+      // A glob never holds a version. The resources under its prefix already received via the
+      // wildcard stay in wildcard_resource_state_ for now, and move to this bucket when the
+      // server sends them again or the wildcard is unsubscribed.
+      prefix_glob_resource_state_.try_emplace(std::string(Utility::prefixGlobNamespace(a)));
+      requested_resource_state_.insert_or_assign(a, ResourceState::waitingForServer());
+    } else if (auto it = wildcard_resource_state_.find(a); it != wildcard_resource_state_.end()) {
+      // If the requested resource existed as a wildcard resource,
+      // transition it to requested. Otherwise mark it as a resource
+      // waiting for the server to receive the version.
       requested_resource_state_.insert_or_assign(a, ResourceState::withVersion(it->second));
       wildcard_resource_state_.erase(it);
+    } else if (auto version = takePrefixGlobResourceVersion(a); version.has_value()) {
+      requested_resource_state_.insert_or_assign(a, ResourceState::withVersion(*version));
     } else if (it = ambiguous_resource_state_.find(a); it != ambiguous_resource_state_.end()) {
       requested_resource_state_.insert_or_assign(a, ResourceState::withVersion(it->second));
       ambiguous_resource_state_.erase(it);
@@ -45,6 +57,7 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
     }
     ASSERT(requested_resource_state_.contains(a));
     ASSERT(!wildcard_resource_state_.contains(a));
+    ASSERT(prefixGlobBucketFor(a) == nullptr || !prefixGlobBucketFor(a)->contains(a));
     ASSERT(!ambiguous_resource_state_.contains(a));
     // If interest in a resource is removed-then-added (all before a discovery request
     // can be sent), we must treat it as a "new" addition: our user may have forgotten its
@@ -54,23 +67,21 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
   }
   for (const auto& r : cur_removed) {
     auto actually_erased = false;
-    // The resource we have lost the interest in could also come from our wildcard subscription. We
-    // just don't know it at this point. Instead of removing it outright, mark the resource as not
-    // interesting to us any more and the server will send us an update. If we don't have a wildcard
-    // subscription then there is no ambiguity and just drop the resource.
-    if (requested_resource_state_.contains(Wildcard)) {
-      if (auto it = requested_resource_state_.find(r); it != requested_resource_state_.end()) {
-        // Wildcard resources always have a version. If our requested resource has no version, it
-        // won't be a wildcard resource then. If r is Wildcard itself, then it never has a version
-        // attached to it, so it will not be moved to ambiguous category.
-        if (!it->second.isWaitingForServer()) {
-          ambiguous_resource_state_.insert_or_assign(it->first, it->second.version());
-        }
-        requested_resource_state_.erase(it);
-        actually_erased = true;
+    // The resource we have lost the interest in could also come from our wildcard or "<prefix>/*"
+    // subscription. We just don't know it at this point. Instead of removing it outright, mark the
+    // resource as not interesting to us any more and the server will send us an update. If no
+    // wildcard or "<prefix>/*" subscription covers it then there is no ambiguity and just drop the
+    // resource.
+    if (auto it = requested_resource_state_.find(r); it != requested_resource_state_.end()) {
+      // Wildcard and glob resources always have a version. If our requested resource has no
+      // version, it won't be one of them then. If r is Wildcard or a glob itself, then it never has
+      // a version attached to it, so it will not be moved to ambiguous category.
+      if (!it->second.isWaitingForServer() &&
+          (requested_resource_state_.contains(Wildcard) || isCoveredByPrefixGlob(r))) {
+        ambiguous_resource_state_.insert_or_assign(it->first, it->second.version());
       }
-    } else {
-      actually_erased = (requested_resource_state_.erase(r) > 0);
+      requested_resource_state_.erase(it);
+      actually_erased = true;
     }
     ASSERT(!requested_resource_state_.contains(r));
     // Ideally, when interest in a resource is added-then-removed in between requests,
@@ -84,24 +95,85 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
       in_initial_legacy_wildcard_ = false;
     }
   }
-  // If we unsubscribe from wildcard resource, drop all the resources that came from wildcard from
-  // cache.
+  // This runs after the loop above, so it sees whether "*" is still subscribed once this update is
+  // applied.
+  if (!prefix_glob_resource_state_.empty()) {
+    dropRemovedPrefixGlobs(cur_removed);
+  }
+  // If we unsubscribe from wildcard resource, drop the resources that came from wildcard from
+  // cache, except those still covered by an active "<prefix>/*" glob.
   if (cur_removed.contains(Wildcard)) {
-    clearTtlsOfWildcardResources();
-    wildcard_resource_state_.clear();
-    ambiguous_resource_state_.clear();
+    dropWildcardResources();
   }
 }
 
-void DeltaSubscriptionState::clearTtlsOfWildcardResources() {
+void DeltaSubscriptionState::dropRemovedPrefixGlobs(
+    const absl::flat_hash_set<std::string>& removed) {
+  absl::flat_hash_set<absl::string_view> dropped_prefixes;
+  for (const auto& r : removed) {
+    if (const absl::string_view prefix = Utility::prefixGlobNamespace(r);
+        !prefix.empty() && prefix_glob_resource_state_.contains(prefix)) {
+      dropped_prefixes.insert(prefix);
+    }
+  }
+  if (dropped_prefixes.empty()) {
+    return;
+  }
+
+  if (requested_resource_state_.contains(Wildcard)) {
+    // The resources under the prefixes are still covered by "*", so keep their versions as
+    // wildcard resources. The ambiguous ones under the prefixes stay ambiguous for the same reason.
+    for (const absl::string_view prefix : dropped_prefixes) {
+      auto bucket_it = prefix_glob_resource_state_.find(prefix);
+      for (auto& [name, version] : bucket_it->second) {
+        wildcard_resource_state_.insert_or_assign(name, std::move(version));
+      }
+      prefix_glob_resource_state_.erase(bucket_it);
+    }
+    return;
+  }
+
+  // Nothing covers the resources under the prefixes any more, so drop their versions, including
+  // the ambiguous ones, which were only ambiguous because of these globs. A TTL left behind would
+  // later fire an empty update for a resource we no longer track.
+  const auto scoped_update = ttl_.scopedTtlUpdate();
+  for (const absl::string_view prefix : dropped_prefixes) {
+    auto bucket_it = prefix_glob_resource_state_.find(prefix);
+    for (const auto& [name, _] : bucket_it->second) {
+      ttl_.clear(name);
+    }
+    prefix_glob_resource_state_.erase(bucket_it);
+  }
+  absl::erase_if(ambiguous_resource_state_, [this, &dropped_prefixes](const auto& entry) {
+    if (!dropped_prefixes.contains(Utility::resourceNamespace(entry.first))) {
+      return false;
+    }
+    ttl_.clear(entry.first);
+    return true;
+  });
+}
+
+void DeltaSubscriptionState::dropWildcardResources() {
   // A TTL left behind would later fire an empty update for a resource we no longer track.
   const auto scoped_update = ttl_.scopedTtlUpdate();
-  for (const auto& [name, _] : wildcard_resource_state_) {
-    ttl_.clear(name);
+  for (auto& [name, version] : wildcard_resource_state_) {
+    // This is where the resources received via "*" before a covering glob was added finally move
+    // to the bucket of that glob.
+    if (PrefixGlobBucket* bucket = prefixGlobBucketFor(name); bucket != nullptr) {
+      bucket->insert_or_assign(name, std::move(version));
+    } else {
+      ttl_.clear(name);
+    }
   }
-  for (const auto& [name, _] : ambiguous_resource_state_) {
-    ttl_.clear(name);
-  }
+  wildcard_resource_state_.clear();
+  // The ambiguous resources under an active glob stay ambiguous.
+  absl::erase_if(ambiguous_resource_state_, [this](const auto& entry) {
+    if (isCoveredByPrefixGlob(entry.first)) {
+      return false;
+    }
+    ttl_.clear(entry.first);
+    return true;
+  });
 }
 
 // Not having sent any requests yet counts as an "update pending" since you're supposed to resend
@@ -172,6 +244,12 @@ bool DeltaSubscriptionState::isHeartbeatResource(
   if (const auto maybe_resource = getRequestedResourceState(resource.name());
       maybe_resource.has_value()) {
     return !maybe_resource->isWaitingForServer() && resource.version() == maybe_resource->version();
+  }
+
+  if (const PrefixGlobBucket* bucket = prefixGlobBucketFor(resource.name()); bucket != nullptr) {
+    if (const auto itr = bucket->find(resource.name()); itr != bucket->end()) {
+      return resource.version() == itr->second;
+    }
   }
 
   if (const auto itr = wildcard_resource_state_.find(resource.name());
@@ -249,6 +327,12 @@ void DeltaSubscriptionState::handleGoodResponse(
   {
     const auto scoped_update = ttl_.scopedTtlUpdate();
     for (const auto& resource : message.resources()) {
+      // A "<prefix>/*" glob is our pattern, which a server should not send back. If it does, the
+      // watches still get it as a plain resource name; only its version is not kept, so the glob
+      // is never sent in initial_resource_versions.
+      if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(resource.name())) {
+        continue;
+      }
       addResourceStateFromServer(resource);
     }
   }
@@ -261,8 +345,9 @@ void DeltaSubscriptionState::handleGoodResponse(
   // So, leave the version map entry present but blank if we are still interested in the resource.
   // It will be left out of initial_resource_versions messages, but will remind us to explicitly
   // tell the server "I'm cancelling my subscription" when we lose interest. In case of resources
-  // received as a part of the wildcard subscription or resources we already lost interest in, we
-  // just drop them.
+  // received as a part of the wildcard or "<prefix>/*" subscription or resources we already lost
+  // interest in, we just drop them. A "<prefix>/*" glob listed here tells that no resource
+  // currently matches it; the glob itself stays subscribed.
   for (const auto& resource_name : message.removed_resources()) {
     removeResourceStateFromServer(resource_name);
   }
@@ -296,6 +381,11 @@ DeltaSubscriptionState::getNextRequestInternal() {
     if (should_send_initial_resource_versions_) {
       for (auto const& [resource_name, resource_version] : wildcard_resource_state_) {
         (*request->mutable_initial_resource_versions())[resource_name] = resource_version;
+      }
+      for (auto const& bucket : prefix_glob_resource_state_) {
+        for (auto const& [resource_name, resource_version] : bucket.second) {
+          (*request->mutable_initial_resource_versions())[resource_name] = resource_version;
+        }
       }
       for (auto const& [resource_name, resource_version] : ambiguous_resource_state_) {
         (*request->mutable_initial_resource_versions())[resource_name] = resource_version;
@@ -368,6 +458,16 @@ void DeltaSubscriptionState::addResourceStateFromServer(
     ASSERT(requested_resource_state_.contains(resource.name()));
     ASSERT(!wildcard_resource_state_.contains(resource.name()));
     ASSERT(!ambiguous_resource_state_.contains(resource.name()));
+  } else if (PrefixGlobBucket* bucket = prefixGlobBucketFor(resource.name()); bucket != nullptr) {
+    // It is a resource that is a part of an active "<prefix>/*" subscription. It may have been
+    // received via the wildcard or have been ambiguous before, which this resolves.
+    bucket->insert_or_assign(resource.name(), resource.version());
+    setResourceTtl(resource);
+    wildcard_resource_state_.erase(resource.name());
+    ambiguous_resource_state_.erase(resource.name());
+    ASSERT(!requested_resource_state_.contains(resource.name()));
+    ASSERT(!wildcard_resource_state_.contains(resource.name()));
+    ASSERT(!ambiguous_resource_state_.contains(resource.name()));
   } else if (requested_resource_state_.contains(Wildcard)) {
     // It is a resource that is a part of our wildcard request.
     wildcard_resource_state_.insert_or_assign(resource.name(), resource.version());
@@ -379,20 +479,22 @@ void DeltaSubscriptionState::addResourceStateFromServer(
     ASSERT(wildcard_resource_state_.contains(resource.name()));
     ASSERT(!ambiguous_resource_state_.contains(resource.name()));
   }
-  // Otherwise, we are not subscribed to wildcard, so we only take resources that we explicitly
-  // requested and ignore the others.
+  // Otherwise, we are not subscribed to wildcard or a covering glob, so we only take resources that
+  // we explicitly requested and ignore the others.
   // NOTE: This is not gonna work for xdstp resources with glob resource matching.
 }
 
 bool DeltaSubscriptionState::removeResourceStateFromServer(absl::string_view resource_name) {
   // What to do when a resource is removed depends on whether it is a resource that we explicitly
-  // requested or reaches us via the wildcard subscription.
+  // requested or reaches us via the wildcard or "<prefix>/*" subscription.
   if (auto maybe_resource = getRequestedResourceState(resource_name); maybe_resource.has_value()) {
     maybe_resource->setAsWaitingForServer();
     return true;
   }
+  const bool erased_from_glob = takePrefixGlobResourceVersion(resource_name).has_value();
   return (wildcard_resource_state_.erase(resource_name) +
-          ambiguous_resource_state_.erase(resource_name)) > 0;
+          ambiguous_resource_state_.erase(resource_name)) > 0 ||
+         erased_from_glob;
 }
 
 void DeltaSubscriptionState::setResourceTtl(
@@ -431,6 +533,45 @@ DeltaSubscriptionState::getRequestedResourceState(absl::string_view resource_nam
     return {};
   }
   return {itr->second};
+}
+
+const DeltaSubscriptionState::PrefixGlobBucket*
+DeltaSubscriptionState::prefixGlobBucketFor(absl::string_view resource_name) const {
+  // The map is empty unless envoy.restart_features.xds_prefix_glob_subscription is enabled.
+  if (prefix_glob_resource_state_.empty()) {
+    return nullptr;
+  }
+  const absl::string_view ns = Utility::resourceNamespace(resource_name);
+  if (ns.empty()) {
+    return nullptr;
+  }
+  auto it = prefix_glob_resource_state_.find(ns);
+  return it == prefix_glob_resource_state_.end() ? nullptr : &it->second;
+}
+
+DeltaSubscriptionState::PrefixGlobBucket*
+DeltaSubscriptionState::prefixGlobBucketFor(absl::string_view resource_name) {
+  return const_cast<PrefixGlobBucket*>(std::as_const(*this).prefixGlobBucketFor(resource_name));
+}
+
+bool DeltaSubscriptionState::isCoveredByPrefixGlob(absl::string_view resource_name) const {
+  // A glob shares the namespace of the resources it covers, but is never covered itself.
+  return !Utility::isPrefixGlob(resource_name) && prefixGlobBucketFor(resource_name) != nullptr;
+}
+
+std::optional<std::string>
+DeltaSubscriptionState::takePrefixGlobResourceVersion(absl::string_view resource_name) {
+  PrefixGlobBucket* bucket = prefixGlobBucketFor(resource_name);
+  if (bucket == nullptr) {
+    return std::nullopt;
+  }
+  auto it = bucket->find(resource_name);
+  if (it == bucket->end()) {
+    return std::nullopt;
+  }
+  std::string version = std::move(it->second);
+  bucket->erase(it);
+  return version;
 }
 
 } // namespace XdsMux

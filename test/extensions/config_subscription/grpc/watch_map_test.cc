@@ -985,6 +985,167 @@ TEST(WatchMapTest, AcceptOtherResourcesWildcard) {
   doDeltaUpdate(watch_map, updated_resources, {}, "version1");
 }
 
+envoy::config::endpoint::v3::ClusterLoadAssignment namedCla(const std::string& name) {
+  envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+  cla.set_cluster_name(name);
+  return cla;
+}
+
+TEST(WatchMapTest, PrefixGlobSubscriptionRoutesSingleLevelResources) {
+  MockSubscriptionCallbacks callbacks_glob;
+  MockSubscriptionCallbacks callbacks_concrete;
+  MockSubscriptionCallbacks callbacks_nested_glob;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder("cluster_name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
+                     /*is_delta=*/true);
+  Watch* watch_glob = watch_map.addWatch(callbacks_glob, resource_decoder);
+  Watch* watch_concrete = watch_map.addWatch(callbacks_concrete, resource_decoder);
+  Watch* watch_nested_glob = watch_map.addWatch(callbacks_nested_glob, resource_decoder);
+
+  AddedRemoved added_removed = watch_map.updateWatchInterest(watch_glob, {"ns1/*"});
+  EXPECT_EQ(absl::flat_hash_set<std::string>({"ns1/*"}), added_removed.added_);
+  watch_map.updateWatchInterest(watch_concrete, {"ns1/a"});
+  watch_map.updateWatchInterest(watch_nested_glob, {"ns1/sub/*"});
+
+  const auto a = namedCla("ns1/a");
+  const auto b = namedCla("ns1/b");
+  const auto deep = namedCla("ns1/sub/deep");
+  {
+    Protobuf::RepeatedPtrField<Protobuf::Any> update;
+    for (const auto& cla : {a, b, deep, namedCla("ns2/a"), namedCla("ns1")}) {
+      std::ignore = update.Add()->PackFrom(cla);
+    }
+    // ns1/* matches only the names directly under ns1.
+    expectDeltaUpdate(callbacks_glob, {a, b}, {}, "v1");
+    expectDeltaUpdate(callbacks_concrete, {a}, {}, "v1");
+    expectDeltaUpdate(callbacks_nested_glob, {deep}, {}, "v1");
+    doDeltaUpdate(watch_map, update, {}, "v1");
+  }
+  {
+    expectDeltaUpdate(callbacks_glob, {}, {"ns1/a"}, "v2");
+    expectDeltaUpdate(callbacks_concrete, {}, {"ns1/a"}, "v2");
+    expectNoUpdate(callbacks_nested_glob, "v2");
+    doDeltaUpdate(watch_map, {}, {"ns1/a"}, "v2");
+  }
+  {
+    // The glob itself in removed_resources reaches only the watches subscribed to it.
+    expectDeltaUpdate(callbacks_glob, {}, {"ns1/*"}, "v3");
+    expectNoUpdate(callbacks_concrete, "v3");
+    expectNoUpdate(callbacks_nested_glob, "v3");
+    doDeltaUpdate(watch_map, {}, {"ns1/*"}, "v3");
+  }
+}
+
+TEST(WatchMapTest, PrefixGlobSharedByWatchesIsUnsubscribedWithLastWatch) {
+  MockSubscriptionCallbacks callbacks1;
+  MockSubscriptionCallbacks callbacks2;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder("cluster_name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
+                     /*is_delta=*/true);
+  Watch* watch1 = watch_map.addWatch(callbacks1, resource_decoder);
+  Watch* watch2 = watch_map.addWatch(callbacks2, resource_decoder);
+
+  AddedRemoved added_removed = watch_map.updateWatchInterest(watch1, {"ns1/*"});
+  EXPECT_EQ(absl::flat_hash_set<std::string>({"ns1/*"}), added_removed.added_);
+  added_removed = watch_map.updateWatchInterest(watch2, {"ns1/*"});
+  EXPECT_TRUE(added_removed.added_.empty());
+
+  // watch1 moves to ns2/*, and ns1/* stays subscribed for watch2.
+  added_removed = watch_map.updateWatchInterest(watch1, {"ns2/*"});
+  EXPECT_EQ(absl::flat_hash_set<std::string>({"ns2/*"}), added_removed.added_);
+  EXPECT_TRUE(added_removed.removed_.empty());
+  {
+    const auto r1 = namedCla("ns1/r1");
+    const auto r2 = namedCla("ns2/r2");
+    Protobuf::RepeatedPtrField<Protobuf::Any> update;
+    std::ignore = update.Add()->PackFrom(r1);
+    std::ignore = update.Add()->PackFrom(r2);
+    expectDeltaUpdate(callbacks1, {r2}, {}, "v1");
+    expectDeltaUpdate(callbacks2, {r1}, {}, "v1");
+    doDeltaUpdate(watch_map, update, {}, "v1");
+  }
+
+  // Moving watch2 off ns1/* to an unrelated name drops ns1/* without making watch2 a wildcard.
+  added_removed = watch_map.updateWatchInterest(watch2, {"other"});
+  EXPECT_EQ(absl::flat_hash_set<std::string>({"ns1/*"}), added_removed.removed_);
+  {
+    // No watch is subscribed to ns1/* any more.
+    Protobuf::RepeatedPtrField<Protobuf::Any> update;
+    std::ignore = update.Add()->PackFrom(namedCla("ns1/r1"));
+    expectNoUpdate(callbacks1, "v2");
+    expectNoUpdate(callbacks2, "v2");
+    doDeltaUpdate(watch_map, update, {}, "v2");
+  }
+  added_removed = watch_map.updateWatchInterest(watch1, {"other"});
+  EXPECT_EQ(absl::flat_hash_set<std::string>({"ns2/*"}), added_removed.removed_);
+  watch_map.updateWatchInterest(watch1, {});
+  watch_map.updateWatchInterest(watch2, {});
+  watch_map.removeWatch(watch1);
+  watch_map.removeWatch(watch2);
+}
+
+TEST(WatchMapTest, PrefixGlobSubscriptionDoesNotMatchXdsTpResources) {
+  MockSubscriptionCallbacks callbacks;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder("cluster_name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
+                     /*is_delta=*/true);
+  Watch* watch = watch_map.addWatch(callbacks, resource_decoder);
+  watch_map.updateWatchInterest(watch, {"xdstp://foo/bar/baz/*"});
+
+  const auto matched = namedCla("xdstp://foo/bar/baz/a");
+  Protobuf::RepeatedPtrField<Protobuf::Any> update;
+  std::ignore = update.Add()->PackFrom(matched);
+  // A plain prefix match would route this one too, but its context params differ from the glob's.
+  std::ignore = update.Add()->PackFrom(namedCla("xdstp://foo/bar/baz/b?some=thing"));
+  expectDeltaUpdate(callbacks, {matched}, {}, "v1");
+  doDeltaUpdate(watch_map, update, {}, "v1");
+}
+
+TEST(WatchMapTest, PrefixGlobSubscriptionDisabledTreatsGlobAsPlainName) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.xds_prefix_glob_subscription", "false"}});
+  MockSubscriptionCallbacks callbacks;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder("cluster_name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
+                     /*is_delta=*/true);
+  Watch* watch = watch_map.addWatch(callbacks, resource_decoder);
+  watch_map.updateWatchInterest(watch, {"ns1/*"});
+
+  Protobuf::RepeatedPtrField<Protobuf::Any> update;
+  std::ignore = update.Add()->PackFrom(namedCla("ns1/a"));
+  expectNoUpdate(callbacks, "v1");
+  doDeltaUpdate(watch_map, update, {}, "v1");
+}
+
+TEST(WatchMapTest, PrefixGlobSubscriptionIgnoredForSotw) {
+  MockSubscriptionCallbacks callbacks;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder("cluster_name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
+                     /*is_delta=*/false);
+  Watch* watch = watch_map.addWatch(callbacks, resource_decoder);
+  watch_map.updateWatchInterest(watch, {"ns1/*"});
+
+  Protobuf::RepeatedPtrField<Protobuf::Any> update;
+  std::ignore = update.Add()->PackFrom(namedCla("ns1/a"));
+  expectNoUpdate(callbacks, "v1");
+  doDeltaUpdate(watch_map, update, {}, "v1");
+}
+
 // TODO(adip): Add tests that use the eds cache.
 // Needs to test the following function onConfigUpdate (sotw&delta) and
 // updateWatchInterest

@@ -1081,6 +1081,32 @@ TEST(UtilityTest, ValidateEmptyFactoryNameError) {
                             EnvoyException,
                             "Provided name for static registration lookup was empty.");
 }
+
+TEST(UtilityTest, PrefixGlobHelpers) {
+  EXPECT_TRUE(Utility::isPrefixGlob("route_a/*"));
+  EXPECT_TRUE(Utility::isPrefixGlob("a/b/*"));
+  EXPECT_EQ("route_a", Utility::prefixGlobNamespace("route_a/*"));
+  EXPECT_EQ("a/b", Utility::prefixGlobNamespace("a/b/*"));
+
+  // The wildcard, an empty prefix, a mid-path glob and concrete names are not prefix globs.
+  for (const absl::string_view name : {"*", "/*", "a/*/b", "route_a/vhost1", "route_a/", "a*"}) {
+    EXPECT_FALSE(Utility::isPrefixGlob(name)) << name;
+    EXPECT_EQ("", Utility::prefixGlobNamespace(name)) << name;
+  }
+
+  EXPECT_EQ("route_a", Utility::resourceNamespace("route_a/vhost1"));
+  EXPECT_EQ("a/b", Utility::resourceNamespace("a/b/c"));
+  EXPECT_EQ("a", Utility::resourceNamespace("a/*"));
+  EXPECT_EQ("", Utility::resourceNamespace("no_slash"));
+  EXPECT_EQ("", Utility::resourceNamespace("/leading_slash"));
+
+  // xdstp:// URIs are never handled by these helpers.
+  const std::string xdstp_glob = "xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/*";
+  EXPECT_FALSE(Utility::isPrefixGlob(xdstp_glob));
+  EXPECT_EQ("", Utility::prefixGlobNamespace(xdstp_glob));
+  EXPECT_EQ("",
+            Utility::resourceNamespace("xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/item"));
+}
 } // namespace
 } // namespace Config
 } // namespace Envoy
