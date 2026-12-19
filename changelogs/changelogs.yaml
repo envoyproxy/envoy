@@ -208,6 +208,8 @@ areas:
 
   postgres_proxy:
     title: postgres_proxy
+  proto_api_scrubber:
+    title: proto_api_scrubber
   proxy_protocol:
     title: proxy_protocol
 

@@ -269,10 +269,12 @@ Statistics
      - Total requests rejected due to method-level restrictions.
    * - ``request_scrubbing_failed``
      - Counter
-     - Total requests where the scrubbing operation failed (e.g., malformed proto payload).
+     - Total requests where the scrubbing operation failed (e.g., malformed proto payload). Such
+       requests are rejected with ``INVALID_ARGUMENT``.
    * - ``response_scrubbing_failed``
      - Counter
-     - Total responses where the scrubbing operation failed.
+     - Total responses where the scrubbing operation failed. Such responses are rejected with
+       ``INTERNAL``.
    * - ``request_buffer_conversion_error``
      - Counter
      - Errors encountered when converting Envoy buffers to Protobuf messages for requests.

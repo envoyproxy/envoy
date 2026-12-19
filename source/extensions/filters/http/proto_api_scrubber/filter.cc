@@ -55,6 +55,8 @@ const char kRcDetailErrorRequestBufferConversion[] = "REQUEST_BUFFER_CONVERSION_
 const char kRcDetailErrorResponseBufferConversion[] = "RESPONSE_BUFFER_CONVERSION_FAIL";
 const char kRcDetailMethodBlocked[] = "METHOD_BLOCKED";
 const char kRcDetailErrorTypeBadRequest[] = "BAD_REQUEST";
+const char kRcDetailErrorRequestScrubbing[] = "REQUEST_SCRUBBING_FAIL";
+const char kRcDetailErrorResponseScrubbing[] = "RESPONSE_SCRUBBING_FAIL";
 const char kPathValidationError[] = "Error in `:path` header validation.";
 
 std::string formatError(absl::string_view filter_name, absl::string_view error_type,
@@ -286,8 +288,17 @@ Http::FilterDataStatus ProtoApiScrubberFilter::decodeData(Buffer::Instance& data
       decoder_callbacks_->activeSpan().setTag("proto_api_scrubber.request_error",
                                               request_scrubber_or_status.ToString());
 
-      ENVOY_STREAM_LOG(warn, "Scrubbing failed with error: {}. The request will not be modified.",
+      ENVOY_STREAM_LOG(warn, "Scrubbing failed with error: {}. Rejecting the request.",
                        *decoder_callbacks_, request_scrubber_or_status.ToString());
+
+      // Forwarding the original message would let a client get restricted fields past the
+      // filter by sending a payload the scrubber cannot parse, for example a message field
+      // encoded with a non length-delimited wire type.
+      rejectRequest(Status::InvalidArgument, "Request message could not be scrubbed.",
+                    formatError(kRcDetailFilterProtoApiScrubber,
+                                absl::StatusCodeToString(request_scrubber_or_status.code()),
+                                kRcDetailErrorRequestScrubbing));
+      return Envoy::Http::FilterDataStatus::StopIterationNoBuffer;
     }
 
     auto buf_convert_status =
@@ -411,10 +422,16 @@ Http::FilterDataStatus ProtoApiScrubberFilter::encodeData(Buffer::Instance& data
       encoder_callbacks_->activeSpan().setTag("proto_api_scrubber.response_error",
                                               response_scrubber_or_status.ToString());
 
-      ENVOY_STREAM_LOG(warn,
-                       "Response scrubbing failed with error: {}. The response will not be "
-                       "modified.",
+      ENVOY_STREAM_LOG(warn, "Response scrubbing failed with error: {}. Rejecting the response.",
                        *encoder_callbacks_, response_scrubber_or_status.ToString());
+
+      // Forwarding the original message could expose the fields this filter is configured to
+      // remove.
+      rejectResponse(Status::Internal, "Response message could not be scrubbed.",
+                     formatError(kRcDetailFilterProtoApiScrubber,
+                                 absl::StatusCodeToString(response_scrubber_or_status.code()),
+                                 kRcDetailErrorResponseScrubbing));
+      return Envoy::Http::FilterDataStatus::StopIterationNoBuffer;
     }
 
     auto buf_convert_status =
