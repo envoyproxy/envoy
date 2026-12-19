@@ -455,6 +455,28 @@ TEST_F(MemoryTrackingTest, BatchScalesWithLimit) {
   ::operator delete(memory);
 }
 
+// A slot keeps up to two batches of credit when the thread frees, so an allocation of up to two
+// batches that the thread makes and frees again and again reserves nothing more from the pool.
+TEST_F(MemoryTrackingTest, RecurringAllocationOfUpToTwoBatchesStaysInItsSlot) {
+  for (const uint64_t limit_bytes : {uint64_t{0}, allocatedBytes() + (16 << 20)}) {
+    SCOPED_TRACE(limit_bytes);
+    ASSERT_TRUE(setMemoryLimit(limit_bytes));
+    const uint64_t batch = limit_bytes == 0
+                               ? CreditBatch
+                               : std::clamp<uint64_t>(limit_bytes / 8192, 1 << 10, CreditBatch);
+    const size_t size = batch * 3 / 2;
+    ::operator delete(::operator new(size));
+    const uint64_t reserved = reservedBytes();
+    for (int i = 0; i < 100; ++i) {
+      void* memory = ::operator new(size);
+      sink = memory;
+      EXPECT_EQ(reserved, reservedBytes());
+      ::operator delete(memory);
+      EXPECT_EQ(reserved, reservedBytes());
+    }
+  }
+}
+
 TEST_F(MemoryTrackingTest, CreditStaysBoundedWhenAnotherThreadFrees) {
   std::vector<void*> blocks(256);
   std::atomic<bool> allocated{false};

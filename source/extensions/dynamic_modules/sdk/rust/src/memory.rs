@@ -416,12 +416,14 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
     let available = credit.load(Ordering::Relaxed) + bytes;
     let batch = self.batch.load(Ordering::Relaxed);
     if available > 2 * batch {
-      // Return the credit beyond one batch to the pool, so that idle slots hold little of it.
-      credit.store(batch, Ordering::Relaxed);
+      // Return the credit beyond two batches to the pool, so that idle slots hold little of it
+      // while an allocation of up to two batches that the thread frees can be made again from its
+      // slot.
+      credit.store(2 * batch, Ordering::Relaxed);
       self
         .reserved
         .0
-        .fetch_sub(available - batch, Ordering::Relaxed);
+        .fetch_sub(available - 2 * batch, Ordering::Relaxed);
     } else {
       credit.store(available, Ordering::Relaxed);
     }
@@ -1061,15 +1063,48 @@ mod tests {
           1 + batch,
           "limit of {limit_bytes} bytes"
         );
-        // Freeing more than two batches returns the credit beyond one batch to the pool.
+        // Freeing more than two batches returns the credit beyond two batches to the pool.
         let block = allocator.alloc(layout(4 * batch as usize));
         allocator.dealloc(block, layout(4 * batch as usize));
         assert_eq!(
           allocator.reserved.0.load(Ordering::Relaxed),
-          1 + batch,
+          1 + 2 * batch,
           "limit of {limit_bytes} bytes"
         );
         allocator.dealloc(memory, layout(1));
+      }
+    }
+  }
+
+  #[test]
+  fn recurring_allocation_of_up_to_two_batches_stays_in_its_slot() {
+    let _serialized = serialize_slot_tests();
+    for limit_bytes in [None, Some(16 << 20)] {
+      let allocator = TrackingAllocator::new(System);
+      if let Some(limit_bytes) = limit_bytes {
+        assert!(allocator.set_limit(limit(limit_bytes)));
+      }
+      let size = (allocator.batch.load(Ordering::Relaxed) * 3 / 2) as usize;
+      unsafe {
+        let block = allocator.alloc(layout(size));
+        allocator.dealloc(block, layout(size));
+        // The slot kept enough credit for the size, so making it again reserves nothing more from
+        // the pool and freeing it returns nothing.
+        let reserved = allocator.reserved.0.load(Ordering::Relaxed);
+        for _ in 0 .. 100 {
+          let block = allocator.alloc(layout(size));
+          assert_eq!(
+            allocator.reserved.0.load(Ordering::Relaxed),
+            reserved,
+            "limit {limit_bytes:?}"
+          );
+          allocator.dealloc(block, layout(size));
+          assert_eq!(
+            allocator.reserved.0.load(Ordering::Relaxed),
+            reserved,
+            "limit {limit_bytes:?}"
+          );
+        }
       }
     }
   }
