@@ -37,6 +37,10 @@ initiated:
 * By an internal service via the :ref:`config_http_conn_man_headers_x-envoy-force-trace`
   header.
 * By :ref:`random sampling <arch_overview_tracing_sampling>`.
+* By a sampled parent span context, such as a ``traceparent`` header, when the OpenTelemetry tracer
+  sets :ref:`honor_parent_sampling_decision
+  <envoy_v3_api_field_config.trace.v3.OpenTelemetryConfig.honor_parent_sampling_decision>` and
+  random sampling did not select the request.
 
 .. _arch_overview_tracing_sampling:
 
