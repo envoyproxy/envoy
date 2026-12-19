@@ -196,7 +196,8 @@ TEST_F(ReleaseOnMainThreadIfLastThreadsTest, NothingPostedWhileMainThreadCleanup
   store_->sync().waitOn(ThreadLocalStoreImpl::MainDispatcherCleanupSync);
   startModuleThreads();
   uint32_t num_iters = 0;
-  for (; num_iters < NumIters && elapsedTime() < std::chrono::seconds(5); ++num_iters) {
+  for (; num_iters < NumIters && (num_iters == 0 || elapsedTime() < std::chrono::seconds(5));
+       ++num_iters) {
     runOnAllWorkersBlocking([this]() { createScopesWithStats(); });
   }
   stopModuleThreads();
