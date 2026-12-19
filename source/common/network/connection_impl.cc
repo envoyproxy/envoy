@@ -1,6 +1,8 @@
 #include "source/common/network/connection_impl.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <memory>
 
@@ -19,6 +21,7 @@
 #include "source/common/common/scope_tracker.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_socket_impl.h"
+#include "source/common/network/io_socket_error_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/network/socket_option_factory.h"
 #include "source/common/network/socket_option_impl.h"
@@ -33,6 +36,7 @@ namespace {
 
 constexpr absl::string_view kTransportSocketConnectTimeoutTerminationDetails =
     "transport socket timeout was reached";
+constexpr std::chrono::milliseconds kMaxResetDrainPollInterval(200);
 
 std::ostream& operator<<(std::ostream& os, Connection::State connection_state) {
   switch (connection_state) {
@@ -180,8 +184,11 @@ void ConnectionImpl::close(ConnectionCloseType type) {
     return;
   }
 
-  // Only FlushWrite and FlushWriteAndDelay are managed by the filter manager, since the above
-  // status will abort data naturally.
+  if (resetDrainRequested()) {
+    return;
+  }
+
+  // Abortive closes bypass the filter manager.
   ASSERT(type == ConnectionCloseType::FlushWrite ||
          type == ConnectionCloseType::FlushWriteAndDelay);
   closeThroughFilterManager(ConnectionCloseAction{ConnectionEvent::LocalClose, false, type});
@@ -189,6 +196,11 @@ void ConnectionImpl::close(ConnectionCloseType type) {
 
 void ConnectionImpl::closeInternal(ConnectionCloseType type) {
   if (!socket_->isOpen()) {
+    return;
+  }
+
+  if (resetDrainRequested()) {
+    closeConnectionImmediately();
     return;
   }
 
@@ -264,6 +276,142 @@ void ConnectionImpl::closeInternal(ConnectionCloseType type) {
                               (enable_half_close_ ? 0 : Event::FileReadyType::Closed));
 }
 
+bool ConnectionImpl::closeWithFlushThenReset(std::chrono::milliseconds timeout) {
+  if (!socket_->isOpen() || resetDrainRequested()) {
+    return false;
+  }
+  const bool close_pending = inDelayedClose() || filter_manager_.pendingClose();
+  if (timeout.count() <= 0 || !transport_socket_->canFlushClose() ||
+      socket_->addressType() != Address::Type::Ip ||
+      (close_pending && !ioHandle().tcpSendQueueSize())) {
+    if (!close_pending) {
+      close(ConnectionCloseType::AbortReset);
+    }
+    return false;
+  }
+
+  // A graceful close may already be latched. Its eventual callback starts the reset drain.
+  delayed_close_state_ = DelayedCloseState::ResetWaitingForFilters;
+  closeThroughFilterManager(
+      ConnectionCloseAction{ConnectionEvent::LocalClose, false, ConnectionCloseType::FlushWrite});
+  if (!socket_->isOpen()) {
+    return false;
+  }
+  if (resetWaitingForFilters()) {
+    if (!ioHandle().tcpSendQueueSize()) {
+      close(ConnectionCloseType::AbortReset);
+      return false;
+    }
+    updateResetDrainFileEvents();
+  }
+
+  if (delayed_close_timer_) {
+    delayed_close_timer_->disableTimer();
+  }
+  delayed_close_timer_ = dispatcher_.createTimer([this] { onResetDrainTimeout(); });
+  delayed_close_timer_->enableTimer(timeout);
+  read_buffer_->drain(read_buffer_->length());
+  updateReadBufferStats(0, 0);
+  return true;
+}
+
+void ConnectionImpl::closeConnection(ConnectionCloseAction close_action) {
+  ASSERT(close_action.isLocalClose() || close_action.isRemoteClose());
+  if (resetWaitingForFilters() && close_action.isLocalClose()) {
+    startResetDrain();
+  } else if (close_action.closeSocket()) {
+    closeSocket(close_action.event_);
+  } else {
+    ASSERT(close_action.isLocalClose());
+    closeInternal(close_action.type_);
+  }
+}
+
+void ConnectionImpl::startResetDrain() {
+  const auto pending = ioHandle().tcpSendQueueSize();
+  if (!pending || (*pending == 0 && write_buffer_->length() == 0)) {
+    close(ConnectionCloseType::AbortReset);
+    return;
+  }
+
+  delayed_close_state_ = DelayedCloseState::ResetAfterFlush;
+  updateResetDrainFileEvents();
+  if (write_buffer_->length() == 0) {
+    scheduleResetDrainPoll();
+  }
+}
+
+void ConnectionImpl::updateResetDrainFileEvents() {
+  ioHandle().enableFileEvents(
+      (read_end_stream_ ? 0 : Event::FileReadyType::Read) |
+      (resetWaitingForFilters() || write_buffer_->length() != 0 ? Event::FileReadyType::Write : 0));
+}
+
+void ConnectionImpl::checkResetDrain() {
+  // Read events stop after a downstream FIN. Check for a subsequent reset while polling.
+  if (read_end_stream_) {
+    int error = 0;
+    socklen_t error_size = sizeof(error);
+    if (socket_->getSocketOption(SOL_SOCKET, SO_ERROR, &error, &error_size).return_value_ == 0 &&
+        error != 0) {
+#ifdef __linux__
+      // Linux reports a reset in CLOSE_WAIT as EPIPE.
+      if (error == EPIPE) {
+        error = SOCKET_ERROR_CONNRESET;
+      }
+#endif
+      if (error != SOCKET_ERROR_AGAIN && IoSocketError::create(error)->getErrorCode() ==
+                                             Api::IoError::IoErrorCode::ConnectionReset) {
+        setDetectedCloseType(StreamInfo::DetectedCloseType::RemoteReset);
+        closeSocket(ConnectionEvent::RemoteClose);
+      } else {
+        // The connection may still be alive, so a FIN would look like a clean end of the stream.
+        closeConnectionImmediately();
+      }
+      return;
+    }
+  }
+
+  // After writes leave Envoy's buffer, an abortive close can still discard unacknowledged bytes.
+  const auto pending = ioHandle().tcpSendQueueSize();
+  if (!pending || *pending == 0) {
+    closeConnectionImmediately();
+    return;
+  }
+  scheduleResetDrainPoll();
+}
+
+void ConnectionImpl::scheduleResetDrainPoll() {
+  if (reset_drain_poll_timer_ == nullptr) {
+    reset_drain_poll_timer_ = dispatcher_.createTimer([this] { checkResetDrain(); });
+  }
+  reset_drain_poll_timer_->enableTimer(reset_drain_poll_interval_);
+  reset_drain_poll_interval_ = std::min(2 * reset_drain_poll_interval_, kMaxResetDrainPollInterval);
+}
+
+void ConnectionImpl::onResetDrainTimeout() {
+  delayed_close_timer_.reset();
+  closeConnectionImmediatelyWithDetails(StreamInfo::LocalCloseReasons::get().ResetDrainTimeout);
+}
+
+void ConnectionImpl::discardResetDrainInput() {
+  const IoResult result = transport_socket_->doRead(*read_buffer_);
+  read_buffer_->drain(read_buffer_->length());
+  updateReadBufferStats(result.bytes_processed_, 0);
+
+  if (result.err_code_ == Api::IoError::IoErrorCode::ConnectionReset) {
+    setDetectedCloseType(StreamInfo::DetectedCloseType::RemoteReset);
+    closeSocket(ConnectionEvent::RemoteClose);
+  } else if (result.err_code_ == Api::IoError::IoErrorCode::Interrupt) {
+    ioHandle().activateFileEvents(Event::FileReadyType::Read);
+  } else if (result.action_ == PostIoAction::Close) {
+    closeConnectionImmediately();
+  } else if (result.end_stream_read_) {
+    read_end_stream_ = true;
+    updateResetDrainFileEvents();
+  }
+}
+
 void ConnectionImpl::onBufferHighWatermarkTimeout() {
   ENVOY_CONN_LOG(debug, "buffer high watermark timeout reached", *this);
   if (!socket_->isOpen()) {
@@ -310,7 +458,12 @@ Connection::State ConnectionImpl::state() const {
   }
 }
 
-void ConnectionImpl::closeConnectionImmediately() { closeSocket(ConnectionEvent::LocalClose); }
+void ConnectionImpl::closeConnectionImmediately() {
+  if (resetDrainRequested()) {
+    setDetectedCloseType(StreamInfo::DetectedCloseType::LocalReset);
+  }
+  closeSocket(ConnectionEvent::LocalClose);
+}
 
 void ConnectionImpl::setTransportSocketIsReadable() {
   ASSERT(dispatcher_.isThreadSafe());
@@ -321,7 +474,7 @@ void ConnectionImpl::setTransportSocketIsReadable() {
   // wakeups. When read disabled, the connection will not read from the transport, and limit
   // dispatch to the current contents of the read buffer if its high-watermark is triggered and
   // dispatch_buffered_data_ is set.
-  if (read_disable_count_ == 0) {
+  if (read_disable_count_ == 0 || resetDrainRequested()) {
     ioHandle().activateFileEvents(Event::FileReadyType::Read);
   }
 }
@@ -360,6 +513,10 @@ void ConnectionImpl::closeSocket(ConnectionEvent close_type) {
   if (delayed_close_timer_) {
     delayed_close_timer_->disableTimer();
     delayed_close_timer_ = nullptr;
+  }
+  if (reset_drain_poll_timer_) {
+    reset_drain_poll_timer_->disableTimer();
+    reset_drain_poll_timer_.reset();
   }
 
   ENVOY_CONN_LOG(debug, "closing socket: {}", *this, static_cast<uint32_t>(close_type));
@@ -491,6 +648,10 @@ Connection::ReadDisableStatus ConnectionImpl::readDisable(bool disable) {
   // Calls to readEnabled on a closed socket are considered to be an error.
   ASSERT(state() == State::Open || socket_creation_failure_close_pending_);
 
+  if (resetWaitingForFilters()) {
+    return ReadDisableStatus::NoTransition;
+  }
+
   ENVOY_CONN_LOG(trace, "readDisable: disable={} disable_count={} state={} buffer_length={}", *this,
                  disable, read_disable_count_, static_cast<int>(state()), read_buffer_->length());
 
@@ -595,6 +756,11 @@ void ConnectionImpl::write(Buffer::Instance& data, bool end_stream, bool through
   ASSERT(!end_stream || enable_half_close_);
   ASSERT(dispatcher_.isThreadSafe());
 
+  if (drainingForReset()) {
+    data.drain(data.length());
+    return;
+  }
+
   if (write_end_stream_) {
     // It is an API violation to write more data after writing end_stream, but a duplicate
     // end_stream with no data is harmless. This catches misuse of the API that could result in data
@@ -682,15 +848,18 @@ void ConnectionImpl::setBufferHighWatermarkTimeout(std::chrono::milliseconds tim
 
 void ConnectionImpl::onReadBufferLowWatermark() {
   ENVOY_CONN_LOG(debug, "onBelowReadBufferLowWatermark", *this);
-  if (state() == State::Open) {
+  const bool open = state() == State::Open;
+  if (open) {
     readDisable(false);
+  }
+  if (open || resetDrainRequested()) {
     maybeCancelBufferHighWatermarkTimeout();
   }
 }
 
 void ConnectionImpl::onReadBufferHighWatermark() {
   ENVOY_CONN_LOG(debug, "onAboveReadBufferHighWatermark", *this);
-  if (state() == State::Open) {
+  if (state() == State::Open && !resetDrainRequested()) {
     readDisable(true);
     scheduleBufferHighWatermarkTimeout();
   }
@@ -698,7 +867,7 @@ void ConnectionImpl::onReadBufferHighWatermark() {
 
 void ConnectionImpl::onWriteBufferLowWatermark() {
   ENVOY_CONN_LOG(debug, "onBelowWriteBufferLowWatermark", *this);
-  if (state() == State::Open) {
+  if (state() == State::Open || resetDrainRequested()) {
     maybeCancelBufferHighWatermarkTimeout();
   }
   onFilterBelowLowWatermark();
@@ -762,7 +931,11 @@ void ConnectionImpl::onFileEvent(uint32_t events) {
   // It's possible for a write event callback to close the socket (which will cause fd_ to be -1).
   // In this case ignore read event processing.
   if (socket_->isOpen() && (events & Event::FileReadyType::Read)) {
-    onReadReady();
+    if (resetDrainRequested()) {
+      discardResetDrainInput();
+    } else {
+      onReadReady();
+    }
   }
 }
 
@@ -909,7 +1082,8 @@ void ConnectionImpl::onWriteReady() {
     in_write_ready_ = outer_in_write_ready;
   };
 
-  IoResult result = transport_socket_->doWrite(*write_buffer_, write_end_stream_);
+  IoResult result =
+      transport_socket_->doWrite(*write_buffer_, write_end_stream_ && !resetDrainRequested());
   ASSERT(!result.end_stream_read_); // The interface guarantees that only read operations set this.
   uint64_t new_buffer_size = write_buffer_->length();
   updateWriteBufferStats(result.bytes_processed_, new_buffer_size);
@@ -932,8 +1106,21 @@ void ConnectionImpl::onWriteReady() {
     // It is possible (though unlikely) for the connection to have already been closed during the
     // write callback. This can happen if we manage to complete the SSL handshake in the write
     // callback, raise a connected event, and close the connection.
-    closeSocket(ConnectionEvent::RemoteClose);
-  } else if ((inDelayedClose() && new_buffer_size == 0) || bothSidesHalfClosed()) {
+    if (resetDrainRequested() && socket_->isOpen()) {
+      // A failed write other than ECONNRESET is recorded as a local reset. This includes a peer
+      // reset after the peer's FIN, because Linux fails the write with EPIPE and transport sockets
+      // do not report that as a reset.
+      closeConnectionImmediately();
+    } else {
+      closeSocket(ConnectionEvent::RemoteClose);
+    }
+  } else if (drainingForReset()) {
+    if (socket_->isOpen() && new_buffer_size == 0) {
+      updateResetDrainFileEvents();
+      checkResetDrain();
+    }
+  } else if ((inDelayedClose() && new_buffer_size == 0) ||
+             (!resetWaitingForFilters() && bothSidesHalfClosed())) {
     ENVOY_CONN_LOG(debug, "write flush complete", *this);
     if (delayed_close_state_ == DelayedCloseState::CloseAfterFlushAndWait) {
       ASSERT(delayed_close_timer_ != nullptr && delayed_close_timer_->enabled());
@@ -957,7 +1144,8 @@ void ConnectionImpl::onWriteReady() {
   } else {
     ASSERT(result.action_ == PostIoAction::KeepOpen);
     ASSERT(!delayed_close_timer_ || delayed_close_timer_->enabled());
-    if (delayed_close_timer_ != nullptr && result.bytes_processed_ > 0) {
+    if (delayed_close_timer_ != nullptr && !resetWaitingForFilters() &&
+        result.bytes_processed_ > 0) {
       delayed_close_timer_->enableTimer(delayed_close_timeout_);
     }
     if (result.bytes_processed_ > 0) {

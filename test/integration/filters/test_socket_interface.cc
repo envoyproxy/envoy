@@ -80,7 +80,8 @@ IoHandlePtr TestIoSocketHandle::accept(struct sockaddr* addr, socklen_t* addrlen
   }
 
   return std::make_unique<TestIoSocketHandle>(connect_override_, write_override_, read_override_, 0,
-                                              result.return_value_, socket_v6only_, domain_);
+                                              result.return_value_, socket_v6only_, domain_,
+                                              tcp_send_queue_size_override_);
 }
 
 IoHandlePtr TestIoSocketHandle::duplicate() {
@@ -89,9 +90,18 @@ IoHandlePtr TestIoSocketHandle::duplicate() {
     throw EnvoyException(fmt::format("duplicate failed for '{}': ({}) {}", fd_, result.errno_,
                                      errorDetails(result.errno_)));
   }
-  return std::make_unique<TestIoSocketHandle>(connect_override_, write_override_, read_override_,
-                                              addressCacheMaxSize(), result.return_value_,
-                                              socket_v6only_, domain_);
+  return std::make_unique<TestIoSocketHandle>(
+      connect_override_, write_override_, read_override_, addressCacheMaxSize(),
+      result.return_value_, socket_v6only_, domain_, tcp_send_queue_size_override_);
+}
+
+std::optional<uint64_t> TestIoSocketHandle::tcpSendQueueSize() const {
+  if (tcp_send_queue_size_override_) {
+    if (auto size = tcp_send_queue_size_override_(*this); size) {
+      return size;
+    }
+  }
+  return Test::IoSocketHandlePlatformImpl::tcpSendQueueSize();
 }
 
 Api::SysCallIntResult TestIoSocketHandle::connect(Address::InstanceConstSharedPtr address) {
@@ -110,7 +120,8 @@ IoHandlePtr TestSocketInterface::makeSocket(int socket_fd, bool socket_v6only, S
                                             const SocketCreationOptions& options) const {
   return std::make_unique<TestIoSocketHandle>(
       connect_override_proc_, write_override_proc_, read_override_proc_,
-      options.max_addresses_cache_size_, socket_fd, socket_v6only, domain);
+      options.max_addresses_cache_size_, socket_fd, socket_v6only, domain,
+      tcp_send_queue_size_override_proc_);
 }
 
 } // namespace Network

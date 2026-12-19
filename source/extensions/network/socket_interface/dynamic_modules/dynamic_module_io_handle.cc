@@ -322,6 +322,11 @@ bool DynamicModuleIoHandle::delegatesIo() const {
   return flags_ & envoy_dynamic_module_type_socket_interface_socket_flag_DelegateIo;
 }
 
+std::optional<uint64_t> DynamicModuleIoHandle::tcpSendQueueSize() const {
+  // The kernel queue cannot account for bytes held by the module.
+  return delegatesIo() ? std::nullopt : Network::IoSocketHandleImpl::tcpSendQueueSize();
+}
+
 bool DynamicModuleIoHandle::handsOverConnections() const {
   return flags_ & envoy_dynamic_module_type_socket_interface_socket_flag_HandsOverConnections;
 }

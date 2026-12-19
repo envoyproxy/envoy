@@ -199,6 +199,32 @@ TCP tunneling configuration can be used by setting :ref:`Tunneling Config <envoy
 Additionally, if tunneling was enabled for a TCP session by configuration, it can be dynamically disabled per connection,
 by setting a per-connection filter state object under the key ``envoy.tcp_proxy.disable_tunneling``. Refer to the implementation for more details.
 
+Draining before propagating an upstream reset
+---------------------------------------------
+
+By default, an upstream TCP reset closes the downstream connection immediately and can discard
+buffered response data. On Linux, set
+:ref:`upstream_reset_drain_timeout
+<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.upstream_reset_drain_timeout>`
+to give the proxy time to flush that data and wait for TCP acknowledgments before resetting the
+downstream connection. The timeout starts when the proxy detects the upstream reset. During the
+drain, the proxy discards new downstream input. If the timeout expires, the proxy resets the
+downstream connection even if some data remains pending. The connection and its buffered data
+can remain allocated for up to the configured timeout. A configured buffer high watermark
+timeout can end the drain sooner while a buffer remains above its high watermark.
+
+This option requires a Linux downstream TCP socket whose send queue Envoy can inspect.
+When the send queue is unavailable, as with downstream ``io_uring`` sockets or sockets with
+I/O delegated to a dynamic module, Envoy keeps any graceful close already in progress and
+resets other connections immediately. The option applies to direct upstream TCP connections,
+including connections that opt out of HTTP tunneling through
+``envoy.tcp_proxy.disable_tunneling``. Reset draining waits for bytes held by downstream write
+filters only when ``envoy.reloadable_features.connection_close_through_filter_manager`` is enabled.
+That runtime flag is disabled by default.
+The drain can track transport socket output only while the corresponding bytes remain in Envoy's
+write buffer or the kernel's TCP send queue. An expired drain reports ``reset_drain_timeout`` as
+the downstream local close reason.
+
 .. _config_network_filters_tcp_proxy_stats:
 
 Statistics
@@ -217,6 +243,8 @@ The downstream statistics are rooted at *tcp.<stat_prefix>.* with the following 
   downstream_cx_total, Counter, Total number of connections handled by the filter
   downstream_cx_no_route, Counter, Number of connections for which no matching route was found or the cluster for the route was not found
   downstream_cx_drain_close, Counter, Total number of connections closed due to drain close
+  downstream_cx_reset_drain_active, Gauge, Number of downstream connections draining after an upstream TCP reset
+  downstream_cx_reset_drain_timeout, Counter, Number of downstream reset drains whose deadline expired
   downstream_cx_closed_without_data, Counter, "Total number of connections closed because the downstream half-closed without sending any data in ``ON_DOWNSTREAM_DATA`` mode before any upstream connection was attempted"
   downstream_cx_overload_close, Counter, Total number of connections closed due to overload manager load shedding
   downstream_cx_tx_bytes_total, Counter, Total bytes written to the downstream connection
