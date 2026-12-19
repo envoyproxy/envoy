@@ -147,8 +147,10 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
 /// closes the connection for panics during status hooks, [`NetworkFilter::on_http_callout_done`],
 /// [`NetworkFilter::on_scheduled`], [`NetworkFilter::on_timer_fired`] and
 /// [`NetworkFilter::on_write_buffer_drained`], including panics caught by a nested hook while any
-/// of these callbacks runs. A watermark panic raised outside these callbacks only poisons the
-/// wrapper and logs the panic; a later status hook closes the connection.
+/// of these callbacks runs. Watermark panics schedule a close through the wrapper's own
+/// [`NetworkFilter::on_scheduled`] hook, so the connection also closes when the notification comes
+/// from another filter's write and no later data-path hook runs. An enclosing callback that closes
+/// the connection, or a connection-close event, cancels the pending close.
 pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// This is called when a new TCP connection is established.
   ///

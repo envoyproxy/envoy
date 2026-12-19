@@ -8113,6 +8113,162 @@ fn test_catch_unwind_network_on_write_panic() {
   assert!(NETWORK_CLOSE_CALLED.get());
 }
 
+// A watermark raised by another filter's write has no enclosing wrapper hook to close the
+// connection. It must schedule a close even when no more data ever reaches this filter.
+#[test]
+fn test_catch_unwind_network_watermark_panic_schedules_close() {
+  struct PanicFilter;
+  impl NetworkFilter<MockEnvoyNetworkFilter> for PanicFilter {
+    fn on_above_write_buffer_high_watermark(&self, _envoy: &mut MockEnvoyNetworkFilter) {
+      panic!("intentional panic in high watermark hook");
+    }
+    fn on_below_write_buffer_low_watermark(&self, _envoy: &mut MockEnvoyNetworkFilter) {
+      panic!("intentional panic in low watermark hook");
+    }
+    fn on_scheduled(&self, _envoy: &mut MockEnvoyNetworkFilter, _event_id: u64) {
+      panic!("a poisoned filter must not receive scheduled events");
+    }
+  }
+
+  use abi::envoy_dynamic_module_type_network_connection_event as Event;
+  for high_watermark in [true, false] {
+    for event in [
+      None,
+      Some(Event::Connected),
+      Some(Event::ConnectedZeroRtt),
+      Some(Event::LocalClose),
+      Some(Event::RemoteClose),
+    ] {
+      let wrapper = CatchUnwind::new(PanicFilter);
+      let mut envoy = MockEnvoyNetworkFilter::default();
+      envoy.expect_close().times(0);
+      envoy.expect_new_scheduler().times(1).returning(|| {
+        let mut scheduler = network::MockEnvoyNetworkFilterScheduler::new();
+        scheduler
+          .expect_commit()
+          .with(mockall::predicate::eq(0))
+          .times(1)
+          .return_const(());
+        Box::new(scheduler)
+      });
+      if high_watermark {
+        NetworkFilter::on_above_write_buffer_high_watermark(&wrapper, &mut envoy);
+      } else {
+        NetworkFilter::on_below_write_buffer_low_watermark(&wrapper, &mut envoy);
+      }
+      // Neither repeated nor opposite watermark notifications may schedule again.
+      NetworkFilter::on_above_write_buffer_high_watermark(&wrapper, &mut envoy);
+      NetworkFilter::on_below_write_buffer_low_watermark(&wrapper, &mut envoy);
+      envoy.checkpoint();
+
+      if let Some(event) = event {
+        NetworkFilter::on_event(&wrapper, &mut envoy, event);
+      }
+      let already_closed = matches!(event, Some(Event::LocalClose | Event::RemoteClose));
+      envoy
+        .expect_close()
+        .with(mockall::predicate::eq(
+          abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+        ))
+        .times(if already_closed { 0 } else { 1 })
+        .return_const(());
+      // The first scheduled event performs the close without forwarding to the poisoned filter.
+      // It can be a previously queued module event rather than the wrapper's own event.
+      NetworkFilter::on_scheduled(&wrapper, &mut envoy, 42);
+      NetworkFilter::on_scheduled(&wrapper, &mut envoy, 0);
+      // Even a later data-path callback must not ask for a second close.
+      assert_eq!(
+        NetworkFilter::on_read(&wrapper, &mut envoy, 0, false),
+        abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+      );
+      NetworkFilter::on_above_write_buffer_high_watermark(&wrapper, &mut envoy);
+      NetworkFilter::on_below_write_buffer_low_watermark(&wrapper, &mut envoy);
+    }
+  }
+}
+
+// Both a nested watermark and its enclosing watermark may panic. Only one close is scheduled,
+// and a close event delivered before the panic must prevent scheduling anything at all.
+#[test]
+fn test_catch_unwind_network_nested_watermarks_schedule_at_most_one_close() {
+  thread_local! {
+    static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+  struct NestedPanicFilter {
+    closed_before_panic: bool,
+  }
+  impl NetworkFilter<MockEnvoyNetworkFilter> for NestedPanicFilter {
+    fn on_above_write_buffer_high_watermark(&self, envoy: &mut MockEnvoyNetworkFilter) {
+      let wrapper =
+        unsafe { &*(WRAPPER_PTR.with(|p| p.get()) as *const CatchUnwind<NestedPanicFilter>) };
+      if self.closed_before_panic {
+        NetworkFilter::on_event(
+          wrapper,
+          envoy,
+          abi::envoy_dynamic_module_type_network_connection_event::LocalClose,
+        );
+      } else {
+        NetworkFilter::on_below_write_buffer_low_watermark(wrapper, envoy);
+      }
+      panic!("intentional outer watermark panic");
+    }
+    fn on_below_write_buffer_low_watermark(&self, _envoy: &mut MockEnvoyNetworkFilter) {
+      panic!("intentional nested watermark panic");
+    }
+  }
+
+  for closed_before_panic in [false, true] {
+    let wrapper = CatchUnwind::new(NestedPanicFilter {
+      closed_before_panic,
+    });
+    WRAPPER_PTR.with(|p| p.set(&wrapper as *const CatchUnwind<NestedPanicFilter> as *const _));
+    let mut envoy = MockEnvoyNetworkFilter::default();
+    envoy.expect_close().times(0);
+    envoy
+      .expect_new_scheduler()
+      .times(if closed_before_panic { 0 } else { 1 })
+      .returning(|| {
+        let mut scheduler = network::MockEnvoyNetworkFilterScheduler::new();
+        scheduler
+          .expect_commit()
+          .with(mockall::predicate::eq(0))
+          .times(1)
+          .return_const(());
+        Box::new(scheduler)
+      });
+    NetworkFilter::on_above_write_buffer_high_watermark(&wrapper, &mut envoy);
+    envoy.checkpoint();
+
+    envoy
+      .expect_close()
+      .with(mockall::predicate::eq(
+        abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+      ))
+      .times(if closed_before_panic { 0 } else { 1 })
+      .returning(|_| {
+        let wrapper =
+          unsafe { &*(WRAPPER_PTR.with(|p| p.get()) as *const CatchUnwind<NestedPanicFilter>) };
+        let mut nested_envoy = MockEnvoyNetworkFilter::default();
+        // Closing may synchronously re-enter the wrapper before it raises LocalClose. The
+        // guard must already be set so neither the nested nor the queued callback closes again.
+        assert_eq!(
+          NetworkFilter::on_read(wrapper, &mut nested_envoy, 0, false),
+          abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+        );
+        NetworkFilter::on_scheduled(wrapper, &mut nested_envoy, 0);
+        NetworkFilter::on_event(
+          wrapper,
+          &mut nested_envoy,
+          abi::envoy_dynamic_module_type_network_connection_event::LocalClose,
+        );
+      });
+    NetworkFilter::on_scheduled(&wrapper, &mut envoy, 0);
+    NetworkFilter::on_scheduled(&wrapper, &mut envoy, 0);
+    WRAPPER_PTR.with(|p| p.set(std::ptr::null()));
+  }
+}
+
 // A watermark hook can panic inside a data or async hook without unwinding the outer hook. The
 // outer hook must still fail closed, and subsequent callbacks must skip the poisoned filter.
 #[test]
@@ -8124,6 +8280,7 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
   struct NestedPanicFilter {
     panic: bool,
     high_watermark: bool,
+    panic_after_watermark: bool,
     calls: std::rc::Rc<std::cell::Cell<usize>>,
   }
   impl NestedPanicFilter {
@@ -8140,6 +8297,7 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
       } else {
         NetworkFilter::on_below_write_buffer_low_watermark(wrapper, envoy_filter);
       }
+      assert!(!self.panic_after_watermark, "intentional outer hook panic");
       abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
     }
   }
@@ -8243,15 +8401,28 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
   ];
   for (hook, returns_status) in hooks {
     for high_watermark in [true, false] {
-      for panic in [true, false] {
+      for (panic, panic_after_watermark) in [(false, false), (true, false), (true, true)] {
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let wrapper = CatchUnwind::new(NestedPanicFilter {
           panic,
           high_watermark,
+          panic_after_watermark,
           calls: calls.clone(),
         });
         WRAPPER_PTR.with(|p| p.set(&wrapper as *const CatchUnwind<NestedPanicFilter> as *const _));
         let mut envoy_filter = MockEnvoyNetworkFilter::default();
+        envoy_filter
+          .expect_new_scheduler()
+          .times(if panic { 1 } else { 0 })
+          .returning(|| {
+            let mut scheduler = network::MockEnvoyNetworkFilterScheduler::new();
+            scheduler
+              .expect_commit()
+              .with(mockall::predicate::eq(0))
+              .times(1)
+              .return_const(());
+            Box::new(scheduler)
+          });
         envoy_filter
           .expect_close()
           .with(mockall::predicate::eq(
@@ -8274,12 +8445,17 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
           .with(mockall::predicate::eq(
             abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
           ))
-          .times(if panic && returns_status { 1 } else { 0 })
+          .times(0)
           .return_const(());
         // Later async callbacks skip the poisoned filter without closing again. Status hooks
         // still fail closed if Envoy invokes one after poisoning.
         assert_eq!(hook(&wrapper, &mut envoy_filter), expected);
         assert_eq!(calls.get(), if panic { 1 } else { 2 });
+        if panic {
+          // The enclosing hook took over the close; the queued event must not close again.
+          NetworkFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+          assert_eq!(calls.get(), 1);
+        }
         WRAPPER_PTR.with(|p| p.set(std::ptr::null()));
       }
     }
