@@ -8,6 +8,9 @@
 #include "envoy/extensions/request_id/uuid/v3/uuid.pb.h"
 #include "envoy/extensions/upstreams/http/tcp/v3/tcp_connection_pool.pb.h"
 
+#include "source/common/buffer/buffer_impl.h"
+#include "source/common/http/utility.h"
+
 #include "test/integration/filters/add_header_filter.pb.h"
 #include "test/integration/filters/stop_and_continue_filter_config.pb.h"
 #include "test/integration/filters/test_filters.pb.h"
@@ -286,6 +289,11 @@ TEST_P(ConnectTerminationIntegrationTest, DownstreamClose) {
   // Tear down by closing the client connection.
   codec_client_->close();
   ASSERT_TRUE(fake_raw_upstream_connection_->waitForHalfClose());
+  if (downstream_protocol_ == Http::CodecType::HTTP1) {
+    // HTTP/1 downstream EOF now propagates as end_stream. Finish the upstream tunnel before
+    // expecting the access log entry for the completed stream.
+    ASSERT_TRUE(fake_raw_upstream_connection_->close());
+  }
   const int expected_wire_bytes_sent = 5;     // Envoy sends "hello".
   const int expected_wire_bytes_received = 6; // Upstream sends "there!".
   // expected_header_bytes_* is 0 as we do not use proxy protocol.
@@ -293,6 +301,54 @@ TEST_P(ConnectTerminationIntegrationTest, DownstreamClose) {
   const int expected_header_bytes_received = 0;
   checkAccessLogOutput(expected_wire_bytes_sent, expected_wire_bytes_received,
                        expected_header_bytes_sent, expected_header_bytes_received);
+}
+
+TEST_P(ConnectTerminationIntegrationTest, DownstreamTcpHalfCloseWaitsForUpstreamResponse) {
+  if (downstream_protocol_ != Http::CodecType::HTTP1) {
+    return;
+  }
+  initialize();
+
+  setUpConnection();
+
+  // Write raw CONNECT payload and half-close in one write. This is what a client does when stdin
+  // closes, and may deliver the payload and FIN to Envoy in the same socket read.
+  Buffer::OwnedImpl data("hello");
+  codec_client_->rawConnection().enableHalfClose(true);
+  codec_client_->rawConnection().write(data, true);
+  codec_client_->rawConnection().dispatcher().run(Event::Dispatcher::RunType::NonBlock);
+  ASSERT_TRUE(
+      fake_raw_upstream_connection_->waitForData(FakeRawConnection::waitForInexactMatch("hello")));
+  ASSERT_TRUE(fake_raw_upstream_connection_->waitForHalfClose());
+
+  const std::string payload(1024 * 1024, 'a');
+  ASSERT_TRUE(fake_raw_upstream_connection_->write(payload, true));
+  response_->waitForBodyData(payload.size());
+  EXPECT_EQ(payload, response_->body());
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ConnectTerminationIntegrationTest, DownstreamTcpHalfCloseClosesUpstreamWithRuntimeDisabled) {
+  if (downstream_protocol_ != Http::CodecType::HTTP1) {
+    return;
+  }
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.http1_connect_downstream_half_close",
+                                    "false");
+  enableHalfClose(false);
+  initialize();
+
+  setUpConnection();
+
+  Buffer::OwnedImpl data("hello");
+  codec_client_->rawConnection().enableHalfClose(true);
+  codec_client_->rawConnection().write(data, true);
+  codec_client_->rawConnection().dispatcher().run(Event::Dispatcher::RunType::NonBlock);
+  ASSERT_TRUE(
+      fake_raw_upstream_connection_->waitForData(FakeRawConnection::waitForInexactMatch("hello")));
+  ASSERT_TRUE(fake_raw_upstream_connection_->waitForDisconnect());
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  cleanupUpstreamAndDownstream();
 }
 
 TEST_P(ConnectTerminationIntegrationTest, DownstreamReset) {
@@ -366,6 +422,42 @@ TEST_P(ConnectTerminationIntegrationTest, UpstreamHalfCloseKeepsTunnelOpen) {
   codec_client_->sendData(*request_encoder_, "still here", true);
   ASSERT_TRUE(fake_raw_upstream_connection_->waitForData(
       FakeRawConnection::waitForInexactMatch("still here")));
+  ASSERT_TRUE(fake_raw_upstream_connection_->waitForHalfClose());
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ConnectTerminationIntegrationTest, UpstreamLargeHalfCloseResponseWithOpenRequest) {
+  if (downstream_protocol_ != Http::CodecType::HTTP2) {
+    return;
+  }
+  // Let Envoy read the complete upstream response and its FIN without applying upstream
+  // backpressure. The downstream client dispatcher does not run until waitForEndStream(), so the
+  // client cannot open its small flow control window before Envoy processes the FIN.
+  config_helper_.setBufferLimits(32 * 1024 * 1024, 32 * 1024 * 1024);
+  initialize();
+
+  auto http2_options =
+      Http2::Utility::initializeAndValidateOptions(envoy::config::core::v3::Http2ProtocolOptions())
+          .value();
+  http2_options.set_allow_connect(true);
+  http2_options.mutable_initial_stream_window_size()->set_value(65535);
+  http2_options.mutable_initial_connection_window_size()->set_value(65535);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), http2_options);
+  auto encoder_decoder = codec_client_->startRequest(connect_headers_);
+  request_encoder_ = &encoder_decoder.first;
+  response_ = std::move(encoder_decoder.second);
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_raw_upstream_connection_));
+  response_->waitForHeaders();
+
+  const std::string payload(4 * 1024 * 1024, 'a');
+  ASSERT_TRUE(fake_raw_upstream_connection_->write(payload, true));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_rx_bytes_total", Ge(payload.size()));
+
+  ASSERT_TRUE(response_->waitForEndStream());
+  EXPECT_FALSE(response_->reset());
+  EXPECT_EQ(payload, response_->body());
+
+  codec_client_->sendData(*request_encoder_, "", true);
   ASSERT_TRUE(fake_raw_upstream_connection_->waitForHalfClose());
   cleanupUpstreamAndDownstream();
 }

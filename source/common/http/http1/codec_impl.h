@@ -266,6 +266,7 @@ public:
 
   // Http::Connection
   Http::Status dispatch(Buffer::Instance& data) override;
+  void dispatchEndStream() override;
   void goAway() override {} // Called during connection manager drain flow
   Protocol protocol() override { return protocol_; }
   void shutdownNotice() override {} // Called during connection manager drain flow
@@ -413,6 +414,11 @@ private:
   virtual void onBody(Buffer::Instance& data) PURE;
 
   /**
+   * Called when EOF is reached while the connection is in upgrade mode.
+   */
+  virtual void onUpgradeEndStream() PURE;
+
+  /**
    * @see onResetStreamBase().
    */
   virtual void onResetStream(StreamResetReason reason) PURE;
@@ -520,6 +526,7 @@ private:
   // If upgrade behavior is not allowed, the HCM will have sanitized the headers out.
   bool upgradeAllowed() const override { return true; }
   void onBody(Buffer::Instance& data) override;
+  void onUpgradeEndStream() override;
   void onResetStream(StreamResetReason reason) override;
   Status sendProtocolError(absl::string_view details) override;
   Status sendOverloadError();
@@ -627,6 +634,7 @@ private:
   Envoy::StatusOr<CallbackResult> onHeadersCompleteBase() override;
   bool upgradeAllowed() const override;
   void onBody(Buffer::Instance& data) override;
+  void onUpgradeEndStream() override {}
   CallbackResult onMessageCompleteBase() override;
   void onResetStream(StreamResetReason reason) override;
   Status sendProtocolError(absl::string_view details) override;
