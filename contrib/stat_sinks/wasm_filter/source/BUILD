@@ -17,6 +17,7 @@ envoy_cc_library(
         "wasm_filter_stat_sink_impl.h",
     ],
     deps = [
+        "//envoy/stats:refcount_ptr_interface",
         "//envoy/stats:stats_interface",
         "//source/common/common:logger_lib",
         "//source/extensions/common/wasm:wasm_lib",
