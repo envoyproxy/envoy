@@ -531,6 +531,7 @@
 /contrib/stat_sinks/wasm_filter/ @prashanthjos @UNOWNED
 /contrib/rocketmq_proxy/ @aaron-ai @lizhanhui
 /contrib/mysql_proxy/ @rshriram @venilnoronha
+/contrib/ldap_starttls_inspector/ @AshrafAhmed9 @UNOWNED
 /contrib/postgres/protocol/ @agrawroh @cpakulski @jarupatj
 /contrib/postgres_inspector/ @agrawroh @cpakulski @jarupatj
 /contrib/postgres_proxy/ @fabriziomello @cpakulski
