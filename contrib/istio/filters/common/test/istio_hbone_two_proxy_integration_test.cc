@@ -535,6 +535,20 @@ typed_config:
   - baggage: {}
   shared_with_upstream: true
 )EOF");
+    // share the TLS group with the internal listener, as istiod does on the outer HBONE
+    // listener with %DOWNSTREAM_TLS_GROUP% (the CONNECT hop here is plaintext)
+    config_helper_.addNetworkFilter(R"EOF(
+name: envoy.filters.network.set_filter_state
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
+  on_new_connection:
+  - object_key: io.istio.tls_group
+    factory_key: envoy.string
+    shared_with_upstream: ONCE
+    format_string:
+      text_format_source:
+        inline_string: "X25519MLKEM768"
+)EOF");
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       auto* sr = bootstrap.mutable_static_resources();
 
@@ -693,6 +707,8 @@ TEST_P(IstioHboneTwoProxyIntegrationTest, ClientSidecarTcpStatsOverHbone) {
   EXPECT_EQ("source", tagValue(*client, "reporter").value_or(""));
   EXPECT_EQ("client-v1", tagValue(*client, "source_workload").value_or(""));
   EXPECT_EQ("server-v1", tagValue(*client, "destination_workload").value_or(""));
+  // the upstream of the outbound listener is the internal listener, not a TLS connection
+  EXPECT_EQ("unknown", tagValue(*client, "connection_tls_group").value_or(""));
 }
 
 // Related upstream e2e: stats_plugin/TestStatsClientSidecarCONNECT.
@@ -937,6 +953,10 @@ TEST_P(IstioHboneTwoProxyIntegrationTest, ServerWaypointTcpStatsOverHbone) {
   // (downstream peer crossing the internal-listener boundary on an L4 waypoint over
   // CONNECT) -- is fully asserted above.
   EXPECT_EQ("unknown", tagValue(*server, "destination_workload").value_or(""));
+  // the internal listener has no downstream TLS, so it reads the group shared by the outer
+  // listener; the waypoint's upstream to the app is plaintext
+  EXPECT_EQ("X25519MLKEM768", tagValue(*server, "connection_tls_group").value_or(""));
+  EXPECT_EQ("unknown", tagValue(*server, "upstream_tls_group").value_or(""));
 }
 
 } // namespace

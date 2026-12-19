@@ -227,6 +227,8 @@ struct Context : public Singleton::Instance {
         request_protocol_(pool_.add("request_protocol")),
         response_flags_(pool_.add("response_flags")),
         connection_security_policy_(pool_.add("connection_security_policy")),
+        connection_tls_group_(pool_.add("connection_tls_group")),
+        upstream_tls_group_(pool_.add("upstream_tls_group")),
         response_code_(pool_.add("response_code")),
         grpc_response_status_(pool_.add("grpc_response_status")),
         workload_name_(pool_.add(extractString(local_info.node().metadata(), "WORKLOAD_NAME"))),
@@ -280,6 +282,8 @@ struct Context : public Singleton::Instance {
         {"request_protocol", request_protocol_},
         {"response_flags", response_flags_},
         {"connection_security_policy", connection_security_policy_},
+        {"connection_tls_group", connection_tls_group_},
+        {"upstream_tls_group", upstream_tls_group_},
         {"response_code", response_code_},
         {"grpc_response_status", grpc_response_status_},
     };
@@ -342,6 +346,8 @@ struct Context : public Singleton::Instance {
   const Stats::StatName request_protocol_;
   const Stats::StatName response_flags_;
   const Stats::StatName connection_security_policy_;
+  const Stats::StatName connection_tls_group_;
+  const Stats::StatName upstream_tls_group_;
   const Stats::StatName response_code_;
   const Stats::StatName grpc_response_status_;
 
@@ -809,7 +815,7 @@ public:
 
   void initializeTags() {
     reporter_ = resolveReporter();
-    tags_.reserve(25);
+    tags_.reserve(27);
     switch (reporter_) {
     case Reporter::ServerSidecar:
       tags_.push_back({context_.reporter_, context_.destination_});
@@ -950,9 +956,14 @@ private:
                 .filterState()
                 ->getDataReadOnly<GrpcStats::GrpcStatsObject>("envoy.filters.http.grpc_stats");
         if (counters) {
-          stream_.addCounter(context_.request_messages_total_, tags_,
+          // log() adds the TLS group tags to tags_ only after this, so add them here too (with a
+          // local pool, so group names don't pile up in pool_ on each report)
+          Stats::StatNameDynamicPool message_pool(config_->scope().symbolTable());
+          Stats::StatNameTagVector message_tags = tags_;
+          addTlsGroupTags(decoder_callbacks_->streamInfo(), message_pool, message_tags);
+          stream_.addCounter(context_.request_messages_total_, message_tags,
                              counters->request_message_count - request_message_count_);
-          stream_.addCounter(context_.response_messages_total_, tags_,
+          stream_.addCounter(context_.response_messages_total_, message_tags,
                              counters->response_message_count - response_message_count_);
           request_message_count_ = counters->request_message_count;
           response_message_count_ = counters->response_message_count;
@@ -972,7 +983,9 @@ private:
             : info.filterState();
 
     if (!peer_read_) {
-      peer_read_ = peerInfoRead(reporter(), filter_state);
+      // the tags are fixed here, so also wait for the upstream connection when its TLS group is
+      // reported
+      peer_read_ = peerInfoRead(reporter(), filter_state) && upstreamReady(info);
       // Report connection open once peer info is read or connection is closed.
       if (peer_read_ || end_stream) {
         ENVOY_LOG(trace, "Populating peer metadata from TCP MX.");
@@ -1012,6 +1025,64 @@ private:
                      mutual_tls_.has_value()
                          ? (*mutual_tls_ ? context_.mutual_tls_ : context_.none_)
                          : context_.unknown_});
+    addTlsGroupTags(info, pool_, tags_);
+  }
+
+  // Whether the upstream connection is established, or isn't needed for the tags.
+  bool upstreamReady(const StreamInfo::StreamInfo& info) const {
+    const auto upstream = info.upstreamInfo();
+    return reporter() == Reporter::ServerSidecar || (upstream && upstream->upstreamRemoteAddress());
+  }
+
+  // Appends the connection_tls_group and upstream_tls_group tags, adding known groups to pool.
+  // The groups are read again on each call since the upstream may connect (or be retried) after
+  // the first sample.
+  void addTlsGroupTags(const StreamInfo::StreamInfo& info, Stats::StatNameDynamicPool& pool,
+                       Stats::StatNameTagVector& tags) {
+    const auto stat_name = [this, &pool](absl::string_view group) {
+      return group.empty() ? context_.unknown_ : pool.add(group);
+    };
+    tags.push_back({context_.connection_tls_group_, stat_name(connectionTlsGroup(info))});
+    // only a waypoint fills upstream_tls_group (e.g. when it originates TLS for egress)
+    tags.push_back({context_.upstream_tls_group_,
+                    stat_name(reporter() == Reporter::ServerGateway ? upstreamTlsGroup(info)
+                                                                    : absl::string_view())});
+  }
+
+  // Negotiated TLS key exchange group of the hop the reporter describes, e.g. X25519MLKEM768.
+  // Empty when not known.
+  absl::string_view connectionTlsGroup(const StreamInfo::StreamInfo& info) const {
+    switch (reporter()) {
+    case Reporter::ServerSidecar:
+    case Reporter::ServerGateway: {
+      const Ssl::ConnectionInfoConstSharedPtr ssl_info =
+          info.downstreamAddressProvider().sslConnection();
+      if (ssl_info) {
+        return ssl_info->tlsGroupString();
+      }
+      // without downstream TLS (HBONE terminated on an outer listener), use the group shared in
+      // filter state ("-" is the formatter's empty value)
+      const auto* shared =
+          info.filterState().getDataReadOnly<Router::StringAccessor>("io.istio.tls_group");
+      if (shared && shared->asString() != "-") {
+        return shared->asString();
+      }
+      return {};
+    }
+    case Reporter::ClientSidecar:
+      // only a real TLS upstream has a group (HBONE through an internal listener has none)
+      return upstreamTlsGroup(info);
+    case Reporter::Unspecified:
+      break;
+    }
+    return {};
+  }
+
+  // TLS key exchange group of the upstream connection. Empty without upstream TLS.
+  static absl::string_view upstreamTlsGroup(const StreamInfo::StreamInfo& info) {
+    const auto upstream = info.upstreamInfo();
+    const auto ssl = upstream ? upstream->upstreamSslConnection() : nullptr;
+    return ssl ? ssl->tlsGroupString() : absl::string_view{};
   }
 
   // Peer metadata is populated after encode/decodeHeaders by MX HTTP filter,
