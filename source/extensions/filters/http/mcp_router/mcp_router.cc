@@ -1,5 +1,7 @@
 #include "source/extensions/filters/http/mcp_router/mcp_router.h"
 
+#include <algorithm>
+
 #include "source/common/common/fmt.h"
 #include "source/common/common/macros.h"
 #include "source/common/config/metadata.h"
@@ -29,6 +31,8 @@ constexpr absl::string_view kSessionIdHeader = "mcp-session-id";
 constexpr absl::string_view kGatewayName = "envoy-mcp-gateway";
 constexpr absl::string_view kGatewayVersion = "1.0.0";
 constexpr absl::string_view kProtocolVersion = "2025-06-18";
+constexpr absl::string_view kGatewayInstructions =
+    "MCP gateway aggregating multiple backend servers.";
 
 constexpr absl::string_view kContentTypeJson = "application/json";
 constexpr absl::string_view kContentTypeSse = "text/event-stream";
@@ -983,8 +987,7 @@ void McpRouterFilter::handleInitialize() {
     ENVOY_LOG(debug, "Lazy init: responding immediately without backend fanout");
 
     session_subject_ = subject;
-    std::vector<BackendResponse> empty_responses;
-    std::string response_body = aggregateInitialize(empty_responses);
+    std::string response_body = aggregateInitialize({});
 
     absl::flat_hash_map<std::string, std::string> empty_sessions;
     std::string composite =
@@ -1675,13 +1678,45 @@ std::string McpRouterFilter::aggregateInitialize(const std::vector<BackendRespon
     }
   }
 
-  // Return gateway capabilities.
-  return absl::StrCat(
+  std::vector<std::pair<absl::string_view, std::string>> backend_instructions;
+  for (const auto& response : responses) {
+    if (!response.success) {
+      continue;
+    }
+    const auto parsed = Json::Factory::loadFromString(extractJsonRpcFromResponse(response));
+    if (!parsed.ok()) {
+      continue;
+    }
+    const auto result = (*parsed)->getObject("result");
+    if (!result.ok()) {
+      continue;
+    }
+    auto instructions = (*result)->getString("instructions");
+    if (instructions.ok() && !instructions->empty()) {
+      backend_instructions.emplace_back(response.backend_name, std::move(*instructions));
+    }
+  }
+
+  std::string instructions(kGatewayInstructions);
+  if (!config_->isMultiplexing() && !backend_instructions.empty()) {
+    instructions = std::move(backend_instructions.front().second);
+  } else {
+    std::sort(backend_instructions.begin(), backend_instructions.end());
+    for (const auto& [name, text] : backend_instructions) {
+      absl::StrAppend(&instructions, "\n\n", name, ":\n", text);
+    }
+  }
+
+  std::string body = absl::StrCat(
       R"({"jsonrpc":"2.0","id":)", request_id_, R"(,"result":{)", R"("protocolVersion":")",
       kProtocolVersion, R"(",)",
       R"("capabilities":{"tools":{"listChanged":true},"prompts":{"listChanged":true},"resources":{"listChanged":true,"subscribe":true},"elicitation":{}},)",
       R"("serverInfo":{"name":")", kGatewayName, R"(","version":")", kGatewayVersion, R"("},)",
-      R"("instructions":"MCP gateway aggregating multiple backend servers.")", R"(}})");
+      R"("instructions":)");
+  Json::StringStreamer streamer(body);
+  streamer.addString(instructions);
+  body.append("}}");
+  return body;
 }
 
 namespace {
