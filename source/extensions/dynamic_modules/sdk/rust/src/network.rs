@@ -150,13 +150,28 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
 ///
 /// All the event hooks are called on the same thread as the one that the [`NetworkFilter`] is
 /// created via the [`NetworkFilterConfig::new_network_filter`] method.
+///
+/// Every hook takes `&self`, since Envoy can call a hook again on the same filter while an
+/// earlier hook is still running. [`EnvoyNetworkFilter::close`] with an aborting close type
+/// raises the connection event before it returns, so it reaches [`NetworkFilter::on_event`] from
+/// inside the calling hook. [`EnvoyNetworkFilter::write`] runs the write filter chain from the
+/// first filter, so it reaches [`NetworkFilter::on_write`] the same way, and a write that crosses
+/// the high watermark reaches
+/// [`NetworkFilter::on_above_write_buffer_high_watermark`] as well, as
+/// [`EnvoyNetworkFilter::inject_write_data`] can. Starting secure transport writes the buffered
+/// clear-text bytes first, which can run the watermark hooks or close the connection and run
+/// [`NetworkFilter::on_event`]. A module keeps the state that its hooks change in a
+/// [`Cell`](std::cell::Cell) or a [`RefCell`](std::cell::RefCell), and holds no borrow of that
+/// state across `close`, `write`, `inject_write_data` or a secure transport switch, so a nested
+/// hook does not find it borrowed. A nested hook that does panics, which the SDK turns into a
+/// close of the connection for the hooks that return a status, and logs for the others.
 pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// This is called when a new TCP connection is established.
   ///
   /// This must return [`abi::envoy_dynamic_module_type_on_network_filter_data_status`] to
   /// indicate the status of the new connection processing.
   fn on_new_connection(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
@@ -170,7 +185,7 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// This must return [`abi::envoy_dynamic_module_type_on_network_filter_data_status`] to
   /// indicate the status of the read data processing.
   fn on_read(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -187,7 +202,7 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// This must return [`abi::envoy_dynamic_module_type_on_network_filter_data_status`] to
   /// indicate the status of the write data processing.
   fn on_write(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -197,7 +212,7 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
 
   /// This is called when a connection event occurs.
   fn on_event(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
@@ -211,7 +226,7 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// @param _headers is the headers of the response. Empty if the callout failed.
   /// @param _body_chunks is the body chunks of the response. Empty if the callout failed.
   fn on_http_callout_done(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _callout_id: u64,
     _result: abi::envoy_dynamic_module_type_http_callout_result,
@@ -221,7 +236,7 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   }
 
   /// This is called when the network filter is destroyed for each TCP connection.
-  fn on_destroy(&mut self, _envoy_filter: &mut ENF) {}
+  fn on_destroy(&self, _envoy_filter: &mut ENF) {}
 
   /// This is called when an event is scheduled via the [`EnvoyNetworkFilterScheduler::commit`]
   /// for this [`NetworkFilter`].
@@ -230,14 +245,14 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   ///   [`EnvoyNetworkFilterScheduler::commit`] to distinguish multiple scheduled events.
   ///
   /// See [`EnvoyNetworkFilter::new_scheduler`] for more details on how to use this.
-  fn on_scheduled(&mut self, _envoy_filter: &mut ENF, _event_id: u64) {}
+  fn on_scheduled(&self, _envoy_filter: &mut ENF, _event_id: u64) {}
 
   /// This is called when the write buffer for the connection goes over its high watermark.
   /// This can be used to implement flow control by disabling reads when the write buffer is full.
   ///
   /// A typical implementation would call `envoy_filter.read_disable(true)` to stop reading
   /// from the downstream connection until the write buffer drains.
-  fn on_above_write_buffer_high_watermark(&mut self, _envoy_filter: &mut ENF) {}
+  fn on_above_write_buffer_high_watermark(&self, _envoy_filter: &mut ENF) {}
 
   /// This is called when the write buffer for the connection goes from over its high watermark
   /// to under its low watermark. This can be used to re-enable reads after flow control was
@@ -245,7 +260,8 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   ///
   /// A typical implementation would call `envoy_filter.read_disable(false)` to resume reading
   /// from the downstream connection.
-  fn on_below_write_buffer_low_watermark(&mut self, _envoy_filter: &mut ENF) {}
+  fn on_below_write_buffer_low_watermark(&self, _envoy_filter: &mut ENF) {}
+
   /// This is called after a write to the transport socket leaves the connection's own write
   /// buffer empty, once [`EnvoyNetworkFilter::enable_write_buffer_drained_events`] has been called.
   /// Bytes a write filter is still holding are not in that buffer.
@@ -264,7 +280,7 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// Whether both directions have ended is judged from the end of stream this filter sees. If a
   /// read filter ahead of it stops iteration on the read that ends the stream, it can still be
   /// called once just before the connection closes.
-  fn on_write_buffer_drained(&mut self, _envoy_filter: &mut ENF) {}
+  fn on_write_buffer_drained(&self, _envoy_filter: &mut ENF) {}
 
   /// This is called when a timer created by [`EnvoyNetworkFilter::new_timer`] fires. It runs on the
   /// connection's worker thread.
@@ -273,7 +289,7 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// behavior, or stop it with [`EnvoyNetworkFilterTimer::disable`]. Use
   /// [`EnvoyNetworkFilterTimer::id`] to tell which timer fired when the filter owns several. The
   /// default implementation does nothing.
-  fn on_timer_fired(&mut self, _envoy_filter: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {}
+  fn on_timer_fired(&self, _envoy_filter: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {}
 }
 
 /// The trait that represents the Envoy network filter.
@@ -727,9 +743,8 @@ pub trait EnvoyNetworkFilter {
   ///
   /// Before the first switch, writing buffered clear-text bytes can run connection event and
   /// write buffer watermark hooks on the same filter and close the connection before this call
-  /// returns. Such a hook runs while the calling hook still holds `&mut self`, so two mutable
-  /// references to the filter are live at once, which is undefined behavior in Rust whatever the
-  /// module does with them. A false return means that no switch happened. See
+  /// returns, so the module holds no borrow of its [`RefCell`](std::cell::RefCell) state across
+  /// this call. A false return means that no switch happened. See
   /// `envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport`.
   fn start_downstream_secure_transport(&mut self) -> bool;
 
@@ -738,10 +753,9 @@ pub trait EnvoyNetworkFilter {
   /// Returns true if secure transport is active on the upstream connection.
   ///
   /// If writing buffered clear-text bytes closes the upstream connection, the proxy can close the
-  /// downstream connection and run a connection event hook on the same filter. That hook runs
-  /// while the calling hook still holds `&mut self`, so two mutable references to the filter are
-  /// live at once, which is undefined behavior in Rust whatever the module does with them. A false
-  /// return means that no switch happened. See
+  /// downstream connection and run a connection event hook on the same filter, so the module holds
+  /// no borrow of its [`RefCell`](std::cell::RefCell) state across this call. A false return means
+  /// that no switch happened. See
   /// `envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport`.
   fn start_upstream_secure_transport(&mut self) -> bool;
 
@@ -819,7 +833,7 @@ pub trait EnvoyNetworkFilter {
   /// struct TestFilter;
   /// impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestFilter {
   ///   fn on_new_connection(
-  ///     &mut self,
+  ///     &self,
   ///     envoy_filter: &mut ENF,
   ///   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
   ///     let scheduler = envoy_filter.new_scheduler();
@@ -832,7 +846,7 @@ pub trait EnvoyNetworkFilter {
   ///     abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
   ///   }
   ///
-  ///   fn on_scheduled(&mut self, _envoy_filter: &mut ENF, event_id: u64) {
+  ///   fn on_scheduled(&self, _envoy_filter: &mut ENF, event_id: u64) {
   ///     // Handle the scheduled event.
   ///     assert_eq!(event_id, 123);
   ///   }
@@ -2611,8 +2625,10 @@ ffi_export! {
     envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
     filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_new_connection(&mut EnvoyNetworkFilterImpl::new(envoy_ptr))
   }
   on_panic = abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
@@ -2625,8 +2641,10 @@ ffi_export! {
     data_length: usize,
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_read(
       &mut EnvoyNetworkFilterImpl::new(envoy_ptr),
       data_length,
@@ -2643,8 +2661,10 @@ ffi_export! {
     data_length: usize,
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_write(
       &mut EnvoyNetworkFilterImpl::new(envoy_ptr),
       data_length,
@@ -2660,8 +2680,10 @@ ffi_export! {
     filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
     event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_event(&mut EnvoyNetworkFilterImpl::new(envoy_ptr), event);
   }
 }
@@ -2689,8 +2711,10 @@ ffi_export! {
     body_chunks: *const abi::envoy_dynamic_module_type_envoy_buffer,
     body_chunks_size: usize,
   ) {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
 
     // Convert headers to Vec<(EnvoyBuffer, EnvoyBuffer)>.
     let headers_slice =
@@ -2729,8 +2753,10 @@ ffi_export! {
     filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
     event_id: u64,
   ) {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_scheduled(&mut EnvoyNetworkFilterImpl::new(envoy_ptr), event_id);
   }
 }
@@ -2770,8 +2796,10 @@ ffi_export! {
     envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
     filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
   ) {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_above_write_buffer_high_watermark(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
   }
 }
@@ -2781,8 +2809,10 @@ ffi_export! {
     envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
     filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
   ) {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_below_write_buffer_low_watermark(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
   }
 }
@@ -2792,8 +2822,10 @@ ffi_export! {
     filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
     timer_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
   ) {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     // Non-owning reference so the module can re-arm the timer it already owns.
     let timer_ref = EnvoyNetworkFilterTimerRef { raw_ptr: timer_ptr };
     filter.on_timer_fired(&mut EnvoyNetworkFilterImpl::new(envoy_ptr), &timer_ref);
@@ -2805,10 +2837,10 @@ ffi_export! {
     envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
     filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
   ) {
-    let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    // Envoy delivers this event from the worker's dispatcher instead of raising it from the write
-    // path, so no other callback of this filter is running when it starts.
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_write_buffer_drained(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
   }
 }

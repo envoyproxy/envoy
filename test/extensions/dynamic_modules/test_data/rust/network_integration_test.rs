@@ -60,30 +60,31 @@ struct FlowControlFilterConfig;
 impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for FlowControlFilterConfig {
   fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
     Box::new(FlowControlFilter {
-      reads_disabled: false,
+      reads_disabled: std::cell::Cell::new(false),
     })
   }
 }
 
 struct FlowControlFilter {
-  reads_disabled: bool,
+  // Cell, since the hooks take `&self` and Envoy can re-enter them.
+  reads_disabled: std::cell::Cell<bool>,
 }
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for FlowControlFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
   }
 
   fn on_read(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-    if !self.reads_disabled {
+    if !self.reads_disabled.get() {
       // Disable reads to apply back-pressure.
       let status = envoy_filter.read_disable(true);
       assert_eq!(
@@ -91,7 +92,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for FlowControlFilter {
         abi::envoy_dynamic_module_type_network_read_disable_status::TransitionedToReadDisabled
       );
       assert!(!envoy_filter.read_enabled());
-      self.reads_disabled = true;
+      self.reads_disabled.set(true);
 
       // Re-enable reads immediately so the connection can proceed.
       let status = envoy_filter.read_disable(false);
@@ -105,7 +106,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for FlowControlFilter {
   }
 
   fn on_write(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -114,7 +115,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for FlowControlFilter {
   }
 
   fn on_event(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
@@ -138,7 +139,7 @@ struct ConnectionStateFilter;
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConnectionStateFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     // Connection should be open when new_connection is called.
@@ -150,7 +151,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConnectionStateFilter {
   }
 
   fn on_read(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -164,7 +165,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConnectionStateFilter {
   }
 
   fn on_write(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -178,7 +179,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConnectionStateFilter {
   }
 
   fn on_event(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
@@ -203,7 +204,7 @@ struct HalfCloseFilter;
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HalfCloseFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     // Verify half-close is already enabled by the TCP proxy filter in the chain.
@@ -212,7 +213,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HalfCloseFilter {
   }
 
   fn on_read(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -226,7 +227,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HalfCloseFilter {
   }
 
   fn on_write(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -235,7 +236,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HalfCloseFilter {
   }
 
   fn on_event(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
@@ -280,7 +281,7 @@ struct BufferLimitsFilter;
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for BufferLimitsFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     // Record initial buffer limit.
@@ -295,7 +296,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for BufferLimitsFilter {
   }
 
   fn on_read(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -304,7 +305,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for BufferLimitsFilter {
   }
 
   fn on_write(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -313,17 +314,17 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for BufferLimitsFilter {
   }
 
   fn on_event(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
   }
 
-  fn on_above_write_buffer_high_watermark(&mut self, _envoy_filter: &mut ENF) {
+  fn on_above_write_buffer_high_watermark(&self, _envoy_filter: &mut ENF) {
     ABOVE_HIGH_WATERMARK_CALLED.store(true, Ordering::SeqCst);
   }
 
-  fn on_below_write_buffer_low_watermark(&mut self, _envoy_filter: &mut ENF) {
+  fn on_below_write_buffer_low_watermark(&self, _envoy_filter: &mut ENF) {
     BELOW_LOW_WATERMARK_CALLED.store(true, Ordering::SeqCst);
   }
 }
@@ -348,7 +349,7 @@ struct DynamicMetadataFilter;
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for DynamicMetadataFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     envoy_filter.set_dynamic_metadata_string_batch(
@@ -431,7 +432,7 @@ struct UpstreamConnectionIdFilter;
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for UpstreamConnectionIdFilter {
   fn on_write(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
@@ -459,7 +460,7 @@ struct ReadAttributesFilter;
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ReadAttributesFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     assert!(envoy_filter
@@ -506,7 +507,7 @@ struct HttpCalloutReentrancyProbeFilter {
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HttpCalloutReentrancyProbeFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     let _ = envoy_filter.send_http_callout(
@@ -523,7 +524,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HttpCalloutReentrancyProbeF
   }
 
   fn on_http_callout_done(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
     _callout_id: u64,
     _result: abi::envoy_dynamic_module_type_http_callout_result,
@@ -566,14 +567,14 @@ struct WriteBufferDrainedFilter {
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for WriteBufferDrainedFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     assert!(envoy_filter.enable_write_buffer_drained_events());
     abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
   }
 
-  fn on_write_buffer_drained(&mut self, envoy_filter: &mut ENF) {
+  fn on_write_buffer_drained(&self, envoy_filter: &mut ENF) {
     if envoy_filter.get_connection_write_buffer_length() == Some(0) {
       let _ = envoy_filter.increment_counter(self.write_buffer_drained_total, 1);
     }
@@ -603,40 +604,41 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TimerFilterConfig {
   fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
     Box::new(TimerFilter {
       timer_fired_total: self.timer_fired_total,
-      timer: None,
-      fires: 0,
+      timer: std::cell::RefCell::new(None),
+      fires: std::cell::Cell::new(0),
     })
   }
 }
 
 struct TimerFilter {
   timer_fired_total: EnvoyCounterId,
-  timer: Option<Box<dyn EnvoyNetworkFilterTimer>>,
-  fires: u32,
+  // Hooks take a shared reference, so per-connection state uses interior mutability.
+  timer: std::cell::RefCell<Option<Box<dyn EnvoyNetworkFilterTimer>>>,
+  fires: std::cell::Cell<u32>,
 }
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     let timer = envoy_filter.new_timer().expect("timer should be created");
     assert!(!timer.enabled());
     timer.enable(std::time::Duration::from_millis(10));
     assert!(timer.enabled());
-    self.timer = Some(timer);
+    *self.timer.borrow_mut() = Some(timer);
     abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
   }
 
-  fn on_timer_fired(&mut self, envoy_filter: &mut ENF, timer: &dyn EnvoyNetworkFilterTimer) {
-    assert_eq!(timer.id(), self.timer.as_ref().unwrap().id());
+  fn on_timer_fired(&self, envoy_filter: &mut ENF, timer: &dyn EnvoyNetworkFilterTimer) {
+    assert_eq!(timer.id(), self.timer.borrow().as_ref().unwrap().id());
     let _ = envoy_filter.increment_counter(self.timer_fired_total, 1);
-    self.fires += 1;
-    if self.fires < 3 {
+    self.fires.set(self.fires.get() + 1);
+    if self.fires.get() < 3 {
       timer.enable(std::time::Duration::from_millis(10));
     } else {
       // Dropping the owning handle here is safe: Envoy defers the deletion until this returns.
-      self.timer = None;
+      *self.timer.borrow_mut() = None;
       assert!(!timer.enabled());
     }
   }
@@ -730,7 +732,7 @@ struct LoadShedPointFilter {
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for LoadShedPointFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     if !self.shed_load {
@@ -763,7 +765,7 @@ struct AccessLogReporterFilter;
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for AccessLogReporterFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     assert!(envoy_filter.set_upstream_cluster("cluster_0"));
@@ -786,7 +788,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for AccessLogReporterFilter {
   }
 
   fn on_read(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
     data_length: usize,
     _end_stream: bool,
@@ -813,7 +815,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for AccessLogReporterFilter {
   }
 
   fn on_event(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
     event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
