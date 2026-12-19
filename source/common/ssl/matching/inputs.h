@@ -26,6 +26,11 @@ public:
     return std::make_unique<ProtoType>();
   }
 
+  // Inputs built on this factory read only the peer certificate.
+  Matcher::DataInputStage availableAt() const override {
+    return Matcher::DataInputStage::Connection;
+  }
+
 private:
   const std::string name_;
 };

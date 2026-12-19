@@ -1726,9 +1726,49 @@ virtual_hosts:
   EXPECT_THAT(
       creation_status_.message(),
       ContainsRegex("requirement violation while creating route match tree: INVALID_ARGUMENT: "
-                    "Route table can "
-                    "only match on request headers, saw "
+                    "Route table can only match on data available by the request headers, saw "
                     "type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput"));
+}
+
+// Validates that the match tree can match on a connection input.
+TEST_F(RouteMatcherTest, TestMatchTreeConnectionInput) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - lyft.com
+  matcher:
+    matcher_tree:
+      input:
+        name: destination-port
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationPortInput
+      exact_match_map:
+        map:
+          "443":
+            action:
+              name: route
+              typed_config:
+                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                route:
+                  cluster: root_www2
+  )EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"root_www2"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok()) << creation_status_.message();
+
+  Http::TestRequestHeaderMapImpl headers = genHeaders("lyft.com", "/", "GET");
+  stream_info_.downstream_connection_info_provider_->setLocalAddress(
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 443));
+  EXPECT_EQ("root_www2", config.route(headers, stream_info_, 0)->routeEntry()->clusterName());
+
+  stream_info_.downstream_connection_info_provider_->setLocalAddress(
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 80));
+  EXPECT_EQ(nullptr, config.route(headers, stream_info_, 0).route);
 }
 
 // Validates that we fail creating a route config if an invalid data input is used.

@@ -134,6 +134,22 @@ TEST(RoleBasedAccessControlFilterConfigFactoryTest, ExtensionInput) {
   }
 }
 
+// Built-in inputs outside the list are accepted when their stage is no later than the request
+// headers.
+TEST(RoleBasedAccessControlFilterConfigFactoryTest, BuiltInInputsWithStage) {
+  Stats::IsolatedStoreImpl store;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  for (const absl::string_view input : {Filters::Common::RBAC::SourceTypeInputConfig,
+                                        Filters::Common::RBAC::QueryParamInputConfig}) {
+    envoy::extensions::filters::http::rbac::v3::RBAC config{};
+    *config.mutable_matcher() = Filters::Common::RBAC::builtInInputMatcher(input);
+    EXPECT_NO_THROW(std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+                        config, "test", *store.rootScope(), context,
+                        ProtobufMessage::getStrictValidationVisitor()))
+        << input;
+  }
+}
+
 TEST(RoleBasedAccessControlFilterConfigFactoryTest, RouteSpecificConfig) {
   RoleBasedAccessControlFilterConfigFactory factory;
   NiceMock<Server::Configuration::MockServerFactoryContext> context;

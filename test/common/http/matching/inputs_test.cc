@@ -231,6 +231,18 @@ TEST(MatchingData, FilterStateInput) {
   }
 }
 
+// Request header and query parameter inputs declare the RequestHeaders stage; trailer and
+// response inputs declare none.
+TEST(MatchingData, AvailableAt) {
+  EXPECT_EQ(HttpRequestHeadersDataInputFactory().availableAt(),
+            Matcher::DataInputStage::RequestHeaders);
+  EXPECT_EQ(HttpRequestQueryParamsDataInputFactory().availableAt(),
+            Matcher::DataInputStage::RequestHeaders);
+  EXPECT_EQ(HttpRequestTrailersDataInputFactory().availableAt(), Matcher::DataInputStage::Unknown);
+  EXPECT_EQ(HttpResponseHeadersDataInputFactory().availableAt(), Matcher::DataInputStage::Unknown);
+  EXPECT_EQ(HttpResponseTrailersDataInputFactory().availableAt(), Matcher::DataInputStage::Unknown);
+}
+
 } // namespace Matching
 } // namespace Http
 } // namespace Envoy

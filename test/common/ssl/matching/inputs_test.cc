@@ -127,6 +127,16 @@ TEST(Authentication, SubjectInput) {
   }
 }
 
+// The peer certificate inputs declare the Connection stage.
+TEST(Authentication, AvailableAt) {
+  EXPECT_EQ(UriSanInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(DnsSanInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(SubjectInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+}
+
 } // namespace Matching
 } // namespace Ssl
 } // namespace Envoy

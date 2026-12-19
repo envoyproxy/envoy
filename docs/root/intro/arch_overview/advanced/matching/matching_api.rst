@@ -371,9 +371,12 @@ A filter that has to know the match before it acts has to stop iteration itself.
 Validation
 ^^^^^^^^^^
 
-A filter can limit which inputs its matcher can use, such as only the request headers, to avoid
-the problems above. A matcher that uses other inputs is rejected when the configuration is
-loaded, with the input that is not allowed. The filters' docs say if they do.
+A filter can limit which inputs its matcher can use, to avoid the problems above. It can allow the
+inputs whose data is available by a given point, plus a list of other inputs. The route table, for
+instance, allows any input available once the request headers arrive, such as the connection,
+request header and query parameter inputs. A matcher that uses other inputs is rejected when the
+configuration is loaded, with the input that is not allowed. The filters' docs say if they limit the
+inputs.
 
 For example, this matcher could not be used with a filter that only allows
 :ref:`HttpRequestHeaderMatchInput <envoy_v3_api_msg_type.matcher.v3.HttpRequestHeaderMatchInput>`,

@@ -632,6 +632,32 @@ TEST(UdpMatchingData, UdpNetworkNamespaceInput) {
   }
 }
 
+// Inputs that read connection data declare the Connection stage; filter state declares none.
+TEST(MatchingData, AvailableAt) {
+  EXPECT_EQ(DestinationIPInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(DestinationPortInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(SourceIPInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(SourcePortInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(DirectSourceIPInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(SourceTypeInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(ServerNameInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(NetworkNamespaceInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(DestinationIPInputBaseFactory<UdpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Connection);
+  EXPECT_EQ(TransportProtocolInputFactory().availableAt(), Matcher::DataInputStage::Connection);
+  EXPECT_EQ(ApplicationProtocolInputFactory().availableAt(), Matcher::DataInputStage::Connection);
+  EXPECT_EQ(FilterStateInputBaseFactory<Http::HttpMatchingData>().availableAt(),
+            Matcher::DataInputStage::Unknown);
+}
+
 } // namespace Matching
 } // namespace Network
 } // namespace Envoy

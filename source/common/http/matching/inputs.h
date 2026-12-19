@@ -89,6 +89,10 @@ class HttpRequestHeadersDataInputFactory
           HttpRequestHeadersDataInput, envoy::type::matcher::v3::HttpRequestHeaderMatchInput> {
 public:
   HttpRequestHeadersDataInputFactory() : HttpHeadersDataInputFactoryBase("request_headers") {}
+
+  Matcher::DataInputStage availableAt() const override {
+    return Matcher::DataInputStage::RequestHeaders;
+  }
 };
 
 DECLARE_FACTORY(HttpRequestHeadersDataInputFactory);
@@ -196,6 +200,9 @@ public:
   };
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
     return std::make_unique<envoy::type::matcher::v3::HttpRequestQueryParamMatchInput>();
+  }
+  Matcher::DataInputStage availableAt() const override {
+    return Matcher::DataInputStage::RequestHeaders;
   }
 };
 
