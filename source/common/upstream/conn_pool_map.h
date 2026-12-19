@@ -12,6 +12,7 @@
 #include "source/common/common/debug_recursion_checker.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -21,6 +22,7 @@ namespace Upstream {
 template <typename KEY_TYPE, typename POOL_TYPE> class ConnPoolMap {
 public:
   using PoolFactory = std::function<std::unique_ptr<POOL_TYPE>()>;
+  using PoolFactoryRef = absl::FunctionRef<std::unique_ptr<POOL_TYPE>()>;
   using IdleCb = typename POOL_TYPE::IdleCb;
   using PoolOptRef = OptRef<POOL_TYPE>;
 
@@ -32,7 +34,7 @@ public:
    * possible for this to fail if a limit on the number of pools allowed is reached.
    * @return The pool corresponding to `key`, or `std::nullopt`.
    */
-  PoolOptRef getPool(const KEY_TYPE& key, const PoolFactory& factory);
+  PoolOptRef getPool(const KEY_TYPE& key, PoolFactoryRef factory);
 
   /**
    * Erases an existing pool mapped to `key`.

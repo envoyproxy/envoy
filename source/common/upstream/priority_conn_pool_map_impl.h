@@ -21,7 +21,7 @@ PriorityConnPoolMap<KEY_TYPE, POOL_TYPE>::~PriorityConnPoolMap() = default;
 template <typename KEY_TYPE, typename POOL_TYPE>
 typename PriorityConnPoolMap<KEY_TYPE, POOL_TYPE>::PoolOptRef
 PriorityConnPoolMap<KEY_TYPE, POOL_TYPE>::getPool(ResourcePriority priority, const KEY_TYPE& key,
-                                                  const PoolFactory& factory) {
+                                                  PoolFactoryRef factory) {
   return conn_pool_maps_[getPriorityIndex(priority)]->getPool(key, factory);
 }
 
