@@ -713,7 +713,7 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryTimeout) {
   auto callback = startRouteDiscovery();
 
   EXPECT_CALL(decoder_callbacks_, continueDecoding());
-  // A timed out discovery is a plain "no route": no stream recreation, no route refresh.
+  // Plain "no route": no stream recreation or route refresh.
   EXPECT_CALL(decoder_callbacks_, recreateStream(_)).Times(0);
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, refreshRouteConfigSnapshot()).Times(0);
   (*callback)(Http::RouteConfigUpdateResult::timedOut());
@@ -728,7 +728,7 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryTimeout) {
   expectField("route_status", "timeout");
   EXPECT_TRUE(hasField("route_discovery_duration_us"));
 
-  // The stream ending afterwards is not a cancellation, and nothing is counted twice.
+  // Ending the stream afterwards is not a cancellation.
   filter_->onStreamComplete();
   filter_->onDestroy();
   EXPECT_EQ(1UL, counter("route_discovery_timeout"));

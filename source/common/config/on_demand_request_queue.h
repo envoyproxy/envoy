@@ -26,20 +26,16 @@ namespace Envoy {
 namespace Config {
 
 /**
- * The main thread queue of the requests waiting for an on-demand discovery (a virtual host, a
- * scope's route configuration, a cluster, ...), each resolved with a `Result`.
+ * The main thread queue of the requests waiting for an on-demand discovery, each resolved with a
+ * `Result`.
  *
- * Requests are grouped by the resource they wait for, and requests for the same resource share the
- * timeout of the first one, like on-demand CDS: the first request with a timeout starts the timer,
- * joiners wait for what remains of it, and on expiry the requests with a timeout are resolved with
- * the timeout result. A request after that starts a new timeout. The discovery is not cancelled, so
- * a late answer is still applied.
+ * Requests are grouped by the resource they wait for and share the first one's timeout, as in
+ * on-demand CDS: it starts the timer, joiners wait for what remains, and on expiry the requests
+ * with a timeout resolve with the timeout result. A late answer is still applied.
  *
- * Destroying the handle of a request, from any thread, withdraws the request at once.
- *
- * Used on the main thread. A request names the worker it came from, and its callback runs there:
- * the requests resolved together get one post per worker, not one per request. Without a worker
- * the callback runs on the main thread.
+ * Destroying a request's handle, from any thread, withdraws it. A request's callback runs on its
+ * worker, with one post per worker for the requests resolved together; without a worker it runs
+ * on the main thread.
  */
 template <class Result> class OnDemandRequestQueue {
 public:
@@ -50,12 +46,11 @@ private:
   using Requests = std::list<Request>;
 
 public:
-  // Links a request to its handle. Only used by the queue, on the main thread.
+  // Links a request to its handle.
   struct Registration {
     OnDemandRequestQueue* queue_{nullptr};
     // Set once the request left the queue, so its handle has nothing to post.
     std::atomic<bool> done_{false};
-    // Where the request is.
     std::string key_;
     typename Requests::iterator request_;
   };
@@ -79,10 +74,7 @@ public:
     }
   }
 
-  /**
-   * Queues a request for `key` that comes from `worker`, with the registration of its handle if it
-   * has one, and a timeout if it is bounded.
-   */
+  /** Queues a request for `key` from `worker`, with its handle's registration and timeout. */
   void add(const std::string& key, Event::Dispatcher* worker, Callback callback,
            RegistrationSharedPtr registration, std::optional<std::chrono::milliseconds> timeout) {
     Group& group = groups_[key];
@@ -156,9 +148,7 @@ public:
     flush(batch);
   }
 
-  /**
-   * Hands all the requests over to `successor`, with their handles. Their timeout keeps running
-   * unless `successor` already has one for the key.
+  /** Hands the requests over to `successor`, keeping their timeout unless it has one for the key.
    */
   void transferTo(OnDemandRequestQueue& successor) {
     for (auto it = groups_.begin(); it != groups_.end();) {
@@ -189,7 +179,7 @@ public:
 
 private:
   struct Request {
-    // The worker the request came from, which its callback runs on; null for the main thread.
+    // The worker the callback runs on; null for the main thread.
     Event::Dispatcher* worker_;
     Callback callback_;
     // Whether it times out with its group.
@@ -198,7 +188,6 @@ private:
   };
   struct Group {
     Requests requests_;
-    // Created with the first timeout, then reused.
     Event::TimerPtr timer_;
     std::chrono::steady_clock::time_point deadline_;
   };
@@ -274,7 +263,7 @@ private:
     flush(batch);
   }
 
-  // `from_timer`: called from the group's own timer, which is destroyed once it has returned.
+  // `from_timer`: the group's own timer is running, so destroy it after it returns.
   void eraseGroup(typename Groups::iterator it, bool from_timer = false) {
     if (from_timer && it->second.timer_ != nullptr) {
       // std::function needs a copyable target.
@@ -284,7 +273,7 @@ private:
     groups_.erase(it);
   }
 
-  // The callbacks to run, with their results, by the worker they run on.
+  // The callbacks to run with their results, by worker.
   using Batch = absl::flat_hash_map<Event::Dispatcher*, std::vector<std::pair<Callback, Result>>>;
 
   void collect(Requests& requests, const Result& result, Batch& batch) {
@@ -294,7 +283,7 @@ private:
     }
   }
 
-  // Runs the callbacks of each worker in a single post.
+  // One post per worker.
   void flush(Batch& batch) {
     for (auto& [worker, callbacks] : batch) {
       if (worker == nullptr) {

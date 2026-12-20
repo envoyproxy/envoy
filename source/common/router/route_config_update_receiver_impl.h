@@ -24,7 +24,6 @@
 namespace Envoy {
 namespace Router {
 
-// The requests waiting for an on-demand route discovery.
 using RouteConfigRequestQueue = Envoy::Config::OnDemandRequestQueue<Http::RouteConfigUpdateResult>;
 
 class ConfigTraitsImpl : public Rds::ConfigTraits {
@@ -151,7 +150,7 @@ private:
   // The resource IDs explicitly requested on demand from the current subscription, and whether
   // the server has answered each of them in a published update.
   absl::flat_hash_map<std::string, bool> requested_vhds_resource_ids_;
-  // The requests waiting for an alias, by alias.
+  // Waiting requests, by alias.
   RouteConfigRequestQueue on_demand_requests_;
   // A flag used to determine if this instance of RouteConfigUpdateReceiverImpl hasn't been
   // deallocated. Please also see a comment in requestVirtualHostsUpdate() method implementation.

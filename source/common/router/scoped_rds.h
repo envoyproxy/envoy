@@ -28,7 +28,6 @@
 namespace Envoy {
 namespace Router {
 
-// The requests waiting for an on-demand route discovery.
 using RouteConfigRequestQueue = Envoy::Config::OnDemandRequestQueue<Http::RouteConfigUpdateResult>;
 
 // Scoped routing configuration utilities.
@@ -135,8 +134,8 @@ public:
 
   const ScopedRouteMap& scopedRouteMap() const { return scoped_route_map_; }
 
-  // Destroying the returned handle withdraws the request. Requests for the same scope in flight
-  // together share the first one's `timeout`.
+  // Destroying the returned handle withdraws the request. Requests in flight together share the
+  // first one's `timeout`.
   Common::CallbackHandlePtr
   onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
                     Event::Dispatcher& thread_local_dispatcher,
@@ -171,8 +170,8 @@ private:
     }
     ConfigConstSharedPtr routeConfig() { return route_provider_->configCast(); }
 
-    // Callbacks queued together share the first one's `timeout`, after which they run with a timed
-    // out result. The request is withdrawn when the handle of `registration` is destroyed.
+    // Callbacks queued together share the first one's `timeout`, then run timed out. Destroying
+    // the handle of `registration` withdraws the request.
     void addOnDemandUpdateCallback(Event::Dispatcher& worker,
                                    RouteConfigRequestQueue::Callback callback,
                                    RouteConfigRequestQueue::RegistrationSharedPtr registration,
@@ -218,7 +217,6 @@ private:
     // destructs, the handle is deleted as well.
     Common::CallbackHandlePtr rds_update_callback_handle_;
     Common::CallbackHandlePtr rds_removal_callback_handle_;
-    // The requests waiting for the scope's route configuration.
     RouteConfigRequestQueue on_demand_requests_;
   };
 

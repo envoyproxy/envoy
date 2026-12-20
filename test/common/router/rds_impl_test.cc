@@ -1764,7 +1764,7 @@ TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
       .Times(2);
   handles_.push_back(rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, first,
                                                      std::chrono::milliseconds(100)));
-  // The joiner waits for what remains of the first request's timeout, not for its own.
+  // The joiner shares the first request's timeout.
   handles_.push_back(rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, joiner,
                                                      std::chrono::milliseconds(500)));
   EXPECT_TRUE(results.empty());
@@ -1788,7 +1788,7 @@ TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
                                                      std::chrono::milliseconds(100)));
   EXPECT_TRUE(results.empty());
 
-  // The answer in time resolves it with the virtual host, and no timeout follows.
+  // An answer in time resolves it; no timeout follows.
   const auto decoded_vhds_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
           aliasedVhdsResources("vhost_bar", "bar.com"));

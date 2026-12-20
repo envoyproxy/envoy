@@ -245,7 +245,7 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
   // been initialized, routeConfig() return a shared_ptr to NullConfigImpl. The name of
   // NullConfigImpl is an empty string.
   if (route_provider_ != nullptr && !routeConfig()->name().empty()) {
-    // Nothing is queued, so the handle has nothing to withdraw.
+    // Never queued, so nothing to withdraw.
     if (registration != nullptr) {
       registration->done_ = true;
     }
@@ -263,7 +263,7 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::runOnDemandUpdateCallback() {
-  // The workers are going away at shutdown, so nothing is posted to them.
+  // The workers are going away, so nothing is posted to them.
   if (parent_.factory_context_.threadLocal().isShutdown()) {
     on_demand_requests_.clear();
     return;
@@ -282,7 +282,7 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::transferOnDemand
     on_demand_requests_.resolveAll(Http::RouteConfigUpdateResult(true));
     return;
   }
-  // The successor starts loading once its scope is in place, see addOrUpdateScopes().
+  // The successor starts loading once its scope is in place (see addOrUpdateScopes()).
   on_demand_requests_.transferTo(successor.on_demand_requests_);
 }
 
@@ -485,8 +485,7 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
     }
     scope_name_by_hash_[scoped_route_info->scopeKey().hash()] = scoped_route_info->scopeName();
     scoped_route_map_[scoped_route_info->scopeName()] = scoped_route_info;
-    // Requests handed over to an on-demand scope start loading its route table, which needs the
-    // scope's new route configuration name.
+    // Handed over requests start loading now that the new route configuration name is in place.
     if (auto helper = route_provider_by_scope_.find(scoped_route_info->scopeName());
         helper != route_provider_by_scope_.end() && helper->second != nullptr &&
         helper->second->hasOnDemandRequests()) {
@@ -737,7 +736,7 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
     Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
     std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription,
     std::optional<std::chrono::milliseconds> timeout) {
-  // The handle withdraws the request. Its post comes after the request's, so it is queued by then.
+  // The handle's withdraw post comes after the request's, so the request is queued by then.
   auto registration = std::make_shared<RouteConfigRequestQueue::Registration>();
   auto handle =
       RouteConfigRequestQueue::createHandle(factory_context_.mainThreadDispatcher(), registration);
@@ -763,7 +762,6 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
       return;
     }
-    // Runs on the worker.
     RouteConfigRequestQueue::Callback thread_local_updated_callback =
         [route_config_updated_cb](Http::RouteConfigUpdateResult result) {
           route_config_updated_cb(result);

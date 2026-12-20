@@ -190,8 +190,7 @@ OptRef<const Router::Route> OnDemandRouteUpdate::handleMissingRoute() {
         onRouteConfigUpdateCompletion(result);
       }));
   filter_iteration_state_ = Http::FilterHeadersStatus::StopIteration;
-  // The timeout is the filter's, not the route's: there is no route yet. Requests in flight
-  // together for the same virtual host (or scope) share the first one's deadline.
+  // The timeout is the filter's: there is no route yet.
   route_config_update_handle_ = callbacks_->downstreamCallbacks()->requestRouteConfigUpdate(
       route_config_updated_callback_, config_->routeDiscoveryTimeout());
   // decodeHeaders() is completed.
@@ -324,8 +323,7 @@ void OnDemandRouteUpdate::onRouteConfigUpdateCompletion(Http::RouteConfigUpdateR
   route_config_update_handle_.reset();
 
   if (result.timed_out_) {
-    // Same as a route that was not found: the router replies with a 404. A late answer is still
-    // applied.
+    // As for a route not found: the router replies with a 404.
     callbacks_->continueDecoding();
     return;
   }

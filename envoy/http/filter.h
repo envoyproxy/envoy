@@ -312,11 +312,7 @@ public:
   setUpstreamToDownstream(Router::UpstreamToDownstream& upstream_to_downstream_interface) PURE;
 };
 
-/**
- * The outcome of an on-demand route configuration update. It converts to and from the bool of
- * whether the virtual host (VHDS) or scope (S/RDS) was found, and adds whether the request timed
- * out.
- */
+/** The outcome of an on-demand route config update: found (converts to bool), and timed out. */
 struct RouteConfigUpdateResult {
   // NOLINTNEXTLINE(google-explicit-constructor)
   RouteConfigUpdateResult(bool exists, bool timed_out = false)
@@ -324,7 +320,6 @@ struct RouteConfigUpdateResult {
   // NOLINTNEXTLINE(google-explicit-constructor)
   operator bool() const { return exists_; }
 
-  // The request timed out; nothing was found.
   static RouteConfigUpdateResult timedOut() { return {false, true}; }
 
   bool exists_;
@@ -363,8 +358,8 @@ class RouteConfigUpdateRequester {
 public:
   virtual ~RouteConfigUpdateRequester() = default;
 
-  // Requests for the same virtual host (or scope) in flight together share the first one's
-  // `timeout`. Destroying the returned handle, which may be null, withdraws the request.
+  // Requests for the same host (or scope) in flight together share the first one's `timeout`.
+  // Destroying the returned handle, which may be null, withdraws the request.
   virtual Common::CallbackHandlePtr requestRouteConfigUpdate(
       RouteCache& route_cache, Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
       std::optional<Router::ConfigConstSharedPtr> route_config, Event::Dispatcher& dispatcher,
@@ -492,9 +487,9 @@ public:
   /**
    * Schedules a request for a RouteConfiguration update from the management server.
    * @param route_config_updated_cb callback to be called when the configuration update has been
-   * propagated to the worker thread, or with a timed out result when `timeout` expired.
-   * @param timeout how long the request may wait, if bounded. Requests for the same virtual host
-   * (or scope) in flight together share the first one's timeout.
+   * propagated to the worker thread, or timed out.
+   * @param timeout how long the request may wait, if bounded; shared by requests in flight
+   * together.
    * @return a handle, which may be null, that withdraws the request when destroyed.
    */
   virtual Common::CallbackHandlePtr

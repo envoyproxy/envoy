@@ -313,7 +313,7 @@ Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpda
   // execute the callback. still_alive shared_ptr will be deallocated when the current instance of
   // the RouteConfigUpdateReceiverImpl is deallocated; we rely on a weak_ptr to still_alive flag to
   // determine if the RouteConfigUpdateReceiverImpl instance is still valid.
-  // The handle withdraws the request. Its post comes after the request's, so it is queued by then.
+  // The handle's withdraw post comes after the request's, so the request is queued by then.
   auto registration = std::make_shared<RouteConfigRequestQueue::Registration>();
   auto handle =
       RouteConfigRequestQueue::createHandle(factory_context_.mainThreadDispatcher(), registration);
@@ -335,14 +335,13 @@ Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpda
           // reflects that answer, so the request can be answered locally. The delta subscription
           // to the alias is persistent: if the virtual host appears or changes later, the server
           // pushes an update on its own.
-          // Nothing is queued, so the handle has nothing to withdraw.
+          // Never queued, so nothing to withdraw.
           registration->done_ = true;
           notifyCallback(thread_local_dispatcher, route_config_updated_cb,
                          virtualHostExists(alias));
           return;
         }
         updateOnDemand(alias);
-        // The callback runs on the worker, if the request is still waiting.
         on_demand_requests_.add(
             alias, &thread_local_dispatcher,
             [route_config_updated_cb](Http::RouteConfigUpdateResult result) {
@@ -369,9 +368,8 @@ void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {
     return;
   }
 
-  // A request is answered by this update if it carries its alias, or if an earlier published one
-  // did: the request was queued while that one was warming, or it was superseded before being
-  // published and this update delivers its merged result. The others keep waiting.
+  // Answered by this update if it carries the alias, or an earlier published one did (the request
+  // queued while it warmed, or it was superseded before publishing). The others keep waiting.
   on_demand_requests_.resolveIf(
       [&](const std::string& alias) -> std::optional<Http::RouteConfigUpdateResult> {
         if (aliases.contains(alias) || (check_answered_ids && vhdsResourceIdAnswered(alias))) {

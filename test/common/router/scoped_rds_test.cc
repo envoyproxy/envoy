@@ -2586,7 +2586,7 @@ key:
   EXPECT_CALL(*timer, enabled()).Times(testing::AnyNumber());
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _));
   request(std::chrono::milliseconds(100));
-  // The joiner waits for what remains of the first request's timeout, not for its own.
+  // The joiner shares the first request's timeout.
   request(std::chrono::milliseconds(500));
   EXPECT_TRUE(results.empty());
 
@@ -2597,7 +2597,7 @@ key:
     EXPECT_FALSE(result.exists_);
   }
 
-  // The route table that comes late is applied, and nothing is resumed twice.
+  // The late route table is applied, and nothing resumes twice.
   results.clear();
   pushRdsConfig({"foo_routes"}, "111");
   EXPECT_TRUE(results.empty());
@@ -2609,8 +2609,7 @@ key:
   EXPECT_FALSE(results[0].timed_out_);
 }
 
-// A scope that is updated while requests wait for it hands them over to its new state, with their
-// handles and what remains of their timeout, instead of resuming them.
+// A scope updated while requests wait for it hands them over, with their handles and timeout.
 class OnDemandScopeReplacementTest : public ScopedRdsTest {
 protected:
   static std::string scope(const std::string& route_configuration_name) {
@@ -2655,8 +2654,7 @@ TEST_F(OnDemandScopeReplacementTest, RequestsAreHandedOver) {
   srdsUpdateWithYaml({scope("bar_routes")}, "2");
   EXPECT_TRUE(results_.empty());
 
-  // The handles work on the new state: a withdrawn request is not resumed, the other one is when
-  // the new route table comes.
+  // Handles still work: only the request that was not withdrawn resumes with the new table.
   withdrawn.reset();
   pushRdsConfig({"bar_routes"}, "111");
   ASSERT_EQ(1U, results_.size());
@@ -2675,7 +2673,7 @@ TEST_F(OnDemandScopeReplacementTest, TimeoutKeepsRunning) {
   auto waiting = request(std::chrono::milliseconds(100));
   time_system_.advanceTimeWait(std::chrono::milliseconds(30));
 
-  // The new state gets a timer for what remains of the timeout.
+  // The new state arms the rest of the timeout.
   auto* successor_timer = newTimer();
   EXPECT_CALL(*successor_timer, enableTimer(std::chrono::milliseconds(70), _));
   srdsUpdateWithYaml({scope("bar_routes")}, "2");

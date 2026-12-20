@@ -30,9 +30,8 @@ public:
    * @param for_domain supplies the domain name that virtual hosts must match on
    * @param thread_local_dispatcher thread-local dispatcher
    * @param route_config_updated_cb callback to be called when the configuration update has been
-   * propagated to worker threads, or with a timed out result when `timeout` expired
-   * @param timeout how long the request may wait, if bounded. Requests for the same domain in
-   * flight together share the first one's timeout.
+   * propagated to worker threads, or timed out
+   * @param timeout how long the request may wait, if bounded; shared by requests in flight together
    * @return a handle, which may be null, that withdraws the request when destroyed.
    */
   virtual Common::CallbackHandlePtr
