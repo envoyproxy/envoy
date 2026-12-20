@@ -9,6 +9,6 @@ set -euo pipefail
 uncomment.sh "$1" --comment \
   --uncomment-regex '#include' \
   --uncomment-regex 'static .* kPassword\[\] = ' \
-  --uncomment-static-func-impl TestImpl \
+  --uncomment-func-impl TestImpl \
   --uncomment-gtest-func PKCS12Test TestPBES2 \
   --uncomment-gtest-func PKCS12Test TestNoEncryption \

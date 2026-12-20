@@ -1,4 +1,5 @@
 #include "envoy/common/platform.h"
+#include "envoy/config/core/v3/grpc_service.pb.h"
 
 #include "source/common/grpc/common.h"
 #include "source/common/http/headers.h"
@@ -118,6 +119,27 @@ TEST(GrpcContextTest, GetGrpcTimeout) {
   EXPECT_EQ(std::chrono::milliseconds(1000), Common::getGrpcTimeout(value_positive));
 
   // No leading whitespace are not enforced on decode so we don't test for them.
+}
+
+TEST(GrpcContextTest, GetGrpcTimeoutFromGrpcService) {
+  envoy::config::core::v3::GrpcService grpc_service;
+  EXPECT_EQ(std::nullopt, Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_seconds(0);
+  EXPECT_EQ(std::nullopt, Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_seconds(5);
+  EXPECT_EQ(std::chrono::milliseconds(5000), Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_seconds(0);
+  grpc_service.mutable_timeout()->set_nanos(250000000);
+  EXPECT_EQ(std::chrono::milliseconds(250), Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_nanos(500000);
+  EXPECT_EQ(std::chrono::milliseconds(1), Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_nanos(1);
+  EXPECT_EQ(std::chrono::milliseconds(1), Common::getGrpcTimeout(grpc_service));
 }
 
 TEST(GrpcCommonTest, GrpcStatusDetailsBin) {

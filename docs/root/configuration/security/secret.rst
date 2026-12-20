@@ -211,6 +211,8 @@ namespace. In addition, the following statistics are tracked in this namespace:
 
      key_rotation_failed, Total number of filesystem key rotations that failed outside of an SDS update.
 
+.. _config_secret_on_demand:
+
 On-demand certificates
 ----------------------
 
@@ -234,6 +236,31 @@ plane. A resource removal sent via the xDS response will cancel the data plane s
 specific secret name. When using the regular GRPC xDS protocol, the subscription for each mapped
 secret remains active until the removal of the parent resource (listener or cluster).
 
+When this extension is used with untrusted downstream clients and an unbounded number of secrets
+(e.g. SNI-based), it is recommended to apply cache limits on the number of pending and active
+secret subscriptions. When the limit is reached, new subscriptions may be denied or the old
+subscriptions may be evicted. The eviction algorithm is tenancy-aware and selects the tenant with
+the highest number of active secrets. Separately, an idle timeout should be used to regain the cache
+capacity from stale secret subscriptions.
+
+The active cache limit uses a work-conserving per-tenant variant of the SIEVE eviction algorithm
+(Zhang et al., NSDI '24) with lazy cross-tenant ownership transfer. Each tenant has a queue of the
+active secrets it owns, with the newest at the head, and a SIEVE hand that moves from the tail
+toward the head. Handshakes that select a cached secret mark it as visited. When a secret has to be
+evicted:
+
+* The tenant with the largest number of active secrets is selected (max-min fair sharing). Ties are
+  broken in favor of the tenant whose secret is being loaded, and otherwise rotate across the tied
+  tenants so that no tenant is always selected first.
+* The hand of the selected tenant inspects its current secret. If another tenant most recently
+  selected that secret and owns at least two fewer active secrets, the secret moves to that tenant's
+  queue instead of being evicted, which increments ``cert_ownership_transferred``.
+* Otherwise, a visited secret has its mark cleared and the hand moves on (lazy promotion), and the
+  first unvisited secret is evicted (quick demotion).
+
+Connections without a tenant ID share a single default tenant, which reduces the algorithm to
+global SIEVE.
+
 In addition to the standard SDS `subscription statistics <subscription_statistics>`, the following
 statistics are produced by the on-demand certificate extension. For downstream listeners, they are
 in the *listener.<stat_prefix>.on_demand_secret.* namespace. For upstream clusters, the stat prefix
@@ -245,7 +272,12 @@ is *cluster.<stat_prefix>.on_demand_secret.*.
 
      cert_requested, Counter, Total number of new SDS subscriptions created
      cert_updated, Counter, Total number of certificate updates
-     cert_active, Gauge, Number of active certificate subscriptions and certificates
+     cert_active, Gauge, Number of active and pending certificate subscriptions
+     cert_pending, Gauge, Number of pending certificate subscriptions
+     cert_pending_rejected, Counter, Number of denied certificate subscriptions due to ``max_pending_secrets``
+     cert_evicted, Counter, Number of evicted certificate subscriptions due to ``max_active_secrets``
+     cert_ownership_transferred, Counter, Number of lazy cache ownership re-assignments without eviction
+     cert_idle_expired, Counter, Number of expired and evicted certificate subscriptions due to ``idle_timeout``
 
 The certificate statistics of on-demand certificates, such as
 ``ssl.certificate.<cert_name>.selected``, are also in this namespace.

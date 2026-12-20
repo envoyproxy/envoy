@@ -29,6 +29,7 @@
 #include "source/common/router/scoped_config_impl.h"
 #include "source/common/stats/prefix_utility.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -194,6 +195,18 @@ ScopedRdsConfigSubscription::ScopedRdsConfigSubscription(
   });
 }
 
+ScopedRdsConfigSubscription::~ScopedRdsConfigSubscription() {
+  // When the subscription itself is destroyed, no active streams remain on its
+  // providers (and during server shutdown, worker dispatchers have already been
+  // destroyed). Drop leftover callbacks so helper destruction does not post to
+  // dead worker dispatchers.
+  for (const auto& entry : route_provider_by_scope_) {
+    if (entry.second != nullptr) {
+      entry.second->clearOnDemandUpdateCallbacks();
+    }
+  }
+}
+
 // Constructor for RdsRouteConfigProviderHelper when scope is eager loading.
 // Initialize RdsRouteConfigProvider by default.
 ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProviderHelper(
@@ -250,6 +263,11 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::runOnDemandUpdateCallback() {
+  // The workers are going away at shutdown, so nothing is posted to them.
+  if (parent_.factory_context_.threadLocal().isShutdown()) {
+    on_demand_requests_.clear();
+    return;
+  }
   on_demand_requests_.resolveAll(Http::RouteConfigUpdateResult(true));
 }
 
@@ -312,7 +330,7 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigRem
   route_provider_.reset();
   parent_.stats_.active_scopes_.dec();
   parent_.onRdsConfigUpdate(scope_name_, nullptr);
-  on_demand_requests_.resolveAll(Http::RouteConfigUpdateResult(true));
+  runOnDemandUpdateCallback();
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::maybeInitRdsConfigProvider() {
@@ -649,7 +667,8 @@ ScopedRdsConfigSubscription::detectUpdateConflictAndCleanupRemoved(
     const Protobuf::RepeatedPtrField<std::string>& removed_resources, std::string& exception_msg) {
   Protobuf::RepeatedPtrField<std::string> clean_removed_resources;
   // All the scope names to be removed or updated.
-  absl::flat_hash_set<std::string> updated_or_removed_scopes;
+  absl::flat_hash_set<absl::string_view> updated_or_removed_scopes;
+  updated_or_removed_scopes.reserve(removed_resources.size() + resources.size());
   for (const std::string& removed_resource : removed_resources) {
     updated_or_removed_scopes.insert(removed_resource);
   }
@@ -660,38 +679,51 @@ ScopedRdsConfigSubscription::detectUpdateConflictAndCleanupRemoved(
     updated_or_removed_scopes.insert(scoped_route.name());
   }
 
-  absl::flat_hash_map<uint64_t, std::string> scope_name_by_hash = scope_name_by_hash_;
-  absl::erase_if(scope_name_by_hash, [&updated_or_removed_scopes](const auto& key_name) {
-    auto const& [key, name] = key_name;
-    UNREFERENCED_PARAMETER(key);
-    return updated_or_removed_scopes.contains(name);
-  });
-  absl::flat_hash_map<std::string, envoy::config::route::v3::ScopedRouteConfiguration>
-      scoped_routes;
+  absl::flat_hash_set<absl::string_view> scoped_routes;
+  scoped_routes.reserve(resources.size());
+  absl::flat_hash_map<uint64_t, absl::string_view> new_scope_name_by_hash;
+  new_scope_name_by_hash.reserve(resources.size());
+  using Fragment = envoy::config::route::v3::ScopedRouteConfiguration::Key::Fragment;
   for (const auto& resource : resources) {
     // Throws (thus rejects all) on any error.
     const auto& scoped_route =
         Envoy::Protobuf::DynamicCastMessage<envoy::config::route::v3::ScopedRouteConfiguration>(
             resource.get().resource());
     const std::string& scope_name = scoped_route.name();
-    auto scope_config_inserted = scoped_routes.try_emplace(scope_name, std::move(scoped_route));
-    if (!scope_config_inserted.second) {
+    if (!scoped_routes.insert(scope_name).second) {
       exception_msg = fmt::format("duplicate scoped route configuration '{}' found", scope_name);
       return clean_removed_resources;
     }
-    envoy::config::route::v3::ScopedRouteConfiguration scoped_route_config =
-        scope_config_inserted.first->second;
-    const uint64_t key_fingerprint =
-        ScopedRouteInfo(std::move(scoped_route_config), nullptr).scopeKey().hash();
-    if (!scope_name_by_hash.try_emplace(key_fingerprint, scope_name).second) {
+    ScopeKey scope_key;
+    for (const auto& fragment : scoped_route.key().fragments()) {
+      switch (fragment.type_case()) {
+      case Fragment::TypeCase::kStringKey:
+        scope_key.addFragment(std::make_unique<StringKeyFragment>(fragment.string_key()));
+        break;
+      case Fragment::TypeCase::TYPE_NOT_SET: // LCOV_EXCL_LINE
+        PANIC("not implemented");            // LCOV_EXCL_LINE
+      }
+    }
+    const uint64_t key_fingerprint = scope_key.hash();
+    // Check for key conflict within the incoming batch itself.
+    if (!new_scope_name_by_hash.try_emplace(key_fingerprint, scope_name).second) {
       exception_msg =
           fmt::format("scope key conflict found, first scope is '{}', second scope is '{}'",
-                      scope_name_by_hash[key_fingerprint], scope_name);
+                      new_scope_name_by_hash[key_fingerprint], scope_name);
+      return clean_removed_resources;
+    }
+    // Check for key conflict against existing scopes that are not being updated or removed.
+    auto existing_iter = scope_name_by_hash_.find(key_fingerprint);
+    if (existing_iter != scope_name_by_hash_.end() &&
+        !updated_or_removed_scopes.contains(existing_iter->second)) {
+      exception_msg =
+          fmt::format("scope key conflict found, first scope is '{}', second scope is '{}'",
+                      existing_iter->second, scope_name);
       return clean_removed_resources;
     }
   }
 
-  // only remove resources that is not going to be updated.
+  // Only remove resources that are not going to be updated.
   for (const std::string& removed_resource : removed_resources) {
     if (!scoped_routes.contains(removed_resource)) {
       *clean_removed_resources.Add() = removed_resource;
@@ -716,6 +748,10 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
     if (!weak_subscription.lock()) {
       registration->done_ = true;
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
+      return;
+    }
+    if (factory_context_.threadLocal().isShutdown()) {
+      registration->done_ = true;
       return;
     }
 

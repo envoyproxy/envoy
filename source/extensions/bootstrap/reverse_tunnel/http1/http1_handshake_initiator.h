@@ -19,8 +19,6 @@
 #include "source/extensions/bootstrap/reverse_tunnel/common/handshake_initiator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 
-#include "absl/status/status.h"
-
 namespace Envoy {
 namespace Extensions {
 namespace Bootstrap {
@@ -73,7 +71,7 @@ public:
                           Http1InitiatorFramingConstSharedPtr framing);
 
   // InitiatorHandshake overrides
-  absl::Status start(std::optional<int64_t> initiation_time_ms) override;
+  void start(std::optional<int64_t> initiation_time_ms) override;
   void onData(Buffer::Instance& buffer) override;
   void cancel() override;
   Buffer::InstancePtr takeResidual() override;

@@ -2,6 +2,7 @@
 
 #include "envoy/registry/registry.h"
 
+#include "source/common/grpc/common.h"
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_http_impl.h"
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_impl.h"
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_proto_descriptors.h"
@@ -42,8 +43,8 @@ OpenTelemetrySinkFactory::createStatsSink(const Protobuf::Message& config,
             grpc_service, server.scope(), false);
     RETURN_IF_NOT_OK_REF(client_or_error.status());
     std::shared_ptr<OtlpMetricsExporter> grpc_metrics_exporter =
-        std::make_shared<OpenTelemetryGrpcMetricsExporterImpl>(otlp_options,
-                                                               client_or_error.value());
+        std::make_shared<OpenTelemetryGrpcMetricsExporterImpl>(
+            otlp_options, client_or_error.value(), Grpc::Common::getGrpcTimeout(grpc_service));
 
     return std::make_unique<OpenTelemetrySink>(
         otlp_metrics_flusher, grpc_metrics_exporter,

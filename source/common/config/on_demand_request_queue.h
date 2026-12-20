@@ -131,6 +131,17 @@ public:
     flush(batch);
   }
 
+  /** Removes all the requests without resolving them. */
+  void clear() {
+    for (auto& [key, group] : groups_) {
+      for (auto& request : group.requests_) {
+        release(request);
+      }
+    }
+    groups_.clear();
+    size_ = 0;
+  }
+
   /** Resolves, and removes, all the requests. */
   void resolveAll(const Result& result) {
     Requests requests;

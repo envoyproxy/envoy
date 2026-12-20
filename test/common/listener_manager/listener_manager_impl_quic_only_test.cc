@@ -593,7 +593,8 @@ udp_listener_config:
 
 #if defined(ENVOY_ENABLE_QUIC)
   EXPECT_THROW_WITH_REGEX(addOrUpdateListener(listener_proto), EnvoyException,
-                          "wrong transport socket config specified for quic transport socket");
+                          "Unable to unpack as "
+                          "envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport");
 #else
   EXPECT_THROW_WITH_REGEX(addOrUpdateListener(listener_proto), EnvoyException,
                           "QUIC is configured but not enabled in the build.");

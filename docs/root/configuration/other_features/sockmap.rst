@@ -27,12 +27,12 @@ interrupted.
 Building Envoy with sockmap support
 -----------------------------------
 
-The eBPF datapath is only compiled when Envoy is built with ``--define=sockmap=enabled``, which
-links ``libbpf``:
+The eBPF datapath is only compiled when Envoy is built with ``--//bazel:enable_sockmap=True``,
+which links ``libbpf``:
 
 .. code-block:: bash
 
-  bazel build --define=sockmap=enabled //source/exe:envoy-static
+  bazel build --//bazel:enable_sockmap=True //source/exe:envoy-static
 
 Default builds compile a no-op stub instead. The extension is still registered, so configuring
 ``bpf_program_path`` in a default build logs a warning and leaves every socket on the standard
