@@ -53,7 +53,9 @@ enum class Result {
                                   // connection does not reset.
   LocalOriginRequestComplete,     // The upstream response finished (end_stream was received, with
                                   // any status), or an HTTP upstream forwarded its response
-                                  // headers. With split_external_local_origin_errors this resets
+                                  // headers. Only a response that came through the upstream codec
+                                  // counts: headers an upstream HTTP filter sends itself don't.
+                                  // With split_external_local_origin_errors this resets
                                   // both the connection level and the request level consecutive
                                   // local origin failure counts. It does not count towards success
                                   // rate, so also report the response result as usual.

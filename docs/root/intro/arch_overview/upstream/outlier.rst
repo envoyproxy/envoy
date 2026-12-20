@@ -157,8 +157,10 @@ Connection level failures (connect failures and connect timeouts) and request le
 request but timed out before responding) are counted separately, and each counter ejects the host when it reaches the
 threshold. A successful connection resets only the connection level count. A completed response that the router forwards
 downstream (``end_stream``, with any status) resets both, and so do the response headers of an HTTP upstream, because a
-streaming response that the client cancels or the host resets never completes. Responses the router retries or redirects
-don't reset the count. A request the upstream resets still counts as a connection level failure. For example, a host
+streaming response that the client cancels or the host resets never completes. The response has to come through the
+upstream codec: headers that an upstream HTTP filter sends itself, such as an ext_proc immediate response, reset
+nothing. Responses the router retries or redirects don't reset the count. A request the upstream resets still counts as
+a connection level failure. For example, a host
 that accepts connections but never answers requests is ejected after the threshold is reached, even though every new
 connection succeeds.
 

@@ -2208,15 +2208,15 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
     return;
   }
 
-  // An HTTP upstream that forwards response headers has answered the request, so report
-  // LocalOriginRequestComplete here, past the retry checks. It resets both the connection level and
-  // the request level failure counts, so pre-header timeouts don't pile up on a host that keeps
-  // answering. Waiting for end_stream isn't enough: an upgraded stream never ends with a normal
-  // completed response (an HTTP/1 one always ends in a reset), and a streaming response the client
-  // cancels or the host resets never reaches it. A response that ends on these headers is reported
-  // by onUpstreamComplete() instead. Require an HTTP upstream: a TCP or UDP upstream that
-  // terminates the stream reports no protocol, and its response headers are Envoy's own, so the
-  // host never answered.
+  // An HTTP upstream that forwards response headers through the upstream codec has answered the
+  // request, so report LocalOriginRequestComplete here, past the retry checks. It resets both the
+  // connection level and the request level failure counts, so pre-header timeouts don't pile up on
+  // a host that keeps answering. Waiting for end_stream isn't enough: an upgraded stream never ends
+  // with a normal completed response (an HTTP/1 one always ends in a reset), and a streaming
+  // response the client cancels or the host resets never reaches it. A response that ends on these
+  // headers is reported by onUpstreamComplete() instead. Require an HTTP upstream: a TCP or UDP
+  // upstream that terminates the stream reports no protocol, and its response headers are Envoy's
+  // own, so the host never answered.
   if (!end_stream && !upstream_filter_local_reply &&
       upstream_request.streamInfo().protocol().has_value() &&
       hostResponseStarted(upstream_request) &&
@@ -2380,7 +2380,8 @@ void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
   if (!upstream_filter_local_reply && hostResponseStarted(upstream_request) &&
       ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
-    // The upstream finished its response, so request level local origin failures are over.
+    // The response finished and came through the upstream codec, so request level local origin
+    // failures are over.
     updateOutlierDetection(Upstream::Outlier::Result::LocalOriginRequestComplete, upstream_request,
                            std::nullopt);
   }
