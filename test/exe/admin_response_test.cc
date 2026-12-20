@@ -441,17 +441,18 @@ TEST_F(AdminStreamingTest, ReleaseOffMainThreadWhileRunning) {
   EXPECT_TRUE(quitAndWait());
 }
 
-// After termination the main dispatcher no longer runs, so the request is
-// destroyed on the releasing thread.
+// Termination runs on the main thread while the server is still alive, and releases the request
+// there, so a response released afterwards, on any thread, no longer holds the request's stats.
 TEST_F(AdminStreamingTest, ReleaseOffMainThreadAfterTermination) {
   recordRequestDestruction();
   AdminResponseSharedPtr response = streamingResponse();
   waitForHeaders(response);
+  const Thread::ThreadId main_thread_id = syncWithMainThread();
   EXPECT_TRUE(quitAndWait());
-  EXPECT_EQ(1, response.use_count());
-  const Thread::ThreadId release_thread_id = releaseOnNewThread(std::move(response));
   EXPECT_TRUE(request_destroyed_.HasBeenNotified());
-  EXPECT_EQ(release_thread_id, request_destroyed_thread_id_);
+  EXPECT_EQ(main_thread_id, request_destroyed_thread_id_);
+  EXPECT_EQ(1, response.use_count());
+  releaseOnNewThread(std::move(response));
 }
 
 } // namespace Envoy

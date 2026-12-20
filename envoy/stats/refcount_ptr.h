@@ -153,7 +153,9 @@ public:
 
   /**
    * Decrements the reference count.
-   * @return true if the reference count has gone to zero, so the object should be freed.
+   * @return true if the caller must now free the object. An implementation can instead take over
+   *         freeing an object whose count reached zero, as when it defers the deletion to another
+   *         thread, and return false.
    */
   virtual bool decRefCount() PURE;
 

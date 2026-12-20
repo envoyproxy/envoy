@@ -96,11 +96,16 @@ bool AdminResponse::cancelled() const {
 // resulting in 503 and an empty body.
 void AdminResponse::terminate() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // Requests may hold stats, which must be released on the main thread while the server is alive.
+  // Once terminated, the response may be released on any thread, even after the server is
+  // destroyed, so release the request here. It is destroyed after the lock is released.
+  Server::Admin::RequestPtr request;
   absl::MutexLock lock(mutex_);
   if (!terminated_) {
     terminated_ = true;
     sendErrorLockHeld();
     sendAbortChunkLockHeld();
+    request = std::move(request_);
   }
 }
 

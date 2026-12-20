@@ -56,6 +56,11 @@ This implementation is complicated so here is a rough overview of the threading 
    module stats iterator, should release them on the main thread, or off it with
    `Stats::releaseOnMainThreadIfLast()`, which drops every reference that is not the last one to
    its stat right away and posts only the others to the main thread.
+ * Main-thread code, such as a stats sink during a flush, can read stats by reference without
+   holding a reference count, but only within the main-thread callback that found them, and only
+   if that callback frees no stats. The deferred deleter and scope cleanup completions free stats
+   in later main-thread callbacks, so code that keeps a stat across callbacks must hold a
+   reference to it.
  * Scopes use a unique incrementing ID for the cache key. This ensures that if a new scope is
    created at the same address as a recently deleted scope, cache references will not accidentally
    reference the old scope which may be about to be cache flushed.

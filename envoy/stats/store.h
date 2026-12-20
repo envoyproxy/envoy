@@ -76,6 +76,9 @@ public:
   // to their stats, possibly the last ones to stats of deleted scopes. Once a store has initialized
   // threading, release the lists on the main thread: a store defers the deletion of stats released
   // elsewhere to the main thread, but debug builds assert unless an evictable scope held the stat.
+  // Stats visited by reference, as by forEachCounter(), may be read only within the main-thread
+  // callback that visits them, and only if that callback frees no stats, since deferred deletions
+  // and scope cleanup completions free stats in later main-thread callbacks.
 
   /**
    * @return a list of all known counters.

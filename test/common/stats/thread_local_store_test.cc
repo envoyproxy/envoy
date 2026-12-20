@@ -3995,9 +3995,9 @@ TEST_F(StatsThreadLocalStoreMainThreadDeletionTest, ScopeReleasedOnUnregisteredT
   EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
 }
 
-// Code outside the scopes, such as a retained stats sink snapshot, can hold the last reference to
-// a stat, as when an evictable scope evicts it. If that code releases the reference on another
-// thread, the stat must still be deleted on the main thread. The main thread runs a real
+// Code outside the scopes, such as a bootstrap dynamic module stats iterator, can hold the last
+// reference to a stat, as when an evictable scope evicts it. If that code releases the reference on
+// another thread, the stat must still be deleted on the main thread. The main thread runs a real
 // dispatcher, driven by the test thread.
 class StatsThreadLocalStoreDeferredDeletionTest : public testing::Test {
 protected:

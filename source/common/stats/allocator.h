@@ -154,8 +154,11 @@ public:
 #ifndef NDEBUG
   /**
    * While enabled, debug builds assert that stats from this allocator are destroyed on the main
-   * thread, so main-thread code such as stats sinks and admin handlers can hold stats by
-   * reference without racing their deletion. Release builds compile the check out.
+   * thread. Release builds compile the check out. Main-thread code such as a stats sink can then
+   * read stats by reference, without holding a reference count, but only within the main-thread
+   * callback that found them, and only if that callback frees no stats: the deferred deleter and
+   * scope cleanup completions free stats in later main-thread callbacks, so a stat found in an
+   * earlier callback may since have been released and queued for deletion.
    * `ThreadLocalStoreImpl` enables this while stats threading is active. An allocator used without
    * stats threading, such as the one owned by `IsolatedStoreImpl`, leaves it disabled.
    */
