@@ -2,6 +2,7 @@
 
 #include "envoy/server/admin.h"
 
+#include "source/common/stats/store_snapshot.h"
 #include "source/server/admin/stats_params.h"
 #include "source/server/admin/stats_render.h"
 #include "source/server/admin/utils.h"
@@ -15,8 +16,8 @@ namespace Server {
 // Captures context for a streaming request, implementing the AdminHandler interface.
 class StatsRequest : public Admin::Request {
   using ScopeVec = std::vector<Stats::ConstScopeSharedPtr>;
-  using StatOrScopes = absl::variant<ScopeVec, Stats::TextReadoutSharedPtr, Stats::CounterSharedPtr,
-                                     Stats::GaugeSharedPtr, Stats::HistogramSharedPtr>;
+  using StatOrScopes = absl::variant<ScopeVec, Stats::TextReadout*, Stats::Counter*, Stats::Gauge*,
+                                     Stats::Histogram*>;
 
   // Ordered to match the StatsOrScopes variant.
   enum class StatOrScopesIndex { Scopes, TextReadout, Counter, Gauge, Histogram };
@@ -108,6 +109,8 @@ private:
   std::unique_ptr<StatsRender> render_;
   Stats::Store& stats_;
   ScopeVec scopes_;
+  // Holds the stats that `stat_map_` points to, from the scopes expanded in the current phase.
+  Stats::ScopeSnapshot held_stats_;
   absl::btree_map<std::string, StatOrScopes> stat_map_;
   Phase phase_{Phase::TextReadouts};
   uint64_t phase_stat_count_{0};

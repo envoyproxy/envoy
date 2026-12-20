@@ -11,6 +11,7 @@
 #include "source/common/common/base64.h"
 #include "source/common/protobuf/utility.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/config/utility.h"
 #include "test/integration/http_integration.h"
 #include "test/integration/server.h"
@@ -309,7 +310,7 @@ typed_config:
   // Finds the single istiocustom counter for `metric` in `store`.
   static Stats::CounterSharedPtr istioCounter(Stats::Store& store, absl::string_view metric) {
     const std::string extracted = absl::StrCat("istiocustom.", metric);
-    for (const auto& counter : store.counters()) {
+    for (const auto& counter : Stats::TestUtil::counters(store)) {
       if (counter->tagExtractedName() == extracted) {
         return counter;
       }

@@ -27,6 +27,7 @@
 #include "source/server/options_impl_base.h"
 #include "source/server/server.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/integration/server_stats.h"
 #include "test/integration/tcp_dump.h"
 #include "test/test_common/test_time_system.h"
@@ -380,22 +381,22 @@ public:
   const SymbolTable& constSymbolTable() const override { return store_.constSymbolTable(); }
   SymbolTable& symbolTable() override { return store_.symbolTable(); }
 
-  // Stats::Store
-  std::vector<CounterSharedPtr> counters() const override {
+  // Lists the stats of the store; see `TestUtil::counters()`.
+  std::vector<CounterSharedPtr> counters() const {
     Thread::LockGuard lock(lock_);
-    return store_.counters();
+    return TestUtil::counters(store_);
   }
-  std::vector<GaugeSharedPtr> gauges() const override {
+  std::vector<GaugeSharedPtr> gauges() const {
     Thread::LockGuard lock(lock_);
-    return store_.gauges();
+    return TestUtil::gauges(store_);
   }
-  std::vector<ParentHistogramSharedPtr> histograms() const override {
+  std::vector<ParentHistogramSharedPtr> histograms() const {
     Thread::LockGuard lock(lock_);
-    return store_.histograms();
+    return TestUtil::histograms(store_);
   }
-  std::vector<TextReadoutSharedPtr> textReadouts() const override {
+  std::vector<TextReadoutSharedPtr> textReadouts() const {
     Thread::LockGuard lock(lock_);
-    return store_.textReadouts();
+    return TestUtil::textReadouts(store_);
   }
 
   bool iterate(const IterateFn<Counter>& fn) const override { return store_.iterate(fn); }
@@ -603,12 +604,16 @@ public:
     return TestUtility::findHistogram(statStore(), name);
   }
 
-  std::vector<Stats::CounterSharedPtr> counters() override { return statStore().counters(); }
+  std::vector<Stats::CounterSharedPtr> counters() override {
+    return Stats::TestUtil::counters(statStore());
+  }
 
-  std::vector<Stats::GaugeSharedPtr> gauges() override { return statStore().gauges(); }
+  std::vector<Stats::GaugeSharedPtr> gauges() override {
+    return Stats::TestUtil::gauges(statStore());
+  }
 
   std::vector<Stats::ParentHistogramSharedPtr> histograms() override {
-    return statStore().histograms();
+    return Stats::TestUtil::histograms(statStore());
   }
 
   // ListenerHooks

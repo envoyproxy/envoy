@@ -40,6 +40,7 @@ envoy_cc_library(
         "@envoy//source/common/common:thread_impl_lib_posix",
         "@envoy//source/common/common:utility_lib",
         "@envoy//source/common/runtime:runtime_lib",
+        "@envoy//source/common/stats:store_snapshot_lib",
         "@envoy_build_config//:extension_registry",
     ],
 )

@@ -2,9 +2,11 @@
 
 // This file provides host-side implementations for ABI callbacks specific to bootstrap extensions.
 
+#include <string>
 #include <vector>
 
 #include "envoy/server/admin.h"
+#include "envoy/stats/store.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/thread.h"
@@ -42,6 +44,50 @@ absl::string_view serializeMetricName(const Envoy::Stats::Metric& metric,
     symbol_table.serializeToBuffer(stat_name, buffer.data(), buffer.size());
   }
   return absl::string_view(buffer.data(), required);
+}
+
+// The serialized names and the values of a store's counters or gauges, copied so that a module can
+// iterate them with no stats lock held, and without holding references to the stats.
+struct StatNamesAndValues {
+  struct Entry {
+    size_t name_offset;
+    size_t name_size;
+    uint64_t value;
+  };
+  std::string names;
+  std::vector<Entry> entries;
+};
+
+// Copies the names and values of the stats that `for_each`, such as `Store::forEachCounter`,
+// visits. The store's lock is held only while copying.
+template <class StatType>
+StatNamesAndValues
+copyNamesAndValues(const Envoy::Stats::Store& store,
+                   void (Envoy::Stats::Store::*for_each)(Envoy::Stats::SizeFn,
+                                                         Envoy::Stats::StatFn<StatType>) const) {
+  StatNamesAndValues copy;
+  std::vector<char> name_buffer;
+  (store.*for_each)([&copy](size_t size) { copy.entries.reserve(size); },
+                    [&copy, &name_buffer](StatType& stat) {
+                      const absl::string_view name = serializeMetricName(stat, name_buffer);
+                      copy.entries.push_back({copy.names.size(), name.size(), stat.value()});
+                      copy.names.append(name.data(), name.size());
+                    });
+  return copy;
+}
+
+// Calls `iterator_fn` with each copied name and value, until it returns Stop.
+template <class IteratorFn>
+void iterateNamesAndValues(const StatNamesAndValues& copy, IteratorFn iterator_fn,
+                           void* user_data) {
+  for (const StatNamesAndValues::Entry& entry : copy.entries) {
+    envoy_dynamic_module_type_envoy_buffer name_buf{copy.names.data() + entry.name_offset,
+                                                    entry.name_size};
+    if (iterator_fn(name_buf, entry.value, user_data) ==
+        envoy_dynamic_module_type_stats_iteration_action_Stop) {
+      break;
+    }
+  }
 }
 
 } // namespace
@@ -136,9 +182,9 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_counter_value(
   thread_local std::vector<char> name_buffer;
   bool found = false;
   Envoy::Stats::IterateFn<Envoy::Stats::Counter> counter_callback =
-      [&name_view, &found, value_ptr](const Envoy::Stats::CounterSharedPtr& counter) -> bool {
-    if (serializeMetricName(*counter, name_buffer) == name_view) {
-      *value_ptr = counter->value();
+      [&name_view, &found, value_ptr](Envoy::Stats::Counter& counter) -> bool {
+    if (serializeMetricName(counter, name_buffer) == name_view) {
+      *value_ptr = counter.value();
       found = true;
       return false; // Stop iteration.
     }
@@ -159,9 +205,9 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_gauge_value(
   thread_local std::vector<char> name_buffer;
   bool found = false;
   Envoy::Stats::IterateFn<Envoy::Stats::Gauge> gauge_callback =
-      [&name_view, &found, value_ptr](const Envoy::Stats::GaugeSharedPtr& gauge) -> bool {
-    if (serializeMetricName(*gauge, name_buffer) == name_view) {
-      *value_ptr = gauge->value();
+      [&name_view, &found, value_ptr](Envoy::Stats::Gauge& gauge) -> bool {
+    if (serializeMetricName(gauge, name_buffer) == name_view) {
+      *value_ptr = gauge.value();
       found = true;
       return false; // Stop iteration.
     }
@@ -200,20 +246,11 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
   auto* extension = static_cast<DynamicModuleBootstrapExtension*>(extension_envoy_ptr);
   Envoy::Stats::Store& stats_store = extension->statsStore();
 
-  // Snapshot the counters so the module callback runs without the allocator lock held. A stats call
-  // from the callback would otherwise re-enter the non-recursive allocator lock and deadlock. The
-  // snapshot holds a reference to each counter so it stays alive during iteration, and a local name
-  // buffer keeps a nested iteration from clobbering it.
-  const std::vector<Envoy::Stats::CounterSharedPtr> counters = stats_store.counters();
-  std::vector<char> name_buffer;
-  for (const auto& counter : counters) {
-    absl::string_view name = serializeMetricName(*counter, name_buffer);
-    envoy_dynamic_module_type_envoy_buffer name_buf{name.data(), name.size()};
-    if (iterator_fn(name_buf, counter->value(), user_data) ==
-        envoy_dynamic_module_type_stats_iteration_action_Stop) {
-      break;
-    }
-  }
+  // Iterate a copy of the counters' names and values. The module callback then runs without the
+  // allocator lock held, so a stats call from it cannot deadlock on that non-recursive lock, and
+  // with no references to the counters, which would otherwise be released on the module's thread.
+  iterateNamesAndValues(copyNamesAndValues(stats_store, &Envoy::Stats::Store::forEachCounter),
+                        iterator_fn, user_data);
 }
 
 void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
@@ -222,20 +259,9 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
   auto* extension = static_cast<DynamicModuleBootstrapExtension*>(extension_envoy_ptr);
   Envoy::Stats::Store& stats_store = extension->statsStore();
 
-  // Snapshot the gauges so the module callback runs without the allocator lock held. A stats call
-  // from the callback would otherwise re-enter the non-recursive allocator lock and deadlock. The
-  // snapshot holds a reference to each gauge so it stays alive during iteration, and a local name
-  // buffer keeps a nested iteration from clobbering it.
-  const std::vector<Envoy::Stats::GaugeSharedPtr> gauges = stats_store.gauges();
-  std::vector<char> name_buffer;
-  for (const auto& gauge : gauges) {
-    absl::string_view name = serializeMetricName(*gauge, name_buffer);
-    envoy_dynamic_module_type_envoy_buffer name_buf{name.data(), name.size()};
-    if (iterator_fn(name_buf, gauge->value(), user_data) ==
-        envoy_dynamic_module_type_stats_iteration_action_Stop) {
-      break;
-    }
-  }
+  // Iterate a copy of the gauges' names and values, as iterate_counters does.
+  iterateNamesAndValues(copyNamesAndValues(stats_store, &Envoy::Stats::Store::forEachGauge),
+                        iterator_fn, user_data);
 }
 
 void envoy_dynamic_module_callback_bootstrap_extension_get_active_resource_names(

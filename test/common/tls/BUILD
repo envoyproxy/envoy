@@ -182,6 +182,7 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//test/common/stats:stat_test_utility_lib",
         "ssl_certs_test_lib",
         ":ssl_test_utils",
         "//source/common/common:base64_lib",

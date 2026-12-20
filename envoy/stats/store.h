@@ -73,32 +73,13 @@ public:
   virtual void deliverHistogramToSinks(const Histogram& histogram, uint64_t value) PURE;
 
   /**
-   * @return a list of all known counters.
-   */
-  virtual std::vector<CounterSharedPtr> counters() const PURE;
-
-  /**
-   * @return a list of all known gauges.
-   */
-  virtual std::vector<GaugeSharedPtr> gauges() const PURE;
-
-  /**
-   * @return a list of all known text readouts.
-   */
-  virtual std::vector<TextReadoutSharedPtr> textReadouts() const PURE;
-
-  /**
-   * @return a list of all known histograms.
-   */
-  virtual std::vector<ParentHistogramSharedPtr> histograms() const PURE;
-
-  /**
    * Iterate over all stats. Note, that implementations can potentially hold on
    * to a mutex that will deadlock if the passed in functors try to create or
    * delete a stat. Also note that holding onto the stat or scope reference
    * after forEach* is not supported, as scope/stat deletions can occur in any
    * thread. Implementation locks ensures the stat/scope is valid until the
-   * f_stat returns.
+   * f_stat returns. To read every stat of a store after the iteration, such as
+   * across main-thread callbacks, capture them in a `Stats::StoreSnapshot`.
    *
    * @param f_size functor that is provided the current number of all
    * stats. Note that this is called only once, prior to any calls to f_stat.

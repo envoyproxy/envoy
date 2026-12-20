@@ -146,7 +146,9 @@ envoy_cc_test_library(
     srcs = ["stat_test_utility.cc"],
     hdrs = ["stat_test_utility.h"],
     deps = [
+        "//envoy/stats:refcount_ptr_interface",
         "//envoy/stats:stats_interface",
+        "//envoy/stats:store_interface",
         "//source/common/common:assert_lib",
         "//source/common/memory:stats_lib",
         "//source/common/stats:isolated_store_lib",
@@ -162,6 +164,19 @@ envoy_cc_test(
     deps = [
         ":stat_test_utility_lib",
         "//source/common/stats:isolated_store_lib",
+    ],
+)
+
+envoy_cc_test(
+    name = "store_snapshot_test",
+    srcs = ["store_snapshot_test.cc"],
+    deps = [
+        ":stat_test_utility_lib",
+        "//source/common/stats:allocator_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//source/common/stats:store_snapshot_lib",
+        "//source/common/stats:symbol_table_lib",
+        "//source/common/stats:thread_local_store_lib",
     ],
 )
 

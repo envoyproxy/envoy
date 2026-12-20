@@ -40,8 +40,12 @@ public:
   void deliverHistogramToSinks(const Histogram&, uint64_t) override {}
   ScopeSharedPtr rootScope() override;
   ConstScopeSharedPtr constRootScope() const override;
-  std::vector<CounterSharedPtr> counters() const override { return counters_.toVector(); }
-  std::vector<GaugeSharedPtr> gauges() const override {
+
+  // Lists the stats of the store. An isolated store never deletes its stats, so the returned
+  // references keep them alive only past the store's destruction: the store must outlive the
+  // returned vectors.
+  std::vector<CounterSharedPtr> counters() const { return counters_.toVector(); }
+  std::vector<GaugeSharedPtr> gauges() const {
     // TODO(jmarantz): should we filter out gauges where
     // gauge.importMode() != Gauge::ImportMode::Uninitialized ?
     // I don't think this matters because that should only occur for gauges
@@ -49,12 +53,10 @@ public:
     // never be transmitted that way.
     return gauges_.toVector();
   }
-  std::vector<ParentHistogramSharedPtr> histograms() const override {
+  std::vector<ParentHistogramSharedPtr> histograms() const {
     return std::vector<ParentHistogramSharedPtr>{};
   }
-  std::vector<TextReadoutSharedPtr> textReadouts() const override {
-    return text_readouts_.toVector();
-  }
+  std::vector<TextReadoutSharedPtr> textReadouts() const { return text_readouts_.toVector(); }
 
   void forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const override {
     counters_.forEachStat(f_size, f_stat);
@@ -246,7 +248,7 @@ private:
 
     bool iterate(const IterateFn<Base>& fn) const {
       for (auto& stat : stats_) {
-        if (!fn(stat.second)) {
+        if (!fn(*stat.second)) {
           return false;
         }
       }
@@ -450,8 +452,8 @@ protected:
     if (!prefix_str.empty() && !absl::EndsWith(prefix_str, ".")) {
       prefix_str += ".";
     }
-    return [fn, prefix_str](const RefcountPtr<StatType>& stat) -> bool {
-      return !absl::StartsWith(stat->name(), prefix_str) || fn(stat);
+    return [fn, prefix_str](StatType& stat) -> bool {
+      return !absl::StartsWith(stat.name(), prefix_str) || fn(stat);
     };
   }
 

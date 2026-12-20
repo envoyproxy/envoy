@@ -242,5 +242,27 @@ TEST_F(StatsRequestTest, ShouldShowMetric) {
   }
 }
 
+// Stats in an evictable scope can be evicted between chunks, while the request still holds
+// pointers to the ones it has not rendered yet.
+TEST_F(StatsRequestTest, EvictionBetweenChunks) {
+  Stats::ScopeSharedPtr scope = store_.rootScope()->createScope("scope", /*evictable=*/true);
+  for (uint32_t i = 0; i < 100; ++i) {
+    scope->counterFromString(absl::StrCat("c", i));
+  }
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(100);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  Buffer::OwnedImpl data;
+  ASSERT_TRUE(request->nextChunk(data));
+  // The counters were never used, so this evicts them, freeing the ones that only the scope
+  // referenced.
+  store_.evictUnused();
+  while (request->nextChunk(data)) {
+  }
+  EXPECT_THAT(data.toString(), testing::HasSubstr("scope.c99: 0"));
+}
+
 } // namespace Server
 } // namespace Envoy

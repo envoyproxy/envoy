@@ -183,11 +183,6 @@ public:
   bool iterate(const IterateFn<Histogram>& fn) const override { return iterHelper(fn); }
   bool iterate(const IterateFn<TextReadout>& fn) const override { return iterHelper(fn); }
 
-  std::vector<CounterSharedPtr> counters() const override;
-  std::vector<GaugeSharedPtr> gauges() const override;
-  std::vector<TextReadoutSharedPtr> textReadouts() const override;
-  std::vector<ParentHistogramSharedPtr> histograms() const override;
-
   void forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const override;
   void forEachGauge(SizeFn f_size, StatFn<Gauge> f_stat) const override;
   void forEachTextReadout(SizeFn f_size, StatFn<TextReadout> f_stat) const override;
@@ -376,7 +371,7 @@ private:
 
     template <class StatMap, class StatFn> bool iterHelper(StatFn fn, const StatMap& map) const {
       for (auto& iter : map) {
-        if (!fn(iter.second)) {
+        if (!fn(*iter.second)) {
           return false;
         }
       }

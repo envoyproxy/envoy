@@ -133,7 +133,7 @@ stats_tags:
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
 
-  uint64_t numHistograms() const { return store_.histograms().size(); }
+  uint64_t numHistograms() const { return Stats::TestUtil::histograms(store_).size(); }
 
   uint64_t numCounters() const {
     uint64_t count = 0;

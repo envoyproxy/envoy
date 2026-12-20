@@ -1,5 +1,8 @@
 #pragma once
 
+#include <vector>
+
+#include "envoy/stats/refcount_ptr.h"
 #include "envoy/stats/store.h"
 
 #include "source/common/stats/isolated_store_impl.h"
@@ -16,6 +19,16 @@ namespace Stats {
 // Helper methods to facilitate using testing::ElementsAre with bucket vectors.
 bool operator==(const ParentHistogram::Bucket& a, const ParentHistogram::Bucket& b);
 std::ostream& operator<<(std::ostream& out, const ParentHistogram::Bucket& bucket);
+
+// Lets tests take a reference on an existing stat, which `RefcountPtr` reserves
+// for the stats system, so that tests can list the stats of a store; see
+// `TestUtil::counters()`.
+class RefcountPtrTestPeer {
+public:
+  template <class StatType> static RefcountPtr<StatType> takeReference(StatType& stat) {
+    return RefcountPtr<StatType>(&stat);
+  }
+};
 
 namespace TestUtil {
 
@@ -63,6 +76,21 @@ class SymbolTableProvider {
 public:
   TestSymbolTable global_symbol_table_;
 };
+
+/**
+ * Lists the counters, gauges, text readouts, or histograms of a store, for tests
+ * to inspect; production code iterates with `Store::forEach*()` instead. The
+ * store's scopes still own the stats: the vector holds extra references that
+ * keep the listed stats alive after their scopes release them, so drop it on
+ * the main or test thread, where stats are released.
+ *
+ * @param store the store whose stats to list.
+ * @return a reference to each stat of the type in the store.
+ */
+std::vector<CounterSharedPtr> counters(const Store& store);
+std::vector<GaugeSharedPtr> gauges(const Store& store);
+std::vector<TextReadoutSharedPtr> textReadouts(const Store& store);
+std::vector<ParentHistogramSharedPtr> histograms(const Store& store);
 
 // Helper class to use in lieu of an actual Stats::Store for doing lookups by
 // name. The intent is to remove the deprecated Scope::counter(const

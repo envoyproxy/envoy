@@ -43,6 +43,7 @@
 #include "source/extensions/transport_sockets/tls/cert_selectors/on_demand/fair_sieve_cache.h"
 #include "source/server/generic_factory_context.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/secret/mocks.h"
@@ -1113,7 +1114,7 @@ TEST_F(OnDemandSecretManagerTest, FilterChainUpdateDoesNotLeakSharedGaugesInThre
   fc1_scope.reset();
 
   auto read_store_gauge = [&](absl::string_view full_name) -> std::optional<uint64_t> {
-    for (const auto& gauge : store.gauges()) {
+    for (const auto& gauge : Stats::TestUtil::gauges(store)) {
       if (gauge->name() == full_name) {
         return gauge->value();
       }

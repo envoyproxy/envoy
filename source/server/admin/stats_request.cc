@@ -133,23 +133,23 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
       populateStatsForCurrentPhase(absl::get<ScopeVec>(variant));
       break;
     case StatOrScopesIndex::TextReadout:
-      renderStat<Stats::TextReadoutSharedPtr>(iter->first, response, variant);
+      renderStat<Stats::TextReadout>(iter->first, response, variant);
       stat_map_.erase(iter);
       ++phase_stat_count_;
       break;
     case StatOrScopesIndex::Counter:
-      renderStat<Stats::CounterSharedPtr>(iter->first, response, variant);
+      renderStat<Stats::Counter>(iter->first, response, variant);
       stat_map_.erase(iter);
       ++phase_stat_count_;
       break;
     case StatOrScopesIndex::Gauge:
-      renderStat<Stats::GaugeSharedPtr>(iter->first, response, variant);
+      renderStat<Stats::Gauge>(iter->first, response, variant);
       stat_map_.erase(iter);
       ++phase_stat_count_;
       break;
     case StatOrScopesIndex::Histogram: {
-      auto histogram = absl::get<Stats::HistogramSharedPtr>(variant);
-      auto parent_histogram = dynamic_cast<Stats::ParentHistogram*>(histogram.get());
+      auto histogram = absl::get<Stats::Histogram*>(variant);
+      auto parent_histogram = dynamic_cast<Stats::ParentHistogram*>(histogram);
       if (parent_histogram != nullptr) {
         render_->generate(response, iter->first, *parent_histogram);
         ++phase_stat_count_;
@@ -163,6 +163,9 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
 
 void StatsRequest::startPhase() {
   ASSERT(stat_map_.empty());
+
+  // The stats of the previous phase have all been rendered, so stop holding them.
+  held_stats_.clear();
 
   // Insert all the scopes in the alphabetically ordered map. As we iterate
   // through the map we'll erase the scopes and replace them with the stats held
@@ -196,9 +199,9 @@ void StatsRequest::populateStatsForCurrentPhase(const ScopeVec& scope_vec) {
 }
 
 template <class StatType> void StatsRequest::populateStatsFromScopes(const ScopeVec& scope_vec) {
-  Stats::IterateFn<StatType> check_stat = [this](const Stats::RefcountPtr<StatType>& stat) -> bool {
-    if (!params_.shouldShowMetricWithoutFilter(*stat)) {
-      return true;
+  Stats::ScopeSnapshot::AcceptFn<StatType> accept_stat = [this](StatType& stat) -> bool {
+    if (!params_.shouldShowMetricWithoutFilter(stat)) {
+      return false;
     }
 
     // Capture the name if we did not early-exit due to used_only -- we'll use
@@ -208,15 +211,17 @@ template <class StatType> void StatsRequest::populateStatsFromScopes(const Scope
     //
     // Differs in that Prometheus only uses stat->name() for filtering, not
     // rendering, so it only grabs the name if there's a filter.
-    std::string name = stat->name();
+    std::string name = stat.name();
     if (params_.re2_filter_ && !params_.shouldShowMetricName(name)) {
-      return true;
+      return false;
     }
-    stat_map_[name] = stat;
+    stat_map_[name] = &stat;
     return true;
   };
+  // `stat_map_` keeps only pointers to the stats, so hold references to them until the phase ends.
+  // Otherwise eviction between chunks could free them before they are rendered.
   for (const Stats::ConstScopeSharedPtr& scope : scope_vec) {
-    scope->iterate(check_stat);
+    held_stats_.add<StatType>(*scope, accept_stat);
   }
 }
 
@@ -243,10 +248,10 @@ void StatsRequest::renderPerHostMetrics(Buffer::Instance& response) {
       });
 }
 
-template <class SharedStatType>
+template <class StatType>
 void StatsRequest::renderStat(const std::string& name, Buffer::Instance& response,
                               StatOrScopes& variant) {
-  auto stat = absl::get<SharedStatType>(variant);
+  auto stat = absl::get<StatType*>(variant);
   render_->generate(response, name, stat->value());
 }
 

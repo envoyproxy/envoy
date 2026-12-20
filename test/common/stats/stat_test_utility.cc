@@ -18,6 +18,44 @@ std::ostream& operator<<(std::ostream& out, const ParentHistogram::Bucket& bucke
 
 namespace TestUtil {
 
+namespace {
+
+// Lists the stats that `for_each` visits, taking a reference on each while the
+// store's lock keeps it alive.
+template <class StatType, class ForEachFn>
+std::vector<RefcountPtr<StatType>> listStats(const ForEachFn& for_each) {
+  std::vector<RefcountPtr<StatType>> stats;
+  for_each([&stats](size_t size) { stats.reserve(size); },
+           [&stats](StatType& stat) { stats.push_back(RefcountPtrTestPeer::takeReference(stat)); });
+  return stats;
+}
+
+} // namespace
+
+std::vector<CounterSharedPtr> counters(const Store& store) {
+  return listStats<Counter>([&store](SizeFn f_size, StatFn<Counter> f_stat) {
+    store.forEachCounter(std::move(f_size), std::move(f_stat));
+  });
+}
+
+std::vector<GaugeSharedPtr> gauges(const Store& store) {
+  return listStats<Gauge>([&store](SizeFn f_size, StatFn<Gauge> f_stat) {
+    store.forEachGauge(std::move(f_size), std::move(f_stat));
+  });
+}
+
+std::vector<TextReadoutSharedPtr> textReadouts(const Store& store) {
+  return listStats<TextReadout>([&store](SizeFn f_size, StatFn<TextReadout> f_stat) {
+    store.forEachTextReadout(std::move(f_size), std::move(f_stat));
+  });
+}
+
+std::vector<ParentHistogramSharedPtr> histograms(const Store& store) {
+  return listStats<ParentHistogram>([&store](SizeFn f_size, StatFn<ParentHistogram> f_stat) {
+    store.forEachHistogram(std::move(f_size), std::move(f_stat));
+  });
+}
+
 void forEachSampleStat(int num_clusters, bool include_other_stats,
                        std::function<void(absl::string_view)> fn) {
   // These are stats that are repeated for each cluster as of Oct 2018, with a

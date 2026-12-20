@@ -38,6 +38,7 @@ envoy_cc_test_library(
     deps = [
         "//contrib/istio/filters/common/source:metadata_object_lib",
         "//source/common/common:base64_lib",
+        "//test/common/stats:stat_test_utility_lib",
         "//test/config:utility_lib",
         "//test/integration:http_integration_lib",
         "//test/integration:integration_lib",
@@ -78,6 +79,7 @@ envoy_cc_test(
         "//source/extensions/filters/network/tcp_proxy:config",
         "//source/extensions/transport_sockets/internal_upstream:config",
         "//source/extensions/transport_sockets/raw_buffer:config",
+        "//test/common/stats:stat_test_utility_lib",
         "//test/config:utility_lib",
         "//test/integration:integration_lib",
         "//test/test_common:utility_lib",
@@ -102,6 +104,7 @@ envoy_cc_test(
         "//contrib/istio/filters/network/metadata_exchange/source:config",
         "//source/extensions/filters/network/tcp_proxy:config",
         "//source/extensions/transport_sockets/tls:config",
+        "//test/common/stats:stat_test_utility_lib",
         "//test/config:utility_lib",
         "//test/integration:integration_lib",
         "//test/test_common:utility_lib",

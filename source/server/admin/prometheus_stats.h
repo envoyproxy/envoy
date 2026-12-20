@@ -10,6 +10,7 @@
 #include "envoy/stats/stats.h"
 #include "envoy/stats/tag.h"
 
+#include "source/common/stats/store_snapshot.h"
 #include "source/server/admin/stats_params.h"
 
 namespace Envoy {
@@ -21,6 +22,10 @@ namespace Server {
  */
 class PrometheusStatsFormatter {
 public:
+  // The stats to render, by reference. Their owner, such as a `Stats::StoreSnapshot`, must keep
+  // them alive while they are rendered.
+  template <class StatType> using StatRefs = Stats::StoreSnapshot::StatRefs<StatType>;
+
   // Responsible for converting groups of metrics into the raw output format (such as prometheus
   // text exposition format or prometheus protobuf exposition format).
   class OutputFormat {
@@ -93,10 +98,9 @@ public:
    */
   class ChunkedRenderer {
   public:
-    ChunkedRenderer(const std::vector<Stats::CounterSharedPtr>& counters,
-                    const std::vector<Stats::GaugeSharedPtr>& gauges,
-                    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-                    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+    ChunkedRenderer(const StatRefs<Stats::Counter>& counters, const StatRefs<Stats::Gauge>& gauges,
+                    const StatRefs<Stats::ParentHistogram>& histograms,
+                    const StatRefs<Stats::TextReadout>& text_readouts,
                     const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
                     const Stats::CustomStatNamespaces& custom_namespaces,
                     OutputFormat& output_format, Stats::TagSpan fixed_tags);
@@ -152,10 +156,10 @@ public:
    * same name.
    * @return uint64_t total number of metric types inserted in response.
    */
-  static uint64_t statsAsPrometheus(const std::vector<Stats::CounterSharedPtr>& counters,
-                                    const std::vector<Stats::GaugeSharedPtr>& gauges,
-                                    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-                                    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+  static uint64_t statsAsPrometheus(const StatRefs<Stats::Counter>& counters,
+                                    const StatRefs<Stats::Gauge>& gauges,
+                                    const StatRefs<Stats::ParentHistogram>& histograms,
+                                    const StatRefs<Stats::TextReadout>& text_readouts,
                                     const Upstream::ClusterManager& cluster_manager,
                                     const Http::RequestHeaderMap& request_headers,
                                     Http::ResponseHeaderMap& response_headers,
@@ -163,34 +167,33 @@ public:
                                     const Stats::CustomStatNamespaces& custom_namespaces,
                                     Stats::TagSpan fixed_tags);
 
-  static uint64_t
-  statsAsPrometheusText(const std::vector<Stats::CounterSharedPtr>& counters,
-                        const std::vector<Stats::GaugeSharedPtr>& gauges,
-                        const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-                        const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-                        const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
-                        const StatsParams& params,
-                        const Stats::CustomStatNamespaces& custom_namespaces,
-                        Stats::TagSpan fixed_tags);
+  static uint64_t statsAsPrometheusText(const StatRefs<Stats::Counter>& counters,
+                                        const StatRefs<Stats::Gauge>& gauges,
+                                        const StatRefs<Stats::ParentHistogram>& histograms,
+                                        const StatRefs<Stats::TextReadout>& text_readouts,
+                                        const Upstream::ClusterManager& cluster_manager,
+                                        Buffer::Instance& response, const StatsParams& params,
+                                        const Stats::CustomStatNamespaces& custom_namespaces,
+                                        Stats::TagSpan fixed_tags);
 
-  static uint64_t statsAsPrometheusProtobuf(
-      const std::vector<Stats::CounterSharedPtr>& counters,
-      const std::vector<Stats::GaugeSharedPtr>& gauges,
-      const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-      const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-      const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
-      Buffer::Instance& response, const StatsParams& params,
-      const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan fixed_tags);
+  static uint64_t statsAsPrometheusProtobuf(const StatRefs<Stats::Counter>& counters,
+                                            const StatRefs<Stats::Gauge>& gauges,
+                                            const StatRefs<Stats::ParentHistogram>& histograms,
+                                            const StatRefs<Stats::TextReadout>& text_readouts,
+                                            const Upstream::ClusterManager& cluster_manager,
+                                            Http::ResponseHeaderMap& response_headers,
+                                            Buffer::Instance& response, const StatsParams& params,
+                                            const Stats::CustomStatNamespaces& custom_namespaces,
+                                            Stats::TagSpan fixed_tags);
 
-  static uint64_t
-  generateWithOutputFormat(const std::vector<Stats::CounterSharedPtr>& counters,
-                           const std::vector<Stats::GaugeSharedPtr>& gauges,
-                           const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-                           const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-                           const Upstream::ClusterManager& cluster_manager,
-                           Buffer::Instance& response, const StatsParams& params,
-                           const Stats::CustomStatNamespaces& custom_namespaces,
-                           OutputFormat& output_format, Stats::TagSpan fixed_tags);
+  static uint64_t generateWithOutputFormat(const StatRefs<Stats::Counter>& counters,
+                                           const StatRefs<Stats::Gauge>& gauges,
+                                           const StatRefs<Stats::ParentHistogram>& histograms,
+                                           const StatRefs<Stats::TextReadout>& text_readouts,
+                                           const Upstream::ClusterManager& cluster_manager,
+                                           Buffer::Instance& response, const StatsParams& params,
+                                           const Stats::CustomStatNamespaces& custom_namespaces,
+                                           OutputFormat& output_format, Stats::TagSpan fixed_tags);
 
   /**
    * Format the given tags, returning a string as a comma-separated list
