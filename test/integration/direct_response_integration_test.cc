@@ -121,30 +121,32 @@ TEST_P(DirectResponseIntegrationTest, BodylessStatusDoesNotDesynchronizeConnecti
       });
   initialize();
 
-  auto tcp_client = makeTcpConnection(lookupPort("http"));
-  ASSERT_TRUE(tcp_client->write("GET /204 HTTP/1.1\r\nHost: host\r\n\r\n"
-                                "GET /304 HTTP/1.1\r\nHost: host\r\n\r\n"
-                                "GET /200 HTTP/1.1\r\nHost: host\r\nConnection: close\r\n\r\n"));
-  tcp_client->waitForDisconnect();
+  // Limit each pipeline to two requests to avoid HTTP/1 response flood protection.
+  for (const uint32_t status : {204, 304}) {
+    SCOPED_TRACE(status);
+    auto tcp_client = makeTcpConnection(lookupPort("http"));
+    ASSERT_TRUE(tcp_client->write(
+        absl::StrCat("GET /", status, " HTTP/1.1\r\nHost: host\r\n\r\n",
+                     "GET /200 HTTP/1.1\r\nHost: host\r\nConnection: close\r\n\r\n")));
+    tcp_client->waitForDisconnect(true);
 
-  const std::string& response = tcp_client->data();
-  size_t offset = 0;
-  for (const absl::string_view status_line :
-       {"HTTP/1.1 204 No Content\r\n", "HTTP/1.1 304 Not Modified\r\n"}) {
-    EXPECT_EQ(response.substr(offset, status_line.size()), status_line);
-    const size_t headers_end = response.find("\r\n\r\n", offset);
-    ASSERT_NE(headers_end, std::string::npos);
-    const std::string headers = response.substr(offset, headers_end - offset);
+    const std::string& response = tcp_client->data();
+    const std::string status_line =
+        status == 204 ? "HTTP/1.1 204 No Content\r\n" : "HTTP/1.1 304 Not Modified\r\n";
+    ASSERT_EQ(response.substr(0, status_line.size()), status_line) << response;
+    const size_t headers_end = response.find("\r\n\r\n");
+    ASSERT_NE(headers_end, std::string::npos) << response;
+    const std::string headers = response.substr(0, headers_end);
     EXPECT_EQ(headers.find("content-length:"), std::string::npos);
     EXPECT_EQ(headers.find("content-type:"), std::string::npos);
     EXPECT_EQ(headers.find("transfer-encoding:"), std::string::npos);
-    offset = headers_end + 4;
+    const size_t offset = headers_end + 4;
+    const std::string next_status_line = "HTTP/1.1 200 OK\r\n";
+    ASSERT_EQ(response.substr(offset, next_status_line.size()), next_status_line) << response;
+    const size_t next_headers_end = response.find("\r\n\r\n", offset);
+    ASSERT_NE(next_headers_end, std::string::npos) << response;
+    EXPECT_EQ(response.substr(next_headers_end + 4), "ok");
   }
-  const std::string status_line = "HTTP/1.1 200 OK\r\n";
-  EXPECT_EQ(response.substr(offset, status_line.size()), status_line);
-  const size_t headers_end = response.find("\r\n\r\n", offset);
-  ASSERT_NE(headers_end, std::string::npos);
-  EXPECT_EQ(response.substr(headers_end + 4), "ok");
 }
 
 TEST_P(DirectResponseIntegrationTest, DefaultDirectResponseBodySize) {
