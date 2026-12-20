@@ -1,3 +1,5 @@
+#include "envoy/config/on_demand_discovery.h"
+
 #include "source/common/http/route_config_update_requster.h"
 
 #include "test/mocks/event/mocks.h"
@@ -46,6 +48,21 @@ protected:
 
 // The timeout of the request is handed over to the provider, which shares it between the requests
 // for the same virtual host.
+// The result is a discovery status, which also converts to and from the bool of whether it was
+// found.
+TEST(RouteConfigUpdateResultTest, StatusAndBoolConversions) {
+  using Status = Config::OnDemandDiscoveryStatus;
+  EXPECT_EQ(Status::Available, RouteConfigUpdateResult(true).status_);
+  EXPECT_EQ(Status::Missing, RouteConfigUpdateResult(false).status_);
+  EXPECT_EQ(Status::Timeout, RouteConfigUpdateResult::timedOut().status_);
+  EXPECT_TRUE(RouteConfigUpdateResult(Status::Available));
+  EXPECT_FALSE(RouteConfigUpdateResult(Status::Missing));
+  EXPECT_FALSE(RouteConfigUpdateResult(Status::Timeout));
+  EXPECT_TRUE(RouteConfigUpdateResult(Status::Available).found());
+  EXPECT_TRUE(RouteConfigUpdateResult::timedOut().isTimedOut());
+  EXPECT_FALSE(RouteConfigUpdateResult(false).isTimedOut());
+}
+
 TEST_F(RdsRouteConfigUpdateRequesterTest, VhdsUpdatePassesTheTimeout) {
   EXPECT_CALL(provider_, requestVirtualHostsUpdate("some.host", _, _,
                                                    std::optional<std::chrono::milliseconds>(

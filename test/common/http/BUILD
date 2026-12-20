@@ -631,6 +631,7 @@ envoy_cc_test(
         "coverage": {"link": "linux_x64_small"},
     },
     deps = [
+        "//envoy/config:on_demand_discovery_interface",
         "//source/common/http:rds_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/router:router_mocks",

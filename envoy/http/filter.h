@@ -11,6 +11,7 @@
 #include "envoy/buffer/buffer.h"
 #include "envoy/common/callback.h"
 #include "envoy/common/scope_tracker.h"
+#include "envoy/config/on_demand_discovery.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/grpc/status.h"
 #include "envoy/http/codec.h"
@@ -312,18 +313,26 @@ public:
   setUpstreamToDownstream(Router::UpstreamToDownstream& upstream_to_downstream_interface) PURE;
 };
 
-/** The outcome of an on-demand route config update: found (converts to bool), and timed out. */
+/**
+ * The outcome of an on-demand route config update, with the status of any on-demand discovery. It
+ * converts to and from the bool of whether the virtual host or scope was found.
+ */
 struct RouteConfigUpdateResult {
   // NOLINTNEXTLINE(google-explicit-constructor)
-  RouteConfigUpdateResult(bool exists, bool timed_out = false)
-      : exists_(exists), timed_out_(timed_out) {}
+  RouteConfigUpdateResult(bool found)
+      : status_(found ? Config::OnDemandDiscoveryStatus::Available
+                      : Config::OnDemandDiscoveryStatus::Missing) {}
   // NOLINTNEXTLINE(google-explicit-constructor)
-  operator bool() const { return exists_; }
+  RouteConfigUpdateResult(Config::OnDemandDiscoveryStatus status) : status_(status) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  operator bool() const { return found(); }
 
-  static RouteConfigUpdateResult timedOut() { return {false, true}; }
+  static RouteConfigUpdateResult timedOut() { return Config::OnDemandDiscoveryStatus::Timeout; }
 
-  bool exists_;
-  bool timed_out_;
+  bool found() const { return status_ == Config::OnDemandDiscoveryStatus::Available; }
+  bool isTimedOut() const { return status_ == Config::OnDemandDiscoveryStatus::Timeout; }
+
+  Config::OnDemandDiscoveryStatus status_;
 };
 
 /**

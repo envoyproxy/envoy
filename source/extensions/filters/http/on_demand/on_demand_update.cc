@@ -310,7 +310,7 @@ void OnDemandRouteUpdate::onStreamComplete() {
 // has been propagated to workers, at which point the request processing is restarted from the
 // beginning.
 void OnDemandRouteUpdate::onRouteConfigUpdateCompletion(Http::RouteConfigUpdateResult result) {
-  bool route_exists = result.exists_;
+  bool route_exists = result.found();
   filter_iteration_state_ = Http::FilterHeadersStatus::Continue;
 
   // Don't call continueDecoding in the middle of decodeHeaders()
@@ -322,7 +322,7 @@ void OnDemandRouteUpdate::onRouteConfigUpdateCompletion(Http::RouteConfigUpdateR
   finishRouteDiscovery(result);
   route_config_update_handle_.reset();
 
-  if (result.timed_out_) {
+  if (result.isTimedOut()) {
     // As for a route not found: the router replies with a 404.
     callbacks_->continueDecoding();
     return;
@@ -442,7 +442,7 @@ void OnDemandRouteUpdate::finishRouteDiscovery(Http::RouteConfigUpdateResult res
   }
   route_discovery_in_flight_ = false;
   const auto elapsed = now() - route_discovery_start_;
-  if (result.timed_out_) {
+  if (result.isTimedOut()) {
     discoveryState().routeTimedOut(microseconds(elapsed));
     if (auto stats = config_->stats(); stats.has_value()) {
       stats->route_discovery_timeout_.inc();
@@ -450,7 +450,7 @@ void OnDemandRouteUpdate::finishRouteDiscovery(Http::RouteConfigUpdateResult res
     }
     return;
   }
-  const bool route_exists = result.exists_;
+  const bool route_exists = result.found();
   discoveryState().routeFinished(route_exists, microseconds(elapsed));
   if (auto stats = config_->stats(); stats.has_value()) {
     (route_exists ? stats->route_discovery_found_ : stats->route_discovery_not_found_).inc();

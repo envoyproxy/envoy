@@ -2593,8 +2593,8 @@ key:
   timer->invokeCallback();
   ASSERT_EQ(2U, results.size());
   for (const auto& result : results) {
-    EXPECT_TRUE(result.timed_out_);
-    EXPECT_FALSE(result.exists_);
+    EXPECT_TRUE(result.isTimedOut());
+    EXPECT_FALSE(result.found());
   }
 
   // The late route table is applied, and nothing resumes twice.
@@ -2605,8 +2605,8 @@ key:
   // A request that comes after it finds the scope loaded.
   request(std::chrono::milliseconds(100));
   ASSERT_EQ(1U, results.size());
-  EXPECT_TRUE(results[0].exists_);
-  EXPECT_FALSE(results[0].timed_out_);
+  EXPECT_TRUE(results[0].found());
+  EXPECT_FALSE(results[0].isTimedOut());
 }
 
 // A scope updated while requests wait for it hands them over, with their handles and timeout.
@@ -2658,8 +2658,8 @@ TEST_F(OnDemandScopeReplacementTest, RequestsAreHandedOver) {
   withdrawn.reset();
   pushRdsConfig({"bar_routes"}, "111");
   ASSERT_EQ(1U, results_.size());
-  EXPECT_TRUE(results_[0].exists_);
-  EXPECT_FALSE(results_[0].timed_out_);
+  EXPECT_TRUE(results_[0].found());
+  EXPECT_FALSE(results_[0].isTimedOut());
 }
 
 TEST_F(OnDemandScopeReplacementTest, TimeoutKeepsRunning) {
@@ -2681,8 +2681,8 @@ TEST_F(OnDemandScopeReplacementTest, TimeoutKeepsRunning) {
 
   successor_timer->invokeCallback();
   ASSERT_EQ(1U, results_.size());
-  EXPECT_TRUE(results_[0].timed_out_);
-  EXPECT_FALSE(results_[0].exists_);
+  EXPECT_TRUE(results_[0].isTimedOut());
+  EXPECT_FALSE(results_[0].found());
 }
 
 // A delta RDS removal of a route table fetched on demand unloads it: the scope

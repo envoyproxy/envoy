@@ -1772,8 +1772,8 @@ TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
   timer->invokeCallback();
   ASSERT_EQ(2U, results.size());
   for (const auto& result : results) {
-    EXPECT_TRUE(result.timed_out_);
-    EXPECT_FALSE(result.exists_);
+    EXPECT_TRUE(result.isTimedOut());
+    EXPECT_FALSE(result.found());
   }
 
   // A request after the timeout waits for a new one.
@@ -1794,8 +1794,8 @@ TEST_F(RdsVhdsOnDemandTest, RequestsInFlightShareTheTimeout) {
           aliasedVhdsResources("vhost_bar", "bar.com"));
   EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_vhds_resources.refvec_, {}, "2"));
   ASSERT_EQ(1U, results.size());
-  EXPECT_TRUE(results[0].exists_);
-  EXPECT_FALSE(results[0].timed_out_);
+  EXPECT_TRUE(results[0].found());
+  EXPECT_FALSE(results[0].isTimedOut());
 }
 
 // Destroying the handle of a request withdraws it, so a later answer resumes nobody.
@@ -1876,7 +1876,7 @@ TEST_F(RdsVhdsOnDemandTest, RequestWithoutTimeoutKeepsWaiting) {
                                                      std::chrono::milliseconds(100)));
   timer->invokeCallback();
   ASSERT_EQ(1U, results.size());
-  EXPECT_TRUE(results[0].timed_out_);
+  EXPECT_TRUE(results[0].isTimedOut());
 
   // The one without a timeout is answered by the late answer.
   const auto decoded_vhds_resources =

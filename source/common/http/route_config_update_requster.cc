@@ -50,11 +50,11 @@ Common::CallbackHandlePtr RdsRouteConfigUpdateRequester::requestSrdsUpdate(
            &route_cache](Http::RouteConfigUpdateResult result) {
             // If the callback can be locked, this ActiveStream is still alive.
             if (auto cb = weak_route_config_updated_cb.lock()) {
-              if (result.timed_out_) {
+              if (result.isTimedOut()) {
                 (*cb)(result);
                 return;
               }
-              const bool scope_exist = result.exists_;
+              const bool scope_exist = result.found();
               // Refresh the route before continue the filter chain.
               if (scope_exist) {
                 route_cache.refreshCachedRoute();
