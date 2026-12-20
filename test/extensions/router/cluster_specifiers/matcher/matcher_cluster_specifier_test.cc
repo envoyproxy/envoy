@@ -158,15 +158,24 @@ cluster_matcher:
     - predicate:
         and_matcher:
           predicate:
-          - single_predicate:
-              input:
-                name: envoy.matching.inputs.request_path
-                typed_config:
-                  '@type': type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-                  lowercase: true
-                  ensure_trailing_slash: true
-              value_match:
-                prefix: "/api/"
+          - or_matcher:
+              predicate:
+              - single_predicate:
+                  input:
+                    name: envoy.matching.inputs.request_path
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                      lowercase: true
+                  value_match:
+                    exact: "/api"
+              - single_predicate:
+                  input:
+                    name: envoy.matching.inputs.request_path
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                      lowercase: true
+                  value_match:
+                    prefix: "/api/"
           - single_predicate:
               input:
                 name: query_params
@@ -193,7 +202,7 @@ cluster_matcher:
 
   auto mock_route = std::make_shared<NiceMock<Envoy::Router::MockRoute>>();
   {
-    Http::TestRequestHeaderMapImpl headers{{":path", "/API?tier=canary#frag"}};
+    Http::TestRequestHeaderMapImpl headers{{":path", "/API?tier=canary"}};
     auto route = plugin_->route(mock_route, headers, stream_info_, 0);
     EXPECT_EQ("canary-cluster", route->routeEntry()->clusterName());
   }

@@ -1021,22 +1021,41 @@ TEST_P(IntegrationTest, PathAndQueryParamMatchTreeRouting) {
           typed_config:
             "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
             lowercase: true
-            ensure_trailing_slash: true
         prefix_match_map:
           map:
-            "/api/":
+            "/api":
               matcher:
                 matcher_list:
                   matchers:
                   - predicate:
-                      single_predicate:
-                        input:
-                          name: query_params
-                          typed_config:
-                            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput
-                            query_param: "version"
-                        value_match:
-                          exact: "2"
+                      and_matcher:
+                        predicate:
+                        - or_matcher:
+                            predicate:
+                            - single_predicate:
+                                input:
+                                  name: envoy.matching.inputs.request_path
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                                    lowercase: true
+                                value_match:
+                                  exact: "/api"
+                            - single_predicate:
+                                input:
+                                  name: envoy.matching.inputs.request_path
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                                    lowercase: true
+                                value_match:
+                                  prefix: "/api/"
+                        - single_predicate:
+                            input:
+                              name: query_params
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput
+                                query_param: "version"
+                            value_match:
+                              exact: "2"
                     on_match:
                       action:
                         name: route

@@ -33,6 +33,7 @@ envoy_cc_library(
         "//source/common/http:header_utility_lib",
         "//source/common/http:path_utility_lib",
         "//source/common/http:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:string_view",
         "@envoy_api//envoy/type/matcher/v3:pkg_cc_proto",

@@ -86,10 +86,4 @@ message HttpRequestPathMatchInput {
   // Note that this also converts ASCII hex digits inside percent-encoded octets
   // to lowercase (for example, ``%2F`` becomes ``%2f``).
   bool lowercase = 1;
-
-  // If true, a trailing ``/`` is appended to any non-empty request path that
-  // does not already end with ``/``. This supports path-separated prefix
-  // matching (for example, matching prefix ``/api/`` against both ``/api`` and
-  // ``/api/v1`` while not matching ``/apix``).
-  bool ensure_trailing_slash = 2;
 }

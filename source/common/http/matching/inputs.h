@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
@@ -15,9 +14,9 @@
 #include "source/common/http/header_utility.h"
 #include "source/common/http/path_utility.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/strings/ascii.h"
-#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
@@ -173,50 +172,21 @@ public:
 
     const auto ret = maybe_headers->Path();
     if (!ret) {
+      if (Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.matching_query_params_input_missing_path")) {
+        return Matcher::DataInputGetResult::NoData();
+      }
+      return Matcher::DataInputGetResult::NoData(Matcher::DataAvailability::NotAvailable);
+    }
+
+    auto params =
+        Http::Utility::QueryParamsMulti::parseAndDecodeQueryString(ret->value().getStringView());
+
+    auto ItParam = params.getFirstValue(query_param_);
+    if (!ItParam.has_value()) {
       return Matcher::DataInputGetResult::NoData();
     }
-
-    const absl::string_view path = ret->value().getStringView();
-    // Strip URL fragment before locating the query string so a '?' inside a fragment is ignored
-    // and the last query parameter value does not include a trailing '#fragment'.
-    const absl::string_view path_without_fragment = path.substr(0, path.find('#'));
-    const size_t query_start = path_without_fragment.find('?');
-    if (query_start == absl::string_view::npos) {
-      return Matcher::DataInputGetResult::NoData();
-    }
-
-    const absl::string_view query = path_without_fragment.substr(query_start + 1);
-    size_t start = 0;
-    while (start < query.size()) {
-      size_t end = query.find('&', start);
-      if (end == absl::string_view::npos) {
-        end = query.size();
-      }
-      const absl::string_view param = query.substr(start, end - start);
-      const size_t equal = param.find('=');
-      const absl::string_view raw_name =
-          equal != absl::string_view::npos ? param.substr(0, equal) : param;
-
-      const bool name_matches = raw_name.find('%') == absl::string_view::npos
-                                    ? raw_name == query_param_
-                                    : Utility::PercentEncoding::decode(raw_name) == query_param_;
-      if (name_matches) {
-        if (equal == absl::string_view::npos) {
-          return Matcher::DataInputGetResult::CreateStringView("");
-        }
-        const absl::string_view raw_value = param.substr(equal + 1);
-        if (raw_value.find('%') == absl::string_view::npos) {
-          // View into the request header map, which outlives the match evaluation.
-          return Matcher::DataInputGetResult::CreateStringView(raw_value);
-        }
-        return Matcher::DataInputGetResult::CreateString(
-            Utility::PercentEncoding::decode(raw_value));
-      }
-
-      start = end + 1;
-    }
-
-    return Matcher::DataInputGetResult::NoData();
+    return Matcher::DataInputGetResult::CreateString(std::move(ItParam.value()));
   }
 
 private:
@@ -247,8 +217,7 @@ DECLARE_FACTORY(HttpRequestQueryParamsDataInputFactory);
 
 class HttpRequestPathDataInput : public Matcher::DataInput<HttpMatchingData> {
 public:
-  HttpRequestPathDataInput(bool lowercase, bool ensure_trailing_slash)
-      : lowercase_(lowercase), ensure_trailing_slash_(ensure_trailing_slash) {}
+  explicit HttpRequestPathDataInput(bool lowercase) : lowercase_(lowercase) {}
 
   Matcher::DataInputGetResult get(const HttpMatchingData& data) const override {
     const auto maybe_headers = data.requestHeaders();
@@ -263,31 +232,18 @@ public:
 
     const absl::string_view path =
         PathUtil::removeQueryAndFragment(path_entry->value().getStringView());
-    const bool needs_trailing_slash =
-        ensure_trailing_slash_ && !path.empty() && !absl::EndsWith(path, "/");
     const bool needs_lowercase = lowercase_ && std::any_of(path.begin(), path.end(), [](char c) {
                                    return absl::ascii_isupper(static_cast<unsigned char>(c));
                                  });
-    if (!needs_lowercase && !needs_trailing_slash) {
+    if (!needs_lowercase) {
       // View into the request header map, which outlives the match evaluation.
       return Matcher::DataInputGetResult::CreateStringView(path);
     }
-
-    std::string result;
-    result.reserve(path.size() + (needs_trailing_slash ? 1 : 0));
-    result.append(path.data(), path.size());
-    if (needs_trailing_slash) {
-      result.push_back('/');
-    }
-    if (needs_lowercase) {
-      absl::AsciiStrToLower(&result);
-    }
-    return Matcher::DataInputGetResult::CreateString(std::move(result));
+    return Matcher::DataInputGetResult::CreateString(absl::AsciiStrToLower(path));
   }
 
 private:
   const bool lowercase_;
-  const bool ensure_trailing_slash_;
 };
 
 class HttpRequestPathDataInputFactory : public Matcher::DataInputFactory<HttpMatchingData> {
@@ -300,9 +256,8 @@ public:
     const auto& typed_config = MessageUtil::downcastAndValidate<
         const envoy::type::matcher::v3::HttpRequestPathMatchInput&>(config, validation_visitor);
 
-    return [lowercase = typed_config.lowercase(),
-            ensure_trailing_slash = typed_config.ensure_trailing_slash()] {
-      return std::make_unique<HttpRequestPathDataInput>(lowercase, ensure_trailing_slash);
+    return [lowercase = typed_config.lowercase()] {
+      return std::make_unique<HttpRequestPathDataInput>(lowercase);
     };
   }
 

@@ -193,6 +193,11 @@ RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_local_cluster_preserve_o
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_shadow_mode_no_short_circuit);
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_zero_cost_probe);
 RUNTIME_GUARD(envoy_reloadable_features_match_headers_individually);
+// When enabled, which is the default, HttpRequestQueryParamMatchInput returns AllDataAvailable
+// (NoData()) instead of NotAvailable when request headers are present without a :path header
+// (for example, HTTP/1 CONNECT requests), allowing matcher evaluation to continue to subsequent
+// rules and on_no_match. Disable to restore the previous NotAvailable behavior.
+RUNTIME_GUARD(envoy_reloadable_features_matching_query_params_input_missing_path);
 RUNTIME_GUARD(envoy_reloadable_features_metadata_formatter_only_truncate_string);
 RUNTIME_GUARD(envoy_reloadable_features_mobile_use_network_observer_registry);
 RUNTIME_GUARD(envoy_reloadable_features_network_ext_proc_enforce_processing_mode);
