@@ -36,6 +36,8 @@ envoy_cc_library(
     deps = [
         ":filter_config_lib",
         "//envoy/access_log:access_log_interface",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:dispatcher_thread_deletable",
         "//envoy/event:schedulable_cb_interface",
         "//envoy/event:timer_interface",
         "//envoy/http:async_client_interface",

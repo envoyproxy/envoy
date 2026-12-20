@@ -1312,6 +1312,16 @@ WEAK_STUB(NetworkFilterEnableHalfClose,
           envoy_dynamic_module_callback_network_filter_enable_half_close(nullptr, false))
 WEAK_STUB(NetworkFilterSetBufferLimits,
           envoy_dynamic_module_callback_network_filter_set_buffer_limits(nullptr, 0))
+WEAK_STUB(NetworkFilterConfigTimerNew,
+          envoy_dynamic_module_callback_network_filter_config_timer_new(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerEnable,
+          envoy_dynamic_module_callback_network_filter_config_timer_enable(nullptr, 0))
+WEAK_STUB(NetworkFilterConfigTimerDisable,
+          envoy_dynamic_module_callback_network_filter_config_timer_disable(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerEnabled,
+          envoy_dynamic_module_callback_network_filter_config_timer_enabled(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerDelete,
+          envoy_dynamic_module_callback_network_filter_config_timer_delete(nullptr))
 WEAK_STUB(NetworkFilterTimerNew, envoy_dynamic_module_callback_network_filter_timer_new(nullptr))
 WEAK_STUB(NetworkFilterTimerEnable,
           envoy_dynamic_module_callback_network_filter_timer_enable(nullptr, 0))

@@ -97,6 +97,17 @@ pub trait EnvoyNetworkFilterConfig {
   /// of the filter bypasses the overload manager. Filters of a filter chain that FCDS delivers do
   /// not see the bypass and get the load shed point.
   fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
+
+  /// Create a timer on the main thread. The timer is created disarmed; call
+  /// [`EnvoyNetworkFilterConfigTimer::enable`] to arm it. When it fires,
+  /// [`NetworkFilterConfig::on_config_timer_fired`] is called on the main thread as long as the
+  /// filter configuration is still alive.
+  ///
+  /// This must only be called on the main thread, e.g. while the filter configuration is being
+  /// created or from [`NetworkFilterConfig::on_config_timer_fired`]. Dropping the returned handle
+  /// destroys the timer. See [`EnvoyNetworkFilterConfigTimer`] for the threads it may be dropped
+  /// on.
+  fn new_timer(&self) -> Box<dyn EnvoyNetworkFilterConfigTimer>;
 }
 
 /// The trait that represents the configuration for an Envoy network filter configuration.
@@ -119,6 +130,24 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
   ///
   /// See [`EnvoyNetworkFilterConfig::new_config_scheduler`] for more details on how to use this.
   fn on_config_scheduled(&self, _event_id: u64) {}
+
+  /// This is called on the main thread when a timer created by
+  /// [`EnvoyNetworkFilterConfig::new_timer`] fires.
+  ///
+  /// * `envoy_config` can be used to interact with the underlying Envoy filter config object, for
+  ///   example to emit the metrics defined on it or to create another timer.
+  /// * `timer` is a non-owning reference to the timer that fired.
+  ///
+  /// The timer is one-shot: re-arm it with [`EnvoyNetworkFilterConfigTimer::enable`] for periodic
+  /// behavior, or stop it with [`EnvoyNetworkFilterConfigTimer::disable`]. Use
+  /// [`EnvoyNetworkFilterConfigTimer::id`] to tell which timer fired when the config owns several.
+  /// The default implementation does nothing.
+  fn on_config_timer_fired(
+    &self,
+    _envoy_config: &mut EnvoyNetworkFilterConfigImpl,
+    _timer: &dyn EnvoyNetworkFilterConfigTimer,
+  ) {
+  }
 }
 
 /// The trait that corresponds to an Envoy network filter for each TCP connection
@@ -948,6 +977,104 @@ fn saturating_millis(delay: std::time::Duration) -> u64 {
   u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Owning implementation of [`EnvoyNetworkFilterConfigTimer`]. Calls `config_timer_delete` on
+/// drop.
+struct EnvoyNetworkFilterConfigTimerImpl {
+  raw_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+}
+
+// SAFETY: The raw pointer is only used to call the Envoy callbacks, which are main thread only
+// except for the delete, which Envoy posts to the main thread when called from a worker.
+unsafe impl Send for EnvoyNetworkFilterConfigTimerImpl {}
+unsafe impl Sync for EnvoyNetworkFilterConfigTimerImpl {}
+
+impl Drop for EnvoyNetworkFilterConfigTimerImpl {
+  fn drop(&mut self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_delete(self.raw_ptr);
+    }
+  }
+}
+
+impl EnvoyNetworkFilterConfigTimer for EnvoyNetworkFilterConfigTimerImpl {
+  fn id(&self) -> usize {
+    self.raw_ptr as usize
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_enable(
+        self.raw_ptr,
+        saturating_millis(delay),
+      );
+    }
+  }
+
+  fn disable(&self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_disable(self.raw_ptr);
+    }
+  }
+
+  fn enabled(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_network_filter_config_timer_enabled(self.raw_ptr) }
+  }
+}
+
+/// Non-owning reference to a config timer, used in the
+/// [`NetworkFilterConfig::on_config_timer_fired`] callback. Does NOT call `config_timer_delete` on
+/// drop.
+struct EnvoyNetworkFilterConfigTimerRef {
+  raw_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+}
+
+// SAFETY: The reference is only used on the main thread inside the fired hook.
+unsafe impl Send for EnvoyNetworkFilterConfigTimerRef {}
+unsafe impl Sync for EnvoyNetworkFilterConfigTimerRef {}
+
+impl EnvoyNetworkFilterConfigTimer for EnvoyNetworkFilterConfigTimerRef {
+  fn id(&self) -> usize {
+    self.raw_ptr as usize
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_enable(
+        self.raw_ptr,
+        saturating_millis(delay),
+      );
+    }
+  }
+
+  fn disable(&self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_disable(self.raw_ptr);
+    }
+  }
+
+  fn enabled(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_network_filter_config_timer_enabled(self.raw_ptr) }
+  }
+}
+
+impl EnvoyNetworkFilterConfigTimer for Box<dyn EnvoyNetworkFilterConfigTimer> {
+  fn id(&self) -> usize {
+    (**self).id()
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    (**self).enable(delay);
+  }
+
+  fn disable(&self) {
+    (**self).disable();
+  }
+
+  fn enabled(&self) -> bool {
+    (**self).enabled()
+  }
+}
+
 /// Owning implementation of [`EnvoyNetworkFilterTimer`]. Calls `timer_delete` on drop.
 struct EnvoyNetworkFilterTimerImpl {
   raw_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
@@ -1041,6 +1168,45 @@ impl EnvoyNetworkFilterScheduler for Box<dyn EnvoyNetworkFilterScheduler> {
   fn commit(&self, event_id: u64) {
     (**self).commit(event_id);
   }
+}
+
+/// A timer handle on the main thread event loop, created via
+/// [`EnvoyNetworkFilterConfig::new_timer`].
+///
+/// The timer fires by calling [`NetworkFilterConfig::on_config_timer_fired`]. `enable`, `disable`
+/// and `enabled` must be called on the main thread, e.g. from that hook. The handle is `Send +
+/// Sync` only so it can be stored in a [`NetworkFilterConfig`], which worker threads share. Calling
+/// these methods from a worker thread, e.g. in [`NetworkFilterConfig::new_network_filter`], is an
+/// Envoy bug: it aborts debug builds and does nothing in release builds.
+///
+/// Dropping the owning handle destroys the underlying Envoy timer. Drop it only on a thread Envoy
+/// created, the main thread or a worker thread. From a worker thread, Envoy posts the destruction
+/// to the main thread. A fire that hasn't started when the handle is dropped never reaches the
+/// hook, even before that destruction runs, while one already under way may still call it once.
+/// Never drop it on a thread the module spawned, since that thread can outlive Envoy's main thread
+/// dispatcher.
+///
+/// The non-owning reference passed to [`NetworkFilterConfig::on_config_timer_fired`] does not
+/// destroy the timer. If the config drops the owning handle from inside that hook, Envoy defers the
+/// destruction until the hook returns, so the reference stays usable until then. Each timer has a
+/// unique [`id`](EnvoyNetworkFilterConfigTimer::id) stable for its lifetime.
+#[cfg_attr(any(test, feature = "mock"), automock)]
+pub trait EnvoyNetworkFilterConfigTimer: Send + Sync {
+  /// Returns a unique opaque identifier for this timer, stable for its lifetime. Lets a config with
+  /// multiple timers identify which one fired in [`NetworkFilterConfig::on_config_timer_fired`].
+  fn id(&self) -> usize;
+
+  /// Enable the timer with the given delay. If already enabled, it is reset to the new delay. A
+  /// delay beyond what fits in `u64` milliseconds saturates, and Envoy clamps delays longer than
+  /// 365 days. Once the filter configuration has been destroyed this has no effect.
+  fn enable(&self, delay: std::time::Duration);
+
+  /// Disable the timer without destroying it. It can be re-enabled later.
+  fn disable(&self);
+
+  /// Check whether the timer is currently armed. It is always `false` once the filter
+  /// configuration has been destroyed.
+  fn enabled(&self) -> bool;
 }
 
 /// This represents a thread-safe object that can be used to schedule a generic event to the
@@ -1247,6 +1413,12 @@ impl EnvoyNetworkFilterConfig for EnvoyNetworkFilterConfigImpl {
         raw_ptr: scheduler_ptr,
       }
     }
+  }
+
+  fn new_timer(&self) -> Box<dyn EnvoyNetworkFilterConfigTimer> {
+    let raw_ptr =
+      unsafe { abi::envoy_dynamic_module_callback_network_filter_config_timer_new(self.raw) };
+    Box::new(EnvoyNetworkFilterConfigTimerImpl { raw_ptr })
   }
 
   fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
@@ -2620,6 +2792,26 @@ ffi_export! {
       unsafe { &**raw }
     };
     filter_config.on_config_scheduled(event_id);
+  }
+}
+
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_config_timer_fired(
+    filter_config_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_config_envoy_ptr,
+    filter_config_module_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
+    timer_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+  ) {
+    let filter_config = {
+      let raw =
+        filter_config_module_ptr as *const *const dyn NetworkFilterConfig<EnvoyNetworkFilterImpl>;
+      unsafe { &**raw }
+    };
+    // Non-owning reference so the config can re-arm the timer it already owns.
+    let timer_ref = EnvoyNetworkFilterConfigTimerRef { raw_ptr: timer_ptr };
+    filter_config.on_config_timer_fired(
+      &mut EnvoyNetworkFilterConfigImpl::new(filter_config_envoy_ptr),
+      &timer_ref,
+    );
   }
 }
 

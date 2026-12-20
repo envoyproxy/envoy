@@ -2,8 +2,11 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <memory>
 
 #include "envoy/config/core/v3/socket_option.pb.h"
+#include "envoy/event/dispatcher.h"
+#include "envoy/event/dispatcher_thread_deletable.h"
 #include "envoy/http/message.h"
 #include "envoy/registry/registry.h"
 #include "envoy/router/string_accessor.h"
@@ -41,6 +44,7 @@ using Envoy::Extensions::DynamicModules::narrowToInt;
 using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilter;
 using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterConfig;
 using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterConfigScheduler;
+using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterConfigTimer;
 using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterScheduler;
 using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterTimer;
 namespace Buffer = Envoy::Buffer;
@@ -1736,6 +1740,123 @@ envoy_dynamic_module_callback_network_filter_config_scheduler_new(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr filter_config_envoy_ptr) {
   auto* filter_config = static_cast<DynamicModuleNetworkFilterConfig*>(filter_config_envoy_ptr);
   return new DynamicModuleNetworkFilterConfigScheduler(filter_config->scheduler_target_);
+}
+
+envoy_dynamic_module_type_network_filter_config_timer_module_ptr
+envoy_dynamic_module_callback_network_filter_config_timer_new(
+    envoy_dynamic_module_type_network_filter_config_envoy_ptr filter_config_envoy_ptr) {
+  auto* config = static_cast<DynamicModuleNetworkFilterConfig*>(filter_config_envoy_ptr);
+  // The wrapper is allocated first so the callback can capture its stable heap address.
+  auto* timer_wrapper = new DynamicModuleNetworkFilterConfigTimer(config->weak_from_this(),
+                                                                  config->main_thread_dispatcher_);
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_network_filter_config_timer_new must be called on "
+                 "the main thread");
+    return static_cast<void*>(timer_wrapper);
+  }
+  timer_wrapper->setTimer(config->main_thread_dispatcher_.createTimer(
+      [weak_config = config->weak_from_this(), timer_wrapper]() {
+        // Released last, when the callback returns. If it is the last reference, that runs the
+        // config's destroy hook, which may delete this timer, so nothing below may run after it.
+        auto config_shared = weak_config.lock();
+        if (config_shared == nullptr || timer_wrapper->inactive() ||
+            config_shared->in_module_config_ == nullptr ||
+            config_shared->on_network_filter_config_timer_fired_ == nullptr) {
+          return;
+        }
+        timer_wrapper->beginFiring();
+        config_shared->on_network_filter_config_timer_fired_(config_shared.get(),
+                                                             config_shared->in_module_config_,
+                                                             static_cast<void*>(timer_wrapper));
+        if (timer_wrapper->endFiring()) {
+          delete timer_wrapper;
+        }
+      }));
+  return static_cast<void*>(timer_wrapper);
+}
+
+void envoy_dynamic_module_callback_network_filter_config_timer_enable(
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr,
+    uint64_t delay_milliseconds) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_network_filter_config_timer_enable must be called "
+                 "on the main thread");
+    return;
+  }
+  auto* timer = static_cast<DynamicModuleNetworkFilterConfigTimer*>(timer_ptr);
+  // A timer of a destroyed config, or one a worker deleted, stays disarmed.
+  if (timer->inactive() || !timer->timer().has_value()) {
+    return;
+  }
+  // Keeps a huge delay from overflowing the signed time arithmetic of the dispatcher.
+  constexpr uint64_t max_delay_milliseconds =
+      std::chrono::milliseconds(std::chrono::hours(24 * 365)).count();
+  timer->timer()->enableTimer(
+      std::chrono::milliseconds(std::min(delay_milliseconds, max_delay_milliseconds)));
+}
+
+void envoy_dynamic_module_callback_network_filter_config_timer_disable(
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_network_filter_config_timer_disable must be "
+                 "called on the main thread");
+    return;
+  }
+  auto timer = static_cast<DynamicModuleNetworkFilterConfigTimer*>(timer_ptr)->timer();
+  if (timer.has_value()) {
+    timer->disableTimer();
+  }
+}
+
+bool envoy_dynamic_module_callback_network_filter_config_timer_enabled(
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_network_filter_config_timer_enabled must be "
+                 "called on the main thread");
+    return false;
+  }
+  auto* wrapper = static_cast<DynamicModuleNetworkFilterConfigTimer*>(timer_ptr);
+  auto timer = wrapper->timer();
+  return !wrapper->inactive() && timer.has_value() && timer->enabled();
+}
+
+namespace {
+
+// Frees a config timer that a worker thread deleted. The main dispatcher destroys this on the main
+// thread and, unlike a posted callback, also when it shuts down after its loop has exited. It also
+// decides whether a fired hook is running, which only the main thread can know.
+class ConfigTimerMainThreadDeletion : public Envoy::Event::DispatcherThreadDeletable {
+public:
+  explicit ConfigTimerMainThreadDeletion(DynamicModuleNetworkFilterConfigTimer* timer)
+      : timer_(timer) {}
+  ~ConfigTimerMainThreadDeletion() override {
+    if (timer_->requestDelete()) {
+      delete timer_;
+    }
+  }
+
+private:
+  DynamicModuleNetworkFilterConfigTimer* const timer_;
+};
+
+} // namespace
+
+void envoy_dynamic_module_callback_network_filter_config_timer_delete(
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr) {
+  auto* timer = static_cast<DynamicModuleNetworkFilterConfigTimer*>(timer_ptr);
+  // The underlying `Event::Timer` is removed from the main thread dispatcher's timer list in its
+  // destructor, which is only safe on that thread. A config can be released by a worker thread, so
+  // the deletion is handed to the main thread from there.
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    // A fire that is already due must not reach the module, which considers the timer gone.
+    timer->markDeletedOffMainThread();
+    timer->mainThreadDispatcher().deleteInDispatcherThread(
+        std::make_unique<ConfigTimerMainThreadDeletion>(timer));
+    return;
+  }
+  if (timer->requestDelete()) {
+    delete timer;
+  }
 }
 
 void envoy_dynamic_module_callback_network_filter_config_scheduler_delete(
