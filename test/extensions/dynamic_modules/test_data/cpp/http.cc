@@ -916,14 +916,14 @@ public:
     if (handle_.getWorkerIndex() != 0) {
       std::abort();
     }
-    auto typed_before = handle_.getFilterStateTyped("envoy.test.http_typed_object_for_rust");
+    auto typed_before = handle_.getFilterStateTyped("envoy.test.http_typed_object_for_sdk");
     if (typed_before.has_value()) {
       std::abort();
     }
-    if (!handle_.setFilterStateTyped("envoy.test.http_typed_object_for_rust", "typed_value")) {
+    if (!handle_.setFilterStateTyped("envoy.test.http_typed_object_for_sdk", "typed_value")) {
       std::abort();
     }
-    auto typed_after = handle_.getFilterStateTyped("envoy.test.http_typed_object_for_rust");
+    auto typed_after = handle_.getFilterStateTyped("envoy.test.http_typed_object_for_sdk");
     if (!typed_after.has_value() || *typed_after != "typed_value") {
       std::abort();
     }

@@ -75,6 +75,7 @@ ConnPoolImplBase::ConnPoolImplBase(
     : host_(host), priority_(priority), dispatcher_(dispatcher), socket_options_(options),
       transport_socket_options_(transport_socket_options), cluster_connectivity_state_(state),
       pending_stream_queue_(createPendingStreamQueue(host_->cluster().pendingRqQueuePolicy())),
+      pending_rq_timeout_(host_->cluster().pendingRqTimeout()),
       upstream_ready_cb_(dispatcher_.createSchedulableCallback([this]() { onUpstreamReady(); })),
       create_new_connection_load_shed_(overload_manager.getLoadShedPoint(
           Server::LoadShedPointName::get().ConnectionPoolNewConnection)),
@@ -879,6 +880,25 @@ void ConnPoolImplBase::onPendingStreamCancel(PendingStream& stream,
   }
 
   host_->cluster().trafficStats()->upstream_rq_cancelled_.inc();
+  checkForIdleAndCloseIdleConnsIfDraining();
+}
+
+void ConnPoolImplBase::onPendingStreamTimeout(PendingStream& stream) {
+  ENVOY_LOG(debug, "pending stream for cluster {} timed out after {} ms", host_->cluster().name(),
+            pending_rq_timeout_->count());
+  host_->cluster().trafficStats()->upstream_rq_pending_timeout_.inc();
+  {
+    // The stream is still queued, since every path that takes it out of the queue destroys it, and
+    // its timer with it, without returning to the event loop.
+    PendingStreamPtr pending_stream = removePendingStream(stream);
+    cluster_connectivity_state_.decrPendingStreams(1);
+    updateQueueOverloadedGauge();
+    onPoolFailure(host_, "pending request timeout",
+                  ConnectionPool::PoolFailureReason::PendingTimeout, pending_stream->context());
+  }
+  // Keep any connection still being established, as a CancelPolicy::Default cancel does, unless the
+  // pool is being drained for removal and no other stream is queued. It can serve the next queued
+  // or retried stream, and its connect timeout still fails the streams then queued for it.
   checkForIdleAndCloseIdleConnsIfDraining();
 }
 

@@ -44,7 +44,7 @@ using OnLbOnHostMembershipUpdateType =
 using OnLbDestroyType = decltype(&envoy_dynamic_module_on_lb_destroy);
 using OnLbConfigHttpCalloutDoneType =
     decltype(&envoy_dynamic_module_on_lb_config_http_callout_done);
-using OnLbConfigTimerType = decltype(&envoy_dynamic_module_on_lb_config_timer);
+using OnLbConfigTimerFiredType = decltype(&envoy_dynamic_module_on_lb_config_timer_fired);
 using OnLbConfigServerInitializedType =
     decltype(&envoy_dynamic_module_on_lb_config_server_initialized);
 
@@ -86,7 +86,7 @@ public:
   OnLbDestroyType on_lb_destroy_;
   // Optional. Null when the module does not implement them.
   OnLbConfigHttpCalloutDoneType on_http_callout_done_ = nullptr;
-  OnLbConfigTimerType on_timer_ = nullptr;
+  OnLbConfigTimerFiredType on_timer_fired_ = nullptr;
   OnLbConfigServerInitializedType on_server_initialized_ = nullptr;
 
   // The in-module configuration pointer.

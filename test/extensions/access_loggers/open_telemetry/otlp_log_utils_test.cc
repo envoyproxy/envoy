@@ -184,14 +184,69 @@ TEST(OtlpLogUtilsTest, GetGrpcServiceFallsBackToCommonConfig) {
   EXPECT_EQ("common_config_cluster", grpc_service.envoy_grpc().cluster_name());
 }
 
+// Tests for getGrpcRequestTimeout.
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutPrefersTopLevel) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_grpc_service()->mutable_timeout()->set_seconds(5);
+  config.mutable_common_config()->mutable_grpc_service()->mutable_timeout()->set_seconds(2);
+
+  EXPECT_EQ(std::chrono::milliseconds(5000), getGrpcRequestTimeout(config));
+}
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutFallsBackToCommonConfig) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_common_config()->mutable_grpc_service()->mutable_timeout()->set_seconds(3);
+
+  EXPECT_EQ(std::chrono::milliseconds(3000), getGrpcRequestTimeout(config));
+}
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutReturnsNulloptWhenNotSet) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+
+  EXPECT_EQ(std::nullopt, getGrpcRequestTimeout(config));
+}
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutReturnsNulloptWhenZero) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_grpc_service()->mutable_timeout()->set_seconds(0);
+
+  EXPECT_EQ(std::nullopt, getGrpcRequestTimeout(config));
+}
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutSubMillisecondRoundsUpToOneMs) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_grpc_service()->mutable_timeout()->set_nanos(500000);
+
+  EXPECT_EQ(std::chrono::milliseconds(1), getGrpcRequestTimeout(config));
+}
+
 // Tests for buffer_flush_interval.
 
-// Verifies that buffer_flush_interval is read from config.
+// Verifies that top-level buffer_flush_interval takes precedence over common_config.
 TEST(OtlpLogUtilsTest, GetBufferFlushIntervalFromConfig) {
   envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
   config.mutable_buffer_flush_interval()->set_seconds(5);
+  config.mutable_common_config()->mutable_buffer_flush_interval()->set_seconds(2);
 
   EXPECT_EQ(std::chrono::milliseconds(5000), getBufferFlushInterval(config));
+}
+
+// Verifies fallback to common_config.buffer_flush_interval when top-level is not set.
+TEST(OtlpLogUtilsTest, GetBufferFlushIntervalFallsBackToCommonConfig) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_common_config()->mutable_buffer_flush_interval()->set_seconds(2);
+
+  EXPECT_EQ(std::chrono::milliseconds(2000), getBufferFlushInterval(config));
+}
+
+// Verifies that HTTP configs do not fall back to deprecated common_config.buffer_flush_interval.
+TEST(OtlpLogUtilsTest, GetBufferFlushIntervalIgnoresCommonConfigForHttpService) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_http_service()->mutable_http_uri()->set_cluster("otel_collector");
+  config.mutable_common_config()->mutable_buffer_flush_interval()->set_seconds(2);
+
+  EXPECT_EQ(DefaultBufferFlushInterval, getBufferFlushInterval(config));
 }
 
 // Verifies that the default (1 second) is returned when not set.
@@ -203,12 +258,30 @@ TEST(OtlpLogUtilsTest, GetBufferFlushIntervalReturnsDefaultWhenNotSet) {
 
 // Tests for buffer_size_bytes.
 
-// Verifies that buffer_size_bytes is read from config.
+// Verifies that top-level buffer_size_bytes takes precedence over common_config.
 TEST(OtlpLogUtilsTest, GetBufferSizeBytesFromConfig) {
   envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
   config.mutable_buffer_size_bytes()->set_value(32768);
+  config.mutable_common_config()->mutable_buffer_size_bytes()->set_value(4096);
 
   EXPECT_EQ(32768, getBufferSizeBytes(config));
+}
+
+// Verifies fallback to common_config.buffer_size_bytes when top-level is not set.
+TEST(OtlpLogUtilsTest, GetBufferSizeBytesFallsBackToCommonConfig) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_common_config()->mutable_buffer_size_bytes()->set_value(4096);
+
+  EXPECT_EQ(4096, getBufferSizeBytes(config));
+}
+
+// Verifies that HTTP configs do not fall back to deprecated common_config.buffer_size_bytes.
+TEST(OtlpLogUtilsTest, GetBufferSizeBytesIgnoresCommonConfigForHttpService) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_http_service()->mutable_http_uri()->set_cluster("otel_collector");
+  config.mutable_common_config()->mutable_buffer_size_bytes()->set_value(4096);
+
+  EXPECT_EQ(DefaultMaxBufferSizeBytes, getBufferSizeBytes(config));
 }
 
 // Verifies that the default (16KB) is returned when not set.

@@ -7,6 +7,8 @@
 #include "source/common/quic/quic_ssl_connection_info.h"
 #include "source/common/tls/cert_validator/san_matcher.h"
 
+#include "test/common/config/dummy_config.pb.h"
+#include "test/common/tls/cert_validator/timed_cert_validator.h"
 #include "test/integration/quic_http_integration_test.h"
 #include "test/integration/ssl_utility.h"
 #include "test/test_common/logging.h"
@@ -161,6 +163,36 @@ public:
     codec_client_->close();
   }
 
+  // Applies `mutate` to the downstream client certificate validation context in `bootstrap`.
+  static void mutateDownstreamValidationContext(
+      envoy::config::bootstrap::v3::Bootstrap& bootstrap,
+      const std::function<void(
+          envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext&)>& mutate) {
+    auto* transport_socket = bootstrap.mutable_static_resources()
+                                 ->mutable_listeners(0)
+                                 ->mutable_filter_chains(0)
+                                 ->mutable_transport_socket();
+    envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport quic_config;
+    ASSERT_TRUE(MessageUtil::unpackTo(*transport_socket->mutable_typed_config(), quic_config).ok());
+    mutate(*quic_config.mutable_downstream_tls_context()
+                ->mutable_common_tls_context()
+                ->mutable_validation_context());
+    ASSERT_TRUE(transport_socket->mutable_typed_config()->PackFrom(quic_config));
+  }
+
+  // Uses the timed test validator for the downstream client certificate validation, with
+  // `validator_config` as its config.
+  static void
+  setTimedCertValidator(envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext&
+                            validation_context,
+                        absl::string_view validator_config) {
+    auto* custom_validator_config = validation_context.mutable_custom_validator_config();
+    custom_validator_config->set_name("envoy.tls.cert_validator.timed_cert_validator");
+    test::common::config::DummyConfig dummy_config;
+    dummy_config.set_a(std::string(validator_config));
+    ASSERT_TRUE(custom_validator_config->mutable_typed_config()->PackFrom(dummy_config));
+  }
+
   // Applies an in-place LDS update that mutates the downstream client certificate validation
   // context, then waits for the previous filter chain to drain.
   void updateDownstreamValidationContext(
@@ -170,23 +202,18 @@ public:
     ConfigHelper new_config_helper(version_, config_helper_.bootstrap());
     new_config_helper.addConfigModifier(
         [mutate](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
-          auto* transport_socket = bootstrap.mutable_static_resources()
-                                       ->mutable_listeners(0)
-                                       ->mutable_filter_chains(0)
-                                       ->mutable_transport_socket();
-          envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport quic_config;
-          ASSERT_TRUE(
-              MessageUtil::unpackTo(*transport_socket->mutable_typed_config(), quic_config).ok());
-          mutate(*quic_config.mutable_downstream_tls_context()
-                      ->mutable_common_tls_context()
-                      ->mutable_validation_context());
-          ASSERT_TRUE(transport_socket->mutable_typed_config()->PackFrom(quic_config));
+          mutateDownstreamValidationContext(bootstrap, mutate);
         });
-    new_config_helper.setLds("1");
-    test_server_->waitForCounter("listener_manager.listener_in_place_updated", testing::Ge(1));
+    ++lds_version_;
+    new_config_helper.setLds(absl::StrCat(lds_version_));
+    test_server_->waitForCounter("listener_manager.listener_in_place_updated",
+                                 testing::Ge(lds_version_));
     test_server_->waitForGauge("listener_manager.total_filter_chains_draining", testing::Ge(1));
     test_server_->waitForGauge("listener_manager.total_filter_chains_draining", testing::Eq(0));
   }
+
+  // The number of LDS updates applied by updateDownstreamValidationContext().
+  uint64_t lds_version_{0};
 };
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, QuicMtlsIntegrationTest,
@@ -647,6 +674,47 @@ TEST_P(QuicMtlsIntegrationTest, MtlsResumptionRefusedButRequestSucceedsWhenCertR
 
   // Resumption is refused because the session id context changed, but the full handshake validates
   // the client certificate against the unchanged trust anchor, so the request succeeds.
+  sendRequestAndExpectSuccess();
+  expectResumption(false);
+  codec_client_->close();
+}
+
+// A certificate validator that doesn't support session resumption makes the listener refuse a
+// session that it issued while its validator supported resumption. The config of the timed test
+// validator, which decides whether it supports resumption, isn't part of the session context id, so
+// the session resumes after an update to another config that supports resumption.
+TEST_P(QuicMtlsIntegrationTest, ResumptionRefusedWhenCertValidatorOptsOut) {
+  concurrency_ = 1;
+  setupServerWithClientCertValidation("cacert.pem", "servercert.pem", "serverkey.pem",
+                                      /*require_client_cert=*/false, /*accept_untrusted=*/false,
+                                      /*enable_resumption=*/true);
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    mutateDownstreamValidationContext(
+        bootstrap,
+        [](envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext& ctx) {
+          setTimedCertValidator(ctx, "first");
+        });
+  });
+  ssl_client_option_.no_cert_ = true;
+  initialize();
+
+  establishAndResumeMtlsSession();
+
+  // The validator still supports resumption, so the cached session resumes.
+  updateDownstreamValidationContext(
+      [](envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext& ctx) {
+        setTimedCertValidator(ctx, "second");
+      });
+  sendRequestAndExpectSuccess();
+  expectResumption(true);
+  codec_client_->close();
+
+  // The validator no longer supports resumption, so the cached session is refused.
+  updateDownstreamValidationContext(
+      [](envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext& ctx) {
+        setTimedCertValidator(
+            ctx, Extensions::TransportSockets::Tls::TimedCertValidatorFactory::NoSessionResumption);
+      });
   sendRequestAndExpectSuccess();
   expectResumption(false);
   codec_client_->close();
