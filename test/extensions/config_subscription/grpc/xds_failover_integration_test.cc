@@ -191,6 +191,46 @@ public:
     RELEASE_ASSERT(result, result.message());
   }
 
+  // The retries of Envoy use the simulated time of the test, but the gRPC library handles a
+  // disconnect in real time. With GoogleGrpc, a stream that Envoy creates straight after a
+  // disconnect from the primary can fail without the gRPC library attempting a connection, in
+  // which case no connection arrives for the attempt.
+  static constexpr std::chrono::milliseconds PrimaryReconnectPollInterval{500};
+  static constexpr uint32_t PrimaryReconnectMaxPolls{10};
+
+  // As primaryConnectionFailure(), and waits for the disconnect, for an attempt that follows a
+  // disconnect from the primary. Returns once the attempt has failed (the number of CDS update
+  // failures reaches `expected_failures`), whether or not a connection was created for it.
+  void primaryReconnectionFailure(uint32_t expected_failures) {
+    if (clientType() != Grpc::ClientType::GoogleGrpc) {
+      primaryConnectionFailure();
+      AssertionResult result = xds_connection_->waitForDisconnect();
+      RELEASE_ASSERT(result, result.message());
+      return;
+    }
+    for (uint32_t i = 0; i < PrimaryReconnectMaxPolls; ++i) {
+      FakeHttpConnectionPtr connection;
+      if (xds_upstream_->waitForHttpConnection(*dispatcher_, connection,
+                                               PrimaryReconnectPollInterval)) {
+        xds_connection_ = std::move(connection);
+        // See primaryConnectionFailure() for why the stream is waited for.
+        AssertionResult result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
+        RELEASE_ASSERT(result, result.message());
+        result = xds_connection_->close();
+        RELEASE_ASSERT(result, result.message());
+        result = xds_connection_->waitForDisconnect();
+        RELEASE_ASSERT(result, result.message());
+        return;
+      }
+      const auto failures = test_server_->counter("cluster_manager.cds.update_failure");
+      if (failures != nullptr && failures->value() >= expected_failures) {
+        // The attempt failed without a connection to the primary.
+        return;
+      }
+    }
+    RELEASE_ASSERT(false, "Timed out waiting for the attempt to reconnect to the primary.");
+  }
+
   envoy::config::endpoint::v3::ClusterLoadAssignment
   buildClusterLoadAssignment(const std::string& name) {
     return ConfigHelper::buildClusterLoadAssignment(
@@ -351,8 +391,7 @@ TEST_P(XdsFailoverAdsIntegrationTest, StartupPrimaryNotResponding) {
 
   // Expect another connection attempt to the primary. Reject the stream (gRPC failure) immediately.
   // As this is a 2nd consecutive failure, it will trigger failover.
-  primaryConnectionFailure();
-  ASSERT_TRUE(xds_connection_->waitForDisconnect());
+  primaryReconnectionFailure(2);
 
   // The CDS request fails when the primary disconnects.
   test_server_->waitForCounter("cluster_manager.cds.update_failure", Ge(2));
@@ -1147,8 +1186,14 @@ TEST_P(XdsFailoverAdsIntegrationTest, InitialResourceVersionsSentAfterAdsReplace
   if (clientType() == Grpc::ClientType::GoogleGrpc) {
     ASSERT_TRUE(xds_connection_->waitForDisconnect());
     xds_connection_.reset();
-    // Reject the initial primary server attempt.
-    primaryConnectionFailure();
+    // Reject the initial primary server attempt, by failing the stream and
+    // keeping the connection. With GoogleGrpc, a stream that Envoy creates
+    // straight after a disconnect can fail without a connection being
+    // attempted (see primaryReconnectionFailure()), and as a second
+    // consecutive failure of the primary that would trigger failover.
+    createXdsConnection();
+    ASSERT_TRUE(xds_connection_->waitForNewStream(*dispatcher_, xds_stream_));
+    xds_stream_->finishGrpcStream(Grpc::Status::Internal);
   } else {
     ASSERT(clientType() == Grpc::ClientType::EnvoyGrpc);
     xds_stream_.reset();
@@ -1156,16 +1201,19 @@ TEST_P(XdsFailoverAdsIntegrationTest, InitialResourceVersionsSentAfterAdsReplace
     ASSERT_TRUE(xds_connection_->waitForNewStream(*dispatcher_, xds_stream_));
     // Disconnect the primary immediately.
     ASSERT_TRUE(xds_connection_->close());
+    ASSERT_TRUE(xds_connection_->waitForDisconnect());
   }
 
-  // Wait for the second attempt to the primary source.
-  ASSERT_TRUE(xds_connection_->waitForDisconnect());
-  // The CDS request fails when the primary disconnects. After that fetch the config
+  // The CDS request fails when the primary attempt fails. After that fetch the config
   // dump to ensure that the retry timer kicks in.
   waitForPrimaryXdsRetryTimer();
 
-  // Allow the second attempt to the primary to succeed.
-  createXdsConnection();
+  // Allow the second attempt to the primary to succeed. When using GoogleGrpc
+  // the same connection is reused, whereas for EnvoyGrpc a new connection will
+  // be established.
+  if (clientType() == Grpc::ClientType::EnvoyGrpc) {
+    createXdsConnection();
+  }
   ASSERT_TRUE(xds_connection_->waitForNewStream(*dispatcher_, xds_stream_));
   xds_stream_->startGrpcStream();
 

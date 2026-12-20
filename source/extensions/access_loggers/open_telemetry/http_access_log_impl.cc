@@ -260,9 +260,11 @@ HttpAccessLog::HttpAccessLog(
   // Packs the body "AnyValue" to a "KeyValueList" only if it's not empty. Otherwise the
   // formatter would fail to parse it.
   if (config.body().value_case() != ::opentelemetry::proto::common::v1::AnyValue::VALUE_NOT_SET) {
-    body_formatter_ = std::make_unique<OpenTelemetryFormatter>(packBody(config.body()), commands);
+    body_formatter_ = std::make_unique<OpenTelemetryFormatter>(packBody(config.body()), commands,
+                                                               config.max_formatted_value_length());
   }
-  attributes_formatter_ = std::make_unique<OpenTelemetryFormatter>(config.attributes(), commands);
+  attributes_formatter_ = std::make_unique<OpenTelemetryFormatter>(
+      config.attributes(), commands, config.max_formatted_value_length());
 }
 
 void HttpAccessLog::emitLog(const Formatter::Context& log_context,

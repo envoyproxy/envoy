@@ -209,6 +209,79 @@ TEST_F(AccessLogTest, ZipkinTraceId) {
       stream_info);
 }
 
+TEST_F(AccessLogTest, SanitizesInvalidUtf8InBodyAndAttributes) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.start_time_ = SystemTime(1h);
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-bad-body", std::string("body\xFEval", 8)},
+      {"x-bad-attr", std::string("attr\xFFval", 8)},
+  };
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+
+  AnyValue body_config;
+  body_config.set_string_value("%REQ(x-bad-body)%");
+  KeyValueList attributes_config;
+  auto* attr = attributes_config.add_values();
+  attr->set_key("ua");
+  attr->mutable_value()->set_string_value("%REQ(x-bad-attr)%");
+
+  auto access_log = makeAccessLog(body_config, attributes_config);
+  NiceMock<Tracing::MockSpan> active_span;
+  EXPECT_CALL(active_span, getTraceId()).WillOnce(Return("fffe80810102030405060708090a0b0c"));
+  EXPECT_CALL(active_span, getSpanId()).WillOnce(Return("80ff010203040506"));
+
+  EXPECT_CALL(*logger_, log(An<LogRecord&&>())).WillOnce([](LogRecord&& entry) {
+    EXPECT_EQ("body!val", entry.body().string_value());
+    ASSERT_EQ(1, entry.attributes_size());
+    EXPECT_EQ("attr!val", entry.attributes(0).value().string_value());
+    // Binary trace/span IDs must remain untouched.
+    EXPECT_EQ(std::string("\xFF\xFE\x80\x81\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c", 16),
+              entry.trace_id());
+    EXPECT_EQ(std::string("\x80\xFF\x01\x02\x03\x04\x05\x06", 8), entry.span_id());
+  });
+  access_log->log(
+      {&request_headers, &response_headers, nullptr, {}, AccessLogType::NotSet, &active_span},
+      stream_info);
+}
+
+TEST_F(AccessLogTest, MaxFormattedValueLengthConfigTruncatesBodyAndAttributesOnly) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.start_time_ = SystemTime(1h);
+  stream_info.filter_state_->setData(
+      "trusted_fs", std::make_unique<Router::StringAccessorImpl>("untruncated_filter_state"),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-long", "abcdefghij"},
+  };
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+
+  config_.set_max_formatted_value_length(4);
+  config_.add_filter_state_objects_to_log("trusted_fs");
+  AnyValue body_config;
+  body_config.set_string_value("%REQ(x-long)%");
+  KeyValueList attributes_config;
+  auto* attr = attributes_config.add_values();
+  attr->set_key("long_attr");
+  attr->mutable_value()->set_string_value("%REQ(x-long)%");
+
+  auto access_log = makeAccessLog(body_config, attributes_config);
+  expectLog(R"EOF(
+      time_unix_nano: 3600000000000
+      body:
+        string_value: "abcd"
+      attributes:
+        - key: "long_attr"
+          value:
+            string_value: "abcd"
+        - key: "trusted_fs"
+          value:
+            string_value: "\"untruncated_filter_state\""
+    )EOF");
+  access_log->log({&request_headers, &response_headers}, stream_info);
+}
+
 } // namespace
 } // namespace OpenTelemetry
 } // namespace AccessLoggers

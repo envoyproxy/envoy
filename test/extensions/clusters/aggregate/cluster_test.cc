@@ -16,6 +16,7 @@
 
 using testing::Eq;
 using testing::Return;
+using testing::ReturnArg;
 using testing::ReturnRef;
 
 namespace Envoy {
@@ -26,6 +27,25 @@ namespace Aggregate {
 namespace {
 const std::string primary_name("primary");
 const std::string secondary_name("secondary");
+
+// Handle returned by a child performing asynchronous host selection. It records whether it was
+// cancelled and runs `on_destroy` when destroyed.
+class TestAsyncHostSelectionHandle : public Upstream::AsyncHostSelectionHandle {
+public:
+  TestAsyncHostSelectionHandle(bool* cancelled, std::function<void()> on_destroy)
+      : cancelled_(cancelled), on_destroy_(std::move(on_destroy)) {}
+  ~TestAsyncHostSelectionHandle() override { on_destroy_(); }
+
+  void cancel() override {
+    if (cancelled_ != nullptr) {
+      *cancelled_ = true;
+    }
+  }
+
+private:
+  bool* cancelled_;
+  std::function<void()> on_destroy_;
+};
 } // namespace
 
 class AggregateClusterTest : public Event::TestUsingSimulatedTime, public testing::Test {
@@ -436,6 +456,76 @@ TEST_F(AggregateClusterTest, ContextDeterminePriorityLoad) {
       });
 
   lb_->chooseHost(&lb_context);
+}
+
+// A child that selects asynchronously keeps the context it was given and completes after
+// chooseHost() returns, so that context must stay alive and forward the result to the request.
+TEST_F(AggregateClusterTest, AsyncHostSelectionCompletesThroughLiveContext) {
+  initialize(default_yaml_config_);
+
+  NiceMock<Upstream::MockLoadBalancerContext> first_context;
+  NiceMock<Upstream::MockLoadBalancerContext> second_context;
+  ON_CALL(first_context, determinePriorityLoad(_, _, _)).WillByDefault(ReturnArg<1>());
+  ON_CALL(second_context, determinePriorityLoad(_, _, _)).WillByDefault(ReturnArg<1>());
+
+  // The child keeps each context it is given, as an asynchronous load balancer does, and reads it
+  // again when its handle is destroyed.
+  std::vector<Upstream::LoadBalancerContext*> kept;
+  bool second_cancelled = false;
+  auto async_select = [&](Upstream::LoadBalancerContext* child_context) {
+    kept.push_back(child_context);
+    return Upstream::HostSelectionResponse{
+        nullptr, std::make_unique<TestAsyncHostSelectionHandle>(
+                     kept.size() == 2 ? &second_cancelled : nullptr,
+                     [child_context]() { child_context->hostSelectionRetryCount(); })};
+  };
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(async_select);
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(async_select);
+  EXPECT_CALL(random_, random()).WillRepeatedly(Return(0));
+
+  auto first = lb_->chooseHost(&first_context);
+  auto second = lb_->chooseHost(&second_context);
+  ASSERT_NE(nullptr, first.cancelable);
+  ASSERT_NE(nullptr, second.cancelable);
+  ASSERT_EQ(2, kept.size());
+
+  // Two selections in flight on one worker get distinct contexts, so a child that keys its
+  // pending selections by context cannot confuse them.
+  EXPECT_NE(kept[0], kept[1]);
+
+  // The first selection completes after chooseHost() returned, and its result reaches the first
+  // request only. The request drops the handle inside the callback, as the router does, which
+  // destroys the context the call is running on once it has forwarded the result.
+  Upstream::HostSharedPtr host = Upstream::makeTestHost(primary_info_, "tcp://127.0.0.1:80");
+  EXPECT_CALL(first_context, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&& selected, std::string&& details) {
+        EXPECT_EQ(host, selected);
+        EXPECT_EQ("resolved", details);
+        first.cancelable.reset();
+      });
+  EXPECT_CALL(second_context, onAsyncHostSelection(_, _)).Times(0);
+  kept[0]->onAsyncHostSelection(Upstream::HostConstSharedPtr(host), "resolved");
+  EXPECT_EQ(nullptr, first.cancelable);
+
+  // Cancelling the aggregate handle cancels the child's selection.
+  second.cancelable->cancel();
+  EXPECT_TRUE(second_cancelled);
+  second.cancelable.reset();
+}
+
+// The aggregate context forwards an asynchronous result to the request's context.
+TEST_F(AggregateClusterTest, LBContextForwardsAsyncHostSelection) {
+  NiceMock<Upstream::MockLoadBalancerContext> request_context;
+  AggregateLoadBalancerContext context(&request_context,
+                                       Upstream::LoadBalancerBase::HostAvailability::Healthy, 0);
+
+  Upstream::HostSharedPtr host = Upstream::makeTestHost(primary_info_, "tcp://127.0.0.1:80");
+  EXPECT_CALL(request_context, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&& selected, std::string&& details) {
+        EXPECT_EQ(host, selected);
+        EXPECT_EQ("resolved", details);
+      });
+  context.onAsyncHostSelection(Upstream::HostConstSharedPtr(host), "resolved");
 }
 
 // A worker may call the factory after a CDS update has already destroyed the Cluster.

@@ -25,3 +25,10 @@ ignored_cves:
 # msgpack::vrefbuffer::migrate has the same check, but Envoy only packs into msgpack::sbuffer
 # (fluentd access logger/tracer) and never uses a vrefbuffer.
 - CVE-2026-130065
+
+# msgpack-c Boost.X3 parser (x3_parse.hpp), only built with MSGPACK_USE_X3_PARSE: an out-of-bounds read
+# on non-contiguous input (CVE-2026-135168) and a use-after-free in reference mode (CVE-2026-135169).
+# The X3 parser needs Boost; BCR's msgpack-c builds with MSGPACK_NO_BOOST and Envoy never defines
+# MSGPACK_USE_X3_PARSE. The upstream fixes (msgpack-c #1236, #1237) are not in a release yet.
+- CVE-2026-135168
+- CVE-2026-135169

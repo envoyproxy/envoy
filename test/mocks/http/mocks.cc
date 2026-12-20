@@ -56,6 +56,7 @@ MockFilterChainFactory::~MockFilterChainFactory() = default;
 MockUpstreamStreamFilterCallbacks::MockUpstreamStreamFilterCallbacks() {
   ON_CALL(*this, upstreamStreamInfo()).WillByDefault(ReturnRef(upstream_stream_info_));
   ON_CALL(*this, downstreamStreamInfo()).WillByDefault(ReturnRef(downstream_stream_info_));
+  ON_CALL(*this, localReplyStreamInfo()).WillByDefault(ReturnRef(upstream_stream_info_));
   ON_CALL(*this, upstreamStreamOptions()).WillByDefault(ReturnRef(stream_options_));
 }
 
@@ -98,6 +99,16 @@ MockStreamDecoderFilterCallbacks::MockStreamDecoderFilterCallbacks() {
   ON_CALL(*this, removeDownstreamWatermarkCallbacks(_))
       .WillByDefault([this](DownstreamWatermarkCallbacks& callbacks) -> void {
         callbacks_.remove(&callbacks);
+      });
+
+  ON_CALL(*this, addSidestreamWatermarkCallbacks(_))
+      .WillByDefault([this](DownstreamWatermarkCallbacks& callbacks) -> void {
+        sidestream_callbacks_.push_back(&callbacks);
+      });
+
+  ON_CALL(*this, removeSidestreamWatermarkCallbacks(_))
+      .WillByDefault([this](DownstreamWatermarkCallbacks& callbacks) -> void {
+        sidestream_callbacks_.remove(&callbacks);
       });
 
   ON_CALL(*this, activeSpan()).WillByDefault(ReturnRef(active_span_));

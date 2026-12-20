@@ -46,13 +46,14 @@ public:
   static double slowStartMinWeightPercent(const EdfLoadBalancerBase& edf_lb) {
     return edf_lb.slow_start_min_weight_percent_;
   }
-  static bool hasEdfScheduler(const EdfLoadBalancerBase& edf_lb) {
-    for (const auto& scheduler : edf_lb.scheduler_) {
-      if (scheduler.second.edf_ != nullptr) {
-        return true;
+  static size_t edfSchedulerCount(const EdfLoadBalancerBase& edf_lb) {
+    size_t count = 0;
+    for (const auto& entry : edf_lb.scheduler_) {
+      if (entry.second.edf_ != nullptr) {
+        ++count;
       }
     }
-    return false;
+    return count;
   }
 };
 

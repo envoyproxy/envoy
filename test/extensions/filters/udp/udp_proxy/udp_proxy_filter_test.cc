@@ -2516,7 +2516,8 @@ TEST_F(UdpProxyFilterTest, PerSessionClusterBasicFlow) {
   InSequence s;
 
   const std::string session_access_log_format =
-      "%DYNAMIC_METADATA(udp.proxy.session:cluster_name)%";
+      "%DYNAMIC_METADATA(udp.proxy.session:cluster_name)% "
+      "%CLUSTER_METADATA(example:hostname)%";
 
   setup(accessLogConfig(R"EOF(
 stat_prefix: foo
@@ -2535,8 +2536,11 @@ session_filters:
   )EOF",
                         session_access_log_format, ""));
   // Allow for two sessions.
-  factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.cluster_.info_
-      ->resetResourceManager(2, 0, 0, 0, 0);
+  auto& cluster_info = factory_context_.server_factory_context_.cluster_manager_
+                           .thread_local_cluster_.cluster_.info_;
+  cluster_info->resetResourceManager(2, 0, 0, 0, 0);
+  auto* fields = (*cluster_info->metadata_.mutable_filter_metadata())["example"].mutable_fields();
+  (*fields)["hostname"].set_string_value("metadata.example.com");
 
   // Basic flow. Udp proxy doesn't have the cluster info yet.
   expectSessionCreate(upstream_address_);
@@ -2560,8 +2564,8 @@ session_filters:
 
   filter_.reset();
   EXPECT_EQ(output_.size(), 2);
-  EXPECT_EQ(output_.front(), "fake_cluster");
-  EXPECT_EQ(output_.back(), "fake_cluster");
+  EXPECT_EQ(output_.front(), "fake_cluster metadata.example.com");
+  EXPECT_EQ(output_.back(), "fake_cluster metadata.example.com");
 }
 
 TEST_F(UdpProxyFilterTest, PerSessionClusterNoClusterFound) {
@@ -2831,6 +2835,55 @@ tunneling_config:
   EXPECT_CALL(upstream_host_.outlier_detector_,
               putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
   session->onStreamFailure(ConnectionPool::PoolFailureReason::Timeout, "", upstream_host_);
+}
+
+// A pending request timeout does not show that the host failed, so the session retries the
+// tunnel without reporting the host to outlier detection.
+TEST_F(UdpProxyFilterTest, TunnelingSessionPendingTimeoutRetriesWithoutOutlierDetection) {
+  Event::MockTimer* idle_timer = new Event::MockTimer(&callbacks_.udp_listener_.dispatcher_);
+  EXPECT_CALL(*idle_timer, enableTimer(_, _)).Times(0);
+
+  setup(readConfig(R"EOF(
+stat_prefix: foo
+matcher:
+  on_no_match:
+    action:
+      name: route
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route
+        cluster: fake_cluster
+tunneling_config:
+  proxy_host: host.com
+  target_host: host.com
+  default_target_port: 30
+  retry_options:
+    max_connect_attempts: 2
+  )EOF"),
+        true);
+
+  // Allow for two connect attempts.
+  factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.cluster_.info_
+      ->resetResourceManager(2, 0, 0, 0, 0);
+  auto session = filter_->createTunnelingSession();
+  EXPECT_CALL(
+      factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_,
+      newStream(_, _, _))
+      .Times(2)
+      .WillRepeatedly(Return(nullptr));
+  session->onNewSession();
+
+  Event::MockTimer* retry_timer = new Event::MockTimer(&callbacks_.udp_listener_.dispatcher_);
+  EXPECT_CALL(*retry_timer, enableTimer(_, _));
+  EXPECT_CALL(upstream_host_.outlier_detector_, putResult(_, _)).Times(0);
+  session->onStreamFailure(ConnectionPool::PoolFailureReason::PendingTimeout, "", upstream_host_);
+
+  // The retry opens a second tunnel attempt.
+  retry_timer->invokeCallback();
+  EXPECT_CALL(*retry_timer, disableTimer());
+  session->onStreamFailure(ConnectionPool::PoolFailureReason::PendingTimeout, "", upstream_host_);
+  EXPECT_EQ(1U, factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_
+                    .cluster_.info_->trafficStats()
+                    ->upstream_cx_connect_attempts_exceeded_.value());
 }
 
 TEST_F(UdpProxyFilterTest, TunnelingSessionFailedWithRetry) {

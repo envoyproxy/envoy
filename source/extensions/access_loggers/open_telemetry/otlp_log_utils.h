@@ -1,6 +1,8 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -78,15 +80,25 @@ const std::string& getLogName(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config);
 
-// Returns grpc_service, with fallback to common_config.grpc_service.
+// Returns grpc_service, with fallback to common_config.grpc_service (deprecated).
 const envoy::config::core::v3::GrpcService& getGrpcService(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config);
 
+// Returns grpc_service.timeout, or std::nullopt when unset or explicitly zero (no timeout).
+// Positive sub-millisecond timeouts round up to 1ms.
+std::optional<std::chrono::milliseconds> getGrpcRequestTimeout(
+    const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
+        config);
+
+// Returns buffer_flush_interval, with fallback to common_config.buffer_flush_interval (for gRPC
+// configs) and default.
 std::chrono::milliseconds getBufferFlushInterval(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config);
 
+// Returns buffer_size_bytes, with fallback to common_config.buffer_size_bytes (for gRPC configs)
+// and default.
 uint64_t getBufferSizeBytes(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config);
