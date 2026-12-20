@@ -72,6 +72,9 @@ Network::FilterStatus Filter::onNewConnection() {
   }
 
   config_->stats().active_connections_.inc();
+  // From here on the close event must undo the accounting above, whether or not the connection
+  // is within the limit.
+  counted_ = true;
 
   if (!config_->incrementConnectionWithinLimit()) {
     config_->stats().limited_connections_.inc();
@@ -105,8 +108,14 @@ void Filter::onEvent(Network::ConnectionEvent event) {
   if (event == Network::ConnectionEvent::RemoteClose ||
       event == Network::ConnectionEvent::LocalClose) {
     resetTimerState();
-    config_->decrementConnection();
-    config_->stats().active_connections_.dec();
+    // Only undo the accounting for connections that onNewConnection() counted. A connection can
+    // close without having been counted if the filter was runtime disabled when it was accepted,
+    // or if an earlier read filter stopped iteration before onNewConnection() ran.
+    if (counted_) {
+      counted_ = false;
+      config_->decrementConnection();
+      config_->stats().active_connections_.dec();
+    }
   }
 }
 
