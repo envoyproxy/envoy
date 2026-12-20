@@ -1,4 +1,8 @@
-:ref:`Wasm <config_wasm_runtime>` HTTP filters can now create a tracing span for the HTTP and gRPC calls they make
+Added a tracing span for the HTTP and gRPC calls made by :ref:`Wasm <config_wasm_runtime>` HTTP filters
 (``proxy_http_call``, ``proxy_grpc_call`` and ``proxy_grpc_stream``). The span is a child of the active span of the
-request, and the trace context is propagated to the upstream of the call. This is disabled by default and can be enabled
-with :ref:`emit_async_call_spans <envoy_v3_api_field_extensions.wasm.v3.PluginConfig.emit_async_call_spans>`.
+request, and the trace context is propagated to the upstream of the call. For traced gRPC calls and streams, the trace
+context headers supplied by the plugin in the initial metadata are dropped, as they would duplicate the injected ones.
+The span can be disabled with
+:ref:`emit_client_span <envoy_v3_api_field_extensions.wasm.v3.PluginConfig.emit_client_span>`, in which case the trace
+context is still propagated. This can be reverted by setting the runtime guard
+``envoy.reloadable_features.wasm_emit_client_span`` to ``false``.

@@ -8,6 +8,7 @@
 #include "test/extensions/common/wasm/wasm_runtime.h"
 #include "test/mocks/network/connection.h"
 #include "test/mocks/router/mocks.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/wasm_base.h"
 
 #include "gmock/gmock.h"
@@ -92,8 +93,29 @@ public:
 
   void setupFilter() { setupFilterBase<TestFilter>(); }
 
+  // How the HTTP and gRPC calls of the plugin are traced.
+  enum class SpanMode {
+    // The default: a span is created, inheriting the sampling decision of its parent.
+    Emit,
+    // ``emit_client_span`` is false: the span is not sampled, but the trace context is propagated.
+    NotSampled,
+    // The runtime guard is disabled: no span is created.
+    Disabled,
+  };
+
+  void setSpanMode(SpanMode mode) {
+    scoped_runtime_.reset();
+    if (mode == SpanMode::Disabled) {
+      scoped_runtime_ = std::make_unique<TestScopedRuntime>();
+      scoped_runtime_->mergeValues({{"envoy.reloadable_features.wasm_emit_client_span", "false"}});
+    }
+    setEmitClientSpan(mode == SpanMode::NotSampled ? std::make_optional(false) : std::nullopt);
+  }
+
   void setupGrpcStreamTest(Grpc::RawAsyncStreamCallbacks*& callbacks, std::string id,
-                           bool emit_async_call_spans = true);
+                           SpanMode mode = SpanMode::Emit);
+
+  std::unique_ptr<TestScopedRuntime> scoped_runtime_;
 
   TestRoot& rootContext() { return *static_cast<TestRoot*>(root_context_); }
   TestFilter& filter() { return *static_cast<TestFilter*>(context_.get()); }

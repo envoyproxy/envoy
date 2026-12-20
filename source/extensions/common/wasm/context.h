@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "envoy/access_log/access_log.h"
@@ -298,9 +299,14 @@ protected:
 
   // Returns the active tracing span of the stream that is making an HTTP or gRPC call, to be used
   // as the parent of the span created for it. The calls are dispatched on the root context, so the
-  // stream is looked up from the context executing in the VM. Returns nullptr if the caller has no
-  // HTTP stream (e.g. root and network contexts).
+  // stream is looked up from the context executing in the VM. Returns nullptr if tracing is
+  // disabled by the runtime feature, if the caller has no HTTP stream (e.g. root and network
+  // contexts), or if the request is not traced.
   Tracing::Span* parentSpanForAsyncCall();
+
+  // The sampling decision of the span created for an HTTP or gRPC call: empty to inherit the one of
+  // the parent span, or false if ``emit_client_span`` is disabled.
+  std::optional<bool> sampledForAsyncCall() const;
 
   struct AsyncClientHandler : public Http::AsyncClient::Callbacks {
     // Http::AsyncClient::Callbacks

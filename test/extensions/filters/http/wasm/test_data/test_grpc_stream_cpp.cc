@@ -79,6 +79,7 @@ FilterHeadersStatus GrpcStreamContextProto::onRequestHeaders(uint32_t, bool) {
   HeaderStringPairs initial_metadata;
   initial_metadata.push_back(
       std::make_pair<std::string, std::string>("source", "grpc_stream_proto"));
+  initial_metadata.push_back(std::make_pair<std::string, std::string>("traceparent", "plugin"));
   if (root()->grpcStreamHandler("bogus service string", "service", "method", initial_metadata,
                                 std::unique_ptr<GrpcStreamHandlerBase>(
                                     new MyGrpcStreamHandler())) == WasmResult::ParseFailure) {
@@ -111,6 +112,7 @@ static RegisterContextFactory register_GrpcStreamContext(CONTEXT_FACTORY(GrpcStr
 FilterHeadersStatus GrpcStreamContext::onRequestHeaders(uint32_t, bool) {
   HeaderStringPairs initial_metadata;
   initial_metadata.push_back(std::make_pair<std::string, std::string>("source", "grpc_stream"));
+  initial_metadata.push_back(std::make_pair<std::string, std::string>("traceparent", "plugin"));
   if (root()->grpcStreamHandler("bogus service string", "service", "method", initial_metadata,
                                 std::unique_ptr<GrpcStreamHandlerBase>(
                                     new MyGrpcStreamHandler())) == WasmResult::ParseFailure) {

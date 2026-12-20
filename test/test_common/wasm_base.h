@@ -69,7 +69,9 @@ public:
       plugin_config.mutable_allow_on_headers_stop_iteration()->set_value(
           *allow_on_headers_stop_iteration_);
     }
-    plugin_config.set_emit_async_call_spans(emit_async_call_spans_);
+    if (emit_client_span_.has_value()) {
+      plugin_config.mutable_emit_client_span()->set_value(*emit_client_span_);
+    }
     plugin_config.mutable_configuration()->set_value(plugin_configuration_);
     *plugin_config.mutable_vm_config()->mutable_environment_variables() = envs_;
 
@@ -126,7 +128,7 @@ public:
   }
   void setFailOpen(bool fail_open) { fail_open_ = fail_open; }
   void setAllowOnHeadersStopIteration(bool allow) { allow_on_headers_stop_iteration_ = allow; }
-  void setEmitAsyncCallSpans(bool emit) { emit_async_call_spans_ = emit; }
+  void setEmitClientSpan(std::optional<bool> emit) { emit_client_span_ = emit; }
   void setAllowedCapabilities(proxy_wasm::AllowedCapabilitiesMap allowed_capabilities) {
     allowed_capabilities_ = allowed_capabilities;
   }
@@ -136,7 +138,7 @@ private:
   std::string root_id_ = "";
   std::string vm_configuration_ = "";
   bool fail_open_ = false;
-  bool emit_async_call_spans_ = false;
+  std::optional<bool> emit_client_span_ = std::nullopt;
   std::optional<bool> allow_on_headers_stop_iteration_ = std::nullopt;
   std::string plugin_configuration_ = "";
   proxy_wasm::AllowedCapabilitiesMap allowed_capabilities_;

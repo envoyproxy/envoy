@@ -211,15 +211,20 @@ message PluginConfig {
   // FilterHeadersStatus::StopIteration.
   google.protobuf.BoolValue allow_on_headers_stop_iteration = 9;
 
-  // If true, a tracing span is created for each HTTP call, gRPC call and gRPC stream
+  // Whether to emit a tracing span for each HTTP call, gRPC call and gRPC stream
   // (``proxy_http_call``, ``proxy_grpc_call`` and ``proxy_grpc_stream``) made by an HTTP filter
   // while processing a request. The span is a child of the active span of the request, and the
   // trace context is propagated to the upstream of the call. Calls made outside of a request, for
-  // example from the root context, are never traced. For traced calls, gRPC initial metadata
-  // supplied by the plugin does not override headers set by Envoy, including the trace context.
+  // example from the root context, are never traced.
   //
-  // Defaults to ``false``, in which case these calls do not create a span.
-  bool emit_async_call_spans = 10;
+  // Defaults to ``true``. If set to ``false``, the span is not exported, but the trace context is
+  // still propagated to the upstream.
+  //
+  // For traced gRPC calls and streams, the trace context headers (for example ``traceparent`` or
+  // ``x-b3-traceid``) supplied by the plugin in the initial metadata are dropped, as they would
+  // duplicate the ones injected by Envoy. Any other initial metadata supplied by the plugin is
+  // preserved.
+  google.protobuf.BoolValue emit_client_span = 10;
 }
 
 // WasmService is configured as a built-in ``envoy.wasm_service`` :ref:`WasmService

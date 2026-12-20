@@ -199,7 +199,7 @@ TEST_F(PluginKeyTest, ConfigDifferencesProduceDistinctKeys) {
   }
   {
     auto other = config;
-    other.set_emit_async_call_spans(true);
+    other.mutable_emit_client_span()->set_value(false);
     EXPECT_NE(base_key, key(other));
   }
   {
