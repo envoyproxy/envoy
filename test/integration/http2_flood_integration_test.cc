@@ -178,7 +178,7 @@ void Http2FloodMitigationTest::floodClient(const Http2Frame& frame, uint32_t num
 
   auto buf = serializeFrames(frame, num_frames);
 
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   auto* upstream = fake_upstreams_.front().get();
   ASSERT_TRUE(upstream->rawWriteConnection(0, std::string(buf.begin(), buf.end())));
 
@@ -205,7 +205,7 @@ void Http2FloodMitigationTest::floodServer(absl::string_view host, absl::string_
   auto frame = readFrame();
   EXPECT_EQ(Http2Frame::Type::Headers, frame.type());
   EXPECT_EQ(expected_http_status, frame.responseStatus());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   for (uint32_t frame = 0; frame < num_frames; ++frame) {
     request = Http2Frame::makeRequest(Http2Frame::makeClientStreamId(++request_idx), host, path);
     sendFrame(request);
@@ -233,7 +233,7 @@ void Http2FloodMitigationTest::sendPrefillRequest(uint32_t data_frame_count,
   // such the next response triggers flood protection.
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames
   // start to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   const auto request = Http2Frame::makeRequest(
       Http2Frame::makeClientStreamId(0), "host", "/test/long/url",
@@ -291,7 +291,7 @@ Http2FloodMitigationTest::prefillOutboundUpstreamQueue(uint32_t frame_count) {
 
   auto buf = serializeFrames(Http2Frame::makePingFrame(), frame_count);
 
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   auto* upstream = fake_upstreams_.front().get();
   EXPECT_TRUE(upstream->rawWriteConnection(0, std::string(buf.begin(), buf.end())));
   // Wait for pre-fill data to arrive to Envoy
@@ -306,7 +306,7 @@ void Http2FloodMitigationTest::triggerListenerDrain() { startServerDrain(); }
 TEST_P(Http2FloodMitigationTest, Ping) {
   setNetworkConnectionBufferSize();
   beginSession();
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   floodServer(Http2Frame::makePingFrame(), "http2.outbound_control_flood",
               ControlFrameFloodLimit + 1);
 }
@@ -314,7 +314,7 @@ TEST_P(Http2FloodMitigationTest, Ping) {
 TEST_P(Http2FloodMitigationTest, Settings) {
   setNetworkConnectionBufferSize();
   beginSession();
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   floodServer(Http2Frame::makeEmptySettingsFrame(), "http2.outbound_control_flood",
               ControlFrameFloodLimit + 1);
 }
@@ -347,7 +347,7 @@ TEST_P(Http2FloodMitigationTest, Data) {
   // 1000 DATA frames should trigger flood protection.
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames start
   // to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   const auto request = Http2Frame::makeRequest(1, "host", "/test/long/url",
                                                {Http2Frame::Header("response_data_blocks", "1000"),
@@ -586,7 +586,7 @@ TEST_P(Http2FloodMitigationTest, Trailers) {
   // 999 DATA frames and trailers should trigger flood protection.
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames start
   // to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   static_cast<AutonomousUpstream*>(fake_upstreams_.front().get())
       ->setResponseTrailers(std::make_unique<Http::TestResponseTrailerMapImpl>(
@@ -643,7 +643,7 @@ TEST_P(Http2FloodMitigationTest, RST_STREAM) {
 
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames start
   // to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   for (++stream_index; stream_index < ControlFrameFloodLimit + 2; ++stream_index) {
     request =
@@ -1719,7 +1719,7 @@ TEST_P(Http2FloodMitigationTest, DISABLED_RequestMetadata) {
   // METADATA frames
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
 
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   // Send AllFrameFloodLimit + 1 number of METADATA frames from the downstream client to trigger the
   // outbound upstream flood when they are proxied.
