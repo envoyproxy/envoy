@@ -290,12 +290,12 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsWithDetailedStat
   Stats::IterateFn<Stats::Gauge> gauge_callback =
       [&total_clusters_value,
        &total_nodes_value](Stats::Gauge& gauge) -> bool {
-    const std::string& gauge_name = gauge->name();
-    if (gauge_name.find(".total_clusters") != std::string::npos && gauge->used()) {
-      total_clusters_value = gauge->value();
+    const std::string& gauge_name = gauge.name();
+    if (gauge_name.find(".total_clusters") != std::string::npos && gauge.used()) {
+      total_clusters_value = gauge.value();
     }
-    if (gauge_name.find(".total_nodes") != std::string::npos && gauge->used()) {
-      total_nodes_value = gauge->value();
+    if (gauge_name.find(".total_nodes") != std::string::npos && gauge.used()) {
+      total_nodes_value = gauge.value();
     }
     return true;
   };
@@ -307,7 +307,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsWithDetailedStat
   bool found_detailed_stats = false;
   Stats::IterateFn<Stats::Gauge> detailed_stats_callback =
       [&found_detailed_stats](Stats::Gauge& gauge) -> bool {
-    const std::string& gauge_name = gauge->name();
+    const std::string& gauge_name = gauge.name();
     // Check if any detailed stats were created (nodes. or clusters. or worker_.node. or
     // worker_.cluster.).
     if ((gauge_name.find(".nodes.") != std::string::npos ||
@@ -315,7 +315,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsWithDetailedStat
          (gauge_name.find(".worker_") != std::string::npos &&
           (gauge_name.find(".node.") != std::string::npos ||
            gauge_name.find(".cluster.") != std::string::npos))) &&
-        gauge->used()) {
+        gauge.used()) {
       found_detailed_stats = true;
       return false; // Stop iteration
     }
