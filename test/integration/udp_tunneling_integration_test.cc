@@ -1626,6 +1626,7 @@ INSTANTIATE_TEST_SUITE_P(IpAndHttpVersions, UdpTunnelingIntegrationTest,
                              {Http::CodecType::HTTP2}, {Http::CodecType::HTTP2})),
                          HttpProtocolIntegrationTest::protocolTestParamsToString);
 
+#ifdef ENVOY_ENABLE_QUIC
 // Same fixture, but the tunneling upstream is a real HTTP/3 (QUIC) server.
 using UdpTunnelingHttp3UpstreamIntegrationTest = UdpTunnelingIntegrationTest;
 
@@ -1658,6 +1659,7 @@ INSTANTIATE_TEST_SUITE_P(IpAndHttp3Upstream, UdpTunnelingHttp3UpstreamIntegratio
                          testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
                              {Http::CodecType::HTTP2}, {Http::CodecType::HTTP3})),
                          HttpProtocolIntegrationTest::protocolTestParamsToString);
+#endif
 
 } // namespace
 } // namespace Envoy
