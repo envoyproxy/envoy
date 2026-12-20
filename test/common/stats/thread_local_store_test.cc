@@ -1568,8 +1568,8 @@ TEST_P(StatsThreadLocalStoreTagExtractionTest, CounterLimitRejectsExistingAlloca
     EXPECT_FALSE(limited->findCounter(existing.statName()));
     EXPECT_EQ(initial_counters, store_->counters().size());
     size_t scope_counters = 0;
-    limited->iterate(IterateFn<Counter>([&](const CounterSharedPtr& counter) {
-      EXPECT_EQ(&admitted, counter.get());
+    limited->iterate(IterateFn<Counter>([&](Counter& counter) {
+      EXPECT_EQ(&admitted, &counter);
       ++scope_counters;
       return true;
     }));

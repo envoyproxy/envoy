@@ -289,7 +289,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsWithDetailedStat
   uint64_t total_nodes_value = 0;
   Stats::IterateFn<Stats::Gauge> gauge_callback =
       [&total_clusters_value,
-       &total_nodes_value](const Stats::RefcountPtr<Stats::Gauge>& gauge) -> bool {
+       &total_nodes_value](Stats::Gauge& gauge) -> bool {
     const std::string& gauge_name = gauge->name();
     if (gauge_name.find(".total_clusters") != std::string::npos && gauge->used()) {
       total_clusters_value = gauge->value();
@@ -306,7 +306,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsWithDetailedStat
   // Verify that the stats store doesn't have any detailed stats gauges.
   bool found_detailed_stats = false;
   Stats::IterateFn<Stats::Gauge> detailed_stats_callback =
-      [&found_detailed_stats](const Stats::RefcountPtr<Stats::Gauge>& gauge) -> bool {
+      [&found_detailed_stats](Stats::Gauge& gauge) -> bool {
     const std::string& gauge_name = gauge->name();
     // Check if any detailed stats were created (nodes. or clusters. or worker_.node. or
     // worker_.cluster.).
@@ -943,13 +943,13 @@ std::pair<uint64_t, uint64_t> getAggregateMetrics(Stats::Scope& stats_store,
 
   Stats::IterateFn<Stats::Gauge> gauge_callback =
       [&total_clusters_value, &total_nodes_value, &expected_clusters_stat,
-       &expected_nodes_stat](const Stats::RefcountPtr<Stats::Gauge>& gauge) -> bool {
-    const std::string& gauge_name = gauge->name();
-    if (gauge_name == expected_clusters_stat && gauge->used()) {
-      total_clusters_value = gauge->value();
+       &expected_nodes_stat](Stats::Gauge& gauge) -> bool {
+    const std::string& gauge_name = gauge.name();
+    if (gauge_name == expected_clusters_stat && gauge.used()) {
+      total_clusters_value = gauge.value();
     }
-    if (gauge_name == expected_nodes_stat && gauge->used()) {
-      total_nodes_value = gauge->value();
+    if (gauge_name == expected_nodes_stat && gauge.used()) {
+      total_nodes_value = gauge.value();
     }
     return true;
   };

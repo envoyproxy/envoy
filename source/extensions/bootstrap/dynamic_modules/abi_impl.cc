@@ -136,9 +136,9 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_counter_value(
   thread_local std::vector<char> name_buffer;
   bool found = false;
   Envoy::Stats::IterateFn<Envoy::Stats::Counter> counter_callback =
-      [&name_view, &found, value_ptr](const Envoy::Stats::CounterSharedPtr& counter) -> bool {
-    if (serializeMetricName(*counter, name_buffer) == name_view) {
-      *value_ptr = counter->value();
+      [&name_view, &found, value_ptr](Envoy::Stats::Counter& counter) -> bool {
+    if (serializeMetricName(counter, name_buffer) == name_view) {
+      *value_ptr = counter.value();
       found = true;
       return false; // Stop iteration.
     }
@@ -159,9 +159,9 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_gauge_value(
   thread_local std::vector<char> name_buffer;
   bool found = false;
   Envoy::Stats::IterateFn<Envoy::Stats::Gauge> gauge_callback =
-      [&name_view, &found, value_ptr](const Envoy::Stats::GaugeSharedPtr& gauge) -> bool {
-    if (serializeMetricName(*gauge, name_buffer) == name_view) {
-      *value_ptr = gauge->value();
+      [&name_view, &found, value_ptr](Envoy::Stats::Gauge& gauge) -> bool {
+    if (serializeMetricName(gauge, name_buffer) == name_view) {
+      *value_ptr = gauge.value();
       found = true;
       return false; // Stop iteration.
     }

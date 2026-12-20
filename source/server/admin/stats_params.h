@@ -103,7 +103,7 @@ struct StatsParams {
     return should_show != filter_inverted_;
   }
 
-  template <class StatType> bool shouldShowMetricWithoutFilter(const StatType& metric) const {
+  template <class StatType> bool shouldShowMetricWithoutFilter(StatType& metric) const {
     if (used_only_ && !metric.used()) {
       return false;
     }
