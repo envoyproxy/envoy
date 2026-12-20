@@ -3,6 +3,10 @@
 #include <memory>
 #include <vector>
 
+#include "envoy/api/api.h"
+#include "envoy/event/dispatcher.h"
+#include "envoy/event/dispatcher_thread_deletable.h"
+
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -449,23 +453,24 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiredHookReleasingTheConfigDel
 }
 
 // A worker thread can release the last reference to a config and so delete its timers. The
-// deletion is posted to the main thread, where the timer is destroyed.
-TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadIsPostedToMainThread) {
+// deletion is handed to the main thread dispatcher, which destroys the timer on the main thread.
+TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadIsHandedToMainThread) {
   auto* mock_timer = new testing::StrictMock<Event::MockTimer>(&main_thread_dispatcher_);
   bool timer_destroyed = false;
   mock_timer->timer_destroyed_ = &timer_destroyed;
   auto* timer = envoy_dynamic_module_callback_network_filter_config_timer_new(filter_config_.get());
 
-  Event::PostCb posted;
-  EXPECT_CALL(main_thread_dispatcher_, post(testing::_)).WillOnce([&](Event::PostCb cb) {
-    posted = std::move(cb);
-  });
+  Event::DispatcherThreadDeletableConstPtr deletion;
+  EXPECT_CALL(main_thread_dispatcher_, deleteInDispatcherThread(testing::_))
+      .WillOnce([&](Event::DispatcherThreadDeletableConstPtr deletable) {
+        deletion = std::move(deletable);
+      });
   auto thread = Thread::threadFactoryForTest().createThread(
       [&]() { envoy_dynamic_module_callback_network_filter_config_timer_delete(timer); });
   thread->join();
   EXPECT_FALSE(timer_destroyed);
-  ASSERT_NE(nullptr, posted);
-  posted();
+  ASSERT_NE(nullptr, deletion);
+  deletion.reset();
   EXPECT_TRUE(timer_destroyed);
 }
 
@@ -481,15 +486,16 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadStopsBefo
   EXPECT_CALL(*mock_timer, enableTimer(std::chrono::milliseconds(25), testing::_));
   envoy_dynamic_module_callback_network_filter_config_timer_enable(timer, 25);
 
-  Event::PostCb posted;
-  EXPECT_CALL(main_thread_dispatcher_, post(testing::_)).WillOnce([&](Event::PostCb cb) {
-    posted = std::move(cb);
-  });
+  Event::DispatcherThreadDeletableConstPtr deletion;
+  EXPECT_CALL(main_thread_dispatcher_, deleteInDispatcherThread(testing::_))
+      .WillOnce([&](Event::DispatcherThreadDeletableConstPtr deletable) {
+        deletion = std::move(deletable);
+      });
   auto thread = Thread::threadFactoryForTest().createThread(
       [&]() { envoy_dynamic_module_callback_network_filter_config_timer_delete(timer); });
   thread->join();
 
-  // The timer was already due, so it fires before the posted deletion runs.
+  // The timer was already due, so it fires before the main thread destroys it.
   mock_timer->invokeCallback();
   EXPECT_TRUE(g_config_timer_fired_calls.empty());
   // The strict mock fails the test if either call reaches the timer.
@@ -497,9 +503,28 @@ TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadStopsBefo
   EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_config_timer_enabled(timer));
 
   EXPECT_FALSE(timer_destroyed);
-  ASSERT_NE(nullptr, posted);
-  posted();
+  ASSERT_NE(nullptr, deletion);
+  deletion.reset();
   EXPECT_TRUE(timer_destroyed);
+}
+
+// A worker thread can release the last reference to a config after the main loop has exited, for
+// example a config that ECDS replaced. The main dispatcher never runs its loop again, but its
+// shutdown still frees the timer.
+TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerDeletedOnWorkerThreadIsFreedAtShutdown) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("main_thread");
+  auto timer_callback_state = std::make_shared<bool>();
+  std::weak_ptr<bool> timer_callback_alive = timer_callback_state;
+  auto* timer = new DynamicModuleNetworkFilterConfigTimer(filter_config_, *dispatcher);
+  timer->setTimer(dispatcher->createTimer([state = std::move(timer_callback_state)]() {}));
+
+  auto thread = Thread::threadFactoryForTest().createThread(
+      [&]() { envoy_dynamic_module_callback_network_filter_config_timer_delete(timer); });
+  thread->join();
+  EXPECT_FALSE(timer_callback_alive.expired());
+  dispatcher->shutdown();
+  EXPECT_TRUE(timer_callback_alive.expired());
 }
 
 TEST_F(DynamicModuleNetworkFilterTest, ConfigTimerFiredWithoutModuleConfigIsNoOp) {

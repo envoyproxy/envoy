@@ -649,13 +649,18 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
 // =============================================================================
 
 // Creates a config timer on the main thread when the config is created and re-arms it on every
-// fire. On the third fire, it drops the owning handle from inside the hook right after re-arming,
-// so the timer must stop even though it is armed. The hook records each fire in a gauge through the
-// config handle it receives before anything else, so a fourth fire shows up in the gauge.
+// fire. On the third fire, it drops the owning handle from inside the hook right after re-arming
+// it for 10ms, so the timer must stop even though it is armed. In the same hook it arms a second
+// timer for 100ms, which would fire after the first timer had it survived. Each timer's fires are
+// recorded in its own gauge, through the config handle the hook receives, before anything else, so
+// a fourth fire of the first timer shows up in its gauge.
 struct ConfigTimerFilterConfig {
   fires_gauge: EnvoyGaugeId,
-  fires: std::sync::atomic::AtomicU32,
+  second_fires_gauge: EnvoyGaugeId,
+  fires: AtomicU32,
+  second_fires: AtomicU32,
   timer: std::sync::Mutex<Option<Box<dyn EnvoyNetworkFilterConfigTimer>>>,
+  second_timer: std::sync::Mutex<Option<Box<dyn EnvoyNetworkFilterConfigTimer>>>,
 }
 
 impl ConfigTimerFilterConfig {
@@ -664,8 +669,11 @@ impl ConfigTimerFilterConfig {
     timer.enable(std::time::Duration::from_millis(10));
     Self {
       fires_gauge: config.define_gauge("config_timer_fires").unwrap(),
-      fires: std::sync::atomic::AtomicU32::new(0),
+      second_fires_gauge: config.define_gauge("config_timer_second_fires").unwrap(),
+      fires: AtomicU32::new(0),
+      second_fires: AtomicU32::new(0),
       timer: std::sync::Mutex::new(Some(timer)),
+      second_timer: std::sync::Mutex::new(None),
     }
   }
 }
@@ -680,6 +688,15 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for ConfigTimerFilterConf
     envoy_config: &mut EnvoyNetworkFilterConfigImpl,
     timer: &dyn EnvoyNetworkFilterConfigTimer,
   ) {
+    let mut second = self.second_timer.lock().unwrap();
+    if second.as_ref().is_some_and(|t| t.id() == timer.id()) {
+      let fires = self.second_fires.fetch_add(1, Ordering::SeqCst) + 1;
+      envoy_config
+        .set_gauge(self.second_fires_gauge, u64::from(fires))
+        .unwrap();
+      *second = None;
+      return;
+    }
     let fires = self.fires.fetch_add(1, Ordering::SeqCst) + 1;
     envoy_config
       .set_gauge(self.fires_gauge, u64::from(fires))
@@ -693,6 +710,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for ConfigTimerFilterConf
     if fires >= 3 {
       // Dropping the owning handle here is safe: Envoy defers the deletion until this returns.
       *owned = None;
+      let next = envoy_config.new_timer();
+      next.enable(std::time::Duration::from_millis(100));
+      *second = Some(next);
     }
   }
 }

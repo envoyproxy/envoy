@@ -211,7 +211,7 @@ public:
   bool configExpired() const { return config_.expired(); }
   Event::Dispatcher& mainThreadDispatcher() { return main_thread_dispatcher_; }
 
-  // Set by a worker thread that deletes the timer, before it posts the deletion to the main thread.
+  // Set by a worker thread that deletes the timer, before it hands the deletion to the main thread.
   // From then on the timer neither fires nor arms, though it is destroyed only later.
   void markDeletedOffMainThread() { deleted_off_main_thread_.store(true); }
   // True once the timer stops firing and arming: its config is gone or a worker deleted it.

@@ -142,6 +142,9 @@ envoy_extension_cc_test(
         },
     },
     deps = [
+        "//envoy/api:api_interface",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:dispatcher_thread_deletable",
         "//source/common/buffer:buffer_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/extensions/filters/network/dynamic_modules:config",

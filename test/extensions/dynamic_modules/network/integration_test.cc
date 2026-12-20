@@ -123,15 +123,15 @@ TEST_P(DynamicModulesNetworkIntegrationTest, FilterTimerFiresOnWorker) {
 }
 
 // The config timer runs on the main thread. The filter config creates it and re-arms it from every
-// fire. On the third fire, the hook re-arms it and then drops it, so it is armed when it is
-// deleted. The hook records each fire in a gauge through the config handle it receives.
+// fire. On the third fire, the hook re-arms it for 10ms and then drops it, so it is armed when it
+// is deleted, and arms a second timer for 100ms. The hook records each timer's fires in its own
+// gauge through the config handle it receives.
 TEST_P(DynamicModulesNetworkIntegrationTest, ConfigTimerFiresOnMainThread) {
   initializeFilter("config_timer", "network_integration_test",
                    "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
 
-  test_server_->waitForGauge("dynamicmodulescustom.config_timer_fires", testing::Eq(3));
-  // The deleted timer never fires again, well past several of the 10ms periods it was armed for.
-  timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(200));
+  test_server_->waitForGauge("dynamicmodulescustom.config_timer_second_fires", testing::Eq(1));
+  // Had the deleted timer survived, it would have fired again before the second timer.
   EXPECT_EQ(3, test_server_->gauge("dynamicmodulescustom.config_timer_fires")->value());
 }
 

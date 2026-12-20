@@ -2,8 +2,11 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <memory>
 
 #include "envoy/config/core/v3/socket_option.pb.h"
+#include "envoy/event/dispatcher.h"
+#include "envoy/event/dispatcher_thread_deletable.h"
 #include "envoy/http/message.h"
 #include "envoy/registry/registry.h"
 #include "envoy/router/string_accessor.h"
@@ -1817,21 +1820,38 @@ bool envoy_dynamic_module_callback_network_filter_config_timer_enabled(
   return !wrapper->inactive() && timer.has_value() && timer->enabled();
 }
 
+namespace {
+
+// Frees a config timer that a worker thread deleted. The main dispatcher destroys this on the main
+// thread and, unlike a posted callback, also when it shuts down after its loop has exited. It also
+// decides whether a fired hook is running, which only the main thread can know.
+class ConfigTimerMainThreadDeletion : public Envoy::Event::DispatcherThreadDeletable {
+public:
+  explicit ConfigTimerMainThreadDeletion(DynamicModuleNetworkFilterConfigTimer* timer)
+      : timer_(timer) {}
+  ~ConfigTimerMainThreadDeletion() override {
+    if (timer_->requestDelete()) {
+      delete timer_;
+    }
+  }
+
+private:
+  DynamicModuleNetworkFilterConfigTimer* const timer_;
+};
+
+} // namespace
+
 void envoy_dynamic_module_callback_network_filter_config_timer_delete(
     envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr) {
   auto* timer = static_cast<DynamicModuleNetworkFilterConfigTimer*>(timer_ptr);
   // The underlying `Event::Timer` is removed from the main thread dispatcher's timer list in its
   // destructor, which is only safe on that thread. A config can be released by a worker thread, so
-  // the deletion is posted to the main thread from there. The posted task also decides whether a
-  // fired hook is running, which only the main thread can know.
+  // the deletion is handed to the main thread from there.
   if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
     // A fire that is already due must not reach the module, which considers the timer gone.
     timer->markDeletedOffMainThread();
-    timer->mainThreadDispatcher().post([timer]() {
-      if (timer->requestDelete()) {
-        delete timer;
-      }
-    });
+    timer->mainThreadDispatcher().deleteInDispatcherThread(
+        std::make_unique<ConfigTimerMainThreadDeletion>(timer));
     return;
   }
   if (timer->requestDelete()) {

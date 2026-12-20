@@ -6816,9 +6816,10 @@ unsafe extern "C" {
 
  When the timer fires, envoy_dynamic_module_on_network_filter_config_timer_fired is called on the
  main thread as long as the filter configuration is still alive. Envoy destroys a filter
- configuration only after its listener or filter chain is gone and the last connection that uses
- it has closed. After a listener update, each draining connection keeps the old configuration
- alive, so the old configuration's timer keeps firing beside the new one until the drain ends.
+ configuration once its listener or filter chain is gone or an ECDS update has replaced it, and
+ the last connection that uses it has closed. Until then, each connection opened before the
+ change keeps the old configuration alive, so its timer keeps firing beside the new one's for as
+ long as such a connection stays open.
 
  This must be called on the main thread, for example from
  envoy_dynamic_module_on_network_filter_config_new or from a config scheduled event. Off the main
@@ -6890,8 +6891,8 @@ unsafe extern "C" {
  The underlying Envoy timer is removed from the main thread dispatcher's timer list in its
  destructor. A filter configuration can be released by a worker thread, which then runs the
  module's configuration destroy hook, so this may be called from a worker thread: the deletion is
- then posted to the main thread dispatcher. From the moment this is called, the timer can't be
- armed, and a fire that hasn't started yet never calls
+ then posted to the main thread dispatcher. From the moment a worker thread calls this, the timer
+ can't be armed, and a fire that hasn't started yet never calls
  envoy_dynamic_module_on_network_filter_config_timer_fired, even while that deletion is still
  pending. A fire already under way on the main thread finishes, so it may still call that hook
  once after a worker thread's call to this returns. Do not call it from a thread that Envoy did
