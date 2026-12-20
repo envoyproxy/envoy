@@ -356,16 +356,16 @@ absl::flat_hash_map<std::string, uint64_t> ReverseTunnelAcceptorExtension::getCr
   // Cross-worker stats have the pattern "<stat_prefix>.nodes.<node_id>" or
   // "<stat_prefix>.clusters.<cluster_id>" (no dispatcher name in the middle).
   Stats::IterateFn<Stats::Gauge> gauge_callback =
-      [&stats_map, this](Stats::Gauge& gauge) -> bool {
-    const std::string& gauge_name = gauge.name();
-    ENVOY_LOG(trace, "reverse_tunnel: gauge_name: {} gauge_value: {}", gauge_name, gauge.value());
+      [&stats_map, this](const Stats::RefcountPtr<Stats::Gauge>& gauge) -> bool {
+    const std::string& gauge_name = gauge->name();
+    ENVOY_LOG(trace, "reverse_tunnel: gauge_name: {} gauge_value: {}", gauge_name, gauge->value());
     std::string nodes_pattern = stat_prefix_ + ".nodes.";
     std::string clusters_pattern = stat_prefix_ + ".clusters.";
     if (gauge_name.find(stat_prefix_ + ".") != std::string::npos &&
         (gauge_name.find(nodes_pattern) != std::string::npos ||
          gauge_name.find(clusters_pattern) != std::string::npos) &&
-        gauge.used()) {
-      stats_map[gauge_name] = gauge.value();
+        gauge->used()) {
+      stats_map[gauge_name] = gauge->value();
     }
     return true;
   };
@@ -519,11 +519,11 @@ ReverseTunnelAcceptorExtension::reachableTunnels() const {
 
   const std::string prefix = stat_prefix_ + ".tunnels.";
   Stats::IterateFn<Stats::Gauge> gauge_callback =
-      [&result, &prefix](Stats::Gauge& gauge) -> bool {
-    if (!gauge.used() || gauge.value() == 0) {
+      [&result, &prefix](const Stats::RefcountPtr<Stats::Gauge>& gauge) -> bool {
+    if (!gauge->used() || gauge->value() == 0) {
       return true;
     }
-    const std::string& name = gauge.name();
+    const std::string& name = gauge->name();
     const size_t start = name.find(prefix);
     if (start == std::string::npos) {
       return true;
@@ -535,7 +535,7 @@ ReverseTunnelAcceptorExtension::reachableTunnels() const {
     if (node_id.empty()) {
       return true;
     }
-    result.push_back({std::move(node_id), std::move(cluster_id), gauge.value()});
+    result.push_back({std::move(node_id), std::move(cluster_id), gauge->value()});
     return true;
   };
   getStatsScope().iterate(gauge_callback);
@@ -694,15 +694,15 @@ absl::flat_hash_map<std::string, uint64_t> ReverseTunnelAcceptorExtension::getPe
 
   // Iterate through all gauges and filter for the current dispatcher.
   Stats::IterateFn<Stats::Gauge> gauge_callback =
-      [&stats_map, &dispatcher_name, this](Stats::Gauge& gauge) -> bool {
-    const std::string& gauge_name = gauge.name();
-    ENVOY_LOG(trace, "reverse_tunnel: gauge_name: {} gauge_value: {}", gauge_name, gauge.value());
+      [&stats_map, &dispatcher_name, this](const Stats::RefcountPtr<Stats::Gauge>& gauge) -> bool {
+    const std::string& gauge_name = gauge->name();
+    ENVOY_LOG(trace, "reverse_tunnel: gauge_name: {} gauge_value: {}", gauge_name, gauge->value());
     if (gauge_name.find(stat_prefix_ + ".") != std::string::npos &&
         gauge_name.find(dispatcher_name + ".") != std::string::npos &&
         (gauge_name.find(".node.") != std::string::npos ||
          gauge_name.find(".cluster.") != std::string::npos) &&
-        gauge.used()) {
-      stats_map[gauge_name] = gauge.value();
+        gauge->used()) {
+      stats_map[gauge_name] = gauge->value();
     }
     return true;
   };

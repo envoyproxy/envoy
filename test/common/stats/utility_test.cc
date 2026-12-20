@@ -29,7 +29,7 @@ enum class StoreType {
 class StatsUtilityTest : public testing::TestWithParam<StoreType> {
 protected:
   template <class StatType>
-  using IterateFn = std::function<bool(StatType& stat)>;
+  using IterateFn = std::function<bool(const RefcountPtr<StatType>& stat)>;
   using MakeStatFn = std::function<void(Scope& scope, const ElementVec& elements)>;
 
   StatsUtilityTest()
@@ -64,15 +64,15 @@ protected:
   }
 
   template <class StatType> IterateFn<StatType> iterOnce() {
-    return [this](StatType& stat) -> bool {
-      results_.insert(stat.name());
+    return [this](const RefcountPtr<StatType>& stat) -> bool {
+      results_.insert(stat->name());
       return false;
     };
   }
 
   template <class StatType> IterateFn<StatType> iterAll() {
-    return [this](StatType& stat) -> bool {
-      results_.insert(stat.name());
+    return [this](const RefcountPtr<StatType>& stat) -> bool {
+      results_.insert(stat->name());
       return true;
     };
   }
@@ -385,8 +385,8 @@ TEST_P(StatsUtilityTest, LiteScopeHelperWithMacros) {
 
   // The helper owns nothing: the stats are found in the scope.
   bool found = false;
-  scope_->iterate(IterateFn<Counter>([&](Counter& counter) {
-    found = found || &counter == &stats.requests_;
+  scope_->iterate(IterateFn<Counter>([&](const RefcountPtr<Counter>& counter) {
+    found = found || counter.get() == &stats.requests_;
     return true;
   }));
   EXPECT_TRUE(found);

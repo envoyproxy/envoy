@@ -44,7 +44,7 @@ struct ScopeStatsLimitSettings {
   std::optional<uint32_t> max_histograms = std::nullopt;
 };
 
-template <class StatType> using IterateFn = std::function<bool(StatType&)>;
+template <class StatType> using IterateFn = std::function<bool(const RefcountPtr<StatType>&)>;
 
 /**
  * A named scope for stats. Scopes are a grouping of stats that can be acted on

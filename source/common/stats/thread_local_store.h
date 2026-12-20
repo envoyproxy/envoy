@@ -376,7 +376,7 @@ private:
 
     template <class StatMap, class StatFn> bool iterHelper(StatFn fn, const StatMap& map) const {
       for (auto& iter : map) {
-        if (!fn(*iter.second)) {
+        if (!fn(iter.second)) {
           return false;
         }
       }
