@@ -249,8 +249,11 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
     if (registration != nullptr) {
       registration->done_ = true;
     }
-    worker.post(
-        [callback = std::move(callback)] { callback(Http::RouteConfigUpdateResult(true)); });
+    worker.post([callback = std::move(callback), registration = std::move(registration)] {
+      if (registration == nullptr || !registration->cancelled_) {
+        callback(Http::RouteConfigUpdateResult(true));
+      }
+    });
     return;
   }
   on_demand_requests_.add(scope_name_, &worker, std::move(callback), std::move(registration),
@@ -743,10 +746,18 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
   factory_context_.mainThreadDispatcher().post([this, &thread_local_dispatcher, scope_key,
                                                 route_config_updated_cb, weak_subscription,
                                                 registration = std::move(registration), timeout]() {
+    // Resumes the request as not found, unless its handle was destroyed.
+    auto notFound = [&thread_local_dispatcher, route_config_updated_cb, registration] {
+      thread_local_dispatcher.post([route_config_updated_cb, registration] {
+        if (!registration->cancelled_) {
+          route_config_updated_cb(false);
+        }
+      });
+    };
     // If the subscription has been destroyed, return immediately.
     if (!weak_subscription.lock()) {
       registration->done_ = true;
-      thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
+      notFound();
       return;
     }
     if (factory_context_.threadLocal().isShutdown()) {
@@ -759,7 +770,7 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
     // The scope may have been destroyed when callback reach the main thread.
     if (iter == scope_name_by_hash_.end()) {
       registration->done_ = true;
-      thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
+      notFound();
       return;
     }
     RouteConfigRequestQueue::Callback thread_local_updated_callback =
@@ -777,7 +788,7 @@ Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
                 "returning false to on-demand callback",
                 scope_name);
       registration->done_ = true;
-      thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
+      notFound();
       return;
     }
     // On demand initialization inside main thread.

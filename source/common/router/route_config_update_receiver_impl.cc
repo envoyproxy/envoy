@@ -292,8 +292,12 @@ absl::StatusOr<VhdsSubscriptionPtr> RouteConfigUpdateReceiverImpl::createVhdsSub
 
 void RouteConfigUpdateReceiverImpl::notifyCallback(
     Event::Dispatcher& thread_local_dispatcher, std::weak_ptr<Http::RouteConfigUpdatedCallback> cb,
-    Http::RouteConfigUpdateResult result) {
-  thread_local_dispatcher.post([cb, result] {
+    Http::RouteConfigUpdateResult result,
+    RouteConfigRequestQueue::RegistrationSharedPtr registration) {
+  thread_local_dispatcher.post([cb, result, registration = std::move(registration)] {
+    if (registration->cancelled_) {
+      return;
+    }
     if (auto callback = cb.lock()) {
       (*callback)(result);
     }
@@ -337,8 +341,8 @@ Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpda
           // pushes an update on its own.
           // Never queued, so nothing to withdraw.
           registration->done_ = true;
-          notifyCallback(thread_local_dispatcher, route_config_updated_cb,
-                         virtualHostExists(alias));
+          notifyCallback(thread_local_dispatcher, route_config_updated_cb, virtualHostExists(alias),
+                         std::move(registration));
           return;
         }
         updateOnDemand(alias);

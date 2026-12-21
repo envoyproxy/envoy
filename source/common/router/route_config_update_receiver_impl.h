@@ -114,7 +114,8 @@ private:
   // Posts the result to the request's worker, if it is still waiting.
   static void notifyCallback(Event::Dispatcher& thread_local_dispatcher,
                              std::weak_ptr<Http::RouteConfigUpdatedCallback> cb,
-                             Http::RouteConfigUpdateResult result);
+                             Http::RouteConfigUpdateResult result,
+                             RouteConfigRequestQueue::RegistrationSharedPtr registration);
   bool virtualHostExists(const std::string& alias) const;
 
   const Protobuf::Any& latestRouteConfigurationAny() const {

@@ -233,6 +233,40 @@ TEST_F(OnDemandRequestQueueTest, HandleOfResolvedRequestDoesNothing) {
   handle.reset();
 }
 
+// A handle destroyed while the worker delivery is pending cancels the callback, including from an
+// earlier callback of the same delivery.
+TEST_F(OnDemandRequestQueueTest, DestroyingTheHandleBeforeWorkerDeliveryCancelsTheCallback) {
+  NiceMock<Event::MockDispatcher> worker;
+  auto add = [&](Queue::Callback callback) {
+    auto registration = std::make_shared<Queue::Registration>();
+    auto handle = Queue::createHandle(dispatcher_, registration);
+    queue_.add("a", &worker, std::move(callback), std::move(registration), std::nullopt);
+    return handle;
+  };
+  Common::CallbackHandlePtr second;
+  auto first = add([this, &second](std::string result) {
+    resolved_.push_back("first:" + result);
+    // The first callback withdraws the second, which is in the same delivery.
+    second.reset();
+  });
+  second = add(recorder("second"));
+  auto third = add(recorder("third"));
+  auto cancelled = add(recorder("cancelled"));
+
+  Event::PostCb delivery;
+  EXPECT_CALL(worker, post(_)).WillOnce([&delivery](Event::PostCb cb) {
+    delivery = std::move(cb);
+  });
+  queue_.resolve("a", "found");
+  EXPECT_TRUE(resolved_.empty());
+
+  // Resolved, so the handle has nothing to withdraw, but the delivery must still skip it.
+  EXPECT_CALL(dispatcher_, post(_)).Times(0);
+  cancelled.reset();
+  delivery();
+  EXPECT_THAT(resolved_, ElementsAre("first:found", "third:found"));
+}
+
 // A handle that outlives the queue does nothing.
 TEST_F(OnDemandRequestQueueTest, HandleOutlivesTheQueue) {
   Common::CallbackHandlePtr handle;

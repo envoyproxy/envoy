@@ -33,9 +33,9 @@ namespace Config {
  * on-demand CDS: it starts the timer, joiners wait for what remains, and on expiry the requests
  * with a timeout resolve with the timeout result. A late answer is still applied.
  *
- * Destroying a request's handle, from any thread, withdraws it. A request's callback runs on its
- * worker, with one post per worker for the requests resolved together; without a worker it runs
- * on the main thread.
+ * Destroying a request's handle, from any thread, withdraws it and cancels its callback, even one
+ * already posted to its worker. A request's callback runs on its worker, with one post per worker
+ * for the requests resolved together; without a worker it runs on the main thread.
  */
 template <class Result> class OnDemandRequestQueue {
 public:
@@ -51,6 +51,9 @@ public:
     OnDemandRequestQueue* queue_{nullptr};
     // Set once the request left the queue, so its handle has nothing to post.
     std::atomic<bool> done_{false};
+    // Set when the handle is destroyed, on any thread, so a delivery that is already posted to the
+    // worker is skipped.
+    std::atomic<bool> cancelled_{false};
     std::string key_;
     typename Requests::iterator request_;
   };
@@ -198,6 +201,7 @@ private:
     Handle(Event::Dispatcher& main_thread_dispatcher, RegistrationSharedPtr registration)
         : dispatcher_(main_thread_dispatcher), registration_(std::move(registration)) {}
     ~Handle() override {
+      registration_->cancelled_ = true;
       if (registration_->done_) {
         return;
       }
@@ -273,13 +277,26 @@ private:
     groups_.erase(it);
   }
 
-  // The callbacks to run with their results, by worker.
-  using Batch = absl::flat_hash_map<Event::Dispatcher*, std::vector<std::pair<Callback, Result>>>;
+  // A callback to run with its result, unless its handle was destroyed meanwhile.
+  struct Delivery {
+    Callback callback_;
+    Result result_;
+    RegistrationSharedPtr registration_;
+
+    void run() {
+      if (registration_ == nullptr || !registration_->cancelled_) {
+        callback_(result_);
+      }
+    }
+  };
+  // The deliveries by worker.
+  using Batch = absl::flat_hash_map<Event::Dispatcher*, std::vector<Delivery>>;
 
   void collect(Requests& requests, const Result& result, Batch& batch) {
     for (auto& request : requests) {
       release(request);
-      batch[request.worker_].emplace_back(std::move(request.callback_), result);
+      batch[request.worker_].push_back(
+          {std::move(request.callback_), result, std::move(request.registration_)});
     }
   }
 
@@ -287,15 +304,14 @@ private:
   void flush(Batch& batch) {
     for (auto& [worker, callbacks] : batch) {
       if (worker == nullptr) {
-        for (auto& [callback, result] : callbacks) {
-          callback(result);
+        for (auto& delivery : callbacks) {
+          delivery.run();
         }
         continue;
       }
-      worker->post([callbacks = std::make_shared<std::vector<std::pair<Callback, Result>>>(
-                        std::move(callbacks))] {
-        for (auto& [callback, result] : *callbacks) {
-          callback(result);
+      worker->post([deliveries = std::make_shared<std::vector<Delivery>>(std::move(callbacks))] {
+        for (auto& delivery : *deliveries) {
+          delivery.run();
         }
       });
     }
