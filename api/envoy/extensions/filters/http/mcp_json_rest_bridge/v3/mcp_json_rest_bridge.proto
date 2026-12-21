@@ -500,7 +500,11 @@ message HttpRule {
 }
 
 // Per-route override configuration for the MCP JSON REST Bridge filter.
-// [#next-free-field: 3]
+//
+// .. note::
+//   Setting ``McpJsonRestBridgePerRoute`` on a route replaces the global ``tool_config`` with
+//   ``tool_config`` from this message (if ``tool_config`` is empty, the route matches only an
+//   empty ``/mcp`` endpoint rather than inheriting the global ``tool_config``).
 message McpJsonRestBridgePerRoute {
   repeated ServerToolConfig tool_config = 1;
 
