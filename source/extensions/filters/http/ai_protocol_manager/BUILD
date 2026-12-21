@@ -128,6 +128,8 @@ envoy_cc_library(
         "//source/common/coroutine:task_lib",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:cord",
     ],
 )
 

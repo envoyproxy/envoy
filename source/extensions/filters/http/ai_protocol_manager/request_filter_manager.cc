@@ -284,7 +284,7 @@ private:
     cancel();
     ENVOY_LOG(debug, "ai_protocol_manager: filter chain error: {}", status.message());
 
-    if (reply_fn != nullptr && !absl::IsDataLoss(status)) {
+    if (reply_fn != nullptr && !isExternalBufferError(status)) {
       reply_fn(Http::Code::BadGateway, std::string(status.message()));
     }
     if (on_complete != nullptr) {

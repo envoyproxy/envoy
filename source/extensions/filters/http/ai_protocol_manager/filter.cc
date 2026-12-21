@@ -581,7 +581,8 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
         return;
       }
       ENVOY_LOG(error, "ai_protocol_manager: request pipeline failed: {}", status.message());
-      if (absl::IsDataLoss(status) && decode_bridge_ != nullptr) {
+      if (isExternalBufferError(status) && decode_bridge_ != nullptr) {
+        decode_payload_reader_.reset();
         decode_bridge_->notifyUnrecoverableError();
       } else {
         payload_rejected_ = true;
@@ -883,7 +884,7 @@ void AiProtocolManagerFilter::onEncodeComplete(absl::Status status) {
       return;
     }
     ENVOY_LOG(error, "ai_protocol_manager: response filter chain failed: {}", status.message());
-    if (absl::IsDataLoss(status) && encode_bridge_ != nullptr) {
+    if (isExternalBufferError(status) && encode_bridge_ != nullptr) {
       encode_bridge_->notifyUnrecoverableError();
     } else {
       encode_rejected_ = true;

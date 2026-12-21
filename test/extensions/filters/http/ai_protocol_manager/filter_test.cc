@@ -3256,6 +3256,7 @@ TEST_F(AiProtocolManagerFilterTest, ParsedJsonAsyncExternalBufferWriteErrorSuppr
   EXPECT_EQ(local_reply_code_, Http::Code::InternalServerError);
   EXPECT_EQ(local_reply_details_, "ai_protocol_manager_external_buffer_error");
   EXPECT_EQ(counterValue("request_external_buffer_error"), 1);
+  EXPECT_EQ(inject_calls_, 0);
   EXPECT_FALSE(injected_end_stream_);
 }
 
@@ -3344,6 +3345,140 @@ TEST_F(AiProtocolManagerFilterTest, SseResponseExternalBufferReadErrorSendsSingl
   EXPECT_EQ(encode_local_reply_calls_, 1);
   EXPECT_EQ(encode_local_reply_code_, Http::Code::InternalServerError);
   EXPECT_EQ(counterValue("response_external_buffer_error"), 1);
+  EXPECT_FALSE(encoded_injected_end_stream_);
+}
+
+// An AiFilter returning a plain absl::DataLossError on the request path must not be mistaken for
+// an external-buffer failure: it returns 502 (ai_protocol_manager_filter_rejected) without
+// incrementing request_external_buffer_error.
+TEST_F(AiProtocolManagerFilterTest, AiFilterDataLossErrorIsNotExternalBufferError) {
+  class DataLossAiFilter : public AiFilter {
+  public:
+    Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request, AiRequestPropagator,
+                                         LocalReplier) override {
+      ASSIGN_OR_CO_RETURN(AiRequestPtr request, co_await std::move(receive_request)());
+      (void)request;
+      co_return absl::DataLossError("upstream metadata corrupt");
+    }
+  };
+
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<DataLossAiFilter>();
+  }});
+  setRouteConfig();
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4"})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(local_reply_calls_, 1);
+  EXPECT_EQ(local_reply_code_, Http::Code::BadGateway);
+  EXPECT_EQ(local_reply_details_, "ai_protocol_manager_filter_rejected");
+  EXPECT_EQ(counterValue("request_external_buffer_error"), 0);
+}
+
+// An AiFilter returning a plain absl::DataLossError on the SSE response path must return 502
+// rather than 500 or incrementing response_external_buffer_error.
+TEST_F(AiProtocolManagerFilterTest, SseAiFilterDataLossErrorIsNotExternalBufferError) {
+  class SseDataLossAiFilter : public AiFilter {
+  public:
+    Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
+                                         AiRequestPropagator propagate_request,
+                                         LocalReplier) override {
+      ASSIGN_OR_CO_RETURN(AiRequestPtr request, co_await std::move(receive_request)());
+      co_return co_await std::move(propagate_request)(std::move(request));
+    }
+    Coroutine::Task<absl::Status> encodeSSE(SseStreamReceiver receive,
+                                            SseStreamPropagator) override {
+      ASSIGN_OR_CO_RETURN(auto event, co_await receive());
+      (void)event;
+      co_return absl::DataLossError("filter detected corrupt SSE payload");
+    }
+  };
+
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<SseDataLossAiFilter>();
+  }});
+  setRouteConfig();
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4"})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"},
+                                               {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+
+  Buffer::OwnedImpl sse_chunk("data: {\"ok\":true}\n\n");
+  EXPECT_EQ(filter_->encodeData(sse_chunk, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(encode_local_reply_calls_, 1);
+  EXPECT_EQ(encode_local_reply_code_, Http::Code::BadGateway);
+  EXPECT_EQ(counterValue("response_external_buffer_error"), 0);
+}
+
+// When a spilled SSE frame fails its async external-buffer write (triggering a 500 local reply),
+// a subsequent in-memory SSE frame propagated by the filter must not be injected into the failed
+// encode filter chain.
+TEST_F(AiProtocolManagerFilterTest, SseAsyncWriteErrorDoesNotInjectSubsequentFrameAfter500) {
+  class DropFirstYieldAndForwardRestSseFilter : public AiFilter {
+  public:
+    Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
+                                         AiRequestPropagator propagate_request,
+                                         LocalReplier) override {
+      ASSIGN_OR_CO_RETURN(AiRequestPtr request, co_await std::move(receive_request)());
+      co_return co_await std::move(propagate_request)(std::move(request));
+    }
+    Coroutine::Task<absl::Status> encodeSSE(SseStreamReceiver receive,
+                                            SseStreamPropagator propagate) override {
+      bool first = true;
+      while (true) {
+        ASSIGN_OR_CO_RETURN(auto event, co_await receive());
+        if (!event.has_value()) {
+          break;
+        }
+        CO_RETURN_IF_ERROR(co_await Coroutine::yield());
+        if (first) {
+          first = false;
+          continue;
+        }
+        CO_RETURN_IF_ERROR(co_await propagate(std::move(*event)));
+      }
+      co_return absl::OkStatus();
+    }
+  };
+
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(1024));
+  factory_ = std::make_shared<FailingTestExternalBufferFactory>(
+      FailingTestExternalBuffer::FailMode::Write);
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<DropFirstYieldAndForwardRestSseFilter>();
+  }});
+  setRouteConfig();
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"},
+                                               {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+
+  Buffer::OwnedImpl sse_chunk("data: " + std::string(70 * 1024, 'x') +
+                              "\n\ndata: {\"ok\":true}\n\n");
+  EXPECT_EQ(filter_->encodeData(sse_chunk, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(encode_local_reply_calls_, 1);
+  EXPECT_EQ(encode_local_reply_code_, Http::Code::InternalServerError);
+  EXPECT_EQ(counterValue("response_external_buffer_error"), 1);
+  EXPECT_EQ(encoded_inject_calls_, 0);
   EXPECT_FALSE(encoded_injected_end_stream_);
 }
 
