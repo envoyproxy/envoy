@@ -59,9 +59,14 @@ creates an egress span, named ``async <cluster> egress`` for HTTP calls and
 context is also injected in the headers of the call, so that the upstream can continue the trace. Calls made
 outside of a request, for example from the root context, are not traced.
 
-For traced gRPC calls and streams, the trace context headers (for example ``traceparent`` or ``x-b3-traceid``)
-supplied by the plugin in the initial metadata are dropped, as they would duplicate the ones injected by Envoy.
-Any other initial metadata supplied by the plugin is preserved.
+For traced HTTP calls, the trace context headers (for example ``traceparent`` or ``x-b3-traceid``) supplied by the
+plugin are dropped, as they could conflict with the ones injected by Envoy. For traced gRPC calls and streams, the
+trace context headers supplied by the plugin in the initial metadata are dropped when Envoy injects headers of the
+same propagation format. Any other headers or initial metadata supplied by the plugin are preserved.
+
+Calls are not traced if
+:ref:`no_context_propagation <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing.no_context_propagation>`
+is set for the request, as the trace context would be propagated otherwise.
 
 The span can be disabled with
 :ref:`emit_client_span <envoy_v3_api_field_extensions.wasm.v3.PluginConfig.emit_client_span>`, in which case

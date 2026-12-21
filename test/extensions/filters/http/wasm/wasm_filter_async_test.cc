@@ -59,6 +59,9 @@ TEST_P(WasmHttpFilterTest, AsyncCall) {
             EXPECT_EQ((Http::TestRequestTrailerMapImpl{{"trail", "cow"}}), *message->trailers());
             EXPECT_EQ(options.send_xff, false);
             EXPECT_EQ(options.parent_span_, &decoder_callbacks_.active_span_);
+            // The trace context headers of the plugin (``b3``) are removed, as the client injects
+            // its own.
+            EXPECT_TRUE(message->headers().get(Http::LowerCaseString{"b3"}).empty());
             // The sampling decision of the parent span must be inherited.
             EXPECT_FALSE(options.sampled_.has_value());
             callbacks = &cb;
@@ -96,10 +99,14 @@ TEST_P(WasmHttpFilterTest, AsyncCallTracingDisabled) {
   EXPECT_CALL(cluster_manager_.thread_local_cluster_, httpAsyncClient());
   EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
       .WillOnce(
-          [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+          [&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
               const Http::AsyncClient::RequestOptions& options) -> Http::AsyncClient::Request* {
-            // No span is created when the runtime guard is disabled.
+            // No span is created when the runtime guard is disabled, so the headers of the plugin
+            // are not modified.
             EXPECT_EQ(options.parent_span_, nullptr);
+            EXPECT_EQ(
+                message->headers().get(Http::LowerCaseString{"b3"})[0]->value().getStringView(),
+                "plugin");
             callbacks = &cb;
             return &request;
           });
@@ -109,6 +116,49 @@ TEST_P(WasmHttpFilterTest, AsyncCallTracingDisabled) {
   EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")))
       .WillOnce([&](uint32_t, absl::string_view) -> proxy_wasm::WasmResult {
         // Complete the call, so that no request is pending when the filter is destroyed.
+        Http::ResponseMessagePtr response_message(new Http::ResponseMessageImpl(
+            Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
+        response_message->body().add("response");
+        NiceMock<Tracing::MockSpan> span;
+        Http::TestResponseHeaderMapImpl response_header{{":status", "200"}};
+        callbacks->onBeforeFinalizeUpstreamSpan(span, &response_header);
+        callbacks->onSuccess(request, std::move(response_message));
+        return proxy_wasm::WasmResult::Ok;
+      });
+  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+            filter().decodeHeaders(request_headers, false));
+
+  EXPECT_NE(callbacks, nullptr);
+}
+
+TEST_P(WasmHttpFilterTest, AsyncCallNoContextPropagation) {
+  setupTest("async_call");
+  setupFilter();
+  // The async clients always inject the trace context, so the call must not be traced.
+  EXPECT_CALL(decoder_callbacks_.tracing_config_, noContextPropagation())
+      .WillRepeatedly(Return(true));
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  Http::MockAsyncClientRequest request(&cluster_manager_.thread_local_cluster_.async_client_);
+  Http::AsyncClient::Callbacks* callbacks = nullptr;
+  cluster_manager_.initializeThreadLocalClusters({"cluster"});
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_, httpAsyncClient());
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
+      .WillOnce(
+          [&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+              const Http::AsyncClient::RequestOptions& options) -> Http::AsyncClient::Request* {
+            EXPECT_EQ(options.parent_span_, nullptr);
+            EXPECT_EQ(
+                message->headers().get(Http::LowerCaseString{"b3"})[0]->value().getStringView(),
+                "plugin");
+            callbacks = &cb;
+            return &request;
+          });
+
+  EXPECT_CALL(filter(), log_(spdlog::level::debug, Eq("response")));
+  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq(":status -> 200")));
+  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")))
+      .WillOnce([&](uint32_t, absl::string_view) -> proxy_wasm::WasmResult {
         Http::ResponseMessagePtr response_message(new Http::ResponseMessageImpl(
             Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
         response_message->body().add("response");

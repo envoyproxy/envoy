@@ -903,6 +903,12 @@ Tracing::Span* Context::parentSpanForAsyncCall() {
   if (&active_span == &Tracing::NullSpan::instance()) {
     return nullptr;
   }
+  // The async clients always inject the trace context of their span, so the calls are not traced
+  // when the propagation of the trace context is disabled for the request.
+  const auto tracing_config = stream_context->decoder_callbacks_->tracingConfig();
+  if (tracing_config.has_value() && tracing_config->noContextPropagation()) {
+    return nullptr;
+  }
   return &active_span;
 }
 
@@ -940,6 +946,16 @@ const std::vector<TraceContextHeaderGroup>& traceContextHeaderGroups() {
     return result;
   }();
   return *groups;
+}
+
+// Removes the trace context headers supplied by the plugin, as the ones injected by Envoy must be
+// the only ones: a header of another name in the same format could take precedence upstream.
+void removeTraceContextHeaders(Http::HeaderMap& headers) {
+  for (const auto& group : traceContextHeaderGroups()) {
+    for (const auto& key : group) {
+      headers.remove(key);
+    }
+  }
 }
 
 } // namespace
@@ -994,6 +1010,8 @@ WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_head
   options.setSendXff(false);
   if (auto* parent_span = parentSpanForAsyncCall(); parent_span != nullptr) {
     options.setParentSpan(*parent_span).setSampled(sampledForAsyncCall());
+    // The HTTP client injects the trace context when the request is sent.
+    removeTraceContextHeaders(message->headers());
   }
   auto http_request =
       thread_local_cluster->httpAsyncClient().send(std::move(message), handler, options);
