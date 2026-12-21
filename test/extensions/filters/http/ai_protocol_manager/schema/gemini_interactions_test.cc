@@ -31,6 +31,10 @@ TEST(GeminiInteractionsTest, AcceptsEveryInputForm) {
                 {"type":"image","mime_type":"image/png","data":"iVBORw0KGgo="}]})",
            R"({"model":"gemini-3.8-flash","input":[
                 {"type":"user_input","content":[{"type":"text","text":"Hello"}]}]})",
+           R"({"model":"gemini-3.8-flash","input":[{"type":"user_input","content":"Hello"}]})",
+           R"({"model":"gemini-3.8-flash","input":[{"role":"user","content":"Hello"}]})",
+           R"({"model":"gemini-3.8-flash","input":[
+                {"role":"user","content":[{"type":"text","text":"Hello"}]}]})",
        }) {
     EXPECT_THAT(validate(payload), IsOk()) << payload;
   }
@@ -94,8 +98,8 @@ TEST(GeminiInteractionsTest, RejectsFieldsOfTheWrongType) {
   for (const absl::string_view payload : {
            R"({"model":7,"input":"Hello"})",
            R"({"model":"m","input":7})",
-           R"({"model":"m","input":[{"text":"no type"}]})",
-           R"({"model":"m","input":[{"type":"user_input","content":"not a list"}]})",
+           R"({"model":"m","input":[{"text":"no type or role"}]})",
+           R"({"model":"m","input":[{"role":7,"content":"Hello"}]})",
            R"({"model":"m","input":[{"type":"user_input","content":[{"type":"text","text":7}]}]})",
            R"({"model":"m","input":"Hello","stream":"yes"})",
            R"({"model":"m","input":"Hello","tools":[{"name":"no type"}]})",
@@ -131,6 +135,10 @@ TEST(GeminiInteractionsTest, OnlyContentFieldsMayBeOffloaded) {
           {"input",
            {{{"type", "user_input"}, {"content", {{{"type", "text"}, {"text", offloaded}}}}}}}}),
       IsOk());
+  EXPECT_THAT(createPayloadSchema().validateRequest(nlohmann::json{
+                  {"model", "gemini-3.8-flash"},
+                  {"input", nlohmann::json::array({{{"role", "user"}, {"content", offloaded}}})}}),
+              IsOk());
   EXPECT_THAT(createPayloadSchema().validateRequest(
                   nlohmann::json{{"model", offloaded}, {"input", "Hello"}}),
               HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("cannot be offloaded")));

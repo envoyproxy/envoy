@@ -21,15 +21,17 @@ Schema contentSchema() {
   });
 }
 
-// Content blocks and steps in one flat object; which fields go with a `type` is left to the API.
+// Content blocks, steps and turns in one flat object; which fields go together is left to the API.
 Schema turnSchema() {
-  return Schema::object({
-      {"type", Schema::string().required()},
+  Schema schema = Schema::object({
+      {"type", Schema::string().nullable()},
+      {"role", Schema::string().nullable()},
       {"text", Schema::string().offloadable().nullable()},
       {"data", Schema::string().offloadable().nullable()},
       {"uri", Schema::string().offloadable().nullable()},
       {"mime_type", Schema::string().nullable()},
-      {"content", Schema::array(contentSchema()).nullable()},
+      {"content",
+       Schema::oneOf({Schema::string().offloadable(), Schema::array(contentSchema())}).nullable()},
       {"id", Schema::string().nullable()},
       {"call_id", Schema::string().nullable()},
       {"name", Schema::string().nullable()},
@@ -40,6 +42,8 @@ Schema turnSchema() {
       // Opaque, with no documented size bound.
       {"signature", Schema::string().offloadable().nullable()},
   });
+  schema.atLeastOneOf({"type", "role"});
+  return schema;
 }
 
 Schema toolSchema() {
@@ -92,6 +96,7 @@ PayloadSchema createPayloadSchema() {
               "input.text",
               "input.data",
               "input.uri",
+              "input.content",
               "input.content[].text",
               "input.content[].data",
               "input.content[].uri",
@@ -99,6 +104,7 @@ PayloadSchema createPayloadSchema() {
               "input[].text",
               "input[].data",
               "input[].uri",
+              "input[].content",
               "input[].content[].text",
               "input[].content[].data",
               "input[].content[].uri",
