@@ -249,9 +249,17 @@ message PrivateKeyProvider {
   bool fallback = 4;
 }
 
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message TlsCertificate {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.auth.TlsCertificate";
+
+  // The name of the certificate in the certificate statistics of the :ref:`listener
+  // <config_listener_stats_certs>` or :ref:`cluster <config_cluster_manager_cluster_stats_certs>`,
+  // ``ssl.certificate.<name>.*``. If set, it takes precedence over the name of the SDS secret that
+  // delivers the certificate. If empty, the name of the SDS secret is used, or for a certificate that
+  // is configured inline, a name generated from a hash of its certificate chain or ``pkcs12`` data.
+  // Certificates that have the same name share their statistics.
+  string name = 10;
 
   // The TLS certificate chain.
   //
@@ -324,11 +332,12 @@ message TlsCertificate {
   // values. This allows different cipher suites, ECDH curves, protocol versions, signature
   // algorithms, or compliance policies per certificate.
   //
-  // These parameters do not affect certificate selection, which continues to be based only on SNI,
-  // the client's ECDSA capability, and OCSP capability. They are applied after a certificate has
-  // been selected. For a multi-certificate configuration this means each certificate's parameters
-  // must be compatible with the clients that select it: if the selected certificate's parameters
-  // leave nothing in common with the client, the handshake fails and no other certificate is tried.
+  // These parameters do not affect certificate selection, which is based only on SNI, the key of
+  // each certificate, the client's support for it, and OCSP capability. They are applied after a
+  // certificate has been selected. For a multi-certificate configuration this means each
+  // certificate's parameters must be compatible with the clients that select it: if the selected
+  // certificate's parameters leave nothing in common with the client, the handshake fails and no
+  // other certificate is tried.
   //
   // Note: because these are overrides rather than constraints, a certificate-level
   // ``tls_minimum_protocol_version`` can lower the floor set by the context-level
@@ -431,7 +440,7 @@ message SubjectAltNameMatcher {
   string oid = 3;
 }
 
-// [#next-free-field: 19]
+// [#next-free-field: 20]
 message CertificateValidationContext {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.api.v2.auth.CertificateValidationContext";
@@ -453,6 +462,17 @@ message CertificateValidationContext {
   reserved 4, 5;
 
   reserved "verify_subject_alt_name";
+
+  // The name of the ``trusted_ca`` certificates in the certificate statistics of the
+  // :ref:`listener <config_listener_stats_certs>` or :ref:`cluster
+  // <config_cluster_manager_cluster_stats_certs>`, ``ssl.certificate.<name>.*``. If set, it takes
+  // precedence over the name of the SDS secret that delivers the validation context. If empty, the
+  // name of the SDS secret is used, or for a validation context that is configured inline, a name
+  // generated from a hash of its ``trusted_ca`` data. In a :ref:`combined validation context
+  // <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CommonTlsContext.CombinedCertificateValidationContext>`,
+  // a name set in the validation context delivered by SDS takes precedence over one set in the
+  // default validation context.
+  string name = 19;
 
   // TLS certificate data containing certificate authority certificates to use in verifying
   // a presented peer certificate (e.g. server certificate for clusters or client certificate
@@ -680,4 +700,17 @@ message CertificateValidationContext {
   // not set a client CA list themselves (e.g., the dynamic-modules validator) are
   // unaffected. Defaults to false.
   bool suppress_client_ca_list = 18;
+}
+
+// Certificate compression (RFC 8879) settings. A listener compresses its own certificate chain,
+// and a cluster decompresses the chain sent by the upstream server. These settings have no effect
+// on builds that use OpenSSL.
+message CertificateCompression {
+  // Enables brotli. If unset, brotli is enabled only when the
+  // ``envoy.reloadable_features.tls_certificate_compression_brotli`` runtime guard is ``true``.
+  google.protobuf.BoolValue brotli = 1;
+
+  // Enables zlib. If unset, zlib is enabled for QUIC, and for TCP TLS only when the
+  // ``envoy.reloadable_features.tls_certificate_compression_brotli`` runtime guard is ``true``.
+  google.protobuf.BoolValue zlib = 2;
 }

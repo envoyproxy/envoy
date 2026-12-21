@@ -98,9 +98,15 @@ void ExtProcHttpClient::onSuccess(const Http::AsyncClient::Request&,
         return;
       }
       if (callbacks_) {
-        callbacks_->onComplete(response_msg);
-        callbacks_ = nullptr;
-        active_request_ = nullptr;
+        // The callback may send the next request on this client before it returns, for example
+        // when the filter encodes a local reply on the same call stack. Clear callbacks_ and
+        // active_request_ before the call, so that the new request is tracked and so that
+        // sendRequest() or cancel() does not cancel the request that has just completed.
+        // completed_request_ keeps it for getStreamInfo() during the call.
+        RequestCallbacks* callbacks = std::exchange(callbacks_, nullptr);
+        completed_request_ = std::exchange(active_request_, nullptr);
+        callbacks->onComplete(response_msg);
+        completed_request_ = nullptr;
       }
     } else {
       ENVOY_LOG(error, "Response status is not OK, status: {}", status_code);
@@ -124,21 +130,27 @@ void ExtProcHttpClient::onFailure(const Http::AsyncClient::Request&,
 const Envoy::StreamInfo::StreamInfo* ExtProcHttpClient::getStreamInfo() const {
   if (active_request_ != nullptr) {
     return &active_request_->streamInfo();
-  } else {
-    return nullptr;
   }
+  if (completed_request_ != nullptr) {
+    return &completed_request_->streamInfo();
+  }
+  return nullptr;
 }
 
 void ExtProcHttpClient::onError() {
   ENVOY_LOG(error, "ext_proc HTTP client error condition happens.");
-  if (callbacks_) {
-    callbacks_->onError();
-    callbacks_ = nullptr;
+  // As in onSuccess(), the callback may send the next request on this client, and the failed
+  // request must not be cancelled: it has already finished.
+  RequestCallbacks* callbacks = std::exchange(callbacks_, nullptr);
+  completed_request_ = std::exchange(active_request_, nullptr);
+  if (callbacks != nullptr) {
+    callbacks->onError();
   }
-  active_request_ = nullptr;
+  completed_request_ = nullptr;
 }
 
 void ExtProcHttpClient::cancel() {
+  callbacks_ = nullptr;
   if (active_request_) {
     active_request_->cancel();
     active_request_ = nullptr;

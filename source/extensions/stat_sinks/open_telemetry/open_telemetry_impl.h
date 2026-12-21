@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -175,6 +177,10 @@ public:
     std::vector<uint64_t> bucket_counts_;
     // Vector of upper bounds for each bucket.
     std::vector<double> explicit_bounds_;
+    // Lower bound of the minimum data point value. Only meaningful if count_ > 0.
+    double min_{0};
+    // Upper bound of the maximum data point value. Only meaningful if count_ > 0.
+    double max_{0};
   };
 
   // Maps a unique combination of metric name and attributes to their data point.
@@ -505,8 +511,9 @@ class OpenTelemetryGrpcMetricsExporterImpl : public Singleton::Instance,
                                              public OpenTelemetryGrpcMetricsExporter,
                                              public Logger::Loggable<Logger::Id::stats> {
 public:
-  OpenTelemetryGrpcMetricsExporterImpl(const OtlpOptionsSharedPtr config,
-                                       Grpc::RawAsyncClientSharedPtr raw_async_client);
+  OpenTelemetryGrpcMetricsExporterImpl(
+      const OtlpOptionsSharedPtr config, Grpc::RawAsyncClientSharedPtr raw_async_client,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
   // OpenTelemetryGrpcMetricsExporter
   void send(MetricsExportRequestPtr&& metrics) override;
@@ -519,6 +526,7 @@ private:
   const OtlpOptionsSharedPtr config_;
   Grpc::AsyncClient<MetricsExportRequest, MetricsExportResponse> client_;
   const Protobuf::MethodDescriptor& service_method_;
+  const Http::AsyncClient::RequestOptions request_options_;
 };
 
 using OpenTelemetryGrpcMetricsExporterImplPtr =

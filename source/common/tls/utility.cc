@@ -7,10 +7,12 @@
 #include <vector>
 
 #include "source/common/common/assert.h"
+#include "source/common/common/byte_order.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/hex.h"
 #include "source/common/common/safe_memcpy.h"
+#include "source/common/crypto/utility.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/ssl/ssl.h"
@@ -311,6 +313,11 @@ std::string Utility::getSha1DigestFromCertificate(X509& cert) {
   X509_digest(&cert, EVP_sha1(), computed_hash.data(), &n);
   RELEASE_ASSERT(n == computed_hash.size(), "");
   return Hex::encode(computed_hash);
+}
+
+std::string Utility::generateCertificateHash(absl::string_view data) {
+  return Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(data))
+      .substr(0, 8);
 }
 
 std::vector<std::string> Utility::getSubjectAltNames(X509& cert, int type) {
@@ -615,6 +622,20 @@ std::optional<std::string> Utility::getLastCryptoError() {
   }
 
   return std::nullopt;
+}
+
+void Utility::updateDigestForSessionIdField(bssl::ScopedEVP_MD_CTX& md, bool prefix_type_and_length,
+                                            uint8_t type, const void* data, size_t length) {
+  int rc;
+  if (prefix_type_and_length) {
+    rc = EVP_DigestUpdate(md.get(), &type, sizeof(type));
+    RELEASE_ASSERT(rc == 1, getLastCryptoError().value_or(""));
+    const uint64_t field_length = toEndianness<ByteOrder::BigEndian>(static_cast<uint64_t>(length));
+    rc = EVP_DigestUpdate(md.get(), &field_length, sizeof(field_length));
+    RELEASE_ASSERT(rc == 1, getLastCryptoError().value_or(""));
+  }
+  rc = EVP_DigestUpdate(md.get(), data, length);
+  RELEASE_ASSERT(rc == 1, getLastCryptoError().value_or(""));
 }
 
 absl::string_view Utility::getErrorDescription(int err) {

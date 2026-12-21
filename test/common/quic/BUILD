@@ -330,6 +330,7 @@ envoy_cc_test(
         "//test/test_common:test_runtime_lib",
         "//test/test_common:threadsafe_singleton_injector_lib",
         "@quiche//:quic_test_tools_session_peer_lib",
+        "@quiche//:quic_test_tools_test_utils_lib",
     ]),
 )
 
@@ -372,6 +373,7 @@ envoy_cc_test(
         "//test/test_common:simulated_time_system_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:test_runtime_lib",
+        "@envoy_api//envoy/extensions/transport_sockets/quic/v3:pkg_cc_proto",
         "@quiche//:quic_test_tools_crypto_server_config_peer_lib",
         "@envoy_api//envoy/config/listener/v3:pkg_cc_proto",
     ]),
@@ -563,6 +565,7 @@ envoy_cc_test(
         "//test/test_common:environment_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
+        "@quiche//:quic_core_crypto_certificate_view_lib",
         "@quiche//:quic_test_tools_test_certificates_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",

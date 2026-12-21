@@ -57,6 +57,8 @@ BUCKET_PREFIX = "junit/runs"
 # no profile may have been one that tested something, that has gone, rather than one that did not.
 ENGFLOW_KEEPS = datetime.timedelta(days=14)
 INVOCATION_RE = re.compile(rb"mordenite\.cluster\.engflow\.com/invocation/([0-9a-f-]{36})")
+# An EngFlow execution id, as its trace gives it: URL-safe base64.
+EXECUTION_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 # The `GetTarget` response also lists the test binary and logs; `test.xml` files are far smaller.
 MAX_XML_BYTES = 20 * 1024 * 1024
 # Nor can a `test.xml` be smaller than its declaration and a `<testsuites/>`. What is, is another
@@ -442,16 +444,31 @@ def _digests(data):
 
 
 def executed_tests(invocation):
+    # {label: the EngFlow execution of its failed run, or ""} for each test the invocation
+    # executed. Only a test with the one failed run has it: the trace does not say which XML a run
+    # wrote (that of a failed run is written by another), so of a test with several, such as
+    # shards or retries, it is not known which is which.
     trace = json.loads(_get(f"{ENGFLOW}/api/profiling/v1/instances/default/invocations/{invocation}"))
-    labels = set()
+    labels, failed = set(), {}
     for event in trace.get("traceEvents", []):
-        parts = event.get("name", "").split()
+        if not isinstance(event, dict):
+            continue
+        parts = str(event.get("name", "")).split()
         if event.get("cat") == "worker_time" and len(parts) > 2 and parts[1] == "TestRunner":
             labels.add(parts[0])
-    return sorted(labels)
+        args = event.get("args")
+        if not isinstance(args, dict) or args.get("action_mnemonic") != "TestRunner":
+            continue
+        execution = args.get("internal_execution_id")
+        known = isinstance(execution, str) and EXECUTION_RE.fullmatch(execution)
+        if known and str(args.get("exit_code", "0")) != "0":
+            failed.setdefault(str(args.get("target_id", "")), set()).add(execution)
+    return {
+        label: next(iter(failed[label])) if len(failed.get(label, ())) == 1 else ""
+        for label in sorted(labels)}
 
 
-def annotate(blob, label, invocation, when):
+def annotate(blob, label, invocation, when, execution=""):
     # What the XML does not say for itself, for whatever reads it.
     #
     # A test that writes its own XML has a time in it. One that does not, or that was stopped
@@ -468,6 +485,9 @@ def annotate(blob, label, invocation, when):
         "envoy.report": "test" if own else "bazel",
         "envoy.engflow_invocation": invocation,
     }
+    # Where the log of the run that failed can be read, for XML of a failure.
+    if execution and (b"<failure" in blob or b"<error" in blob):
+        tags["envoy.engflow_execution"] = execution
     properties = "".join(
         f'<property name="dd_tags[{key}]" value="{html.escape(value, quote=True)}"/>'
         for key, value in tags.items())
@@ -729,19 +749,20 @@ def main():
             for invocation, labels in found:
                 totals["invocations"] += 1
                 tests += [
-                    (run["id"], job_dir, invocation, label, job.get("started_at", ""))
-                    for label in labels]
+                    (run["id"], job_dir, invocation, label, job.get("started_at", ""), execution)
+                    for label, execution in labels.items()]
 
     # Each test's outputs, then the XML among them, some of the tests at a time. A test whose
     # target or outputs could not be read leaves its run incomplete, to be tried again.
     for start in range(0, len(tests), FETCH_TESTS):
         fetch = tests[start:start + FETCH_TESTS]
-        targets = get_targets([(invocation, label) for _, _, invocation, label, _ in fetch])
+        targets = get_targets([(invocation, label) for _, _, invocation, label, _, _ in fetch])
         outputs = [
             [digest for digest in _digests(target) if MIN_XML_BYTES <= digest[1] <= MAX_XML_BYTES]
             for target in targets]
         blobs = read_blobs([digest for digests in outputs for digest in digests])
-        for (run_id, job_dir, invocation, label, started), target, digests in zip(fetch, targets, outputs):
+        for (run_id, job_dir, invocation, label, started, execution), target, digests in zip(
+                fetch, targets, outputs):
             unread = [digest for digest in digests if digest not in blobs]
             if not target or unread:
                 incomplete.add(run_id)
@@ -760,7 +781,7 @@ def main():
                     job_dir, invocation[:8], digest[0][:12], f"{_safe(label.lstrip('/'))}.xml")
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "wb") as f:
-                    f.write(annotate(blob, label, invocation, started))
+                    f.write(annotate(blob, label, invocation, started, execution))
                 written += 1
             totals["tests"] += 1
             totals["xml"] += written

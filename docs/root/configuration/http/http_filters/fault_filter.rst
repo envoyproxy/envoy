@@ -112,24 +112,12 @@ x-envoy-fault-throughput-response-percentage
 The following is an example configuration that enables header control for both of the above
 options:
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.fault
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
-    max_active_faults: 100
-    abort:
-      header_abort: {}
-      percentage:
-        numerator: 100
-    delay:
-      header_delay: {}
-      percentage:
-        numerator: 100
-    response_rate_limit:
-      header_limit: {}
-      percentage:
-        numerator: 100
+.. yamlinclude:: _include/fault-filter-header-control.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.fault]
 
 .. _config_http_filters_fault_injection_runtime:
 

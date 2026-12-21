@@ -1525,7 +1525,9 @@ TEST_F(StatsAccessLoggerTest, AccessLogStateMemoryFootprint) {
     // which is why we check for such a big memory usage here (approximately 1.6 Megabytes for
     // 10,000 items). We set a threshold of 2 Megabytes here to account for this capacity and
     // allocator page alignment.
-    EXPECT_LE(static_cast<int64_t>(memory_test.consumedBytes()), 2097152);
+    if (Memory::TestUtil::MemoryTest::mode() != Memory::TestUtil::MemoryTest::Mode::Disabled) {
+      EXPECT_LE(static_cast<int64_t>(memory_test.consumedBytes()), 2097152);
+    }
 
     // Destroy the object! This must release the map capacity.
     access_log_state.reset();
@@ -1536,7 +1538,10 @@ TEST_F(StatsAccessLoggerTest, AccessLogStateMemoryFootprint) {
     // into thread caches before MemoryTest was constructed still count in stats.allocated until
     // the `tcache` is flushed; flushes during the churn above can push the post-destruction value
     // below the baseline, giving a legitimately negative delta.
-    EXPECT_LE(static_cast<int64_t>(memory_test.consumedBytes()), 4096);
+    // Without a known allocator the delta is noise: jemalloc can also report it as positive.
+    if (Memory::TestUtil::MemoryTest::mode() != Memory::TestUtil::MemoryTest::Mode::Disabled) {
+      EXPECT_LE(static_cast<int64_t>(memory_test.consumedBytes()), 4096);
+    }
   }
 }
 

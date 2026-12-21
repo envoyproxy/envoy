@@ -528,10 +528,10 @@ public:
 
 protected:
   struct Scheduler {
-    // EdfScheduler for weighted LB. The edf_ is only created when the original
-    // host weights of 2 or more hosts differ, when hosts are in slow start, or
-    // when alwaysUseWeightedSelection() returns true. When not present, the
-    // implementation of chooseHostOnce falls back to unweightedHostPick.
+    // EdfScheduler for weighted LB. The edf_ is only created when the source has 2 or more hosts
+    // and either their original weights differ, it was built during a slow start window, or
+    // alwaysUseWeightedSelection() returns true. When not present, chooseHostOnce and
+    // peekAnotherHost fall back to the unweighted pick and peek.
     std::unique_ptr<EdfScheduler<Host>> edf_;
   };
 
@@ -565,11 +565,21 @@ private:
   virtual HostConstSharedPtr unweightedHostPick(const HostVector& hosts_to_use,
                                                 const HostsSource& source) PURE;
 
+  // Rebuilds every priority once an EDF schedule built during a slow start window outlives the
+  // window, since no host update may follow it. The rebuild runs only while
+  // envoy.reloadable_features.edf_lb_refresh_after_slow_start is on. Callers test
+  // rebuild_after_slow_start_ first, so a pick or peek makes no call while the mark is clear.
+  void refreshIfSlowStartEnded();
+
   // Scheduler for each valid HostsSource.
   absl::flat_hash_map<HostsSource, Scheduler, HostsSourceHash> scheduler_;
   Common::CallbackHandlePtr priority_update_cb_;
   Common::CallbackHandlePtr member_update_cb_;
   absl::flat_hash_set<uint32_t> dirty_priorities_;
+  // Set when an EDF schedule is built during a slow start window, and cleared by the rebuild after
+  // the window ends. A host update after the window leaves it set, since it rebuilds only its own
+  // priority and the other priorities may still hold schedules built during the window.
+  bool rebuild_after_slow_start_{false};
 
 protected:
   // Slow start related config

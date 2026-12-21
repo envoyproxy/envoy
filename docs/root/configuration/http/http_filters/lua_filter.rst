@@ -187,15 +187,13 @@ therefore pays for the same code many times over. Setting :ref:`shared_vm_id
 <envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.shared_vm_id>` opts a configuration into
 sharing those VMs with every other Lua configuration that sets the same id:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.lua
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
-      shared_vm_id: my_scripts
-      default_source_code:
-        filename: /etc/envoy/lua/common.lua
+.. yamlinclude:: _include/lua-filter-shared-vm.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.lua]
+    :emphasize: typed_config.shared_vm_id
 
 Sharing is decided per script rather than per configuration. Two configurations that agree on the
 id share a VM only for the scripts whose contents match and whose :ref:`package_paths
@@ -219,6 +217,20 @@ A shared VM lives for as long as at least one configuration using it is alive. O
 drained the VM is torn down, and the next configuration asking for that id and script builds a
 fresh one. Leaving the field unset, which is the default, keeps every configuration's scripts in
 VMs of their own.
+
+.. _config_http_filters_lua_failure_policy:
+
+Script errors
+-------------
+
+An error a script raises and does not catch is logged and counted in the ``errors``
+:ref:`statistic <config_http_filters_lua_stats>`, and the script stops running. By default the
+filter chain then continues as though the script had returned, so a request a script meant to
+reject reaches the upstream anyway. A script that makes an admission decision, such as an
+authorization check, should set :ref:`failure_policy
+<envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.failure_policy>` to ``FAIL_CLOSED``, which
+fails the stream with a ``503`` local reply instead, or resets it if the response has already
+started downstream.
 
 Upstream Filter
 ---------------
@@ -756,13 +768,13 @@ indexing it by key returns ``nil``. It can be iterated with ``pairs()``.
 
 For example, given the following filter context in the route entry:
 
-.. code-block:: yaml
-
-  typed_per_filter_config:
-    "lua-filter-name":
-      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute
-      filter_context:
-        key: xxxxxx
+.. yamlinclude:: _include/lua-filter-context.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0].typed_per_filter_config
 
 The filter context can be accessed in the related Lua script as follows:
 
@@ -779,19 +791,12 @@ The filter context can be accessed in the related Lua script as follows:
 The same script reads a filter-level context the same way, which is useful for values shared by
 every route the filter serves:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.lua
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
-      default_source_code:
-        inline_string: |
-          function envoy_on_request(request_handle)
-            local value = request_handle:filterContext():get("key")
-          end
-      filter_context:
-        key: xxxxxx
+.. yamlinclude:: _include/lua-filter-context.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=lua-filter-name]
 
 ``importPublicKey()``
 ^^^^^^^^^^^^^^^^^^^^^

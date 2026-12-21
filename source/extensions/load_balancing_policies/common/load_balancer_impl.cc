@@ -1050,7 +1050,8 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
     // start mode we can rely on unweighted host pick to do optimal round robin and least-loaded
     // host selection with lower memory and CPU overhead. Derived classes can opt out of this
     // optimization when their dynamic host weights can differ even if the original weights don't.
-    if (!alwaysUseWeightedSelection() && hostWeightsAreEqual(hosts) && noHostsAreInSlowStart()) {
+    const bool in_slow_start = !noHostsAreInSlowStart();
+    if (!alwaysUseWeightedSelection() && hostWeightsAreEqual(hosts) && !in_slow_start) {
       // Skip edf creation.
       return;
     }
@@ -1060,6 +1061,13 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
     // will be the one always selected by the scheduler.
     if (hosts.size() <= 1) {
       return;
+    }
+
+    // A schedule built during slow start holds slow start weights, and a pick reinserts only the
+    // host it picks, so while the runtime guard is on the first pick or peek after the window
+    // rebuilds it with the full weights, or with no schedule at all when the weights are equal.
+    if (in_slow_start) {
+      rebuild_after_slow_start_ = true;
     }
 
     // Populate the scheduler with the host list with a randomized starting point.
@@ -1112,7 +1120,27 @@ bool EdfLoadBalancerBase::noHostsAreInSlowStart() const {
   return true;
 }
 
+void EdfLoadBalancerBase::refreshIfSlowStartEnded() {
+  ASSERT(rebuild_after_slow_start_);
+  // The guard is read before the clock, so while it is off this check reads no clock. Only the
+  // rebuild clears the mark, so turning the guard on reaches a balancer whose window has ended.
+  if (!ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start") ||
+      !noHostsAreInSlowStart()) {
+    return;
+  }
+  // The window ends for every priority at once, so one rebuild covers them all.
+  rebuild_after_slow_start_ = false;
+  ENVOY_LOG(debug, "slow start window ended, rebuilding the load balancer");
+  initialize();
+  // The randoms stashed for hosts peeked from the old schedules would pair them with picks from the
+  // new ones, so drop them as a host update does.
+  stashed_random_.clear();
+}
+
 HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* context) {
+  if (rebuild_after_slow_start_) {
+    refreshIfSlowStartEnded();
+  }
   if (tooManyPreconnects(stashed_random_.size(), total_healthy_hosts_)) {
     return nullptr;
   }
@@ -1130,8 +1158,8 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
 
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
-  // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the original
-  // weights of 2 or more hosts differ.
+  // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the source has 2 or
+  // more hosts and either their original weights differ or it was built during a slow start window.
   if (scheduler.edf_ != nullptr) {
     return scheduler.edf_->peekAgain([this](const Host& host) { return hostWeight(host); });
   } else {
@@ -1144,6 +1172,9 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
 }
 
 HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* context) {
+  if (rebuild_after_slow_start_) {
+    refreshIfSlowStartEnded();
+  }
   const std::optional<HostsSource> hosts_source = hostSourceToUse(context, random(false));
   if (!hosts_source) {
     return nullptr;
@@ -1156,8 +1187,8 @@ HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* cont
 
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
-  // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the original
-  // weights of 2 or more hosts differ.
+  // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the source has 2 or
+  // more hosts and either their original weights differ or it was built during a slow start window.
   if (scheduler.edf_ != nullptr) {
     auto host = scheduler.edf_->pickAndAdd([this](const Host& host) { return hostWeight(host); });
     return host;

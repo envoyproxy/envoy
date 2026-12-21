@@ -1,4 +1,6 @@
+#include <chrono>
 #include <map>
+#include <optional>
 
 #include "envoy/grpc/async_client.h"
 
@@ -6,6 +8,7 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/stats/histogram_impl.h"
 #include "source/common/tracing/null_span_impl.h"
+#include "source/extensions/stat_sinks/open_telemetry/config.h"
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_impl.h"
 
 #include "test/mocks/common.h"
@@ -24,6 +27,7 @@
 
 using testing::_;
 using testing::ByMove;
+using testing::ElementsAreArray;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
@@ -202,8 +206,69 @@ public:
 };
 
 TEST_F(OpenTelemetryGrpcMetricsExporterImplTest, SendExportRequest) {
-  EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _));
+  EXPECT_CALL(*async_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+        EXPECT_EQ(options.timeout, std::nullopt);
+        return nullptr;
+      });
   exporter_->send(std::make_unique<MetricsExportRequest>());
+}
+
+TEST_F(OpenTelemetryGrpcMetricsExporterImplTest, SendExportRequestWithTimeout) {
+  auto* mock_client = new NiceMock<Grpc::MockAsyncClient>();
+  OpenTelemetryGrpcMetricsExporterImpl exporter(
+      otlpOptions(), Grpc::RawAsyncClientSharedPtr{mock_client}, std::chrono::milliseconds(5000));
+  EXPECT_CALL(*mock_client, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+        EXPECT_EQ(options.timeout, std::chrono::milliseconds(5000));
+        return nullptr;
+      });
+  exporter.send(std::make_unique<MetricsExportRequest>());
+}
+
+TEST_F(OpenTelemetryStatsSinkTests, FactoryPropagatesGrpcTimeout) {
+  addGaugeToSnapshot("test_gauge", 1);
+
+  auto verify_timeout = [this](const std::string& timeout_yaml,
+                               std::optional<std::chrono::milliseconds> expected_timeout) {
+    NiceMock<Server::Configuration::MockServerFactoryContext> server;
+    auto mock_client = std::make_shared<NiceMock<Grpc::MockAsyncClient>>();
+    EXPECT_CALL(server.cluster_manager_.async_client_manager_, getOrCreateRawAsyncClient(_, _, _))
+        .WillOnce(Return(mock_client));
+
+    envoy::extensions::stat_sinks::open_telemetry::v3::SinkConfig sink_config;
+    TestUtility::loadFromYaml(fmt::format(R"EOF(
+      grpc_service:
+        envoy_grpc:
+          cluster_name: otlp_grpc
+        {}
+    )EOF",
+                                          timeout_yaml),
+                              sink_config);
+
+    OpenTelemetrySinkFactory factory;
+    Stats::SinkPtr sink = factory.createStatsSink(sink_config, server).value();
+    ASSERT_NE(sink, nullptr);
+
+    EXPECT_CALL(*mock_client, sendRaw(_, _, _, _, _, _))
+        .WillOnce([expected_timeout](
+                      absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                      Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                      const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+          EXPECT_EQ(options.timeout, expected_timeout);
+          return nullptr;
+        });
+    sink->flush(snapshot_, {});
+  };
+
+  verify_timeout("", std::nullopt);
+  verify_timeout("timeout: 0s", std::nullopt);
+  verify_timeout("timeout: 0.250s", std::chrono::milliseconds(250));
+  verify_timeout("timeout: 0.0005s", std::chrono::milliseconds(1));
 }
 
 TEST_F(OpenTelemetryGrpcMetricsExporterImplTest, PartialSuccess) {
@@ -400,12 +465,20 @@ public:
                 metric.histogram().aggregation_temporality());
       EXPECT_EQ(delta_start_time_ns_, data_point.start_time_unix_nano());
       EXPECT_GE(data_point.sum(), 3559994.2);
+      // The bounds of the bins of the lowest (0.2) and the highest (3000000) values.
+      EXPECT_DOUBLE_EQ(0.2, data_point.min());
+      EXPECT_DOUBLE_EQ(3099999, data_point.max());
     } else {
       EXPECT_EQ(AggregationTemporality::AGGREGATION_TEMPORALITY_CUMULATIVE,
                 metric.histogram().aggregation_temporality());
       EXPECT_EQ(cumulative_start_time_ns_, data_point.start_time_unix_nano());
       EXPECT_GE(data_point.sum(), 5724992.7);
+      // The bounds of the bins of the lowest (0.7) and the highest (4000000) values.
+      EXPECT_DOUBLE_EQ(0.7, data_point.min());
+      EXPECT_DOUBLE_EQ(4099999, data_point.max());
     }
+    EXPECT_TRUE(data_point.has_min());
+    EXPECT_TRUE(data_point.has_max());
 
     for (int idx = 0; idx < data_point.bucket_counts().size(); idx++) {
       int expected_value = (is_delta) ? (1 - (idx % 2)) : (idx % 2);
@@ -2244,6 +2317,8 @@ public:
     uint64_t sampleCount() const override { return sample_count_; }
     uint64_t outOfBoundCount() const override { return 0; }
     double sampleSum() const override { return sample_sum_; }
+    double sampleMin() const override { return sample_min_; }
+    double sampleMax() const override { return sample_max_; }
 
     std::vector<double> supported_quantiles_;
     std::vector<double> computed_quantiles_;
@@ -2251,6 +2326,8 @@ public:
     std::vector<uint64_t> computed_buckets_;
     uint64_t sample_count_{0};
     double sample_sum_{0};
+    double sample_min_{0};
+    double sample_max_{0};
   };
 
   Protobuf::RepeatedPtrField<opentelemetry::proto::common::v1::KeyValue> attributes_;
@@ -2440,6 +2517,46 @@ TEST_F(MetricAggregatorTests, HistogramAggregationCumulative) {
       getHistogramPoint(metrics, "metric1", MetricAggregator::SortedAttributesVector{{"key2", ""}});
   ASSERT_NE(dp3, nullptr);
   EXPECT_EQ(dp3->count_, 6);
+}
+
+// The min and the max of an aggregated data point are the extremes of the aggregated histograms
+// that have values.
+TEST_F(MetricAggregatorTests, HistogramAggregationMinMax) {
+  setupAggregator(/*counter_temp=*/AggregationTemporality::AGGREGATION_TEMPORALITY_CUMULATIVE,
+                  /*hist_temp=*/AggregationTemporality::AGGREGATION_TEMPORALITY_CUMULATIVE);
+  MetricAggregator::SortedAttributesVector attr1 = {{"key1", ""}};
+  std::vector<double> supported_buckets = {10, 20, 30};
+
+  // A cumulative histogram without values does not take part in the min and the max.
+  mockHistogram(supported_buckets, {0, 0, 0}, 0, 0);
+  metric_aggregator_->addHistogram("metric1", custom_stats_,
+                                   MetricAggregator::SortedAttributesVector{{"key1", ""}});
+
+  mockHistogram(supported_buckets, {1, 2, 3}, 6, 60);
+  custom_stats_.sample_min_ = 2;
+  custom_stats_.sample_max_ = 29;
+  metric_aggregator_->addHistogram("metric1", custom_stats_,
+                                   MetricAggregator::SortedAttributesVector{{"key1", ""}});
+
+  mockHistogram(supported_buckets, {4, 5, 6}, 15, 150);
+  custom_stats_.sample_min_ = 1;
+  custom_stats_.sample_max_ = 21;
+  metric_aggregator_->addHistogram("metric1", custom_stats_,
+                                   MetricAggregator::SortedAttributesVector{{"key1", ""}});
+
+  // An empty histogram reports 0 as its min, which must not lower the aggregated min.
+  mockHistogram(supported_buckets, {0, 0, 0}, 0, 0);
+  custom_stats_.sample_min_ = 0;
+  custom_stats_.sample_max_ = 0;
+  metric_aggregator_->addHistogram("metric1", custom_stats_,
+                                   MetricAggregator::SortedAttributesVector{{"key1", ""}});
+
+  auto metrics = releaseSinkResourceResult();
+  auto* dp1 = getHistogramPoint(metrics, "metric1", attr1);
+  ASSERT_NE(dp1, nullptr);
+  EXPECT_EQ(dp1->count_, 21);
+  EXPECT_EQ(dp1->min_, 1);
+  EXPECT_EQ(dp1->max_, 29);
 }
 
 TEST_F(MetricAggregatorTests, HistogramAggregationDelta) {
@@ -2890,6 +3007,50 @@ TEST_F(RequestStreamerTests, TestAddAggregationResultsByResource) {
   EXPECT_EQ(podOf(requests_[1]->resource_metrics(1).resource()), "b");
   ASSERT_EQ(requests_[2]->resource_metrics_size(), 1);
   EXPECT_EQ(podOf(requests_[2]->resource_metrics(0).resource()), "b");
+}
+
+TEST_F(RequestStreamerTests, HistogramBucketCountsSumToCount) {
+  struct {
+    const char* name;
+    std::vector<double> bounds;
+    std::vector<uint64_t> samples;
+    std::vector<uint64_t> expected_buckets;
+  } cases[] = {
+      {
+          "at_final_bound",
+          {100},
+          {100},
+          {1, 0},
+      },
+      {"at_bound_and_not_at_bound", {100}, {50, 100, 110}, {2, 1}},
+      {"*_cx_length_ms_around_one_hour",
+       Stats::HistogramSettingsImpl::defaultBuckets(),
+       {3650000},
+       {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}},
+  };
+
+  setupStreamer(/*max_data_point=*/0);
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    requests_.clear();
+
+    std::unique_ptr<histogram_t, decltype(&hist_free)> histogram(hist_alloc(), hist_free);
+    for (uint64_t sample : c.samples) {
+      hist_insert(histogram.get(), sample, 1);
+    }
+    Stats::HistogramStatisticsImpl stats(histogram.get(), Stats::Histogram::Unit::Bytes, c.bounds);
+    streamer_->addHistogram("test_histogram", stats, {});
+    streamer_->send();
+
+    ASSERT_EQ(1, requests_.size());
+    const auto& data_point =
+        requests_[0]->resource_metrics(0).scope_metrics(0).metrics(0).histogram().data_points(0);
+    EXPECT_EQ(data_point.count(), std::accumulate(data_point.bucket_counts().begin(),
+                                                  data_point.bucket_counts().end(), uint64_t{0}));
+    EXPECT_EQ(c.samples.size(), data_point.count());
+    EXPECT_THAT(data_point.explicit_bounds(), ElementsAreArray(c.bounds));
+    EXPECT_THAT(data_point.bucket_counts(), ElementsAreArray(c.expected_buckets));
+  }
 }
 
 TEST_F(MetricAggregatorTests, AggregationByResource) {

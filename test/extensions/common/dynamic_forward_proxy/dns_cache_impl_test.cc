@@ -89,6 +89,49 @@ public:
               TestUtility::findGauge(context_.store_, "dns_cache.foo.num_hosts")->value());
   }
 
+  void
+  initializeWithPersistentCache(SystemTime system_time, MonotonicTime monotonic_time,
+                                std::vector<std::pair<std::string, std::string>> persisted_entries,
+                                int expected_thread_notifications) {
+    auto* time_source = new NiceMock<MockTimeSystem>();
+    ON_CALL(*time_source, systemTime()).WillByDefault(Return(system_time));
+    ON_CALL(*time_source, monotonicTime()).WillByDefault(Return(monotonic_time));
+    context_.server_context_.dispatcher_.time_system_.reset(time_source);
+
+    MockKeyValueStoreFactory factory;
+    EXPECT_CALL(factory, createEmptyConfigProto()).WillRepeatedly([]() {
+      return std::make_unique<
+          envoy::extensions::key_value::file_based::v3::FileBasedKeyValueStoreConfig>();
+    });
+    MockKeyValueStore* store{};
+    EXPECT_CALL(factory, createStore(_, _, _, _))
+        .WillOnce([this, &store, entries = std::move(persisted_entries),
+                   expected_thread_notifications]() {
+          auto ret = std::make_unique<NiceMock<MockKeyValueStore>>();
+          store = ret.get();
+          EXPECT_CALL(*store, iterate(_))
+              .WillOnce([entries = std::move(entries)](KeyValueStore::ConstIterateCb fn) {
+                for (const auto& [key, value] : entries) {
+                  if (fn(key, value) == KeyValueStore::Iterate::Break) {
+                    return;
+                  }
+                }
+              });
+          EXPECT_CALL(context_.server_context_.thread_local_, runOnAllThreads(_))
+              .Times(expected_thread_notifications);
+          return ret;
+        });
+
+    Registry::InjectFactory<KeyValueStoreFactory> injector(factory);
+    auto* key_value_config = config_.mutable_key_value_config()->mutable_config();
+    key_value_config->set_name("mock_key_value_store_factory");
+    std::ignore = key_value_config->mutable_typed_config()->PackFrom(
+        envoy::extensions::key_value::file_based::v3::FileBasedKeyValueStoreConfig());
+
+    initialize();
+    ASSERT(store != nullptr);
+  }
+
   TestScopedRuntime scoped_runtime_;
   NiceMock<Server::Configuration::MockGenericFactoryContext> context_;
   envoy::extensions::common::dynamic_forward_proxy::v3::DnsCacheConfig config_;
@@ -2456,6 +2499,202 @@ TEST_F(DnsCacheImplTest, CacheLoadParsingErrors) {
   // Initial load attempt fails due to cache error
   auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
   EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::Loading, result.status_);
+}
+
+TEST_F(DnsCacheImplTest, ResolveSuccessWithCachingUsesSystemTime) {
+  auto* time_source = new NiceMock<MockTimeSystem>();
+  ON_CALL(*time_source, systemTime())
+      .WillByDefault(Return(SystemTime(std::chrono::seconds(1700000000))));
+  ON_CALL(*time_source, monotonicTime())
+      .WillByDefault(Return(MonotonicTime(std::chrono::seconds(100))));
+  context_.server_context_.dispatcher_.time_system_.reset(time_source);
+
+  MockKeyValueStoreFactory factory;
+  EXPECT_CALL(factory, createEmptyConfigProto()).WillRepeatedly([]() {
+    return std::make_unique<
+        envoy::extensions::key_value::file_based::v3::FileBasedKeyValueStoreConfig>();
+  });
+  MockKeyValueStore* store{};
+  EXPECT_CALL(factory, createStore(_, _, _, _)).WillOnce([&store]() {
+    auto ret = std::make_unique<NiceMock<MockKeyValueStore>>();
+    store = ret.get();
+    EXPECT_CALL(*store, iterate(_));
+    return ret;
+  });
+
+  Registry::InjectFactory<KeyValueStoreFactory> injector(factory);
+  auto* key_value_config = config_.mutable_key_value_config()->mutable_config();
+  key_value_config->set_name("mock_key_value_store_factory");
+  std::ignore = key_value_config->mutable_typed_config()->PackFrom(
+      envoy::extensions::key_value::file_based::v3::FileBasedKeyValueStoreConfig());
+
+  initialize();
+  InSequence s;
+  ASSERT(store != nullptr);
+
+  MockLoadDnsCacheEntryCallbacks callbacks;
+  Network::DnsResolver::ResolveCb resolve_cb;
+  Event::MockTimer* resolve_timer = new Event::MockTimer(&context_.server_context_.dispatcher_);
+  Event::MockTimer* timeout_timer = new Event::MockTimer(&context_.server_context_.dispatcher_);
+  EXPECT_CALL(*timeout_timer, enableTimer(std::chrono::milliseconds(5000), nullptr));
+  EXPECT_CALL(*resolver_, resolve("foo.com", _, _))
+      .WillOnce(DoAll(SaveArg<2>(&resolve_cb), Return(&resolver_->active_query_)));
+  auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::Loading, result.status_);
+
+  EXPECT_CALL(*timeout_timer, disableTimer());
+  EXPECT_CALL(*store, addOrUpdate("foo.com:80", "10.0.0.1:80|6|1700000000", kNoTtl));
+  EXPECT_CALL(
+      update_callbacks_,
+      onDnsHostAddOrUpdate("foo.com:80", DnsHostInfoEquals("10.0.0.1:80", "foo.com", false)));
+  EXPECT_CALL(callbacks,
+              onLoadDnsCacheComplete(DnsHostInfoEquals("10.0.0.1:80", "foo.com", false)));
+  EXPECT_CALL(update_callbacks_,
+              onDnsResolutionComplete("foo.com:80",
+                                      DnsHostInfoEquals("10.0.0.1:80", "foo.com", false),
+                                      Network::DnsResolver::ResolutionStatus::Completed));
+  EXPECT_CALL(*resolve_timer, enableTimer(std::chrono::milliseconds(6000), _));
+  resolve_cb(Network::DnsResolver::ResolutionStatus::Completed, "",
+             TestUtility::makeDnsResponse({"10.0.0.1"}));
+}
+
+TEST_F(DnsCacheImplTest, CacheLoadUsesSystemTimeAcrossReboot) {
+  // Staleness at load is observed via worker-thread notifications: a non-stale entry is pushed to
+  // worker threads, while a stale one is not. This test is a control that also passes without the
+  // production change.
+  initializeWithPersistentCache(SystemTime(std::chrono::seconds(1700000020)),
+                                MonotonicTime(std::chrono::seconds(5)),
+                                {{"foo.com:80", "10.0.0.1:80|60|1700000000"}}, 1);
+  EXPECT_EQ(1, TestUtility::findCounter(context_.store_, "dns_cache.foo.cache_load")->value());
+
+  MockLoadDnsCacheEntryCallbacks callbacks;
+  auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::InCache, result.status_);
+  EXPECT_EQ(result.handle_, nullptr);
+  ASSERT_NE(std::nullopt, result.host_info_);
+  EXPECT_EQ(1, result.host_info_.value()->addressList().size());
+}
+
+TEST_F(DnsCacheImplTest, CacheLoadJustBeforeTtlBoundaryIsNotStale) {
+  // Staleness at load is observed via worker-thread notifications: an entry aged TTL - 1s is not
+  // stale and is pushed to worker threads.
+  initializeWithPersistentCache(SystemTime(std::chrono::seconds(1700000059)),
+                                MonotonicTime(std::chrono::seconds(5)),
+                                {{"foo.com:80", "10.0.0.1:80|60|1700000000"}}, 1);
+  EXPECT_EQ(1, TestUtility::findCounter(context_.store_, "dns_cache.foo.cache_load")->value());
+
+  MockLoadDnsCacheEntryCallbacks callbacks;
+  auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::InCache, result.status_);
+}
+
+TEST_F(DnsCacheImplTest, CacheLoadPastTtlBoundaryIsStale) {
+  // Staleness at load is observed via worker-thread notifications: an entry aged TTL + 1s is
+  // stale and is not pushed to worker threads.
+  initializeWithPersistentCache(SystemTime(std::chrono::seconds(1700000061)),
+                                MonotonicTime(std::chrono::seconds(5)),
+                                {{"foo.com:80", "10.0.0.1:80|60|1700000000"}}, 0);
+  EXPECT_EQ(1, TestUtility::findCounter(context_.store_, "dns_cache.foo.cache_load")->value());
+
+  MockLoadDnsCacheEntryCallbacks callbacks;
+  auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::InCache, result.status_);
+}
+
+TEST_F(DnsCacheImplTest, CacheLoadFutureAndLegacyTimestampsAreStale) {
+  // Staleness at load is observed via worker-thread notifications: both a future wall-clock
+  // timestamp and a small monotonic timestamp from an earlier version are stale and not pushed.
+  initializeWithPersistentCache(
+      SystemTime(std::chrono::seconds(1700000000)), MonotonicTime(std::chrono::seconds(10)),
+      {{"future.com:80", "10.0.0.1:80|60|1700001000"}, {"legacy.com:80", "10.0.0.2:80|60|50000"}},
+      0);
+  EXPECT_EQ(2, TestUtility::findCounter(context_.store_, "dns_cache.foo.cache_load")->value());
+
+  MockLoadDnsCacheEntryCallbacks callbacks;
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::InCache,
+            dns_cache_->loadDnsCacheEntry("future.com", 80, false, callbacks).status_);
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::InCache,
+            dns_cache_->loadDnsCacheEntry("legacy.com", 80, false, callbacks).status_);
+}
+
+TEST_F(DnsCacheImplTest, CacheLoadRespectsMinRefreshRate) {
+  // Staleness at load is observed via worker-thread notifications: with dns_min_refresh_rate above
+  // the record TTL, an entry older than its TTL but younger than min_refresh_rate is not stale.
+  *config_.mutable_dns_min_refresh_rate() = Protobuf::util::TimeUtil::SecondsToDuration(45);
+  initializeWithPersistentCache(SystemTime(std::chrono::seconds(1700000020)),
+                                MonotonicTime(std::chrono::seconds(5)),
+                                {{"foo.com:80", "10.0.0.1:80|10|1700000000"}}, 1);
+  EXPECT_EQ(1, TestUtility::findCounter(context_.store_, "dns_cache.foo.cache_load")->value());
+
+  MockLoadDnsCacheEntryCallbacks callbacks;
+  auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::InCache, result.status_);
+}
+
+TEST_F(DnsCacheImplTest, CacheLoadMultiLineDifferentTtlsIsStale) {
+  // Staleness at load is observed via worker-thread notifications: a two-line entry with TTL 60 on
+  // the first line and TTL 20 on the second, aged 100s, is stale and is not pushed.
+  initializeWithPersistentCache(
+      SystemTime(std::chrono::seconds(1700000100)), MonotonicTime(std::chrono::seconds(5)),
+      {{"foo.com:80", "10.0.0.1:80|60|1700000000\n10.0.0.2:80|20|1700000000"}}, 0);
+  EXPECT_EQ(1, TestUtility::findCounter(context_.store_, "dns_cache.foo.cache_load")->value());
+
+  MockLoadDnsCacheEntryCallbacks callbacks;
+  auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::InCache, result.status_);
+  ASSERT_NE(std::nullopt, result.host_info_);
+  EXPECT_EQ(2, result.host_info_.value()->addressList().size());
+}
+
+TEST_F(DnsCacheImplTest, CacheLoadAcceptsMaxUint32Ttl) {
+  // Staleness at load is observed via worker-thread notifications: the largest 32-bit TTL a
+  // resolver can have written (2^32 - 1) loads as not stale and is pushed to worker threads.
+  initializeWithPersistentCache(SystemTime(std::chrono::seconds(1700000020)),
+                                MonotonicTime(std::chrono::seconds(5)),
+                                {{"foo.com:80", "10.0.0.1:80|4294967295|1700000000"}}, 1);
+  EXPECT_EQ(1, TestUtility::findCounter(context_.store_, "dns_cache.foo.cache_load")->value());
+
+  MockLoadDnsCacheEntryCallbacks callbacks;
+  auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
+  EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::InCache, result.status_);
+}
+
+TEST_F(DnsCacheImplTest, CacheLoadRejectsOversizedTtlAndUnparseableTime) {
+  auto* time_source = new NiceMock<MockTimeSystem>();
+  ON_CALL(*time_source, systemTime())
+      .WillByDefault(Return(SystemTime(std::chrono::seconds(1700000000))));
+  ON_CALL(*time_source, monotonicTime())
+      .WillByDefault(Return(MonotonicTime(std::chrono::seconds(10))));
+  context_.server_context_.dispatcher_.time_system_.reset(time_source);
+
+  MockKeyValueStoreFactory factory;
+  EXPECT_CALL(factory, createEmptyConfigProto()).WillRepeatedly([]() {
+    return std::make_unique<
+        envoy::extensions::key_value::file_based::v3::FileBasedKeyValueStoreConfig>();
+  });
+  MockKeyValueStore* store{};
+  EXPECT_CALL(factory, createStore(_, _, _, _)).WillOnce([&store]() {
+    auto ret = std::make_unique<NiceMock<MockKeyValueStore>>();
+    store = ret.get();
+    EXPECT_CALL(*store, iterate(_)).WillOnce([](KeyValueStore::ConstIterateCb fn) {
+      EXPECT_LOG_CONTAINS("warning", "is not a valid ttl",
+                          fn("oversized.com:80", "10.0.0.1:80|4294967296|1700000000"));
+      EXPECT_LOG_CONTAINS(
+          "warning", "Unable to parse cache line",
+          fn("badtime.com:80", "10.0.0.1:80|60|1700000000\n10.0.0.2:80|60|notanumber"));
+    });
+    return ret;
+  });
+
+  Registry::InjectFactory<KeyValueStoreFactory> injector(factory);
+  auto* key_value_config = config_.mutable_key_value_config()->mutable_config();
+  key_value_config->set_name("mock_key_value_store_factory");
+  std::ignore = key_value_config->mutable_typed_config()->PackFrom(
+      envoy::extensions::key_value::file_based::v3::FileBasedKeyValueStoreConfig());
+
+  initialize();
+  ASSERT(store != nullptr);
+  EXPECT_EQ(0, TestUtility::findCounter(context_.store_, "dns_cache.foo.cache_load")->value());
 }
 
 TEST_F(DnsCacheImplTest, IterateHostMap) {

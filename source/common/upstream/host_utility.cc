@@ -3,7 +3,6 @@
 #include <string>
 
 #include "source/common/config/well_known_names.h"
-#include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -247,6 +246,36 @@ void HostUtility::forEachOrcaLoadReportRecipient(
       callback(*data);
     }
   }
+}
+
+// The host stat is updated first and the host load updates of the cluster are marked second, see
+// HostLoadUpdates.
+void HostUtility::chargeRequestIssued(const HostDescription& host) {
+  host.stats().rq_total_.inc();
+  host.stats().rq_active_.inc();
+  host.cluster().hostLoadUpdates().mark();
+}
+
+void HostUtility::chargeRequestSuccess(const HostDescription& host) {
+  host.stats().rq_success_.inc();
+  host.cluster().hostLoadUpdates().mark();
+}
+
+void HostUtility::chargeRequestError(const HostDescription& host) {
+  host.stats().rq_error_.inc();
+  host.cluster().hostLoadUpdates().mark();
+}
+
+uint64_t HostUtility::latchRequestIssued(const HostDescription& host) {
+  return host.stats().rq_total_.latch();
+}
+
+uint64_t HostUtility::latchRequestSuccess(const HostDescription& host) {
+  return host.stats().rq_success_.latch();
+}
+
+uint64_t HostUtility::latchRequestError(const HostDescription& host) {
+  return host.stats().rq_error_.latch();
 }
 
 } // namespace Upstream

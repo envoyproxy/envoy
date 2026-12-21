@@ -17,6 +17,7 @@
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/tcp/mocks.h"
+#include "test/mocks/upstream/host.h"
 #include "test/mocks/upstream/load_balancer_context.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/network_utility.h"
@@ -923,6 +924,7 @@ TEST_F(CombinedUpstreamTest, RouterFilterInterface) {
   EXPECT_EQ(this->upstream_->downstreamResponseStarted(), false);
   EXPECT_EQ(this->upstream_->downstreamEndStream(), false);
   EXPECT_EQ(this->upstream_->attemptCount(), 0);
+  EXPECT_FALSE(this->upstream_->routeUpstreamLocalReplyThroughFilterChain());
 }
 
 TEST_F(CombinedUpstreamTest, WriteUpstream) {
@@ -1034,6 +1036,44 @@ TEST_F(CombinedUpstreamTest, DownstreamDisconnect) {
   EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
 }
 
+// A connect failure from the pool reaches the TCP proxy as a remote close, which sets the upstream
+// connection failure response flag while connecting.
+TEST_F(CombinedUpstreamTest, PoolConnectFailureRaisesRemoteClose) {
+  this->setup();
+  auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::RemoteClose));
+  this->mock_router_upstream_request_->onPoolFailure(
+      ConnectionPool::PoolFailureReason::LocalConnectionFailure, "connect failure", host);
+}
+
+// A connect timeout carries the host, so it reaches the TCP proxy as a remote close, although the
+// router resets it with the same reason as a pending timeout.
+TEST_F(CombinedUpstreamTest, PoolConnectTimeoutRaisesRemoteClose) {
+  this->setup();
+  auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::RemoteClose));
+  this->mock_router_upstream_request_->onPoolFailure(ConnectionPool::PoolFailureReason::Timeout,
+                                                     "connect timeout", host);
+}
+
+// A pool overflow reports no host, and it reaches the TCP proxy as a remote close.
+TEST_F(CombinedUpstreamTest, PoolOverflowWithoutHostRaisesRemoteClose) {
+  this->setup();
+  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::RemoteClose));
+  this->mock_router_upstream_request_->onPoolFailure(ConnectionPool::PoolFailureReason::Overflow,
+                                                     "", nullptr);
+}
+
+// A request whose wait in the pool's queue timed out took no host, so it reaches the TCP proxy as a
+// local close, as in the classic mode, and no host is charged for it.
+TEST_F(CombinedUpstreamTest, PoolPendingTimeoutRaisesLocalClose) {
+  this->setup();
+  auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  this->mock_router_upstream_request_->onPoolFailure(
+      ConnectionPool::PoolFailureReason::PendingTimeout, "pending request timeout", host);
+}
+
 TEST_F(CombinedUpstreamTest, OnSuccessCalledOnValidResponse) {
   this->setup();
   auto conn_pool_callbacks = std::make_unique<MockHttpConnPoolCallbacks>();
@@ -1098,6 +1138,70 @@ TEST_F(CombinedUpstreamTest, UpstreamTrailersMarksDoneReading) {
   this->upstream_->doneWriting();
   Http::ResponseTrailerMapPtr trailers{new Http::TestResponseTrailerMapImpl{{"key", "value"}}};
   this->upstream_->responseDecoder().decodeTrailers(std::move(trailers));
+}
+
+// TCP tunneling opts out of routing upstream HTTP filter local replies through the upstream filter
+// chain. The local reply goes to the decoder filter callbacks of the TCP proxy filter and does not
+// reach CombinedUpstream as a tunnel response.
+TEST_F(CombinedUpstreamTest, UpstreamFilterLocalReplyGoesToDecoderFilterCallbacks) {
+  class HostRejectingFilter : public Http::StreamDecoderFilter, public Http::UpstreamCallbacks {
+  public:
+    // Http::StreamDecoderFilter
+    void onDestroy() override {}
+    Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
+      return Http::FilterHeadersStatus::Continue;
+    }
+    Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
+      return Http::FilterDataStatus::Continue;
+    }
+    Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+      return Http::FilterTrailersStatus::Continue;
+    }
+    void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
+      callbacks_ = &callbacks;
+      callbacks_->upstreamCallbacks()->addUpstreamCallbacks(*this);
+    }
+
+    // Http::UpstreamCallbacks
+    void onHostSelected(const Upstream::HostDescriptionConstSharedPtr&) override {
+      callbacks_->sendLocalReply(Http::Code::Forbidden, "rejected", nullptr, std::nullopt,
+                                 "host_rejected");
+    }
+    void onUpstreamConnectionEstablished() override {}
+
+    Http::StreamDecoderFilterCallbacks* callbacks_{};
+  };
+
+  auto rejecting_filter = std::make_shared<HostRejectingFilter>();
+  EXPECT_CALL(*decoder_callbacks_.cluster_info_, createFilterChain(_))
+      .WillOnce([rejecting_filter](Http::FilterChainFactoryCallbacks& callbacks) {
+        callbacks.setFilterConfigName("rejecting_filter");
+        callbacks.addStreamDecoderFilter(rejecting_filter);
+        return false;
+      });
+
+  tunnel_config_ = std::make_unique<TunnelingConfigHelperImpl>(scope_, tcp_proxy_, context_);
+  conn_pool_ = std::make_unique<HttpConnPool>(nullptr, cluster_, &lb_context_, *tunnel_config_,
+                                              callbacks_, decoder_callbacks_,
+                                              Http::CodecType::HTTP2, downstream_stream_info_);
+  upstream_ = std::make_unique<CombinedUpstream>(*conn_pool_, callbacks_, decoder_callbacks_,
+                                                 *tunnel_config_, downstream_stream_info_);
+  auto mock_conn_pool = std::make_unique<NiceMock<Router::MockGenericConnPool>>();
+  auto* mock_conn_pool_raw = mock_conn_pool.get();
+  config_ = std::make_shared<Config>(tcp_proxy_, factory_context_);
+  filter_ =
+      std::make_unique<Filter>(config_, factory_context_.serverFactoryContext().clusterManager());
+  filter_->initializeReadFilterCallbacks(filter_callbacks_);
+  upstream_->setRouterUpstreamRequest(std::make_unique<Router::UpstreamRequest>(
+      *upstream_, std::move(mock_conn_pool), false, true, true));
+
+  EXPECT_CALL(*mock_conn_pool_raw, newStream(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::Forbidden, _, _, _, testing::Eq("host_rejected")))
+      .WillOnce([] {});
+  EXPECT_CALL(callbacks_, onEvent(_)).Times(0);
+  EXPECT_CALL(callbacks_, onUpstreamData(_, _)).Times(0);
+  upstream_->newStream(*filter_);
 }
 
 } // namespace

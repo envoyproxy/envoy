@@ -218,6 +218,7 @@ public:
   // GenericUpstream
   bool readDisable(bool disable) override;
   void encodeData(Buffer::Instance& data, bool end_stream) override;
+  bool accountsForUpstreamBytes() const override { return true; }
   void addBytesSentCallback(Network::Connection::BytesSentCb cb) override;
   Tcp::ConnectionPool::ConnectionData* onDownstreamEvent(Network::ConnectionEvent event,
                                                          absl::string_view details = "") override;
@@ -323,6 +324,7 @@ public:
   void setRouterUpstreamRequest(UpstreamRequestPtr);
   void newStream(GenericConnectionPoolCallbacks& callbacks);
   void encodeData(Buffer::Instance& data, bool end_stream) override;
+  bool accountsForUpstreamBytes() const override { return true; }
   Tcp::ConnectionPool::ConnectionData* onDownstreamEvent(Network::ConnectionEvent event,
                                                          absl::string_view details = "") override;
   bool isValidResponse(const Http::ResponseHeaderMap&);
@@ -373,6 +375,10 @@ public:
   bool downstreamResponseStarted() const override { return false; }
   bool downstreamEndStream() const override { return false; }
   uint32_t attemptCount() const override { return 0; }
+  // TODO(rblaze): Route upstream HTTP filter local replies through the upstream filter chain for
+  // TCP tunneling in a follow-up PR. Currently the local reply goes to the decoder filter callbacks
+  // of the TCP proxy filter instead.
+  bool routeUpstreamLocalReplyThroughFilterChain() const override { return false; }
   uint64_t tunnelResponseStatus() const { return tunnel_response_status_; }
 
 protected:
