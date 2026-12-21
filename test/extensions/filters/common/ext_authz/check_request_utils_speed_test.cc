@@ -138,8 +138,8 @@ void createHttpCheck(benchmark::State& state,
 }
 
 // A request checked against an allow list of 36 names, case-insensitive when the argument is 1. It
-// keeps the five request headers the list names and the three pseudo-headers the HTTP service always
-// sends.
+// keeps the five request headers the list names and the three pseudo-headers the HTTP service
+// always sends.
 void bmCreateHttpCheckExactAllowlist(benchmark::State& state) {
   envoy::type::matcher::v3::ListStringMatcher allowed_headers;
   addExactPatterns(allowed_headers, allowedRequestHeaderNames(), state.range(0) != 0);

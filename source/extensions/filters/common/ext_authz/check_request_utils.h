@@ -73,8 +73,9 @@ public:
   bool matches(absl::string_view key) const override;
 
 private:
-  // The hash set uses a custom hash as is, and djb2 alone leaves short keys and keys that differ
-  // only in their last characters in a few buckets, so its result is mixed again.
+  // The hash set uses a custom hash as is and tags each slot with its top 7 bits. djb2 leaves those
+  // bits nearly equal for short keys and for keys that differ only in their last characters, so
+  // its result is mixed again.
   struct CaseInsensitiveHash {
     using is_transparent = void; // NOLINT(readability-identifier-naming)
     size_t operator()(absl::string_view key) const {
