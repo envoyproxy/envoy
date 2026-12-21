@@ -107,6 +107,7 @@ Every cluster has a statistics tree rooted at *cluster.<name>.* with the followi
   upstream_rq_pending_overflow, Counter, Total requests that overflowed connection pool or requests (mainly for HTTP/2 and above) circuit breaking and were failed
   upstream_rq_pending_dropped, Counter, Total pending requests dropped by a queue policy (e.g. CoDel)
   upstream_rq_pending_failure_eject, Counter, Total requests that were failed due to a connection pool connection failure or remote connection termination
+  upstream_rq_pending_timeout, Counter, Total waits in a connection pool's queue that were failed because they lasted longer than the :ref:`pending request timeout <envoy_v3_api_field_config.cluster.v3.Cluster.QueuingPolicies.pending_rq_timeout>`
   upstream_rq_pending_active, Gauge, Total active requests pending a connection pool connection
   upstream_rq_per_cx, Histogram, Number of requests handled per upstream connection for all HTTP protocols
   upstream_rq_cancelled, Counter, Total requests cancelled before obtaining a connection pool connection

@@ -1,9 +1,12 @@
 #include <tuple>
 
+#include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.h"
+
 #include "source/common/http/conn_manager_impl.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/downstream_reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
+#include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator_extension.h"
 #include "source/extensions/filters/network/reverse_tunnel/drain_aware_hcm/drain_aware_config.h"
 #include "source/extensions/filters/network/reverse_tunnel/drain_aware_hcm/drain_aware_read_filter.h"
 
@@ -321,11 +324,15 @@ TEST_F(DrainAwareConfigTest, CreateCodecDrainEnabledReverseTunnelWiresRedial) {
   // codec construction (the re-dial closure that would reach it is created but not invoked here).
   NiceMock<Upstream::MockClusterManager> cluster_manager;
   Stats::IsolatedStoreImpl stats_store;
+  envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+      DownstreamReverseConnectionSocketInterface extension_config;
+  Bootstrap::ReverseConnection::ReverseTunnelInitiatorExtension extension(
+      context_.server_factory_context_, extension_config);
   Bootstrap::ReverseConnection::ReverseConnectionSocketConfig rc_config;
   rc_config.src_node_id = "node";
   rc_config.src_cluster_id = "cluster";
   auto parent = std::make_unique<Bootstrap::ReverseConnection::ReverseConnectionIOHandle>(
-      ::socket(AF_INET, SOCK_STREAM, 0), rc_config, cluster_manager, /*extension=*/nullptr,
+      ::socket(AF_INET, SOCK_STREAM, 0), rc_config, cluster_manager, extension,
       *stats_store.rootScope());
 
   // The accepted socket's IoHandle is the reverse-tunnel handle owning an (unused) inner socket.

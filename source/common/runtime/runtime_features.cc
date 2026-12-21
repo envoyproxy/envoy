@@ -242,6 +242,8 @@ RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_auto_host_sni);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_client_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_reads_fixed_number_packets);
 RUNTIME_GUARD(envoy_reloadable_features_quic_validate_headers_only_content_length);
+// Enables DEFAULT quota_mode echo validation in GrpcClientImpl (HTTP, network, and thrift).
+RUNTIME_GUARD(envoy_reloadable_features_ratelimit_validate_default_quota_mode_echo);
 RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
 // When enabled, RDS updates reuse the deterministic serialized RouteConfiguration bytes computed
 // during change detection instead of re-serializing, and skip deep-copying RouteConfiguration

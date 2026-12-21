@@ -1670,6 +1670,12 @@ ClusterInfoImpl::ClusterInfoImpl(
     optional_timeouts_.set<OptionalTimeoutNames::MaxConnectionDuration>(*max_connection_duration);
   }
 
+  const std::optional<std::chrono::milliseconds> pending_rq_timeout =
+      PROTOBUF_GET_OPTIONAL_MS(config.queuing_policies(), pending_rq_timeout);
+  if (pending_rq_timeout.has_value()) {
+    optional_timeouts_.set<OptionalTimeoutNames::PendingRqTimeout>(*pending_rq_timeout);
+  }
+
   if (config.has_eds_cluster_config()) {
     if (config.type() != envoy::config::cluster::v3::Cluster::EDS) {
       creation_status = absl::InvalidArgumentError("eds_cluster_config set in a non-EDS cluster");

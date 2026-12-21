@@ -113,7 +113,7 @@ boringssl:
   project_name: "BoringSSL"
   project_desc: "Minimal OpenSSL fork"
   project_url: "https://github.com/google/boringssl"
-  release_date: "2026-09-29"
+  release_date: "2026-12-08"
   use_category:
   - controlplane
   - dataplane_core
@@ -274,7 +274,7 @@ envoy_toolshed:
   project_name: "envoy_toolshed"
   project_desc: "Tooling, libraries, runners and checkers for Envoy proxy's CI"
   project_url: "https://github.com/envoyproxy/toolshed"
-  release_date: "2026-12-05"
+  release_date: "2026-12-18"
   use_category:
   - build
   - controlplane
@@ -303,71 +303,6 @@ fast_float:
   - wee8_prebuilt_aarch64
   - wee8_prebuilt_x86_64
   - wee8_prebuilt_x86_64_libstdcxx
-
-fips_cmake_linux_aarch64:
-  project_name: "CMake (Linux aarch64)"
-  project_desc: "Cross-platform family of tools designed to build, test and package software"
-  project_url: "https://cmake.org/"
-  release_date: "2026-04-20"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:kitware:cmake:*"
-  license: "BSD-3-Clause"
-  license_url: "https://github.com/Kitware/CMake/blob/v{version}/Copyright.txt"
-
-fips_cmake_linux_x86_64:
-  project_name: "CMake (Linux x86_64)"
-  project_desc: "Cross-platform family of tools designed to build, test and package software"
-  project_url: "https://cmake.org/"
-  release_date: "2026-04-20"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:kitware:cmake:*"
-  license: "BSD-3-Clause"
-  license_url: "https://github.com/Kitware/CMake/blob/v{version}/Copyright.txt"
-
-fips_go_linux_amd64:
-  project_name: "Go (Linux amd64)"
-  project_desc: "Go programming language (Linux amd64)"
-  project_url: "https://golang.org/"
-  release_date: "2026-09-01"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:golang:go:*"
-  license: "BSD-3-Clause"
-  license_url: "https://golang.org/LICENSE"
-
-fips_go_linux_arm64:
-  project_name: "Go (Linux arm64)"
-  project_desc: "Go programming language (Linux arm64)"
-  project_url: "https://golang.org/"
-  release_date: "2026-09-01"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:golang:go:*"
-  license: "BSD-3-Clause"
-  license_url: "https://golang.org/LICENSE"
-
-fips_ninja:
-  project_name: "Ninja"
-  project_desc: "Small build system with a focus on speed"
-  project_url: "https://ninja-build.org/"
-  release_date: "2025-11-20"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  cpe: "cpe:2.3:a:ninja-build:ninja:*"
-  license: "Apache-2.0"
-  license_url: "https://github.com/ninja-build/ninja/blob/v{version}/COPYING"
 
 flatbuffers:
   project_name: "FlatBuffers"
@@ -463,7 +398,7 @@ gperftools:
   project_name: "gperftools"
   project_desc: "tcmalloc and profiling libraries"
   project_url: "https://github.com/gperftools/gperftools"
-  release_date: "2026-03-06"
+  release_date: "2026-11-10"
   use_category:
   - dataplane_core
   - controlplane
@@ -576,7 +511,7 @@ jemalloc:
   project_name: "jemalloc"
   project_desc: "General-purpose scalable concurrent memory allocator"
   project_url: "https://github.com/jemalloc/jemalloc"
-  release_date: "2026-03-31"
+  release_date: "2026-04-13"
   use_category:
   - dataplane_core
   - controlplane
@@ -810,7 +745,7 @@ opentelemetry-cpp:
   project_desc: "Observability framework and toolkit designed to create and manage telemetry data such as traces, metrics, and logs."
   project_url: "https://opentelemetry.io"
   apparent_name: opentelemetry-cpp
-  release_date: "2026-09-13"
+  release_date: "2026-10-22"
   use_category:
   - observability_ext
   extensions:
@@ -1064,18 +999,6 @@ rules_distroless:
   license: "Apache-2.0"
   license_url: "https://github.com/GoogleContainerTools/rules_distroless/blob/v{version}/LICENSE"
 
-rules_foreign_cc:
-  project_name: "Rules for using foreign build systems in Bazel"
-  project_desc: "Rules for using foreign build systems in Bazel"
-  project_url: "https://github.com/bazelbuild/rules_foreign_cc"
-  release_date: "2026-10-25"
-  use_category:
-  - build
-  - dataplane_core
-  - controlplane
-  license: "Apache-2.0"
-  license_url: "https://github.com/bazelbuild/rules_foreign_cc/blob/{version}/LICENSE"
-
 rules_fuzzing:
   project_name: "Fuzzing Rules for Bazel"
   project_desc: "Bazel rules for fuzz tests"
@@ -1093,7 +1016,7 @@ rules_go:
   project_desc: "Bazel rules for the Go language"
   project_url: "https://github.com/bazelbuild/rules_go"
   apparent_name: io_bazel_rules_go
-  release_date: "2026-08-16"
+  release_date: "2026-10-22"
   use_category:
   - build
   - api
@@ -1414,7 +1337,7 @@ wasmtime:
   project_name: "wasmtime"
   project_desc: "A standalone runtime for WebAssembly"
   project_url: "https://github.com/bytecodealliance/wasmtime"
-  release_date: "2026-10-29"
+  release_date: "2026-12-17"
   use_category:
   - dataplane_ext
   extensions:

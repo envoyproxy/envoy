@@ -125,6 +125,41 @@ envoy_extension_cc_test(
     ],
 )
 
+# Not a dynamic module test: those link the weak ABI stubs, which define every callback a second
+# time under the same name, and llvm-cov then reports the callbacks as uncovered.
+envoy_extension_cc_test(
+    name = "timer_test",
+    srcs = ["timer_test.cc"],
+    data = [
+        "//test/extensions/dynamic_modules/test_data/c:network_no_op",
+    ],
+    extension_names = ["envoy.filters.network.dynamic_modules"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
+    deps = [
+        "//envoy/api:api_interface",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:dispatcher_thread_deletable",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//source/extensions/filters/network/dynamic_modules:config",
+        "//source/extensions/filters/network/dynamic_modules:filter_lib",
+        "//test/extensions/dynamic_modules:util",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/network:network_mocks",
+        "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:status_utility_lib",
+        "//test/test_common:thread_factory_for_test_lib",
+        "//test/test_common:utility_lib",
+    ],
+)
+
 envoy_extension_cc_test(
     name = "write_buffer_drained_test",
     srcs = ["write_buffer_drained_test.cc"],
