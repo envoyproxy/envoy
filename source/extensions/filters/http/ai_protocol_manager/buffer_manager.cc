@@ -202,6 +202,17 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
   }
   if (status != ExternalBufferStatus::Ok) {
     write_failed_ = true;
+    PayloadReaderSharedPtr reader = std::exchange(exported_reader_, {}).lock();
+    BufferManagerPtr self = std::move(self_owner_);
+    onExternalBufferError();
+    if (*alive) {
+      onDestroy();
+    }
+    self.reset();
+    if (reader != nullptr) {
+      reader->failExternalHandoff();
+    }
+    return;
   }
   const uint64_t acked = in_flight_write_size_;
   write_in_flight_ = false;
@@ -214,19 +225,6 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
   }
   if (self_owner_ != nullptr && exported_reader_.expired()) {
     onDestroy();
-    return;
-  }
-  if (status != ExternalBufferStatus::Ok) {
-    PayloadReaderSharedPtr reader = std::exchange(exported_reader_, {}).lock();
-    BufferManagerPtr self = std::move(self_owner_);
-    onExternalBufferError();
-    if (*alive) {
-      onDestroy();
-    }
-    self.reset();
-    if (reader != nullptr) {
-      reader->failExternalHandoff();
-    }
     return;
   }
 

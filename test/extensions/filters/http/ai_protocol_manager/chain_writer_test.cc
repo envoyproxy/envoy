@@ -552,6 +552,26 @@ TEST_F(ChainWriterTest, InjectReturnsCancelledWhenBridgeDetachedOrFailed) {
     EXPECT_THAT(status, HasStatusCode(absl::StatusCode::kCancelled));
     EXPECT_EQ(budget_fail_bridge.inject_calls_, 8);
   }
+
+  // 5) Bridge fails / detaches while parked on write high watermark in FilterChainWritable.
+  {
+    FakeBridge watermark_fail_bridge(*dispatcher_);
+    ChainWriter writer(watermark_fail_bridge);
+    watermark_fail_bridge.raiseWriteWatermark();
+    absl::Status status = absl::UnknownError("pending");
+    Buffer::OwnedImpl data("hello");
+    Coroutine::DetachedHandle handle = Coroutine::launch(
+        writer.inject(data), executor_, [&status](absl::Status s) { status = std::move(s); },
+        Coroutine::StartMode::Inline);
+    drain();
+    EXPECT_EQ(status.code(), absl::StatusCode::kUnknown);
+    EXPECT_EQ(watermark_fail_bridge.inject_calls_, 0);
+
+    watermark_fail_bridge.notifyUnrecoverableError();
+    drain();
+    EXPECT_THAT(status, HasStatusCode(absl::StatusCode::kCancelled));
+    EXPECT_EQ(watermark_fail_bridge.inject_calls_, 0);
+  }
 }
 
 } // namespace

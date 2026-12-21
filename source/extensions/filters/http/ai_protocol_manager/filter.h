@@ -249,12 +249,14 @@ private:
 
   bool decodeRejected() const {
     return payload_rejected_ ||
-           (decode_bridge_ != nullptr && decode_bridge_->hasUnrecoverableError());
+           (decode_bridge_ != nullptr &&
+            (decode_bridge_->detached() || decode_bridge_->hasUnrecoverableError()));
   }
 
   bool encodeRejected() const {
     return encode_rejected_ ||
-           (encode_bridge_ != nullptr && encode_bridge_->hasUnrecoverableError());
+           (encode_bridge_ != nullptr &&
+            (encode_bridge_->detached() || encode_bridge_->hasUnrecoverableError()));
   }
 
   FilterConfigSharedPtr config_;

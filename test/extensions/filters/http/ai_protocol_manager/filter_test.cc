@@ -3421,6 +3421,50 @@ TEST_F(AiProtocolManagerFilterTest, SseAiFilterDataLossErrorIsNotExternalBufferE
   EXPECT_EQ(counterValue("response_external_buffer_error"), 0);
 }
 
+// An AiFilter returning absl::CancelledError on the SSE response path must fail the stream with
+// 502 rather than being silently swallowed and stalling the HTTP response.
+TEST_F(AiProtocolManagerFilterTest, SseAiFilterCancelledErrorSends502) {
+  class SseCancelledAiFilter : public AiFilter {
+  public:
+    Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
+                                         AiRequestPropagator propagate_request,
+                                         LocalReplier) override {
+      ASSIGN_OR_CO_RETURN(AiRequestPtr request, co_await std::move(receive_request)());
+      co_return co_await std::move(propagate_request)(std::move(request));
+    }
+    Coroutine::Task<absl::Status> encodeSSE(SseStreamReceiver receive,
+                                            SseStreamPropagator) override {
+      ASSIGN_OR_CO_RETURN(auto event, co_await receive());
+      (void)event;
+      co_return absl::CancelledError("downstream sidecar RPC cancelled");
+    }
+  };
+
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<SseCancelledAiFilter>();
+  }});
+  setRouteConfig();
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4"})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"},
+                                               {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+
+  Buffer::OwnedImpl sse_chunk("data: {\"ok\":true}\n\n");
+  EXPECT_EQ(filter_->encodeData(sse_chunk, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(encode_local_reply_calls_, 1);
+  EXPECT_EQ(encode_local_reply_code_, Http::Code::BadGateway);
+  EXPECT_EQ(counterValue("response_external_buffer_error"), 0);
+  EXPECT_FALSE(encoded_injected_end_stream_);
+}
+
 // When a spilled SSE frame fails its async external-buffer write (triggering a 500 local reply),
 // a subsequent in-memory SSE frame propagated by the filter must not be injected into the failed
 // encode filter chain.

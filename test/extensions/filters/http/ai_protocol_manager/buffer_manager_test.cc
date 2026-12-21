@@ -918,6 +918,25 @@ TEST_F(BufferManagerTest, ExportDurableExternalBufferWithLengthMismatchReturnsFa
   EXPECT_EQ(reader->length(), 11);
 }
 
+// When an async write fails while ingest back-pressure is active, onWriteComplete(Error) notifies
+// the bridge (detaching it) before releasing unacked bytes so resumeSource() is not triggered on
+// the dying stream.
+TEST_F(BufferManagerTest, WriteFailureWhileIngestPausedDoesNotResumeSource) {
+  bridge_buffer_limit_ = 1024;
+  manager_config_.max_in_memory_bytes = 0;
+  BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+
+  Buffer::OwnedImpl body(std::string(2048, 'x'));
+  local_manager->onData(body);
+  ASSERT_TRUE(bridge_->ingestPaused());
+  ASSERT_EQ(bridge_->pause_source_calls_, 1);
+
+  drain();
+  EXPECT_EQ(bridge_->error_calls_, 1);
+  EXPECT_TRUE(bridge_->detached());
+  EXPECT_EQ(bridge_->resume_source_calls_, 0);
+}
+
 } // namespace
 } // namespace AiProtocolManager
 } // namespace HttpFilters

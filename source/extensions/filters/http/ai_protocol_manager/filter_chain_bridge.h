@@ -118,9 +118,15 @@ public:
   bool ingestPaused() const { return source_paused_; }
 
   // Registers a one-shot callback invoked when write back-pressure drains (`writePaused()` returns
-  // to false). Only one writer on a path injects at a time.
+  // to false) or when the bridge detaches (`detachFromFilterChain()` / `notifyUnrecoverableError()`
+  // so parked writers observe `detached()` and abort promptly). Only one writer on a path injects
+  // at a time.
   void setWriteResumeCallback(WriteResumeCallback cb) {
     ASSERT(write_resume_cb_ == nullptr);
+    if (detached_) {
+      cb();
+      return;
+    }
     write_resume_cb_ = std::move(cb);
   }
 

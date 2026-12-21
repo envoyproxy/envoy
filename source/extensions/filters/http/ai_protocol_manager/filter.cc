@@ -277,6 +277,8 @@ absl::StatusOr<FilterConfigSharedPtr> FilterConfig::create(
 }
 
 void AiProtocolManagerFilter::onDestroy() {
+  payload_rejected_ = true;
+  encode_rejected_ = true;
   if (std::optional<Coroutine::DetachedHandle> handle = std::move(passthrough_handle_);
       handle.has_value()) {
     handle->cancel();
@@ -577,9 +579,6 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
       return;
     }
     if (!status.ok()) {
-      if (absl::IsCancelled(status)) {
-        return;
-      }
       ENVOY_LOG(error, "ai_protocol_manager: request pipeline failed: {}", status.message());
       if (isExternalBufferError(status) && decode_bridge_ != nullptr) {
         decode_payload_reader_.reset();
@@ -880,9 +879,6 @@ void AiProtocolManagerFilter::onEncodeComplete(absl::Status status) {
     return;
   }
   if (!status.ok()) {
-    if (absl::IsCancelled(status)) {
-      return;
-    }
     ENVOY_LOG(error, "ai_protocol_manager: response filter chain failed: {}", status.message());
     if (isExternalBufferError(status) && encode_bridge_ != nullptr) {
       encode_bridge_->notifyUnrecoverableError();
