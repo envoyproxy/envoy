@@ -276,6 +276,38 @@ TEST(SchemaTest, AtLeastOneOf) {
   EXPECT_THAT(schema.validate(nlohmann::json{{"target", {{"agent", "a"}}}}, "", supplied), IsOk());
 }
 
+// A field of the group that the request's path carries counts as set, at the root alone, as for
+// `atLeastOneOf`.
+TEST(SchemaTest, AtMostOneOfCountsFieldsInThePath) {
+  const Schema schema =
+      Schema::object({
+                         {"model", Schema::string()},
+                         {"agent", Schema::string()},
+                         {"target", Schema::object({
+                                                       {"model", Schema::string()},
+                                                       {"agent", Schema::string()},
+                                                   })
+                                        .atMostOneOf({"model", "agent"})},
+                     })
+          .atMostOneOf({"model", "agent"});
+  constexpr absl::string_view supplied[] = {"model"};
+
+  // The body's `agent` is one field; with the path's `model`, two.
+  EXPECT_THAT(schema.validate(nlohmann::json{{"agent", "a"}}), IsOk());
+  const absl::Status both = schema.validate(nlohmann::json{{"agent", "a"}}, "", supplied);
+  EXPECT_THAT(both, StatusCodeIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(both.message(), "field '' sets mutually exclusive fields: model, agent");
+  // A field in the path and in the body counts once.
+  EXPECT_THAT(schema.validate(nlohmann::json{{"model", "m"}}, "", supplied), IsOk());
+
+  // The root alone: a nested group counts only what its own object holds.
+  EXPECT_THAT(schema.validate(nlohmann::json{{"target", {{"agent", "a"}}}}, "", supplied), IsOk());
+  const absl::Status nested =
+      schema.validate(nlohmann::json{{"target", {{"model", "m"}, {"agent", "a"}}}}, "", supplied);
+  EXPECT_THAT(nested, StatusCodeIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(nested.message(), "field 'target' sets mutually exclusive fields: model, agent");
+}
+
 TEST(SchemaTest, CustomValidator) {
   Schema schema = Schema::string().customValidator([](const nlohmann::json& val) -> absl::Status {
     if (val.get<std::string>().rfind("prefix_", 0) == 0) {

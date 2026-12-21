@@ -114,6 +114,7 @@ public:
   }
   bool allowsUnknownFields() const { return allow_unknown_fields_; }
 
+  // At most one of the properties may be set: non-null in the object, or named in `supplied`.
   Schema& atMostOneOf(std::initializer_list<std::string> property_names) {
     at_most_one_of_.emplace_back(property_names);
     return *this;
@@ -131,7 +132,8 @@ public:
   }
 
   // Validation:
-  // `supplied` names fields provided outside the body so they are not flagged as missing.
+  // `supplied` names fields provided outside the body: they count as set for required fields,
+  // `atLeastOneOf` and `atMostOneOf`.
   absl::Status validate(const nlohmann::json& json, absl::string_view path = "",
                         absl::Span<const absl::string_view> supplied = {}) const;
   absl::Status validate(const JsonWithExtBuf& payload) const {
@@ -214,7 +216,8 @@ public:
   absl::Status validate(const JsonWithExtBuf& payload) const {
     return root_schema_.validate(payload);
   }
-  // `supplied`: root fields provided outside the body, so not flagged as missing.
+  // `supplied`: root fields provided outside the body, which count as set for required fields,
+  // `atLeastOneOf` and `atMostOneOf`.
   absl::Status validate(const nlohmann::json& json,
                         absl::Span<const absl::string_view> supplied = {}) const {
     return root_schema_.validate(json, "", supplied);
@@ -277,7 +280,8 @@ public:
   absl::Status validateRequest(const JsonWithExtBuf& payload) const {
     return request_schema_.validate(payload);
   }
-  // `supplied`: root fields provided outside the body, so not flagged as missing.
+  // `supplied`: root fields provided outside the body, which count as set for required fields,
+  // `atLeastOneOf` and `atMostOneOf`.
   absl::Status validateRequest(const nlohmann::json& json,
                                absl::Span<const absl::string_view> supplied = {}) const {
     return request_schema_.validate(json, supplied);

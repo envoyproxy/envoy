@@ -257,7 +257,11 @@ absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_vie
           absl::StrCat("missing required field: ", makeChildPath(path, prop.name)));
     }
   }
+  // A property is set by a non-null value in the body or, like a required field, by `supplied`.
   auto is_property_set = [&](absl::string_view prop_name) -> bool {
+    if (absl::c_linear_search(supplied, prop_name)) {
+      return true;
+    }
     auto is_non_null = [&](const std::string& key) -> bool {
       auto it = json.find(key);
       return it != json.end() && !it->is_null();
@@ -290,10 +294,7 @@ absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_vie
     }
   }
   for (const auto& group : at_least_one_of_) {
-    // Like a required field, one that `supplied` names counts as set.
-    if (absl::c_none_of(group, [&](const std::string& prop_name) {
-          return absl::c_linear_search(supplied, prop_name) || is_property_set(prop_name);
-        })) {
+    if (absl::c_none_of(group, is_property_set)) {
       return absl::InvalidArgumentError(absl::StrCat(
           "missing required field: ",
           absl::StrJoin(group, " or ", [&](std::string* out, const std::string& prop_name) {

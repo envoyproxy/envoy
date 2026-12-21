@@ -103,6 +103,23 @@ TEST(GeminiInteractionsTest, AcceptsAModelSuppliedByThePath) {
               IsOk());
 }
 
+// A model in the path excludes an agent and an agent's config, as one in the body does.
+TEST(GeminiInteractionsTest, AModelSuppliedByThePathExcludesAnAgent) {
+  constexpr absl::string_view supplied[] = {"model"};
+  const auto validate_with_path_model = [&supplied](absl::string_view payload) {
+    return createPayloadSchema().validateRequest(nlohmann::json::parse(payload), supplied);
+  };
+  EXPECT_THAT(
+      validate_with_path_model(R"({"agent":"deep-research-preview-04-2026","input":"Hello"})"),
+      HasStatus(absl::StatusCode::kInvalidArgument,
+                HasSubstr("mutually exclusive fields: model, agent")));
+  EXPECT_THAT(
+      validate_with_path_model(R"({"input":"Hello","agent_config":{"type":"deep-research"}})"),
+      HasStatus(absl::StatusCode::kInvalidArgument,
+                HasSubstr("mutually exclusive fields: model, agent_config")));
+  EXPECT_THAT(validate_with_path_model(R"({"input":"Hello","generation_config":{}})"), IsOk());
+}
+
 TEST(GeminiInteractionsTest, RejectsFieldsOfTheWrongType) {
   for (const absl::string_view payload : {
            R"({"model":7,"input":"Hello"})",
