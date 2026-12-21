@@ -386,6 +386,10 @@ public:
    *         upstream filter instance exists while waiting for a retry backoff timer, if an
    *         attempt fails before downstream end-of-stream and additional body chunks arrive
    *         during backoff, the router aborts the stream with 503 (EarlyUpstreamReset).
+   *
+   *         Warning: if this returns true and the target cluster (including any cluster selected
+   *         via refreshClusterOnRetry()) does not have an upstream HTTP filter that replays the
+   *         request body, the body will be silently dropped on retry.
    */
   virtual bool disableRequestBodyBuffering() const { return false; }
 
