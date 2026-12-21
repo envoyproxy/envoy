@@ -146,6 +146,15 @@ vhds:
     return route_config;
   }
 
+  std::vector<std::string> vhostNames(const RouteConfigUpdateReceiver& receiver) {
+    std::vector<std::string> names;
+    const auto route_config = routeConfiguration(receiver);
+    for (const auto& vhost : route_config.virtual_hosts()) {
+      names.push_back(vhost.name());
+    }
+    return names;
+  }
+
   ProtoTraitsImpl proto_traits_;
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
   Init::ManagerImpl init_manager_{"test route config"};
@@ -1019,7 +1028,8 @@ TEST_F(VhdsTest, RdsUpdateChangingDefaultResourcesRestartsSubscriptionWithNewRes
   RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
 
   // Land the initial VHDS fetch so that the receiver is initialized.
-  const auto added_resources = buildAddedResources({buildVirtualHost("vhost1", "vhost1.com")});
+  const auto added_resources =
+      buildAddedResources({buildVirtualHost("my_route/vhost1", "vhost1.com")});
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
   EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
@@ -1048,6 +1058,8 @@ TEST_F(VhdsTest, RdsUpdateChangingDefaultResourcesRestartsSubscriptionWithNewRes
   default_resources->add_resources("my_route/vhost2");
   default_resources->add_resources("my_route/vhost3");
   EXPECT_OK(config_update_info->onRdsUpdate(updated_route_config, "2"));
+  // The virtual host of the replaced subscription stays in the routing table.
+  EXPECT_THAT(vhostNames(*config_update_info), ::testing::ElementsAre("my_route/vhost1"));
 }
 
 TEST_F(VhdsTest, RdsUpdateWithUnchangedDefaultResourcesKeepsSubscription) {
@@ -1055,7 +1067,8 @@ TEST_F(VhdsTest, RdsUpdateWithUnchangedDefaultResourcesKeepsSubscription) {
       default_vhds_config_ + "  default_resources: {resources: [my_route/vhost1]}\n");
   RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
 
-  const auto added_resources = buildAddedResources({buildVirtualHost("vhost1", "vhost1.com")});
+  const auto added_resources =
+      buildAddedResources({buildVirtualHost("my_route/vhost1", "vhost1.com")});
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
   EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(

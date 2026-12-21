@@ -108,6 +108,10 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
                      // route configuration's namespace, so that on-demand virtual hosts -- whose
                      // resource names are "<route_config_name>/<vhost>" -- are routed back to
                      // this subscription's watch without being subscribed on the wire.
+                     // TODO(wbpcode): Restrict accept() to when default_resources_ is empty once
+                     // WatchMap and DeltaSubscriptionState support resource aliases (and plain
+                     // '<prefix>/*' collections), so unsubscribed virtual hosts are not delivered
+                     // and alias-answered resource versions are tracked across reconnects.
                      subscription_->accept({route_config_name_ + "/*"});
                      subscription_->start(default_resources_);
                      if (!wait_for_warm_on_init_) {

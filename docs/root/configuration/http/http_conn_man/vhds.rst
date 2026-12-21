@@ -53,8 +53,9 @@ virtual host should be updated over RDS. If a virtual host was subscribed to ove
 will take place over VHDS.
 
 When a route configuration entry is updated, if the
-:ref:`vhds field <envoy_v3_api_field_config.route.v3.RouteConfiguration.vhds>` has changed, the virtual host table for
-that route configuration is cleared, which will require that all virtual hosts be sent again.
+:ref:`vhds field <envoy_v3_api_field_config.route.v3.RouteConfiguration.vhds>` has changed, the VHDS subscription for
+that route configuration is replaced with a new one. The virtual hosts received on the previous subscription stay in
+the virtual host table, but are no longer subscribed to.
 
 Compatibility with Scoped RDS
 -----------------------------
