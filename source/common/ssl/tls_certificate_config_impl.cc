@@ -19,9 +19,8 @@ namespace Ssl {
 
 namespace {
 
-// Either return the supplied string, or set error and return an empty string
-// string.
-std::string maybeSet(absl::StatusOr<std::string> to_set, absl::Status error) {
+// Either return the supplied string, or set error and return an empty string.
+std::string maybeSet(absl::StatusOr<std::string> to_set, absl::Status& error) {
   if (to_set.status().ok()) {
     return std::move(to_set.value());
   }
