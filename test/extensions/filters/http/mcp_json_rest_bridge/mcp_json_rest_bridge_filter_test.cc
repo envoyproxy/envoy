@@ -7292,7 +7292,25 @@ TEST_F(McpJsonRestBridgeFilterTest, SplitAcceptHeadersAreAccepted) {
             Http::FilterDataStatus::StopIterationNoBuffer);
 }
 
+TEST_F(McpJsonRestBridgeFilterTest, DuplicateJsonKeysAllowedByDefault) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+  EXPECT_THAT(request_headers_.getPathValue(), StrEq("/v1/apiKeys"));
+}
+
 TEST_F(McpJsonRestBridgeFilterTest, DuplicateTopLevelJsonKeyReturnsParseError) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
   ASSERT_OK(makeFilter());
 
   request_headers_ = {{":method", "POST"},
@@ -7333,6 +7351,7 @@ TEST_F(McpJsonRestBridgeFilterTest, DuplicateTopLevelJsonKeyReturnsParseError) {
 }
 
 TEST_F(McpJsonRestBridgeFilterTest, DuplicateNestedJsonKeyReturnsParseError) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
   ASSERT_OK(makeFilter());
 
   request_headers_ = {{":method", "POST"},
@@ -7356,6 +7375,7 @@ TEST_F(McpJsonRestBridgeFilterTest, DuplicateNestedJsonKeyReturnsParseError) {
 }
 
 TEST_F(McpJsonRestBridgeFilterTest, SameKeyInDistinctNestedScopesIsAccepted) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
   ASSERT_OK(makeFilter());
 
   request_headers_ = {{":method", "POST"},
@@ -7370,6 +7390,79 @@ TEST_F(McpJsonRestBridgeFilterTest, SameKeyInDistinctNestedScopesIsAccepted) {
       R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/p","key":{"name":"k1","items":[{"id":1},{"id":2}]}}}})json");
   EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
   EXPECT_THAT(request_headers_.getPathValue(), StrEq("/v1/projects/p/apiKeys"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, PerRouteRejectDuplicateKeysOverridesGlobalFalse) {
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  TestUtility::loadFromYaml(R"yaml(
+reject_duplicate_keys: true
+tool_config:
+  - tools:
+      - name: get_api_key
+        http_rule:
+          get: "/v1/apiKeys"
+)yaml",
+                            per_route_proto);
+  auto per_route_config = McpJsonRestBridgePerRouteConfig::create(per_route_proto);
+  ASSERT_OK(per_route_config);
+  EXPECT_CALL(decoder_callbacks_, mostSpecificPerFilterConfig())
+      .WillRepeatedly(Return(per_route_config->get()));
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::BadRequest),
+                             StrEq(R"json({"code":-32700,"message":"Duplicate JSON key"})json"), _,
+                             _, StrEq("mcp_json_rest_bridge_request_duplicate_json_keys")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_THAT(request_headers_.getPathValue(), StrEq("/mcp"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, PerRouteRejectDuplicateKeysFalseOverridesGlobalTrue) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  TestUtility::loadFromYaml(R"yaml(
+reject_duplicate_keys: false
+tool_config:
+  - tools:
+      - name: get_api_key
+        http_rule:
+          get: "/v1/apiKeys"
+)yaml",
+                            per_route_proto);
+  auto per_route_config = McpJsonRestBridgePerRouteConfig::create(per_route_proto);
+  ASSERT_OK(per_route_config);
+  EXPECT_CALL(decoder_callbacks_, mostSpecificPerFilterConfig())
+      .WillRepeatedly(Return(per_route_config->get()));
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+  EXPECT_THAT(request_headers_.getPathValue(), StrEq("/v1/apiKeys"));
 }
 
 TEST_F(McpJsonRestBridgeFilterTest, MissingOrInvalidJsonRpcVersionReturnsInvalidRequest) {

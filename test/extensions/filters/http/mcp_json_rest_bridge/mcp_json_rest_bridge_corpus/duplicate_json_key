@@ -1,4 +1,5 @@
 config {
+  reject_duplicate_keys { value: true }
   tool_config {
     tools {
       name: "create_note"

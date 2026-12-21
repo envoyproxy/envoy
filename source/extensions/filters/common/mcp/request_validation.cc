@@ -17,11 +17,15 @@ bool isValidMcpPostContentType(const Http::RequestHeaderMap& headers) {
   // (for parameters like charset or coalesced Content-Type headers).
   // This rejects related but distinct types like application/json-patch+json.
   const absl::string_view content_type = headers.getContentTypeValue();
-  const auto& json_ct = Http::Headers::get().ContentTypeValues.Json;
-  return absl::StartsWithIgnoreCase(content_type, json_ct) &&
-         (content_type.size() == json_ct.size() || content_type[json_ct.size()] == ';' ||
-          content_type[json_ct.size()] == ' ' || content_type[json_ct.size()] == '\t' ||
-          content_type[json_ct.size()] == ',');
+  const absl::string_view json_ct = Http::Headers::get().ContentTypeValues.Json;
+  if (!absl::StartsWithIgnoreCase(content_type, json_ct)) {
+    return false;
+  }
+  if (content_type.size() == json_ct.size()) {
+    return true;
+  }
+  const char delimiter = content_type[json_ct.size()];
+  return delimiter == ';' || delimiter == ' ' || delimiter == '\t' || delimiter == ',';
 }
 
 bool isValidMcpPostAccept(const Http::RequestHeaderMap& headers) {
@@ -30,23 +34,18 @@ bool isValidMcpPostAccept(const Http::RequestHeaderMap& headers) {
     return false;
   }
 
-  // Check for Accept header containing text/event-stream and application/json.
+  // Check for Accept header containing both text/event-stream and application/json (or */*).
+  const auto& content_types = Http::Headers::get().ContentTypeValues;
   bool has_sse = false;
   bool has_json = false;
 
   for (size_t i = 0; i < accepts.size(); ++i) {
     const absl::string_view value = accepts[i]->value().getStringView();
     if (absl::StrContains(value, "*/*")) {
-      has_sse = true;
-      has_json = true;
+      return true;
     }
-    if (!has_sse &&
-        absl::StrContains(value, Http::Headers::get().ContentTypeValues.TextEventStream)) {
-      has_sse = true;
-    }
-    if (!has_json && absl::StrContains(value, Http::Headers::get().ContentTypeValues.Json)) {
-      has_json = true;
-    }
+    has_sse = has_sse || absl::StrContains(value, content_types.TextEventStream);
+    has_json = has_json || absl::StrContains(value, content_types.Json);
     if (has_sse && has_json) {
       return true;
     }

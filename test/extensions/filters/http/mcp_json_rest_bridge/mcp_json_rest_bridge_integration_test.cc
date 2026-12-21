@@ -3328,6 +3328,7 @@ TEST_P(McpJsonRestBridgeIntegrationTest, RejectsDuplicateJsonKeysAndMissingJsonR
     name: envoy.filters.http.mcp_json_rest_bridge
     typed_config:
       "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_json_rest_bridge.v3.McpJsonRestBridge
+      reject_duplicate_keys: true
       tool_config:
         tools:
           - name: delete_db

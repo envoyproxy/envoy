@@ -127,6 +127,8 @@ public:
 
   bool perRouteOnly() const { return proto_config_.per_route_only(); }
 
+  bool rejectDuplicateKeys() const { return reject_duplicate_keys_; }
+
 private:
   explicit McpJsonRestBridgeFilterConfig(
       const envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridge&
@@ -159,6 +161,7 @@ private:
 
   absl::string_view server_discovery_cache_scope_;
   bool clear_route_cache_;
+  bool reject_duplicate_keys_;
 };
 
 class McpJsonRestBridgePerRouteConfig : public Router::RouteSpecificFilterConfig,
@@ -198,6 +201,8 @@ public:
                                                             absl::string_view host,
                                                             absl::string_view path) const;
 
+  std::optional<bool> rejectDuplicateKeys() const { return reject_duplicate_keys_; }
+
 private:
   explicit McpJsonRestBridgePerRouteConfig(
       const envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute&
@@ -223,6 +228,7 @@ private:
   absl::flat_hash_map<EndpointKey, EndpointConfig> endpoint_configs_;
   envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
       proto_config_;
+  std::optional<bool> reject_duplicate_keys_;
 };
 
 using McpJsonRestBridgeFilterConfigSharedPtr = std::shared_ptr<McpJsonRestBridgeFilterConfig>;
