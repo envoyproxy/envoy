@@ -10,8 +10,12 @@ namespace McpJsonRestBridge {
 enum class BridgeStatus {
   Ok,
   HttpRequestMethodNotPost,
+  HttpRequestUnsupportedMediaType,
+  HttpRequestNotAcceptable,
   RequestTooLarge,
   RequestFailedToParseJsonRpc,
+  RequestDuplicateJsonKeys,
+  RequestJsonRpcVersionInvalid,
   RequestUnsupportedMcpVersion,
   RequestMcpHeaderMismatch,
   RequestMcpProtocolVersionMetaInvalid,
@@ -40,9 +44,17 @@ inline constexpr absl::string_view STATUS = "status";
 inline constexpr absl::string_view OK = "mcp_json_rest_bridge_ok";
 inline constexpr absl::string_view HTTP_REQUEST_METHOD_NOT_POST =
     "mcp_json_rest_bridge_http_request_method_not_post";
+inline constexpr absl::string_view HTTP_REQUEST_UNSUPPORTED_MEDIA_TYPE =
+    "mcp_json_rest_bridge_http_request_unsupported_media_type";
+inline constexpr absl::string_view HTTP_REQUEST_NOT_ACCEPTABLE =
+    "mcp_json_rest_bridge_http_request_not_acceptable";
 inline constexpr absl::string_view REQUEST_TOO_LARGE = "mcp_json_rest_bridge_request_too_large";
 inline constexpr absl::string_view REQUEST_FAILED_TO_PARSE_JSON_RPC =
     "mcp_json_rest_bridge_request_failed_to_parse_json_rpc";
+inline constexpr absl::string_view REQUEST_DUPLICATE_JSON_KEYS =
+    "mcp_json_rest_bridge_request_duplicate_json_keys";
+inline constexpr absl::string_view REQUEST_JSON_RPC_VERSION_INVALID =
+    "mcp_json_rest_bridge_request_jsonrpc_version_invalid";
 inline constexpr absl::string_view REQUEST_UNSUPPORTED_MCP_VERSION =
     "mcp_json_rest_bridge_request_unsupported_mcp_version";
 inline constexpr absl::string_view REQUEST_MCP_HEADER_MISMATCH =

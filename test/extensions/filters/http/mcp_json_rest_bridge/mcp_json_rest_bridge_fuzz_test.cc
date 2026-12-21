@@ -188,8 +188,11 @@ void verifyInvariants(const McpJsonRestBridge& proto_config,
     return;
   }
   const std::string& decode_status = status->second.string_value();
-  // The bridge does not produce the responses to non-POST requests and passed-through tools/list.
+  // The bridge does not produce JSON-RPC responses for HTTP transport rejections or passed-through
+  // tools/list.
   if (decode_status == BridgeStatusValues::HTTP_REQUEST_METHOD_NOT_POST ||
+      decode_status == BridgeStatusValues::HTTP_REQUEST_UNSUPPORTED_MEDIA_TYPE ||
+      decode_status == BridgeStatusValues::HTTP_REQUEST_NOT_ACCEPTABLE ||
       decode_status == BridgeStatusValues::INTERNAL_TOOLS_LIST_PASSTHROUGH) {
     return;
   }
@@ -208,8 +211,11 @@ void verifyInvariants(const McpJsonRestBridge& proto_config,
           std::vector<absl::string_view>{McpConstants::MCP_VERSION_2026_07_28} &&
       meta_version != nullptr && meta_version->is_string() &&
       meta_version->get_ref<const std::string&>() == McpConstants::MCP_VERSION_2026_07_28;
-  // The bridge does not parse request bodies that exceed the size limit.
-  const json* id = decode_status == BridgeStatusValues::REQUEST_TOO_LARGE
+  // The bridge does not extract an ID from bodies that exceed the size limit or fail JSON parsing
+  // (including duplicate JSON keys).
+  const json* id = (decode_status == BridgeStatusValues::REQUEST_TOO_LARGE ||
+                    decode_status == BridgeStatusValues::REQUEST_FAILED_TO_PARSE_JSON_RPC ||
+                    decode_status == BridgeStatusValues::REQUEST_DUPLICATE_JSON_KEYS)
                        ? nullptr
                        : findJsonPath(request, {McpConstants::ID_FIELD});
   const bool has_id = id != nullptr && (id->is_number_integer() || id->is_string());

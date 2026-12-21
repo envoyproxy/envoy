@@ -37,6 +37,7 @@ envoy_cc_library(
         "//source/common/http:headers_lib",
         "//source/common/protobuf",
         "//source/extensions/filters/common/mcp:constants_lib",
+        "//source/extensions/filters/common/mcp:request_validation_lib",
         "//source/extensions/filters/http/common:pass_through_filter_lib",
         "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/strings",

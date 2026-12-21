@@ -24,3 +24,14 @@ envoy_cc_library(
         "//source/common/protobuf",
     ],
 )
+
+envoy_cc_library(
+    name = "request_validation_lib",
+    srcs = ["request_validation.cc"],
+    hdrs = ["request_validation.h"],
+    deps = [
+        "//envoy/http:header_map_interface",
+        "//source/common/http:headers_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)
