@@ -16,6 +16,7 @@ var statSinkConfigFactoryRegistry = make(map[string]shared.StatSinkConfigFactory
 var earlyHeaderMutationConfigFactoryRegistry = make(map[string]shared.EarlyHeaderMutationConfigFactory)
 var headerFormatterConfigFactoryRegistry = make(map[string]shared.HeaderFormatterConfigFactory)
 var bootstrapExtensionConfigFactoryRegistry = make(map[string]shared.BootstrapExtensionConfigFactory)
+var tracerConfigFactoryRegistry = make(map[string]shared.TracerConfigFactory)
 
 // NewBootstrapExtensionConfig creates a bootstrap configuration for the given name and config.
 func NewBootstrapExtensionConfig(handle shared.BootstrapExtensionConfigHandle, name string,
@@ -264,5 +265,31 @@ func RegisterEarlyHeaderMutationConfigFactories(
 			panic("early header mutation config factory already registered: " + name)
 		}
 		earlyHeaderMutationConfigFactoryRegistry[name] = factory
+	}
+}
+
+// NewTracerConfig creates a new TracerConfig for the given tracer name and unparsed config bytes.
+func NewTracerConfig(handle shared.TracerConfigHandle, name string,
+	unparsedConfig shared.UnsafeEnvoyBuffer) (shared.TracerConfig, error) {
+	configFactory := tracerConfigFactoryRegistry[name]
+	if configFactory == nil {
+		return nil, fmt.Errorf("failed to get tracer config factory for %s", name)
+	}
+	return configFactory.Create(handle, unparsedConfig)
+}
+
+// GetTracerConfigFactory gets the tracer config factory for the given tracer name.
+func GetTracerConfigFactory(name string) shared.TracerConfigFactory {
+	return tracerConfigFactoryRegistry[name]
+}
+
+// RegisterTracerConfigFactories registers tracer config factories for plugins in the composer
+// binary itself. This function MUST only be called from init() functions.
+func RegisterTracerConfigFactories(factories map[string]shared.TracerConfigFactory) {
+	for name, factory := range factories {
+		if _, ok := tracerConfigFactoryRegistry[name]; ok {
+			panic("tracer config factory already registered: " + name)
+		}
+		tracerConfigFactoryRegistry[name] = factory
 	}
 }

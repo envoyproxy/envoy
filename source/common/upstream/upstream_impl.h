@@ -978,8 +978,13 @@ public:
   // `OptionalTimeouts` manages various `optional` values. We pack them in a separate data
   // structure for memory efficiency -- avoiding overhead of `std::optional` per variable, and
   // avoiding overhead of storing unset timeouts.
-  enum class OptionalTimeoutNames { IdleTimeout = 0, TcpPoolIdleTimeout, MaxConnectionDuration };
-  using OptionalTimeouts = PackedStruct<std::chrono::milliseconds, 3, OptionalTimeoutNames>;
+  enum class OptionalTimeoutNames {
+    IdleTimeout = 0,
+    TcpPoolIdleTimeout,
+    MaxConnectionDuration,
+    PendingRqTimeout
+  };
+  using OptionalTimeouts = PackedStruct<std::chrono::milliseconds, 4, OptionalTimeoutNames>;
 
   const std::optional<std::chrono::milliseconds> idleTimeout() const override {
     auto timeout = optional_timeouts_.get<OptionalTimeoutNames::IdleTimeout>();
@@ -997,6 +1002,13 @@ public:
   }
   const std::optional<std::chrono::milliseconds> maxConnectionDuration() const override {
     auto timeout = optional_timeouts_.get<OptionalTimeoutNames::MaxConnectionDuration>();
+    if (timeout.has_value()) {
+      return *timeout;
+    }
+    return std::nullopt;
+  }
+  const std::optional<std::chrono::milliseconds> pendingRqTimeout() const override {
+    auto timeout = optional_timeouts_.get<OptionalTimeoutNames::PendingRqTimeout>();
     if (timeout.has_value()) {
       return *timeout;
     }
@@ -1109,6 +1121,7 @@ public:
   }
 
   bool drainConnectionsOnHostRemoval() const override { return drain_connections_on_host_removal_; }
+  bool gracefulHostRemoval() const override { return graceful_host_removal_; }
   bool connectionPoolPerDownstreamConnection() const override {
     return connection_pool_per_downstream_connection_;
   }
@@ -1281,6 +1294,7 @@ private:
   const std::optional<uint16_t> max_response_headers_kb_;
   const envoy::config::cluster::v3::Cluster::DiscoveryType type_;
   const bool drain_connections_on_host_removal_ : 1;
+  const bool graceful_host_removal_ : 1;
   const bool connection_pool_per_downstream_connection_ : 1;
   const bool warm_hosts_ : 1;
   const bool wait_for_warm_on_init_ : 1;
@@ -1422,6 +1436,7 @@ private:
 
   void finishInitialization();
   void reloadHealthyHosts(const HostSharedPtr& host);
+  void updateMembershipStats();
 
   std::function<absl::Status()> initialization_complete_callback_;
   uint64_t pending_initialize_health_checks_{};

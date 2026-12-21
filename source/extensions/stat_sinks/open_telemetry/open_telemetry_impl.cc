@@ -1,6 +1,8 @@
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_impl.h"
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 
 #include "source/common/tracing/null_span_impl.h"
 
@@ -131,6 +133,15 @@ void MetricAggregator::addHistogram(std::string&& metric_name,
     auto& existing_point = it->second;
     if (existing_point.explicit_bounds_ == stats.supportedBuckets() &&
         existing_point.bucket_counts_.size() == new_bucket_counts.size() + 1) {
+      if (stats.sampleCount() > 0) {
+        if (existing_point.count_ == 0) {
+          existing_point.min_ = stats.sampleMin();
+          existing_point.max_ = stats.sampleMax();
+        } else {
+          existing_point.min_ = std::min(existing_point.min_, stats.sampleMin());
+          existing_point.max_ = std::max(existing_point.max_, stats.sampleMax());
+        }
+      }
       existing_point.count_ += stats.sampleCount();
       existing_point.sum_ += stats.sampleSum();
       for (size_t i = 0; i < new_bucket_counts.size(); ++i) {
@@ -144,6 +155,8 @@ void MetricAggregator::addHistogram(std::string&& metric_name,
     CustomHistogram custom_hist;
     custom_hist.count_ = stats.sampleCount();
     custom_hist.sum_ = stats.sampleSum();
+    custom_hist.min_ = stats.sampleMin();
+    custom_hist.max_ = stats.sampleMax();
     custom_hist.bucket_counts_ = stats.computeDisjointBuckets();
     custom_hist.bucket_counts_.push_back(stats.outOfBoundCount());
     custom_hist.explicit_bounds_ = stats.supportedBuckets();
@@ -282,7 +295,10 @@ void RequestStreamer::addHistogram(std::string&& name, MetricAggregator::CustomH
   auto* point = metric->mutable_histogram()->add_data_points();
   point->set_count(hist.count_);
   point->set_sum(hist.sum_);
-  // TODO(ohadvano): support min/max/variance for histograms as per OTLP spec.
+  if (hist.count_ > 0) {
+    point->set_min(hist.min_);
+    point->set_max(hist.max_);
+  }
   for (double bound : hist.explicit_bounds_) {
     point->add_explicit_bounds(bound);
   }
@@ -300,6 +316,8 @@ void RequestStreamer::addHistogram(std::string&& name,
   MetricAggregator::CustomHistogram custom_hist;
   custom_hist.count_ = stats.sampleCount();
   custom_hist.sum_ = stats.sampleSum();
+  custom_hist.min_ = stats.sampleMin();
+  custom_hist.max_ = stats.sampleMax();
   custom_hist.bucket_counts_ = stats.computeDisjointBuckets();
   custom_hist.bucket_counts_.push_back(stats.outOfBoundCount());
   custom_hist.explicit_bounds_ = stats.supportedBuckets();
@@ -392,16 +410,18 @@ OtlpOptions::OtlpOptions(const SinkConfig& sink_config,
       max_data_points_per_request_(sink_config.max_data_points_per_request()) {}
 
 OpenTelemetryGrpcMetricsExporterImpl::OpenTelemetryGrpcMetricsExporterImpl(
-    const OtlpOptionsSharedPtr config, Grpc::RawAsyncClientSharedPtr raw_async_client)
+    const OtlpOptionsSharedPtr config, Grpc::RawAsyncClientSharedPtr raw_async_client,
+    std::optional<std::chrono::milliseconds> timeout)
     : config_(config), client_(raw_async_client),
       service_method_(*Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
           "opentelemetry.proto.collector.metrics.v1.MetricsService."
-          "Export")) {}
+          "Export")),
+      request_options_(Http::AsyncClient::RequestOptions().setTimeout(timeout)) {}
 
 void OpenTelemetryGrpcMetricsExporterImpl::send(MetricsExportRequestPtr&& export_request) {
   ENVOY_LOG(debug, "sending a OTLP metric request: {}", export_request->DebugString());
   client_->send(service_method_, *export_request, *this, Tracing::NullSpan::instance(),
-                Http::AsyncClient::RequestOptions());
+                request_options_);
 }
 
 void OpenTelemetryGrpcMetricsExporterImpl::onSuccess(
