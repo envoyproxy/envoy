@@ -61,6 +61,7 @@ row that matches wins:
   "Path ends with ``/interactions``", ``GEMINI_INTERACTIONS``
   "Path goes on after one of the first three or ``/interactions``, as in ``/v1/messages/count_tokens``", None
   "Payload has Gemini markers, but the path ends with another method, as in ``:countTokens``", None
+  "Payload has Gemini markers, but no ``contents`` and a field only the Interactions API has, as in ``input``", None
   "Payload has Gemini markers", ``GEMINI_GENERATE_CONTENT``
   "Payload has ``messages`` and only Chat Completions markers", ``OPENAI_CHAT_COMPLETIONS``
   "Payload has ``messages``, ``max_tokens`` and only Anthropic markers", ``ANTHROPIC_MESSAGES``
@@ -92,6 +93,10 @@ A wrong guess rejects a valid request, so detection gives up when unsure:
   token-counting request does not carry.
 * The Responses and Interactions APIs are detected by their paths only, because
   ``{"model": ..., "input": ...}`` is also an embeddings request.
+* The Interactions API takes ``system_instruction`` and ``generation_config``
+  too. A payload with Gemini markers but no ``contents`` detects nothing when
+  it has a field only that API has: ``input``, ``agent``, ``agent_config``,
+  ``previous_interaction_id`` or ``continuation_token``.
 
 A request whose API is not detected is forwarded unvalidated and counted as
 ``skipped``. Name its API on the route or with ``default_llm_protocol`` to

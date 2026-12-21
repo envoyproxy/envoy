@@ -27,6 +27,9 @@ const Http::LowerCaseString& anthropicVersionHeader() {
 constexpr absl::string_view GeminiOnlyKeys[]{Keys::Contents, "systemInstruction",
                                              "system_instruction", Keys::GenerationConfig,
                                              Keys::GenerationConfigSnake};
+// The Interactions API shares `system_instruction` and `generation_config`; these are its own.
+constexpr absl::string_view InteractionsOnlyKeys[]{Keys::Input, "agent", "agent_config",
+                                                   "previous_interaction_id", "continuation_token"};
 // `anthropic_version` and `anthropic_beta` carry the API version and beta flags in the body on
 // hosted providers such as Vertex AI and Bedrock instead of in request headers.
 constexpr absl::string_view AnthropicOnlyKeys[]{"system",   "stop_sequences",    "top_k",
@@ -94,6 +97,10 @@ LLMProtocol detectLlmProtocol(const Http::RequestHeaderMap& headers, const nlohm
     return LLMProtocol::Unspecified;
   }
   if (hasAnyKey(json, GeminiOnlyKeys)) {
+    // An Interactions payload, which is detected by its path only, has no `contents`.
+    if (!json.contains(Keys::Contents) && hasAnyKey(json, InteractionsOnlyKeys)) {
+      return LLMProtocol::Unspecified;
+    }
     // `:countTokens` and Gemini's other methods take `contents` too.
     return endsInMethod(path) ? LLMProtocol::Unspecified : LLMProtocol::GeminiGenerateContent;
   }
