@@ -71,7 +71,7 @@ a failure reason of its own, e.g. from its transport socket.
 
 An HTTP router using the internal listener as its upstream reports this reason in ``%UPSTREAM_TRANSPORT_FAILURE_REASON%``
 and its response code details, e.g. ``upstream_reset_before_response_started{connection_termination|<reason>}`` (it is
-omitted from the 503 response body by default while ``hide_transport_failure_reason_in_response_body`` is enabled).
+omitted from the 503 response body).
 
 For :ref:`tcp_proxy <config_network_filters_tcp_proxy>`, a failure before the upstream connection is established has two
 shapes depending on when ``tcp_proxy`` closes the internal connection:
