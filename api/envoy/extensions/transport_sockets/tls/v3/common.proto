@@ -24,7 +24,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 
 // [#protodoc-title: Common TLS configuration]
 
-// [#next-free-field: 7]
+// [#next-free-field: 8]
 message TlsParameters {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.auth.TlsParameters";
 
@@ -97,6 +97,16 @@ message TlsParameters {
     CNSA1_202603 = 2;
   }
 
+  // An OpenSSL command scoped to one TLS context.
+  message SslConfCommand {
+    // Only the case-sensitive command name ``Ciphersuites`` is supported.
+    string name = 1 [(validate.rules).string = {const: "Ciphersuites"}];
+
+    // A colon-separated list of TLS 1.3 cipher suite names in preference order,
+    // for example ``TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256``.
+    string value = 2 [(validate.rules).string = {min_len: 1}];
+  }
+
   // Minimum TLS protocol version. By default, it's ``TLSv1_2`` for both clients and servers.
   //
   // TLS protocol versions below TLSv1_2 require setting compatible ciphers with the
@@ -155,6 +165,17 @@ message TlsParameters {
   //   ECDHE-ECDSA-AES256-GCM-SHA384
   //   ECDHE-RSA-AES256-GCM-SHA384
   repeated string cipher_suites = 3;
+
+  // Optional `OpenSSL configuration commands <https://docs.openssl.org/3.0/man3/SSL_CONF_cmd/>`_
+  // for this TLS context. Only a single ``Ciphersuites`` command is supported. It sets the
+  // TLS 1.3 cipher suites independently of ``cipher_suites`` and does not enable TLS 1.3.
+  // An empty list preserves the library defaults. Unknown commands, empty values and
+  // unsupported cipher suites cause configuration rejection.
+  //
+  // This field requires an OpenSSL build and is only supported in ``common_tls_context``.
+  // A custom handshaker that provides its own ciphers cannot use this field.
+  // Compliance policies still apply last.
+  repeated SslConfCommand ssl_conf_commands = 7 [(validate.rules).repeated = {max_items: 1}];
 
   // If specified, the TLS connection will only support the specified ECDH
   // curves. If not specified, the default curves will be used.
@@ -330,7 +351,8 @@ message TlsCertificate {
   // :ref:`tls_params <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.tls_params>`
   // for that certificate during the TLS handshake; unset fields continue to use the context-level
   // values. This allows different cipher suites, ECDH curves, protocol versions, signature
-  // algorithms, or compliance policies per certificate.
+  // algorithms, or compliance policies per certificate. Setting ``ssl_conf_commands`` here
+  // causes configuration rejection.
   //
   // These parameters do not affect certificate selection, which is based only on SNI, the key of
   // each certificate, the client's support for it, and OCSP capability. They are applied after a

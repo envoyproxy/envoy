@@ -7,6 +7,7 @@
 #include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
+#include "envoy/extensions/transport_sockets/tls/v3/common.pb.validate.h"
 #include "envoy/network/transport_socket.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -8680,6 +8681,50 @@ TEST_P(SslSocketTest, CipherSuites) {
   }
   client_params->clear_cipher_suites();
 }
+
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, SslConfCommandsNegotiateTls13IndependentlyOfTls12) {
+  using envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+  envoy::config::listener::v3::Listener listener;
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server;
+  auto* cert = server.mutable_common_tls_context()->add_tls_certificates();
+  cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  TestUtility::loadFromYamlAndValidate(R"EOF(
+    cipher_suites:
+      - ECDHE-RSA-AES256-GCM-SHA384
+    ssl_conf_commands:
+      - name: Ciphersuites
+        value: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
+  )EOF",
+                                       *server.mutable_common_tls_context()->mutable_tls_params());
+  updateFilterChain(server, *listener.add_filter_chains());
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  auto* params = client.mutable_common_tls_context()->mutable_tls_params();
+  params->set_tls_minimum_protocol_version(TlsParameters::TLSv1_3);
+  params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_3);
+  auto* command = params->add_ssl_conf_commands();
+  command->set_name("Ciphersuites");
+  for (const auto* suite : {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"}) {
+    command->set_value(suite);
+    TestUtilOptionsV2 options(listener, client, true, version_);
+    testUtilV2(options.setExpectedProtocolVersion("TLSv1.3").setExpectedCiphersuite(suite));
+  }
+
+  command->set_value("TLS_CHACHA20_POLY1305_SHA256");
+  TestUtilOptionsV2 rejected(listener, client, false, version_);
+  testUtilV2(rejected.setExpectedServerStats("ssl.connection_error"));
+
+  params->set_tls_minimum_protocol_version(TlsParameters::TLSv1_2);
+  params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_2);
+  TestUtilOptionsV2 legacy(listener, client, true, version_);
+  testUtilV2(legacy.setExpectedProtocolVersion("TLSv1.2").setExpectedCiphersuite(
+      "ECDHE-RSA-AES256-GCM-SHA384"));
+}
+#endif
 
 TEST_P(SslSocketTest, CipherSuitesWithPolicy) {
   envoy::config::listener::v3::Listener listener;

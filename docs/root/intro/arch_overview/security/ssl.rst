@@ -9,7 +9,23 @@ clusters. Support is sufficient for Envoy to perform standard edge proxy duties 
 services as well as to initiate connections with external services that have advanced TLS
 requirements (TLS1.2, SNI, etc.). Envoy supports the following TLS features:
 
-* **Configurable ciphers**: Each TLS listener and client can specify the ciphers that it supports.
+* **Configurable ciphers**: Each TLS listener and client can use
+  :ref:`cipher_suites <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.cipher_suites>`
+  for TLS 1.2 and earlier. OpenSSL builds can also restrict TLS 1.3 cipher suites per context
+  with the ``Ciphersuites`` command in
+  :ref:`ssl_conf_commands <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.ssl_conf_commands>`.
+  For example, to allow only AES-GCM suites for TLS 1.3, set the following fields in
+  ``common_tls_context`` and retain the existing certificate and validation settings.
+
+  .. code-block:: yaml
+
+    tls_params:
+      tls_maximum_protocol_version: TLSv1_3
+      ssl_conf_commands:
+        - name: Ciphersuites
+          value: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
+
+  Omitting the command keeps the library defaults. BoringSSL builds reject the command.
 * **Client certificates**: Upstream/client connections can present a client certificate in addition
   to server certificate verification.
 * **Certificate verification and pinning**: Certificate verification options include basic chain

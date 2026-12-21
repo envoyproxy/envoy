@@ -50,6 +50,7 @@
 #include "gtest/gtest.h"
 #include "openssl/bytestring.h"
 #include "openssl/crypto.h"
+#include "openssl/err.h"
 #include "openssl/ssl.h"
 #include "openssl/x509v3.h"
 
@@ -557,6 +558,82 @@ TEST_F(SslContextImplTest, TestCipherSuites) {
 
 // Validates that multiple cipher-suites with the same contents are still equal
 // after dedup.
+TEST_F(SslContextImplTest, RejectsInvalidSslConfCommands) {
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls;
+  auto* params = tls.mutable_common_tls_context()->mutable_tls_params();
+  auto* command = params->add_ssl_conf_commands();
+  command->set_name("MinProtocol");
+  command->set_value("TLSv1.2");
+  EXPECT_FALSE(ClientContextConfigImpl::create(tls, factory_context_).ok());
+  command->set_name("Ciphersuites");
+  command->clear_value();
+  EXPECT_FALSE(ClientContextConfigImpl::create(tls, factory_context_).ok());
+  command->set_value(std::string("TLS_AES_256_GCM_SHA384") + '\0' + "bad");
+  EXPECT_FALSE(ClientContextConfigImpl::create(tls, factory_context_).ok());
+  command->set_value("TLS_AES_256_GCM_SHA384");
+#ifndef ENVOY_SSL_OPENSSL
+  EXPECT_EQ(ClientContextConfigImpl::create(tls, factory_context_).status().message(),
+            "ssl_conf_commands requires an OpenSSL build");
+#endif
+  *params->add_ssl_conf_commands() = *command;
+  EXPECT_FALSE(ClientContextConfigImpl::create(tls, factory_context_).ok());
+}
+
+#ifdef ENVOY_SSL_OPENSSL
+TEST_F(SslContextImplTest, RejectsInvalidTls13CipherSuites) {
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls;
+  auto* command = tls.mutable_common_tls_context()->mutable_tls_params()->add_ssl_conf_commands();
+  command->set_name("Ciphersuites");
+  for (const auto* invalid : {"bogus", "TLS_AES_128_GCM_SHA256:bogus",
+                              "TLS_AES_128_GCM_SHA256:", "ECDHE-RSA-AES256-GCM-SHA384"}) {
+    command->set_value(invalid);
+    auto config = ClientContextConfigImpl::create(tls, factory_context_);
+    ASSERT_OK(config.status());
+    EXPECT_EQ(manager_.createSslClientContext(*store_.rootScope(), **config).status().message(),
+              "Invalid TLS 1.3 Ciphersuites in ssl_conf_commands")
+        << invalid;
+    EXPECT_EQ(0, ERR_peek_error());
+  }
+}
+
+TEST_F(SslContextImplTest, Tls13CipherSuitesAreScopedToEachContext) {
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls;
+  auto* params = tls.mutable_common_tls_context()->mutable_tls_params();
+  params->set_tls_maximum_protocol_version(
+      envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_3);
+  params->add_cipher_suites("ECDHE-RSA-AES256-GCM-SHA384");
+  auto* command = params->add_ssl_conf_commands();
+  command->set_name("Ciphersuites");
+  command->set_value("TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256");
+  auto first_config = *ClientContextConfigImpl::create(tls, factory_context_);
+  auto first = *manager_.createSslClientContext(*store_.rootScope(), *first_config);
+  auto cleanup_first = cleanUpHelper(first);
+
+  command->set_value("TLS_AES_128_GCM_SHA256");
+  auto second_config = *ClientContextConfigImpl::create(tls, factory_context_);
+  auto second = *manager_.createSslClientContext(*store_.rootScope(), *second_config);
+  auto cleanup_second = cleanUpHelper(second);
+
+  auto suites = [](Ssl::ClientContext& context) {
+    auto ssl = *dynamic_cast<ContextImpl&>(context).newSsl(nullptr, nullptr);
+    std::vector<std::string> result;
+    for (const SSL_CIPHER* cipher : SSL_get_ciphers(ssl.get())) {
+      result.emplace_back(SSL_CIPHER_get_name(cipher));
+    }
+    return result;
+  };
+  EXPECT_THAT(suites(*first),
+              testing::ElementsAre("TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256",
+                                   "ECDHE-RSA-AES256-GCM-SHA384"));
+  EXPECT_THAT(suites(*second),
+              testing::ElementsAre("TLS_AES_128_GCM_SHA256", "ECDHE-RSA-AES256-GCM-SHA384"));
+
+  params->clear_ssl_conf_commands();
+  auto defaults = *ClientContextConfigImpl::create(tls, factory_context_);
+  EXPECT_TRUE(defaults->tls13CipherSuites().empty());
+}
+#endif
+
 TEST_F(SslContextImplTest, TestCipherSuitesDeduplication) {
   const std::string yaml = R"EOF(
   common_tls_context:

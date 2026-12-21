@@ -283,3 +283,14 @@ cat >> "$1" <<'EOF'
 #define SSL_R_TLSV1_ALERT_CERTIFICATE_REQUIRED 10015
 #endif
 EOF
+
+# OpenSSL-specific configuration of the TLS 1.3 cipher list.
+cat >> "$1" <<'EOF'
+#ifdef __cplusplus
+extern "C" {
+#endif
+int SSL_CTX_set_strict_tls13_cipher_list(SSL_CTX*, const char*);
+#ifdef __cplusplus
+}
+#endif
+EOF

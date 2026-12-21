@@ -33,9 +33,12 @@ public:
   virtual const std::string& alpnProtocols() const PURE;
 
   /**
-   * The ':' delimited list of supported cipher suites
+   * The ':' delimited list of supported cipher suites for TLS 1.2 and earlier.
    */
   virtual const std::string& cipherSuites() const PURE;
+
+  /** Colon-separated TLS 1.3 cipher suites, or an empty string for library defaults. */
+  virtual const std::string& tls13CipherSuites() const PURE;
 
   /**
    * The ':' delimited list of supported ECDH curves.

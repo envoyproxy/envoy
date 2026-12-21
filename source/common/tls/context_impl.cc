@@ -161,6 +161,17 @@ ContextImpl::ContextImpl(
           capabilities_.provides_sigalgs ? "" : config.signatureAlgorithms(), ctx.ssl_ctx_.get());
       RETURN_ONLY_IF_NOT_OK_REF(creation_status);
     }
+
+#ifdef ENVOY_SSL_OPENSSL
+    const auto& suites = config.tls13CipherSuites();
+    if (!suites.empty() &&
+        !SSL_CTX_set_strict_tls13_cipher_list(ctx.ssl_ctx_.get(), suites.c_str())) {
+      logSslErrorChain();
+      creation_status =
+          absl::InvalidArgumentError("Invalid TLS 1.3 Ciphersuites in ssl_conf_commands");
+      return;
+    }
+#endif
   }
 
   auto verify_mode_or_error = cert_validator_->initializeSslContexts(

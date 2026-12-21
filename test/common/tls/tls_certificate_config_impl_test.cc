@@ -15,6 +15,19 @@ namespace Tls {
 
 class TlsCertificateConfigImplTest : public SslCertsTest {};
 
+TEST_F(TlsCertificateConfigImplTest, RejectsCertificateLevelSslConfCommands) {
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls;
+  auto* cert = tls.mutable_common_tls_context()->add_tls_certificates();
+  cert->mutable_certificate_chain()->set_inline_string("certificate");
+  cert->mutable_private_key()->set_inline_string("key");
+  auto* command = cert->mutable_tls_params()->add_ssl_conf_commands();
+  command->set_name("Ciphersuites");
+  command->set_value("TLS_AES_128_GCM_SHA256");
+  auto config = ServerContextConfigImpl::create(tls, factory_context_, {}, false);
+  EXPECT_EQ(config.status().message(),
+            "ssl_conf_commands must be configured in common_tls_context");
+}
+
 TEST_F(TlsCertificateConfigImplTest, NoCertLevelParamsIsNull) {
   const std::string yaml = R"EOF(
   common_tls_context:

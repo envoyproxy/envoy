@@ -741,6 +741,7 @@ mapping_func_filegroup(
         "SSL_CTX_set_session_cache_mode",
         "SSL_CTX_set_session_id_context",
         "SSL_CTX_set_strict_cipher_list",
+        "SSL_CTX_set_strict_tls13_cipher_list",
         "SSL_CTX_set_timeout",
         "SSL_CTX_set_tlsext_servername_arg",
         "SSL_CTX_set_tlsext_servername_callback",

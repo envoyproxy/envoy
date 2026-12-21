@@ -162,6 +162,11 @@ TlsCertificateConfigImpl::TlsCertificateConfigImpl(
   RETURN_ONLY_IF_NOT_OK_REF(creation_status);
   if (config.has_tls_params()) {
     const auto& params = config.tls_params();
+    if (!params.ssl_conf_commands().empty()) {
+      creation_status =
+          absl::InvalidArgumentError("ssl_conf_commands must be configured in common_tls_context");
+      return;
+    }
     tls_params_ = TlsParams{
         .min_protocol_version = params.tls_minimum_protocol_version(),
         .max_protocol_version = params.tls_maximum_protocol_version(),
