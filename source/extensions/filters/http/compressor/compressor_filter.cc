@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "envoy/compression/compressor/config.h"
+#include "envoy/http/filter.h"
 #include "envoy/registry/registry.h"
 
 #include "source/common/buffer/buffer_impl.h"

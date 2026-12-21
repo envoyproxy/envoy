@@ -1,5 +1,10 @@
 #include <sys/types.h>
 
+#include <optional>
+
+#include "envoy/http/codes.h"
+#include "envoy/http/filter.h"
+
 #include "source/common/http/header_utility.h"
 #include "source/extensions/filters/http/compressor/compressor_filter.h"
 
