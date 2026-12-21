@@ -1664,6 +1664,11 @@ Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_reques
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
+  // An alt-response timeout is an expected one (for example a long poll), so it stays connection
+  // level.
+  if (timeout_response_code_ != Http::Code::GatewayTimeout) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
   // A request level failure needs the host to have received the whole request and not yet
   // answered. If no request byte reached the upstream (for example an upstream filter still holds
   // the request headers), or the last request byte hasn't been sent yet (for example an upstream

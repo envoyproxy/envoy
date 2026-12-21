@@ -170,7 +170,9 @@ Redis op timeouts and Dubbo server timeouts, still count as connection level fai
 after the upstream response headers arrived, a timeout once the first response byte arrived (even if an upstream filter
 still holds the headers), or a timeout before the last request byte reached the upstream (for example while an upstream
 filter such as ext_proc holds the request headers or body), is counted as a connection level failure, so the next
-successful connection clears it. Bodyless CONNECT and upgrade requests are the exception: they only send headers until
+successful connection clears it. A timeout under
+:ref:`x-envoy-upstream-rq-timeout-alt-response <config_http_filters_router_x-envoy-upstream-rq-timeout-alt-response>`
+is an expected one (for example from a long poll), so it is a connection level failure too. Bodyless CONNECT and upgrade requests are the exception: they only send headers until
 the upstream accepts, so a timeout while waiting for that answer is a request level failure. An upgrade request that
 declares a body (``content-length`` other than ``0`` or ``transfer-encoding``) is not exempt: the router holds the body
 until the upstream accepts, so a timeout before that is a connection level failure. An upgraded stream doesn't end with

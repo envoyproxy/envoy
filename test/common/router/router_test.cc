@@ -2331,6 +2331,59 @@ TEST_F(RouterTest, UpgradeWithBodyTimeoutBeforeSwitchingProtocolsReportsLocalOri
   response_timeout_->invokeCallback();
 }
 
+// If an upstream filter holds the headers of a bodyless upgrade, the host never saw the request, so
+// the timeout is a connection level failure even though the upgrade is otherwise exempt from the
+// last request byte check.
+TEST_F(RouterTest, BodylessUpgradeHeldByUpstreamFilterReportsLocalOriginTimeout) {
+  auto hold_filter = std::make_shared<HoldHeadersFilter>();
+  EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.addStreamDecoderFilter(hold_filter);
+        // Fall through to the router-specified chain, which provides the codec filter.
+        return false;
+      });
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{
+      {"x-envoy-internal", "true"}, {"connection", "upgrade"}, {"upgrade", "websocket"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _))
+      .Times(0);
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  response_timeout_->invokeCallback();
+}
+
+// An upgrade that declares ``transfer-encoding`` has a body, so like one with a content-length it
+// is not exempt from the last request byte check.
+TEST_F(RouterTest, UpgradeWithTransferEncodingTimeoutReportsLocalOriginTimeout) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"},
+                                         {":method", "POST"},
+                                         {"connection", "upgrade"},
+                                         {"upgrade", "websocket"},
+                                         {"transfer-encoding", "chunked"}};
+  HttpTestUtility::addDefaultHeaders(headers, false);
+  router_->decodeHeaders(headers, false);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _))
+      .Times(0);
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  response_timeout_->invokeCallback();
+}
+
 // A CONNECT request without a body sends only its headers and waits for the answer, so a host that
 // never answers it is charged at request level.
 TEST_F(RouterTest, BodylessConnectTimeoutBeforeAcceptReportsRequestTimeout) {
@@ -3298,9 +3351,9 @@ TEST_F(RouterTest, UpstreamTimeoutWithAltResponse) {
   Http::TestResponseHeaderMapImpl response_headers{{":status", "204"}};
   EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
   EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _)).Times(0);
-  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
-                        std::optional<uint64_t>(204)));
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(204)));
   response_timeout_->invokeCallback();
 
   EXPECT_EQ(1U,
