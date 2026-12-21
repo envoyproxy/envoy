@@ -305,7 +305,7 @@ request path (via
 query parameters (via
 :ref:`HttpRequestQueryParamMatchInput <envoy_v3_api_msg_type.matcher.v3.HttpRequestQueryParamMatchInput>`),
 filter state (via
-:ref:`FilterStateInput <extension_envoy.matching.inputs.filter_state>`), and dynamic module inputs
+:ref:`FilterStateInput <envoy_v3_api_msg_extensions.matching.common_inputs.network.v3.FilterStateInput>`), and dynamic module inputs
 (via :ref:`HttpDynamicModuleMatchInput <envoy_v3_api_msg_extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput>`
 and :ref:`DynamicModuleDataInput <envoy_v3_api_msg_extensions.matching.http.dynamic_modules.v3.DynamicModuleDataInput>`).
 

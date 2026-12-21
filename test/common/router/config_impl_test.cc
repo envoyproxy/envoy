@@ -1810,7 +1810,7 @@ virtual_hosts:
 
 // Validates route matcher trees using HttpRequestPathMatchInput and HttpRequestQueryParamMatchInput
 // across case-sensitive/case-insensitive exact and path-separated prefix maps, explicit
-// trailing-slash guards, prefix backtracking, regex path matching without query strings, and
+// trailing-slash prefixes, prefix backtracking, regex path matching without query strings, and
 // chained fallback stages.
 TEST_F(RouteMatcherTest, TestMatchTreePathAndQueryParamInputs) {
   const std::string yaml = R"EOF(

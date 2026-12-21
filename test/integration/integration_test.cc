@@ -1088,7 +1088,7 @@ TEST_P(IntegrationTest, PathAndQueryParamMatchTreeRouting) {
     EXPECT_THAT(response->headers(), HttpStatusIs("200"));
   }
 
-  // Non-segment-boundary '/apix' does not match '/api/'.
+  // Non-segment-boundary '/apix' does not match the '/api' or '/api/' matcher.
   {
     Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
                                            {":path", "/apix?version=2"},
