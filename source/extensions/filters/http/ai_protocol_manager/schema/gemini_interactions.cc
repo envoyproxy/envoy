@@ -66,7 +66,7 @@ PayloadSchema createPayloadSchema() {
                              {"agent", Schema::string().nullable()},
                              {"input", Schema::oneOf({
                                                          Schema::string().offloadable(),
-                                                         turnSchema(),
+                                                         contentSchema(),
                                                          Schema::array(turnSchema()),
                                                      })
                                            .nullable()},
@@ -88,6 +88,8 @@ PayloadSchema createPayloadSchema() {
               .atLeastOneOf({"model", "agent"})
               .atMostOneOf({"model", "agent"})
               .atMostOneOf({"generation_config", "agent_config"})
+              .atMostOneOf({"model", "agent_config"})
+              .atMostOneOf({"agent", "generation_config"})
               // Rejecting unknown fields would fail every field the API adds later.
               .allowUnknownFields(true),
           /*streamable_field_order=*/
@@ -96,11 +98,6 @@ PayloadSchema createPayloadSchema() {
               "input.text",
               "input.data",
               "input.uri",
-              "input.content",
-              "input.content[].text",
-              "input.content[].data",
-              "input.content[].uri",
-              "input.signature",
               "input[].text",
               "input[].data",
               "input[].uri",

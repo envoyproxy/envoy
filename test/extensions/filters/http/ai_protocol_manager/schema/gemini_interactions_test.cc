@@ -40,6 +40,15 @@ TEST(GeminiInteractionsTest, AcceptsEveryInputForm) {
   }
 }
 
+TEST(GeminiInteractionsTest, ASingleObjectInputIsAContentBlock) {
+  EXPECT_THAT(validate(R"({"model":"gemini-3.8-flash","input":
+                           {"type":"image","mime_type":"image/png","data":"iVBORw0KGgo="}})"),
+              IsOk());
+  EXPECT_THAT(validate(R"({"model":"gemini-3.8-flash","input":{"role":"user","content":"Hello"}})"),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        HasSubstr("missing required field: input.type")));
+}
+
 // The developer guide sends `function_result.result` as an object.
 TEST(GeminiInteractionsTest, AcceptsAFullRequest) {
   EXPECT_THAT(validate(R"({
@@ -115,6 +124,12 @@ TEST(GeminiInteractionsTest, RejectsAModelAndAnAgentTogether) {
               HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("mutually exclusive")));
   EXPECT_THAT(validate(R"({"agent":"deep-research-preview-04-2026","input":"Hello",
                            "generation_config":{},"agent_config":{"type":"deep-research"}})"),
+              HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("mutually exclusive")));
+  EXPECT_THAT(validate(R"({"model":"gemini-3.8-flash","input":"Hello",
+                           "agent_config":{"type":"deep-research"}})"),
+              HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("mutually exclusive")));
+  EXPECT_THAT(validate(R"({"agent":"deep-research-preview-04-2026","input":"Hello",
+                           "generation_config":{}})"),
               HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("mutually exclusive")));
 }
 
