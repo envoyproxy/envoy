@@ -2124,21 +2124,26 @@ typed_config:
         auto* vh = hcm.mutable_route_config()->mutable_virtual_hosts(0);
         vh->clear_routes();
 
-        // route[0]: admin-tier → per-route RBAC DENY-ALL.
-        auto* admin_route = vh->add_routes();
-        admin_route->set_name("admin-tier");
-        admin_route->mutable_match()->set_prefix("/");
-        auto* hdr = admin_route->mutable_match()->add_headers();
-        hdr->set_name("x-api-tier");
-        hdr->mutable_string_match()->set_exact("admin");
-        admin_route->mutable_route()->set_cluster("cluster_0");
-
-        // Per-route RBAC: rules { action: ALLOW } with zero policies → DENY all.
-        envoy::extensions::filters::http::rbac::v3::RBACPerRoute per_route;
-        per_route.mutable_rbac()->mutable_rules()->set_action(envoy::config::rbac::v3::RBAC::ALLOW);
-        std::ignore =
-            (*admin_route->mutable_typed_per_filter_config())["envoy.filters.http.rbac"].PackFrom(
-                per_route);
+        // route[0]: admin-tier → per-route RBAC DENY-ALL (rules { action: ALLOW } with zero
+        // policies).
+        const std::string admin_route_yaml = R"EOF(
+name: admin-tier
+match:
+  prefix: "/"
+  headers:
+    - name: x-api-tier
+      string_match:
+        exact: admin
+route:
+  cluster: cluster_0
+typed_per_filter_config:
+  envoy.filters.http.rbac:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+    rbac:
+      rules:
+        action: ALLOW
+)EOF";
+        TestUtility::loadFromYaml(admin_route_yaml, *vh->add_routes());
 
         // route[1]: catch-all.
         auto* default_route = vh->add_routes();
