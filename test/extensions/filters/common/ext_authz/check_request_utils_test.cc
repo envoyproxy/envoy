@@ -767,6 +767,112 @@ TEST_F(CheckRequestUtilsTest, CheckAttrContextPeerTLSSessionWithoutSNI) {
   callHttpCheckAndValidateRequestAttributes(false, &want_tls_session);
 }
 
+// The result of matching each pattern in turn, which HeaderKeyMatcher must agree with.
+bool referenceMatch(const envoy::type::matcher::v3::ListStringMatcher& list,
+                    const std::vector<Http::LowerCaseString>& exact_keys, absl::string_view key,
+                    Server::Configuration::CommonFactoryContext& context) {
+  for (const auto& pattern : list.patterns()) {
+    if (Matchers::StringMatcherImpl(pattern, context).match(key)) {
+      return true;
+    }
+  }
+  for (const auto& exact_key : exact_keys) {
+    if (Matchers::StringMatcherImpl::createExactMatcher(exact_key.get()).match(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+TEST(HeaderKeyMatcherTest, MatchesLikeEachPatternInTurn) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  envoy::type::matcher::v3::ListStringMatcher list;
+  list.add_patterns()->set_exact("x-exact");
+  auto* ignore_case = list.add_patterns();
+  ignore_case->set_exact("X-Ignore-Case");
+  ignore_case->set_ignore_case(true);
+  // A non-ASCII byte, which case-insensitive matching compares as is.
+  auto* non_ascii = list.add_patterns();
+  non_ascii->set_exact("x-caf\xc3\x89");
+  non_ascii->set_ignore_case(true);
+  list.add_patterns()->set_exact("");
+  list.add_patterns()->set_prefix("x-prefix-");
+  auto* suffix = list.add_patterns();
+  suffix->set_suffix("-SUFFIX");
+  suffix->set_ignore_case(true);
+  list.add_patterns()->set_contains("middle");
+  list.add_patterns()->mutable_safe_regex()->set_regex("x-re[0-9]+");
+  const std::vector<Http::LowerCaseString> exact_keys{Http::LowerCaseString(":method"),
+                                                      Http::LowerCaseString("x-exact")};
+
+  const std::vector<std::string> keys{"x-exact",
+                                      "X-Exact",
+                                      "x-exac",
+                                      "x-exactt",
+                                      "x-ignore-case",
+                                      "X-IGNORE-CASE",
+                                      "x-ignore-cas",
+                                      "x-caf\xc3\x89",
+                                      "X-CAF\xc3\x89",
+                                      "x-caf\xc3\xa9",
+                                      "",
+                                      "x-prefix-",
+                                      "x-prefix-a",
+                                      "X-PREFIX-a",
+                                      "a-suffix",
+                                      "a-Suffix",
+                                      "a-middle-b",
+                                      "a-MIDDLE-b",
+                                      "x-re12",
+                                      "x-re",
+                                      ":method",
+                                      ":METHOD",
+                                      ":path",
+                                      "unlisted"};
+
+  const HeaderKeyMatcher matcher(list, context, exact_keys);
+  const NotHeaderKeyMatcher not_matcher(list, context, exact_keys);
+  for (const auto& key : keys) {
+    const bool expected = referenceMatch(list, exact_keys, key, context);
+    EXPECT_EQ(expected, matcher.matches(key)) << key;
+    EXPECT_EQ(!expected, not_matcher.matches(key)) << key;
+  }
+  EXPECT_TRUE(matcher.matches("X-IGNORE-CASE"));
+  EXPECT_FALSE(matcher.matches("X-Exact"));
+  EXPECT_FALSE(matcher.matches("x-caf\xc3\xa9"));
+  EXPECT_FALSE(matcher.matches(":METHOD"));
+}
+
+TEST(HeaderKeyMatcherTest, ExactPatternsOnly) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  envoy::type::matcher::v3::ListStringMatcher list;
+  list.add_patterns()->set_exact("case-sensitive");
+  auto* ignore_case = list.add_patterns();
+  ignore_case->set_exact("Case-Insensitive");
+  ignore_case->set_ignore_case(true);
+
+  const HeaderKeyMatcher matcher(list, context);
+  EXPECT_TRUE(matcher.matches("case-sensitive"));
+  EXPECT_FALSE(matcher.matches("Case-Sensitive"));
+  EXPECT_TRUE(matcher.matches("case-insensitive"));
+  EXPECT_TRUE(matcher.matches("CASE-INSENSITIVE"));
+  EXPECT_FALSE(matcher.matches("case-insensitiv"));
+  EXPECT_FALSE(matcher.matches(""));
+}
+
+TEST(HeaderKeyMatcherTest, EmptyMatchesNothing) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  const envoy::type::matcher::v3::ListStringMatcher list;
+  const HeaderKeyMatcher default_matcher;
+  const HeaderKeyMatcher empty_list_matcher(list, context);
+  for (const HeaderKeyMatcher* matcher : {&default_matcher, &empty_list_matcher}) {
+    EXPECT_FALSE(matcher->matches(""));
+    EXPECT_FALSE(matcher->matches("x-any"));
+  }
+  const NotHeaderKeyMatcher not_matcher(list, context);
+  EXPECT_TRUE(not_matcher.matches("x-any"));
+}
+
 } // namespace
 } // namespace ExtAuthz
 } // namespace Common

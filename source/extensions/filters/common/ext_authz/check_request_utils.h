@@ -20,8 +20,12 @@
 #include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/common/logger.h"
+#include "source/common/common/matchers.h"
+#include "source/common/common/utility.h"
 #include "source/common/http/async_client_impl.h"
 #include "source/common/singleton/const_singleton.h"
+
+#include "absl/container/flat_hash_set.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -49,17 +53,36 @@ public:
 
 class HeaderKeyMatcher : public Matcher {
 public:
-  HeaderKeyMatcher(std::vector<Matchers::StringMatcherPtr>&& list);
+  /**
+   * Creates a matcher that matches no key.
+   */
+  HeaderKeyMatcher() = default;
+
+  /**
+   * @param list supplies the patterns a key is matched against.
+   * @param context supplies the context the non-exact patterns are created with.
+   * @param exact_keys supplies more keys that match as case-sensitive exact patterns.
+   */
+  HeaderKeyMatcher(const envoy::type::matcher::v3::ListStringMatcher& list,
+                   Server::Configuration::CommonFactoryContext& context,
+                   const std::vector<Http::LowerCaseString>& exact_keys = {});
 
   bool matches(absl::string_view key) const override;
 
 private:
-  const std::vector<Matchers::StringMatcherPtr> matchers_;
+  // The exact patterns, which make up most header lists, are kept in hash sets, so a key costs a
+  // lookup per set rather than a match per pattern.
+  absl::flat_hash_set<std::string> exact_keys_;
+  StringUtil::CaseUnorderedSet exact_keys_ignore_case_;
+  // Every other pattern.
+  std::vector<Matchers::StringMatcherPtr> matchers_;
 };
 
 class NotHeaderKeyMatcher : public Matcher {
 public:
-  NotHeaderKeyMatcher(std::vector<Matchers::StringMatcherPtr>&& list);
+  NotHeaderKeyMatcher(const envoy::type::matcher::v3::ListStringMatcher& list,
+                      Server::Configuration::CommonFactoryContext& context,
+                      const std::vector<Http::LowerCaseString>& exact_keys = {});
 
   bool matches(absl::string_view key) const override;
 
@@ -122,9 +145,6 @@ public:
   static MatcherSharedPtr toRequestMatchers(const envoy::type::matcher::v3::ListStringMatcher& list,
                                             bool add_http_headers,
                                             Server::Configuration::CommonFactoryContext& context);
-  static std::vector<Matchers::StringMatcherPtr>
-  createStringMatchers(const envoy::type::matcher::v3::ListStringMatcher& list,
-                       Server::Configuration::CommonFactoryContext& context);
 
 private:
   static void setAttrContextPeer(envoy::service::auth::v3::AttributeContext::Peer& peer,
