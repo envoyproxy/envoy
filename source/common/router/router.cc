@@ -373,7 +373,7 @@ Filter::Filter(const FilterConfigSharedPtr& config, FilterStats& stats)
       reject_early_connect_data_enabled_(config->reject_connect_request_early_data_),
       drop_kept_body_(ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.filter_manager_per_filter_buffer")),
-      refresh_transport_and_lb_on_retry_(Runtime::runtimeFeatureEnabled(
+      refresh_transport_and_lb_on_retry_(ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.router_refresh_transport_and_lb_on_retry")) {}
 
 Filter::~Filter() {
@@ -2232,7 +2232,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // This ensures that Keep-Alive headers added via response_headers_to_add are preserved, since
   // HCM sanitization (mutateResponseHeaders) will skip removing Keep-Alive when this flag is on.
   // Only relevant for HTTP/1.x downstream connections.
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.preserve_downstream_keepalive")) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.preserve_downstream_keepalive")) {
     const auto protocol = callbacks_->streamInfo().protocol();
     if (protocol.has_value() && *protocol <= Http::Protocol::Http11) {
       headers->removeKeepAlive();
