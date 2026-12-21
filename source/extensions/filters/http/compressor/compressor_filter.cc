@@ -643,6 +643,10 @@ CompressorFilter::chooseEncoding(const Http::ResponseHeaderMap& headers) const {
       continue;
     }
 
+    if (is_local_reply_ && filter_config->responseDirectionConfig().disableOnLocalReply()) {
+      continue;
+    }
+
     // There could be many compressors registered for the same content encoding, e.g. consider a
     // case when there are two gzip filters using different compression levels for different content
     // sizes. In such case we ignore duplicates (or different filters for the same encoding)

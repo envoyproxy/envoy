@@ -1669,8 +1669,7 @@ TEST_F(CompressorFilterTest, DisableOnLocalReplySkipsCompression) {
   doResponseNoCompression(headers);
   EXPECT_FALSE(headers.has("content-encoding"));
   EXPECT_FALSE(headers.has("vary"));
-  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.response.header_compressor_used").value());
-  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.response.content_length_too_small").value());
+  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.header_compressor_used").value());
 }
 
 TEST_F(CompressorFilterTest, DisableOnLocalReplyWithStatusHeaderEnabled) {
@@ -1701,6 +1700,39 @@ TEST_F(CompressorFilterTest, DisableOnLocalReplyWithStatusHeaderEnabled) {
   EXPECT_FALSE(headers.has("content-encoding"));
   EXPECT_FALSE(headers.has("vary"));
   EXPECT_FALSE(headers.has("x-envoy-compression-status"));
+  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.header_compressor_used").value());
+}
+
+TEST_F(CompressorFilterTest, DisableOnLocalReplySmallContentLengthSkipsStatsAndStatusHeader) {
+  setUpFilter(R"EOF(
+{
+  "response_direction_config": {
+    "status_header_enabled": true,
+    "disable_on_local_reply": true
+  },
+  "compressor_library": {
+     "name": "test",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF");
+  response_stats_prefix_ = "response.";
+
+  doRequestNoCompression({{":method", "get"}, {"accept-encoding", "test, deflate"}});
+  Http::StreamFilterBase::LocalReplyData local_reply_data{
+      Http::Code::Forbidden, std::nullopt, "authz_denied", false, "denied"};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+
+  Http::TestResponseHeaderMapImpl headers{
+      {":status", "403"}, {"content-length", "10"}, {"content-type", "text/plain"}};
+  doResponseNoCompression(headers);
+  EXPECT_FALSE(headers.has("content-encoding"));
+  EXPECT_FALSE(headers.has("vary"));
+  EXPECT_FALSE(headers.has("x-envoy-compression-status"));
+  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.header_compressor_used").value());
+  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.response.content_length_too_small").value());
 }
 
 TEST_F(CompressorFilterTest, DisableOnLocalReplyEmptyBodySkipsVary) {
@@ -3117,6 +3149,64 @@ TEST_F(MultipleFiltersTest, WildcardWithQvalueTieDoesNotRegisterPhantomEncodings
   EXPECT_EQ(0, stats2_.counter("test2.compressor.test2.test.compressed").value());
   EXPECT_EQ(1, stats1_.counter("test1.compressor.test1.test.header_wildcard").value());
   EXPECT_EQ(1, stats2_.counter("test2.compressor.test2.test.header_wildcard").value());
+}
+
+TEST_F(MultipleFiltersTest, DisableOnLocalReplyDoesNotOvershadowEnabledSibling) {
+  setUpFilters(R"EOF(
+{
+  "choose_first": true,
+  "response_direction_config": {
+    "disable_on_local_reply": true
+  },
+  "compressor_library": {
+     "name": "test1",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF",
+               R"EOF(
+{
+  "response_direction_config": {
+    "disable_on_local_reply": false
+  },
+  "compressor_library": {
+     "name": "test2",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF");
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  filter1_->setDecoderFilterCallbacks(decoder_callbacks);
+  filter2_->setDecoderFilterCallbacks(decoder_callbacks);
+
+  Http::TestRequestHeaderMapImpl req_headers{{":method", "get"},
+                                             {"accept-encoding", "test1, test2"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter1_->decodeHeaders(req_headers, false));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter2_->decodeHeaders(req_headers, false));
+
+  Http::StreamFilterBase::LocalReplyData local_reply_data{
+      Http::Code::Forbidden, std::nullopt, "authz_denied", false, "denied"};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter1_->onLocalReply(local_reply_data));
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter2_->onLocalReply(local_reply_data));
+
+  Http::TestResponseHeaderMapImpl headers{
+      {":status", "403"}, {"content-length", "256"}, {"content-type", "text/plain"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter1_->encodeHeaders(headers, false));
+  EXPECT_FALSE(headers.has("content-encoding"));
+  EXPECT_FALSE(headers.has("vary"));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter2_->encodeHeaders(headers, false));
+  EXPECT_EQ("test2", headers.get_("content-encoding"));
+  EXPECT_TRUE(headers.has("vary"));
+  EXPECT_EQ(0, stats1_.counter("test1.compressor.test1.test.response.compressed").value());
+  EXPECT_EQ(1, stats1_.counter("test1.compressor.test1.test.response.not_compressed").value());
+  EXPECT_EQ(0, stats1_.counter("test1.compressor.test1.test.header_compressor_used").value());
+  EXPECT_EQ(1, stats2_.counter("test2.compressor.test2.test.response.compressed").value());
+  EXPECT_EQ(1, stats2_.counter("test2.compressor.test2.test.header_compressor_used").value());
+  EXPECT_EQ(0, stats2_.counter("test2.compressor.test2.test.header_compressor_overshadowed").value());
 }
 
 class MultipleFiltersEncodingDecisionTest
