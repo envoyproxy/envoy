@@ -65,17 +65,29 @@ TEST(GeminiInteractionsTest, AContinuationNeedsNoInput) {
               IsOk());
 }
 
-TEST(GeminiInteractionsTest, RejectsARequestWithoutInput) {
-  EXPECT_THAT(validate(R"({"model":"gemini-3.8-flash"})"),
-              HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("input")));
-  EXPECT_THAT(validate(R"({"model":"gemini-3.8-flash","input":null})"),
-              HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("input")));
+TEST(GeminiInteractionsTest, AcceptsARequestWithoutInput) {
+  EXPECT_THAT(validate(R"({"model":"gemini-3.8-flash"})"), IsOk());
+  EXPECT_THAT(validate(R"({"model":"gemini-3.8-flash","input":null})"), IsOk());
 }
 
 TEST(GeminiInteractionsTest, RejectsARequestWithoutAModelOrAnAgent) {
-  EXPECT_THAT(validate(R"({"input":"Hello"})"),
-              HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("model or agent")));
+  for (const absl::string_view payload : {
+           R"({"input":"Hello"})",
+           R"({"model":null,"input":"Hello"})",
+       }) {
+    EXPECT_THAT(validate(payload), HasStatus(absl::StatusCode::kInvalidArgument,
+                                             "missing required field: model or agent"))
+        << payload;
+  }
   EXPECT_THAT(validate(R"({"agent":"deep-research-preview-04-2026","input":"Hello"})"), IsOk());
+}
+
+// A request binding may carry the model in the path, which then counts as set.
+TEST(GeminiInteractionsTest, AcceptsAModelSuppliedByThePath) {
+  constexpr absl::string_view supplied[] = {"model"};
+  EXPECT_THAT(createPayloadSchema().validateRequest(nlohmann::json::parse(R"({"input":"Hello"})"),
+                                                    supplied),
+              IsOk());
 }
 
 TEST(GeminiInteractionsTest, RejectsFieldsOfTheWrongType) {

@@ -25,7 +25,6 @@ envoy_cc_library(
     hdrs = ["gemini_interactions.h"],
     deps = [
         "//source/extensions/filters/http/ai_protocol_manager:schema_lib",
-        "@abseil-cpp//absl/status",
     ],
 )
 

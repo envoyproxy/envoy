@@ -119,6 +119,12 @@ public:
     return *this;
   }
 
+  // At least one of the properties must be set: non-null in the object, or named in `supplied`.
+  Schema& atLeastOneOf(std::initializer_list<std::string> property_names) {
+    at_least_one_of_.emplace_back(property_names);
+    return *this;
+  }
+
   Schema& customValidator(CustomValidator validator) {
     custom_validator_ = std::move(validator);
     return *this;
@@ -169,6 +175,7 @@ private:
 
   std::vector<Property> properties_;
   std::vector<std::vector<std::string>> at_most_one_of_;
+  std::vector<std::vector<std::string>> at_least_one_of_;
   std::shared_ptr<Schema> element_schema_;
   std::vector<Schema> one_of_candidates_;
   CustomValidator custom_validator_;

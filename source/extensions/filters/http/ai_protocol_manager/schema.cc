@@ -289,6 +289,18 @@ absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_vie
           "field '", path, "' sets mutually exclusive fields: ", absl::StrJoin(present, ", ")));
     }
   }
+  for (const auto& group : at_least_one_of_) {
+    // Like a required field, one that `supplied` names counts as set.
+    if (absl::c_none_of(group, [&](const std::string& prop_name) {
+          return absl::c_linear_search(supplied, prop_name) || is_property_set(prop_name);
+        })) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "missing required field: ",
+          absl::StrJoin(group, " or ", [&](std::string* out, const std::string& prop_name) {
+            absl::StrAppend(out, makeChildPath(path, prop_name));
+          })));
+    }
+  }
   if (!allow_unknown_fields_) {
     for (auto it = json.begin(); it != json.end(); ++it) {
       bool found = false;

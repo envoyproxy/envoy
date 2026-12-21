@@ -1,7 +1,5 @@
 #include "source/extensions/filters/http/ai_protocol_manager/schema/gemini_interactions.h"
 
-#include "absl/status/status.h"
-
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
@@ -12,22 +10,6 @@ namespace GeminiInteractions {
 // fields are nullable, and conversation content and opaque tokens are offloadable.
 
 namespace {
-
-bool isSet(const nlohmann::json& json, absl::string_view key) {
-  const auto it = json.find(key);
-  return it != json.end() && !it->is_null();
-}
-
-// `input` is omitted when a `continuation_token` resumes a long decode.
-absl::Status validateRequiredFields(const nlohmann::json& json) {
-  if (!isSet(json, "model") && !isSet(json, "agent")) {
-    return absl::InvalidArgumentError("missing required field: model or agent");
-  }
-  if (!isSet(json, "input") && !isSet(json, "continuation_token")) {
-    return absl::InvalidArgumentError("missing required field: input");
-  }
-  return absl::OkStatus();
-}
 
 Schema contentSchema() {
   return Schema::object({
@@ -99,9 +81,9 @@ PayloadSchema createPayloadSchema() {
                              // Opaque, with no documented size bound.
                              {"continuation_token", Schema::string().offloadable().nullable()},
                          })
+              .atLeastOneOf({"model", "agent"})
               .atMostOneOf({"model", "agent"})
               .atMostOneOf({"generation_config", "agent_config"})
-              .customValidator(validateRequiredFields)
               // Rejecting unknown fields would fail every field the API adds later.
               .allowUnknownFields(true),
           /*streamable_field_order=*/
