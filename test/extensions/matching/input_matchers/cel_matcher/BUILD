@@ -49,6 +49,8 @@ envoy_extension_cc_test(
         "//test/test_common:test_runtime_lib",
         "@envoy_api//envoy/config/common/matcher/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/matching/input_matchers/cel/v3:pkg_cc_proto",
         "@xds//xds/type/matcher/v3:pkg_cc_proto",
+        "@xds//xds/type/v3:pkg_cc_proto",
     ],
 )

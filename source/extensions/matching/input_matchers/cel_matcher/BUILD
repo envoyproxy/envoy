@@ -18,6 +18,7 @@ envoy_cc_library(
         "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/common/expr:evaluator_lib",
         "//source/extensions/matching/http/cel_input:cel_input_lib",
+        "@xds//xds/type/v3:pkg_cc_proto",
     ],
 )
 
@@ -30,5 +31,10 @@ envoy_cc_extension(
         "//envoy/matcher:matcher_interface",
         "//envoy/registry",
         "//envoy/server:factory_context_interface",
+        "//source/common/protobuf:utility_lib",
+        "//source/extensions/filters/common/expr:evaluator_lib",
+        "@envoy_api//envoy/extensions/matching/input_matchers/cel/v3:pkg_cc_proto",
+        "@xds//xds/type/matcher/v3:pkg_cc_proto",
+        "@xds//xds/type/v3:pkg_cc_proto",
     ],
 )

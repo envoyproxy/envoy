@@ -905,6 +905,124 @@ inline constexpr absl::string_view TypedDynamicMetadataCelString = R"pb(
   }
 )pb";
 
+// request.headers['x-test'] == 'a' + 'b'
+inline constexpr char RequestHeaderStringConcatCelString[] = R"pb(
+  expr {
+    id: 1
+    call_expr {
+      function: "_==_"
+      args {
+        id: 2
+        call_expr {
+          function: "_[_]"
+          args {
+            id: 3
+            select_expr {
+              operand {
+                id: 4
+                ident_expr { name: "request" }
+              }
+              field: "headers"
+            }
+          }
+          args {
+            id: 5
+            const_expr { string_value: "x-test" }
+          }
+        }
+      }
+      args {
+        id: 6
+        call_expr {
+          function: "_+_"
+          args {
+            id: 7
+            const_expr { string_value: "a" }
+          }
+          args {
+            id: 8
+            const_expr { string_value: "b" }
+          }
+        }
+      }
+    }
+  }
+)pb";
+
+// request.headers['x-test'].lowerAscii() == 'staging'
+inline constexpr char RequestHeaderLowerAsciiCelString[] = R"pb(
+  expr {
+    id: 1
+    call_expr {
+      function: "_==_"
+      args {
+        id: 6
+        call_expr {
+          target {
+            id: 2
+            call_expr {
+              function: "_[_]"
+              args {
+                id: 3
+                select_expr {
+                  operand {
+                    id: 4
+                    ident_expr { name: "request" }
+                  }
+                  field: "headers"
+                }
+              }
+              args {
+                id: 5
+                const_expr { string_value: "x-test" }
+              }
+            }
+          }
+          function: "lowerAscii"
+        }
+      }
+      args {
+        id: 7
+        const_expr { string_value: "staging" }
+      }
+    }
+  }
+)pb";
+
+// request.headers['x-test'] == 'ab'
+inline constexpr char RequestHeaderEqualsCelString[] = R"pb(
+  expr {
+    id: 1
+    call_expr {
+      function: "_==_"
+      args {
+        id: 2
+        call_expr {
+          function: "_[_]"
+          args {
+            id: 3
+            select_expr {
+              operand {
+                id: 4
+                ident_expr { name: "request" }
+              }
+              field: "headers"
+            }
+          }
+          args {
+            id: 5
+            const_expr { string_value: "x-test" }
+          }
+        }
+      }
+      args {
+        id: 6
+        const_expr { string_value: "ab" }
+      }
+    }
+  }
+)pb";
+
 } // namespace CelMatcher
 } // namespace InputMatchers
 } // namespace Matching

@@ -1415,6 +1415,7 @@ envoy.matching.matchers.cel_matcher:
   security_posture: robust_to_untrusted_downstream_and_upstream
   status: stable
   type_urls:
+  - envoy.extensions.matching.input_matchers.cel.v3.CelMatcher
   - xds.type.matcher.v3.CelMatcher
 envoy.matching.matchers.dynamic_modules:
   categories:

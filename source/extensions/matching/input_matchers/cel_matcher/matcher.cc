@@ -9,11 +9,10 @@ namespace InputMatchers {
 namespace CelMatcher {
 
 using ::Envoy::Extensions::Matching::Http::CelInput::CelMatchData;
-CelInputMatcher::CelInputMatcher(CelMatcherSharedPtr cel_matcher,
+CelInputMatcher::CelInputMatcher(const ::xds::type::v3::CelExpression& expr,
                                  Filters::Common::Expr::BuilderInstanceSharedConstPtr builder)
     : compiled_expr_([&]() {
-        auto compiled_expr =
-            Filters::Common::Expr::CompiledExpression::Create(builder, cel_matcher->expr_match());
+        auto compiled_expr = Filters::Common::Expr::CompiledExpression::Create(builder, expr);
         if (!compiled_expr.ok()) {
           throw EnvoyException(
               absl::StrCat("failed to create an expression: ", compiled_expr.status().message()));

@@ -344,15 +344,25 @@ private:
     case SinglePredicateType::kCustomMatch: {
       auto& factory =
           Config::Utility::getAndCheckFactory<InputMatcherFactory>(predicate.custom_match());
-      ProtobufTypes::MessagePtr message = Config::Utility::translateAnyToFactoryConfig(
-          predicate.custom_match().typed_config(),
-          server_factory_context_.messageValidationVisitor(), factory);
+      ProtobufTypes::MessagePtr message =
+          translateInputMatcherConfig(predicate.custom_match().typed_config(), factory);
       return factory.createInputMatcherFactoryCb(*message, server_factory_context_);
     }
     case SinglePredicateType::MATCHER_NOT_SET:
       PANIC_DUE_TO_PROTO_UNSET;
     }
     PANIC_DUE_TO_CORRUPT_ENUM;
+  }
+
+  ProtobufTypes::MessagePtr translateInputMatcherConfig(const Protobuf::Any& typed_config,
+                                                        InputMatcherFactory& factory) {
+    auto config =
+        factory.createEmptyConfigProtoForType(Config::Utility::getFactoryType(typed_config));
+    RELEASE_ASSERT(config != nullptr, "");
+    RELEASE_ASSERT(config->GetTypeName() != "google.protobuf.Empty", "");
+    THROW_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+        typed_config, server_factory_context_.messageValidationVisitor(), *config));
+    return config;
   }
 
   const std::string stats_prefix_;
