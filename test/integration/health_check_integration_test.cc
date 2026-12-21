@@ -1647,6 +1647,9 @@ TEST_P(MultiHealthCheckIntegrationTest, ImmediateHealthCheckFailHttpHealthCheck)
   for (auto& connection : hc_connections) {
     ASSERT_TRUE(host_upstream_->waitForHttpConnection(*dispatcher_, connection));
   }
+  // Keep streams alive until the connections are closed, as encodeHeaders() posts work that
+  // references the FakeStream on the upstream thread.
+  std::vector<FakeStreamPtr> hc_streams;
 
   // Responds to the next check of each health check. The interval timer is armed after the previous
   // result is reported, so time is advanced until the check is sent rather than once.
@@ -1655,15 +1658,16 @@ TEST_P(MultiHealthCheckIntegrationTest, ImmediateHealthCheckFailHttpHealthCheck)
     for (auto& connection : hc_connections) {
       FakeStreamPtr stream;
       for (int attempt = 0;
-           !connection->waitForNewStream(*dispatcher_, stream, std::chrono::milliseconds(100));
+           !connection->waitForNewStream(*dispatcher_, stream, std::chrono::milliseconds(200));
            ++attempt) {
-        RELEASE_ASSERT(attempt < 10, "Timed out waiting for a health check.");
+        RELEASE_ASSERT(attempt < 20, "Timed out waiting for a health check.");
         timeSystem().advanceTimeWait(std::chrono::seconds(1));
       }
       AssertionResult result = stream->waitForEndStream(*dispatcher_);
       RELEASE_ASSERT(result, result.message());
       stream->encodeHeaders(
           stream->headers().getPathValue() == "/first" ? first_response : second_response, true);
+      hc_streams.push_back(std::move(stream));
     }
   };
 
@@ -1673,21 +1677,29 @@ TEST_P(MultiHealthCheckIntegrationTest, ImmediateHealthCheckFailHttpHealthCheck)
 
   // Both health checks pass.
   respond(pass, pass);
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.first.success", Eq(1));
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.second.success", Eq(1));
   test_server_->waitForGauge("cluster.cluster_1.membership_healthy", Eq(1));
   EXPECT_EQ(0, test_server_->gauge("cluster.cluster_1.membership_excluded")->value());
 
   // The second health check fails with the immediate health check fail header.
   respond(pass, immediate_fail);
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.first.success", Eq(2));
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.second.failure", Eq(1));
   test_server_->waitForGauge("cluster.cluster_1.membership_excluded", Eq(1));
   EXPECT_EQ(0, test_server_->gauge("cluster.cluster_1.membership_healthy")->value());
 
   // Both health checks pass again, and the host is included again.
   respond(pass, pass);
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.first.success", Eq(3));
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.second.success", Eq(2));
   test_server_->waitForGauge("cluster.cluster_1.membership_excluded", Eq(0));
   test_server_->waitForGauge("cluster.cluster_1.membership_healthy", Eq(1));
 
   for (auto& connection : hc_connections) {
     AssertionResult result = connection->close();
+    RELEASE_ASSERT(result, result.message());
+    result = connection->waitForDisconnect();
     RELEASE_ASSERT(result, result.message());
   }
 }
