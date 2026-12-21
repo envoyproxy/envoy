@@ -73,7 +73,7 @@ public:
   void setIpVersionToRemove(std::optional<Network::Address::IpVersion> ip_version) override;
   std::optional<Network::Address::IpVersion> getIpVersionToRemove() override;
   void stop() override;
-  void restart() override;
+  bool restart() override;
 
 private:
   DnsCacheImpl(Server::Configuration::ServerFactoryContext& server_context,

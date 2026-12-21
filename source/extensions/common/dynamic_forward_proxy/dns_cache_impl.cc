@@ -421,13 +421,16 @@ void DnsCacheImpl::stop() {
   }
 }
 
-void DnsCacheImpl::restart() {
+bool DnsCacheImpl::restart() {
   ASSERT(main_thread_dispatcher_.isThreadSafe());
   if (!dns_refresh_stopped_) {
-    return;
+    return false;
   }
   ENVOY_LOG(debug, "restarting DNS cache");
   dns_refresh_stopped_ = false;
+  // stop() reset the resolver while the network was unavailable, so reset it again before lookups
+  // resume.
+  resolver_->resetNetworking();
 
   const MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
   absl::ReaderMutexLock reader_lock{primary_hosts_lock_};
@@ -452,6 +455,7 @@ void DnsCacheImpl::restart() {
     primary_host.second->refresh_timer_->enableTimer(
         std::max(time_until_stale, std::chrono::milliseconds(0)), nullptr);
   }
+  return true;
 }
 
 void DnsCacheImpl::startResolve(const std::string& host, PrimaryHostInfo& host_info) {

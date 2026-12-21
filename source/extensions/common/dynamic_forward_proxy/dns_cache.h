@@ -309,8 +309,11 @@ public:
    * already expired. When disable_dns_refresh_on_failure is set, failed hosts with no cached
    * address are skipped. Does nothing unless stop() was called since the last restart() or
    * forceRefreshHosts(). This function can be useful when the network becomes available again.
+   *
+   * @return true if the cache had been stopped and was restarted, false if there was nothing to
+   * restart.
    */
-  virtual void restart() PURE;
+  virtual bool restart() PURE;
 };
 
 using DnsCacheSharedPtr = std::shared_ptr<DnsCache>;

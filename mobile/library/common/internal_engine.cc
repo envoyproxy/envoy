@@ -460,10 +460,14 @@ void InternalEngine::onDefaultNetworkAvailable() {
       return;
     }
     if (auto dns_cache = connectivity_manager_->dnsCache()) {
-      // restart() can start lookups before the network change callback runs, so the DNS cache is
-      // told now whether to remove IPv6 addresses.
-      setDnsCacheIpVersionToRemove(probeAndGetLocalAddr(AF_INET6) != nullptr);
-      dns_cache->restart();
+      // restart() only arms the refresh timers, so the lookups it schedules run after this
+      // callback and are filtered with the value set here; the probe runs only when its result is
+      // used.
+      if (dns_cache->restart() &&
+          Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.dns_cache_set_ip_version_to_remove")) {
+        setDnsCacheIpVersionToRemove(probeAndGetLocalAddr(AF_INET6) != nullptr);
+      }
     }
   });
 }

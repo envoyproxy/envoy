@@ -233,7 +233,7 @@ public:
         /*event_tracker=*/nullptr);
     Platform::EngineBuilder builder;
     builder.addRuntimeGuard("mobile_restart_dns_cache_on_network_available", true);
-    // Also exercise the IPv6 filter update that runs before restart().
+    // Also exercise the IPv6 filter update that runs when restart() restarts the cache.
     builder.addRuntimeGuard("dns_cache_set_ip_version_to_remove", true);
     auto bootstrap = builder.generateBootstrap();
     if (bootstrap->stats_config().stats_matcher().has_inclusion_list()) {
@@ -660,6 +660,7 @@ class FakeIpv6ProbeOsSysCalls : public Api::OsSysCallsImpl {
 public:
   Api::SysCallIntResult connect(os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) override {
     if (isIpv6ProbeAddr(addr, addrlen)) {
+      probe_count.fetch_add(1);
       if (!has_ipv6.load()) {
         return {-1, ENETUNREACH};
       }
@@ -690,6 +691,7 @@ public:
   }
 
   std::atomic<bool> has_ipv6{true};
+  std::atomic<int> probe_count{0};
 
 private:
   static bool isIpv6ProbeAddr(const sockaddr* addr, socklen_t addrlen) {
@@ -757,7 +759,7 @@ private:
 
 } // namespace
 
-TEST_F(InternalEngineTest, DefaultNetworkAvailableUpdatesIpVersionToRemoveBeforeDnsRestart) {
+TEST_F(InternalEngineTest, DefaultNetworkAvailableFiltersRestartedDnsWithUpdatedIpVersion) {
   EngineTestContext test_context{};
   absl::Notification first_resolve_done;
   absl::Notification second_resolve_done;
@@ -845,6 +847,77 @@ TEST_F(InternalEngineTest, DefaultNetworkAvailableUpdatesIpVersionToRemoveBefore
     EXPECT_THAT(second_resolve_log, testing::HasSubstr("192.0.2.2"));
     EXPECT_THAT(second_resolve_log, testing::Not(testing::HasSubstr("2001:db8::2")));
   }
+
+  engine->terminate();
+  ASSERT_TRUE(
+      test_context.on_exit.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+}
+
+TEST_F(InternalEngineTest, DefaultNetworkAvailableDoesNotProbeIpv6WhenCacheNotStopped) {
+  EngineTestContext test_context{};
+  FakeIpv6ProbeOsSysCalls sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> sys_calls_injector(&sys_calls);
+
+  std::unique_ptr<InternalEngine> engine = std::make_unique<InternalEngine>(
+      createDefaultEngineCallbacks(test_context), /*logger=*/nullptr,
+      /*event_tracker=*/nullptr);
+  Platform::EngineBuilder builder;
+  useMockDnsResolver(builder);
+  builder.addRuntimeGuard("mobile_restart_dns_cache_on_network_available", true);
+  builder.addRuntimeGuard("dns_cache_set_ip_version_to_remove", true);
+  runEngine(engine, builder, LOG_LEVEL);
+  ASSERT_TRUE(test_context.on_engine_running.WaitForNotificationWithTimeout(
+      absl::Seconds(kDefaultTimeoutSec)));
+
+  // Fence startup work on the main dispatcher before capturing the baseline probe count.
+  engine->dumpStats();
+  const int probes_before = sys_calls.probe_count.load();
+
+  engine->onDefaultNetworkAvailable();
+  engine->dumpStats();
+  EXPECT_EQ(sys_calls.probe_count.load(), probes_before);
+
+  engine->terminate();
+  ASSERT_TRUE(
+      test_context.on_exit.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+}
+
+TEST_F(InternalEngineTest, DefaultNetworkAvailableDoesNotProbeIpv6WhenFilterGuardDisabled) {
+  EngineTestContext test_context{};
+  absl::Notification dns_stopped;
+  absl::Notification dns_restarted;
+  FakeIpv6ProbeOsSysCalls sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> sys_calls_injector(&sys_calls);
+
+  auto logger = std::make_unique<EnvoyLogger>();
+  logger->on_log_ = [&](Logger::Levels, const std::string& msg) {
+    if (msg.find("stopping DNS cache") != std::string::npos && !dns_stopped.HasBeenNotified()) {
+      dns_stopped.Notify();
+    } else if (msg.find("restarting DNS cache") != std::string::npos &&
+               !dns_restarted.HasBeenNotified()) {
+      dns_restarted.Notify();
+    }
+  };
+
+  std::unique_ptr<InternalEngine> engine = std::make_unique<InternalEngine>(
+      createDefaultEngineCallbacks(test_context), std::move(logger),
+      /*event_tracker=*/nullptr);
+  Platform::EngineBuilder builder;
+  useMockDnsResolver(builder);
+  builder.addRuntimeGuard("mobile_restart_dns_cache_on_network_available", true);
+  runEngine(engine, builder, LOG_LEVEL);
+  ASSERT_TRUE(test_context.on_engine_running.WaitForNotificationWithTimeout(
+      absl::Seconds(kDefaultTimeoutSec)));
+
+  engine->onDefaultNetworkUnavailable();
+  ASSERT_TRUE(dns_stopped.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+
+  const int probes_before = sys_calls.probe_count.load();
+
+  engine->onDefaultNetworkAvailable();
+  ASSERT_TRUE(dns_restarted.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+  engine->dumpStats();
+  EXPECT_EQ(sys_calls.probe_count.load(), probes_before);
 
   engine->terminate();
   ASSERT_TRUE(

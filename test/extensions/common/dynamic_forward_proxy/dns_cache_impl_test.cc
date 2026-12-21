@@ -390,9 +390,10 @@ TEST_F(DnsCacheImplTest, RestartWithoutStopDoesNothing) {
   resolve_cb(Network::DnsResolver::ResolutionStatus::Completed, "",
              TestUtility::makeDnsResponse({"10.0.0.1"}));
 
+  EXPECT_CALL(*resolver_, resetNetworking()).Times(0);
   EXPECT_CALL(*resolve_timer, enableTimer(_, _)).Times(0);
   EXPECT_CALL(*resolver_, resolve(_, _, _)).Times(0);
-  dns_cache_->restart();
+  EXPECT_FALSE(dns_cache_->restart());
   checkStats(1 /* attempt */, 1 /* success */, 0 /* failure */, 1 /* address changed */,
              1 /* added */, 0 /* removed */, 1 /* num hosts */);
 }
@@ -420,8 +421,9 @@ TEST_F(DnsCacheImplTest, RestartResolvesHostWhoseFirstLookupWasCancelled) {
   EXPECT_CALL(*resolve_timer, disableTimer());
   dns_cache_->stop();
 
+  EXPECT_CALL(*resolver_, resetNetworking());
   EXPECT_CALL(*resolve_timer, enableTimer(std::chrono::milliseconds(0), _));
-  dns_cache_->restart();
+  EXPECT_TRUE(dns_cache_->restart());
 
   EXPECT_CALL(*timeout_timer, enableTimer(std::chrono::milliseconds(5000), nullptr));
   EXPECT_CALL(*resolver_, resolve("foo.com", _, _))
@@ -443,9 +445,10 @@ TEST_F(DnsCacheImplTest, RestartResolvesHostWhoseFirstLookupWasCancelled) {
              TestUtility::makeDnsResponse({"10.0.0.1"}));
 
   // A second restart() without an intervening stop() does nothing.
+  EXPECT_CALL(*resolver_, resetNetworking()).Times(0);
   EXPECT_CALL(*resolve_timer, enableTimer(_, _)).Times(0);
   EXPECT_CALL(*resolver_, resolve(_, _, _)).Times(0);
-  dns_cache_->restart();
+  EXPECT_FALSE(dns_cache_->restart());
   checkStats(2 /* attempt */, 1 /* success */, 0 /* failure */, 1 /* address changed */,
              1 /* added */, 0 /* removed */, 1 /* num hosts */);
 }
@@ -478,8 +481,9 @@ TEST_F(DnsCacheImplTest, RestartRetriesFailedHost) {
   EXPECT_CALL(*resolve_timer, disableTimer());
   dns_cache_->stop();
 
+  EXPECT_CALL(*resolver_, resetNetworking());
   EXPECT_CALL(*resolve_timer, enableTimer(std::chrono::milliseconds(0), _));
-  dns_cache_->restart();
+  EXPECT_TRUE(dns_cache_->restart());
   checkStats(1 /* attempt */, 0 /* success */, 1 /* failure */, 0 /* address changed */,
              1 /* added */, 0 /* removed */, 1 /* num hosts */);
 }
@@ -520,9 +524,10 @@ TEST_F(DnsCacheImplTest, RestartRearmsUnexpiredHostWithRemainingTtl) {
   EXPECT_CALL(*resolve_timer, disableTimer());
   dns_cache_->stop();
 
+  EXPECT_CALL(*resolver_, resetNetworking());
   EXPECT_CALL(*resolve_timer, enableTimer(dns_ttl_ - std::chrono::milliseconds(2000), _));
   EXPECT_CALL(*resolver_, resolve(_, _, _)).Times(0);
-  dns_cache_->restart();
+  EXPECT_TRUE(dns_cache_->restart());
   checkStats(1 /* attempt */, 1 /* success */, 0 /* failure */, 1 /* address changed */,
              1 /* added */, 0 /* removed */, 1 /* num hosts */);
 }
@@ -566,9 +571,10 @@ TEST_F(DnsCacheImplTest, ForceRefreshAfterStopMakesRestartNoOp) {
   EXPECT_CALL(*resolve_timer, enableTimer(std::chrono::milliseconds(0), _));
   dns_cache_->forceRefreshHosts();
 
+  EXPECT_CALL(*resolver_, resetNetworking()).Times(0);
   EXPECT_CALL(*resolve_timer, enableTimer(_, _)).Times(0);
   EXPECT_CALL(*resolver_, resolve(_, _, _)).Times(0);
-  dns_cache_->restart();
+  EXPECT_FALSE(dns_cache_->restart());
   checkStats(1 /* attempt */, 1 /* success */, 0 /* failure */, 1 /* address changed */,
              1 /* added */, 0 /* removed */, 1 /* num hosts */);
 }
@@ -612,9 +618,10 @@ TEST_F(DnsCacheImplTest, RestartAfterInterruptedForceRefreshResolvesImmediately)
   EXPECT_CALL(*resolve_timer, disableTimer());
   dns_cache_->stop();
 
+  EXPECT_CALL(*resolver_, resetNetworking());
   EXPECT_CALL(*resolve_timer, enableTimer(std::chrono::milliseconds(0), _));
   EXPECT_CALL(*resolver_, resolve(_, _, _)).Times(0);
-  dns_cache_->restart();
+  EXPECT_TRUE(dns_cache_->restart());
   checkStats(1 /* attempt */, 1 /* success */, 0 /* failure */, 1 /* address changed */,
              1 /* added */, 0 /* removed */, 1 /* num hosts */);
 }
@@ -636,8 +643,9 @@ TEST_F(DnsCacheImplTest, RestartSkipsHostWithLookupInFlight) {
   auto result = dns_cache_->loadDnsCacheEntry("foo.com", 80, false, callbacks);
   EXPECT_EQ(DnsCache::LoadDnsCacheEntryStatus::Loading, result.status_);
 
+  EXPECT_CALL(*resolver_, resetNetworking());
   EXPECT_CALL(*resolve_timer, enableTimer(_, _)).Times(0);
-  dns_cache_->restart();
+  EXPECT_TRUE(dns_cache_->restart());
 
   EXPECT_CALL(resolver_->active_query_,
               cancel(Network::ActiveDnsQuery::CancelReason::QueryAbandoned));
@@ -674,9 +682,10 @@ TEST_F(DnsCacheImplTest, RestartSkipsFailedHostWhenRefreshOnFailureDisabled) {
   EXPECT_CALL(*resolve_timer, disableTimer());
   dns_cache_->stop();
 
+  EXPECT_CALL(*resolver_, resetNetworking());
   EXPECT_CALL(*resolve_timer, enableTimer(_, _)).Times(0);
   EXPECT_CALL(*resolver_, resolve(_, _, _)).Times(0);
-  dns_cache_->restart();
+  EXPECT_TRUE(dns_cache_->restart());
   checkStats(1 /* attempt */, 0 /* success */, 1 /* failure */, 0 /* address changed */,
              1 /* added */, 0 /* removed */, 1 /* num hosts */);
 }
@@ -717,8 +726,9 @@ TEST_F(DnsCacheImplTest, RestartResolvesExpiredHostImmediately) {
   EXPECT_CALL(*resolve_timer, disableTimer());
   dns_cache_->stop();
 
+  EXPECT_CALL(*resolver_, resetNetworking());
   EXPECT_CALL(*resolve_timer, enableTimer(std::chrono::milliseconds(0), _));
-  dns_cache_->restart();
+  EXPECT_TRUE(dns_cache_->restart());
   checkStats(1 /* attempt */, 1 /* success */, 0 /* failure */, 1 /* address changed */,
              1 /* added */, 0 /* removed */, 1 /* num hosts */);
 }
