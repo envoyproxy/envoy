@@ -35,6 +35,7 @@
 #include "source/extensions/common/wasm/wasm.h"
 #include "source/extensions/filters/common/expr/context.h"
 
+#include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/node_hash_map.h"
@@ -915,21 +916,30 @@ std::optional<bool> Context::sampledForAsyncCall() const {
 
 namespace {
 
-// Headers used by the supported tracers to propagate the trace context.
-const std::vector<Http::LowerCaseString>& traceContextHeaders() {
-  static const std::vector<Http::LowerCaseString>* const headers = [] {
-    auto* result = new std::vector<Http::LowerCaseString>();
-    for (const char* name :
-         {"traceparent", "tracestate", "b3", "x-b3-traceid", "x-b3-spanid", "x-b3-parentspanid",
-          "x-b3-sampled", "x-b3-flags", "x-cloud-trace-context", "x-datadog-trace-id",
-          "x-datadog-parent-id", "x-datadog-sampling-priority", "x-datadog-origin",
-          "x-datadog-tags", "uber-trace-id", "x-ot-span-context", "grpc-trace-bin", "sw8",
-          "x-amzn-trace-id"}) {
-      result->emplace_back(name);
+// Headers used by the supported tracers to propagate the trace context, grouped by propagation
+// format. A tracer may inject only some of the headers of a format (e.g. ``x-b3-*`` but not
+// ``b3``), while extractors may prefer the others, so the headers of a format are handled as a set.
+using TraceContextHeaderGroup = std::vector<Http::LowerCaseString>;
+const std::vector<TraceContextHeaderGroup>& traceContextHeaderGroups() {
+  static const std::vector<TraceContextHeaderGroup>* const groups = [] {
+    auto* result = new std::vector<TraceContextHeaderGroup>();
+    for (const std::vector<const char*>& names : std::vector<std::vector<const char*>>{
+             {"traceparent", "tracestate"},
+             {"b3", "x-b3-traceid", "x-b3-spanid", "x-b3-parentspanid", "x-b3-sampled",
+              "x-b3-flags"},
+             {"x-cloud-trace-context"},
+             {"x-datadog-trace-id", "x-datadog-parent-id", "x-datadog-sampling-priority",
+              "x-datadog-origin", "x-datadog-tags"},
+             {"uber-trace-id"},
+             {"x-ot-span-context"},
+             {"grpc-trace-bin"},
+             {"sw8"},
+             {"x-amzn-trace-id"}}) {
+      result->emplace_back(names.begin(), names.end());
     }
     return result;
   }();
-  return *headers;
+  return *groups;
 }
 
 } // namespace
@@ -1114,9 +1124,14 @@ void Context::onGrpcCreateInitialMetadata(uint32_t /* token */,
       // The gRPC client has already injected the trace context of the call span. Drop the trace
       // context headers supplied by the plugin, so that forwarding e.g. ``traceparent`` does not
       // result in duplicated propagation headers.
-      for (const auto& key : traceContextHeaders()) {
-        if (!initial_metadata.get(key).empty()) {
-          grpc_initial_metadata_->remove(key);
+      for (const auto& group : traceContextHeaderGroups()) {
+        const bool injected = absl::c_any_of(group, [&](const Http::LowerCaseString& key) {
+          return !initial_metadata.get(key).empty();
+        });
+        if (injected) {
+          for (const auto& key : group) {
+            grpc_initial_metadata_->remove(key);
+          }
         }
       }
     }

@@ -66,5 +66,12 @@ Any other initial metadata supplied by the plugin is preserved.
 The span can be disabled with
 :ref:`emit_client_span <envoy_v3_api_field_extensions.wasm.v3.PluginConfig.emit_client_span>`, in which case
 the span is not exported but the trace context is still propagated.
+
+.. note::
+
+  The span is suppressed by marking it as not sampled. With tracers that store the sampling decision for the
+  whole trace rather than per span, such as the Datadog tracer, this also changes the sampling decision of the
+  rest of the trace. Do not disable the span with such tracers if the request trace must still be exported.
+
 Tracing of these calls can be reverted altogether with the runtime flag
 ``envoy.reloadable_features.wasm_emit_client_span``.

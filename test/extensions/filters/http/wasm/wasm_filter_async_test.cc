@@ -12,12 +12,14 @@ INSTANTIATE_TEST_SUITE_P(RuntimesAndLanguages, WasmHttpFilterTest,
 namespace {
 
 // Simulates the gRPC client creating the initial metadata of a call or stream: it injects the trace
-// context before the plugin metadata is merged, and checks the result of the merge.
+// context before the plugin metadata is merged, and checks the result of the merge. The plugin
+// supplies ``traceparent``, while only ``tracestate`` is injected, to check that the trace context
+// headers of a propagation format are removed as a set and not only the ones with the same name.
 template <class Callbacks>
 void createInitialMetadata(Callbacks& callbacks, Http::RequestHeaderMap& headers,
                            const std::string& id, bool traced) {
   headers.addCopy(Http::LowerCaseString{"source"}, "injected");
-  headers.addCopy(Http::LowerCaseString{"traceparent"}, "injected");
+  headers.addCopy(Http::LowerCaseString{"tracestate"}, "injected");
   callbacks.onCreateInitialMetadata(headers);
   // Metadata of the plugin that is not related to tracing is always kept.
   const auto source = headers.get(Http::LowerCaseString{"source"});
@@ -27,12 +29,10 @@ void createInitialMetadata(Callbacks& callbacks, Http::RequestHeaderMap& headers
   const auto traceparent = headers.get(Http::LowerCaseString{"traceparent"});
   if (traced) {
     // The trace context injected by Envoy takes precedence over the one supplied by the plugin.
-    ASSERT_EQ(traceparent.size(), 1);
-    EXPECT_EQ(traceparent[0]->value().getStringView(), "injected");
+    EXPECT_TRUE(traceparent.empty());
   } else {
-    ASSERT_EQ(traceparent.size(), 2);
-    EXPECT_EQ(traceparent[0]->value().getStringView(), "injected");
-    EXPECT_EQ(traceparent[1]->value().getStringView(), "plugin");
+    ASSERT_EQ(traceparent.size(), 1);
+    EXPECT_EQ(traceparent[0]->value().getStringView(), "plugin");
   }
 }
 
