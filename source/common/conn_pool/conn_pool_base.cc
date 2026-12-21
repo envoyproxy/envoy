@@ -126,7 +126,7 @@ bool ConnPoolImplBase::maybeDropPendingStream() {
 
 void ConnPoolImplBase::dropPendingStream(PendingStreamPtr pending_stream) {
   ENVOY_LOG(debug, "dropping pending stream due to CoDel overload");
-  host_->cluster().trafficStats()->upstream_rq_pending_dropped_codel_.inc();
+  host_->cluster().trafficStats()->upstream_rq_pending_dropped_.inc();
   onPoolFailure(nullptr, "pending request dropped by CoDel",
                 ConnectionPool::PoolFailureReason::Overflow, pending_stream->context());
 }
@@ -523,8 +523,10 @@ void ConnPoolImplBase::scheduleOnUpstreamReady() {
 }
 
 void ConnPoolImplBase::onUpstreamReady() {
+  bool dropped_pending_stream = false;
   while (hasPendingStreams() && !ready_clients_.empty()) {
     if (maybeDropPendingStream()) {
+      dropped_pending_stream = true;
       continue;
     }
 
@@ -545,6 +547,11 @@ void ConnPoolImplBase::onUpstreamReady() {
   }
   if (hasPendingStreams()) {
     tryCreateNewConnections();
+  } else if (dropped_pending_stream) {
+    // A queue policy (e.g. CoDel) may have shed every remaining pending stream without attaching
+    // any of them to a client. Unlike attaching or cancelling a stream, that path previously never
+    // re-checked idle state, which could leak idle clients on a draining pool indefinitely.
+    checkForIdleAndCloseIdleConnsIfDraining();
   }
 }
 
@@ -931,6 +938,7 @@ void ConnPoolImplBase::incrConnectingAndConnectedStreamCapacity(uint32_t delta,
 
 void ConnPoolImplBase::onUpstreamReadyForEarlyData(ActiveClient& client) {
   ASSERT(!client.hasHandshakeCompleted() && client.readyForStream());
+  bool dropped_pending_stream = false;
   while (hasPendingStreams() && client.readyForStream() && client.currentUnusedCapacity() > 0) {
     // Find the next eligible stream without mutating the queue during traversal. Repeating this
     // scan can be O(n^2) with mixed eligibility, but the expected queue size should be small. If
@@ -950,6 +958,7 @@ void ConnPoolImplBase::onUpstreamReadyForEarlyData(ActiveClient& client) {
     // Only check for drops when a request can use the available capacity. A drop callback may
     // cancel the selected stream, so restart selection after shedding.
     if (maybeDropPendingStream()) {
+      dropped_pending_stream = true;
       continue;
     }
 
@@ -965,6 +974,11 @@ void ConnPoolImplBase::onUpstreamReadyForEarlyData(ActiveClient& client) {
       removePendingStream(*stream);
       updateQueueOverloadedGauge();
     }
+  }
+  if (dropped_pending_stream && !hasPendingStreams()) {
+    // See the comment in onUpstreamReady() for why this check is necessary when a queue policy
+    // drops every remaining pending stream without attaching any of them to a client.
+    checkForIdleAndCloseIdleConnsIfDraining();
   }
 }
 

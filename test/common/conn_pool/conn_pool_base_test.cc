@@ -367,7 +367,7 @@ TEST_F(ConnPoolImplCodelDropTest, DropsPendingStreamAndUpdatesCounts) {
 
   EXPECT_EQ(state_.pending_streams_, 0);
   EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_active_.value(), 0);
-  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_codel_.value(), 1);
+  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_.value(), 1);
   pool_.drainConnectionsImpl(ConnectionPool::DrainBehavior::DrainAndDelete);
 }
 
@@ -387,7 +387,7 @@ TEST_F(ConnPoolImplCodelDropTest, DropsEarlyDataPendingStreamAndUpdatesCounts) {
 
   EXPECT_EQ(state_.pending_streams_, 0);
   EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_active_.value(), 0);
-  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_codel_.value(), 1);
+  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_.value(), 1);
   pool_.drainConnectionsImpl(ConnectionPool::DrainBehavior::DrainAndDelete);
 }
 
@@ -404,7 +404,7 @@ TEST_F(ConnPoolImplCodelDropTest, DoesNotDropWithoutAnEarlyDataEligibleStream) {
 
   EXPECT_EQ(state_.pending_streams_, 1);
   EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_active_.value(), 1);
-  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_codel_.value(), 0);
+  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_.value(), 0);
   if (state_.pending_streams_ > 0) {
     pending->cancel(ConnectionPool::CancelPolicy::Default);
   }
@@ -440,11 +440,41 @@ TEST_F(ConnPoolImplCodelDropTest, RechecksDropsAfterEachEarlyDataDispatch) {
   EXPECT_EQ(state_.pending_streams_, 0);
   EXPECT_EQ(state_.active_streams_, 2);
   EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_active_.value(), 0);
-  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_codel_.value(), 1);
+  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_.value(), 1);
   while (client_->active_streams_ > 0) {
     --client_->active_streams_;
     pool_.onStreamClosed(*client_, false);
   }
+  pool_.drainConnectionsImpl(ConnectionPool::DrainBehavior::DrainAndDelete);
+}
+
+TEST_F(ConnPoolImplCodelDropTest, NotifiesIdleWhenCodelDropsLastPendingStreamOnDrainingPool) {
+  ASSERT_NE(factory_.queue_, nullptr);
+  factory_.queue_->drop_on_dequeue_ = true;
+  EXPECT_CALL(pool_, instantiateActiveClient);
+  EXPECT_NE(pool_.newStreamImpl(context_, /*can_send_early_data=*/false), nullptr);
+  ASSERT_NE(client_, nullptr);
+
+  // Start draining for deletion while the stream is still pending.
+  // closeIdleConnectionsForDrainingPool() intentionally leaves the connecting client open so it can
+  // still serve the pending stream.
+  pool_.drainConnectionsImpl(ConnectionPool::DrainBehavior::DrainAndDelete);
+
+  testing::MockFunction<void()> idle_pool_callback;
+  EXPECT_CALL(idle_pool_callback, Call());
+  pool_.addIdleCallbackImpl(idle_pool_callback.AsStdFunction());
+
+  // CoDel drops the only pending stream once the client becomes ready, without attaching it to
+  // anything. Before the fix, onUpstreamReady() never re-checked idle state in this case, so the
+  // now-idle client (and the draining pool/host) would leak until the connection idle timeout.
+  EXPECT_CALL(pool_, onPoolReady).Times(0);
+  EXPECT_CALL(pool_,
+              onPoolFailure(_, HasSubstr("dropped by CoDel"),
+                            ConnectionPool::PoolFailureReason::Overflow, testing::Ref(context_)));
+  client_->onEvent(Network::ConnectionEvent::Connected);
+
+  EXPECT_EQ(state_.pending_streams_, 0);
+  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_.value(), 1);
   pool_.drainConnectionsImpl(ConnectionPool::DrainBehavior::DrainAndDelete);
 }
 
@@ -479,7 +509,7 @@ TEST_P(ConnPoolImplCodelOldestDropTest, DropsOldestBeforeDispatchingNewest) {
   EXPECT_EQ(state_.pending_streams_, 0);
   EXPECT_EQ(state_.active_streams_, 1);
   EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_active_.value(), 0);
-  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_codel_.value(), 1);
+  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_.value(), 1);
   EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_overflow_.value(), 0);
   --client_->active_streams_;
   pool_.onStreamClosed(*client_, false);
@@ -518,7 +548,7 @@ TEST_P(ConnPoolImplCodelOldestDropTest, DropCallbackMayCancelAnotherPendingStrea
 
   EXPECT_EQ(state_.pending_streams_, 0);
   EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_active_.value(), 0);
-  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_codel_.value(), 1);
+  EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_dropped_.value(), 1);
   EXPECT_EQ(cluster_->trafficStats()->upstream_rq_pending_overflow_.value(), 0);
   --client_->active_streams_;
   pool_.onStreamClosed(*client_, false);

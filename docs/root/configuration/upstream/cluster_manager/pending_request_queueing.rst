@@ -86,6 +86,6 @@ Observability
 The ``upstream_rq_pending_active`` gauge reports the number of requests currently waiting for a
 connection pool connection. For queue policies that report an overloaded state, such as adaptive
 LIFO, ``upstream_queue_overloaded`` reports the number of connection pool pending request queues
-currently overloaded. ``upstream_rq_pending_dropped_codel`` counts requests dropped by CoDel.
+currently overloaded. ``upstream_rq_pending_dropped`` counts pending requests dropped by a queue policy, such as CoDel.
 These statistics are documented in the :ref:`cluster statistics
 <config_cluster_manager_cluster_stats>`.

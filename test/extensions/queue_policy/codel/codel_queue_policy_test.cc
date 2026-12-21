@@ -62,7 +62,9 @@ TEST_F(CodelQueueTest, DropsOnlyAfterSustainedDelayAndResetsWhenDrained) {
   EXPECT_FALSE(queue.isOverloaded());
 
   advance(100ms);
-  EXPECT_EQ(queue.peekToDrop(now()), nullptr);
+  // The accumulated above-target duration reaches `interval` on this call, so the drop is now
+  // signalled immediately rather than one call later (see DelayBoundaryAndRecovery).
+  EXPECT_EQ(queue.peekToDrop(now()), &queue.peek());
   EXPECT_TRUE(queue.isOverloaded());
   EXPECT_EQ(queue.pop().value(), 2);
 
@@ -114,7 +116,9 @@ TEST_F(CodelQueueTest, DelayBoundaryAndRecovery) {
   advance(11ms);
   EXPECT_FALSE(controller.shouldDrop(delayed, now()));
   advance(100ms);
-  EXPECT_FALSE(controller.shouldDrop(delayed, now()));
+  // The queue has now been above target_delay continuously for >= interval, so the controller
+  // both flips overloaded and signals the drop on the same call.
+  EXPECT_TRUE(controller.shouldDrop(delayed, now()));
   EXPECT_TRUE(controller.isOverloaded());
 
   const MonotonicTime exactly_twice_target = now() - 10ms;
@@ -127,6 +131,27 @@ TEST_F(CodelQueueTest, DelayBoundaryAndRecovery) {
   advance(100ms);
   EXPECT_FALSE(controller.shouldDrop(now(), now()));
   EXPECT_FALSE(controller.isOverloaded());
+}
+
+TEST_F(CodelQueueTest, DropsEventuallyWithSparseDequeuesAboveIntervalApart) {
+  // Regression test: before the fix, a sampling cadence of interval or slower meant every call
+  // landed on (or past) the window boundary, which unconditionally reset the window and returned
+  // false, so CoDel never dropped no matter how overloaded the queue was (e.g. one connection with
+  // 120ms upstream latency against a 100ms interval).
+  CodelQueue<TestItem> queue(std::make_unique<AdaptiveLifoQueue<TestItem>>(2, 0), 5ms, 100ms);
+  TestItem first(1);
+  TestItem second(2);
+  queue.add(first, {now()});
+  queue.add(second, {now()});
+
+  for (int i = 0; i < 5; ++i) {
+    advance(120ms);
+    if (queue.peekToDrop(now()) != nullptr) {
+      SUCCEED();
+      return;
+    }
+  }
+  FAIL() << "CoDel never dropped despite sustained overload with sparse dequeues";
 }
 
 TEST_F(CodelQueueTest, WrappedAdaptiveLifoSelectsNewestItemAndSupportsRemoval) {
@@ -160,7 +185,9 @@ TEST_F(CodelQueueTest, DropsOldestWhileAdaptiveLifoDispatchesFreshRequests) {
 
   advance(100ms);
   queue.add(fourth, {now()});
-  EXPECT_EQ(queue.peekToDrop(now()), nullptr);
+  // `first` has now been above target_delay continuously for >= interval, so it is signalled for
+  // drop immediately (see DelayBoundaryAndRecovery for the single-sample equivalent).
+  EXPECT_EQ(queue.peekToDrop(now()), &first);
   EXPECT_EQ(queue.pop().value(), 4);
 
   advance(1ms);
@@ -205,7 +232,7 @@ TEST_F(CodelQueueTest, SubMillisecondDelayBoundaries) {
   advance(2ns);
   EXPECT_FALSE(controller.shouldDrop(start, now()));
   advance(10ns);
-  EXPECT_FALSE(controller.shouldDrop(start, now()));
+  EXPECT_TRUE(controller.shouldDrop(start, now()));
   EXPECT_TRUE(controller.isOverloaded());
   EXPECT_FALSE(controller.shouldDrop(now() - 2ns, now()));
   EXPECT_TRUE(controller.shouldDrop(now() - 3ns, now()));
@@ -224,7 +251,7 @@ TEST(CodelQueueFactoryTest, PreservesSubMillisecondDurations) {
   const MonotonicTime start{};
   queue.add(item, {start});
   EXPECT_EQ(queue.peekToDrop(start + 2ns), nullptr);
-  EXPECT_EQ(queue.peekToDrop(start + 12ns), nullptr);
+  EXPECT_EQ(queue.peekToDrop(start + 12ns), &item);
   EXPECT_EQ(queue.peekToDrop(start + 13ns), &item);
   queue.remove(item);
 }

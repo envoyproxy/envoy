@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <chrono>
 #include <list>
 #include <memory>
@@ -30,38 +29,36 @@ public:
     ASSERT(now >= enqueue_time);
     const MonotonicTime::duration queue_delay = now - enqueue_time;
 
-    if (!interval_start_.has_value()) {
-      interval_start_ = now;
-      min_delay_ = queue_delay;
+    if (queue_delay <= target_delay_) {
+      above_target_since_.reset();
+      overloaded_ = false;
       return false;
     }
 
-    if (now - interval_start_.value() >= interval_) {
-      overloaded_ = min_delay_ > target_delay_;
-      interval_start_ = now;
-      min_delay_ = queue_delay;
+    if (!above_target_since_.has_value()) {
+      above_target_since_ = now;
       return false;
     }
 
-    min_delay_ = std::min(min_delay_, queue_delay);
+    if (now - above_target_since_.value() >= interval_) {
+      overloaded_ = true;
+    }
+
     // Subtract to avoid overflow when comparing against twice the target.
-    return overloaded_ && queue_delay > target_delay_ &&
-           queue_delay - target_delay_ > target_delay_;
+    return overloaded_ && queue_delay - target_delay_ > target_delay_;
   }
 
   bool isOverloaded() const { return overloaded_; }
 
   void reset() {
-    interval_start_.reset();
-    min_delay_ = MonotonicTime::duration::zero();
+    above_target_since_.reset();
     overloaded_ = false;
   }
 
 private:
   const std::chrono::nanoseconds target_delay_;
   const std::chrono::nanoseconds interval_;
-  std::optional<MonotonicTime> interval_start_;
-  MonotonicTime::duration min_delay_{};
+  std::optional<MonotonicTime> above_target_since_;
   bool overloaded_{false};
 };
 

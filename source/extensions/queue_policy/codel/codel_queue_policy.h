@@ -13,6 +13,7 @@
 #include "source/common/queue_policy/queue_policy_base.h"
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "fmt/format.h"
 
 namespace Envoy {
@@ -38,19 +39,33 @@ public:
   std::string name() const override { return "envoy.queue_policy.codel"; }
 
 private:
+  static absl::StatusOr<std::chrono::nanoseconds>
+  toNanoseconds(const Protobuf::Duration& duration) {
+    // Avoid throwing from what is otherwise a status-returning factory path; retain the
+    // sub-millisecond remainder.
+    const absl::StatusOr<uint64_t> millis = DurationUtil::durationToMillisecondsNoThrow(duration);
+    RETURN_IF_NOT_OK(millis.status());
+    return std::chrono::milliseconds(*millis) +
+           std::chrono::nanoseconds(duration.nanos() % 1000000);
+  }
+
   absl::StatusOr<QueuePolicyUniquePtr<ItemType>> createQueuePolicyTyped(
       const envoy::extensions::queue_policy::codel::v3::CodelQueuePolicyConfig& config,
       const std::string& stat_prefix, ProtobufMessage::ValidationVisitor& validation_visitor) {
-    const auto to_nanoseconds = [](const Protobuf::Duration& duration) {
-      // DurationUtil validates the range before conversion; retain the sub-millisecond remainder.
-      return std::chrono::milliseconds(DurationUtil::durationToMilliseconds(duration)) +
-             std::chrono::nanoseconds(duration.nanos() % 1000000);
-    };
-    const std::chrono::nanoseconds target_delay = config.has_target_delay()
-                                                      ? to_nanoseconds(config.target_delay())
-                                                      : std::chrono::milliseconds(5);
-    const std::chrono::nanoseconds interval =
-        config.has_interval() ? to_nanoseconds(config.interval()) : std::chrono::milliseconds(100);
+    const absl::StatusOr<std::chrono::nanoseconds> target_delay_or_error =
+        config.has_target_delay()
+            ? toNanoseconds(config.target_delay())
+            : absl::StatusOr<std::chrono::nanoseconds>(std::chrono::milliseconds(5));
+    RETURN_IF_NOT_OK(target_delay_or_error.status());
+    const std::chrono::nanoseconds target_delay = *target_delay_or_error;
+
+    const absl::StatusOr<std::chrono::nanoseconds> interval_or_error =
+        config.has_interval()
+            ? toNanoseconds(config.interval())
+            : absl::StatusOr<std::chrono::nanoseconds>(std::chrono::milliseconds(100));
+    RETURN_IF_NOT_OK(interval_or_error.status());
+    const std::chrono::nanoseconds interval = *interval_or_error;
+
     if (interval <= target_delay) {
       return absl::InvalidArgumentError("CoDel interval must be greater than target_delay");
     }
