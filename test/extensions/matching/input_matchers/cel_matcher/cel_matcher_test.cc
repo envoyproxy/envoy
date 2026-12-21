@@ -641,10 +641,10 @@ TEST_F(CelConfigMatcherTest, FactoryAcceptsBothConfigTypes) {
   auto* factory = Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>::getFactory(
       "envoy.matching.matchers.cel_matcher");
   ASSERT_NE(factory, nullptr);
-  EXPECT_THAT(factory->configTypes(),
-              testing::UnorderedElementsAre(
-                  "envoy.extensions.matching.input_matchers.cel.v3.CelMatcher",
-                  "xds.type.matcher.v3.CelMatcher"));
+  EXPECT_THAT(
+      factory->configTypes(),
+      testing::UnorderedElementsAre("envoy.extensions.matching.input_matchers.cel.v3.CelMatcher",
+                                    "xds.type.matcher.v3.CelMatcher"));
   EXPECT_EQ(Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>::getFactoryByType(
                 "envoy.extensions.matching.input_matchers.cel.v3.CelMatcher"),
             factory);
