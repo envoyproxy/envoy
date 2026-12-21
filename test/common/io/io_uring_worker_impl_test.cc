@@ -1727,6 +1727,20 @@ TEST(IoUringWorkerImplTest, ServerSocketMultishotCloseKeepFdOpenCopiesData) {
   delete cancel_req;
 }
 
+// A watch file event that records its destruction, so tests can check when a socket tears it down.
+class TrackedFileEvent : public Event::MockFileEvent {
+public:
+  explicit TrackedFileEvent(std::vector<bool>& destroyed)
+      : destroyed_(destroyed), index_(destroyed.size()) {
+    destroyed_.push_back(false);
+  }
+  ~TrackedFileEvent() override { destroyed_[index_] = true; }
+
+private:
+  std::vector<bool>& destroyed_;
+  const size_t index_;
+};
+
 class IoUringReceiveBackpressureTest : public testing::Test {
 public:
   void SetUp() override {
@@ -1746,7 +1760,7 @@ public:
         .Times(testing::AnyNumber())
         .WillRepeatedly(
             Invoke([this](os_fd_t, Event::FileReadyCb cb, Event::FileTriggerType, uint32_t) {
-              auto* event = new NiceMock<Event::MockFileEvent>;
+              auto* event = new NiceMock<TrackedFileEvent>(watch_destroyed_);
               watch_callbacks_.push_back(std::move(cb));
               watch_events_.push_back(event);
               return event;
@@ -1801,7 +1815,9 @@ public:
         const uint64_t consumed = std::min(param.buf_.length(), max_read_bytes_);
         received_.append(param.buf_.toString(), 0, consumed);
         param.buf_.drain(consumed);
-        if (param.result_ < 0 || pause_in_read_callback_) {
+        if (resume_in_terminal_callback_ && param.result_ <= 0) {
+          socket_->enableRead();
+        } else if (param.result_ < 0 || pause_in_read_callback_) {
           socket_->disableRead();
         }
       }
@@ -1884,6 +1900,8 @@ public:
   std::vector<Event::FileReadyCb> watch_callbacks_;
   std::vector<Event::MockFileEvent*> watch_events_;
   bool pause_in_read_callback_{false};
+  bool resume_in_terminal_callback_{false};
+  std::vector<bool> watch_destroyed_;
   uint64_t max_read_bytes_{std::numeric_limits<uint64_t>::max()};
   unsigned cleanups_{0};
 };
@@ -2056,6 +2074,43 @@ TEST_F(IoUringReceiveBackpressureTest, EnablingCloseEventReportsRetainedEofWhile
   EXPECT_EQ(1, reads_.size());
 }
 
+TEST_F(IoUringReceiveBackpressureTest, RetryableKernelResultsRearmWhileEnabledAndPaused) {
+  // Neither result is an error. Retaining one would end receive and leave the socket silent.
+  for (int32_t result : {-EAGAIN, -EINTR}) {
+    SCOPED_TRACE(result);
+    const size_t armed = reads_.size();
+    terminal(reads_.back(), result);
+    EXPECT_EQ(armed + 1, reads_.size());
+
+    socket_->disableRead();
+    terminal(reads_.back(), result);
+    EXPECT_EQ(armed + 1, reads_.size());
+    socket_->enableRead();
+    EXPECT_TRUE(injected_.empty());
+    EXPECT_EQ(armed + 2, reads_.size());
+  }
+  EXPECT_TRUE(results_.empty());
+  EXPECT_EQ(ReadEnabled, socket_->getStatus());
+}
+
+TEST_F(IoUringReceiveBackpressureTest, EofSetsTerminalStateBeforeCallback) {
+  resume_in_terminal_callback_ = true;
+  terminal(reads_.back(), 0);
+  EXPECT_EQ(std::vector<int32_t>{0}, results_);
+  EXPECT_EQ(RemoteClosed, socket_->getStatus());
+  // A resume from the callback must not start a new receive after EOF.
+  EXPECT_EQ(1, reads_.size());
+}
+
+TEST_F(IoUringReceiveBackpressureTest, ErrorSetsTerminalStateBeforeCallback) {
+  resume_in_terminal_callback_ = true;
+  terminal(reads_.back(), -ECONNRESET);
+  EXPECT_EQ(std::vector<int32_t>{-ECONNRESET}, results_);
+  EXPECT_EQ(RemoteClosed, socket_->getStatus());
+  // A resume from the callback must not start a new receive after an error.
+  EXPECT_EQ(1, reads_.size());
+}
+
 TEST_F(IoUringReceiveBackpressureTest, HalfCloseRetainsEofUntilPayloadDrains) {
   Request* read = reads_.back();
   socket_->disableRead();
@@ -2124,6 +2179,48 @@ TEST_F(IoUringReceiveBackpressureTest, CloseWaitsForCancelAfterTerminalReceive) 
   acknowledge(cancellations_.back().second, -EALREADY);
   EXPECT_EQ(1, cancellations_.size());
   EXPECT_EQ(1, closes_.size());
+}
+
+TEST_F(IoUringReceiveBackpressureTest, CloseWaitsForPauseCancelAfterReceiveEnds) {
+  Request* read = reads_.back();
+  socket_->disableRead();
+  positive(read, 0, "data");
+  ASSERT_EQ(1, cancellations_.size());
+  terminal(read);
+  // The receive has ended, but its cancellation is still in flight and refers to this socket.
+  socket_->close(false);
+  EXPECT_TRUE(closes_.empty());
+  acknowledge(cancellations_.back().second);
+  EXPECT_EQ(1, closes_.size());
+}
+
+TEST_F(IoUringReceiveBackpressureTest, CloseTearsDownPausedCloseWatch) {
+  socket_->enableCloseEvent(true);
+  socket_->disableRead();
+  positive(reads_.back(), 0, "data");
+  terminal(reads_.back());
+  acknowledge(cancellations_.back().second);
+  ASSERT_EQ(1, watch_destroyed_.size());
+  EXPECT_FALSE(watch_destroyed_[0]);
+  socket_->close(false);
+  EXPECT_TRUE(watch_destroyed_[0]);
+  EXPECT_EQ(1, closes_.size());
+}
+
+TEST_F(IoUringReceiveBackpressureTest, HandoffTearsDownPausedCloseWatchFirst) {
+  socket_->enableCloseEvent(true);
+  socket_->disableRead();
+  positive(reads_.back(), 0, "data");
+  terminal(reads_.back());
+  acknowledge(cancellations_.back().second);
+  ASSERT_EQ(1, watch_destroyed_.size());
+  bool destroyed_at_handoff = false;
+  socket_->close(true, [&](Buffer::Instance& buffer) {
+    destroyed_at_handoff = watch_destroyed_[0];
+    buffer.drain(buffer.length());
+  });
+  EXPECT_TRUE(destroyed_at_handoff);
+  EXPECT_EQ(0, worker_->getNumOfSockets());
 }
 
 TEST_F(IoUringReceiveBackpressureTest, KeepFdOpenHandoffWaitsForBothAndCopiesLateBuffers) {

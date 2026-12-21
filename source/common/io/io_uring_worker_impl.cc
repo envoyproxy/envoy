@@ -822,7 +822,9 @@ void IoUringServerSocket::onRead(Request* req, int32_t result, bool injected) {
     }
   } else if (status_ == ReadDisabled) {
     // TODO(nezdolik): Deliver an explicit read while reads are disabled, as epoll does. Until then,
-    // bytes buffered above the socket wait for the next resume.
+    // bytes buffered above the socket wait for the next resume. If the read buffer's high watermark
+    // is the last reason reads are disabled, only draining that buffer resumes reads, so these
+    // bytes can wait for a configured high watermark timeout, or indefinitely.
     armPausedCloseWatch();
   }
 }
