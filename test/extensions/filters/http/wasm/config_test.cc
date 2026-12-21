@@ -16,7 +16,6 @@
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/mocks.h"
 #include "test/test_common/environment.h"
-#include "test/test_common/test_runtime.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -297,14 +296,11 @@ TEST_P(WasmFilterConfigTest, YamlLoadFromFileWasm) {
   EXPECT_TRUE(api_->customStatNamespaces().registered("wasmcustom"));
 }
 
-TEST_P(WasmFilterConfigTest, UpstreamWasmUsesServerScopeWhenRuntimeGuardEnabled) {
+TEST_P(WasmFilterConfigTest, UpstreamWasmUsesServerScope) {
   if (std::get<2>(GetParam())) {
     GTEST_SKIP() << "Only applies to upstream Wasm filters.";
   }
 
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.upstream_wasm_filter_uses_root_scope", "true"}});
   auto cluster_scope =
       upstream_factory_context_.store_.rootScope()->createScope("cluster.test_cluster.");
   ON_CALL(upstream_factory_context_, scope()).WillByDefault(ReturnRef(*cluster_scope));
@@ -316,28 +312,10 @@ TEST_P(WasmFilterConfigTest, UpstreamWasmUsesServerScopeWhenRuntimeGuardEnabled)
 
   ASSERT_TRUE(TestUtility::findCounter(upstream_factory_context_.server_factory_context_.store_,
                                        "wasm.upstream_wasm_root_scope.vm_reload"));
-}
-
-TEST_P(WasmFilterConfigTest, UpstreamWasmUsesClusterScopeWhenRuntimeGuardDisabled) {
-  if (std::get<2>(GetParam())) {
-    GTEST_SKIP() << "Only applies to upstream Wasm filters.";
-  }
-
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.upstream_wasm_filter_uses_root_scope", "false"}});
-  auto cluster_scope =
-      upstream_factory_context_.store_.rootScope()->createScope("cluster.test_cluster.");
-  ON_CALL(upstream_factory_context_, scope()).WillByDefault(ReturnRef(*cluster_scope));
-
-  const auto proto_config = localWasmConfig("upstream_wasm_cluster_scope");
-  EXPECT_CALL(init_watcher_, ready());
-  auto filter_config = getFilterConfig(proto_config);
-  initializeContextInitManager(init_watcher_);
-
-  ASSERT_TRUE(
-      TestUtility::findCounter(upstream_factory_context_.store_,
-                               "cluster.test_cluster.wasm.upstream_wasm_cluster_scope.vm_reload"));
+  // Stats must not land in the cluster scope.
+  EXPECT_EQ(nullptr, TestUtility::findCounter(
+                         upstream_factory_context_.store_,
+                         "cluster.test_cluster.wasm.upstream_wasm_root_scope.vm_reload"));
 }
 
 TEST_P(WasmFilterConfigTest, DEPRECATED_FEATURE_TEST(YamlLoadFromFileWasmFailOpenOk)) {
