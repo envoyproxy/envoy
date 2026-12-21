@@ -13,6 +13,7 @@ envoy_cc_library(
     hdrs = ["pending_stream.h"],
     deps = [
         "//envoy/common:conn_pool_interface",
+        "//envoy/event:timer_interface",
         "//source/common/common:linked_object",
     ],
 )

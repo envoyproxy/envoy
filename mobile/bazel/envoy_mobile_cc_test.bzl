@@ -31,7 +31,7 @@ def envoy_cc_test_library_with_engine_builder(name, srcs, deps = [], copts = [],
         srcs = srcs,
         copts = copts,
         deps = overridden_deps + ["//test/cc:engine_builder_test_shim_legacy_lib"],
-        **kwargs
+        **kwargs,
     )
 
     # 2. New library using MobileEngineBuilder under macro switch (default name)
@@ -43,7 +43,7 @@ def envoy_cc_test_library_with_engine_builder(name, srcs, deps = [], copts = [],
             "//test/cc:engine_builder_test_shim_lib",
             "//library/cc:mobile_engine_builder_lib",
         ],
-        **kwargs
+        **kwargs,
     )
 
 def envoy_cc_test_with_engine_builder(name, srcs, deps = [], copts = [], **kwargs):
@@ -65,7 +65,7 @@ def envoy_cc_test_with_engine_builder(name, srcs, deps = [], copts = [], **kwarg
         srcs = srcs,
         copts = copts,
         deps = overridden_deps + ["//test/cc:engine_builder_test_shim_legacy_lib"],
-        **kwargs
+        **kwargs,
     )
 
     # 2. Mobile test target (default name): uses default deps mapping directly
@@ -77,5 +77,5 @@ def envoy_cc_test_with_engine_builder(name, srcs, deps = [], copts = [], **kwarg
             "//test/cc:engine_builder_test_shim_lib",
             "//library/cc:mobile_engine_builder_lib",
         ],
-        **kwargs
+        **kwargs,
     )
