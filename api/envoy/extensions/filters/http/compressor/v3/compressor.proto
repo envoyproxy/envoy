@@ -128,7 +128,8 @@ message Compressor {
     // ``status_header_enabled`` is ``true``), and eligibility/``Accept-Encoding`` response
     // stats, while still incrementing ``not_compressed``. Responses that bypass
     // ``onLocalReply()`` (such as ``ext_proc`` ``streamed_immediate_response``, upstream-chain
-    // local replies, or filters wrapped in ``envoy.filters.http.composite``) are not affected.
+    // local replies seen by a downstream filter, or filters wrapped in
+    // ``envoy.filters.http.composite``) are not affected.
     bool disable_on_local_reply = 7;
   }
 

@@ -1732,7 +1732,39 @@ TEST_F(CompressorFilterTest, DisableOnLocalReplySmallContentLengthSkipsStatsAndS
   EXPECT_FALSE(headers.has("vary"));
   EXPECT_FALSE(headers.has("x-envoy-compression-status"));
   EXPECT_EQ(0, stats_.counter("test.compressor.test.test.header_compressor_used").value());
-  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.response.content_length_too_small").value());
+  EXPECT_EQ(0,
+            stats_.counter("test.compressor.test.test.response.content_length_too_small").value());
+}
+
+TEST_F(CompressorFilterTest, DisableOnLocalReplySmallContentLengthDefaultPathSkipsStats) {
+  setUpFilter(R"EOF(
+{
+  "response_direction_config": {
+    "disable_on_local_reply": true
+  },
+  "compressor_library": {
+     "name": "test",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF");
+  response_stats_prefix_ = "response.";
+
+  doRequestNoCompression({{":method", "get"}, {"accept-encoding", "test, deflate"}});
+  Http::StreamFilterBase::LocalReplyData local_reply_data{
+      Http::Code::Forbidden, std::nullopt, "authz_denied", false, "denied"};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+
+  Http::TestResponseHeaderMapImpl headers{
+      {":status", "403"}, {"content-length", "10"}, {"content-type", "text/plain"}};
+  doResponseNoCompression(headers);
+  EXPECT_FALSE(headers.has("content-encoding"));
+  EXPECT_FALSE(headers.has("vary"));
+  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.header_compressor_used").value());
+  EXPECT_EQ(0,
+            stats_.counter("test.compressor.test.test.response.content_length_too_small").value());
 }
 
 TEST_F(CompressorFilterTest, DisableOnLocalReplyEmptyBodySkipsVary) {
@@ -3206,7 +3238,8 @@ TEST_F(MultipleFiltersTest, DisableOnLocalReplyDoesNotOvershadowEnabledSibling) 
   EXPECT_EQ(0, stats1_.counter("test1.compressor.test1.test.header_compressor_used").value());
   EXPECT_EQ(1, stats2_.counter("test2.compressor.test2.test.response.compressed").value());
   EXPECT_EQ(1, stats2_.counter("test2.compressor.test2.test.header_compressor_used").value());
-  EXPECT_EQ(0, stats2_.counter("test2.compressor.test2.test.header_compressor_overshadowed").value());
+  EXPECT_EQ(0,
+            stats2_.counter("test2.compressor.test2.test.header_compressor_overshadowed").value());
 }
 
 class MultipleFiltersEncodingDecisionTest
