@@ -255,6 +255,37 @@ TEST_P(HttpUpstreamTest, DownstreamDisconnect) {
   EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
 }
 
+// A downstream close after the request side already encoded end_stream is a clean teardown:
+// the reset must carry NO_ERROR instead of INTERNAL_ERROR. H1 has no half-close, so it keeps
+// the plain local reset.
+TEST_P(HttpUpstreamTest, DownstreamDisconnectAfterEndStream) {
+  this->setupUpstream();
+  EXPECT_CALL(this->encoder_, encodeData(_, true));
+  Buffer::OwnedImpl buffer("foo");
+  this->upstream_->encodeData(buffer, true);
+
+  const auto expected_reason = GetParam() == Http::CodecType::HTTP1
+                                   ? Http::StreamResetReason::LocalReset
+                                   : Http::StreamResetReason::LocalResetNoError;
+  EXPECT_CALL(this->encoder_.stream_, resetStream(expected_reason));
+  EXPECT_CALL(this->callbacks_, onEvent(_)).Times(0);
+  EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+}
+
+TEST_P(HttpUpstreamTest, DownstreamDisconnectAfterEndStreamLegacyReset) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tcp_tunnel_client_no_error_reset_after_end_stream", "false"}});
+  this->setupUpstream();
+  EXPECT_CALL(this->encoder_, encodeData(_, true));
+  Buffer::OwnedImpl buffer("foo");
+  this->upstream_->encodeData(buffer, true);
+
+  EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  EXPECT_CALL(this->callbacks_, onEvent(_)).Times(0);
+  EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+}
+
 TEST_P(HttpUpstreamTest, UpstreamReset) {
   this->setupUpstream();
   EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
@@ -308,6 +339,7 @@ TEST_P(HttpUpstreamTest, UpstreamLocalResetProducesLocalClose) {
       Http::StreamResetReason::ProtocolError,
       Http::StreamResetReason::OverloadManager,
       Http::StreamResetReason::Http1PrematureUpstreamHalfClose,
+      Http::StreamResetReason::LocalResetNoError,
   };
 
   for (const auto reason : local_reasons) {
