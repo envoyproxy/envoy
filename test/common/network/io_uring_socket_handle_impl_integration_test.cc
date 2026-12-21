@@ -1,4 +1,7 @@
+#include <poll.h>
+
 #include <atomic>
+#include <functional>
 
 #include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/io/io_uring_impl.h"
@@ -34,7 +37,7 @@ public:
     }
   }
 
-  void initialize(bool create_second_thread = false) {
+  void initialize(bool create_second_thread = false, bool enable_multishot_receive = false) {
     api_ = Api::createApiForTest(time_system_);
     dispatcher_ = api_->allocateDispatcher("test_thread");
     instance_.registerThread(*dispatcher_, true);
@@ -45,7 +48,7 @@ public:
     }
 
     io_uring_worker_factory_ = std::make_unique<Io::IoUringWorkerFactoryImpl>(
-        10, false, false, 8192, 1000, 131072, 16384, instance_);
+        10, false, enable_multishot_receive, 8192, 1000, 131072, 16384, instance_);
     io_uring_worker_factory_->onWorkerThreadInitialized();
 
     // Create the thread after the io_uring worker has been initialized, otherwise the dispatcher
@@ -404,6 +407,54 @@ TEST_F(IoUringSocketHandleImplIntegrationTest, ReadActively) {
   }
 }
 
+TEST_F(IoUringSocketHandleImplIntegrationTest, ExplicitMultishotReadActivationSurvivesHalfClose) {
+  Io::IoUringImpl probe(10, false, true, 8192);
+  if (!probe.isMultishotEnabled()) {
+    GTEST_SKIP() << "Kernel lacks provided buffer rings";
+  }
+  initialize(false, true);
+  createClientConnection();
+
+  int readable = 0;
+  int eof = 0;
+  io_uring_socket_handle_->initializeFileEvent(
+      *dispatcher_,
+      [&](uint32_t events) {
+        if (events & Event::FileReadyType::Read) {
+          Buffer::OwnedImpl buffer;
+          const auto result = io_uring_socket_handle_->read(buffer, std::nullopt);
+          if (result.wouldBlock()) {
+            ++readable;
+          } else {
+            EXPECT_TRUE(result.ok());
+            EXPECT_EQ(0, result.return_value_);
+            ++eof;
+          }
+        }
+        return absl::OkStatus();
+      },
+      Event::PlatformDefaultTriggerType, Event::FileReadyType::Read);
+
+  const auto pump_until = [&](const std::function<bool()>& condition) {
+    Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+    while (!condition() && bound.withinBound()) {
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    }
+    return condition();
+  };
+  io_uring_socket_handle_->activateFileEvents(Event::FileReadyType::Read);
+  ASSERT_TRUE(pump_until([&] { return readable == 1; }));
+
+  ASSERT_EQ(0, io_socket_handle_->shutdown(SHUT_WR).return_value_);
+  ASSERT_TRUE(pump_until([&] { return eof == 1; }));
+  io_uring_socket_handle_->activateFileEvents(Event::FileReadyType::Read);
+  ASSERT_TRUE(pump_until([&] { return readable == 2; }));
+  EXPECT_EQ(1, eof);
+
+  io_uring_socket_handle_->close();
+  io_socket_handle_->close();
+}
+
 TEST_F(IoUringSocketHandleImplIntegrationTest, Readv) {
   initialize();
   createClientConnection();
@@ -754,39 +805,44 @@ TEST_F(IoUringSocketHandleImplIntegrationTest, Shutdown) {
   }
 }
 
-// Tests the case of a write event will be emitted after remote closed when the read is disabled and
-// the write is listened only.
-TEST_F(IoUringSocketHandleImplIntegrationTest,
-       RemoteCloseWithCloseEventDisabledAndReadEventDisabled) {
+TEST_F(IoUringSocketHandleImplIntegrationTest, PausedReadvDeliversEofOnlyAfterResume) {
   initialize();
   createClientConnection();
 
-  Buffer::OwnedImpl read_buffer;
-  bool got_write_event = false;
-
+  int read_events = 0;
   io_uring_socket_handle_->initializeFileEvent(
       *dispatcher_,
-      [this, &read_buffer, &got_write_event](uint32_t event) {
-        EXPECT_EQ(event, Event::FileReadyType::Write);
-        auto ret = io_uring_socket_handle_->read(read_buffer, std::nullopt);
-        EXPECT_TRUE(ret.ok());
-        EXPECT_EQ(0, ret.return_value_);
-        io_uring_socket_handle_->close();
-        got_write_event = true;
+      [&](uint32_t events) {
+        EXPECT_EQ(Event::FileReadyType::Read, events);
+        Buffer::OwnedImpl read_buffer;
+        auto result = io_uring_socket_handle_->read(read_buffer, std::nullopt);
+        EXPECT_TRUE(result.ok());
+        EXPECT_EQ(0, result.return_value_);
+        ++read_events;
         return absl::OkStatus();
       },
       Event::PlatformDefaultTriggerType, Event::FileReadyType::Read);
   io_uring_socket_handle_->enableFileEvents(Event::FileReadyType::Write);
+  ASSERT_EQ(0, io_socket_handle_->shutdown(SHUT_WR).return_value_);
 
+  // Wait for the peer FIN with the socket still paused and verify it never appears as Write.
+  Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+  pollfd descriptor{fd_, POLLRDHUP, 0};
+  while (poll(&descriptor, 1, 0) == 0 && bound.withinBound()) {
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+  ASSERT_NE(0, descriptor.revents & POLLRDHUP);
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(0, read_events);
+
+  io_uring_socket_handle_->enableFileEvents(Event::FileReadyType::Read);
+  while (read_events == 0 && bound.withinBound()) {
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+  EXPECT_EQ(1, read_events);
+
+  io_uring_socket_handle_->close();
   io_socket_handle_->close();
-  while (!got_write_event) {
-    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-  }
-  EXPECT_EQ(read_buffer.length(), 0);
-
-  while (fcntl(fd_, F_GETFD, 0) >= 0) {
-    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-  }
 }
 
 TEST_F(IoUringSocketHandleImplIntegrationTest, RemoteCloseWithCloseEventDisabled) {
