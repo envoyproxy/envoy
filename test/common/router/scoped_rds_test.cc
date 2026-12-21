@@ -2662,6 +2662,47 @@ TEST_F(OnDemandScopeReplacementTest, RequestsAreHandedOver) {
   EXPECT_FALSE(results_[0].isTimedOut());
 }
 
+// A waiting scope replaced by one that points at an already loaded route table is published with
+// that table, not with the scope it replaced.
+TEST_F(OnDemandScopeReplacementTest, ReplacementWithLoadedSharedTablePublishesIt) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string bar_scope = R"EOF(
+name: bar_scope
+route_configuration_name: shared_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-bar-key
+)EOF";
+  srdsUpdateWithYaml({scope("foo_routes"), bar_scope}, "1");
+
+  // Load the shared table through the other scope.
+  auto bar_request = getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}}),
+      event_dispatcher_,
+      [this](Http::RouteConfigUpdateResult result) { results_.push_back(result); }, std::nullopt);
+  pushRdsConfig({"shared_routes"}, "111");
+  results_.clear();
+
+  auto waiting = request(std::nullopt);
+  EXPECT_TRUE(results_.empty());
+
+  // Replacing the waiting scope loads the shared table at once, which resumes the request.
+  srdsUpdateWithYaml({scope("shared_routes"), bar_scope}, "2");
+  ASSERT_EQ(1U, results_.size());
+  EXPECT_TRUE(results_[0].found());
+
+  // The workers got the loaded table, so later requests do not find a scope without routes.
+  const auto config = getScopedRdsProvider()->config<ScopedConfigImpl>()->getRouteConfig(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}));
+  ASSERT_NE(nullptr, config);
+  EXPECT_EQ("shared_routes", config->name());
+}
+
 TEST_F(OnDemandScopeReplacementTest, TimeoutKeepsRunning) {
   setup();
   init_watcher_.expectReady();

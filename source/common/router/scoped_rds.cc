@@ -494,7 +494,8 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
         helper->second->hasOnDemandRequests()) {
       helper->second->maybeInitRdsConfigProvider();
     }
-    updated_scopes.push_back(scoped_route_info);
+    // Initializing may have published the loaded route configuration, so batch the current entry.
+    updated_scopes.push_back(scoped_route_map_[scoped_route_info->scopeName()]);
     any_applied = true;
     ENVOY_LOG(debug, "srds: queueing add/update of scoped_route '{}', version: {}",
               scoped_route_info->scopeName(), version_info);
