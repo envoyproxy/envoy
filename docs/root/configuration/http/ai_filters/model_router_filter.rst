@@ -62,9 +62,9 @@ router's upstream filter chain. In this configuration, a request for the model
 
 The route selector sends the credential as the whole ``authorization`` header
 value, such as ``Bearer sk-...``, or as ``x-goog-api-key`` for a
-``GEMINI_GENERATE_CONTENT`` provider. A provider that only takes its key in
-another header, such as Anthropic's ``x-api-key``, cannot be authenticated this
-way.
+``GEMINI_GENERATE_CONTENT`` or ``GEMINI_INTERACTIONS`` provider. A provider
+that only takes its key in another header, such as Anthropic's ``x-api-key``,
+cannot be authenticated this way.
 
 A request that names no model, or one no route lists, is rejected with a
 ``404``.

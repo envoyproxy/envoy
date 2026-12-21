@@ -329,6 +329,31 @@ TEST_F(RouteSelectorFilterTest, SelectsRoutesAndUpdatesHeadersAndFilterStateAcro
   EXPECT_EQ(selected->model(), "gemini-2.5-pro");
 }
 
+TEST_F(RouteSelectorFilterTest, SendsGeminiInteractionsApiKeyAsGoogleApiKey) {
+  std::vector<LlmRoute> routes = {
+      LlmRoute{LLMProtocol::GeminiInteractions, "gemini-3.8-flash",
+               "generativelanguage.googleapis.com:443", nullptr, "gemini-key-123",
+               "google-interactions"},
+  };
+  stream_info_.filterState()->setData(
+      FilterStateKeys::ResolvedRoutes,
+      std::make_shared<LlmRoutesFilterStateObject>(std::move(routes)),
+      StreamInfo::FilterState::LifeSpan::Request);
+
+  run(1, {{"authorization", "Bearer stale-client-token"},
+          {"x-goog-api-key", "stale-google-key"},
+          {"x-api-key", "stale-anthropic-key"}});
+  EXPECT_FALSE(reply_code_.has_value());
+  ASSERT_NE(responseProtocolObject(), nullptr);
+  EXPECT_EQ(responseProtocolObject()->protocol(), LLMProtocol::GeminiInteractions);
+  ASSERT_EQ(request_headers_.get(Http::LowerCaseString("x-goog-api-key")).size(), 1);
+  EXPECT_EQ(
+      request_headers_.get(Http::LowerCaseString("x-goog-api-key"))[0]->value().getStringView(),
+      "gemini-key-123");
+  EXPECT_TRUE(request_headers_.get(Http::CustomHeaders::get().Authorization).empty());
+  EXPECT_TRUE(request_headers_.get(Http::LowerCaseString("x-api-key")).empty());
+}
+
 TEST_F(RouteSelectorFilterTest, SkipsOverQuotaTargetsDirectly) {
   populateRoutesInFilterState();
   // Mark target 1 (openai-gpt4o) and target 2 (openai-gpt41) over quota.
