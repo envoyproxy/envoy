@@ -1112,22 +1112,32 @@ McpJsonRestBridgeFilter::encodeHeaders(Http::ResponseHeaderMap& response_headers
   // ToolsListLocal sends a local reply, so the headers are already correct.
   case McpOperation::ToolsListLocal:
     return Http::FilterHeadersStatus::Continue;
-  default:
+  // Local error replies with a body are wrapped into JSON-RPC envelopes in encodeData().
+  // Headers-only replies have no body to wrap, so pass them through without rewriting headers,
+  // adding an empty body, or overwriting request-failure metadata.
+  case McpOperation::OperationFailed:
+    return end_stream ? Http::FilterHeadersStatus::Continue
+                      : Http::FilterHeadersStatus::StopIteration;
+  case McpOperation::ToolsList:
+  case McpOperation::ToolsCall:
     break;
   }
 
   const int response_code = getResponseCode(response_headers);
+  const bool is_error = response_code >= static_cast<int>(Http::Code::BadRequest);
   if (end_stream) {
     // Backend returned a headers-only response (e.g., 204 No Content). Synthesize a JSON-RPC
     // response body so MCP clients don't hang waiting for a body that will never arrive.
-    const bool is_error = response_code >= static_cast<int>(Http::Code::BadRequest);
     std::string synthetic;
     if (mcp_operation_ == McpOperation::ToolsCall) {
       json response =
           translateJsonRestResponseToJsonRpc("", *session_id_, is_error, is_stateless_request_);
 
       synthetic = response.dump();
-    } else if (mcp_operation_ == McpOperation::ToolsList) {
+      setResponseMetadata(is_error ? BridgeStatus::ResponseHttpStatusError : BridgeStatus::Ok,
+                          response_code);
+    } else {
+      ASSERT(mcp_operation_ == McpOperation::ToolsList);
       // headers-only means no tools list is available; return a server error.
       json ret = {
           {McpConstants::JSONRPC_FIELD, McpConstants::JSONRPC_VERSION},
@@ -1135,6 +1145,9 @@ McpJsonRestBridgeFilter::encodeHeaders(Http::ResponseHeaderMap& response_headers
           {McpConstants::ERROR_FIELD, generateErrorJsonResponse(-32000, "Server error")},
       };
       synthetic = ret.dump();
+      setResponseMetadata(is_error ? BridgeStatus::ResponseHttpStatusError
+                                   : BridgeStatus::ResponseFailedToParseJsonRpc,
+                          response_code);
     }
     // Overwrite response code to 200 OK unless it is 401 or 403. Non-200 responses
     // cause MCP clients to fail at the transport layer. 401 and 403 are preserved
@@ -1160,6 +1173,8 @@ McpJsonRestBridgeFilter::encodeHeaders(Http::ResponseHeaderMap& response_headers
   // the client can start receiving data without waiting for the full body.
   if (mcp_operation_ == McpOperation::ToolsCall && text_content_streaming_enabled_) {
     is_sse_response_ = isSseContentType(response_headers.getContentTypeValue());
+    setResponseMetadata(is_error ? BridgeStatus::ResponseHttpStatusError : BridgeStatus::Ok,
+                        response_code);
     // Overwrite response code to 200 OK unless it is 401 or 403. Non-200 responses
     // cause MCP clients to fail at the transport layer. 401 and 403 are preserved
     // as required by the MCP auth spec to drive OAuth handshake and step-up scope flows:
@@ -1172,7 +1187,7 @@ McpJsonRestBridgeFilter::encodeHeaders(Http::ResponseHeaderMap& response_headers
         response_code != static_cast<int>(Http::Code::Forbidden)) {
       response_headers.setStatus(enumToInt(Http::Code::OK));
     }
-    buildStreamingPrefixAndSuffix(response_code >= static_cast<int>(Http::Code::BadRequest));
+    buildStreamingPrefixAndSuffix(is_error);
     response_headers.removeContentLength();
     response_headers.setContentType(Http::Headers::get().ContentTypeValues.Json);
     return Http::FilterHeadersStatus::Continue;
@@ -2058,6 +2073,9 @@ Http::FilterDataStatus McpJsonRestBridgeFilter::encodeStreamingData(Buffer::Inst
   if (!payload.ok()) {
     ENVOY_STREAM_LOG(error, "Streaming payload preparation error: {}", *encoder_callbacks_,
                      payload.status());
+    // prepareStreamingPayload only fails when SSE event buffering exceeds max_response_body_size.
+    // Reuse backend_response_code_ because encodeHeaders already overwrote response_headers status.
+    setResponseMetadata(BridgeStatus::ResponseTooLarge, backend_response_code_);
     json error_json = {
         {McpConstants::JSONRPC_FIELD, McpConstants::JSONRPC_VERSION},
         {McpConstants::ID_FIELD, session_id_.has_value() ? *session_id_ : json(nullptr)},

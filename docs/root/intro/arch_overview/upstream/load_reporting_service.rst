@@ -14,8 +14,7 @@ based on the :ref:`load reporting interval <envoy_v3_api_field_service.load_stat
 
 Example of an Envoy config with LRS:
 
-.. literalinclude:: /start/sandboxes/_include/load-reporting-service/envoy.yaml
-    :language: yaml
-    :linenos:
-    :emphasize-lines: 60-64
-    :caption: :download:`envoy.yaml </start/sandboxes/_include/load-reporting-service/envoy.yaml>`
+.. yamlinclude:: /start/sandboxes/_include/load-reporting-service/envoy.yaml
+    :emphasize:
+       static_resources.clusters[name=load_reporting_cluster]
+       cluster_manager.load_stats_config

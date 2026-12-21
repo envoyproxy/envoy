@@ -14,8 +14,8 @@ on:
         type: string
 
 env:
-  _TS_0: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
-  _TS_1: &ts-diskspace envoyproxy/toolshed/actions/diskspace@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_0: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_1: &ts-diskspace envoyproxy/toolshed/actions/diskspace@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
 
 jobs:
   CodeQL-Build:
@@ -51,7 +51,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370  # codeql-bundle-v4.39.1
+      uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066  # codeql-bundle-v4.39.3
       with:
         languages: cpp
         trap-caching: false
@@ -95,4 +95,4 @@ jobs:
       run: git clean -xdf
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370  # codeql-bundle-v4.39.1
+      uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066  # codeql-bundle-v4.39.3

@@ -1,4 +1,5 @@
 #include "envoy/common/platform.h"
+#include "envoy/config/core/v3/grpc_service.pb.h"
 
 #include "source/common/grpc/common.h"
 #include "source/common/http/headers.h"
@@ -118,6 +119,27 @@ TEST(GrpcContextTest, GetGrpcTimeout) {
   EXPECT_EQ(std::chrono::milliseconds(1000), Common::getGrpcTimeout(value_positive));
 
   // No leading whitespace are not enforced on decode so we don't test for them.
+}
+
+TEST(GrpcContextTest, GetGrpcTimeoutFromGrpcService) {
+  envoy::config::core::v3::GrpcService grpc_service;
+  EXPECT_EQ(std::nullopt, Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_seconds(0);
+  EXPECT_EQ(std::nullopt, Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_seconds(5);
+  EXPECT_EQ(std::chrono::milliseconds(5000), Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_seconds(0);
+  grpc_service.mutable_timeout()->set_nanos(250000000);
+  EXPECT_EQ(std::chrono::milliseconds(250), Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_nanos(500000);
+  EXPECT_EQ(std::chrono::milliseconds(1), Common::getGrpcTimeout(grpc_service));
+
+  grpc_service.mutable_timeout()->set_nanos(1);
+  EXPECT_EQ(std::chrono::milliseconds(1), Common::getGrpcTimeout(grpc_service));
 }
 
 TEST(GrpcCommonTest, GrpcStatusDetailsBin) {
@@ -309,6 +331,26 @@ TEST(GrpcContextTest, IsGrpcRequestHeader) {
   Http::TestRequestHeaderMapImpl is_not{{":method", "CONNECT"},
                                         {"content-type", "application/grpc"}};
   EXPECT_FALSE(Common::isGrpcRequestHeaders(is_not));
+}
+
+TEST(GrpcContextTest, IsGrpcPostRequestHeader) {
+  Http::TestRequestHeaderMapImpl post{
+      {":method", "POST"}, {":path", "/"}, {"content-type", "application/grpc"}};
+  EXPECT_TRUE(Common::isGrpcPostRequestHeaders(post));
+  Http::TestRequestHeaderMapImpl post_proto{
+      {":method", "POST"}, {":path", "/"}, {"content-type", "application/grpc+proto"}};
+  EXPECT_TRUE(Common::isGrpcPostRequestHeaders(post_proto));
+  Http::TestRequestHeaderMapImpl get{
+      {":method", "GET"}, {":path", "/"}, {"content-type", "application/grpc"}};
+  EXPECT_FALSE(Common::isGrpcPostRequestHeaders(get));
+  Http::TestRequestHeaderMapImpl head{
+      {":method", "HEAD"}, {":path", "/"}, {"content-type", "application/grpc"}};
+  EXPECT_FALSE(Common::isGrpcPostRequestHeaders(head));
+  Http::TestRequestHeaderMapImpl no_path{{":method", "POST"}, {"content-type", "application/grpc"}};
+  EXPECT_FALSE(Common::isGrpcPostRequestHeaders(no_path));
+  Http::TestRequestHeaderMapImpl grpc_web{
+      {":method", "POST"}, {":path", "/"}, {"content-type", "application/grpc-web"}};
+  EXPECT_FALSE(Common::isGrpcPostRequestHeaders(grpc_web));
 }
 
 TEST(GrpcContextTest, IsGrpcResponseHeader) {

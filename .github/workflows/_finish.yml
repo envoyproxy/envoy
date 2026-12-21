@@ -37,9 +37,9 @@ on:
         default: ''
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
-  _TS_1: &ts-checks envoyproxy/toolshed/actions/github/checks@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
-  _TS_2: &ts-jq envoyproxy/toolshed/actions/jq@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_1: &ts-checks envoyproxy/toolshed/actions/github/checks@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_2: &ts-jq envoyproxy/toolshed/actions/jq@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   CI_DEBUG: ${{ vars.CI_DEBUG && true || false }}
 
 

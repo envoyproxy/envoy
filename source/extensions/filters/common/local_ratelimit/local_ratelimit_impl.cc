@@ -91,14 +91,28 @@ RateLimitTokenBucket::RateLimitTokenBucket(uint64_t max_tokens, uint64_t tokens_
 bool RateLimitTokenBucket::consume(double factor, uint64_t to_consume, bool overdraft) {
   ASSERT(!(factor <= 0.0 || factor > 1.0));
   const double max_tokens = token_bucket_.maxTokens();
-  const double tokens = to_consume / factor;
+  // A cost of zero, such as a hits_addend that resolves to 0, is a check that consumes nothing. On
+  // the request path it passes when the bucket holds what a cost of one needs, so a request path
+  // that only checks a budget that stream completion charges still denies once the budget is spent.
+  // With overdraft it borrows nothing, so it passes.
+  const bool check_only =
+      to_consume == 0 &&
+      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.local_ratelimit_zero_cost_probe");
+  if (check_only && overdraft) {
+    return true;
+  }
+  const uint64_t cost = check_only ? 1 : to_consume;
+  const double tokens = cost / factor;
   // Sharing can make the cost of a request larger than the bucket. If the request fits in the
   // bucket without sharing, admit it when the bucket holds max_tokens, but still consume the full
   // shared cost. The bucket goes below zero and the next request waits for the refill, so the
   // aggregate rate across the local cluster stays at the configured rate.
-  const double threshold = preserve_one_request_ && max_tokens > 0 && to_consume <= max_tokens
+  const double threshold = preserve_one_request_ && max_tokens > 0 && cost <= max_tokens
                                ? std::min(tokens, max_tokens)
                                : tokens;
+  if (check_only) {
+    return token_bucket_.remainingTokens() >= threshold;
+  }
   auto cb = [tokens, threshold, overdraft, max_tokens](double total) {
     if (overdraft) {
       // Borrow future tokens when the bucket is short, but by at most max_tokens, so a single
@@ -223,6 +237,20 @@ void LocalRateLimiterImpl::consumeDescriptors(
   }
 }
 
+namespace {
+// The cost a request pays against a descriptor. A cost of zero from the config is a check that
+// consumes nothing. A formatted cost below one, such as a request header a client sets, charges
+// one, as a cost of one does.
+uint64_t requestCost(const RateLimit::Descriptor& descriptor) {
+  const uint64_t cost = descriptor.hits_addend_.value_or(1);
+  if (cost == 0 && descriptor.hits_addend_formatted_ &&
+      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.local_ratelimit_zero_cost_probe")) {
+    return 1;
+  }
+  return cost;
+}
+} // namespace
+
 struct MatchResult {
   RateLimitTokenBucketSharedPtr token_bucket;
   std::reference_wrapper<const RateLimit::Descriptor> request_descriptor;
@@ -263,7 +291,7 @@ LocalRateLimiterImpl::requestAllowed(absl::Span<const RateLimit::Descriptor> req
       // Negative addend means refill tokens instead of consuming.
       match_result.token_bucket->refill(match_result.request_descriptor.get().hits_addend_.value());
     } else if (!match_result.token_bucket->consume(
-                   share_factor, match_result.request_descriptor.get().hits_addend_.value_or(1))) {
+                   share_factor, requestCost(match_result.request_descriptor.get()))) {
       if (shadow_mode_no_short_circuit_ && match_result.token_bucket->shadowMode()) {
         // A shadow mode descriptor never denies the request by itself, so keep evaluating the
         // remaining descriptors and the default token bucket.

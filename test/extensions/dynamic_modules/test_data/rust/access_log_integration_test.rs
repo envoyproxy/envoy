@@ -189,6 +189,16 @@ impl AccessLogger for TestAccessLogger {
     // Test request ID and metadata.
     let _request_id = ctx.request_id();
     let _filter_state = ctx.get_filter_state("test_key");
+    let _fs_string = ctx.get_filter_state_field_string(
+      abi::envoy_dynamic_module_type_filter_state_source::Upstream,
+      "test_key",
+      "test_field",
+    );
+    let _fs_number = ctx.get_filter_state_field_int(
+      abi::envoy_dynamic_module_type_filter_state_source::Stream,
+      "test_key",
+      "test_field",
+    );
 
     // Test typed dynamic metadata accessors.
     let _dm_string = ctx.get_dynamic_metadata("test_filter", "string_key");
