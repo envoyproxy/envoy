@@ -992,6 +992,8 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
           "envoy.reloadable_features.http2_trailers_after_exhausted_window")),
       reject_pseudo_header_after_regular_header_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header")),
+      goaway_on_invalid_http_message_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_goaway_on_invalid_http_message")),
       protocol_constraints_(stats, http2_options,
                             Runtime::runtimeFeatureEnabled(
                                 "envoy.reloadable_features.http2_flood_protection_active_streams")),
@@ -1120,6 +1122,7 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     ssize_t rc;
     rc = adapter_->ProcessBytes(absl::string_view(static_cast<char*>(slice.mem_), slice.len_));
     if (!codec_callback_status_.ok()) {
+      sendGoAwayOnDispatchError();
       return codec_callback_status_;
     }
 #ifdef ENVOY_NGHTTP2
@@ -1134,8 +1137,11 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     }
 #endif
     if (rc != static_cast<ssize_t>(slice.len_)) {
+      sendGoAwayOnDispatchError();
       return codecProtocolError(codecStrError(rc));
     }
+    // The codec library may handle a malformed message as a stream error after all.
+    goaway_error_code_on_dispatch_error_.reset();
 
     current_slice_ = nullptr;
     dispatching_ = false;
@@ -1202,6 +1208,31 @@ void ConnectionImpl::shutdownNotice() {
     // Intended to check through coverage that this error case is tested
     return;
   }
+}
+
+void ConnectionImpl::sendGoAwayOnDispatchError() {
+  if (!goaway_error_code_on_dispatch_error_.has_value()) {
+    return;
+  }
+  const uint32_t error_code = static_cast<uint32_t>(*goaway_error_code_on_dispatch_error_);
+  goaway_error_code_on_dispatch_error_.reset();
+  if (connection_.state() != Network::Connection::State::Open) {
+    return;
+  }
+  // The connection is closed once dispatch() returns the error. The codec library can't be used to
+  // send the GOAWAY: after a callback failure it may replace the GOAWAY or drop it, and flushing
+  // its queue would also send queued RST_STREAM frames and run stream callbacks before the
+  // connection error is handled. Write the frame (RFC 9113 section 6.8) directly instead.
+  Buffer::OwnedImpl frame;
+  frame.writeBEInt<uint16_t>(0);
+  frame.writeByte(8); // Payload length.
+  frame.writeByte(OGHTTP2_GOAWAY_FRAME_TYPE);
+  frame.writeByte(0);            // Flags.
+  frame.writeBEInt<uint32_t>(0); // Stream identifier.
+  frame.writeBEInt<uint32_t>(adapter_->GetHighestReceivedStreamId() & 0x7fffffff);
+  frame.writeBEInt<uint32_t>(error_code);
+  connection_.write(frame, false);
+  stats_.goaway_sent_.inc();
 }
 
 Status ConnectionImpl::protocolErrorForTest() {
@@ -1469,6 +1500,12 @@ int ConnectionImpl::onInvalidFrame(int32_t stream_id, int error_code) {
         stream->reset_due_to_messaging_error_ = true;
       }
       return 0;
+    }
+    // RFC 9113 section 8.1.1 allows treating a malformed message as a connection error, which
+    // should be signalled with GOAWAY (section 5.4.1). The GOAWAY is only sent if dispatch() fails,
+    // since oghttp2 resets just the stream for some malformed messages.
+    if (goaway_on_invalid_http_message_) {
+      goaway_error_code_on_dispatch_error_ = http2::adapter::Http2ErrorCode::PROTOCOL_ERROR;
     }
     break;
 
