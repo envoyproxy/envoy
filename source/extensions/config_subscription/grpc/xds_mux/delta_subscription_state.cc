@@ -40,12 +40,19 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
     } else if (it = ambiguous_resource_state_.find(a); it != ambiguous_resource_state_.end()) {
       requested_resource_state_.insert_or_assign(a, ResourceState::withVersion(it->second));
       ambiguous_resource_state_.erase(it);
+    } else if (auto aliased = aliased_resource_state_.find(a);
+               aliased != aliased_resource_state_.end()) {
+      // A resource first received through an alias is now requested by its canonical name.
+      requested_resource_state_.insert_or_assign(
+          a, ResourceState::withVersion(aliased->second.version_));
+      aliased_resource_state_.erase(aliased);
     } else {
       requested_resource_state_.insert_or_assign(a, ResourceState::waitingForServer());
     }
     ASSERT(requested_resource_state_.contains(a));
     ASSERT(!wildcard_resource_state_.contains(a));
     ASSERT(!ambiguous_resource_state_.contains(a));
+    ASSERT(!aliased_resource_state_.contains(a));
     // If interest in a resource is removed-then-added (all before a discovery request
     // can be sent), we must treat it as a "new" addition: our user may have forgotten its
     // copy of the resource after instructing us to remove it, and need to be reminded of it.
@@ -90,6 +97,38 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
     clearTtlsOfWildcardResources();
     wildcard_resource_state_.clear();
     ambiguous_resource_state_.clear();
+  }
+  // Losing interest in an alias may leave a resource received through it with no requested alias.
+  if (!cur_removed.empty()) {
+    pruneAliasedResources();
+  }
+}
+
+void DeltaSubscriptionState::pruneAliasedResources() {
+  std::vector<std::string> dropped;
+  for (auto it = aliased_resource_state_.begin(); it != aliased_resource_state_.end();) {
+    absl::erase_if(it->second.aliases_, [this](const std::string& alias) {
+      return !requested_resource_state_.contains(alias);
+    });
+    if (!it->second.aliases_.empty()) {
+      ++it;
+      continue;
+    }
+    // As with an unsubscribed requested resource, the resource could also come from our wildcard
+    // subscription, so keep its version as ambiguous. Otherwise we no longer track it at all.
+    if (requested_resource_state_.contains(Wildcard)) {
+      ambiguous_resource_state_.insert_or_assign(it->first, it->second.version_);
+    } else {
+      dropped.push_back(it->first);
+    }
+    aliased_resource_state_.erase(it++);
+  }
+  if (!dropped.empty()) {
+    // A TTL left behind would later fire an empty update for a resource we no longer track.
+    const auto scoped_update = ttl_.scopedTtlUpdate();
+    for (const auto& name : dropped) {
+      ttl_.clear(name);
+    }
   }
 }
 
@@ -185,6 +224,11 @@ bool DeltaSubscriptionState::isHeartbeatResource(
     // getting heartbeat responses about resources that we are not interested in, but the server
     // could have sent this heartbeat before it learned about our lack of interest in the resource.
     return resource.version() == itr->second;
+  }
+
+  if (const auto itr = aliased_resource_state_.find(resource.name());
+      itr != aliased_resource_state_.end()) {
+    return resource.version() == itr->second.version_;
   }
 
   return false;
@@ -300,6 +344,9 @@ DeltaSubscriptionState::getNextRequestInternal() {
       for (auto const& [resource_name, resource_version] : ambiguous_resource_state_) {
         (*request->mutable_initial_resource_versions())[resource_name] = resource_version;
       }
+      for (auto const& [resource_name, aliased_state] : aliased_resource_state_) {
+        (*request->mutable_initial_resource_versions())[resource_name] = aliased_state.version_;
+      }
     }
     // If this is a legacy wildcard request, then make sure that the resource_names_subscribe is
     // empty.
@@ -368,6 +415,15 @@ void DeltaSubscriptionState::addResourceStateFromServer(
     ASSERT(requested_resource_state_.contains(resource.name()));
     ASSERT(!wildcard_resource_state_.contains(resource.name()));
     ASSERT(!ambiguous_resource_state_.contains(resource.name()));
+    ASSERT(!aliased_resource_state_.contains(resource.name()));
+  } else if (addAliasedResourceStateFromServer(resource)) {
+    // It is a resource that answered an alias we requested. This takes precedence over the
+    // wildcard so that the resource stays tracked for as long as the alias is requested.
+    setResourceTtl(resource);
+    ASSERT(!requested_resource_state_.contains(resource.name()));
+    ASSERT(!wildcard_resource_state_.contains(resource.name()));
+    ASSERT(!ambiguous_resource_state_.contains(resource.name()));
+    ASSERT(aliased_resource_state_.contains(resource.name()));
   } else if (requested_resource_state_.contains(Wildcard)) {
     // It is a resource that is a part of our wildcard request.
     wildcard_resource_state_.insert_or_assign(resource.name(), resource.version());
@@ -378,21 +434,49 @@ void DeltaSubscriptionState::addResourceStateFromServer(
     ASSERT(!requested_resource_state_.contains(resource.name()));
     ASSERT(wildcard_resource_state_.contains(resource.name()));
     ASSERT(!ambiguous_resource_state_.contains(resource.name()));
+    ASSERT(!aliased_resource_state_.contains(resource.name()));
   }
   // Otherwise, we are not subscribed to wildcard, so we only take resources that we explicitly
-  // requested and ignore the others.
+  // requested (by name or by alias) and ignore the others.
   // NOTE: This is not gonna work for xdstp resources with glob resource matching.
+}
+
+bool DeltaSubscriptionState::addAliasedResourceStateFromServer(
+    const envoy::service::discovery::v3::Resource& resource) {
+  auto it = aliased_resource_state_.find(resource.name());
+  // A response for an alias that could not be resolved carries no resource; there is no canonical
+  // resource to track then. An update without aliases keeps the aliases recorded before.
+  if (resource.has_resource()) {
+    for (const auto& alias : resource.aliases()) {
+      if (alias == resource.name() || !requested_resource_state_.contains(alias)) {
+        continue;
+      }
+      if (it == aliased_resource_state_.end()) {
+        it = aliased_resource_state_.try_emplace(resource.name()).first;
+      }
+      it->second.aliases_.insert(alias);
+    }
+  }
+  if (it == aliased_resource_state_.end()) {
+    return false;
+  }
+  it->second.version_ = resource.version();
+  // The resource could be in the wildcard or ambiguous state before it answered an alias.
+  wildcard_resource_state_.erase(resource.name());
+  ambiguous_resource_state_.erase(resource.name());
+  return true;
 }
 
 bool DeltaSubscriptionState::removeResourceStateFromServer(absl::string_view resource_name) {
   // What to do when a resource is removed depends on whether it is a resource that we explicitly
-  // requested or reaches us via the wildcard subscription.
+  // requested or reaches us via the wildcard subscription or an alias.
   if (auto maybe_resource = getRequestedResourceState(resource_name); maybe_resource.has_value()) {
     maybe_resource->setAsWaitingForServer();
     return true;
   }
   return (wildcard_resource_state_.erase(resource_name) +
-          ambiguous_resource_state_.erase(resource_name)) > 0;
+          ambiguous_resource_state_.erase(resource_name) +
+          aliased_resource_state_.erase(resource_name)) > 0;
 }
 
 void DeltaSubscriptionState::setResourceTtl(

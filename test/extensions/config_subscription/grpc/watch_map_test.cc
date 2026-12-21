@@ -26,7 +26,10 @@ using ::testing::An;
 using ::testing::AtMost;
 using ::testing::NiceMock;
 using ::testing::Return;
+using ::testing::StrictMock;
 using ::testing::Throw;
+using ::testing::UnorderedElementsAre;
+using ::testing::UnorderedElementsAreArray;
 
 namespace Envoy {
 namespace Config {
@@ -983,6 +986,202 @@ TEST(WatchMapTest, AcceptOtherResourcesWildcard) {
   }
   expectDeltaUpdate(callbacks, expected_resources, {}, "version1");
   doDeltaUpdate(watch_map, updated_resources, {}, "version1");
+}
+
+class WatchMapAliasTest : public testing::Test {
+protected:
+  struct Added {
+    std::string name_;
+    std::vector<std::string> aliases_;
+    bool has_resource_{true};
+  };
+
+  Watch* addWatch(MockSubscriptionCallbacks& callbacks,
+                  const absl::flat_hash_set<std::string>& names) {
+    Watch* watch = watch_map_.addWatch(callbacks, resource_decoder_);
+    watch_map_.updateWatchInterest(watch, names);
+    return watch;
+  }
+
+  void update(const std::vector<Added>& added, const std::vector<std::string>& removed = {}) {
+    Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
+    for (const auto& a : added) {
+      auto* resource = resources.Add();
+      resource->set_name(a.name_);
+      resource->set_version("1");
+      for (const auto& alias : a.aliases_) {
+        resource->add_aliases(alias);
+      }
+      if (a.has_resource_) {
+        envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+        cla.set_cluster_name(a.name_);
+        std::ignore = resource->mutable_resource()->PackFrom(cla);
+      }
+    }
+    Protobuf::RepeatedPtrField<std::string> removed_proto;
+    for (const auto& name : removed) {
+      *removed_proto.Add() = name;
+    }
+    watch_map_.onConfigUpdate(resources, removed_proto, "1");
+  }
+
+  static void expectUpdate(MockSubscriptionCallbacks& callbacks,
+                           const std::vector<std::string>& added,
+                           const std::vector<std::string>& removed = {}) {
+    EXPECT_CALL(callbacks, onConfigUpdate(_, _, _))
+        .WillOnce([added, removed](const std::vector<DecodedResourceRef>& got_added,
+                                   const Protobuf::RepeatedPtrField<std::string>& got_removed,
+                                   const std::string&) {
+          std::vector<std::string> names;
+          for (const auto& resource : got_added) {
+            names.push_back(resource.get().name());
+          }
+          EXPECT_THAT(names, UnorderedElementsAreArray(added));
+          EXPECT_THAT(got_removed, UnorderedElementsAreArray(removed));
+          return absl::OkStatus();
+        });
+  }
+
+  NiceMock<MockCustomConfigValidators> config_validators_;
+  NiceMock<Event::MockDispatcher> dispatcher_;
+  WatchMap watch_map_{"ClusterLoadAssignmentType",
+                      &config_validators_,
+                      {},
+                      dispatcher_,
+                      /*is_delta=*/true};
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder_{"cluster_name"};
+  StrictMock<MockSubscriptionCallbacks> callbacks1_;
+  StrictMock<MockSubscriptionCallbacks> callbacks2_;
+};
+
+TEST_F(WatchMapAliasTest, ResourceAnsweringWatchedAliasIsDelivered) {
+  addWatch(callbacks1_, {"alias"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {"alias"}}});
+}
+
+TEST_F(WatchMapAliasTest, ResourceMatchingNameAndSeveralAliasesIsDeliveredOnce) {
+  addWatch(callbacks1_, {"canonical", "alias1", "alias2"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {"alias1", "alias2"}}});
+}
+
+TEST_F(WatchMapAliasTest, ResourceAnsweringUnwatchedAliasIsNotDelivered) {
+  addWatch(callbacks1_, {"alias"});
+  update({{"canonical", {"other_alias"}}});
+}
+
+TEST_F(WatchMapAliasTest, LaterUpdateWithoutAliasesFollowsAlias) {
+  addWatch(callbacks1_, {"alias"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {"alias"}}});
+
+  // An update without aliases must not drop the route.
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {}}});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {}}});
+}
+
+TEST_F(WatchMapAliasTest, RemovalByCanonicalNameFollowsAliasAndDropsRoute) {
+  addWatch(callbacks1_, {"alias"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {"alias"}}});
+
+  expectUpdate(callbacks1_, {}, {"canonical"});
+  update({}, {"canonical"});
+
+  // The route is gone with the resource.
+  update({{"canonical", {}}});
+  update({}, {"canonical"});
+}
+
+TEST_F(WatchMapAliasTest, WatchesOnDifferentAliasesOfSameResource) {
+  // "other" keeps watch1 from becoming a catch-all wildcard watch once alias1 is dropped.
+  Watch* watch1 = addWatch(callbacks1_, {"alias1", "other"});
+  addWatch(callbacks2_, {"alias2"});
+  expectUpdate(callbacks1_, {"canonical"});
+  expectUpdate(callbacks2_, {"canonical"});
+  update({{"canonical", {"alias1", "alias2"}}});
+
+  // Routing state never reaches the subscription.
+  AddedRemoved added_removed = watch_map_.updateWatchInterest(watch1, {"other"});
+  EXPECT_TRUE(added_removed.added_.empty());
+  EXPECT_THAT(added_removed.removed_, UnorderedElementsAre("alias1"));
+
+  expectUpdate(callbacks2_, {"canonical"});
+  update({{"canonical", {}}});
+  expectUpdate(callbacks2_, {}, {"canonical"});
+  update({}, {"canonical"});
+}
+
+TEST_F(WatchMapAliasTest, RouteKeptWhileAnyAliasOfTheWatchIsWatched) {
+  Watch* watch = addWatch(callbacks1_, {"alias1", "alias2", "other"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {"alias1", "alias2"}}});
+
+  AddedRemoved added_removed = watch_map_.updateWatchInterest(watch, {}, {"alias1"});
+  EXPECT_THAT(added_removed.removed_, UnorderedElementsAre("alias1"));
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {}}});
+
+  added_removed = watch_map_.updateWatchInterest(watch, {"other"});
+  EXPECT_THAT(added_removed.removed_, UnorderedElementsAre("alias2"));
+  update({{"canonical", {}}});
+  update({}, {"canonical"});
+}
+
+TEST_F(WatchMapAliasTest, UnsubscribingUnrelatedNameKeepsRoute) {
+  Watch* watch = addWatch(callbacks1_, {"alias", "other"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {"alias"}}});
+
+  watch_map_.updateWatchInterest(watch, {}, {"other"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {}}});
+}
+
+TEST_F(WatchMapAliasTest, WatchingCanonicalNameKeepsDeliveryAfterAliasIsDropped) {
+  Watch* watch = addWatch(callbacks1_, {"alias", "canonical"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {"alias"}}});
+
+  watch_map_.updateWatchInterest(watch, {"canonical"});
+  expectUpdate(callbacks1_, {"canonical"});
+  update({{"canonical", {}}});
+}
+
+TEST_F(WatchMapAliasTest, RemovedWatchLeavesNoRoute) {
+  Watch* watch1 = addWatch(callbacks1_, {"alias"});
+  addWatch(callbacks2_, {"alias"});
+  expectUpdate(callbacks1_, {"canonical"});
+  expectUpdate(callbacks2_, {"canonical"});
+  update({{"canonical", {"alias"}}});
+
+  watch_map_.updateWatchInterest(watch1, {});
+  watch_map_.removeWatch(watch1);
+  expectUpdate(callbacks2_, {"canonical"});
+  update({{"canonical", {}}});
+}
+
+TEST_F(WatchMapAliasTest, UnresolvedAliasIsDeliveredWithoutRoute) {
+  addWatch(callbacks1_, {"alias"});
+  // The not-found response for an alias carries no resource.
+  expectUpdate(callbacks1_, {"not_found"});
+  update({{"not_found", {"alias"}, /*has_resource=*/false}});
+
+  update({{"not_found", {}}});
+}
+
+TEST_F(WatchMapAliasTest, AliasOnlyRoutesExplicitInterest) {
+  // A catch-all wildcard watch receives everything by name and records no route.
+  Watch* wildcard = watch_map_.addWatch(callbacks1_, resource_decoder_);
+  addWatch(callbacks2_, {"alias"});
+  expectUpdate(callbacks1_, {"canonical"});
+  expectUpdate(callbacks2_, {"canonical"});
+  update({{"canonical", {"alias"}}});
+  EXPECT_TRUE(wildcard->alias_routes_.empty());
 }
 
 // TODO(adip): Add tests that use the eds cache.

@@ -9,6 +9,7 @@
 #include "source/common/config/api_version.h"
 #include "source/extensions/config_subscription/grpc/xds_mux/subscription_state.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
 
 namespace Envoy {
@@ -50,7 +51,8 @@ private:
   void addResourceStateFromServer(const envoy::service::discovery::v3::Resource& resource);
   // Updates internal state when a resource is removed by the server or expires via TTL: resets
   // an explicitly requested resource back to waitingForServer, or erases the resource from the
-  // wildcard and ambiguous state maps. Returns true if the resource was tracked in any state map.
+  // wildcard, ambiguous and aliased state maps. Returns true if the resource was tracked in any
+  // state map.
   bool removeResourceStateFromServer(absl::string_view resource_name);
 
   class ResourceState {
@@ -87,6 +89,11 @@ private:
   bool isInitialRequestForLegacyWildcard();
   // Drops the TTLs of the resources that came from the wildcard subscription.
   void clearTtlsOfWildcardResources();
+  // Tracks the version of a resource that answered one or more requested aliases. Returns false
+  // if the resource does not answer any requested alias and is not already tracked as aliased.
+  bool addAliasedResourceStateFromServer(const envoy::service::discovery::v3::Resource& resource);
+  // Drops aliased resources that no requested alias references anymore.
+  void pruneAliasedResources();
   // subscriptionUpdatePending() when explicit_wildcard_interest_ is false.
   bool legacySubscriptionUpdatePending() const;
 
@@ -106,6 +113,17 @@ private:
   // Used for storing resources that we lost interest in, but could
   // also be a part of wildcard subscription.
   absl::node_hash_map<std::string, std::string> ambiguous_resource_state_;
+  // A resource the server sent under its canonical name in answer to one or more requested
+  // aliases (Resource.aliases), e.g. a VHDS virtual host requested by domain. The key is the
+  // canonical name, which is not itself requested. aliases_ holds the requested aliases the
+  // resource answered; the entry is dropped (or becomes ambiguous) once none is requested anymore.
+  struct AliasedResourceState {
+    std::string version_;
+    absl::flat_hash_set<std::string> aliases_;
+  };
+  absl::node_hash_map<std::string, AliasedResourceState> aliased_resource_state_;
+  // The keys of requested_resource_state_, wildcard_resource_state_, ambiguous_resource_state_
+  // and aliased_resource_state_ are mutually exclusive.
 
   // Whether the owner passes a subscription to every resource as "*" (the unified mux with
   // envoy.restart_features.xds_explicit_wildcard_interest) rather than as no names (the legacy
