@@ -58,112 +58,38 @@ struct JsonParseResult {
   bool has_duplicate_key{false};
 };
 
-// SAX DOM builder that aborts immediately on the first duplicate key within any JSON object scope,
-// avoiding post-duplicate scanning and extra per-key set/copy overhead.
-class DuplicateKeyRejectingDomParser : public json::json_sax_t {
-public:
-  bool null() override {
-    emplaceValue(nullptr);
-    return true;
-  }
-  bool boolean(bool val) override {
-    emplaceValue(val);
-    return true;
-  }
-  bool number_integer(number_integer_t val) override {
-    emplaceValue(val);
-    return true;
-  }
-  bool number_unsigned(number_unsigned_t val) override {
-    emplaceValue(val);
-    return true;
-  }
-  bool number_float(number_float_t val, const string_t& /*s*/) override {
-    emplaceValue(val);
-    return true;
-  }
-  bool string(string_t& val) override {
-    emplaceValue(std::move(val));
-    return true;
-  }
-  bool binary(binary_t& val) override {
-    emplaceValue(std::move(val));
-    return true;
-  }
-
-  bool start_object(std::size_t /*elements*/) override {
-    ref_stack_.push_back(emplaceValue(json::object()));
-    return true;
-  }
-
-  bool key(string_t& val) override {
-    auto* obj = ref_stack_.back()->get_ptr<json::object_t*>();
-    auto [it, inserted] = obj->try_emplace(std::move(val));
-    if (!inserted) {
-      has_duplicate_key_ = true;
+// Parses a JSON payload while detecting duplicate keys within any JSON object scope.
+JsonParseResult parseJsonRejectingDuplicateKeys(absl::string_view input) {
+  JsonParseResult result;
+  std::vector<absl::flat_hash_set<std::string>> key_scopes;
+  const json::parser_callback_t callback = [&](int /*depth*/, json::parse_event_t event,
+                                               json& parsed) -> bool {
+    if (result.has_duplicate_key) {
       return false;
     }
-    object_element_ = &it->second;
-    return true;
-  }
-
-  bool end_object() override {
-    ref_stack_.pop_back();
-    return true;
-  }
-
-  bool start_array(std::size_t /*elements*/) override {
-    ref_stack_.push_back(emplaceValue(json::array()));
-    return true;
-  }
-
-  bool end_array() override {
-    ref_stack_.pop_back();
-    return true;
-  }
-
-  bool parse_error(std::size_t /*position*/, const std::string& /*last_token*/,
-                   const nlohmann::detail::exception& /*ex*/) override {
-    has_parse_error_ = true;
-    return false;
-  }
-
-  bool hasDuplicateKey() const { return has_duplicate_key_; }
-  bool hasParseError() const { return has_parse_error_; }
-  json takeRoot() { return std::move(root_); }
-
-private:
-  template <typename Value> json* emplaceValue(Value&& val) {
-    if (ref_stack_.empty()) {
-      root_ = std::forward<Value>(val);
-      return &root_;
+    switch (event) {
+    case json::parse_event_t::object_start:
+      key_scopes.emplace_back();
+      break;
+    case json::parse_event_t::key:
+      if (!key_scopes.empty() &&
+          !key_scopes.back().emplace(parsed.get_ref<const std::string&>()).second) {
+        result.has_duplicate_key = true;
+        return false;
+      }
+      break;
+    case json::parse_event_t::object_end:
+      if (!key_scopes.empty()) {
+        key_scopes.pop_back();
+      }
+      break;
+    default:
+      break;
     }
-    if (ref_stack_.back()->is_array()) {
-      return &ref_stack_.back()->emplace_back(std::forward<Value>(val));
-    }
-    *object_element_ = std::forward<Value>(val);
-    return object_element_;
-  }
-
-  json root_;
-  std::vector<json*> ref_stack_;
-  json* object_element_{nullptr};
-  bool has_duplicate_key_{false};
-  bool has_parse_error_{false};
-};
-
-// Parses a JSON payload while short-circuiting on the first duplicate key within any JSON object
-// scope.
-JsonParseResult parseJsonRejectingDuplicateKeys(absl::string_view input) {
-  DuplicateKeyRejectingDomParser sax;
-  const bool ok = json::sax_parse(input, &sax);
-  if (sax.hasDuplicateKey()) {
-    return {json(json::value_t::discarded), /*has_duplicate_key=*/true};
-  }
-  if (!ok || sax.hasParseError()) {
-    return {json(json::value_t::discarded), /*has_duplicate_key=*/false};
-  }
-  return {sax.takeRoot(), /*has_duplicate_key=*/false};
+    return true;
+  };
+  result.value = json::parse(input.begin(), input.end(), callback, /*allow_exceptions=*/false);
+  return result;
 }
 
 // Returns true for HTTP transport-level rejections sent before JSON-RPC decoding, which use

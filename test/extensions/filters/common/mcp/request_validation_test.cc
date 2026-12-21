@@ -1,7 +1,10 @@
+#include <string>
+
 #include "source/extensions/filters/common/mcp/request_validation.h"
 
 #include "test/test_common/utility.h"
 
+#include "absl/strings/string_view.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -46,13 +49,19 @@ TEST(McpRequestValidationTest, ValidPostAccept) {
   for (const absl::string_view accept : {
            "application/json, text/event-stream",
            "text/event-stream, application/json",
+           " , application/json, text/event-stream",
            "APPLICATION/JSON, TEXT/EVENT-STREAM",
+           "application/json; flag, text/event-stream",
            "application/json; charset=utf-8, text/event-stream; q=0.9",
+           R"(application/json; foo="a\";q=0;b", text/event-stream)",
            "*/*",
            "*/*; q=0.8",
            "application/*, text/*",
            "application/*, text/event-stream",
            "application/json, text/*",
+           // More-specific exact match overrides less-specific type wildcard q=0.
+           "application/json, application/*; q=0, text/event-stream",
+           "text/event-stream, text/*; q=0, application/json",
        }) {
     Http::TestRequestHeaderMapImpl headers{{"accept", std::string(accept)}};
     EXPECT_TRUE(isValidMcpPostAccept(headers)) << accept;
@@ -71,6 +80,7 @@ TEST(McpRequestValidationTest, InvalidPostAccept) {
 
   for (const absl::string_view accept : {
            "",
+           "   ,   ",
            "application/json",
            "text/event-stream",
            "text/plain",
@@ -81,12 +91,22 @@ TEST(McpRequestValidationTest, InvalidPostAccept) {
            "x-application/json, text/event-stream",
            "text/plain; x=*/*",
            "text/plain; param=application/json, text/plain; param=text/event-stream",
-           // q=0 exclusions must be rejected.
+           // Quoted commas must not split parameters into fake media ranges.
+           R"(text/plain; foo="x, */*, y")",
+           R"(text/plain; foo="x, application/json, text/event-stream, y")",
+           // q=0 exclusions at wildcard, type-wildcard, and exact specificities.
            "*/*; q=0",
            "application/json; q=0, text/event-stream",
            "application/json, text/event-stream; q=0.0",
            "*/*, application/json; q=0",
            "*/*, text/event-stream; q=0.000",
+           "*/*, application/*; q=0",
+           "*/*, text/*; q=0",
+           "application/json, application/json; q=0, text/event-stream",
+           // Malformed or out-of-range q values must not be treated as acceptable.
+           "application/json; q=-0.5, text/event-stream",
+           "application/json; q=2.0, text/event-stream",
+           "application/json; q=abc, text/event-stream",
        }) {
     Http::TestRequestHeaderMapImpl headers{{"accept", std::string(accept)}};
     EXPECT_FALSE(isValidMcpPostAccept(headers)) << accept;

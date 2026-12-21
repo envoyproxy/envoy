@@ -7540,7 +7540,7 @@ TEST_F(McpJsonRestBridgeFilterTest, DuplicateKeysEdgeCasesReturnParseError) {
       R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"\u006eame":"safe","name":"get_api_key"}})json",
       // Empty duplicate keys.
       R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_api_key","arguments":{"":1,"":2}}})json",
-      // Duplicate key followed by trailing malformed JSON short-circuits on duplicate key.
+      // Duplicate key followed by trailing malformed JSON still rejects as duplicate key.
       R"json({"a":1,"a":2,broken)json",
   };
 

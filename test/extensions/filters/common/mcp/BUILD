@@ -21,5 +21,6 @@ envoy_cc_test(
     deps = [
         "//source/extensions/filters/common/mcp:request_validation_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
     ],
 )

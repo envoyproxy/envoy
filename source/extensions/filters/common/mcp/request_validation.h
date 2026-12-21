@@ -13,12 +13,15 @@ namespace Mcp {
 // types such as "application/json-patch+json".
 bool isValidMcpPostContentType(const Http::RequestHeaderMap& headers);
 
-// Returns whether Accept includes both "application/json" and "text/event-stream", or "*/*".
+// Returns whether Accept permits both "application/json" and "text/event-stream" per RFC 9110
+// Section 12.5.1, matching media ranges case-insensitively across exact types, type wildcards
+// ("application/*", "text/*"), and "*/*", honoring specificity (*/* < type/* < type/subtype) and
+// rejecting q=0 or malformed q values.
 bool isValidMcpPostAccept(const Http::RequestHeaderMap& headers);
 
 // Returns whether the request headers satisfy MCP Streamable HTTP POST preconditions:
-// method is POST, Content-Type is application/json, and Accept covers both application/json and
-// text/event-stream (or */*).
+// method is POST, Content-Type is valid MCP JSON, and Accept permits both application/json and
+// text/event-stream.
 bool isValidMcpPostRequest(const Http::RequestHeaderMap& headers);
 
 } // namespace Mcp
