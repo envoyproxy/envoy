@@ -32,6 +32,23 @@ envoy_cc_library(
     ],
 )
 
+envoy_cc_library(
+    name = "overload_exemption_lib",
+    srcs = ["overload_exemption.cc"],
+    hdrs = ["overload_exemption.h"],
+    deps = [
+        "//envoy/http:filter_interface",
+        "//envoy/http:header_map_interface",
+        "//envoy/matcher:matcher_interface",
+        "//envoy/registry",
+        "//envoy/server:factory_context_interface",
+        "//envoy/stream_info:stream_info_interface",
+        "//source/common/matcher:matcher_lib",
+        "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
+        "@xds//xds/type/matcher/v3:pkg_cc_proto",
+    ],
+)
+
 envoy_cc_extension(
     name = "config",
     srcs = ["config.cc"],
@@ -42,6 +59,7 @@ envoy_cc_extension(
     ],
     deps = [
         ":forward_client_cert_details_lib",
+        ":overload_exemption_lib",
         "//envoy/config:config_provider_manager_interface",
         "//envoy/filesystem:filesystem_interface",
         "//envoy/http:codec_interface",
@@ -74,7 +92,6 @@ envoy_cc_extension(
         "//source/common/http/http3:codec_stats_lib",
         "//source/common/json:json_loader_lib",
         "//source/common/local_reply:local_reply_lib",
-        "//source/common/matcher:field_matcher_lib",
         "//source/common/matcher:matcher_lib",
         "//source/common/network:cidr_range_lib",
         "//source/common/protobuf:utility_lib",
@@ -95,6 +112,5 @@ envoy_cc_extension(
         "@envoy_api//envoy/extensions/request_id/uuid/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/tracing/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/v3:pkg_cc_proto",
-        "@xds//xds/type/matcher/v3:pkg_cc_proto",
     ],
 )

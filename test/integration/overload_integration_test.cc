@@ -28,14 +28,22 @@ using testing::HasSubstr;
 
 namespace {
 constexpr absl::string_view ProbeHeaderExemption = R"EOF(
-  single_predicate:
-    input:
-      name: envoy.matching.inputs.request_headers
-      typed_config:
-        "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-        header_name: x-health-probe
-    value_match:
-      exact: "true"
+  matcher_list:
+    matchers:
+    - predicate:
+        single_predicate:
+          input:
+            name: envoy.matching.inputs.request_headers
+            typed_config:
+              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+              header_name: x-health-probe
+          value_match:
+            exact: "true"
+      on_match:
+        action:
+          name: bypass_overload
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.BypassOverload
 )EOF";
 } // namespace
 
