@@ -137,14 +137,15 @@ void createHttpCheck(benchmark::State& state,
   }
 }
 
-// A request checked against an allow list of 36 case-insensitive names. It keeps the five request
-// headers the list names and the three pseudo-headers the HTTP service always sends.
+// A request checked against an allow list of 36 names, case-insensitive when the argument is 1. It
+// keeps the five request headers the list names and the three pseudo-headers the HTTP service always
+// sends.
 void bmCreateHttpCheckExactAllowlist(benchmark::State& state) {
   envoy::type::matcher::v3::ListStringMatcher allowed_headers;
-  addExactPatterns(allowed_headers, allowedRequestHeaderNames(), true);
+  addExactPatterns(allowed_headers, allowedRequestHeaderNames(), state.range(0) != 0);
   createHttpCheck(state, allowed_headers, 8);
 }
-BENCHMARK(bmCreateHttpCheckExactAllowlist);
+BENCHMARK(bmCreateHttpCheckExactAllowlist)->ArgName("ignore_case")->Arg(0)->Arg(1);
 
 // A request checked against the four headers that the HTTP service always sends.
 void bmCreateHttpCheckDefaultAllowlist(benchmark::State& state) {
@@ -161,16 +162,17 @@ void bmCreateHttpCheckPrefixAllowlist(benchmark::State& state) {
 BENCHMARK(bmCreateHttpCheckPrefixAllowlist);
 
 // Matches the headers of an OK authorization response as the HTTP client does, against an
-// allowed_upstream_headers and a dynamic_metadata_from_headers list of 34 case-insensitive names,
-// with the other two lists empty.
+// allowed_upstream_headers and a dynamic_metadata_from_headers list of 34 names, case-insensitive
+// when the argument is 1, with the other two lists empty.
 void bmMatchAuthzResponseHeaders(benchmark::State& state) {
+  const bool ignore_case = state.range(0) != 0;
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
   envoy::extensions::filters::http::ext_authz::v3::ExtAuthz config;
   auto* authorization_response = config.mutable_http_service()->mutable_authorization_response();
   addExactPatterns(*authorization_response->mutable_allowed_upstream_headers(),
-                   allowedUpstreamHeaderNames(), true);
+                   allowedUpstreamHeaderNames(), ignore_case);
   addExactPatterns(*authorization_response->mutable_dynamic_metadata_from_headers(),
-                   allowedUpstreamHeaderNames(), true);
+                   allowedUpstreamHeaderNames(), ignore_case);
   const ClientConfig client_config(config, 250, "", context);
   Http::ResponseHeaderMapPtr headers = Http::ResponseHeaderMapImpl::create();
   for (const auto& [key, value] : authzResponseHeaders()) {
@@ -203,7 +205,7 @@ void bmMatchAuthzResponseHeaders(benchmark::State& state) {
     benchmark::DoNotOptimize(match());
   }
 }
-BENCHMARK(bmMatchAuthzResponseHeaders);
+BENCHMARK(bmMatchAuthzResponseHeaders)->ArgName("ignore_case")->Arg(0)->Arg(1);
 
 } // namespace
 } // namespace ExtAuthz

@@ -15,6 +15,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/mocks/stream_info/mocks.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -841,6 +842,40 @@ TEST(HeaderKeyMatcherTest, MatchesLikeEachPatternInTurn) {
   EXPECT_FALSE(matcher.matches("X-Exact"));
   EXPECT_FALSE(matcher.matches("x-caf\xc3\xa9"));
   EXPECT_FALSE(matcher.matches(":METHOD"));
+}
+
+// A pattern that StringMatcherImpl refuses still fails the matcher, whatever its kind.
+TEST(HeaderKeyMatcherTest, InvalidPatternThrows) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  envoy::type::matcher::v3::ListStringMatcher unset;
+  unset.add_patterns()->set_exact("x-exact");
+  unset.add_patterns();
+  EXPECT_THROW_WITH_REGEX(HeaderKeyMatcher matcher(unset, context), EnvoyException,
+                          "Configuration must define a matcher");
+
+  envoy::type::matcher::v3::ListStringMatcher regex_ignore_case;
+  regex_ignore_case.add_patterns()->set_exact("x-exact");
+  auto* regex = regex_ignore_case.add_patterns();
+  regex->mutable_safe_regex()->set_regex("x-re[0-9]+");
+  regex->set_ignore_case(true);
+  EXPECT_THROW_WITH_MESSAGE(HeaderKeyMatcher matcher(regex_ignore_case, context), EnvoyException,
+                            "ignore_case has no effect for safe_regex.");
+}
+
+// A key that a case-insensitive pattern names, and that the HTTP service also always sends as a
+// case-sensitive key, matches in any case.
+TEST(HeaderKeyMatcherTest, IgnoreCasePatternForAnAlwaysSentKey) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  envoy::type::matcher::v3::ListStringMatcher list;
+  auto* pattern = list.add_patterns();
+  pattern->set_exact("Authorization");
+  pattern->set_ignore_case(true);
+
+  const MatcherSharedPtr matcher = CheckRequestUtils::toRequestMatchers(list, true, context);
+  EXPECT_TRUE(matcher->matches("authorization"));
+  EXPECT_TRUE(matcher->matches("AUTHORIZATION"));
+  EXPECT_TRUE(matcher->matches(":method"));
+  EXPECT_FALSE(matcher->matches(":METHOD"));
 }
 
 TEST(HeaderKeyMatcherTest, ExactPatternsOnly) {

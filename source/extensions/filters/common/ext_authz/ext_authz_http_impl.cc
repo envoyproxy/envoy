@@ -9,7 +9,6 @@
 
 #include "source/common/common/enum_to_int.h"
 #include "source/common/common/fmt.h"
-#include "source/common/common/matchers.h"
 #include "source/common/http/async_client_impl.h"
 #include "source/common/http/codes.h"
 #include "source/common/http/utility.h"

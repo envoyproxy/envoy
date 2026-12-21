@@ -19,13 +19,16 @@
 #include "envoy/tracing/tracer.h"
 #include "envoy/upstream/cluster_manager.h"
 
+#include "source/common/common/hash.h"
 #include "source/common/common/logger.h"
 #include "source/common/common/matchers.h"
-#include "source/common/common/utility.h"
 #include "source/common/http/async_client_impl.h"
 #include "source/common/singleton/const_singleton.h"
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/hash/hash.h"
+#include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -70,10 +73,27 @@ public:
   bool matches(absl::string_view key) const override;
 
 private:
+  // The hash set uses a custom hash as is, and djb2 alone leaves short keys and keys that differ
+  // only in their last characters in a few buckets, so its result is mixed again.
+  struct CaseInsensitiveHash {
+    using is_transparent = void; // NOLINT(readability-identifier-naming)
+    size_t operator()(absl::string_view key) const {
+      return absl::HashOf(HashUtil::djb2CaseInsensitiveHash(key));
+    }
+  };
+
+  struct CaseInsensitiveEqual {
+    using is_transparent = void; // NOLINT(readability-identifier-naming)
+    bool operator()(absl::string_view lhs, absl::string_view rhs) const {
+      return absl::EqualsIgnoreCase(lhs, rhs);
+    }
+  };
+
   // The exact patterns are kept in hash sets, so a key costs a lookup per set rather than a match
   // per pattern.
   absl::flat_hash_set<std::string> exact_keys_;
-  StringUtil::CaseUnorderedSet exact_keys_ignore_case_;
+  absl::flat_hash_set<std::string, CaseInsensitiveHash, CaseInsensitiveEqual>
+      exact_keys_ignore_case_;
   // Every other pattern.
   std::vector<Matchers::StringMatcherPtr> matchers_;
 };
