@@ -174,6 +174,52 @@ TEST_P(WasmHttpFilterTest, AsyncCallNoContextPropagation) {
   EXPECT_NE(callbacks, nullptr);
 }
 
+// The request has a null span when it is not traced, which may be the singleton or a separately
+// allocated one, as returned by some tracers. No headers are replaced in either case.
+TEST_P(WasmHttpFilterTest, AsyncCallNullActiveSpan) {
+  Tracing::NullSpan allocated_null_span;
+  for (Tracing::NullSpan* null_span : {&Tracing::NullSpan::instance(), &allocated_null_span}) {
+    setupTest("async_call");
+    setupFilter();
+    ON_CALL(decoder_callbacks_, activeSpan()).WillByDefault(ReturnRef(*null_span));
+
+    Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+    Http::MockAsyncClientRequest request(&cluster_manager_.thread_local_cluster_.async_client_);
+    Http::AsyncClient::Callbacks* callbacks = nullptr;
+    cluster_manager_.initializeThreadLocalClusters({"cluster"});
+    EXPECT_CALL(cluster_manager_.thread_local_cluster_, httpAsyncClient());
+    EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
+        .WillOnce(
+            [&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                const Http::AsyncClient::RequestOptions& options) -> Http::AsyncClient::Request* {
+              EXPECT_EQ(options.parent_span_, nullptr);
+              EXPECT_EQ(
+                  message->headers().get(Http::LowerCaseString{"b3"})[0]->value().getStringView(),
+                  "plugin");
+              callbacks = &cb;
+              return &request;
+            });
+
+    EXPECT_CALL(filter(), log_(spdlog::level::debug, Eq("response")));
+    EXPECT_CALL(filter(), log_(spdlog::level::info, Eq(":status -> 200")));
+    EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")))
+        .WillOnce([&](uint32_t, absl::string_view) -> proxy_wasm::WasmResult {
+          Http::ResponseMessagePtr response_message(new Http::ResponseMessageImpl(
+              Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
+          response_message->body().add("response");
+          NiceMock<Tracing::MockSpan> span;
+          Http::TestResponseHeaderMapImpl response_header{{":status", "200"}};
+          callbacks->onBeforeFinalizeUpstreamSpan(span, &response_header);
+          callbacks->onSuccess(request, std::move(response_message));
+          return proxy_wasm::WasmResult::Ok;
+        });
+    EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+              filter().decodeHeaders(request_headers, false));
+
+    EXPECT_NE(callbacks, nullptr);
+  }
+}
+
 TEST_P(WasmHttpFilterTest, AsyncCallNoClientSpan) {
   setSpanMode(SpanMode::NotSampled);
   setupTest("async_call");

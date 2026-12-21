@@ -900,7 +900,9 @@ Tracing::Span* Context::parentSpanForAsyncCall() {
   }
   // Without tracing for the request there is no span to parent, and no trace context to inject.
   auto& active_span = stream_context->decoder_callbacks_->activeSpan();
-  if (&active_span == &Tracing::NullSpan::instance()) {
+  // Tracers may also return separately allocated null spans, so the type is checked, not the
+  // address of the singleton.
+  if (dynamic_cast<Tracing::NullSpan*>(&active_span) != nullptr) {
     return nullptr;
   }
   // The async clients always inject the trace context of their span, so the calls are not traced
