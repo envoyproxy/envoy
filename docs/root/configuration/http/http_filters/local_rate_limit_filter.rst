@@ -203,8 +203,9 @@ Completion accounting works with process-wide and per-connection buckets. Reques
 rate limit response headers reflect the request-path decision; completion accounting does not
 change the response or increment request counters again.
 
-As with the global rate limit filter, completion actions also run when the request was rejected
-by the rate limit filter. Stream information such as ``%BYTES_SENT%`` includes usage from a local
+As with the global rate limit filter, completion actions in ``CONSUME`` mode also run when the
+request was rejected by the rate limit filter. ``PEEK``-mode configurations skip completion actions
+when this filter rejects the request locally. Stream information such as ``%BYTES_SENT%`` includes usage from a local
 rate limit response. To account for upstream-reported usage, use a response header such as
 ``%RESP(x-usage)%`` that is present only when the upstream reports a cost. A missing header
 drops the descriptor and logs a warning.
@@ -218,7 +219,8 @@ Set :ref:`request_mode
 ``PEEK`` ignores ``token_bucket`` and ``always_consume_default_token_bucket``, and allows requests
 when no descriptor matches a bucket. Per-route ``PEEK`` configurations can omit ``token_bucket``.
 Pair ``PEEK`` with ``apply_on_stream_done`` rules in ``rate_limits`` to deduct actual cost at
-stream completion. Without completion rules a peeked bucket never drains. Concurrent in-flight
+stream completion. Without completion rules a peeked bucket never drains. ``PEEK``-mode
+configurations skip ``apply_on_stream_done`` when this filter rejects the request locally. Concurrent in-flight
 requests can overshoot a bucket before stream completion, and completion overdraft caps recorded
 debt at ``max_tokens``.
 

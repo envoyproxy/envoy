@@ -2369,11 +2369,15 @@ rate_limits:
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(resp_headers, false));
     EXPECT_EQ("", resp_headers.get_("x-ratelimit-remaining"));
 
-    // Stream completion never invokes the consumer.
+    // Stream completion never invokes the consumer and skips PEEK-mode charging on local 429.
     Http::TestRequestHeaderMapImpl done_headers{{"x-done", "healthy"}};
     setStreamHeaders(&done_headers, nullptr);
     filter_->onDestroy();
     EXPECT_EQ(calls->size(), 1);
+    std::vector<RateLimit::Descriptor> healthy_desc{{{{"target", "healthy"}}}};
+    auto healthy_res = config_->evaluateDescriptors(healthy_desc, nullptr);
+    ASSERT_NE(nullptr, healthy_res.token_bucket_context);
+    EXPECT_EQ(5U, healthy_res.token_bucket_context->remainingTokens());
 
     // Forced Reject on a raw Ok result: 429 without Retry-After or X-RateLimit-* headers.
     Http::TestRequestHeaderMapImpl ok_req{{"x-target", "healthy"}};
@@ -2740,6 +2744,173 @@ token_bucket:
   filter_->onDestroy();
   std::vector<RateLimit::Descriptor> desc_b{{{{"target", "route_b"}}}};
   EXPECT_FALSE(route_b->evaluateDescriptors(desc_b, nullptr).allowed);
+}
+
+TEST_F(DescriptorFilterTest, PeekLocalRejectionSkipsStreamDoneAndPreservesConsumeLevel) {
+  // 1) Single-config PEEK with wildcard LRU size 1: rejecting an exhausted key must skip
+  // onDestroy() so it neither deducts tokens nor allocates/evicts LRU entries.
+  {
+    setUpTest(R"EOF(
+stat_prefix: test
+request_mode: PEEK
+max_dynamic_descriptors: 1
+filter_enabled:
+  runtime_key: test_enabled
+  default_value:
+    numerator: 100
+    denominator: HUNDRED
+filter_enforced:
+  runtime_key: test_enforced
+  default_value:
+    numerator: 100
+    denominator: HUNDRED
+descriptors:
+- entries:
+  - key: user
+  token_bucket:
+    max_tokens: 1
+    tokens_per_fill: 1
+    fill_interval: 60s
+rate_limits:
+- actions:
+  - request_headers:
+      header_name: x-user
+      descriptor_key: user
+- apply_on_stream_done: true
+  actions:
+  - request_headers:
+      header_name: x-done
+      descriptor_key: user
+)EOF");
+    std::vector<RateLimit::Descriptor> alice{{{{"user", "alice"}}}};
+    config_->consumeDescriptors(alice);
+
+    Http::TestRequestHeaderMapImpl req_headers{{"x-user", "alice"}, {"x-done", "bob"}};
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(req_headers, false));
+    setStreamHeaders(&req_headers, nullptr);
+    filter_->onDestroy();
+
+    // If onDestroy() had inserted "bob", "alice" would have been evicted from the size-1 LRU cache
+    // and would peek as a fresh 1-token bucket.
+    EXPECT_FALSE(config_->evaluateDescriptors(alice, nullptr).allowed);
+  }
+
+  // 2) Mixed ALL_LEVELS stack: on a local 429, PEEK levels skip apply_on_stream_done while legacy
+  // CONSUME levels still run apply_on_stream_done.
+  {
+    setUpTest(R"EOF(
+stat_prefix: test
+token_bucket:
+  max_tokens: 10
+  tokens_per_fill: 10
+  fill_interval: 60s
+filter_enabled:
+  runtime_key: test_enabled
+  default_value:
+    numerator: 100
+    denominator: HUNDRED
+filter_enforced:
+  runtime_key: test_enforced
+  default_value:
+    numerator: 100
+    denominator: HUNDRED
+descriptors:
+- entries:
+  - key: done
+    value: filter
+  token_bucket:
+    max_tokens: 5
+    tokens_per_fill: 5
+    fill_interval: 60s
+rate_limits:
+- apply_on_stream_done: true
+  actions:
+  - generic_key:
+      descriptor_key: done
+      descriptor_value: filter
+)EOF");
+    envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit route_proto;
+    TestUtility::loadFromYaml(R"EOF(
+stat_prefix: test
+request_mode: PEEK
+rate_limits_override_option: ALL_LEVELS
+filter_enabled:
+  runtime_key: test_enabled
+  default_value:
+    numerator: 100
+    denominator: HUNDRED
+filter_enforced:
+  runtime_key: test_enforced
+  default_value:
+    numerator: 100
+    denominator: HUNDRED
+descriptors:
+- entries:
+  - key: target
+    value: route_check
+  token_bucket:
+    max_tokens: 1
+    tokens_per_fill: 1
+    fill_interval: 60s
+- entries:
+  - key: done
+    value: route
+  token_bucket:
+    max_tokens: 1
+    tokens_per_fill: 1
+    fill_interval: 60s
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_key: target
+      descriptor_value: route_check
+- apply_on_stream_done: true
+  actions:
+  - generic_key:
+      descriptor_key: done
+      descriptor_value: route
+)EOF",
+                              route_proto);
+    absl::Status status = absl::OkStatus();
+    auto route_cfg = std::make_shared<FilterConfig>(
+        route_proto, factory_context_, *stats_.rootScope(), status, /*per_route=*/true);
+    ASSERT_TRUE(status.ok()) << status;
+    route_cfg->consumeDescriptors({{{{"target", "route_check"}}}});
+
+    ON_CALL(decoder_callbacks_, perFilterConfigs())
+        .WillByDefault(Return(Router::RouteSpecificFilterConfigs{route_cfg.get()}));
+
+    Http::TestRequestHeaderMapImpl req_headers;
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(req_headers, false));
+    setStreamHeaders(&req_headers, nullptr);
+    filter_->onDestroy();
+
+    // PEEK route level skipped completion accounting (1 token left).
+    EXPECT_TRUE(route_cfg->evaluateDescriptors({{{{"done", "route"}}}}, nullptr).allowed);
+    // Legacy CONSUME filter level ran completion accounting (5 -> 4 tokens).
+    auto filter_done = config_->requestAllowed({{{{"done", "filter"}}}});
+    ASSERT_NE(nullptr, filter_done.token_bucket_context);
+    EXPECT_EQ(3U, filter_done.token_bucket_context->remainingTokens());
+
+    // 3) MOST_SPECIFIC_ONLY with PEEK-only stream-done rule returns early without reading headers.
+    route_proto.set_rate_limits_override_option(
+        envoy::extensions::common::ratelimit::v3::MOST_SPECIFIC_ONLY);
+    status = absl::OkStatus();
+    auto peek_only_cfg = std::make_shared<FilterConfig>(
+        route_proto, factory_context_, *stats_.rootScope(), status, /*per_route=*/true);
+    ASSERT_TRUE(status.ok()) << status;
+    peek_only_cfg->consumeDescriptors({{{{"target", "route_check"}}}});
+    ON_CALL(decoder_callbacks_2_, perFilterConfigs())
+        .WillByDefault(Return(Router::RouteSpecificFilterConfigs{peek_only_cfg.get()}));
+    EXPECT_CALL(decoder_callbacks_2_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_2_->decodeHeaders(req_headers, false));
+    EXPECT_CALL(decoder_callbacks_2_, requestHeaders()).Times(0);
+    filter_2_->onDestroy();
+    EXPECT_TRUE(peek_only_cfg->evaluateDescriptors({{{{"done", "route"}}}}, nullptr).allowed);
+  }
 }
 
 } // namespace LocalRateLimitFilter

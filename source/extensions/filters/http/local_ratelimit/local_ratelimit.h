@@ -280,6 +280,8 @@ private:
   bool rate_limit_enabled_{false};
   // Whether a response_consumer triggered clearRouteCache() during decodeHeaders().
   bool route_cache_cleared_{false};
+  // Whether this filter rejected the request locally via sendLocalReply() during decodeHeaders().
+  bool locally_rejected_{false};
 
   VhRateLimitOptions vh_rate_limits_;
 };
