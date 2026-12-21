@@ -23,7 +23,7 @@ option (xds.annotations.v3.file_status).work_in_progress = true;
 // For an overview of the Golang HTTP filter please see the :ref:`configuration reference documentation <config_http_filters_golang>`.
 // [#extension: envoy.filters.http.golang]
 
-// [#next-free-field: 7]
+// [#next-free-field: 8]
 message Config {
   // The meanings are as follows:
   //
@@ -36,6 +36,16 @@ message Config {
     MERGE_VIRTUALHOST_ROUTER_FILTER = 0;
     MERGE_VIRTUALHOST_ROUTER = 1;
     OVERRIDE = 3;
+  }
+
+  // What the filter does with the stream after the Go plugin panics and the panic is recovered.
+  enum PanicPolicy {
+    // Send a ``500`` local reply.
+    LOCAL_REPLY = 0;
+
+    // Continue the filter chain as if the plugin had returned ``Continue``, and do not call the
+    // plugin again for the rest of the stream, except to destroy it.
+    CONTINUE = 1;
   }
 
   // Globally unique ID for a dynamic library file.
@@ -83,6 +93,15 @@ message Config {
   // See :repo:`StreamFilter API <contrib/golang/common/go/api/filter.go>`
   // for more information about how to access secrets from Go.
   repeated transport_sockets.tls.v3.SdsSecretConfig generic_secrets = 6;
+
+  // What the filter does when the Go plugin panics and the panic is recovered. Defaults to
+  // ``LOCAL_REPLY``.
+  //
+  // With ``CONTINUE``, the request or response goes on as the plugin left it, so header and body
+  // changes made before the panic are kept. The ``panic_continued`` counter is incremented next to
+  // ``panic_error``. A panic outside the plugin's callbacks that the plugin does not recover still
+  // crashes the process.
+  PanicPolicy panic_policy = 7 [(validate.rules).enum = {defined_only: true}];
 }
 
 message RouterPlugin {

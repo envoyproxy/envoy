@@ -19,6 +19,7 @@
 
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/active_quic_listener.h"
+#include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/quic/server_codec_impl.h"
 
 #include "quiche/quic/test_tools/quic_session_peer.h"
@@ -45,7 +46,9 @@ using testing::AssertionSuccess;
 
 namespace Envoy {
 
-FakeUpstream::FakeListener::FakeListener(FakeUpstream& parent, bool is_quic)
+FakeUpstream::FakeListener::FakeListener(
+    FakeUpstream& parent, const Network::DownstreamTransportSocketFactory& transport_socket_factory,
+    bool is_quic)
     : parent_(parent), name_("fake_upstream"), init_manager_(nullptr),
       listener_info_(std::make_shared<testing::NiceMock<Network::MockListenerInfo>>()) {
   if (is_quic) {
@@ -54,13 +57,18 @@ FakeUpstream::FakeListener::FakeListener(FakeUpstream& parent, bool is_quic)
     context_ =
         std::make_unique<testing::NiceMock<Server::Configuration::MockListenerFactoryContext>>();
     auto creation_status = absl::OkStatus();
+    const auto& quic_factory =
+        dynamic_cast<const Quic::QuicServerTransportSocketFactory&>(transport_socket_factory);
     udp_listener_config_.listener_factory_ = std::make_unique<Quic::ActiveQuicListenerFactory>(
         parent_.quic_options_, 1, parent_.quic_stat_names_, parent_.validation_visitor_, *context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms(
+            quic_factory.certificateCompression(), true),
         creation_status);
     ASSERT(creation_status.ok());
     // Initialize QUICHE flags.
     quiche::FlagRegistry::getInstance();
 #else
+    UNREFERENCED_PARAMETER(transport_socket_factory);
     ASSERT(false, "Running a test that requires QUIC without compiling QUIC");
 #endif
   } else {
@@ -386,6 +394,32 @@ void FakeStream::startGrpcStream(bool send_headers) {
 void FakeStream::finishGrpcStream(Grpc::Status::GrpcStatus status) {
   encodeTrailers(Http::TestResponseTrailerMapImpl{
       {"grpc-status", std::to_string(static_cast<uint32_t>(status))}});
+}
+
+AssertionResult FakeStream::waitForGrpcFrame(Event::Dispatcher& client_dispatcher,
+                                             milliseconds timeout) {
+  Event::TestTimeSystem::RealTimeBound bound(timeout);
+  absl::MutexLock lock(lock_);
+  while (decoded_grpc_frames_.empty()) {
+    if (body_.length() == 0 &&
+        !waitForWithDispatcherRun(
+            time_system_, lock_,
+            [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) { return body_.length() > 0; },
+            client_dispatcher, bound.timeLeft()) &&
+        body_.length() == 0) {
+      return AssertionFailure() << (grpc_decoder_.hasBufferedData()
+                                        ? "Timed out waiting for end of gRPC message."
+                                        : "Timed out waiting for start of gRPC message.");
+    }
+    // Decode outside absl::Condition because absl::Mutex may evaluate predicates on the unlocking
+    // thread. decode() drains body_ on OkStatus(), so each iteration makes progress.
+    const absl::Status status = grpc_decoder_.decode(body_, decoded_grpc_frames_);
+    if (!status.ok()) {
+      return AssertionFailure() << "Couldn't decode gRPC data frame (" << status.message()
+                                << "): " << body_.toString();
+    }
+  }
+  return AssertionSuccess();
 }
 
 class TestHttp1ServerConnectionImpl : public Http::Http1::ServerConnectionImpl {
@@ -796,7 +830,7 @@ FakeUpstream::FakeUpstream(Network::DownstreamTransportSocketFactoryPtr&& transp
       dispatcher_(api_->allocateDispatcher("fake_upstream")),
       handler_(new Server::ConnectionHandlerImpl(*dispatcher_, 0)), config_(config),
       read_disable_on_new_connection_(true), enable_half_close_(config.enable_half_close_),
-      listener_(*this, http_type_ == Http::CodecType::HTTP3),
+      listener_(*this, *transport_socket_factory, http_type_ == Http::CodecType::HTTP3),
       filter_chain_(Network::Test::createEmptyFilterChain(std::move(transport_socket_factory))),
       stats_scope_(stats_store_.createScope("test_server_scope")) {
   socket_factories_.emplace_back(std::make_unique<FakeListenSocketFactory>(socket_));

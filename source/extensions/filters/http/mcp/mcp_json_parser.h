@@ -147,6 +147,9 @@ public:
   // Check if duplicate keys were detected
   bool hasDuplicateKeys() const { return has_duplicate_keys_; }
 
+  // Check if a top-level MCP/JSON-RPC key ("jsonrpc" or "method") was seen
+  bool hasSeenMcpKey() const { return has_seen_mcp_key_; }
+
   // Finalize extraction after parsing complete
   void finalizeExtraction();
 
@@ -235,6 +238,7 @@ private:
 
   // Duplicate key detection
   bool has_duplicate_keys_{false};
+  bool has_seen_mcp_key_{false};
   std::vector<absl::flat_hash_set<std::string>> scope_key_sets_;
 
   // Validation
@@ -282,6 +286,9 @@ public:
 
   // Check if duplicate keys were detected
   bool hasDuplicateKeys() const;
+
+  // Check if a top-level MCP/JSON-RPC key ("jsonrpc" or "method") was seen
+  bool hasSeenMcpKey() const;
 
   // Check if all required fields have been collected
   bool hasAllRequiredFields();
