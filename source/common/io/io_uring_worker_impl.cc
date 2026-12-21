@@ -504,8 +504,8 @@ void IoUringServerSocket::enableCloseEvent(bool enable) {
     return;
   }
   if (status_ == ReadDisabled && read_error_.has_value() && *read_error_ == 0) {
-    // The last receive already consumed the FIN, so the watch cannot observe it. Raise the close
-    // event as the watch would for a FIN still in the kernel.
+    // The last receive already retained the EOF, and the watch stays disarmed while one is
+    // retained. Raise the close event as the watch would for a FIN still in the kernel.
     early_close_pending_ = true;
     injectReadNotification();
     return;
