@@ -6380,6 +6380,9 @@ public:
     // Add default mock for requestBodyBufferLimit which is called during router initialization.
     EXPECT_CALL(callbacks_.route_->route_entry_, requestBodyBufferLimit())
         .WillRepeatedly(Return(std::numeric_limits<uint64_t>::max()));
+    // Mirror policies are sampled with an independent random draw per policy;
+    // default the draw to 43 so existing expectations on the sampled value hold.
+    ON_CALL(random_, random()).WillByDefault(Return(43));
     // Recreate router filter so it latches the correct value of streaming shadow.
     router_ = std::make_unique<RouterTestFilter>(config_, config_->default_stats_);
     router_->setDecoderFilterCallbacks(callbacks_);
@@ -6540,6 +6543,54 @@ TEST_P(RouterShadowingTest, StreamingShadow) {
   router_->decodeTrailers(trailers);
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
+
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers), true);
+  EXPECT_TRUE(verifyHostUpstreamStats(1, 0));
+}
+
+// Each mirror policy should be sampled with an independent random draw, not
+// the shared stream ID. Regression test for
+// https://github.com/envoyproxy/envoy/issues/49342
+TEST_P(RouterShadowingTest, MirrorPoliciesSampleIndependently) {
+  if (!streaming_shadow_) {
+    GTEST_SKIP();
+  }
+  ShadowPolicyPtr policy = makeShadowPolicy("foo", "", "bar");
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(policy);
+  policy = makeShadowPolicy("fizz", "", "buzz");
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(policy);
+  ON_CALL(callbacks_, streamId()).WillByDefault(Return(43));
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  // Independent coin flips: first policy judged by 10, second by 90. Neither
+  // is the shared stream ID (43).
+  EXPECT_CALL(random_, random()).WillOnce(Return(10)).WillOnce(Return(90));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("bar", testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(0)),
+                     10))
+      .WillOnce(Return(true));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("buzz",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(0)), 90))
+      .WillOnce(Return(true));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  NiceMock<Http::MockAsyncClient> foo_client;
+  NiceMock<Http::MockAsyncClientOngoingRequest> foo_request(&foo_client);
+  EXPECT_CALL(*shadow_writer_, streamingShadow_("foo", _, _)).WillOnce(Return(&foo_request));
+  NiceMock<Http::MockAsyncClient> fizz_client;
+  NiceMock<Http::MockAsyncClientOngoingRequest> fizz_request(&fizz_client);
+  EXPECT_CALL(*shadow_writer_, streamingShadow_("fizz", _, _)).WillOnce(Return(&fizz_request));
+
+  router_->decodeHeaders(headers, false);
 
   Http::ResponseHeaderMapPtr response_headers(
       new Http::TestResponseHeaderMapImpl{{":status", "200"}});
