@@ -70,8 +70,8 @@ public:
   bool matches(absl::string_view key) const override;
 
 private:
-  // The exact patterns, which make up most header lists, are kept in hash sets, so a key costs a
-  // lookup per set rather than a match per pattern.
+  // The exact patterns are kept in hash sets, so a key costs a lookup per set rather than a match
+  // per pattern.
   absl::flat_hash_set<std::string> exact_keys_;
   StringUtil::CaseUnorderedSet exact_keys_ignore_case_;
   // Every other pattern.

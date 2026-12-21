@@ -49,7 +49,7 @@ std::vector<std::pair<std::string, std::string>> requestHeaders() {
           {"x-example-tenant-id", "1234567890"}};
 }
 
-// An allow list of 36 header names, of the lengths request allow lists hold.
+// An allow list of 36 header names.
 std::vector<std::string> allowedRequestHeaderNames() {
   std::vector<std::string> names{"authorization", "cookie", "referer", "sec-fetch-dest",
                                  "x-forwarded-client-cert"};
@@ -122,7 +122,8 @@ void createHttpCheck(benchmark::State& state,
                                        allowed_headers_matcher, nullptr);
   };
 
-  // A benchmark test passes on SkipWithError, so a matcher that kept the wrong headers must abort.
+  // A benchmark test passes on SkipWithError, so a matcher that kept the wrong number of headers
+  // must abort.
   envoy::service::auth::v3::CheckRequest first_request;
   check(first_request);
   const int kept = first_request.attributes().request().http().headers_size();
@@ -191,8 +192,8 @@ void bmMatchAuthzResponseHeaders(benchmark::State& state) {
     return matched;
   };
 
-  // A benchmark test passes on SkipWithError, so a matcher that matched the wrong headers must
-  // abort. Each of the two lists matches the 15 routing decision headers.
+  // A benchmark test passes on SkipWithError, so a matcher that matched the wrong number of headers
+  // must abort. Each of the two lists matches the 15 routing decision headers.
   const size_t expected_matches = 30;
   const size_t first_matched = match();
   RELEASE_ASSERT(first_matched == expected_matches,
