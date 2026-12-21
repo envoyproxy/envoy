@@ -22,6 +22,9 @@ public:
   // Overload action to stop accepting new HTTP requests.
   const std::string StopAcceptingRequests = "envoy.overload_actions.stop_accepting_requests";
 
+  // Overload action to fail the admin readiness check.
+  const std::string FailReadiness = "envoy.overload_actions.fail_readiness";
+
   // Overload action to disable http keepalive (for HTTP1.x).
   const std::string DisableHttpKeepAlive = "envoy.overload_actions.disable_http_keepalive";
 
@@ -47,14 +50,10 @@ public:
   // This should be kept current with the Overload actions available.
   // This is the last member of this class to duplicating the strings with
   // proper lifetime guarantees.
-  const std::array<absl::string_view, 8> WellKnownActions = {StopAcceptingRequests,
-                                                             DisableHttpKeepAlive,
-                                                             StopAcceptingConnections,
-                                                             RejectIncomingConnections,
-                                                             ShrinkHeap,
-                                                             ReduceTimeouts,
-                                                             ResetStreams,
-                                                             CloseIdleHttpConnections};
+  const std::array<absl::string_view, 9> WellKnownActions = {
+      StopAcceptingRequests,     FailReadiness, DisableHttpKeepAlive, StopAcceptingConnections,
+      RejectIncomingConnections, ShrinkHeap,    ReduceTimeouts,       ResetStreams,
+      CloseIdleHttpConnections};
 };
 
 using OverloadActionNames = ConstSingleton<OverloadActionNameValues>;

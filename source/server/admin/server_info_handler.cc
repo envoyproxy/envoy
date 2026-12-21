@@ -1,6 +1,7 @@
 #include "source/server/admin/server_info_handler.h"
 
 #include "envoy/admin/v3/memory.pb.h"
+#include "envoy/server/overload/overload_manager.h"
 
 #include "source/common/http/headers.h"
 #include "source/common/memory/stats.h"
@@ -72,6 +73,15 @@ Http::Code ServerInfoHandler::handlerReady(Http::ResponseHeaderMap&, Buffer::Ins
                                            AdminStream&) {
   const envoy::admin::v3::ServerInfo::State state =
       Utility::serverState(server_.initManager().state(), server_.healthCheckFailed());
+
+  if (state == envoy::admin::v3::ServerInfo::LIVE &&
+      server_.overloadManager()
+          .getThreadLocalOverloadState()
+          .getState(OverloadActionNames::get().FailReadiness)
+          .isSaturated()) {
+    response.add("OVERLOADED\n");
+    return Http::Code::ServiceUnavailable;
+  }
 
   response.add(envoy::admin::v3::ServerInfo::State_Name(state) + "\n");
   Http::Code code =
