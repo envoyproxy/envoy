@@ -290,7 +290,7 @@ public:
 
   // The manager the filter owns requires onDestroy() before destruction (see
   // buffer_manager.h); Envoy guarantees that in production, so drive it here to
-  // detach decode_manager_ before ~filter_ frees it. Idempotent, so tests that
+  // detach decode_buffer_manager_ before ~filter_ frees it. Idempotent, so tests that
   // already called onDestroy() are fine.
   void TearDown() override { filter_->onDestroy(); }
 
@@ -3056,7 +3056,7 @@ TEST_F(AiProtocolManagerFilterTest, ParsedJsonAsyncExternalBufferWriteErrorSuppr
   ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
 
   // Small valid JSON with no ExternalRefs: Serializer::serialize() completes with OkStatus()
-  // without reading decode_reader_, exercising on_complete's decodeRejected() guard.
+  // without reading decode_payload_reader_, exercising on_complete's decodeRejected() guard.
   Buffer::OwnedImpl body(R"({"model":"gpt-4","a":1})");
   EXPECT_EQ(filter_->decodeData(body, true), Http::FilterDataStatus::StopIterationNoBuffer);
   drain();

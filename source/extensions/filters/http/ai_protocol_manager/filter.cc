@@ -286,7 +286,7 @@ void AiProtocolManagerFilter::onDestroy() {
     // their callbacks disarmed.
     decode_bridge_->detachFromFilterChain();
   }
-  decode_reader_.reset();
+  decode_payload_reader_.reset();
 }
 
 Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHeaderMap& headers,
@@ -407,9 +407,9 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
   // A request small enough to stay within the in-memory threshold (the stream's decoder buffer
   // limit by default, or the configured max_in_memory_bytes cap) is held in memory and forwarded
   // from there without storage IO. Past that point it spills to the external buffer.
-  decode_manager_ = std::make_unique<BufferManager>(BufferManager::Config{max_in_memory_bytes},
-                                                    config_->bufferFactory(), *decode_bridge_);
-  decode_writer_ = std::make_unique<ChainWriter>(*decode_bridge_);
+  decode_buffer_manager_ = std::make_unique<BufferManager>(
+      BufferManager::Config{max_in_memory_bytes}, config_->bufferFactory(), *decode_bridge_);
+  decode_chain_writer_ = std::make_unique<ChainWriter>(*decode_bridge_);
 
   // Pin the headers so routing and admission filters do not act on them before
   // the payload is offloaded. decodeData() still fires while iteration is stopped
@@ -485,7 +485,7 @@ void AiProtocolManagerFilter::rejectInvalidPayload(const absl::Status& status) {
   if (decode_bridge_ != nullptr) {
     decode_bridge_->detachFromFilterChain();
   }
-  decode_reader_.reset();
+  decode_payload_reader_.reset();
   decoder_callbacks_->sendLocalReply(Http::Code::BadRequest, status.message(), nullptr,
                                      std::nullopt, "ai_protocol_manager_invalid_json");
 }
@@ -496,7 +496,7 @@ Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& dat
     // Already terminated by the local reply; drop whatever is still in flight.
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
-  if (decode_manager_ == nullptr) {
+  if (decode_buffer_manager_ == nullptr) {
     // decodeHeaders() decided this stream is none of our business.
     return Http::FilterDataStatus::Continue;
   }
@@ -504,7 +504,7 @@ Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& dat
   // The framing promised a body but no byte of one arrived -- a chunked request
   // whose only chunk is the terminator, or an empty terminal DATA frame. There
   // is no payload to validate or forward, so let the headers and terminal frame flow.
-  if (end_stream && data.length() == 0 && decode_manager_->empty()) {
+  if (end_stream && data.length() == 0 && decode_buffer_manager_->empty()) {
     request_parser_.reset();
     return Http::FilterDataStatus::Continue;
   }
@@ -513,11 +513,11 @@ Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& dat
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
 
-  decode_manager_->onData(data, end_stream);
+  decode_buffer_manager_->onData(data, end_stream);
   if (end_stream) {
     finalizeDecode(/*has_trailers=*/false);
   }
-  // Hold the chain here until the payload is forwarded into decode_writer_.
+  // Hold the chain here until the payload is forwarded into decode_chain_writer_.
   return Http::FilterDataStatus::StopIterationNoBuffer;
 }
 
@@ -525,11 +525,11 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::Request
   if (decodeRejected()) {
     return Http::FilterTrailersStatus::StopIteration;
   }
-  if (decode_manager_ == nullptr) {
+  if (decode_buffer_manager_ == nullptr) {
     return Http::FilterTrailersStatus::Continue;
   }
   // A trailer-only request (no body) has nothing to forward; let the trailers flow.
-  if (decode_manager_->empty()) {
+  if (decode_buffer_manager_->empty()) {
     return Http::FilterTrailersStatus::Continue;
   }
 
@@ -549,13 +549,13 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::Request
 }
 
 void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
-  decode_manager_->endStream();
+  decode_buffer_manager_->endStream();
   if (decodeRejected()) {
     // A synchronous ExternalBuffer::write() failure during the terminal onData() or endStream()
     // already sent the 500 local reply via DecoderFilterChainBridge::onUnrecoverableError().
     return;
   }
-  decode_reader_ = BufferManager::exportPayloadReader(std::move(decode_manager_));
+  decode_payload_reader_ = BufferManager::exportPayloadReader(std::move(decode_buffer_manager_));
   auto on_complete = [this, has_trailers](absl::Status status) {
     if (decodeRejected()) {
       return;
@@ -572,7 +572,7 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
         if (decode_bridge_ != nullptr) {
           decode_bridge_->detachFromFilterChain();
         }
-        decode_reader_.reset();
+        decode_payload_reader_.reset();
         decoder_callbacks_->sendLocalReply(Http::Code::BadGateway, status.message(), nullptr,
                                            std::nullopt, "ai_protocol_manager_replay_error");
       }
@@ -594,7 +594,7 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
     const AiFilterContext context{.stream_info = decoder_callbacks_->streamInfo(),
                                   .request_headers = *request_headers_,
                                   .request_protocol = request_protocol_,
-                                  .request_payload_bytes = decode_reader_->length(),
+                                  .request_payload_bytes = decode_payload_reader_->length(),
                                   .response_protocol = route_response_protocol_,
                                   .request_binding = request_binding_,
                                   .response_binding = route_response_binding_};
@@ -622,7 +622,7 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
     // behave differently.
     filter_manager_ = std::make_unique<FilterManager>(std::move(filters));
     filter_manager_->startRequest(
-        std::move(request_json_), decode_writer_.get(), decode_reader_.get(),
+        std::move(request_json_), decode_chain_writer_.get(), decode_payload_reader_.get(),
         decoder_callbacks_->dispatcher(), decoder_callbacks_->streamInfo(), std::move(on_complete),
         request_headers_,
         [this](Http::Code code, std::string details) {
@@ -635,7 +635,7 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
           if (decode_bridge_ != nullptr) {
             decode_bridge_->detachFromFilterChain();
           }
-          decode_reader_.reset();
+          decode_payload_reader_.reset();
           decoder_callbacks_->sendLocalReply(code, details, nullptr, std::nullopt,
                                              "ai_protocol_manager_filter_rejected");
         },
@@ -646,7 +646,8 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
         std::make_shared<Coroutine::DispatcherExecutor>(decoder_callbacks_->dispatcher());
     auto completed = std::make_shared<bool>(false);
     Coroutine::DetachedHandle handle = Coroutine::launch(
-        streamPayload(*decode_reader_, 0, decode_reader_->length(), *decode_writer_),
+        streamPayload(*decode_payload_reader_, 0, decode_payload_reader_->length(),
+                      *decode_chain_writer_),
         std::move(executor),
         [completed, on_complete = std::move(on_complete)](absl::Status status) mutable {
           *completed = true;
@@ -745,14 +746,14 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::encodeHeaders(Http::ResponseH
     headers.removeContentLength();
     encode_bridge_ = std::make_unique<EncoderFilterChainBridge>(
         *encoder_callbacks_, *decoder_callbacks_, config_->stats());
-    encode_writer_ = std::make_unique<ChainWriter>(*encode_bridge_);
+    encode_chain_writer_ = std::make_unique<ChainWriter>(*encode_bridge_);
     if (is_sse) {
       filter_manager_->startSseResponse(
-          config_->bufferFactory(), *encode_bridge_, *encode_writer_,
+          config_->bufferFactory(), *encode_bridge_, *encode_chain_writer_,
           [this](absl::Status status) { onEncodeComplete(std::move(status)); });
     } else if (is_json) {
       filter_manager_->startUnaryResponse(
-          config_->bufferFactory(), *encode_bridge_, *encode_writer_,
+          config_->bufferFactory(), *encode_bridge_, *encode_chain_writer_,
           [this](absl::Status status) { onEncodeComplete(std::move(status)); });
     }
   }
@@ -819,7 +820,7 @@ Http::FilterDataStatus AiProtocolManagerFilter::encodeData(Buffer::Instance& dat
     }
   }
 
-  if (encode_writer_ != nullptr) {
+  if (encode_chain_writer_ != nullptr) {
     if (encodeRejected()) {
       data.drain(data.length());
       return Http::FilterDataStatus::StopIterationNoBuffer;
@@ -843,7 +844,7 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::encodeTrailers(Http::Respons
     finalizeResponseHandling();
   }
 
-  if (encode_writer_ != nullptr) {
+  if (encode_chain_writer_ != nullptr) {
     if (encodeRejected()) {
       return Http::FilterTrailersStatus::StopIteration;
     }

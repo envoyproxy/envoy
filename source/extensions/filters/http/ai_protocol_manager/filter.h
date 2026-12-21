@@ -188,7 +188,7 @@ private:
 // configured routes (or on all routes with include_unconfigured_routes) are
 // teed into a ResponseHandler; at end of stream the normalized usage is
 // published as dynamic metadata on the downstream StreamInfo, from downstream
-// and upstream installations alike. Without an active encode_writer_, the
+// and upstream installations alike. Without an active encode_chain_writer_, the
 // filter never stops iteration or mutates the response; extraction works on
 // bounded side state, synchronously on the encode callbacks, and no handler
 // failure can affect the stream.
@@ -236,7 +236,8 @@ private:
   bool finalizeResponseHandling();
 
   // Finalizes the decode path when the full request body (and optional trailers) has been received.
-  // Sets endStream on `decode_manager_` and executes the AI filter chain or forwards the body.
+  // Sets endStream on `decode_buffer_manager_` and executes the AI filter chain or forwards the
+  // body.
   void finalizeDecode(bool has_trailers);
 
   // Invoked when the SSE response filter pipeline completes or fails.
@@ -254,20 +255,23 @@ private:
 
   FilterConfigSharedPtr config_;
 
-  // Declared before `decode_manager_`, `decode_writer_`, `encode_writer_`, and `filter_manager_`
-  // so they outlive the ingest managers, writers, and coroutines that reference them.
+  // Declared before `decode_buffer_manager_`, `decode_chain_writer_`, `encode_chain_writer_`, and
+  // `filter_manager_` so the bridges outlive the ingest managers, writers, and coroutines that
+  // reference them.
   FilterChainBridgePtr decode_bridge_;
 
   // Created when decodeHeaders() decides to inspect this stream and moved into
   // BufferManager::exportPayloadReader() during finalizeDecode(). Outlives request_parser_, which
   // is released as soon as parsing is done with.
-  BufferManagerPtr decode_manager_;
-  PayloadReaderSharedPtr decode_reader_;
-  ChainWriterPtr decode_writer_;
+  BufferManagerPtr decode_buffer_manager_;
+  PayloadReaderSharedPtr decode_payload_reader_;
+  // Injects request body chunks back into the HTTP decode filter chain via `decode_bridge_`.
+  ChainWriterPtr decode_chain_writer_;
   std::optional<Coroutine::DetachedHandle> passthrough_handle_;
 
   FilterChainBridgePtr encode_bridge_;
-  ChainWriterPtr encode_writer_;
+  // Injects response body chunks back into the HTTP encode filter chain via `encode_bridge_`.
+  ChainWriterPtr encode_chain_writer_;
 
   // Copied out of the route configuration rather than held by pointer: the route
   // can be re-resolved mid-stream, which would leave a cached pointer dangling,

@@ -51,7 +51,7 @@ public:
   ResponseAsyncState(std::vector<AiFilterSharedPtr> filters, FilterChainBridge& bridge,
                      ChainWriter& writer, ResponseFilterManager::OnCompleteFn on_complete)
       : ResponseFilterManager::AsyncState(bridge.dispatcher()), filters_(std::move(filters)),
-        pipeline_(filters_.size()), bridge_(bridge), writer_(writer),
+        pipeline_(filters_.size()), bridge_(bridge), http_filter_chain_writer_(writer),
         on_complete_(std::move(on_complete)), remaining_stages_(filters_.size()) {}
 
   ~ResponseAsyncState() override { cancel(); }
@@ -170,7 +170,7 @@ protected:
   virtual absl::Status decode(const Buffer::Instance& data, std::vector<Item>& out) = 0;
   // Finishes decoding at end of stream, appending any trailing item to `out`.
   virtual absl::Status finishDecode(std::vector<Item>& out) = 0;
-  // Writes one item back out through `writer_`.
+  // Writes one item back out through `http_filter_chain_writer_`.
   virtual Coroutine::Task<absl::Status> serializeItem(Item item) = 0;
   // Writes anything the encoding needs after the last item.
   virtual Coroutine::Task<absl::Status> finishSerialize() = 0;
@@ -180,7 +180,7 @@ protected:
   std::vector<AiFilterSharedPtr> filters_;
   FilterPipeline<Item> pipeline_;
   FilterChainBridge& bridge_;
-  ChainWriter& writer_;
+  ChainWriter& http_filter_chain_writer_;
 
 private:
   struct PendingItem {
@@ -342,7 +342,7 @@ protected:
   }
 
   Coroutine::Task<absl::Status> serializeItem(SseEventPtr item) override {
-    co_return co_await SseEventSerializer::serialize(*item, writer_);
+    co_return co_await SseEventSerializer::serialize(*item, http_filter_chain_writer_);
   }
 
   Coroutine::Task<absl::Status> finishSerialize() override { co_return absl::OkStatus(); }
