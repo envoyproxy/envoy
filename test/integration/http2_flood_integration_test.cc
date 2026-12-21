@@ -91,6 +91,37 @@ protected:
   void prefillOutboundDownstreamQueue(uint32_t data_frame_count, uint32_t data_frame_size = 10);
   IntegrationStreamDecoderPtr prefillOutboundUpstreamQueue(uint32_t frame_count);
   void triggerListenerDrain();
+
+  // Reads frames until a GOAWAY frame arrives. Returns an empty frame if the connection is closed
+  // first.
+  Http2Frame readGoAwayFrame() {
+    while (true) {
+      // This may return early without data if the connection is closed.
+      (void)tcp_client_->waitForData(Http2Frame::HeaderSize);
+      if (tcp_client_->data().size() < Http2Frame::HeaderSize) {
+        return {};
+      }
+      Http2Frame frame = readFrame();
+      if (frame.type() == Http2Frame::Type::GoAway) {
+        return frame;
+      }
+    }
+  }
+
+  static uint32_t readUint32(const Http2Frame& frame, size_t offset) {
+    const uint8_t* p = frame.data() + Http2Frame::HeaderSize + offset;
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+  }
+
+  // Verifies that `frame` is a GOAWAY frame with ENHANCE_YOUR_CALM and `last_stream_id`.
+  static void expectFloodGoAway(const Http2Frame& frame, uint32_t last_stream_id) {
+    ASSERT_FALSE(frame.empty()) << "connection closed without a GOAWAY frame";
+    ASSERT_EQ(Http2Frame::Type::GoAway, frame.type());
+    ASSERT_GE(frame.size(), Http2Frame::HeaderSize + 8);
+    EXPECT_EQ(last_stream_id, readUint32(frame, 0) & 0x7fffffff);
+    EXPECT_EQ(static_cast<uint32_t>(Http2Frame::ErrorCode::EnhanceYourCalm), readUint32(frame, 4));
+  }
 };
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1000,6 +1031,56 @@ TEST_P(Http2FloodMitigationTest, EmptyData) {
   EXPECT_EQ(1, test_server_->counter("http2.inbound_empty_frames_flood")->value());
   EXPECT_EQ(1,
             test_server_->counter("http.config_test.downstream_cx_delayed_close_timeout")->value());
+}
+
+// RFC 9113 sections 5.4.1 and 10.5: the connection closed by flood protection is preceded by a
+// GOAWAY frame with ENHANCE_YOUR_CALM.
+TEST_P(Http2FloodMitigationTest, EmptyDataFloodSendsGoAway) {
+  beginSession();
+
+  const uint32_t request_stream_id = Http2Frame::makeClientStreamId(0);
+  sendFrame(Http2Frame::makePostRequest(request_stream_id, "host", "/"));
+  for (int i = 0; i < 2; i++) {
+    sendFrame(Http2Frame::makeEmptyDataFrame(request_stream_id));
+  }
+
+  expectFloodGoAway(readGoAwayFrame(), request_stream_id);
+  tcp_client_->waitForDisconnect();
+  EXPECT_EQ(1, test_server_->counter("http2.inbound_empty_frames_flood")->value());
+  EXPECT_EQ(1, test_server_->counter("http2.goaway_sent")->value());
+}
+
+TEST_P(Http2FloodMitigationTest, PriorityFloodSendsGoAway) {
+  beginSession();
+
+  const uint32_t request_stream_id = Http2Frame::makeClientStreamId(0);
+  sendFrame(Http2Frame::makeRequest(request_stream_id, "host", "/"));
+  const auto frame =
+      Http2Frame::makePriorityFrame(request_stream_id, Http2Frame::makeClientStreamId(1));
+  const auto buf = serializeFrames(
+      frame, Http2::Utility::OptionsLimits::DEFAULT_MAX_INBOUND_PRIORITY_FRAMES_PER_STREAM * 2 + 1);
+  ASSERT_TRUE(tcp_client_->write({buf.begin(), buf.end()}, false, false));
+
+  expectFloodGoAway(readGoAwayFrame(), request_stream_id);
+  tcp_client_->waitForDisconnect();
+  EXPECT_EQ(1, test_server_->counter("http2.inbound_priority_frames_flood")->value());
+}
+
+TEST_P(Http2FloodMitigationTest, EmptyDataFloodNoGoAwayWithGuardDisabled) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.http2_goaway_on_inbound_flood",
+                                    "false");
+  beginSession();
+
+  const uint32_t request_stream_id = Http2Frame::makeClientStreamId(0);
+  sendFrame(Http2Frame::makePostRequest(request_stream_id, "host", "/"));
+  for (int i = 0; i < 2; i++) {
+    sendFrame(Http2Frame::makeEmptyDataFrame(request_stream_id));
+  }
+
+  EXPECT_TRUE(readGoAwayFrame().empty());
+  tcp_client_->waitForDisconnect();
+  EXPECT_EQ(1, test_server_->counter("http2.inbound_empty_frames_flood")->value());
+  EXPECT_EQ(0, test_server_->counter("http2.goaway_sent")->value());
 }
 
 TEST_P(Http2FloodMitigationTest, PriorityIdleStream) {

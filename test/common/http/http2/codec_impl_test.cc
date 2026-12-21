@@ -4237,6 +4237,8 @@ TEST_P(Http2CodecImplTest, PriorityFloodOverride) {
 TEST_P(Http2CodecImplTest, WindowUpdateFlood) {
   expect_buffered_data_on_teardown_ = true;
   windowUpdateFlood();
+  // The server sends GOAWAY before closing the connection.
+  EXPECT_CALL(client_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
   // The server codec should fail when it gets 1 WINDOW_UPDATE frame too many.
   EXPECT_THAT(server_wrapper_->status_, HasStatusMessage("Too many WINDOW_UPDATE frames"));
@@ -4274,10 +4276,25 @@ TEST_P(Http2CodecImplTest, EmptyDataFlood) {
   emptyDataFlood(data);
   server_wrapper_->buffer_.add(std::move(data));
   EXPECT_CALL(request_decoder_, decodeData(_, false));
+  // The server sends GOAWAY before closing the connection.
+  EXPECT_CALL(client_callbacks_, onGoAway(Http::GoAwayErrorCode::Other));
   driveToCompletion();
   const Http::Status& status = server_wrapper_->status_;
   EXPECT_THAT(status, HasStatusMessage("Too many consecutive frames with an empty payload"));
   EXPECT_TRUE(isInboundFramesWithEmptyPayloadError(status));
+}
+
+TEST_P(Http2CodecImplTest, EmptyDataFloodNoGoAwayWithGuardDisabled) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.http2_goaway_on_inbound_flood", "false"}});
+  expect_buffered_data_on_teardown_ = true;
+  Buffer::OwnedImpl data;
+  emptyDataFlood(data);
+  server_wrapper_->buffer_.add(std::move(data));
+  EXPECT_CALL(request_decoder_, decodeData(_, false));
+  EXPECT_CALL(client_callbacks_, onGoAway(_)).Times(0);
+  driveToCompletion();
+  EXPECT_TRUE(isInboundFramesWithEmptyPayloadError(server_wrapper_->status_));
 }
 
 TEST_P(Http2CodecImplTest, EmptyDataFloodOverride) {
