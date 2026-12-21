@@ -197,6 +197,7 @@ CompressorFilterConfig::ResponseDirectionConfig::ResponseDirectionConfig(
               ? proto_config.response_direction_config().disable_on_etag_header()
               : proto_config.disable_on_etag_header()),
       weaken_etag_on_compress_(proto_config.response_direction_config().weaken_etag_on_compress()),
+      disable_on_local_reply_(proto_config.response_direction_config().disable_on_local_reply()),
       remove_accept_encoding_header_(
           proto_config.has_response_direction_config()
               ? proto_config.response_direction_config().remove_accept_encoding_header()
@@ -403,6 +404,11 @@ bool isResponseCodeCompressible(const Http::ResponseHeaderMap& headers,
   return config.isResponseCodeCompressible(response_code.value());
 }
 
+Http::LocalErrorStatus CompressorFilter::onLocalReply(const LocalReplyData&) {
+  is_local_reply_ = true;
+  return Http::LocalErrorStatus::Continue;
+}
+
 Http::FilterHeadersStatus CompressorFilter::encodeHeaders(Http::ResponseHeaderMap& headers,
                                                           bool end_stream) {
   // Ensure per-route config is initialized for encoder path as well.
@@ -417,7 +423,9 @@ Http::FilterHeadersStatus CompressorFilter::encodeHeaders(Http::ResponseHeaderMa
 
   // This is used to decide whether stats for accept-encoding header should be touched.
   const bool isEnabledAndContentLengthBigEnough =
-      compressionEnabled(config, per_route_config_) && config.isMinimumContentLength(headers);
+      compressionEnabled(config, per_route_config_) &&
+      !(config.disableOnLocalReply() && is_local_reply_) &&
+      config.isMinimumContentLength(headers);
 
   const bool isCompressible =
       isEnabledAndContentLengthBigEnough && !Http::Utility::isUpgrade(headers) &&
@@ -453,7 +461,8 @@ Http::FilterHeadersStatus CompressorFilter::encodeHeadersWithStatusHeader(
     const CompressorFilterConfig::ResponseDirectionConfig& config,
     const CompressorPerRouteFilterConfig* per_route_config) {
   const bool meets_base_compression_preconditions =
-      compressionEnabled(config, per_route_config) && !Http::Utility::isUpgrade(headers) &&
+      compressionEnabled(config, per_route_config) &&
+      !(config.disableOnLocalReply() && is_local_reply_) && !Http::Utility::isUpgrade(headers) &&
       !hasCacheControlNoTransform(headers) &&
       !headers.getInline(response_content_encoding_handle.handle());
 

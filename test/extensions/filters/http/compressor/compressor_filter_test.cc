@@ -1636,6 +1636,153 @@ TEST_F(CompressorFilterTest, WeakenEtagOnCompressTakesPrecedenceOverDisableOnEta
   EXPECT_EQ(R"(W/"strong-etag")", headers.get_("etag"));
 }
 
+// Tests for disable_on_local_reply: when true, Envoy-generated local replies skip compression,
+// Vary insertion, and status header stamping without affecting normal upstream responses.
+TEST_F(CompressorFilterTest, DisableOnLocalReplySkipsCompression) {
+  setUpFilter(R"EOF(
+{
+  "response_direction_config": {
+    "disable_on_local_reply": true
+  },
+  "compressor_library": {
+     "name": "test",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF");
+  response_stats_prefix_ = "response.";
+
+  doRequestNoCompression({{":method", "get"}, {"accept-encoding", "test, deflate"}});
+  Http::StreamFilterBase::LocalReplyData local_reply_data{
+      Http::Code::Forbidden, std::nullopt, "authz_denied", false, "denied"};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+
+  Http::TestResponseHeaderMapImpl headers{
+      {":status", "403"}, {"content-length", "256"}, {"content-type", "text/plain"}};
+  doResponseNoCompression(headers);
+  EXPECT_FALSE(headers.has("content-encoding"));
+  EXPECT_FALSE(headers.has("vary"));
+  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.response.header_compressor_used").value());
+  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.response.content_length_too_small").value());
+}
+
+TEST_F(CompressorFilterTest, DisableOnLocalReplyWithStatusHeaderEnabled) {
+  setUpFilter(R"EOF(
+{
+  "response_direction_config": {
+    "status_header_enabled": true,
+    "disable_on_local_reply": true
+  },
+  "compressor_library": {
+     "name": "test",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF");
+  response_stats_prefix_ = "response.";
+
+  doRequestNoCompression({{":method", "get"}, {"accept-encoding", "test, deflate"}});
+  Http::StreamFilterBase::LocalReplyData local_reply_data{
+      Http::Code::Forbidden, std::nullopt, "authz_denied", false, "denied"};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+
+  Http::TestResponseHeaderMapImpl headers{
+      {":status", "403"}, {"content-length", "256"}, {"content-type", "text/plain"}};
+  doResponseNoCompression(headers);
+  EXPECT_FALSE(headers.has("content-encoding"));
+  EXPECT_FALSE(headers.has("vary"));
+  EXPECT_FALSE(headers.has("x-envoy-compression-status"));
+}
+
+TEST_F(CompressorFilterTest, DisableOnLocalReplyEmptyBodySkipsVary) {
+  setUpFilter(R"EOF(
+{
+  "response_direction_config": {
+    "status_header_enabled": true,
+    "disable_on_local_reply": true
+  },
+  "compressor_library": {
+     "name": "test",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF");
+  response_stats_prefix_ = "response.";
+
+  doRequestNoCompression({{":method", "get"}, {"accept-encoding", "test, deflate"}});
+  Http::StreamFilterBase::LocalReplyData local_reply_data{
+      Http::Code::Forbidden, std::nullopt, "authz_denied", false, ""};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+
+  Http::TestResponseHeaderMapImpl headers{{":status", "403"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, true));
+  EXPECT_FALSE(headers.has("content-encoding"));
+  EXPECT_FALSE(headers.has("vary"));
+  EXPECT_FALSE(headers.has("x-envoy-compression-status"));
+  EXPECT_EQ(1U, stats_.counter("test.compressor.test.test.response.not_compressed").value());
+}
+
+TEST_F(CompressorFilterTest, DisableOnLocalReplyAllowsUpstreamCompression) {
+  setUpFilter(R"EOF(
+{
+  "response_direction_config": {
+    "status_header_enabled": true,
+    "disable_on_local_reply": true
+  },
+  "compressor_library": {
+     "name": "test",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF");
+  response_stats_prefix_ = "response.";
+
+  doRequestNoCompression({{":method", "get"}, {"accept-encoding", "test, deflate"}});
+  Http::TestResponseHeaderMapImpl headers{
+      {":status", "200"}, {"content-length", "256"}, {"content-type", "text/plain"}};
+  doResponseCompression(headers, false);
+  EXPECT_EQ("test", headers.get_("content-encoding"));
+  EXPECT_TRUE(headers.has("vary"));
+  EXPECT_TRUE(headers.has("x-envoy-compression-status"));
+}
+
+TEST_F(CompressorFilterTest, DefaultCompressesLocalReply) {
+  setUpFilter(R"EOF(
+{
+  "response_direction_config": {
+    "status_header_enabled": true
+  },
+  "compressor_library": {
+     "name": "test",
+     "typed_config": {
+       "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+     }
+  }
+}
+)EOF");
+  response_stats_prefix_ = "response.";
+
+  doRequestNoCompression({{":method", "get"}, {"accept-encoding", "test, deflate"}});
+  Http::StreamFilterBase::LocalReplyData local_reply_data{
+      Http::Code::Forbidden, std::nullopt, "authz_denied", false, "denied"};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+
+  Http::TestResponseHeaderMapImpl headers{
+      {":status", "403"}, {"content-length", "256"}, {"content-type", "text/plain"}};
+  doResponseCompression(headers, false);
+  EXPECT_EQ("test", headers.get_("content-encoding"));
+  EXPECT_TRUE(headers.has("vary"));
+  EXPECT_TRUE(headers.has("x-envoy-compression-status"));
+}
+
 class HasCacheControlNoTransformTest
     : public CompressorFilterTest,
       public testing::WithParamInterface<std::tuple<std::string, bool>> {};

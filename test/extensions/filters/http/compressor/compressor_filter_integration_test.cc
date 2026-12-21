@@ -497,6 +497,120 @@ TEST_P(CompressorIntegrationTest, SkipOnCacheControl) {
 }
 
 /**
+ * Exercises disable_on_local_reply: Envoy local replies skip compression while upstream
+ * responses on the same filter are still compressed.
+ */
+TEST_P(CompressorIntegrationTest, SkipOnLocalReplyWhenDisableOnLocalReplyEnabled) {
+  const std::string local_reply_body(2048, 'd');
+  config_helper_.addConfigModifier(
+      [local_reply_body](
+          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              cm) {
+        auto* vh = cm.mutable_route_config()->mutable_virtual_hosts()->Mutable(0);
+        auto* direct_route = vh->add_routes();
+        direct_route->mutable_match()->set_path("/local-reply");
+        direct_route->mutable_direct_response()->set_status(403);
+        direct_route->mutable_direct_response()->mutable_body()->set_inline_string(
+            local_reply_body);
+        // Move the direct_response route ahead of the default prefix "/" route.
+        for (int i = vh->routes_size() - 1; i > 0; --i) {
+          vh->mutable_routes()->SwapElements(i, i - 1);
+        }
+      });
+
+  const bool is_add_status_header = std::get<1>(GetParam());
+  if (is_add_status_header) {
+    initializeFilter(R"EOF(
+      name: envoy.filters.http.compressor
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor
+        compressor_library:
+          name: testlib
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip
+        response_direction_config:
+          status_header_enabled: true
+          disable_on_local_reply: true
+    )EOF");
+  } else {
+    initializeFilter(R"EOF(
+      name: envoy.filters.http.compressor
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor
+        compressor_library:
+          name: testlib
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip
+        response_direction_config:
+          disable_on_local_reply: true
+    )EOF");
+  }
+
+  Http::TestRequestHeaderMapImpl local_request{{":method", "GET"},
+                                               {":path", "/local-reply"},
+                                               {":scheme", "http"},
+                                               {":authority", "host"},
+                                               {"accept-encoding", "deflate, gzip"}};
+  auto local_response = codec_client_->makeHeaderOnlyRequest(local_request);
+  ASSERT_TRUE(local_response->waitForEndStream());
+  EXPECT_EQ("403", local_response->headers().getStatusValue());
+  EXPECT_TRUE(local_response->headers().get(Http::CustomHeaders::get().ContentEncoding).empty());
+  EXPECT_TRUE(local_response->headers().get(Http::CustomHeaders::get().Vary).empty());
+  EXPECT_TRUE(local_response->headers().get(Http::Headers::get().EnvoyCompressionStatus).empty());
+  EXPECT_EQ(local_reply_body, local_response->body());
+
+  // Upstream responses on the same filter still compress normally.
+  doRequestAndCompression(Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                                         {":path", "/upstream"},
+                                                         {":scheme", "http"},
+                                                         {":authority", "host"},
+                                                         {"accept-encoding", "deflate, gzip"}},
+                          Http::TestResponseHeaderMapImpl{{":status", "200"},
+                                                          {"content-length", "2048"},
+                                                          {"content-type", "text/plain"}});
+}
+
+/**
+ * Verifies local replies remain compressible by default when disable_on_local_reply is unset.
+ */
+TEST_P(CompressorIntegrationTest, CompressLocalReplyByDefault) {
+  const std::string local_reply_body(2048, 'd');
+  config_helper_.addConfigModifier(
+      [local_reply_body](
+          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              cm) {
+        auto* vh = cm.mutable_route_config()->mutable_virtual_hosts()->Mutable(0);
+        auto* direct_route = vh->add_routes();
+        direct_route->mutable_match()->set_path("/local-reply");
+        direct_route->mutable_direct_response()->set_status(403);
+        direct_route->mutable_direct_response()->mutable_body()->set_inline_string(
+            local_reply_body);
+        for (int i = vh->routes_size() - 1; i > 0; --i) {
+          vh->mutable_routes()->SwapElements(i, i - 1);
+        }
+      });
+
+  initializeDefaultFilter();
+  Http::TestRequestHeaderMapImpl local_request{{":method", "GET"},
+                                               {":path", "/local-reply"},
+                                               {":scheme", "http"},
+                                               {":authority", "host"},
+                                               {"accept-encoding", "deflate, gzip"}};
+  auto local_response = codec_client_->makeHeaderOnlyRequest(local_request);
+  ASSERT_TRUE(local_response->waitForEndStream());
+  EXPECT_EQ("403", local_response->headers().getStatusValue());
+  Http::HeaderMap::GetResult content_encoding =
+      local_response->headers().get(Http::CustomHeaders::get().ContentEncoding);
+  ASSERT_FALSE(content_encoding.empty());
+  EXPECT_EQ(Http::CustomHeaders::get().ContentEncodingValues.Gzip,
+            content_encoding[0]->value().getStringView());
+  Buffer::OwnedImpl decompressed_response{};
+  const Buffer::OwnedImpl compressed_response{local_response->body()};
+  decompressor_.decompress(compressed_response, decompressed_response);
+  EXPECT_EQ(local_reply_body, decompressed_response.toString());
+}
+
+/**
  * Exercises gzip compression when upstream returns a chunked response.
  */
 TEST_P(CompressorIntegrationTest, AcceptanceFullConfigChunkedResponse) {
