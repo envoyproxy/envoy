@@ -31,7 +31,7 @@ std::vector<std::pair<std::string, std::string>> requestHeaders() {
           {":authority", "service.example.com"},
           {":scheme", "https"},
           {"user-agent", "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101"},
-          {"accept", "application/json, text/plain, */*"},
+          {"accept", "application/json, text/plain"},
           {"accept-encoding", "gzip, deflate, br"},
           {"accept-language", "en-US,en;q=0.9"},
           {"authorization", "Bearer abcdefghijklmnopqrstuvwxyz0123456789"},
