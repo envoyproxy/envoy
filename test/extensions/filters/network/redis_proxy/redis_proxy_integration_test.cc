@@ -639,6 +639,68 @@ const std::string CONFIG_WITH_FAULT_INJECTION = CONFIG + R"EOF(
             - SET
 )EOF";
 
+// This is a configuration with a delay fault on every GET.
+const std::string CONFIG_WITH_GET_DELAY_FAULT = CONFIG + R"EOF(
+          faults:
+          - fault_type: DELAY
+            fault_enabled:
+              default_value:
+                numerator: 100
+                denominator: HUNDRED
+            delay: 2s
+            commands:
+            - GET
+)EOF";
+
+// This is a configuration with a single endpoint, to which the connection pool opens at most one
+// new connection per second.
+const std::string CONFIG_WITH_CONNECTION_RATE_LIMIT = fmt::format(R"EOF(
+admin:
+  access_log:
+  - name: envoy.access_loggers.file
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+      path: "{}"
+  address:
+    socket_address:
+      address: 127.0.0.1
+      port_value: 0
+static_resources:
+  clusters:
+    - name: cluster_0
+      type: STATIC
+      lb_policy: RANDOM
+      load_assignment:
+        cluster_name: cluster_0
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: 127.0.0.1
+                    port_value: 0
+  listeners:
+    name: listener_0
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 0
+    filter_chains:
+      filters:
+        name: redis
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.redis_proxy.v3.RedisProxy
+          stat_prefix: redis_stats
+          prefix_routes:
+            catch_all_route:
+              cluster: cluster_0
+          settings:
+            op_timeout: 5s
+            connection_rate_limit:
+              connection_rate_limit_per_sec: 1
+)EOF",
+                                                                  Platform::null_device_path);
+
 const std::string CONFIG_WITH_EXTERNAL_AUTH = CONFIG + R"EOF(
           external_auth_provider:
             enable_auth_expiration: true
@@ -979,6 +1041,18 @@ public:
       : RedisProxyIntegrationTest(CONFIG_WITH_FAULT_INJECTION, 2) {}
 };
 
+class RedisProxyWithGetDelayFaultIntegrationTest : public RedisProxyIntegrationTest {
+public:
+  RedisProxyWithGetDelayFaultIntegrationTest()
+      : RedisProxyIntegrationTest(CONFIG_WITH_GET_DELAY_FAULT, 2) {}
+};
+
+class RedisProxyWithConnectionRateLimitIntegrationTest : public RedisProxyIntegrationTest {
+public:
+  RedisProxyWithConnectionRateLimitIntegrationTest()
+      : RedisProxyIntegrationTest(CONFIG_WITH_CONNECTION_RATE_LIMIT, 1) {}
+};
+
 class RedisProxyWithExternalAuthIntegrationTest : public Event::TestUsingSimulatedTime,
                                                   public Grpc::BaseGrpcClientIntegrationParamTest,
                                                   public RedisProxyIntegrationTest {
@@ -1163,6 +1237,14 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, RedisProxyWithCommandStatsIntegrationTest,
                          TestUtility::ipTestParamsToString);
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, RedisProxyWithFaultInjectionIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, RedisProxyWithGetDelayFaultIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, RedisProxyWithConnectionRateLimitIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
@@ -2711,6 +2793,61 @@ TEST_P(RedisProxyWithFaultInjectionIntegrationTest, DelayFault) {
 
   EXPECT_EQ(1, test_server_->counter("redis.redis_stats.command.set.success")->value());
   EXPECT_EQ(1, test_server_->counter("redis.redis_stats.command.set.delay_fault")->value());
+}
+
+// The client closes its connection while a delayed GET is still waiting for the upstream. The
+// upstream's later answer must not reach the request that went away with the client connection,
+// and the proxy keeps serving.
+TEST_P(RedisProxyWithGetDelayFaultIntegrationTest, DownstreamCloseBeforeUpstreamResponse) {
+  const std::string get_request = makeBulkStringArray({"get", "foo"});
+  initialize();
+  IntegrationTcpClientPtr redis_client = makeTcpConnection(lookupPort("redis_proxy"));
+  FakeRawConnectionPtr fake_upstream_connection;
+  std::string proxy_to_server;
+
+  ASSERT_TRUE(redis_client->write(get_request));
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  ASSERT_TRUE(fake_upstream_connection->waitForData(get_request.size(), &proxy_to_server));
+  EXPECT_EQ(get_request, proxy_to_server);
+
+  redis_client->close();
+  test_server_->waitForGauge("redis.redis_stats.downstream_cx_active", testing::Eq(0));
+
+  // The upstream answers the GET after the client connection is gone.
+  ASSERT_TRUE(fake_upstream_connection->write("$3\r\nbar\r\n"));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_cancelled", testing::Ge(1));
+
+  // A new client is served, over the same upstream connection.
+  redis_client = makeTcpConnection(lookupPort("redis_proxy"));
+  roundtripToUpstreamStep(fake_upstreams_[0], makeBulkStringArray({"set", "foo", "bar"}), "+OK\r\n",
+                          redis_client, fake_upstream_connection, "", "");
+  EXPECT_TRUE(fake_upstream_connection->close());
+  redis_client->close();
+}
+
+// The upstream closes the only upstream connection, and the connection rate limit refuses a new
+// one for the next RANDOMKEY. The proxy answers the RANDOMKEY before the splitter returns. The
+// client gets that answer and its connection keeps working.
+TEST_P(RedisProxyWithConnectionRateLimitIntegrationTest, RandomShardCommandWithoutUpstream) {
+  initialize();
+  IntegrationTcpClientPtr redis_client = makeTcpConnection(lookupPort("redis_proxy"));
+  FakeRawConnectionPtr fake_upstream_connection;
+
+  // The first command opens the one upstream connection the rate limit allows in this second.
+  roundtripToUpstreamStep(fake_upstreams_[0], makeBulkStringArray({"get", "foo"}), "$3\r\nbar\r\n",
+                          redis_client, fake_upstream_connection, "", "");
+  ASSERT_TRUE(fake_upstream_connection->close());
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_destroy", testing::Ge(1));
+
+  // RANDOMKEY needs a new upstream connection. The rate limit's token is refilled one second after
+  // the first connection was opened, far later than the steps above take, so it is refused.
+  proxyResponseStep(makeBulkStringArray({"randomkey"}), "-no upstream host\r\n", redis_client);
+  EXPECT_EQ(
+      1, test_server_->counter("cluster.cluster_0.redis_cluster.connection_rate_limited")->value());
+
+  // The client connection keeps working.
+  proxyResponseStep(makeBulkStringArray({"ping"}), "+PONG\r\n", redis_client);
+  redis_client->close();
 }
 
 // This test sends a MULTI Redis command from a fake

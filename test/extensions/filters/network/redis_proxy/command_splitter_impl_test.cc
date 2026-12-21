@@ -2135,6 +2135,35 @@ TEST_F(RedisMGETCommandHandlerTest, Cancel) {
   handle_->cancel();
 };
 
+class RedisMGETCommandHandlerWithDelayFaultTest : public RedisMGETCommandHandlerTest {
+public:
+  RedisMGETCommandHandlerWithDelayFaultTest() {
+    fault_ptr_ = Common::Redis::FaultManagerImpl::makeFaultForTest(Common::Redis::FaultType::Delay,
+                                                                   std::chrono::milliseconds(15));
+    ON_CALL(*getFaultManager(), getFaultForCommand(_)).WillByDefault(Return(fault_ptr_.get()));
+  }
+
+  Common::Redis::FaultSharedPtr fault_ptr_;
+};
+
+// Cancelling a delayed request split over several upstream requests, while one of them is still
+// waiting for the upstream, must cancel that one (and only that one).
+TEST_F(RedisMGETCommandHandlerWithDelayFaultTest,
+       CancelBeforeUpstreamResponsesCancelsPendingUpstreamRequests) {
+  setup(2, {});
+  ASSERT_NE(nullptr, handle_);
+
+  // The first key is answered; the second is still waiting for the upstream.
+  pool_callbacks_[0]->onResponse(response("response"));
+
+  EXPECT_CALL(pool_requests_[0], cancel()).Times(0);
+  EXPECT_CALL(pool_requests_[1], cancel());
+  EXPECT_CALL(callbacks_, onResponse_(_)).Times(0);
+  handle_->cancel();
+  testing::Mock::VerifyAndClearExpectations(&pool_requests_[1]);
+  handle_.reset();
+}
+
 class RedisMSETCommandHandlerTest : public FragmentedRequestCommandHandlerTest {
 public:
   void setup(uint32_t num_sets, const std::list<uint64_t>& null_handle_indexes,
@@ -2548,6 +2577,72 @@ INSTANTIATE_TEST_SUITE_P(RedisSingleServerRequestWithDelayFaultTest,
                          RedisSingleServerRequestWithDelayFaultTest,
                          testing::Values("get", "set", "incr", "zadd"));
 
+// Cancelling a delayed request before the upstream has answered it must cancel the upstream
+// request. The delay fault owns the wrapped request and destroys it, while the connection pool
+// keeps the wrapped request as the callbacks of the upstream request until that is cancelled.
+TEST_F(RedisSingleServerRequestWithDelayFaultTest,
+       CancelBeforeUpstreamResponseCancelsUpstreamRequest) {
+  Common::Redis::RespValuePtr request{new Common::Redis::RespValue()};
+  makeBulkStringArray(*request, {"get", "hello"});
+
+  EXPECT_CALL(callbacks_, connectionAllowed()).WillOnce(Return(true));
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce([this](Event::TimerCb timer_cb) {
+    timer_cb_ = timer_cb;
+    return timer_;
+  });
+  EXPECT_CALL(*conn_pool_, makeRequest_("hello", RespVariantEq(*request), _))
+      .WillOnce(DoAll(WithArg<2>(SaveArgAddress(&pool_callbacks_)), Return(&pool_request_)));
+  handle_ = splitter_.makeRequest(std::move(request), callbacks_, dispatcher_, stream_info_);
+  ASSERT_NE(nullptr, handle_);
+
+  bool upstream_request_cancelled = false;
+  EXPECT_CALL(pool_request_, cancel()).WillOnce([&upstream_request_cancelled]() {
+    upstream_request_cancelled = true;
+  });
+  EXPECT_CALL(callbacks_, onResponse_(_)).Times(0);
+  handle_->cancel();
+  testing::Mock::VerifyAndClearExpectations(&pool_request_);
+  handle_.reset();
+
+  if (!upstream_request_cancelled) {
+    // The connection pool was not told to cancel the upstream request, so it still holds the
+    // wrapped request as its callbacks and calls them when the upstream answers.
+    Common::Redis::RespValuePtr response{new Common::Redis::RespValue()};
+    response->type(Common::Redis::RespType::BulkString);
+    response->asString() = "world";
+    pool_callbacks_->onResponse(std::move(response));
+  }
+}
+
+// Cancelling a delayed request after the upstream has answered it only stops the delay. The
+// upstream request has completed and must not be cancelled.
+TEST_F(RedisSingleServerRequestWithDelayFaultTest, CancelAfterUpstreamResponseOnlyStopsDelay) {
+  Common::Redis::RespValuePtr request{new Common::Redis::RespValue()};
+  makeBulkStringArray(*request, {"get", "hello"});
+
+  EXPECT_CALL(callbacks_, connectionAllowed()).WillOnce(Return(true));
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce([this](Event::TimerCb timer_cb) {
+    timer_cb_ = timer_cb;
+    return timer_;
+  });
+  EXPECT_CALL(*conn_pool_, makeRequest_("hello", RespVariantEq(*request), _))
+      .WillOnce(DoAll(WithArg<2>(SaveArgAddress(&pool_callbacks_)), Return(&pool_request_)));
+  handle_ = splitter_.makeRequest(std::move(request), callbacks_, dispatcher_, stream_info_);
+  ASSERT_NE(nullptr, handle_);
+
+  EXPECT_CALL(*timer_, enableTimer(std::chrono::milliseconds(delay_ms_), _));
+  Common::Redis::RespValuePtr response{new Common::Redis::RespValue()};
+  response->type(Common::Redis::RespType::BulkString);
+  response->asString() = "world";
+  pool_callbacks_->onResponse(std::move(response));
+
+  EXPECT_CALL(*timer_, disableTimer());
+  EXPECT_CALL(pool_request_, cancel()).Times(0);
+  EXPECT_CALL(callbacks_, onResponse_(_)).Times(0);
+  handle_->cancel();
+  handle_.reset();
+}
+
 class ScanHandlerTest : public FragmentedRequestCommandHandlerTest,
                         public testing::WithParamInterface<std::string> {
 public:
@@ -2879,10 +2974,29 @@ TEST_F(InfoShardHandlerTest, InfoShardNoUpstreamForShard) {
   EXPECT_CALL(callbacks_, onResponse_(PointeesEq(&expected_response)));
 
   handle_ = splitter_.makeRequest(std::move(request), callbacks_, dispatcher_, stream_info_);
-  // Even though we get an error, a request object is returned (onResponse is called immediately)
-  EXPECT_NE(nullptr, handle_);
+  // The error is sent before makeRequest() returns, so no request object is returned.
+  EXPECT_EQ(nullptr, handle_);
 
   EXPECT_EQ(1UL, store_.counter("redis.foo.command.info.shard.total").value());
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.info.shard.error").value());
+}
+
+// A request that is answered before makeRequest() returns must not be returned as a handle: the
+// caller may already have destroyed the callbacks with the answer.
+TEST_F(InfoShardHandlerTest, AnsweredWithoutUpstreamReturnsNoHandle) {
+  Common::Redis::RespValuePtr request{new Common::Redis::RespValue()};
+  makeBulkStringArray(*request, {"info.shard", "0"});
+
+  Common::Redis::RespValue expected_response;
+  expected_response.type(Common::Redis::RespType::Error);
+  expected_response.asString() = Response::get().NoUpstreamHost;
+
+  EXPECT_CALL(callbacks_, connectionAllowed()).WillOnce(Return(true));
+  EXPECT_CALL(*conn_pool_, shardSize_()).WillOnce(Return(2));
+  EXPECT_CALL(*conn_pool_, makeRequestToShard_(0, _, _)).WillOnce(Return(nullptr));
+  EXPECT_CALL(callbacks_, onResponse_(PointeesEq(&expected_response)));
+  handle_ = splitter_.makeRequest(std::move(request), callbacks_, dispatcher_, stream_info_);
+  EXPECT_EQ(nullptr, handle_);
   EXPECT_EQ(1UL, store_.counter("redis.foo.command.info.shard.error").value());
 }
 
@@ -3133,6 +3247,19 @@ TEST_F(ClusterScopeRoleTest, RoleCancel) {
   handle_->cancel();
 }
 
+// A request that is answered before makeRequest() returns must not be returned as a handle: the
+// caller may already have destroyed the callbacks with the answer.
+TEST_F(ClusterScopeRoleTest, AnsweredWithoutUpstreamReturnsNoHandle) {
+  Common::Redis::RespValue expected_response;
+  expected_response.type(Common::Redis::RespType::Error);
+  expected_response.asString() = Response::get().NoUpstreamHost;
+
+  EXPECT_CALL(callbacks_, onResponse_(PointeesEq(&expected_response)));
+  setup(2, {0, 1});
+  EXPECT_EQ(nullptr, handle_);
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.role.error").value());
+}
+
 // ===== RANDOM SHARD COMMAND TESTS =====
 
 // Test random shard commands - these route to a single random shard
@@ -3232,14 +3359,34 @@ TEST_F(RandomShardRequestTest, MakeRequestToShardReturnsNull) {
   EXPECT_CALL(callbacks_, onResponse_(_));
 
   setup({"randomkey"}, {0});   // Setup with null_handle_indexes = {0} to mock null handle
-  EXPECT_NE(nullptr, handle_); // Request object is created and returned
+  EXPECT_EQ(nullptr, handle_); // No request object is returned
 
-  // The pending request should receive a NoUpstreamHost error response automatically
-  // when makeFragmentedRequestToShard returns null, but since we have 1 pending response,
-  // the request_ptr is still returned (not nullptr)
+  // The pending request receives a NoUpstreamHost error response automatically when
+  // makeFragmentedRequestToShard returns null. The response is sent before makeRequest() returns,
+  // so the request_ptr is not returned.
 
   // Verify the error counter is incremented due to the null handle
   EXPECT_EQ(1UL, store_.counter("redis.foo.command.randomkey.total").value());
+}
+
+// A request that is answered before makeRequest() returns must not be returned as a handle: the
+// caller may already have destroyed the callbacks with the answer.
+TEST_F(RandomShardRequestTest, AnsweredWithoutUpstreamReturnsNoHandle) {
+  Common::Redis::RespValuePtr request{new Common::Redis::RespValue()};
+  makeBulkStringArray(*request, {"randomkey"});
+
+  Common::Redis::RespValue expected_response;
+  expected_response.type(Common::Redis::RespType::Error);
+  expected_response.asString() = Response::get().NoUpstreamHost;
+
+  EXPECT_CALL(callbacks_, connectionAllowed()).WillOnce(Return(true));
+  EXPECT_CALL(*conn_pool_, shardSize_()).WillOnce(Return(2));
+  // The shard is picked at random; neither shard has a host.
+  EXPECT_CALL(*conn_pool_, makeRequestToShard_(_, _, _)).WillOnce(Return(nullptr));
+  EXPECT_CALL(callbacks_, onResponse_(PointeesEq(&expected_response)));
+  handle_ = splitter_.makeRequest(std::move(request), callbacks_, dispatcher_, stream_info_);
+  EXPECT_EQ(nullptr, handle_);
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.randomkey.error").value());
 }
 
 TEST_F(RandomShardRequestTest, ErrorResponse) {
