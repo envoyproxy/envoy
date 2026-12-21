@@ -7,6 +7,7 @@
 #include "envoy/extensions/filters/http/ext_authz/v3/ext_authz.pb.h"
 #include "envoy/service/auth/v3/external_auth.pb.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/extensions/filters/common/ext_authz/check_request_utils.h"
 #include "source/extensions/filters/common/ext_authz/ext_authz_http_impl.h"
@@ -48,7 +49,7 @@ std::vector<std::pair<std::string, std::string>> requestHeaders() {
           {"x-example-tenant-id", "1234567890"}};
 }
 
-// An allow list of 35 header names, of the lengths request allow lists hold.
+// An allow list of 36 header names, of the lengths request allow lists hold.
 std::vector<std::string> allowedRequestHeaderNames() {
   std::vector<std::string> names{"authorization", "cookie", "referer", "sec-fetch-dest",
                                  "x-forwarded-client-cert"};
@@ -98,9 +99,11 @@ void addPrefixPatterns(envoy::type::matcher::v3::ListStringMatcher& list,
   }
 }
 
-// Builds the check request for the request headers, as the HTTP filter does for each request.
+// Builds the check request for the request headers, as the HTTP filter does for each request, and
+// fails unless the allow list keeps exactly expected_headers of them.
 void createHttpCheck(benchmark::State& state,
-                     const envoy::type::matcher::v3::ListStringMatcher& allowed_headers) {
+                     const envoy::type::matcher::v3::ListStringMatcher& allowed_headers,
+                     int expected_headers) {
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
   NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
   const MatcherSharedPtr allowed_headers_matcher =
@@ -110,43 +113,55 @@ void createHttpCheck(benchmark::State& state,
     headers->addCopy(Http::LowerCaseString(key), value);
   }
   const Protobuf::Map<std::string, std::string> labels;
-
-  for (auto _ : state) { // NOLINT(clang-analyzer-deadcode.DeadStores)
-    envoy::service::auth::v3::CheckRequest request;
+  const auto check = [&](envoy::service::auth::v3::CheckRequest& request) {
     CheckRequestUtils::createHttpCheck(&callbacks, *headers, {}, {}, {}, request,
                                        /*max_request_bytes=*/0, /*pack_as_bytes=*/false,
                                        /*encode_raw_headers=*/false,
                                        /*include_peer_certificate=*/false,
                                        /*include_tls_session=*/false, labels,
                                        allowed_headers_matcher, nullptr);
+  };
+
+  // A benchmark test passes on SkipWithError, so a matcher that kept the wrong headers must abort.
+  envoy::service::auth::v3::CheckRequest first_request;
+  check(first_request);
+  const int kept = first_request.attributes().request().http().headers_size();
+  RELEASE_ASSERT(kept == expected_headers,
+                 absl::StrCat("kept ", kept, " headers, not ", expected_headers));
+
+  for (auto _ : state) { // NOLINT(clang-analyzer-deadcode.DeadStores)
+    envoy::service::auth::v3::CheckRequest request;
+    check(request);
     benchmark::DoNotOptimize(request);
   }
 }
 
-// A request checked against an allow list of 35 case-insensitive names.
+// A request checked against an allow list of 36 case-insensitive names. It keeps the five request
+// headers the list names and the three pseudo-headers the HTTP service always sends.
 void bmCreateHttpCheckExactAllowlist(benchmark::State& state) {
   envoy::type::matcher::v3::ListStringMatcher allowed_headers;
   addExactPatterns(allowed_headers, allowedRequestHeaderNames(), true);
-  createHttpCheck(state, allowed_headers);
+  createHttpCheck(state, allowed_headers, 8);
 }
 BENCHMARK(bmCreateHttpCheckExactAllowlist);
 
 // A request checked against the four headers that the HTTP service always sends.
 void bmCreateHttpCheckDefaultAllowlist(benchmark::State& state) {
-  createHttpCheck(state, envoy::type::matcher::v3::ListStringMatcher());
+  createHttpCheck(state, envoy::type::matcher::v3::ListStringMatcher(), 4);
 }
 BENCHMARK(bmCreateHttpCheckDefaultAllowlist);
 
-// A request checked against an allow list of 35 prefixes, which stays a scan.
+// A request checked against an allow list of 36 prefixes, which stays a scan.
 void bmCreateHttpCheckPrefixAllowlist(benchmark::State& state) {
   envoy::type::matcher::v3::ListStringMatcher allowed_headers;
   addPrefixPatterns(allowed_headers, allowedRequestHeaderNames());
-  createHttpCheck(state, allowed_headers);
+  createHttpCheck(state, allowed_headers, 8);
 }
 BENCHMARK(bmCreateHttpCheckPrefixAllowlist);
 
 // Matches the headers of an OK authorization response as the HTTP client does, against an
-// allowed_upstream_headers and a dynamic_metadata_from_headers list of 34 case-insensitive names.
+// allowed_upstream_headers and a dynamic_metadata_from_headers list of 34 case-insensitive names,
+// with the other two lists empty.
 void bmMatchAuthzResponseHeaders(benchmark::State& state) {
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
   envoy::extensions::filters::http::ext_authz::v3::ExtAuthz config;
@@ -165,7 +180,7 @@ void bmMatchAuthzResponseHeaders(benchmark::State& state) {
                                              client_config.clientHeaderOnSuccessMatchers().get(),
                                              client_config.dynamicMetadataMatchers().get()};
 
-  for (auto _ : state) { // NOLINT(clang-analyzer-deadcode.DeadStores)
+  const auto match = [&]() {
     size_t matched = 0;
     headers->iterate([&](const Http::HeaderEntry& header) {
       for (const Matcher* matcher : matchers) {
@@ -173,7 +188,18 @@ void bmMatchAuthzResponseHeaders(benchmark::State& state) {
       }
       return Http::HeaderMap::Iterate::Continue;
     });
-    benchmark::DoNotOptimize(matched);
+    return matched;
+  };
+
+  // A benchmark test passes on SkipWithError, so a matcher that matched the wrong headers must
+  // abort. Each of the two lists matches the 15 routing decision headers.
+  const size_t expected_matches = 30;
+  const size_t first_matched = match();
+  RELEASE_ASSERT(first_matched == expected_matches,
+                 absl::StrCat("matched ", first_matched, " headers, not ", expected_matches));
+
+  for (auto _ : state) { // NOLINT(clang-analyzer-deadcode.DeadStores)
+    benchmark::DoNotOptimize(match());
   }
 }
 BENCHMARK(bmMatchAuthzResponseHeaders);

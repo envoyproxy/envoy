@@ -15,6 +15,7 @@ envoy_cc_benchmark_binary(
     name = "check_request_utils_speed_test",
     srcs = ["check_request_utils_speed_test.cc"],
     deps = [
+        "//source/common/common:assert_lib",
         "//source/common/http:header_map_lib",
         "//source/extensions/filters/common/ext_authz:check_request_utils_lib",
         "//source/extensions/filters/common/ext_authz:ext_authz_http_lib",
