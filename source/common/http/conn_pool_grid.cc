@@ -47,7 +47,7 @@ ConnectivityGrid::WrapperCallbacks::WrapperCallbacks(ConnectivityGrid& grid,
       next_attempt_timer_(
           grid_.dispatcher_.createTimer([this]() -> void { onNextAttemptTimer(); })),
       stream_options_(options) {
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.use_response_decoder_handle")) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.use_response_decoder_handle")) {
     decoder_handle_ = decoder.createResponseDecoderHandle();
   }
 

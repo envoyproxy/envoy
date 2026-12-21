@@ -1102,6 +1102,13 @@ bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
   return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)->disableHooks(hooks);
 }
 
+bool envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer rejection_message) {
+  return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)
+      ->setRejectionMessage(moduleBufferToStringView(rejection_message));
+}
+
 envoy_dynamic_module_type_load_shed_point_envoy_ptr
 envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,

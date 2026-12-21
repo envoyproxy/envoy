@@ -18852,6 +18852,28 @@ pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_disable_hooks
   hooks != u64::MAX
 }
 
+// The calls the HTTP filter config set rejection message stub received on this test's thread.
+thread_local! {
+  static HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS: std::cell::RefCell<Vec<(usize, String)>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Accepts any message but one, so the test sees both results pass through.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+  filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+  rejection_message: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  let message = module_buffer_to_string(rejection_message);
+  let recorded = message != "late";
+  HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS.with(|calls| {
+    calls
+      .borrow_mut()
+      .push((filter_config_envoy_ptr as usize, message));
+  });
+  recorded
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
   filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
@@ -18916,6 +18938,24 @@ fn test_http_filter_config_disable_hooks() {
     *HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS.lock().unwrap(),
     vec![(0x5eed, 0x3f), (0x5eed, u64::MAX)]
   );
+}
+
+// The SDK passes the message and the result through as they are.
+#[test]
+fn test_http_filter_config_set_rejection_message() {
+  let raw_ptr = 0x5eed as abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr;
+  let mut config = EnvoyHttpFilterConfigImpl { raw_ptr };
+  assert!(config.set_rejection_message("invalid directive at line 3"));
+  assert!(!config.set_rejection_message("late"));
+  HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS.with(|calls| {
+    assert_eq!(
+      *calls.borrow(),
+      vec![
+        (0x5eed, "invalid directive at line 3".to_string()),
+        (0x5eed, "late".to_string()),
+      ]
+    );
+  });
 }
 
 #[test]
