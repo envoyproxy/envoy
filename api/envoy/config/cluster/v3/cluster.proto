@@ -290,12 +290,11 @@ message Cluster {
     //     is preserved (scaling proportionally if the combined per-priority weight sum exceeds
     //     ``UINT32_MAX``) until its retained hosts are dropped. However, warming and
     //     ``healthy_panic_threshold`` evaluation do not account for locality weight changes:
-    //     endpoints in localities with zero or omitted weight still count toward warming and
-    //     ``healthy_panic_threshold``, and if a locality remains in the assignment while its
-    //     :ref:`load_balancing_weight
-    //     <envoy_v3_api_field_config.endpoint.v3.LocalityLbEndpoints.load_balancing_weight>` is
-    //     changed to zero or omitted, its previous non-zero weight is not preserved for retained
-    //     hosts.
+    //     endpoints in localities with an omitted :ref:`load_balancing_weight
+    //     <envoy_v3_api_field_config.endpoint.v3.LocalityLbEndpoints.load_balancing_weight>`
+    //     (assigned no load) still count toward warming and ``healthy_panic_threshold``, and if a
+    //     locality remains in the assignment after its ``load_balancing_weight`` is omitted, its
+    //     previous weight is not preserved for retained hosts.
     //   * This option cannot be combined with :ref:`close_connections_on_host_set_change
     //     <envoy_v3_api_field_config.cluster.v3.Cluster.CommonLbConfig.close_connections_on_host_set_change>`.
     bool graceful_host_removal = 3;
