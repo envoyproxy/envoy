@@ -68,24 +68,16 @@ public:
   const StreamInfo::StreamInfo& streamInfo() const override {
     return upstream_request_.parent_.callbacks()->streamInfo();
   }
-<<<<<<< HEAD
   void onDeferredNoErrorReset() override {
     // The codec can delete its stream before asynchronous response filters finish. Release the
     // encoder and its watermark subscription now, while notifying the router remains deferred.
     upstream_request_.clearRequestEncoder();
-    // Held response headers may still arrive, but pending read disables can no longer be applied
-    // to the closed codec stream.
-    upstream_request_.deferred_read_disabling_count_ = 0;
   }
 
-  // Send local replies via the downstream HTTP filter manager.
-  // Local replies will not be seen by upstream HTTP filters.
-=======
   // Route local replies through the upstream HTTP encoder filter chain and then to the router,
   // which handles them like an upstream response (retries included, see sentLocalReply()).
   // Otherwise, local replies are sent via the downstream HTTP filter manager and are not seen by
   // upstream HTTP filters. See UpstreamRequest::routeLocalReplyThroughFilterChain().
->>>>>>> upstream/main
   void sendLocalReply(Http::Code code, absl::string_view body,
                       const std::function<void(Http::ResponseHeaderMap& headers)>& modify_headers,
                       const std::optional<Grpc::Status::GrpcStatus> grpc_status,
