@@ -18,7 +18,7 @@ namespace Stats {
 class Allocator;
 class RefcountPtrTestPeer;
 class ScopeSnapshot;
-class StoreSnapshot;
+template <class StatType> class StatSnapshot;
 class ThreadLocalStoreImpl;
 
 // Implements a reference-counted pointer to a class, so that its external usage
@@ -32,8 +32,8 @@ class ThreadLocalStoreImpl;
 //
 // A new object is wrapped with make(). Taking another reference on an existing
 // object from a raw pointer or reference is reserved for the stats system: the
-// classes that own stats; `StoreSnapshot` and `ScopeSnapshot`, which hold stats
-// for main-thread readers; and, temporarily, the server's flush snapshot. Other
+// classes that own stats; `StatSnapshot` and `ScopeSnapshot`, which hold stats
+// on behalf of readers; and, temporarily, the server's flush snapshot. Other
 // code receives stats by reference, from scope lookups, from
 // `Store::forEach*()` and `Scope::iterate()` callbacks, or from a snapshot, so
 // it cannot extend the lifetime of a stat it only borrows. The exception is
@@ -112,15 +112,30 @@ public:
     ptr_ = nullptr;
   }
 
+  /**
+   * Drops this reference if it is not the last one to the object, leaving this pointer null.
+   * Unlike reset(), this never destroys the object. The object must implement
+   * decRefCountIfNotLast(), as RefcountInterface does.
+   * @return true if the reference was dropped, or false if this may hold the last reference, in
+   *         which case nothing changes.
+   */
+  bool resetIfNotLast() {
+    if (ptr_ != nullptr && ptr_->decRefCountIfNotLast()) {
+      ptr_ = nullptr;
+      return true;
+    }
+    return false;
+  }
+
 private:
   // The classes that own stats. Histograms are owned by ThreadLocalStoreImpl
   // rather than the Allocator.
   friend class Allocator;
   friend class ThreadLocalStoreImpl;
-  // Hold references to stats for main-thread readers, exposing only references
-  // to them.
+  // Hold references to stats on behalf of readers, exposing only references to
+  // them.
   friend class ScopeSnapshot;
-  friend class StoreSnapshot;
+  template <class StatType> friend class StatSnapshot;
   // Lets tests hold stats they inspect; see test/common/stats/stat_test_utility.h.
   friend class RefcountPtrTestPeer;
   // TODO(jmarantz): remove this once
@@ -185,6 +200,14 @@ public:
    * @return true if the reference count has gone to zero, so the object should be freed.
    */
   virtual bool decRefCount() PURE;
+
+  /**
+   * Decrements the reference count unless this may be the last reference, so it never frees the
+   * object. Implementations can make this lock-free with tryDecRefCountFastPath(). The default
+   * never decrements, which is always correct but leaves every release to decRefCount().
+   * @return true if the reference count was decremented, or false if it was left unchanged.
+   */
+  virtual bool decRefCountIfNotLast() { return false; }
 
   /**
    * @return the number of references to the object.

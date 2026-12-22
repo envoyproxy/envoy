@@ -9,6 +9,7 @@
 #include "source/common/stats/thread_local_store.h"
 
 #include "test/common/stats/stat_test_utility.h"
+#include "test/mocks/event/mocks.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -17,8 +18,11 @@ namespace Envoy {
 namespace Stats {
 namespace {
 
+using testing::_;
 using testing::ElementsAre;
 using testing::IsEmpty;
+using testing::NiceMock;
+using testing::UnorderedElementsAre;
 
 template <class StatType>
 std::vector<std::string> names(const StoreSnapshot::StatRefs<StatType>& stats) {
@@ -41,6 +45,13 @@ protected:
     scope->textReadoutFromString("text_readout").set("text");
     scope->histogramFromString("histogram", Histogram::Unit::Unspecified);
     return scope;
+  }
+
+  // Returns the names of the store's counters, without holding references to them.
+  std::vector<std::string> counterNames() {
+    std::vector<std::string> ret;
+    store_.forEachCounter(nullptr, [&ret](Counter& counter) { ret.push_back(counter.name()); });
+    return ret;
   }
 
   SymbolTableImpl symbol_table_;
@@ -130,6 +141,76 @@ TEST_F(StoreSnapshotTest, ScopeSnapshotHoldsAcceptedStats) {
   snapshot.clear();
   EXPECT_THAT(TestUtil::counters(store_), IsEmpty());
   EXPECT_THAT(TestUtil::histograms(store_), IsEmpty());
+}
+
+TEST_F(StoreSnapshotTest, StatSnapshotHoldsStatsOfOneType) {
+  ScopeSharedPtr scope = makeStats(store_);
+  StatSnapshot<Counter> counters(store_);
+  const StatSnapshot<Gauge> gauges(store_);
+  EXPECT_THAT(names(counters.stats()), ElementsAre("scope.counter"));
+  EXPECT_THAT(names(gauges.stats()), ElementsAre("scope.gauge"));
+
+  // The scope and the snapshot hold the counter.
+  const Counter& counter = counters.stats().front();
+  EXPECT_EQ(2, counter.use_count());
+  scope.reset();
+  EXPECT_EQ(1, counter.use_count());
+  EXPECT_EQ(1, counter.value());
+}
+
+// The references that are not the last ones to their stats are dropped right away, posting nothing
+// to the main thread.
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadDropsReferencesThatAreNotLast) {
+  ScopeSharedPtr scope = makeStats(store_);
+  StatSnapshot<Counter> counters(store_);
+  StatSnapshot<ParentHistogram> histograms(store_);
+  const Counter& counter = counters.stats().front();
+  const ParentHistogram& histogram = histograms.stats().front();
+  EXPECT_EQ(2, counter.use_count());
+  EXPECT_EQ(2, histogram.use_count());
+
+  NiceMock<Event::MockDispatcher> dispatcher;
+  EXPECT_CALL(dispatcher, post(_)).Times(0);
+  EXPECT_EQ(0, counters.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, histograms.releaseOnMainThread(dispatcher));
+  EXPECT_THAT(counters.stats(), IsEmpty());
+  EXPECT_THAT(histograms.stats(), IsEmpty());
+  EXPECT_EQ(1, counter.use_count());
+  EXPECT_EQ(1, histogram.use_count());
+}
+
+// A reference that may be the last one to its stat is posted to the main thread, which keeps the
+// stat alive until the post runs. Meanwhile no other reference to the stat is the last one, so the
+// stat is posted only once, however many snapshots are released.
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadPostsLastReferencesOnce) {
+  store_.rootScope()->counterFromString("root");
+  ScopeSharedPtr scope = makeStats(store_);
+  StatSnapshot<Counter> first(store_);
+  StatSnapshot<Counter> second(store_);
+  scope.reset();
+
+  NiceMock<Event::MockDispatcher> dispatcher;
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher, post(_)).WillOnce([&posted](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  // The second snapshot also holds the scope's counter, so the first one's reference is not the
+  // last.
+  EXPECT_EQ(0, first.releaseOnMainThread(dispatcher));
+  // The second snapshot holds the last reference to the scope's counter, but not to the root one.
+  EXPECT_EQ(1, second.releaseOnMainThread(dispatcher));
+  ASSERT_NE(nullptr, posted);
+  EXPECT_THAT(counterNames(), UnorderedElementsAre("root", "scope.counter"));
+
+  // While the scope's counter waits in the post, a new snapshot still lists it, but releasing that
+  // snapshot posts nothing more.
+  StatSnapshot<Counter> third(store_);
+  EXPECT_THAT(names(third.stats()), UnorderedElementsAre("root", "scope.counter"));
+  EXPECT_EQ(0, third.releaseOnMainThread(dispatcher));
+
+  // Running the post releases the scope's counter.
+  posted();
+  EXPECT_THAT(counterNames(), ElementsAre("root"));
 }
 
 } // namespace

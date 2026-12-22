@@ -109,7 +109,11 @@ private:
   std::unique_ptr<StatsRender> render_;
   Stats::Store& stats_;
   ScopeVec scopes_;
-  // Holds the stats that `stat_map_` points to, from the scopes expanded in the current phase.
+  // Holds the stats that `stat_map_` points to, from the scopes expanded in the current phase. They
+  // are released when the next phase starts or the request ends, not as each is rendered. So the
+  // memory of a rendered stat that has since been evicted, or whose scope was removed, is reclaimed
+  // only then. Until then, looking up its name again finds the stat with its old value, rather than
+  // creating a new one.
   Stats::ScopeSnapshot held_stats_;
   absl::btree_map<std::string, StatOrScopes> stat_map_;
   Phase phase_{Phase::TextReadouts};

@@ -265,6 +265,34 @@ TEST_F(AllocatorTest, RefCountCrossThreadFinalRelease) {
   }
 }
 
+// A reference that is not the last one to a stat can be dropped without taking the allocator's
+// lock or freeing the stat; the last one is left alone.
+TEST_F(AllocatorTest, ResetIfNotLast) {
+  const StatName counter_name = makeStat("counter");
+  CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
+  CounterSharedPtr counter_copy = counter;
+  EXPECT_TRUE(counter_copy.resetIfNotLast());
+  EXPECT_EQ(nullptr, counter_copy);
+  EXPECT_EQ(1, counter->use_count());
+  EXPECT_FALSE(counter.resetIfNotLast());
+  EXPECT_EQ(1, counter->use_count());
+  EXPECT_EQ(counter.get(), alloc_.findCounter(counter_name).get());
+
+  GaugeSharedPtr gauge =
+      alloc_.makeGauge(makeStat("gauge"), StatName(), {}, Gauge::ImportMode::Accumulate);
+  GaugeSharedPtr gauge_copy = gauge;
+  EXPECT_TRUE(gauge_copy.resetIfNotLast());
+  EXPECT_FALSE(gauge.resetIfNotLast());
+  EXPECT_EQ(1, gauge->use_count());
+
+  TextReadoutSharedPtr text_readout =
+      alloc_.makeTextReadout(makeStat("text_readout"), StatName(), {});
+  TextReadoutSharedPtr text_readout_copy = text_readout;
+  EXPECT_TRUE(text_readout_copy.resetIfNotLast());
+  EXPECT_FALSE(text_readout.resetIfNotLast());
+  EXPECT_EQ(1, text_readout->use_count());
+}
+
 TEST_F(AllocatorTest, HiddenGauge) {
   GaugeSharedPtr uninitialized_gauge =
       alloc_.makeGauge(makeStat("uninitialized"), StatName(), {}, Gauge::ImportMode::Uninitialized);

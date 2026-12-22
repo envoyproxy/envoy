@@ -177,6 +177,7 @@ envoy_cc_test(
         "//source/common/stats:store_snapshot_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:thread_local_store_lib",
+        "//test/mocks/event:event_mocks",
     ],
 )
 

@@ -215,11 +215,19 @@ template <class StatType> void StatsRequest::populateStatsFromScopes(const Scope
     if (params_.re2_filter_ && !params_.shouldShowMetricName(name)) {
       return false;
     }
-    stat_map_[name] = &stat;
+    // Scopes with the same prefix share their stats, so a stat can be visited once per scope. Hold
+    // it only once, but still replace a different entry of the same name, as before.
+    StatOrScopes& entry = stat_map_[name];
+    StatType** existing = absl::get_if<StatType*>(&entry);
+    if (existing != nullptr && *existing == &stat) {
+      return false;
+    }
+    entry = &stat;
     return true;
   };
   // `stat_map_` keeps only pointers to the stats, so hold references to them until the phase ends.
-  // Otherwise eviction between chunks could free them before they are rendered.
+  // Otherwise eviction between chunks could free them before they are rendered. This delays
+  // releasing the stats that were rendered earlier in the phase; see `held_stats_`.
   for (const Stats::ConstScopeSharedPtr& scope : scope_vec) {
     held_stats_.add<StatType>(*scope, accept_stat);
   }

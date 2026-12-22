@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstddef>
 #include <string>
 #include <type_traits>
@@ -21,6 +22,14 @@ using SharedString = RefcountPtr<RefcountedString>;
 
 class DerivedRefcountedString : public RefcountedString {};
 using DerivedSharedString = RefcountPtr<RefcountedString>;
+
+// A `RefcountedString` whose references other than the last one can be dropped without freeing it.
+class TryReleaseString : public RefcountedString {
+public:
+  using RefcountedString::RefcountedString;
+  bool decRefCountIfNotLast() { return tryDecRefCountFastPath(ref_count_); }
+};
+using TryReleaseSharedString = RefcountPtr<TryReleaseString>;
 
 // Only the stats system may take a reference from a raw pointer, so these must
 // not compile outside the friends of RefcountPtr.
@@ -125,6 +134,50 @@ TEST(RefcountPtr, ThreadedCopyDropChurn) {
     for (uint32_t i = 0; i < num_threads; ++i) {
       threads[i]->join();
     }
+  }
+}
+
+TEST(RefcountPtr, ResetIfNotLast) {
+  TryReleaseSharedString shared = TryReleaseSharedString::make("Hello");
+  TryReleaseSharedString copy(shared);
+  EXPECT_TRUE(copy.resetIfNotLast());
+  EXPECT_EQ(nullptr, copy);
+  EXPECT_EQ(1, shared.use_count());
+  EXPECT_FALSE(shared.resetIfNotLast()); // The last reference is left alone.
+  EXPECT_EQ(1, shared.use_count());
+  EXPECT_EQ("Hello", *shared);
+  EXPECT_FALSE(copy.resetIfNotLast()); // A null pointer has nothing to drop.
+}
+
+// Threads holding the only references to an object race to drop them with resetIfNotLast(). However
+// the decrements interleave, exactly one thread is left holding the last reference, which it then
+// releases. Meaningful primarily under TSAN and ASAN.
+TEST(RefcountPtr, ThreadedResetIfNotLast) {
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  const uint32_t num_threads = 8;
+  const uint32_t iters = 500;
+  for (uint32_t iter = 0; iter < iters; ++iter) {
+    TryReleaseSharedString shared = TryReleaseSharedString::make("Hello");
+    absl::Notification go;
+    std::atomic<uint32_t> num_last{0};
+    std::vector<Thread::ThreadPtr> threads;
+    for (uint32_t i = 0; i < num_threads; ++i) {
+      threads.push_back(thread_factory.createThread(
+          [copy = TryReleaseSharedString(shared), &go, &num_last]() mutable {
+            go.WaitForNotification();
+            if (!copy.resetIfNotLast()) {
+              ++num_last;
+              EXPECT_EQ(1, copy.use_count());
+              copy.reset(); // The final release, which deletes the string.
+            }
+          }));
+    }
+    shared.reset();
+    go.Notify();
+    for (uint32_t i = 0; i < num_threads; ++i) {
+      threads[i]->join();
+    }
+    EXPECT_EQ(1, num_last.load()) << "iter=" << iter;
   }
 }
 

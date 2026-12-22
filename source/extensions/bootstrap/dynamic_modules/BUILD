@@ -233,6 +233,7 @@ envoy_cc_library(
         "//envoy/server:admin_interface",
         "//envoy/stats:store_interface",
         "//source/common/buffer:buffer_lib",
+        "//source/common/stats:store_snapshot_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",

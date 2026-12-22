@@ -78,8 +78,9 @@ public:
    * delete a stat. Also note that holding onto the stat or scope reference
    * after forEach* is not supported, as scope/stat deletions can occur in any
    * thread. Implementation locks ensures the stat/scope is valid until the
-   * f_stat returns. To read every stat of a store after the iteration, such as
-   * across main-thread callbacks, capture them in a `Stats::StoreSnapshot`.
+   * f_stat returns. To read the stats of a store after the iteration, such as
+   * across main-thread callbacks or with no stats lock held, capture them in a
+   * `Stats::StatSnapshot` or `Stats::StoreSnapshot`.
    *
    * @param f_size functor that is provided the current number of all
    * stats. Note that this is called only once, prior to any calls to f_stat.

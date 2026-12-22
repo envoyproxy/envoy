@@ -264,5 +264,28 @@ TEST_F(StatsRequestTest, EvictionBetweenChunks) {
   EXPECT_THAT(data.toString(), testing::HasSubstr("scope.c99: 0"));
 }
 
+// Scopes with the same prefix share their stats, so the request visits each such stat once per
+// scope, but holds it only once.
+TEST_F(StatsRequestTest, OverlappingScopesHoldEachStatOnce) {
+  Stats::ScopeSharedPtr scope1 = store_.createScope("scope");
+  Stats::ScopeSharedPtr scope2 = store_.createScope("scope");
+  Stats::Counter& counter = scope1->counterFromString("c");
+  ASSERT_EQ(&counter, &scope2->counterFromString("c"));
+  const uint32_t scope_refs = counter.use_count();
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  Buffer::OwnedImpl data;
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("scope.c: 0\n", data.toString());
+  EXPECT_EQ(scope_refs + 1, counter.use_count());
+
+  request.reset();
+  EXPECT_EQ(scope_refs, counter.use_count());
+}
+
 } // namespace Server
 } // namespace Envoy
