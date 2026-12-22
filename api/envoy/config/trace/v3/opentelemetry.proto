@@ -62,13 +62,17 @@ message OpenTelemetryConfig {
   // * ``http.method``: ``http.request.method``
   // * ``http.status_code``: ``http.response.status_code``
   // * ``http.url``: ``url.full``
-  // * ``peer.address``: ``network.peer.address``
   // * ``request_size``: ``http.request.body.size``
   // * ``response_size``: ``http.response.body.size``
   // * ``retry.count``: ``http.request.resend_count``
   // * ``user_agent``: ``user_agent.original``
   //
   // Other tags keep their legacy name with any setting.
+  //
+  // ``http.response.status_code``, ``http.request.body.size``, ``http.response.body.size`` and
+  // ``http.request.resend_count`` are integers. The tracer omits ``user_agent.original`` when the
+  // request has no ``User-Agent`` header, and ``http.response.status_code`` when there is no
+  // response.
   message OtelSemconvStabilityOptIn {
     // Emit the legacy Envoy attribute names. If not specified, the default is true.
     google.protobuf.BoolValue emit_legacy_tags = 1;

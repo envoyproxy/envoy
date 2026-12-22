@@ -18,13 +18,6 @@ class Span;
 using SpanPtr = std::unique_ptr<Span>;
 
 /**
- * The desired value type for a typed span tag. Tracers that support typed span
- * attributes (e.g. OpenTelemetry) may emit the tag as a native attribute of this
- * type; tracers without such support keep treating the value as a string.
- */
-enum class TagValueType { String, Int, Double, Bool };
-
-/**
  * The upstream service type.
  */
 enum class ServiceType {

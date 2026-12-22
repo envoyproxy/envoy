@@ -21,7 +21,6 @@ public:
   const std::string HttpRequestResendCount = "http.request.resend_count";
   const std::string HttpRequestSize = "http.request.body.size";
   const std::string HttpResponseSize = "http.response.body.size";
-  const std::string NetworkPeerAddress = "network.peer.address";
   const std::string UserAgentOriginal = "user_agent.original";
 };
 
@@ -40,12 +39,12 @@ public:
   const Tag DbType{"db.type"};
   const Tag Error{"error"};
   const Tag HttpMethod{"http.method", SemanticConventionTags::get().HttpRequestMethod};
-  const Tag HttpStatusCode{"http.status_code", SemanticConventionTags::get().HttpResponseStatusCode};
+  const Tag HttpStatusCode{"http.status_code", SemanticConventionTags::get().HttpResponseStatusCode, TagValueType::Int};
   const Tag HttpUrl{"http.url", SemanticConventionTags::get().UrlFull};
   const Tag MessageBusDestination{"message_bus.destination"};
   // Downstream remote address for the downstream span and upstream remote address for the upstream
   // span.
-  const Tag PeerAddress{"peer.address", SemanticConventionTags::get().NetworkPeerAddress};
+  const Tag PeerAddress{"peer.address"};
   const Tag PeerHostname{"peer.hostname"};
   const Tag PeerIpv4{"peer.ipv4"};
   const Tag PeerIpv6{"peer.ipv6"};
@@ -66,10 +65,10 @@ public:
   const Tag GuidXRequestId{"guid:x-request-id"};
   const Tag HttpProtocol{"http.protocol"};
   const Tag NodeId{"node_id"};
-  const Tag RequestSize{"request_size", SemanticConventionTags::get().HttpRequestSize};
+  const Tag RequestSize{"request_size", SemanticConventionTags::get().HttpRequestSize, TagValueType::Int};
   const Tag ResponseFlags{"response_flags"};
-  const Tag ResponseSize{"response_size", SemanticConventionTags::get().HttpResponseSize};
-  const Tag RetryCount{"retry.count", SemanticConventionTags::get().HttpRequestResendCount};
+  const Tag ResponseSize{"response_size", SemanticConventionTags::get().HttpResponseSize, TagValueType::Int};
+  const Tag RetryCount{"retry.count", SemanticConventionTags::get().HttpRequestResendCount, TagValueType::Int};
   const Tag Status{"status"};
   const Tag UpstreamAddress{"upstream_address"};
   const Tag UpstreamCluster{"upstream_cluster"};

@@ -65,6 +65,11 @@ void callSampler(const SamplerSharedPtr& sampler, const StreamInfo::StreamInfo& 
   }
 }
 
+bool isPlaceholderTagValue(const Tracing::Tag& tag, absl::string_view value) {
+  return (value == "-" && tag.name() == Tracing::Tags::get().UserAgent.name()) ||
+         (value == "0" && tag.name() == Tracing::Tags::get().HttpStatusCode.name());
+}
+
 } // namespace
 
 Span::Span(const std::string& name, const StreamInfo::StreamInfo& stream_info,
@@ -274,7 +279,14 @@ void Span::setTag(const Tracing::Tag& tag, absl::string_view value) {
   if (!has_semantic_convention_name || parent_tracer_.emitLegacyTags()) {
     setAttribute(tag.name(), value);
   }
-  if (has_semantic_convention_name && parent_tracer_.emitSemanticConventionTags()) {
+  if (!has_semantic_convention_name || !parent_tracer_.emitSemanticConventionTags() ||
+      isPlaceholderTagValue(tag, value)) {
+    return;
+  }
+  int64_t int_value;
+  if (tag.semConvType() == Tracing::TagValueType::Int && absl::SimpleAtoi(value, &int_value)) {
+    setAttribute(tag.semConvName(), int_value);
+  } else {
     setAttribute(tag.semConvName(), value);
   }
 }
