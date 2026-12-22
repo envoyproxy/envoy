@@ -22,7 +22,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 
 // Configuration for the OpenTelemetry tracer.
 //  [#extension: envoy.tracers.opentelemetry]
-// [#next-free-field: 13]
+// [#next-free-field: 14]
 message OpenTelemetryConfig {
   // Trace context formats that can be extracted from downstream requests and injected into
   // upstream requests.
@@ -49,6 +49,33 @@ message OpenTelemetryConfig {
     // ``x-b3-sampled`` are written, and a ``b3`` header already on the request is rewritten so that
     // it describes the same span.
     B3_MULTI = 2;
+  }
+
+  // Selects which attribute names the tracer emits for tags that have an OpenTelemetry semantic
+  // convention name, such as ``user_agent.original`` for ``user_agent``.
+  //
+  // Based on the ``OTEL_SEMCONV_STABILITY_OPT_IN`` environment variable described in
+  // `HTTP semantic conventions <https://opentelemetry.io/docs/specs/semconv/http/>`_.
+  //
+  // These legacy names have a semantic convention name:
+  //
+  // * ``http.method``: ``http.request.method``
+  // * ``http.status_code``: ``http.response.status_code``
+  // * ``http.url``: ``url.full``
+  // * ``peer.address``: ``network.peer.address``
+  // * ``request_size``: ``http.request.body.size``
+  // * ``response_size``: ``http.response.body.size``
+  // * ``retry.count``: ``http.request.resend_count``
+  // * ``user_agent``: ``user_agent.original``
+  //
+  // Other tags keep their legacy name with any setting.
+  message OtelSemconvStabilityOptIn {
+    // Emit the legacy Envoy attribute names. If not specified, the default is true.
+    google.protobuf.BoolValue emit_legacy_tags = 1;
+
+    // Emit the OpenTelemetry semantic convention attribute names. If not specified, the default
+    // is false.
+    google.protobuf.BoolValue emit_semantic_convention_tags = 2;
   }
 
   // The upstream gRPC cluster that will receive OTLP traces.
@@ -141,4 +168,8 @@ message OpenTelemetryConfig {
   // Each format may be listed at most once. If not specified, the default is ``[TRACE_CONTEXT]``.
   repeated TraceContextFormat outgoing_trace_context = 12
       [(validate.rules).repeated = {items {enum {defined_only: true}}}];
+
+  // Selects the attribute names the tracer emits. If not specified, the tracer emits only the
+  // legacy Envoy attribute names.
+  OtelSemconvStabilityOptIn otel_semconv_stability_opt_in = 13;
 }

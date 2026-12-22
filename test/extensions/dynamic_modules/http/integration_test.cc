@@ -32,6 +32,7 @@ class TestTracerSpan : public Tracing::Span {
 public:
   explicit TestTracerSpan(std::string operation) : operation_(std::move(operation)) {}
   void setOperation(absl::string_view operation) override { operation_ = std::string(operation); }
+  using Tracing::Span::setTag;
   void setTag(absl::string_view, absl::string_view) override {}
   void log(SystemTime, const std::string&) override {}
   void finishSpan() override {

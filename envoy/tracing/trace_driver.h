@@ -7,6 +7,7 @@
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/tracing/trace_config.h"
 #include "envoy/tracing/trace_context.h"
+#include "envoy/tracing/trace_tag.h"
 
 #include "absl/strings/string_view.h"
 
@@ -83,6 +84,16 @@ public:
    * @param value the value to associate with the tag
    */
   virtual void setTag(absl::string_view name, absl::string_view value) PURE;
+
+  /**
+   * Attach metadata to a Span using a structured Tag definition.
+   * Implementations can override this to specialize tag naming based on ID (e.g. OTel).
+   * @param tag the tag metadata object
+   * @param value the value to associate with the tag
+   */
+  virtual void setTag(const Tag& tag, absl::string_view value) {
+    setTag(tag.name(), value);
+  }
 
   /**
    * Attach a typed tag to a Span.

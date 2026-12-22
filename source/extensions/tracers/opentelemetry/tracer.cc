@@ -265,6 +265,22 @@ convertGrpcStatusToTraceStatusCode(::opentelemetry::proto::trace::v1::Span_SpanK
 }
 
 void Span::setTag(absl::string_view name, absl::string_view value) {
+  setAttribute(name, normalizeTagValueAndUpdateStatus(name, value));
+}
+
+void Span::setTag(const Tracing::Tag& tag, absl::string_view value) {
+  value = normalizeTagValueAndUpdateStatus(tag.name(), value);
+  const bool has_semantic_convention_name = tag.name() != tag.semConvName();
+  if (!has_semantic_convention_name || parent_tracer_.emitLegacyTags()) {
+    setAttribute(tag.name(), value);
+  }
+  if (has_semantic_convention_name && parent_tracer_.emitSemanticConventionTags()) {
+    setAttribute(tag.semConvName(), value);
+  }
+}
+
+absl::string_view Span::normalizeTagValueAndUpdateStatus(absl::string_view name,
+                                                         absl::string_view value) {
   if (name == Tracing::Tags::get().HttpMethod) {
     static constexpr std::array<absl::string_view, 10> KnownMethods{
         "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"};
@@ -290,7 +306,7 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
       }
     }
   }
-  setAttribute(name, value);
+  return value;
 }
 
 void Span::setTypedTag(absl::string_view name, absl::string_view value,
@@ -349,11 +365,18 @@ Tracer::Tracer(OpenTelemetryTraceExporterPtr exporter, Envoy::TimeSource& time_s
                Event::Dispatcher& dispatcher, OpenTelemetryTracerStats tracing_stats,
                const ResourceConstSharedPtr resource, SamplerSharedPtr sampler,
                uint64_t max_cache_size, bool set_instrumentation_scope,
-               TraceContextFormats outgoing_trace_context)
+               TraceContextFormats outgoing_trace_context,
+               const envoy::config::trace::v3::OpenTelemetryConfig::OtelSemconvStabilityOptIn&
+                   otel_semconv_stability_opt_in)
     : exporter_(std::move(exporter)), time_source_(time_source), random_(random), runtime_(runtime),
       tracing_stats_(tracing_stats), resource_(resource), sampler_(sampler),
       max_cache_size_(max_cache_size), set_instrumentation_scope_(set_instrumentation_scope),
-      outgoing_trace_context_(std::move(outgoing_trace_context)) {
+      outgoing_trace_context_(std::move(outgoing_trace_context)),
+      emit_legacy_tags_(!otel_semconv_stability_opt_in.has_emit_legacy_tags() ||
+                        otel_semconv_stability_opt_in.emit_legacy_tags().value()),
+      emit_semantic_convention_tags_(
+          otel_semconv_stability_opt_in.has_emit_semantic_convention_tags() &&
+          otel_semconv_stability_opt_in.emit_semantic_convention_tags().value()) {
   flush_timer_ = dispatcher.createTimer([this]() -> void {
     tracing_stats_.timer_flushed_.inc();
     flushSpans();

@@ -228,8 +228,10 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
   tls_slot_ptr_->set([http_service, max_cache_size, set_instrumentation_scope, &factory_context,
                       this, resource_ptr, sampler, headers_applicator, grpc_client_factory,
                       grpc_timeout, custom_exporter_factory, shared_unpacked_config,
-                      worker_factory_context,
-                      outgoing_trace_context](Event::Dispatcher& dispatcher) {
+                      worker_factory_context, outgoing_trace_context,
+                      otel_semconv_stability_opt_in =
+                          opentelemetry_config.otel_semconv_stability_opt_in()](
+                         Event::Dispatcher& dispatcher) {
     OpenTelemetryTraceExporterPtr exporter;
     if (grpc_client_factory != nullptr) {
       auto async_client_or_error = grpc_client_factory->createUncachedRawAsyncClient();
@@ -264,7 +266,8 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
     TracerPtr tracer = std::make_unique<Tracer>(
         std::move(exporter), factory_context.timeSource(), factory_context.api().randomGenerator(),
         factory_context.runtime(), dispatcher, tracing_stats_, resource_ptr, sampler,
-        max_cache_size, set_instrumentation_scope, outgoing_trace_context);
+        max_cache_size, set_instrumentation_scope, outgoing_trace_context,
+        otel_semconv_stability_opt_in);
     return std::make_shared<TlsTracer>(std::move(tracer));
   });
 }
