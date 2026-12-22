@@ -1388,6 +1388,16 @@ WEAK_STUB(NetworkFilterDrainReadBuffer,
           envoy_dynamic_module_callback_network_filter_drain_read_buffer(nullptr, 0))
 WEAK_STUB(NetworkFilterDrainWriteBuffer,
           envoy_dynamic_module_callback_network_filter_drain_write_buffer(nullptr, 0))
+WEAK_STUB(NetworkFilterTakeReadBufferFrontSlice,
+          envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(nullptr,
+                                                                                    nullptr,
+                                                                                    nullptr))
+WEAK_STUB(NetworkFilterTakeWriteBufferFrontSlice,
+          envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(nullptr,
+                                                                                     nullptr,
+                                                                                     nullptr))
+WEAK_STUB(NetworkFilterBufferSliceDelete,
+          envoy_dynamic_module_callback_network_filter_buffer_slice_delete(nullptr))
 WEAK_STUB(NetworkFilterPrependReadBuffer,
           envoy_dynamic_module_callback_network_filter_prepend_read_buffer(nullptr, {nullptr, 0}))
 WEAK_STUB(NetworkFilterAppendReadBuffer,

@@ -327,6 +327,29 @@ pub trait EnvoyNetworkFilter {
   /// Drain bytes from the beginning of the write buffer.
   fn drain_write_buffer(&mut self, length: usize);
 
+  /// Take ownership of the first slice of the read buffer. The bytes leave the buffer, as a drain
+  /// of the same length would, and the returned [`EnvoyBufferSlice`] owns them until it is
+  /// dropped. Call this until it returns `None` to take the whole buffer.
+  ///
+  /// A slice Envoy allocated, as the default socket does for its reads, moves without a copy.
+  /// Bytes Envoy does not own, such as an external fragment or a fragment from the io_uring
+  /// socket, are copied into a new slice first. Envoy chooses where one slice ends and the next
+  /// begins. Handing the bytes back to Envoy, such as with [`EnvoyNetworkFilter::write`], copies
+  /// them.
+  ///
+  /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and the
+  /// connection's buffer limit and memory accounting no longer cover what the filter keeps. A
+  /// slice keeps its whole allocation, which can be 16 KiB for a read of one byte, so bound the
+  /// number of slices a filter keeps, or copy short ones out and drop them.
+  ///
+  /// This is valid wherever [`EnvoyNetworkFilter::get_read_buffer_chunks`] is.
+  fn take_read_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;
+
+  /// Take ownership of the first slice of the write buffer, as
+  /// [`EnvoyNetworkFilter::take_read_buffer_front_slice`] does for the read buffer. The write
+  /// buffer exists only during [`NetworkFilter::on_write`], so this returns `None` outside it.
+  fn take_write_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;
+
   /// Prepend data to the beginning of the read buffer.
   fn prepend_read_buffer(&mut self, data: &[u8]);
 
@@ -1431,6 +1454,127 @@ impl EnvoyNetworkFilterConfig for EnvoyNetworkFilterConfigImpl {
   }
 }
 
+/// A slice of bytes taken out of a network filter's read or write buffer with
+/// [`EnvoyNetworkFilter::take_read_buffer_front_slice`] or
+/// [`EnvoyNetworkFilter::take_write_buffer_front_slice`]. Envoy allocated it, and the module owns
+/// it, so dropping it returns the memory to Envoy.
+///
+/// It refers to nothing else of Envoy's, so it can outlive the filter and its connection, and it
+/// can be sent to and dropped on any thread.
+pub struct EnvoyBufferSlice {
+  raw: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+  data: *mut u8,
+  length: usize,
+  // Chosen where the slice is built, so only a slice from Envoy names the Envoy delete symbol and
+  // a module's tests that build one with `new_for_test` link without Envoy.
+  release: unsafe fn(&mut EnvoyBufferSlice),
+}
+
+/// Frees a slice Envoy handed over.
+///
+/// # Safety
+/// `slice.raw` is a slice Envoy returned from a take callback that nothing has deleted yet.
+unsafe fn release_envoy_slice(slice: &mut EnvoyBufferSlice) {
+  unsafe { abi::envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice.raw) }
+}
+
+/// Frees the bytes `EnvoyBufferSlice::new_for_test` leaked.
+///
+/// # Safety
+/// `slice.data` and `slice.length` describe the boxed slice `new_for_test` leaked.
+#[cfg(any(test, feature = "mock"))]
+unsafe fn release_test_slice(slice: &mut EnvoyBufferSlice) {
+  drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(slice.data, slice.length)) });
+}
+
+// SAFETY: Envoy hands over a slice whose drain trackers have run and whose memory account has been
+// credited, so the slice is plain heap memory that only this value refers to, and
+// `envoy_dynamic_module_callback_network_filter_buffer_slice_delete` may run on any thread.
+unsafe impl Send for EnvoyBufferSlice {}
+// SAFETY: A shared reference only reads the bytes, which nothing else writes.
+unsafe impl Sync for EnvoyBufferSlice {}
+
+impl EnvoyBufferSlice {
+  /// Wraps a slice Envoy returned from a take callback, or returns `None` for a null slice.
+  pub(crate) fn from_raw(
+    raw: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+    data: abi::envoy_dynamic_module_type_network_filter_buffer_slice_data,
+  ) -> Option<Self> {
+    if raw.is_null() {
+      return None;
+    }
+    Some(Self {
+      raw,
+      data: data.ptr as *mut u8,
+      length: data.length,
+      release: release_envoy_slice,
+    })
+  }
+
+  /// Builds a slice that owns `bytes` instead of Envoy memory, so a test can return one from a
+  /// mocked [`EnvoyNetworkFilter::take_read_buffer_front_slice`]. Dropping it frees `bytes`.
+  #[cfg(any(test, feature = "mock"))]
+  pub fn new_for_test(bytes: Vec<u8>) -> Self {
+    let bytes = Box::into_raw(bytes.into_boxed_slice());
+    Self {
+      raw: std::ptr::null_mut(),
+      data: bytes as *mut u8,
+      length: bytes.len(),
+      release: release_test_slice,
+    }
+  }
+}
+
+impl std::ops::Deref for EnvoyBufferSlice {
+  type Target = [u8];
+
+  fn deref(&self) -> &[u8] {
+    if self.length == 0 {
+      return &[];
+    }
+    // SAFETY: Envoy keeps `length` bytes at `data` alive until this value deletes the slice.
+    unsafe { std::slice::from_raw_parts(self.data, self.length) }
+  }
+}
+
+impl std::ops::DerefMut for EnvoyBufferSlice {
+  fn deref_mut(&mut self) -> &mut [u8] {
+    if self.length == 0 {
+      return &mut [];
+    }
+    // SAFETY: The bytes are writable and owned by this value alone, as `Deref` states, and
+    // `&mut self` makes this the only reference to them.
+    unsafe { std::slice::from_raw_parts_mut(self.data, self.length) }
+  }
+}
+
+impl AsRef<[u8]> for EnvoyBufferSlice {
+  fn as_ref(&self) -> &[u8] {
+    self
+  }
+}
+
+impl AsMut<[u8]> for EnvoyBufferSlice {
+  fn as_mut(&mut self) -> &mut [u8] {
+    self
+  }
+}
+
+impl std::fmt::Debug for EnvoyBufferSlice {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("EnvoyBufferSlice")
+      .field("length", &self.length)
+      .finish()
+  }
+}
+
+impl Drop for EnvoyBufferSlice {
+  fn drop(&mut self) {
+    // SAFETY: `release` matches how this slice was built, and drop runs it exactly once.
+    unsafe { (self.release)(self) }
+  }
+}
+
 /// The implementation of [`EnvoyNetworkFilter`] for the Envoy network filter.
 pub struct EnvoyNetworkFilterImpl {
   pub(crate) raw: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -1472,6 +1616,40 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
     unsafe {
       abi::envoy_dynamic_module_callback_network_filter_drain_write_buffer(self.raw, length);
     }
+  }
+
+  fn take_read_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice> {
+    let mut raw = std::ptr::null_mut();
+    let mut data = abi::envoy_dynamic_module_type_network_filter_buffer_slice_data {
+      ptr: std::ptr::null_mut(),
+      length: 0,
+    };
+    let taken = unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+        self.raw, &mut raw, &mut data,
+      )
+    };
+    if !taken {
+      return None;
+    }
+    EnvoyBufferSlice::from_raw(raw, data)
+  }
+
+  fn take_write_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice> {
+    let mut raw = std::ptr::null_mut();
+    let mut data = abi::envoy_dynamic_module_type_network_filter_buffer_slice_data {
+      ptr: std::ptr::null_mut(),
+      length: 0,
+    };
+    let taken = unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+        self.raw, &mut raw, &mut data,
+      )
+    };
+    if !taken {
+      return None;
+    }
+    EnvoyBufferSlice::from_raw(raw, data)
   }
 
   fn prepend_read_buffer(&mut self, data: &[u8]) {

@@ -1290,6 +1290,19 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_drain_read_buffer, 
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_drain_write_buffer, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr, size_t)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr,
+          envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr*,
+          envoy_dynamic_module_type_network_filter_buffer_slice_data*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr,
+          envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr*,
+          envoy_dynamic_module_type_network_filter_buffer_slice_data*)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_buffer_slice_delete,
+               envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_prepend_read_buffer, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr,
           envoy_dynamic_module_type_module_buffer)

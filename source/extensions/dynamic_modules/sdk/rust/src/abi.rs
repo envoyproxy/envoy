@@ -4794,6 +4794,55 @@ pub type envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr = 
  envoy_dynamic_module_callback_network_filter_config_timer_delete. Since its lifecycle is
  owned/managed by the module, this has _module_ptr suffix.*/
 pub type envoy_dynamic_module_type_network_filter_config_timer_module_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr is a raw pointer to one slice of
+ bytes that the module took out of a network filter's read or write buffer. It corresponds to
+ `Buffer::SliceData` in envoy/buffer/buffer.h.
+
+ OWNERSHIP: The allocation is done by Envoy but the module owns the slice from the moment it is
+ taken. It is created by envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice
+ or envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice and must be
+ destroyed exactly once by envoy_dynamic_module_callback_network_filter_buffer_slice_delete. Since
+ its lifecycle is owned/managed by the module, this has _module_ptr suffix.
+
+ THREADING: The slice holds no reference to the filter, the connection or the buffer it came from,
+ so it may outlive them, and it may be read, written and deleted on any thread. The module keeps a
+ write or the delete from racing another use of the same slice.*/
+pub type envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_network_filter_buffer_slice_data gives the bytes of a slice the module
+ took as an envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr. It corresponds to
+ `Buffer::SliceData::getMutableData()` in envoy/buffer/buffer.h. When a take returns true, ptr is
+ not null and length is not zero.
+
+ OWNERSHIP: The module owns the bytes with the slice. It may read and write them until it deletes
+ the slice, and must not use them afterwards.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_network_filter_buffer_slice_data {
+    pub ptr: *mut ::std::os::raw::c_char,
+    pub length: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_network_filter_buffer_slice_data",
+    ][::std::mem::size_of::<envoy_dynamic_module_type_network_filter_buffer_slice_data>()
+        - 16usize];
+    [
+        "Alignment of envoy_dynamic_module_type_network_filter_buffer_slice_data",
+    ][::std::mem::align_of::<
+        envoy_dynamic_module_type_network_filter_buffer_slice_data,
+    >() - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_network_filter_buffer_slice_data::ptr",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_network_filter_buffer_slice_data, ptr
+    ) - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_network_filter_buffer_slice_data::length",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_network_filter_buffer_slice_data, length
+    ) - 8usize];
+};
 #[repr(u32)]
 /** envoy_dynamic_module_type_on_network_filter_data_status represents the status of the filter
  after processing data. This corresponds to `Network::FilterStatus` in envoy/network/filter.h.*/
@@ -5370,6 +5419,73 @@ unsafe extern "C" {
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
         length: usize,
     ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice is called by the module
+ to take ownership of the first slice of the read buffer. The slice's bytes leave the buffer, as a
+ drain of the same length would, and the module owns them until it calls
+ envoy_dynamic_module_callback_network_filter_buffer_slice_delete. A module that takes the whole
+ buffer calls this until it returns false.
+
+ A slice Envoy allocated moves to the module without a copy, as a read by the default socket
+ does. Bytes in a slice that Envoy does not own are copied into a new slice first. That covers an
+ external fragment added by another filter and a read the io_uring socket hands over as a
+ fragment. TLS decrypts into slices Envoy allocated, so a TLS read moves too. Envoy sets the
+ slice boundaries, so the module does not choose how many bytes one holds. Handing the bytes
+ back to Envoy through a write, an inject or an append copies them.
+
+ Taking bytes out of the read buffer lowers its length as a drain does, so it can re-enable
+ reading once the buffer falls below its low watermark. From then on the connection's buffer
+ limit and memory accounting no longer cover the slice, so a module that keeps slices bounds them
+ itself. A slice keeps its whole allocation, which can be 16 KiB for a read of one byte, so a
+ module bounds the number of slices it keeps, or copies short ones out and deletes them.
+
+ This is valid wherever envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks is,
+ and must be called on the connection's worker thread.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @param slice is set to the taken slice when this returns true.
+ @param data is set to the slice's bytes when this returns true.
+ @return true if a slice was taken. It returns false, and changes neither out parameter, if the
+ buffer is not available or empty, or if slice or data is null.*/
+    pub fn envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        slice: *mut envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+        data: *mut envoy_dynamic_module_type_network_filter_buffer_slice_data,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice is called by the
+ module to take ownership of the first slice of the write buffer. It behaves as
+ envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice does for the read
+ buffer. The write buffer is only available during envoy_dynamic_module_on_network_filter_write,
+ so this returns false outside it.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @param slice is set to the taken slice when this returns true.
+ @param data is set to the slice's bytes when this returns true.
+ @return true if a slice was taken. It returns false, and changes neither out parameter, if the
+ buffer is not available or empty, or if slice or data is null.*/
+    pub fn envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        slice: *mut envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+        data: *mut envoy_dynamic_module_type_network_filter_buffer_slice_data,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_buffer_slice_delete is called by the module to free
+ a slice it took with envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice or
+ envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice. It may be called on
+ any thread, after the filter and its connection are gone. The slice's bytes must not be used
+ afterwards.
+
+ @param slice is the slice to free. A null slice is ignored.*/
+    pub fn envoy_dynamic_module_callback_network_filter_buffer_slice_delete(
+        slice: envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+    );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {

@@ -106,6 +106,8 @@ envoy_extension_cc_test(
     },
     deps = [
         "//envoy/registry",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/buffer:watermark_buffer_lib",
         "//source/common/router:string_accessor_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/common/stream_info:stream_info_lib",
