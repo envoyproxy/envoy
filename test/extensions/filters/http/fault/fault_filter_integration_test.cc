@@ -533,6 +533,33 @@ typed_config:
               {Config::TagNames::get().FAULT_DOWNSTREAM_CLUSTER, "superman"}});
 }
 
+TEST_P(FaultIntegrationTestAllProtocols, FaultAbortEvaluationFilterStateAccessLog) {
+  useAccessLog("%FILTER_STATE(custom_fault:FIELD:mode)%|%FILTER_STATE(custom_fault:FIELD:outcome)%|"
+               "%FILTER_STATE(custom_fault:PLAIN)%");
+  const std::string filter_config =
+      R"EOF(
+name: custom_fault
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+  abort:
+    http_status: 429
+    dry_run: true
+    percentage:
+      numerator: 0
+      denominator: HUNDRED
+)EOF";
+
+  initializeFilter(filter_config);
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_THAT(response->headers(), Envoy::Http::HttpStatusIs("200"));
+  EXPECT_EQ("dry_run|not_matched|mode=dry_run,outcome=not_matched",
+            waitForAccessLog(access_log_name_));
+}
+
 // Fault integration tests that run with HTTP/2 only, used for fully testing trailers.
 class FaultIntegrationTestHttp2 : public FaultIntegrationTest {};
 INSTANTIATE_TEST_SUITE_P(Protocols, FaultIntegrationTestHttp2,

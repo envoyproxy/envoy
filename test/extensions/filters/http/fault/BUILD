@@ -32,6 +32,7 @@ envoy_extension_cc_test(
         "//source/common/http:headers_lib",
         "//source/common/http:utility_lib",
         "//source/common/stats:stats_lib",
+        "//source/extensions/filters/common/fault:fault_evaluation_state_lib",
         "//source/extensions/filters/http/fault:fault_filter_lib",
         "//test/common/http:common_lib",
         "//test/mocks/http:http_mocks",
