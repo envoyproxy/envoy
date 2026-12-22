@@ -71,13 +71,17 @@ struct SemanticConventionAttribute {
 };
 
 std::optional<SemanticConventionAttribute>
-semanticConventionAttribute(Tracing::WellKnownTagName name) {
+semanticConventionAttribute(Tracing::WellKnownTagName name,
+                            ::opentelemetry::proto::trace::v1::Span::SpanKind span_kind) {
   switch (name) {
   case Tracing::WellKnownTagName::HttpMethod:
     return SemanticConventionAttribute{"http.request.method", false};
   case Tracing::WellKnownTagName::HttpStatusCode:
     return SemanticConventionAttribute{"http.response.status_code", true};
   case Tracing::WellKnownTagName::HttpUrl:
+    if (span_kind != ::opentelemetry::proto::trace::v1::Span::SPAN_KIND_CLIENT) {
+      return std::nullopt;
+    }
     return SemanticConventionAttribute{"url.full", false};
   case Tracing::WellKnownTagName::RequestSize:
     return SemanticConventionAttribute{"http.request.body.size", true};
@@ -303,7 +307,8 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
 void Span::setTag(Tracing::WellKnownTagName name, absl::string_view value) {
   const absl::string_view legacy_name = Tracing::wellKnownTagNameToView(name);
   value = normalizeTagValueAndUpdateStatus(legacy_name, value);
-  const std::optional<SemanticConventionAttribute> attribute = semanticConventionAttribute(name);
+  const std::optional<SemanticConventionAttribute> attribute =
+      semanticConventionAttribute(name, span_.kind());
   if (!attribute.has_value() || parent_tracer_.emitLegacyTags()) {
     setAttribute(legacy_name, value);
   }

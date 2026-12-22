@@ -2905,7 +2905,7 @@ otel_semconv_stability_opt_in:
                                    {"user_agent.original", "curl/8.0.1"},
                                    {"http.request.method", "_OTHER"},
                                    {"http.response.status_code", "int 503"},
-                                   {"url.full", "http://test.com/"},
+                                   {"http.url", "http://test.com/"},
                                    {"http.request.body.size", "int 10"},
                                    {"http.response.body.size", "int 20"},
                                    {"http.request.resend_count", "int 2"},
@@ -2913,6 +2913,19 @@ otel_semconv_stability_opt_in:
                                    {"http.protocol", "HTTP/1.1"},
                                }));
   EXPECT_EQ(statusCode(*span), ::opentelemetry::proto::trace::v1::Status::STATUS_CODE_ERROR);
+}
+
+TEST_F(OpenTelemetrySemconvOptInTest, UrlFullOnClientSpansOnly) {
+  mock_tracing_config_.operation_name_ = Tracing::OperationName::Egress;
+  Tracing::SpanPtr span = startSpan(R"EOF(
+otel_semconv_stability_opt_in:
+  emit_legacy_tags: false
+  emit_semantic_convention_tags: true
+)EOF");
+  span->setTag(Tracing::Tags::get().HttpUrl, "http://test.com/");
+  EXPECT_EQ(attributes(*span), (std::map<std::string, std::string>{
+                                   {"url.full", "http://test.com/"},
+                               }));
 }
 
 TEST_F(OpenTelemetrySemconvOptInTest, LegacyAndSemanticConventionNames) {

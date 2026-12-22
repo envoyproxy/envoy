@@ -61,7 +61,7 @@ message OpenTelemetryConfig {
   //
   // * ``http.method``: ``http.request.method``
   // * ``http.status_code``: ``http.response.status_code``
-  // * ``http.url``: ``url.full``
+  // * ``http.url``: ``url.full``, on client spans only
   // * ``request_size``: ``http.request.body.size``
   // * ``response_size``: ``http.response.body.size``
   // * ``retry.count``: ``http.request.resend_count``
