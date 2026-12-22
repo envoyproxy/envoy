@@ -250,90 +250,94 @@ void ClustersHandler::writeClustersAsText(const std::optional<const re2::RE2>& f
   for (const auto& [name, cluster_ref] : all_clusters.active_clusters_) {
     UNREFERENCED_PARAMETER(name);
     const Upstream::Cluster& cluster = cluster_ref.get();
-    const std::string& cluster_name = cluster.info()->name();
-    if (!shouldIncludeCluster(cluster_name, filter)) {
-      continue;
+    if (shouldIncludeCluster(cluster.info()->name(), filter)) {
+      writeClusterAsText(cluster, response);
     }
+  }
+}
 
-    response.add(fmt::format("{}::observability_name::{}\n", cluster_name,
-                             cluster.info()->observabilityName()));
-    addOutlierInfo(cluster_name, cluster.outlierDetector(), response);
+void ClustersHandler::writeClusterAsText(const Upstream::Cluster& cluster,
+                                         Buffer::Instance& response) {
+  const std::string& cluster_name = cluster.info()->name();
 
-    addCircuitBreakerSettingsAsText(
-        cluster_name, "default",
-        cluster.info()->resourceManager(Upstream::ResourcePriority::Default), response);
-    addCircuitBreakerSettingsAsText(
-        cluster_name, "high", cluster.info()->resourceManager(Upstream::ResourcePriority::High),
-        response);
+  response.add(fmt::format("{}::observability_name::{}\n", cluster_name,
+                            cluster.info()->observabilityName()));
+  addOutlierInfo(cluster_name, cluster.outlierDetector(), response);
 
-    response.add(
-        fmt::format("{}::added_via_api::{}\n", cluster_name, cluster.info()->addedViaApi()));
-    if (const auto& name = cluster.info()->edsServiceName(); !name.empty()) {
-      response.add(fmt::format("{}::eds_service_name::{}\n", cluster_name, name));
-    }
-    for (auto& host_set : cluster.prioritySet().hostSetsPerPriority()) {
-      for (auto& host : host_set->hosts()) {
-        const std::string& host_address = host->address()->asString();
-        std::map<absl::string_view, uint64_t> all_stats;
-        for (const auto& [counter_name, counter] : host->counters()) {
-          all_stats[counter_name] = counter.get().value();
-        }
+  addCircuitBreakerSettingsAsText(
+      cluster_name, "default",
+      cluster.info()->resourceManager(Upstream::ResourcePriority::Default), response);
+  addCircuitBreakerSettingsAsText(
+      cluster_name, "high", cluster.info()->resourceManager(Upstream::ResourcePriority::High),
+      response);
 
-        for (const auto& [gauge_name, gauge] : host->gauges()) {
-          all_stats[gauge_name] = gauge.get().value();
-        }
-
-        for (const auto& [stat_name, stat] : all_stats) {
-          response.add(
-              fmt::format("{}::{}::{}::{}\n", cluster_name, host_address, stat_name, stat));
-        }
-
-        response.add(
-            fmt::format("{}::{}::hostname::{}\n", cluster_name, host_address, host->hostname()));
-        response.add(fmt::format("{}::{}::health_flags::{}\n", cluster_name, host_address,
-                                 Upstream::HostUtility::healthFlagsToString(*host)));
-        response.add(
-            fmt::format("{}::{}::weight::{}\n", cluster_name, host_address, host->weight()));
-        response.add(fmt::format("{}::{}::region::{}\n", cluster_name, host_address,
-                                 host->locality().region()));
-        response.add(
-            fmt::format("{}::{}::zone::{}\n", cluster_name, host_address, host->locality().zone()));
-        response.add(fmt::format("{}::{}::sub_zone::{}\n", cluster_name, host_address,
-                                 host->locality().sub_zone()));
-        response.add(
-            fmt::format("{}::{}::canary::{}\n", cluster_name, host_address, host->canary()));
-        response.add(
-            fmt::format("{}::{}::priority::{}\n", cluster_name, host_address, host->priority()));
-        response.add(fmt::format(
-            "{}::{}::success_rate::{}\n", cluster_name, host_address,
-            host->outlierDetector().successRate(
-                Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::ExternalOrigin)));
-        response.add(fmt::format(
-            "{}::{}::local_origin_success_rate::{}\n", cluster_name, host_address,
-            host->outlierDetector().successRate(
-                Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::LocalOrigin)));
+  response.add(
+      fmt::format("{}::added_via_api::{}\n", cluster_name, cluster.info()->addedViaApi()));
+  if (const auto& name = cluster.info()->edsServiceName(); !name.empty()) {
+    response.add(fmt::format("{}::eds_service_name::{}\n", cluster_name, name));
+  }
+  for (auto& host_set : cluster.prioritySet().hostSetsPerPriority()) {
+    for (auto& host : host_set->hosts()) {
+      const std::string& host_address = host->address()->asString();
+      std::map<absl::string_view, uint64_t> all_stats;
+      for (const auto& [counter_name, counter] : host->counters()) {
+        all_stats[counter_name] = counter.get().value();
       }
-    }
 
-    // Render a cluster's synthetic admin endpoints (not load-balanced hosts) as host statuses.
-    if (const auto* provider = cluster.adminEndpointProvider()) {
-      for (const auto& endpoint : provider->adminEndpoints()) {
-        if (endpoint.address == nullptr) {
-          continue;
-        }
-        const std::string address = endpoint.address->asString();
-        for (const auto& [gauge_name, gauge_value] : endpoint.gauges) {
-          response.add(
-              fmt::format("{}::{}::{}::{}\n", cluster_name, address, gauge_name, gauge_value));
-        }
-        response.add(
-            fmt::format("{}::{}::hostname::{}\n", cluster_name, address, endpoint.hostname));
-        response.add(fmt::format("{}::{}::weight::{}\n", cluster_name, address, endpoint.weight));
-        // Lower-case to match the token a regular host emits.
-        response.add(fmt::format(
-            "{}::{}::health_flags::{}\n", cluster_name, address,
-            absl::AsciiStrToLower(envoy::config::core::v3::HealthStatus_Name(endpoint.health))));
+      for (const auto& [gauge_name, gauge] : host->gauges()) {
+        all_stats[gauge_name] = gauge.get().value();
       }
+
+      for (const auto& [stat_name, stat] : all_stats) {
+        response.add(
+            fmt::format("{}::{}::{}::{}\n", cluster_name, host_address, stat_name, stat));
+      }
+
+      response.add(
+          fmt::format("{}::{}::hostname::{}\n", cluster_name, host_address, host->hostname()));
+      response.add(fmt::format("{}::{}::health_flags::{}\n", cluster_name, host_address,
+                                Upstream::HostUtility::healthFlagsToString(*host)));
+      response.add(
+          fmt::format("{}::{}::weight::{}\n", cluster_name, host_address, host->weight()));
+      response.add(fmt::format("{}::{}::region::{}\n", cluster_name, host_address,
+                                host->locality().region()));
+      response.add(
+          fmt::format("{}::{}::zone::{}\n", cluster_name, host_address, host->locality().zone()));
+      response.add(fmt::format("{}::{}::sub_zone::{}\n", cluster_name, host_address,
+                                host->locality().sub_zone()));
+      response.add(
+          fmt::format("{}::{}::canary::{}\n", cluster_name, host_address, host->canary()));
+      response.add(
+          fmt::format("{}::{}::priority::{}\n", cluster_name, host_address, host->priority()));
+      response.add(fmt::format(
+          "{}::{}::success_rate::{}\n", cluster_name, host_address,
+          host->outlierDetector().successRate(
+              Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::ExternalOrigin)));
+      response.add(fmt::format(
+          "{}::{}::local_origin_success_rate::{}\n", cluster_name, host_address,
+          host->outlierDetector().successRate(
+              Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::LocalOrigin)));
+    }
+  }
+
+  // Render a cluster's synthetic admin endpoints (not load-balanced hosts) as host statuses.
+  if (const auto* provider = cluster.adminEndpointProvider()) {
+    for (const auto& endpoint : provider->adminEndpoints()) {
+      if (endpoint.address == nullptr) {
+        continue;
+      }
+      const std::string address = endpoint.address->asString();
+      for (const auto& [gauge_name, gauge_value] : endpoint.gauges) {
+        response.add(
+            fmt::format("{}::{}::{}::{}\n", cluster_name, address, gauge_name, gauge_value));
+      }
+      response.add(
+          fmt::format("{}::{}::hostname::{}\n", cluster_name, address, endpoint.hostname));
+      response.add(fmt::format("{}::{}::weight::{}\n", cluster_name, address, endpoint.weight));
+      // Lower-case to match the token a regular host emits.
+      response.add(fmt::format(
+          "{}::{}::health_flags::{}\n", cluster_name, address,
+          absl::AsciiStrToLower(envoy::config::core::v3::HealthStatus_Name(endpoint.health))));
     }
   }
 }

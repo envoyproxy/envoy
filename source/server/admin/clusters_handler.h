@@ -30,13 +30,16 @@ class ClustersHandler : public HandlerContextBase {
 public:
   ClustersHandler(Server::Instance& server);
 
+  // Writes the text for a single cluster.
+  static void writeClusterAsText(const Upstream::Cluster& cluster, Buffer::Instance& response);
+
   Http::Code handlerClusters(Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
                              AdminStream&);
 
 private:
-  void addOutlierInfo(const std::string& cluster_name,
-                      const Upstream::Outlier::Detector* outlier_detector,
-                      Buffer::Instance& response);
+  static void addOutlierInfo(const std::string& cluster_name,
+                             const Upstream::Outlier::Detector* outlier_detector,
+                             Buffer::Instance& response);
   bool shouldIncludeCluster(const std::string& cluster_name,
                             const std::optional<const re2::RE2>& filter);
   void writeClustersAsJson(const std::optional<const re2::RE2>& filter, Buffer::Instance& response);
