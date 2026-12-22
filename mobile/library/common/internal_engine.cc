@@ -586,8 +586,7 @@ Event::ProvisionalDispatcher& InternalEngine::dispatcher() const { return *main_
 Thread::PosixThreadFactory& InternalEngine::threadFactory() const { return *thread_factory_; }
 
 void statsAsText(const std::map<std::string, uint64_t>& all_stats,
-                 const Stats::StoreSnapshot::StatRefs<Stats::ParentHistogram>& histograms,
-                 Buffer::Instance& response) {
+                 Stats::StatRange<Stats::ParentHistogram> histograms, Buffer::Instance& response) {
   for (const auto& stat : all_stats) {
     response.addFragments({stat.first, ": ", absl::StrCat(stat.second), "\n"});
   }

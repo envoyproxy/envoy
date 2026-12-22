@@ -29,20 +29,12 @@ template <class StatType> StatSnapshot<StatType>::StatSnapshot(const Store& stor
   // is alive, and the reference taken here keeps it alive after the lock is released. Only the
   // references are taken under the lock; callers read names and values afterwards.
   forEachStat(
-      store,
-      [this](size_t size) {
-        holds_.reserve(size);
-        refs_.reserve(size);
-      },
-      StatFn<StatType>([this](StatType& stat) {
-        holds_.push_back(RefcountPtr<StatType>(&stat));
-        refs_.push_back(stat);
-      }));
+      store, [this](size_t size) { holds_.reserve(size); },
+      StatFn<StatType>([this](StatType& stat) { holds_.push_back(RefcountPtr<StatType>(&stat)); }));
 }
 
 template <class StatType>
 size_t StatSnapshot<StatType>::releaseOnMainThread(Event::Dispatcher& main_thread_dispatcher) {
-  refs_.clear();
   std::vector<RefcountPtr<StatType>> maybe_last;
   for (RefcountPtr<StatType>& stat : holds_) {
     if (!stat.resetIfNotLast()) {

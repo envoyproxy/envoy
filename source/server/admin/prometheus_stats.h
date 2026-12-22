@@ -24,7 +24,7 @@ class PrometheusStatsFormatter {
 public:
   // The stats to render, by reference. Their owner, such as a `Stats::StoreSnapshot`, must keep
   // them alive while they are rendered.
-  template <class StatType> using StatRefs = Stats::StoreSnapshot::StatRefs<StatType>;
+  template <class StatType> using StatRefs = Stats::StatRange<StatType>;
 
   // Responsible for converting groups of metrics into the raw output format (such as prometheus
   // text exposition format or prometheus protobuf exposition format).

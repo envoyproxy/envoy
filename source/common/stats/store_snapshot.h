@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <iterator>
 #include <vector>
 
 #include "envoy/event/dispatcher.h"
@@ -11,8 +12,75 @@
 #include "envoy/stats/stats.h"
 #include "envoy/stats/store.h"
 
+#include "source/common/common/assert.h"
+
 namespace Envoy {
 namespace Stats {
+
+/**
+ * A read-only view of stats held in a vector of `RefcountPtr`s, such as the stats of a
+ * `StatSnapshot`, presenting each stat as `const StatType&`. The view holds no references of its
+ * own, so the vector must outlive it, and it exposes no owning pointers, so callers cannot extend
+ * the lifetime of the stats. Like `absl::Span`, it converts implicitly from the vector it views.
+ */
+template <class StatType> class StatRange {
+public:
+  class Iterator {
+  public:
+    using iterator_category = std::forward_iterator_tag;
+    using value_type = StatType;
+    using difference_type = std::ptrdiff_t;
+    using pointer = const StatType*;
+    using reference = const StatType&;
+
+    Iterator() = default;
+
+    reference operator*() const { return **stat_; }
+    pointer operator->() const { return stat_->get(); }
+    Iterator& operator++() {
+      ++stat_;
+      return *this;
+    }
+    Iterator operator++(int) {
+      Iterator prev = *this;
+      ++stat_;
+      return prev;
+    }
+    bool operator==(const Iterator& other) const { return stat_ == other.stat_; }
+    bool operator!=(const Iterator& other) const { return stat_ != other.stat_; }
+
+  private:
+    friend class StatRange;
+    explicit Iterator(const RefcountPtr<StatType>* stat) : stat_(stat) {}
+
+    const RefcountPtr<StatType>* stat_{nullptr};
+  };
+
+  /**
+   * Constructs an empty view.
+   */
+  StatRange() = default;
+
+  /**
+   * @param stats the stats to view, which must outlive the view.
+   */
+  StatRange(const std::vector<RefcountPtr<StatType>>& stats)
+      : stats_(stats.data()), size_(stats.size()) {}
+
+  Iterator begin() const { return Iterator(stats_); }
+  Iterator end() const { return Iterator(stats_ + size_); }
+  size_t size() const { return size_; }
+  bool empty() const { return size_ == 0; }
+  const StatType& operator[](size_t index) const {
+    ASSERT(index < size_);
+    return *stats_[index];
+  }
+  const StatType& front() const { return (*this)[0]; }
+
+private:
+  const RefcountPtr<StatType>* stats_{nullptr};
+  size_t size_{0};
+};
 
 /**
  * Lists the stats of one type in a store and holds a reference to each, so that code can read them
@@ -23,12 +91,12 @@ namespace Stats {
  * snapshot's. Like any holder of stat references, destroy the snapshot on the main thread, or
  * release it with releaseOnMainThread().
  *
+ * The snapshot keeps one `RefcountPtr` per stat, and `stats()` views them in place.
+ *
  * Instantiated for `Counter`, `Gauge`, `ParentHistogram`, and `TextReadout`.
  */
 template <class StatType> class StatSnapshot {
 public:
-  using StatRefs = std::vector<std::reference_wrapper<const StatType>>;
-
   /**
    * Constructs an empty snapshot.
    */
@@ -46,9 +114,9 @@ public:
   StatSnapshot& operator=(const StatSnapshot&) = delete;
 
   /**
-   * @return the stats in the snapshot.
+   * @return the stats in the snapshot, valid until the snapshot is released or destroyed.
    */
-  const StatRefs& stats() const { return refs_; }
+  StatRange<StatType> stats() const { return holds_; }
 
   /**
    * Releases the snapshot off the main thread, leaving it empty. Each reference that is not the
@@ -69,7 +137,6 @@ public:
 
 private:
   std::vector<RefcountPtr<StatType>> holds_;
-  StatRefs refs_;
 };
 
 /**
@@ -77,9 +144,6 @@ private:
  */
 class StoreSnapshot {
 public:
-  // The same type as `StatSnapshot<StatType>::StatRefs`, in a form that deduces `StatType`.
-  template <class StatType> using StatRefs = std::vector<std::reference_wrapper<const StatType>>;
-
   /**
    * @param store the store whose stats to list.
    * @param include_text_readouts whether to list the store's text readouts too.
@@ -88,10 +152,10 @@ public:
   StoreSnapshot(const StoreSnapshot&) = delete;
   StoreSnapshot& operator=(const StoreSnapshot&) = delete;
 
-  const StatRefs<Counter>& counters() const { return counters_.stats(); }
-  const StatRefs<Gauge>& gauges() const { return gauges_.stats(); }
-  const StatRefs<ParentHistogram>& histograms() const { return histograms_.stats(); }
-  const StatRefs<TextReadout>& textReadouts() const { return text_readouts_.stats(); }
+  StatRange<Counter> counters() const { return counters_.stats(); }
+  StatRange<Gauge> gauges() const { return gauges_.stats(); }
+  StatRange<ParentHistogram> histograms() const { return histograms_.stats(); }
+  StatRange<TextReadout> textReadouts() const { return text_readouts_.stats(); }
 
 private:
   StatSnapshot<Counter> counters_;

@@ -206,6 +206,7 @@ envoy_cc_library(
         "//envoy/stats:scope_interface",
         "//envoy/stats:stats_interface",
         "//envoy/stats:store_interface",
+        "//source/common/common:assert_lib",
     ],
 )
 

@@ -741,7 +741,7 @@ public:
     // interface. If this assumption changes, the name comparisons in this class
     // will have to change to compare to convert all StatNames to strings before
     // comparison.
-    symbol_table_ = &metrics.front().get().constSymbolTable();
+    symbol_table_ = &metrics.front().constSymbolTable();
 
     // Unsorted collections of dumb-pointers: the owner of `metrics` keeps them alive throughout.
     absl::flat_hash_map<Stats::StatName, Group> groups;

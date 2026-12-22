@@ -1,5 +1,7 @@
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "source/common/stats/allocator.h"
@@ -24,8 +26,7 @@ using testing::IsEmpty;
 using testing::NiceMock;
 using testing::UnorderedElementsAre;
 
-template <class StatType>
-std::vector<std::string> names(const StoreSnapshot::StatRefs<StatType>& stats) {
+template <class StatType> std::vector<std::string> names(StatRange<StatType> stats) {
   std::vector<std::string> ret;
   for (const StatType& stat : stats) {
     ret.push_back(stat.name());
@@ -79,7 +80,7 @@ TEST_F(StoreSnapshotTest, HoldsStatsAfterScopeRelease) {
   const TextReadout& text_readout = snapshot->textReadouts().front();
   EXPECT_EQ(1, text_readout.use_count());
   EXPECT_EQ("text", text_readout.value());
-  EXPECT_EQ(1, snapshot->histograms().front().get().use_count());
+  EXPECT_EQ(1, snapshot->histograms().front().use_count());
 
   // Destroying the snapshot releases the stats.
   snapshot.reset();
@@ -141,6 +142,41 @@ TEST_F(StoreSnapshotTest, ScopeSnapshotHoldsAcceptedStats) {
   snapshot.clear();
   EXPECT_THAT(TestUtil::counters(store_), IsEmpty());
   EXPECT_THAT(TestUtil::histograms(store_), IsEmpty());
+}
+
+// Iterating a `StatRange` yields references, never owning pointers.
+static_assert(
+    std::is_same_v<decltype(*std::declval<StatRange<Counter>::Iterator>()), const Counter&>);
+
+// A `StatRange` presents the stats of a vector of references in place, taking no references of its
+// own.
+TEST_F(StoreSnapshotTest, StatRangeViewsStatsInPlace) {
+  store_.rootScope()->counterFromString("a");
+  store_.rootScope()->counterFromString("b");
+  const std::vector<CounterSharedPtr> counters = TestUtil::counters(store_);
+  ASSERT_EQ(2, counters.size());
+  const uint32_t refs = counters[0]->use_count();
+
+  const StatRange<Counter> range = counters;
+  EXPECT_EQ(refs, counters[0]->use_count());
+  EXPECT_FALSE(range.empty());
+  EXPECT_EQ(2, range.size());
+  EXPECT_EQ(counters[0].get(), &range.front());
+  EXPECT_EQ(counters[1].get(), &range[1]);
+  EXPECT_EQ(counters[0]->name(), range.begin()->name());
+
+  std::vector<const Counter*> visited;
+  for (const Counter& counter : range) {
+    visited.push_back(&counter);
+  }
+  EXPECT_THAT(visited, ElementsAre(counters[0].get(), counters[1].get()));
+  StatRange<Counter>::Iterator iter = range.begin();
+  EXPECT_EQ(counters[0].get(), &*iter++);
+  EXPECT_EQ(counters[1].get(), &*iter);
+  EXPECT_EQ(range.end(), ++iter);
+
+  EXPECT_TRUE(StatRange<Counter>().empty());
+  EXPECT_EQ(StatRange<Counter>().begin(), StatRange<Counter>().end());
 }
 
 TEST_F(StoreSnapshotTest, StatSnapshotHoldsStatsOfOneType) {
