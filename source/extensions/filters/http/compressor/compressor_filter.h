@@ -298,8 +298,7 @@ private:
   // Returns the request stream info (downstream or upstream depending on the filter type).
   StreamInfo::StreamInfo& streamInfo() const;
 
-  // Returns true if this stream is serving a local reply (either via onLocalReply() or via
-  // LocalReplyOwner filter state for forwarded upstream filter or composite-wrapped local replies).
+  // Returns true if this stream is serving a local reply.
   bool isLocalReply() const;
 
   Envoy::Compression::Compressor::CompressorPtr response_compressor_;

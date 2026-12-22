@@ -6,6 +6,7 @@
 #include "envoy/compression/compressor/config.h"
 #include "envoy/http/filter.h"
 #include "envoy/registry/registry.h"
+#include "envoy/stream_info/filter_state.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/config/utility.h"
@@ -632,7 +633,6 @@ CompressorFilter::chooseEncoding(const Http::ResponseHeaderMap& headers) const {
       streamInfo().filterState()->getDataReadOnly<CompressorRegistry>(compressorRegistryKey());
   ASSERT(typed_state != nullptr);
 
-  const bool is_local_reply = isLocalReply();
   for (const auto& filter_config : (*typed_state).filter_configs_) {
     // A compressor filter may be limited to compress certain Content-Types. If the response's
     // content type doesn't match the configured content type values or matchers, then it must be
@@ -648,7 +648,7 @@ CompressorFilter::chooseEncoding(const Http::ResponseHeaderMap& headers) const {
     }
 
     // Exclude compressors disabled on local replies so they do not overshadow an enabled sibling.
-    if (is_local_reply && filter_config->responseDirectionConfig().disableOnLocalReply()) {
+    if (filter_config->responseDirectionConfig().disableOnLocalReply() && isLocalReply()) {
       continue;
     }
 
@@ -1009,10 +1009,17 @@ StreamInfo::StreamInfo& CompressorFilter::streamInfo() const {
 }
 
 bool CompressorFilter::isLocalReply() const {
-  return is_local_reply_ ||
-         (decoder_callbacks_ != nullptr &&
-          streamInfo().filterState()->hasIndexedData(
-              StreamInfo::FilterStateIndex::LocalReplyOwner));
+  // Set by onLocalReply() for direct HCM and downstream filter local replies.
+  if (is_local_reply_) {
+    return true;
+  }
+  // Set by ActiveStreamFilterBase::sendLocalReply() and copied downstream by the router; catches
+  // forwarded upstream-filter and composite-wrapped local replies that bypass onLocalReply().
+  if (decoder_callbacks_ != nullptr &&
+      streamInfo().filterState()->hasIndexedData(StreamInfo::FilterStateIndex::LocalReplyOwner)) {
+    return true;
+  }
+  return false;
 }
 
 } // namespace Compressor
