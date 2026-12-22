@@ -1686,11 +1686,70 @@ TEST_F(ConnectivityGridTest, Http3FailedRecentlyThenFailsAgain) {
   grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt);
   // Getting onPoolReady() from TCP pool alone doesn't change H3 status.
   EXPECT_TRUE(ConnectivityGridForTest::hasHttp3FailedRecently(*grid_));
-  // Getting onPoolFailure() from Http3 pool later should mark H3 broken without starting an
-  // alternate H3 attempt, since the caller has already been served by TCP.
+  // Getting onPoolFailure() from Http3 pool later should mark H3 broken.
+
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http3_happy_eyeballs")) {
+    grid_->createHttp3AlternatePool();
+    EXPECT_CALL(*grid_->alternate(), newStream)
+        .WillOnce(
+            [&](Http::ResponseDecoder&, ConnectionPool::Callbacks& callbacks,
+                const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+              grid_->callbacks_.push_back(&callbacks);
+              return grid_->cancel_;
+            });
+  }
   grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
                                      "reason", host_);
-  EXPECT_EQ(grid_->alternate(), nullptr);
+  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http3_happy_eyeballs")) {
+    EXPECT_TRUE(grid_->isHttp3Broken());
+  } else {
+    // Because the alternate pool is outstanding H3 is not broken.
+    EXPECT_FALSE(grid_->isHttp3Broken());
+
+    // When H3 alternate connects, there should not be a second up call.
+    EXPECT_CALL(callbacks_.pool_ready_, ready()).Times(0);
+    grid_->callbacks(2)->onPoolReady(encoder_, host_, info_, std::nullopt);
+    EXPECT_FALSE(grid_->isHttp3Broken());
+  }
+}
+
+// Same as above only the alternate pool connects after TCP.
+TEST_F(ConnectivityGridTest, Http3FailedRecentlyThenTCPThenAlternate) {
+  initialize();
+  addHttp3AlternateProtocol();
+  grid_->onZeroRttHandshakeFailed();
+  EXPECT_TRUE(ConnectivityGridForTest::hasHttp3FailedRecently(*grid_));
+  EXPECT_EQ(grid_->http3Pool(), nullptr);
+
+  EXPECT_NE(grid_->newStream(decoder_, callbacks_,
+                             {/*can_send_early_data_=*/true,
+                              /*can_use_http3_=*/true}),
+            nullptr);
+  EXPECT_NE(grid_->http3Pool(), nullptr);
+  EXPECT_NE(grid_->http2Pool(), nullptr);
+
+  // onPoolReady should be passed from the pool back to the original caller.
+  ASSERT_NE(grid_->callbacks(0), nullptr);
+  ASSERT_NE(grid_->callbacks(1), nullptr);
+  EXPECT_CALL(callbacks_.pool_ready_, ready());
+  grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt);
+  // Getting onPoolReady() from TCP pool alone doesn't change H3 status.
+  EXPECT_TRUE(ConnectivityGridForTest::hasHttp3FailedRecently(*grid_));
+  // Getting onPoolFailure() from Http3 pool later should mark H3 broken.
+
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http3_happy_eyeballs")) {
+    grid_->createHttp3AlternatePool();
+    EXPECT_CALL(*grid_->alternate(), newStream)
+        .WillOnce(
+            [&](Http::ResponseDecoder&, ConnectionPool::Callbacks& callbacks,
+                const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+              callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                      "reason", host_);
+              return nullptr;
+            });
+  }
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "reason", host_);
   EXPECT_TRUE(grid_->isHttp3Broken());
 }
 
@@ -1783,9 +1842,9 @@ TEST_F(ConnectivityGridTest, TcpReadyThenH3FailsNoHappyEyeballs) {
   EXPECT_TRUE(grid_->isHttp3Broken());
 }
 
-// Verify that if the TCP failover attempt succeeds synchronously inside onNextAttemptTimer(), no
-// alternate HTTP/3 attempt is started afterwards and WrapperCallbacks cleans up when primary HTTP/3
-// finishes.
+// Verify that if the TCP failover attempt succeeds synchronously inside onNextAttemptTimer() and
+// destroys the ResponseDecoder inline, no alternate HTTP/3 attempt is started afterwards and
+// WrapperCallbacks cleans up when primary HTTP/3 finishes.
 TEST_F(ConnectivityGridTest, TimerInlineTcpReadyNoHappyEyeballs) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"}});
@@ -1818,6 +1877,122 @@ TEST_F(ConnectivityGridTest, TimerInlineTcpReadyNoHappyEyeballs) {
   EXPECT_CALL(callbacks_.pool_ready_, ready()).Times(0);
   EXPECT_CALL(encoder_.stream_, resetStream(StreamResetReason::LocalReset));
   grid_->callbacks(0)->onPoolReady(encoder_, host_, info_, std::nullopt);
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 0u);
+  EXPECT_FALSE(grid_->isHttp3Broken());
+}
+
+// Verify that when TCP wins while the caller's ResponseDecoder is still alive, firing the failover
+// timer still starts the alternate HTTP/3 attempt to warm the pool and avoid marking HTTP/3 broken.
+TEST_F(ConnectivityGridTest, TcpReadyWithLiveDecoderStillAttemptsHappyEyeballs) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"},
+                              {"envoy.reloadable_features.quic_no_tcp_delay", "true"}});
+
+  initialize();
+  grid_->alternate_immediate_ = false;
+  addHttp3AlternateProtocol();
+
+  Event::MockTimer* failover_timer = new NiceMock<MockTimer>(&dispatcher_);
+  auto decoder = std::make_unique<NiceMock<MockResponseDecoder>>();
+
+  EXPECT_NE(grid_->newStream(*decoder, callbacks_,
+                             {/*can_send_early_data_=*/false,
+                              /*can_use_http3_=*/true}),
+            nullptr);
+  ASSERT_EQ(grid_->callbackSize(), 2u);
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 1u);
+
+  // TCP wins, but the request (and its ResponseDecoder) is still in flight.
+  EXPECT_CALL(callbacks_.pool_ready_, ready());
+  grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt);
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 1u);
+
+  // Firing the failover timer starts the alternate HTTP/3 attempt since the decoder is still alive.
+  failover_timer->invokeCallback();
+  EXPECT_NE(grid_->alternate(), nullptr);
+  ASSERT_EQ(grid_->callbackSize(), 3u);
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 1u);
+
+  // Primary HTTP/3 failing while the alternate HTTP/3 attempt is pending does not mark H3 broken.
+  EXPECT_CALL(callbacks_.pool_failure_, ready()).Times(0);
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "reason", host_);
+  EXPECT_FALSE(grid_->isHttp3Broken());
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 1u);
+
+  // Even if the decoder dies before the alternate HTTP/3 pool connects, the unused stream is
+  // locally reset, HTTP/3 stays unbroken, and WrapperCallbacks is cleaned up.
+  decoder.reset();
+  EXPECT_CALL(callbacks_.pool_ready_, ready()).Times(0);
+  EXPECT_CALL(encoder_.stream_, resetStream(StreamResetReason::LocalReset));
+  grid_->callbacks(2)->onPoolReady(encoder_, host_, info_, std::nullopt);
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 0u);
+  EXPECT_FALSE(grid_->isHttp3Broken());
+}
+
+// Verify that when use_response_decoder_handle is disabled, shouldAttemptSecondHttp3Connection()
+// falls back to hasNotifiedCaller() so a dead decoder is not accessed after TCP wins.
+TEST_F(ConnectivityGridTest, TcpReadyWithoutDecoderHandleNoHappyEyeballs) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"},
+                              {"envoy.reloadable_features.quic_no_tcp_delay", "true"},
+                              {"envoy.reloadable_features.use_response_decoder_handle", "false"}});
+
+  initialize();
+  addHttp3AlternateProtocol();
+
+  Event::MockTimer* failover_timer = new NiceMock<MockTimer>(&dispatcher_);
+  auto decoder = std::make_unique<NiceMock<MockResponseDecoder>>();
+
+  EXPECT_NE(grid_->newStream(*decoder, callbacks_,
+                             {/*can_send_early_data_=*/false,
+                              /*can_use_http3_=*/true}),
+            nullptr);
+  ASSERT_EQ(grid_->callbackSize(), 2u);
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 1u);
+
+  EXPECT_CALL(callbacks_.pool_ready_, ready());
+  grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt);
+  decoder.reset();
+
+  failover_timer->invokeCallback();
+  EXPECT_EQ(grid_->alternate(), nullptr);
+  EXPECT_EQ(grid_->callbackSize(), 2u);
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 1u);
+
+  EXPECT_CALL(callbacks_.pool_failure_, ready()).Times(0);
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "reason", host_);
+  EXPECT_EQ(grid_->alternate(), nullptr);
+  EXPECT_EQ(grid_->wrappedCallbackSize(), 0u);
+  EXPECT_TRUE(grid_->isHttp3Broken());
+}
+
+// Verify that when use_response_decoder_handle is disabled, happy eyeballs still runs before the
+// caller has been notified.
+TEST_F(ConnectivityGridTest, PrimaryH3FailsWithoutDecoderHandleAttemptsHappyEyeballs) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"},
+                              {"envoy.reloadable_features.use_response_decoder_handle", "false"}});
+
+  initialize();
+  grid_->alternate_immediate_ = false;
+  addHttp3AlternateProtocol();
+
+  EXPECT_NE(grid_->newStream(decoder_, callbacks_,
+                             {/*can_send_early_data_=*/false,
+                              /*can_use_http3_=*/true}),
+            nullptr);
+  ASSERT_EQ(grid_->callbackSize(), 1u);
+
+  EXPECT_CALL(callbacks_.pool_failure_, ready()).Times(0);
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "reason", host_);
+  EXPECT_NE(grid_->alternate(), nullptr);
+  ASSERT_EQ(grid_->callbackSize(), 2u);
+
+  EXPECT_CALL(callbacks_.pool_ready_, ready());
+  grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt);
   EXPECT_EQ(grid_->wrappedCallbackSize(), 0u);
   EXPECT_FALSE(grid_->isHttp3Broken());
 }
