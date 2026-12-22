@@ -279,9 +279,10 @@ void UpstreamCodecFilter::reportOutcomeWithoutResponseToLbPolicyData() {
     return;
   }
   Upstream::HostUtility::reportUpstreamRequestOutcome(
-      *upstreamRequestOutcomeHost(), {std::nullopt, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                callbacks_->dispatcher().timeSource().monotonicTime() -
-                                request_sent_time.value())});
+      *upstreamRequestOutcomeHost(),
+      {std::nullopt,
+       std::chrono::duration_cast<std::chrono::nanoseconds>(
+           callbacks_->dispatcher().timeSource().monotonicTime() - request_sent_time.value())});
 }
 
 bool UpstreamCodecFilter::maybeHandleDeferredReset() {

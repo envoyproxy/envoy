@@ -941,8 +941,8 @@ TEST_F(RouterUpstreamFilterTest, UpstreamRequestOutcomeReportsHostResponseBefore
       Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, true);
 }
 
-// An upstream filter local reply sent after the request headers went out and before the host
-// answered is not reported to the host's LB policy data.
+// An upstream filter local reply sent during the upload, after the request headers went out, is not
+// reported to the host's LB policy data.
 TEST_F(RouterUpstreamFilterTest, UpstreamRequestOutcomeNotReportedForUpstreamFilterLocalReply) {
   auto decoder_filter = std::make_shared<UpstreamLocalReplyDecoderFilter>(
       UpstreamLocalReplyDecoderFilter::TriggerPhase::DecodeData);

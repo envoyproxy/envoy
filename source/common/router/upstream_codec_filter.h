@@ -107,11 +107,11 @@ public:
   bool calling_encode_ = false;
   // True once the codec delivered end of stream or reset; the stream must not be touched after.
   bool codec_stream_complete_ = false;
-  // Whether LB policy data of the attempt's host receives upstream request outcomes, so an attempt
-  // to a host whose data does not copies no host to report its outcome.
+  // Whether LB policy data of the attempt's host receives upstream request outcomes. When it does
+  // not, the attempt skips the host lookup that a report needs.
   bool host_receives_upstream_request_outcome_ = false;
-  // True once final response headers arrived from a host whose LB policy data receives upstream
-  // request outcomes, reported or not.
+  // True once final response headers reached the codec bridge for an attempt whose host receives
+  // upstream request outcomes, reported or not.
   bool final_response_headers_received_ = false;
 
 private:

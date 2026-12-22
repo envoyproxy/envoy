@@ -595,8 +595,9 @@ TEST_P(HostUtilityLoadStatsTest, LatchRequestStatsDoesNotMarkHostLoadUpdates) {
 // opt into them.
 TEST(HostUtilityTest, LbPolicyDataReceivesOnlyWhatItOptsInto) {
   NiceMock<MockHostDescription> host;
-  auto orca_only = std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
-                                                          /*receives_upstream_request_outcome=*/false);
+  auto orca_only =
+      std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
+                                             /*receives_upstream_request_outcome=*/false);
   auto outcome_only = std::make_unique<MockHostLbPolicyData>(
       /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
   auto both = std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
