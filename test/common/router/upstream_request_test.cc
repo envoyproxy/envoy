@@ -842,6 +842,28 @@ TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeNotReportedForSynthesizedRespo
   upstream_request_.reset();
 }
 
+// The HTTP/2 and HTTP/3 codecs pass an informational status they do not handle, such as 105, as
+// response headers. It is not the host's answer, so an attempt that ends after it is reported
+// without a status.
+TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeAfterUnhandledInformationalHeaders) {
+  Upstream::MockHostLbPolicyData& outcome_data = addUpstreamRequestOutcomeRecipientToHost();
+  MockGenericUpstream* mock_upstream_ptr = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  std::shared_ptr<UpstreamCodecFilter> codec_filter;
+  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge, &codec_filter);
+  Buffer::OwnedImpl request_body("request body");
+  codec_filter->decodeData(request_body, true);
+
+  bridge->decodeHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(
+                            Http::TestResponseHeaderMapImpl({{":status", "105"}})),
+                        false);
+  EXPECT_CALL(outcome_data, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::nullopt, outcome.response_code);
+      });
+  upstream_request_.reset();
+}
+
 // Upstream filter local replies reset the upstream before the reply is encoded back through the
 // upstream filter chain. Response buffer watermark callbacks raised while encoding that reply must
 // not touch the cleared upstream.
