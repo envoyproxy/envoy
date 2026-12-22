@@ -52,7 +52,7 @@ public:
 
 TEST_F(IoUringWorkerFactoryImplTest, Basic) {
   IoUringWorkerFactoryImpl factory(2, false, false, 8192, 1000, 131072, 16384,
-                                   context_.threadLocal());
+                                   context_.threadLocal(), 0, false);
   EXPECT_TRUE(factory.currentThreadRegistered());
   auto dispatcher = api_->allocateDispatcher("test_thread");
   factory.onWorkerThreadInitialized();

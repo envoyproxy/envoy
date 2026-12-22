@@ -219,8 +219,8 @@ TEST_F(IoUringReceiveBatchTest, ErrorsEofAndOtherOperationsAreCompletionOrderBar
 TEST_F(IoUringReceiveBatchTest, SameRequestErrorAfterDataEndsBatch) {
   int data_a = 0;
   TestRequest request_a(data_a);
-  // EOF or an error on the same receive must flush the data before it, so the handler sees those
-  // bytes before the terminal completion re-arms the receive.
+  // A completion with no data on the same receive must end the batch. Otherwise an error such as
+  // `-ECONNRESET` waits behind the data through the re-arm, and the EOF that follows replaces it.
   for (int32_t result : {0, -ECONNRESET, -ENOBUFS}) {
     SCOPED_TRACE(result);
     std::vector<io_uring_cqe> cqes = {readBatchCqe(&request_a, 5),
