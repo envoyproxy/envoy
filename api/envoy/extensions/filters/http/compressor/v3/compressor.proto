@@ -121,15 +121,9 @@ message Compressor {
     // the most valid reason for skipping the compression.
     bool status_header_enabled = 5;
 
-    // When this field is ``true``, disables compression on Envoy-generated local replies
-    // delivered via ``Http::StreamFilterBase::onLocalReply()`` (same-chain ``sendLocalReply``
-    // responses). Defaults to ``false``. When active on a local reply, the filter skips
-    // compression, ``Vary`` header insertion, ``x-envoy-compression-status`` (even when
-    // ``status_header_enabled`` is ``true``), and eligibility/``Accept-Encoding`` response
-    // stats, while still incrementing ``not_compressed``. Responses that bypass
-    // ``onLocalReply()`` (such as ``ext_proc`` ``streamed_immediate_response``, upstream-chain
-    // local replies seen by a downstream filter, or filters wrapped in
-    // ``envoy.filters.http.composite``) are not affected.
+    // When ``true``, disables compression on Envoy-generated local replies (default ``false``).
+    // Affected local replies also skip ``Vary``, ``x-envoy-compression-status``, and
+    // ``Accept-Encoding``/eligibility stats, while still incrementing ``not_compressed``.
     bool disable_on_local_reply = 7;
   }
 

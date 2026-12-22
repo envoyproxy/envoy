@@ -496,44 +496,35 @@ TEST_P(CompressorIntegrationTest, SkipOnCacheControl) {
                                                             {"content-type", "application/json"}});
 }
 
+namespace {
+
+void addLocalReplyRoute(ConfigHelper& config_helper, const std::string& body) {
+  config_helper.addConfigModifier(
+      [body](envoy::extensions::filters::network::http_connection_manager::v3::
+                 HttpConnectionManager& cm) {
+        auto* vh = cm.mutable_route_config()->mutable_virtual_hosts()->Mutable(0);
+        auto* direct_route = vh->add_routes();
+        direct_route->mutable_match()->set_path("/local-reply");
+        direct_route->mutable_direct_response()->set_status(403);
+        direct_route->mutable_direct_response()->mutable_body()->set_inline_string(body);
+        // Move the direct_response route ahead of the default prefix "/" route.
+        for (int i = vh->routes_size() - 1; i > 0; --i) {
+          vh->mutable_routes()->SwapElements(i, i - 1);
+        }
+      });
+}
+
+} // namespace
+
 /**
  * Exercises disable_on_local_reply: Envoy local replies skip compression while upstream
  * responses on the same filter are still compressed.
  */
 TEST_P(CompressorIntegrationTest, SkipOnLocalReplyWhenDisableOnLocalReplyEnabled) {
   const std::string local_reply_body(2048, 'd');
-  config_helper_.addConfigModifier(
-      [local_reply_body](
-          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
-              cm) {
-        auto* vh = cm.mutable_route_config()->mutable_virtual_hosts()->Mutable(0);
-        auto* direct_route = vh->add_routes();
-        direct_route->mutable_match()->set_path("/local-reply");
-        direct_route->mutable_direct_response()->set_status(403);
-        direct_route->mutable_direct_response()->mutable_body()->set_inline_string(
-            local_reply_body);
-        // Move the direct_response route ahead of the default prefix "/" route.
-        for (int i = vh->routes_size() - 1; i > 0; --i) {
-          vh->mutable_routes()->SwapElements(i, i - 1);
-        }
-      });
+  addLocalReplyRoute(config_helper_, local_reply_body);
 
-  const bool is_add_status_header = std::get<1>(GetParam());
-  if (is_add_status_header) {
-    initializeFilter(R"EOF(
-      name: envoy.filters.http.compressor
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor
-        compressor_library:
-          name: testlib
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip
-        response_direction_config:
-          status_header_enabled: true
-          disable_on_local_reply: true
-    )EOF");
-  } else {
-    initializeFilter(R"EOF(
+  std::string filter_config = R"EOF(
       name: envoy.filters.http.compressor
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor
@@ -543,8 +534,11 @@ TEST_P(CompressorIntegrationTest, SkipOnLocalReplyWhenDisableOnLocalReplyEnabled
             "@type": type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip
         response_direction_config:
           disable_on_local_reply: true
-    )EOF");
+)EOF";
+  if (std::get<1>(GetParam())) {
+    filter_config += "          status_header_enabled: true\n";
   }
+  initializeFilter(filter_config);
 
   Http::TestRequestHeaderMapImpl local_request{{":method", "GET"},
                                                {":path", "/local-reply"},
@@ -575,20 +569,7 @@ TEST_P(CompressorIntegrationTest, SkipOnLocalReplyWhenDisableOnLocalReplyEnabled
  */
 TEST_P(CompressorIntegrationTest, CompressLocalReplyByDefault) {
   const std::string local_reply_body(2048, 'd');
-  config_helper_.addConfigModifier(
-      [local_reply_body](
-          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
-              cm) {
-        auto* vh = cm.mutable_route_config()->mutable_virtual_hosts()->Mutable(0);
-        auto* direct_route = vh->add_routes();
-        direct_route->mutable_match()->set_path("/local-reply");
-        direct_route->mutable_direct_response()->set_status(403);
-        direct_route->mutable_direct_response()->mutable_body()->set_inline_string(
-            local_reply_body);
-        for (int i = vh->routes_size() - 1; i > 0; --i) {
-          vh->mutable_routes()->SwapElements(i, i - 1);
-        }
-      });
+  addLocalReplyRoute(config_helper_, local_reply_body);
 
   initializeDefaultFilter();
   Http::TestRequestHeaderMapImpl local_request{{":method", "GET"},

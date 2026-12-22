@@ -412,11 +412,16 @@ Http::LocalErrorStatus CompressorFilter::onLocalReply(const LocalReplyData&) {
 
 Http::FilterHeadersStatus CompressorFilter::encodeHeaders(Http::ResponseHeaderMap& headers,
                                                           bool end_stream) {
+  const auto& config = config_->responseDirectionConfig();
+  if (config.disableOnLocalReply() && is_local_reply_) {
+    config.stats().not_compressed_.inc();
+    return Http::FilterHeadersStatus::Continue;
+  }
+
   // Ensure per-route config is initialized for encoder path as well.
   if (per_route_config_ == nullptr) {
     initPerRouteConfig();
   }
-  const auto& config = config_->responseDirectionConfig();
 
   if (config.statusHeaderEnabled()) {
     return encodeHeadersWithStatusHeader(headers, end_stream, config, per_route_config_);
@@ -424,9 +429,7 @@ Http::FilterHeadersStatus CompressorFilter::encodeHeaders(Http::ResponseHeaderMa
 
   // This is used to decide whether stats for accept-encoding header should be touched.
   const bool isEnabledAndContentLengthBigEnough =
-      compressionEnabled(config, per_route_config_) &&
-      !(config.disableOnLocalReply() && is_local_reply_) &&
-      config.isMinimumContentLength(headers);
+      compressionEnabled(config, per_route_config_) && config.isMinimumContentLength(headers);
 
   const bool isCompressible =
       isEnabledAndContentLengthBigEnough && !Http::Utility::isUpgrade(headers) &&
@@ -462,8 +465,7 @@ Http::FilterHeadersStatus CompressorFilter::encodeHeadersWithStatusHeader(
     const CompressorFilterConfig::ResponseDirectionConfig& config,
     const CompressorPerRouteFilterConfig* per_route_config) {
   const bool meets_base_compression_preconditions =
-      compressionEnabled(config, per_route_config) &&
-      !(config.disableOnLocalReply() && is_local_reply_) && !Http::Utility::isUpgrade(headers) &&
+      compressionEnabled(config, per_route_config) && !Http::Utility::isUpgrade(headers) &&
       !hasCacheControlNoTransform(headers) &&
       !headers.getInline(response_content_encoding_handle.handle());
 
