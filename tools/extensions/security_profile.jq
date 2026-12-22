@@ -1,14 +1,16 @@
-# The active build config may include contrib extensions.
-.[0] as $config
-| (.[1] + .[2]) as $metadata
-| $config
-| to_entries
-| sort_by(.key)
+(.[0] + .[1]) as $metadata
+| .[2] as $catalog
+| [.[3:][] | to_entries[]] as $configured
+# A single selected target can register several extension names.
+| INDEX($configured[]; .value) as $targets
+| ($configured + ($catalog | to_entries | map(select($targets[.value]))))
+| unique_by(.key, .value)
 | map(
     .key as $name
-    | ($metadata[$name].security_posture // "missing") as $posture
+    # Only use the published rating for the implementation it describes.
+    | (if $catalog[$name] == .value then $metadata[$name].security_posture else null end) as $posture
     | select(($trusted_upstream != true or $posture != "robust_to_untrusted_downstream")
              and $posture != "robust_to_untrusted_downstream_and_upstream"
              and $posture != "data_plane_agnostic")
-    | {name: $name, target: .value, security_posture: $posture}
+    | {name: $name, target: .value, security_posture: ($posture // "missing")}
   )

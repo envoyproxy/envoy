@@ -15,9 +15,19 @@
     "security_posture": "requires_trusted_downstream_and_upstream"
   },
   {
+    "name": "contrib",
+    "target": "//custom:config",
+    "security_posture": "missing"
+  },
+  {
     "name": "future",
     "target": "//future:config",
     "security_posture": "new_posture"
+  },
+  {
+    "name": "safe",
+    "target": "//custom:safe",
+    "security_posture": "missing"
   },
   {
     "name": "safe",

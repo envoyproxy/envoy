@@ -796,8 +796,15 @@ missing or unrecognized posture. The stricter reports also include extensions ra
 `robust_to_untrusted_downstream`, since that rating assumes a trusted upstream.
 Data-plane-agnostic extensions are excluded in both modes.
 
+For custom builds, the reports include all names that share a selected target in
+Envoy's checked-in core and contrib maps. For example, selecting the gRPC subscription
+target also brings in its delta gRPC and ADS factories. A replacement target under
+an existing name is reported as `missing` because the rating applies to the original
+implementation. Labels are compared as written, without resolving Bazel aliases.
+
 Each finding gives the extension name, Bazel target and security posture. Compare
-the same report across upgrades. Findings do not fail the build or change the configuration.
+reports across upgrades by name and target, since an override and a contrib target
+can share a name. Findings do not fail the build or change the configuration.
 
 The reports check names before platform exclusions, including the architecture and SSL
 skip lists (`*_SKIP_CONTRIB_TARGETS`). They can therefore flag extensions that your

@@ -5,13 +5,20 @@ load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load("@envoy_toolshed//:macros.bzl", "json_data")
 load("//contrib:contrib_build_config.bzl", "CONTRIB_EXTENSIONS")
-load("//source/extensions:all_extensions.bzl", "CONFIGURED_EXTENSIONS")
+load("//source/extensions:all_extensions.bzl", "CONFIGURED_EXTENSIONS", "REQUIRED_EXTENSIONS")
+load("//source/extensions:extensions_build_config.bzl", "EXTENSIONS")
 
 licenses(["notice"])  # Apache 2
 
 exports_files([
     "extensions_schema.yaml",
 ])
+
+# Use the checked-in labels even when @envoy_build_config is overridden.
+json_data(
+    name = "extension_catalog",
+    data = dicts.add(REQUIRED_EXTENSIONS, EXTENSIONS, CONTRIB_EXTENSIONS),
+)
 
 json_data(
     name = "configured_extensions",
@@ -37,6 +44,16 @@ yq(
     args = ["-o=json"],
 )
 
+# security_profile.jq reads metadata and the catalog before the selected maps.
+_CORE_INPUTS = [
+    ":contrib_metadata",
+    ":core_metadata",
+    ":extension_catalog",
+] + [":configured_extensions"]
+
+# Keep both labels when an override and a contrib extension share a name.
+_CONTRIB_INPUTS = _CORE_INPUTS + [":configured_extensions_contrib"]
+
 _TRUSTED_UPSTREAM = [
     "--slurp",
     "--argjson",
@@ -54,20 +71,16 @@ _UNTRUSTED_UPSTREAM = [
 [
     jq(
         name = report,
-        srcs = [
-            config,
-            ":contrib_metadata",
-            ":core_metadata",
-        ],
+        srcs = inputs,
         out = report + ".json",
         args = profile,
         filter_file = "security_profile.jq",
     )
-    for report, config, profile in [
-        ("security_profile", ":configured_extensions", _TRUSTED_UPSTREAM),
-        ("security_profile_contrib", ":configured_extensions_contrib", _TRUSTED_UPSTREAM),
-        ("security_profile_untrusted_upstream", ":configured_extensions", _UNTRUSTED_UPSTREAM),
-        ("security_profile_contrib_untrusted_upstream", ":configured_extensions_contrib", _UNTRUSTED_UPSTREAM),
+    for report, inputs, profile in [
+        ("security_profile", _CORE_INPUTS, _TRUSTED_UPSTREAM),
+        ("security_profile_contrib", _CONTRIB_INPUTS, _TRUSTED_UPSTREAM),
+        ("security_profile_untrusted_upstream", _CORE_INPUTS, _UNTRUSTED_UPSTREAM),
+        ("security_profile_contrib_untrusted_upstream", _CONTRIB_INPUTS, _UNTRUSTED_UPSTREAM),
     ]
 ]
 
@@ -82,9 +95,12 @@ build_test(
 )
 
 _TEST_INPUTS = [
-    "testdata/configured_extensions.json",
     "testdata/contrib_metadata.json",
     "testdata/core_metadata.json",
+    "testdata/extension_catalog.json",
+] + [
+    "testdata/configured_extensions.json",
+    "testdata/contrib_extensions.json",
 ]
 
 jq(

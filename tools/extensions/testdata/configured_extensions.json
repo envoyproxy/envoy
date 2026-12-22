@@ -1,10 +1,9 @@
 {
   "z": "//z:config",
-  "safe": "//safe:config",
+  "safe": "//custom:safe",
   "both": "//both:config",
   "agnostic": "//logging:config",
-  "a": "//shared:config",
   "alias": "//shared:config",
-  "contrib": "//contrib:config",
+  "contrib": "//custom:config",
   "future": "//future:config"
 }
