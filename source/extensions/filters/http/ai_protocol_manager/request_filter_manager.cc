@@ -187,15 +187,15 @@ private:
   }
 
   Coroutine::Task<absl::Status> serializeFinalRequest() {
-    JsonWithExtBuf index = final_req_->takeRequestIndex();
-    if (index.payloadReader() == nullptr && received_payload_reader_ != nullptr) {
-      index.setPayloadReader(received_payload_reader_);
+    JsonWithExtBuf request = final_req_->takeRequest();
+    if (request.payloadReader() == nullptr && received_payload_reader_ != nullptr) {
+      request.setPayloadReader(received_payload_reader_);
     }
     ASSIGN_OR_CO_RETURN(Serializer::SerializedOffsets serialized_offsets,
-                        co_await Serializer::calculateSerializedOffsets(index));
+                        co_await Serializer::calculateSerializedOffsets(request));
     publishPayloadIndex(std::move(serialized_offsets.doc));
     setContentLength(serialized_offsets.total_size);
-    ASSIGN_OR_CO_RETURN(std::ignore, co_await Serializer::serialize(index, writer_));
+    ASSIGN_OR_CO_RETURN(std::ignore, co_await Serializer::serialize(request, writer_));
     co_return absl::OkStatus();
   }
 
@@ -205,9 +205,9 @@ private:
       co_return absl::InternalError("no payload reader holds the received request body");
     }
     const uint64_t length = received_payload_reader_->length();
-    JsonWithExtBuf index = final_req_->takeRequestIndex();
-    index.setPayloadReader(nullptr);
-    publishPayloadIndex(std::move(index));
+    JsonWithExtBuf request = final_req_->takeRequest();
+    request.setPayloadReader(nullptr);
+    publishPayloadIndex(std::move(request));
     setContentLength(length);
     PayloadReaderSharedPtr reader = received_payload_reader_;
     co_return co_await streamPayload(*reader, 0, length, *writer_);

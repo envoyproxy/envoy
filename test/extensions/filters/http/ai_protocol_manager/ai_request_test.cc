@@ -32,8 +32,8 @@ TEST(AiRequestTest, JsonAliasesTheIndex) {
   EXPECT_EQ(request.json()["model"], "gpt-4");
 
   request.json()["model"] = "gpt-4-turbo";
-  EXPECT_EQ(request.request_index().json()["model"], "gpt-4-turbo");
-  EXPECT_EQ(&request.json(), &request.request_index().json());
+  EXPECT_EQ(request.request().json()["model"], "gpt-4-turbo");
+  EXPECT_EQ(&request.json(), &request.request().json());
 
   const AiRequest& const_request = request;
   EXPECT_EQ(&const_request.json(), &request.json());
@@ -48,15 +48,15 @@ TEST(AiRequestTest, AssigningJsonReplacesTheDocument) {
   request.json() = nlohmann::json{{"model", "claude-opus-4"}};
 
   EXPECT_EQ(request.json()["model"], "claude-opus-4");
-  EXPECT_FALSE(request.request_index().json().contains("temperature"));
+  EXPECT_FALSE(request.request().json().contains("temperature"));
 }
 
-TEST(AiRequestTest, TakeRequestIndexHandsOverTheDocument) {
+TEST(AiRequestTest, TakeRequestHandsOverTheDocument) {
   JsonWithExtBuf index;
   index.setJson(nlohmann::json{{"model", "gpt-4"}});
   AiRequest request(std::move(index));
 
-  JsonWithExtBuf taken = request.takeRequestIndex();
+  JsonWithExtBuf taken = request.takeRequest();
   EXPECT_EQ(taken.json()["model"], "gpt-4");
 }
 
