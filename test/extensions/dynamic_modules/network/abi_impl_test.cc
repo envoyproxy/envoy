@@ -4,6 +4,7 @@
 #include <thread>
 #include <vector>
 
+#include "envoy/config/overload/v3/overload.pb.h"
 #include "envoy/registry/registry.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -21,6 +22,7 @@
 #include "test/mocks/access_log/mocks.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
+#include "test/mocks/http/stream_reset_handler.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/overload_manager.h"
 #include "test/mocks/ssl/mocks.h"
@@ -559,14 +561,13 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceReleas
   bool released = false;
   Buffer::OwnedImpl buffer;
   buffer.appendSliceForTest("first");
-  buffer.addBufferFragment(
-      *Buffer::OwnedBufferFragmentImpl::create(
-           absl::string_view(),
-           [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
-             released = true;
-             delete fragment;
-           })
-           .release());
+  buffer.addBufferFragment(*Buffer::OwnedBufferFragmentImpl::create(
+                                absl::string_view(),
+                                [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
+                                  released = true;
+                                  delete fragment;
+                                })
+                                .release());
   buffer.appendSliceForTest("second");
   filter_->setCurrentReadBufferForTest(&buffer);
 
@@ -590,14 +591,13 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceRelea
   Buffer::OwnedImpl buffer;
   buffer.appendSliceForTest("response");
   buffer.addDrainTracker([&drained]() { drained = true; });
-  buffer.addBufferFragment(
-      *Buffer::OwnedBufferFragmentImpl::create(
-           absl::string_view(),
-           [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
-             released = true;
-             delete fragment;
-           })
-           .release());
+  buffer.addBufferFragment(*Buffer::OwnedBufferFragmentImpl::create(
+                                absl::string_view(),
+                                [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
+                                  released = true;
+                                  delete fragment;
+                                })
+                                .release());
   filter_->setCurrentWriteBufferForTest(&buffer);
 
   envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
@@ -611,6 +611,35 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceRelea
 
   envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
   filter_->setCurrentWriteBufferForTest(nullptr);
+}
+
+// A take credits the slice's memory account before it returns, so a slice the module keeps, or
+// frees on another thread, holds no charge against the stream that wrote it.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceCreditsMemoryAccount) {
+  envoy::config::overload::v3::BufferFactoryConfig config;
+  config.set_minimum_account_to_track_power_of_two(20);
+  Buffer::WatermarkBufferFactory factory(config);
+  Http::MockStreamResetHandler reset_handler;
+  Buffer::BufferMemoryAccountSharedPtr account = factory.createAccount(reset_handler);
+  auto* charged = static_cast<Buffer::BufferMemoryAccountImpl*>(account.get());
+  {
+    Buffer::OwnedImpl buffer(account);
+    buffer.appendSliceForTest("response");
+    ASSERT_EQ(4096, charged->balance());
+    filter_->setCurrentWriteBufferForTest(&buffer);
+
+    envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+    auto* slice = takeWriteSlice(&data);
+    ASSERT_NE(nullptr, slice);
+    EXPECT_EQ(0, charged->balance());
+    filter_->setCurrentWriteBufferForTest(nullptr);
+
+    std::thread other(
+        [slice]() { envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice); });
+    other.join();
+    EXPECT_EQ(0, charged->balance());
+  }
+  account->clearDownstream();
 }
 
 // The write buffer is gone again once on_write returns.

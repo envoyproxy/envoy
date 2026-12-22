@@ -317,8 +317,7 @@ pub trait EnvoyNetworkFilter {
   /// of the connection.
   fn get_read_buffer_chunks<'a>(&'a mut self) -> (Vec<EnvoyBuffer<'a>>, usize);
 
-  /// Get the write buffer chunks. This is valid after the first on_write callback for the lifetime
-  /// of the connection.
+  /// Get the write buffer chunks. This is valid only during [`NetworkFilter::on_write`].
   fn get_write_buffer_chunks<'a>(&'a mut self) -> (Vec<EnvoyBuffer<'a>>, usize);
 
   /// Drain bytes from the beginning of the read buffer.
@@ -337,11 +336,13 @@ pub trait EnvoyNetworkFilter {
   /// begins. Handing the bytes back to Envoy, such as with [`EnvoyNetworkFilter::write`], copies
   /// them.
   ///
-  /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and the
-  /// connection's buffer limit and memory accounting no longer cover what the filter keeps, so
-  /// bound it, such as with [`EnvoyNetworkFilter::read_disable`] until the filter drops some. A
-  /// slice keeps its whole allocation, which can be 16 KiB for a read of one byte, so bound the
-  /// number of slices a filter keeps, or copy short ones out and drop them.
+  /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and neither the
+  /// connection's buffer limit nor a stream's memory account counts what the filter keeps, so
+  /// bound it. A filter that keeps read slices can call [`EnvoyNetworkFilter::read_disable`] until
+  /// it drops some. A slice keeps the whole allocation its producer made, which is 16 KiB for a
+  /// socket or TLS read even of one byte, and can be far larger than its bytes when a filter or a
+  /// codec added them in one block that was partly drained since. The filter sees only the bytes,
+  /// so a filter that bounds its memory closely copies the bytes it keeps out and drops the slices.
   ///
   /// This is valid wherever [`EnvoyNetworkFilter::get_read_buffer_chunks`] is.
   fn take_read_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;

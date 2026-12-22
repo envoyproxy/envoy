@@ -4805,8 +4805,8 @@ pub type envoy_dynamic_module_type_network_filter_config_timer_module_ptr = *mut
  its lifecycle is owned/managed by the module, this has _module_ptr suffix.
 
  THREADING: The slice holds no reference to the filter, the connection or the buffer it came from,
- so it may outlive them, and it may be read, written and deleted on any thread. The module keeps a
- write or the delete from racing another use of the same slice.*/
+ so it may outlive them, and it may be read, written and deleted on any thread. The module must
+ keep a write or the delete from racing another use of the same slice.*/
 pub type envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr = *mut ::std::os::raw::c_void;
 /** envoy_dynamic_module_type_network_filter_buffer_slice_data gives the bytes of a slice the module
  took as an envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr. It corresponds to
@@ -5340,8 +5340,8 @@ unsafe extern "C" {
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @param result_buffer_vector is the pointer to the array of envoy_dynamic_module_type_envoy_buffer
  where the chunks will be stored. The lifetime of the buffer is guaranteed until the end of the
- current callback, or until
- envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice takes those bytes.
+ current callback, or until a drain or
+ envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice removes those bytes.
  @return true if the buffer is available, false otherwise.*/
     pub fn envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -5353,8 +5353,8 @@ unsafe extern "C" {
     /** envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks_size is called by the module
  to get the number of chunks in the current write data buffer. Combined with
  envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks, this can be used to iterate
- over all chunks in the write buffer. This is valid after the first
- envoy_dynamic_module_on_network_filter_write callback for the lifetime of the connection.
+ over all chunks in the write buffer. This is valid only during
+ envoy_dynamic_module_on_network_filter_write.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @return the number of chunks in the write buffer. 0 if the buffer is not available or empty.*/
@@ -5365,8 +5365,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_network_filter_get_write_buffer_size is called by the module to
- get the total size of the current write data buffer. This is valid after the first
- envoy_dynamic_module_on_network_filter_write callback for the lifetime of the connection.
+ get the total size of the current write data buffer. This is valid only during
+ envoy_dynamic_module_on_network_filter_write.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @return the total size of the write buffer. 0 if the buffer is not available or empty.*/
@@ -5377,8 +5377,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks is called by the module to
- get the current write data buffer as chunks. This is valid after the first
- envoy_dynamic_module_on_network_filter_write callback for the lifetime of the connection.
+ get the current write data buffer as chunks. This is valid only during
+ envoy_dynamic_module_on_network_filter_write.
 
  PRECONDITION: The module must ensure that the result_buffer_vector is valid and has enough length
  to store all the chunks. The module can use
@@ -5388,8 +5388,8 @@ unsafe extern "C" {
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @param result_buffer_vector is the pointer to the array of envoy_dynamic_module_type_envoy_buffer
  where the chunks will be stored. The lifetime of the buffer is guaranteed until the end of the
- current callback, or until
- envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice takes those bytes.
+ current callback, or until a drain or
+ envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice removes those bytes.
  @return true if the buffer is available, false otherwise.*/
     pub fn envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -5438,17 +5438,20 @@ unsafe extern "C" {
  choose how many bytes one holds. Handing the bytes back to Envoy through a write, an inject or an
  append copies them.
 
- After a take only data refers to the taken bytes. A chunk that
+ After a take only the data out parameter refers to the taken bytes. A chunk that
  envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks returned over them must not
- be used again, since a copied slice's original is already gone, so a module gets the chunks again
- after a take.
+ be used again, since a copied slice's original is already gone, so a module calls
+ envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks again after a take.
 
  Taking bytes out of the read buffer lowers its length as a drain does, so it can re-enable
- reading once the buffer falls below its low watermark. From then on the connection's buffer
- limit and memory accounting no longer cover the slice, so a module that keeps slices bounds them
- itself, such as with envoy_dynamic_module_callback_network_filter_read_disable until it frees
- some. A slice keeps its whole allocation, which can be 16 KiB for a read of one byte, so a
- module bounds the number of slices it keeps, or copies short ones out and deletes them.
+ reading once the buffer falls below its low watermark. From then on neither the connection's
+ buffer limit nor a stream's memory account counts the slice, so a module that keeps slices bounds
+ them itself. A module that keeps read slices can call
+ envoy_dynamic_module_callback_network_filter_read_disable on the worker thread until it frees
+ some. A slice keeps the whole allocation its producer made, which is 16 KiB for a socket or TLS
+ read even of one byte, and can be far larger than its bytes when a filter or a codec added them
+ in one block that was partly drained since. The module sees only the bytes, so a module that
+ bounds its memory closely copies the bytes it keeps out and deletes the slices.
 
  This is valid wherever envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks is,
  and must be called on the connection's worker thread.
@@ -5470,7 +5473,9 @@ unsafe extern "C" {
  module to take ownership of the first slice of the write buffer. It behaves as
  envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice does for the read
  buffer. The write buffer is only available during envoy_dynamic_module_on_network_filter_write,
- so this returns false outside it.
+ so this returns false outside it. A take runs the slice's drain trackers as a drain does, so the
+ codec that wrote the bytes counts them as sent, such as for its flood protection, while the
+ module still holds them, and a module that keeps write slices bounds them itself.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @param slice is set to the taken slice when this returns true.

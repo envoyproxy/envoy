@@ -117,6 +117,7 @@ envoy_extension_cc_test(
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/access_log:access_log_mocks",
         "//test/mocks/http:http_mocks",
+        "//test/mocks/http:stream_reset_handler_mock",
         "//test/mocks/network:network_mocks",
         "//test/mocks/server:overload_manager_mocks",
         "//test/mocks/ssl:ssl_mocks",
@@ -124,6 +125,7 @@ envoy_extension_cc_test(
         "//test/test_common:simulated_time_system_lib",
         "//test/test_common:status_utility_lib",
         "@abseil-cpp//absl/synchronization",
+        "@envoy_api//envoy/config/overload/v3:pkg_cc_proto",
     ],
 )
 
