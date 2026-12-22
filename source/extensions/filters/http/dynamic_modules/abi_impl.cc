@@ -67,6 +67,8 @@ void bodyBufferToModule(const Buffer::Instance& buffer,
   }
 }
 
+// The pool keeps every label value it encodes until the pool is destroyed, and the scope copies the
+// names it keeps, so callers pass a pool that lives only for the one record.
 static Stats::StatNameTagVector buildTagsForModuleMetric(
     Stats::StatNameDynamicPool& stat_name_pool, const Stats::StatNameVec& label_names,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length) {
@@ -83,9 +85,9 @@ static Stats::StatNameTagVector buildTagsForModuleMetric(
 }
 
 // Returns the child of a labeled metric for one label value tuple. A tuple the calling thread has
-// resolved before comes from the config's cache, which skips interning the label values into the
-// stream's pool and building the tagged name that the stats store looks up. It stays out of line,
-// so the unlabeled path of each metric callback keeps its size.
+// resolved before comes from the config's cache, which skips interning the label values and
+// building the tagged name that the stats store looks up. It stays out of line, so the unlabeled
+// path of each metric callback keeps its size.
 template <class MetricType, class VecHandle>
 ABSL_ATTRIBUTE_NOINLINE MetricType&
 resolveLabeledMetric(DynamicModuleHttpFilter& filter, size_t id, const VecHandle& vec,
@@ -104,8 +106,9 @@ resolveLabeledMetric(DynamicModuleHttpFilter& filter, size_t id, const VecHandle
       return *cached;
     }
   }
-  auto tags = buildTagsForModuleMetric(filter.getStatNamePool(), vec.labelNames(), label_values,
-                                       label_values_length);
+  Stats::StatNameDynamicPool dynamic_pool(filter.symbolTable());
+  auto tags =
+      buildTagsForModuleMetric(dynamic_pool, vec.labelNames(), label_values, label_values_length);
   MetricType& metric = vec.resolve(config.metrics().scope(), tags);
   if (cache != nullptr && cache->insert(key, metric)) {
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,

@@ -19,6 +19,11 @@ func init() {
 	sdk.RegisterHttpFilterConfigFactories(map[string]shared.HttpFilterConfigFactory{
 		"passthrough":                  &PassthroughConfigFactory{},
 		"filter_new_panic":             &FilterNewPanicConfigFactory{},
+		"filter_new_nil":               &FilterNewNilConfigFactory{},
+		"filter_new_nil_set_data":      &SetDataOnCreateConfigFactory{outcome: "nil"},
+		"filter_new_panic_set_data":    &SetDataOnCreateConfigFactory{outcome: "panic"},
+		"filter_new_set_data":          &SetDataOnCreateConfigFactory{outcome: "filter"},
+		"failed_create_data_reader":    &FailedCreateDataReaderConfigFactory{},
 		"local_reply_response_headers": &LocalReplyResponseHeadersConfigFactory{},
 		"header_callbacks_on_creation": &HeaderCallbacksOnCreationConfigFactory{},
 		"header_callbacks":             &HeaderCallbacksConfigFactory{},
@@ -201,6 +206,106 @@ type FilterNewPanicFilterFactory struct {
 
 func (f *FilterNewPanicFilterFactory) Create(shared.HttpFilterHandle) shared.HttpFilter {
 	panic("filter constructor failed on purpose")
+}
+
+// FilterNewNilConfigFactory builds a filter factory whose Create returns nil for every stream.
+type FilterNewNilConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *FilterNewNilConfigFactory) Create(shared.HttpFilterConfigHandle,
+	[]byte) (shared.HttpFilterFactory, error) {
+	return &FilterNewNilFilterFactory{}, nil
+}
+
+type FilterNewNilFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+}
+
+func (f *FilterNewNilFilterFactory) Create(shared.HttpFilterHandle) shared.HttpFilter {
+	return nil
+}
+
+// createDataKey is the shared data key a SetDataOnCreate filter stores in Create.
+const createDataKey = "create_data"
+
+// createDataAddress holds the value SetData wrote under createDataKey, which the reader filter
+// points the key back at. Every SetDataOnCreate Create overwrites it before it returns or panics.
+var createDataAddress atomic.Value
+
+// SetDataOnCreateConfigFactory builds a filter factory whose Create stores shared data and then
+// returns nil, panics or returns a filter, as outcome says.
+type SetDataOnCreateConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+	outcome string
+}
+
+func (f *SetDataOnCreateConfigFactory) Create(shared.HttpFilterConfigHandle,
+	[]byte) (shared.HttpFilterFactory, error) {
+	return &SetDataOnCreateFilterFactory{outcome: f.outcome}, nil
+}
+
+type SetDataOnCreateFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+	outcome string
+}
+
+func (f *SetDataOnCreateFilterFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
+	handle.SetData(createDataKey, "stored by Create")
+	address, _ := handle.GetMetadataString(shared.MetadataSourceTypeDynamic,
+		"composer.shared_data", createDataKey)
+	createDataAddress.Store(address.ToString())
+	switch f.outcome {
+	case "nil":
+		return nil
+	case "panic":
+		panic("filter constructor failed on purpose after SetData")
+	}
+	return &shared.EmptyHttpFilter{}
+}
+
+// FailedCreateDataReaderConfigFactory builds a filter that reports on the response what a
+// SetDataOnCreate filter on the same stream left under createDataKey.
+type FailedCreateDataReaderConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *FailedCreateDataReaderConfigFactory) Create(shared.HttpFilterConfigHandle,
+	[]byte) (shared.HttpFilterFactory, error) {
+	return &FailedCreateDataReaderFilterFactory{}, nil
+}
+
+type FailedCreateDataReaderFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+}
+
+func (f *FailedCreateDataReaderFilterFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
+	return &FailedCreateDataReaderFilter{handle: handle}
+}
+
+type FailedCreateDataReaderFilter struct {
+	shared.EmptyHttpFilter
+	handle shared.HttpFilterHandle
+}
+
+func (f *FailedCreateDataReaderFilter) OnResponseHeaders(headers shared.HeaderMap,
+	_ bool) shared.HeadersStatus {
+	key := "blank"
+	if value, found := f.handle.GetMetadataString(shared.MetadataSourceTypeDynamic,
+		"composer.shared_data", createDataKey); found && value.ToUnsafeString() != "" {
+		key = "set"
+	}
+	// Point the key back at the address SetData wrote, so GetData finds the data only while the
+	// SDK still holds it.
+	address, _ := createDataAddress.Load().(string)
+	f.handle.SetMetadata("composer.shared_data", createDataKey, address)
+	data := "absent"
+	if f.handle.GetData(createDataKey) != nil {
+		data = "present"
+	}
+	headers.Set("create-data-key", key)
+	headers.Set("create-data", data)
+	return shared.HeadersStatusContinue
 }
 
 // -----------------------------------------------------------------------------
