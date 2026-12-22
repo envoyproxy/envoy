@@ -1005,6 +1005,9 @@ TEST_P(ListenerMultiAddressesIntegrationTest,
 }
 
 TEST_P(ListenerMultiAddressesIntegrationTest, MultipleAddressesListenerInPlaceUpdate) {
+  // The checks below expect the old filter chains to drain for the whole drain time.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.release_idle_draining_filter_chains",
+                                    "false");
   on_server_init_function_ = [&]() {
     createLdsStream();
     sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "1");

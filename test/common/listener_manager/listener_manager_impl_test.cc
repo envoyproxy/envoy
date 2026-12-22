@@ -11911,6 +11911,51 @@ TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest,
   EXPECT_CALL(*listener_foo, onDestroy());
 }
 
+// A filter chain that a later update uses again is not counted by the idle check of the drain that
+// dropped it, and that drain no longer removes it.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, ReaddedFcdsFilterChainIsNotCounted) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "true"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  startWorkers();
+  ListenerHandle* listener_foo = addActiveFcdsListener();
+  // The drain timer is created before the idle check timer, and gmock matches the newest
+  // expectation first.
+  auto* idle_check_timer = new Event::MockTimer(&server_.dispatcher_);
+  auto* drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  EXPECT_CALL(*idle_check_timer, enableTimer(std::chrono::milliseconds(1000), _));
+  EXPECT_CALL(server_.validation_context_, dynamicValidationVisitor());
+  EXPECT_CALL(*worker_, addListener(Optional(_), _, _, _, _));
+  EXPECT_TRUE(addOrUpdateListener(fcdsListenerProto("dynamic_1", "dynamic_1")));
+  worker_->callAddCompletion();
+  EXPECT_EQ(1, filterChainsDraining());
+  auto* readded_drain_timer = updateInPlace(fcdsListenerProto("dynamic_1", "dynamic_2"));
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*worker_, countFilterChainConnections(_, _, _))
+      .WillOnce(
+          [](uint64_t,
+             std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>> filter_chains,
+             std::function<void(uint64_t)> on_count) {
+            EXPECT_TRUE(filter_chains->empty());
+            on_count(0);
+          });
+  EXPECT_CALL(*drain_timer, enabled()).WillOnce(Return(true));
+  EXPECT_CALL(*drain_timer, disableTimer());
+  EXPECT_CALL(*worker_, removeFilterChains(_, IsEmpty(), _));
+  idle_check_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+
+  EXPECT_CALL(*worker_, removeFilterChains(_, IsEmpty(), _));
+  readded_drain_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
 // An in place update that drops an FCDS filter chain drains the connections of the listener on it,
 // without draining the filter chain for the other listeners.
 TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, InPlaceUpdateDrainsDroppedFcdsFilterChain) {
@@ -12477,6 +12522,70 @@ TEST_P(ListenerManagerImplInPlaceAddressUpdateWithTwoWorkersTest,
   EXPECT_CALL(*worker_, removeFilterChains(_, _, _)).Times(0);
   EXPECT_CALL(*second_worker_, removeFilterChains(_, _, _)).Times(0);
   pending_on_count(0);
+}
+
+// A count of the worker with a connection that arrives first keeps the filter chain draining.
+TEST_P(ListenerManagerImplInPlaceAddressUpdateWithTwoWorkersTest,
+       BusyWorkerAnsweringFirstKeepsFilterChainDraining) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "true"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  Event::MockTimer* idle_check_timer = nullptr;
+  replaceFilterChain({"127.0.0.1", "127.0.0.2"}, &idle_check_timer);
+
+  expectCount(*worker_, 1);
+  expectCount(*second_worker_, 0);
+  EXPECT_CALL(*idle_check_timer, enableTimer(std::chrono::milliseconds(2000), _));
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _)).Times(0);
+  EXPECT_CALL(*second_worker_, removeFilterChains(_, _, _)).Times(0);
+  idle_check_timer->invokeCallback();
+  EXPECT_EQ(1, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo_, onDestroy());
+}
+
+// Counts that arrive after the drain timer fired, while the workers are still removing the filter
+// chain, do not remove it again.
+TEST_P(ListenerManagerImplInPlaceAddressUpdateWithTwoWorkersTest,
+       CountsDuringRemovalChangeNothing) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "true"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  Event::MockTimer* idle_check_timer = nullptr;
+  Event::MockTimer* drain_timer = replaceFilterChain({"127.0.0.1", "127.0.0.2"}, &idle_check_timer);
+
+  std::function<void(uint64_t)> pending_on_count;
+  std::function<void(uint64_t)> second_pending_on_count;
+  EXPECT_CALL(*worker_, countFilterChainConnections(_, _, _))
+      .WillOnce([&pending_on_count](
+                    uint64_t,
+                    std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>>,
+                    std::function<void(uint64_t)> on_count) { pending_on_count = on_count; });
+  EXPECT_CALL(*second_worker_, countFilterChainConnections(_, _, _))
+      .WillOnce(
+          [&second_pending_on_count](
+              uint64_t, std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>>,
+              std::function<void(uint64_t)> on_count) { second_pending_on_count = on_count; });
+  idle_check_timer->invokeCallback();
+
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _));
+  EXPECT_CALL(*second_worker_, removeFilterChains(_, _, _));
+  drain_timer->invokeCallback();
+
+  // The last count finds the drain timer already fired.
+  EXPECT_CALL(*drain_timer, enabled()).WillOnce(Return(false));
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _)).Times(0);
+  EXPECT_CALL(*second_worker_, removeFilterChains(_, _, _)).Times(0);
+  pending_on_count(0);
+  second_pending_on_count(0);
+  EXPECT_EQ(1, filterChainsDraining());
+
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_CALL(*listener_foo_, onDestroy());
+  second_worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
 }
 
 // An update that removes an address and a filter chain keeps the full drain time without counting

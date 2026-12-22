@@ -2262,6 +2262,8 @@ TEST_F(ConnectionHandlerTest, UdpListenerNoFilter) {
       });
 
   handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+  // A UDP listener does not count its connections by filter chain, so it reports one.
+  EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(1, {}));
 
   // Make sure these calls don't crash.
   Network::UdpRecvData data;
