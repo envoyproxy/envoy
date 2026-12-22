@@ -2551,6 +2551,7 @@ void FilterManager::resetStream(StreamResetReason reason,
           "envoy.reloadable_features.filter_manager_defer_no_error_reset")) {
     state_.deferred_no_error_reset_ = true;
     state_.decoder_filter_chain_aborted_ = true;
+    onDeferredNoErrorReset();
     return;
   }
   state_.deferred_no_error_reset_ = false;

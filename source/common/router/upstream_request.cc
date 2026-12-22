@@ -59,14 +59,13 @@ public:
   const StreamInfo::StreamInfo& streamInfo() const override {
     return upstream_request_.parent_.callbacks()->streamInfo();
   }
-  void resetStream(Http::StreamResetReason reason,
-                   absl::string_view transport_failure_reason) override {
-    if (reason == Http::StreamResetReason::RemoteResetNoError) {
-      // The codec can delete its stream before asynchronous response filters finish. Release the
-      // encoder and its watermark subscription now, even if notifying the router is deferred.
-      upstream_request_.clearRequestEncoder();
-    }
-    FilterManager::resetStream(reason, transport_failure_reason);
+  void onDeferredNoErrorReset() override {
+    // The codec can delete its stream before asynchronous response filters finish. Release the
+    // encoder and its watermark subscription now, while notifying the router remains deferred.
+    upstream_request_.clearRequestEncoder();
+    // Held response headers may still arrive, but pending read disables can no longer be applied
+    // to the closed codec stream.
+    upstream_request_.deferred_read_disabling_count_ = 0;
   }
 
   // Send local replies via the downstream HTTP filter manager.
@@ -799,9 +798,6 @@ void UpstreamRequest::clearRequestEncoder() {
     parent_.callbacks()->removeDownstreamWatermarkCallbacks(downstream_watermark_manager_);
   }
   upstream_.reset();
-  // Response headers held by an upstream filter may still arrive after a clean codec reset.
-  // There is no longer an upstream stream on which to apply pending read disables.
-  deferred_read_disabling_count_ = 0;
 }
 
 void UpstreamRequest::readDisableOrDefer(bool disable) {

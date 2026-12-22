@@ -930,7 +930,7 @@ public:
                               const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                               absl::string_view details);
 
-  virtual void resetStream(StreamResetReason reason, absl::string_view transport_failure_reason);
+  void resetStream(StreamResetReason reason, absl::string_view transport_failure_reason);
 
   // Possibly increases buffer_limit_ to the value of limit.
   void setBufferLimit(uint64_t limit);
@@ -1086,6 +1086,10 @@ public:
   }
 
 protected:
+  // Called only when the runtime guard allows a clean reset to be deferred. Upstream managers
+  // release the closed codec stream here while keeping response filters alive to finish encoding.
+  virtual void onDeferredNoErrorReset() {}
+
   struct State {
     State() = default;
     uint32_t filter_call_state_{0};

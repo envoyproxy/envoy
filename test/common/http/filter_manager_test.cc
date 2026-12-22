@@ -3761,6 +3761,13 @@ FilterManagerTest::EncoderTrailerChain FilterManagerTest::setupEncoderTrailerCha
   return chain;
 }
 
+class MockDeferredResetFilterManager : public DownstreamFilterManager {
+public:
+  using DownstreamFilterManager::DownstreamFilterManager;
+
+  MOCK_METHOD(void, onDeferredNoErrorReset, (), (override));
+};
+
 class FilterManagerDeferredResetTest : public FilterManagerTest,
                                        public testing::WithParamInterface<std::tuple<bool, bool>> {
 public:
@@ -3839,6 +3846,13 @@ TEST_P(FilterManagerDeferredResetTest, CleanResetWaitsForInjectedResponseData) {
 }
 
 TEST_P(FilterManagerDeferredResetTest, CleanResetWaitsForResponseTrailers) {
+  auto manager = std::make_unique<StrictMock<MockDeferredResetFilterManager>>(
+      filter_manager_callbacks_, dispatcher_, connection_, 0, nullptr, true, 10000, filter_factory_,
+      local_reply_, protocol_, time_source_, filter_state_, overload_manager_);
+  EXPECT_CALL(*manager, onDeferredNoErrorReset()).Times(deferReset() ? 1 : 0);
+  filter_manager_->destroyFilters();
+  filter_manager_ = std::move(manager);
+
   EncoderTrailerChain chain = setupEncoderTrailerChain(/*with_middle_filter=*/false);
   EXPECT_CALL(*chain.first_filter, encodeTrailers(_))
       .WillOnce(Return(FilterTrailersStatus::StopIteration));
