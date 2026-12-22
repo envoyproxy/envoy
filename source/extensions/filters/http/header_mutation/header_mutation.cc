@@ -13,7 +13,6 @@
 #include "source/common/http/utility.h"
 
 #include "absl/strings/ascii.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 
@@ -186,7 +185,7 @@ void Mutations::mutateRequestCookies(Http::RequestHeaderMap& headers) const {
     return;
   }
   const Http::HeaderMap::GetResult cookie_headers = headers.get(Http::Headers::get().Cookie);
-  // Leave the headers untouched, and allocate nothing, unless a cookie is removed.
+  // Rewrite the headers only if a cookie is removed.
   if (!removesAnyCookie(cookie_headers)) {
     return;
   }

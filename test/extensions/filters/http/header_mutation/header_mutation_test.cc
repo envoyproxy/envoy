@@ -1331,6 +1331,29 @@ TEST_F(RequestCookieMutationTest, EveryLevelIsApplied) {
   EXPECT_THAT(decodeCookies({"a=1; b=2; c=3; d=4; e=5"}), testing::ElementsAre("b=2"));
 }
 
+TEST_F(RequestCookieMutationTest, CookieAddedByLaterLevelIsForwarded) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "a"
+  )EOF",
+             {R"EOF(
+  mutations:
+    request_mutations:
+    - append:
+        header:
+          key: "cookie"
+          value: "a=1"
+        append_action: "APPEND_IF_EXISTS_OR_ADD"
+  )EOF"});
+
+  // The filter level removes the 'a' cookie of the request, but it does not check the one that the
+  // route level adds after it.
+  EXPECT_THAT(decodeCookies({"a=0; b=2"}), testing::ElementsAre("b=2", "a=1"));
+}
+
 } // namespace
 } // namespace HeaderMutation
 } // namespace HttpFilters
