@@ -20,9 +20,9 @@ START_WASM_PLUGIN(HttpWasmTestCpp)
 // - "grpc_stream": gRPC stream, answers 200 with the gRPC status of the remote close in the body;
 // - "grpc_service": as "grpc", with the cluster in a serialized GrpcService.
 // Answers 500 if the dispatch fails.
-class HttpCallContext : public Context {
+class SideCallContext : public Context {
 public:
-  explicit HttpCallContext(uint32_t id, RootContext* root) : Context(id, root) {}
+  explicit SideCallContext(uint32_t id, RootContext* root) : Context(id, root) {}
 
   FilterHeadersStatus onRequestHeaders(uint32_t, bool) override;
 
@@ -65,12 +65,12 @@ public:
   }
 };
 
-static RegisterContextFactory register_HttpCallContext(CONTEXT_FACTORY(HttpCallContext),
-                                                       ROOT_FACTORY(RootContext), "http_call");
+static RegisterContextFactory register_SideCallContext(CONTEXT_FACTORY(SideCallContext),
+                                                       ROOT_FACTORY(RootContext), "side_call");
 static RegisterContextFactory register_LocalReplyContext(CONTEXT_FACTORY(LocalReplyContext),
                                                          ROOT_FACTORY(RootContext), "local_reply");
 
-FilterHeadersStatus HttpCallContext::onRequestHeaders(uint32_t, bool) {
+FilterHeadersStatus SideCallContext::onRequestHeaders(uint32_t, bool) {
   auto cluster = getRequestHeader("x-cluster")->toString();
   auto call_type = getRequestHeader("x-call-type")->toString();
   WasmResult result;
@@ -93,7 +93,7 @@ FilterHeadersStatus HttpCallContext::onRequestHeaders(uint32_t, bool) {
   return FilterHeadersStatus::StopIteration;
 }
 
-WasmResult HttpCallContext::httpCall(const std::string& cluster) {
+WasmResult SideCallContext::httpCall(const std::string& cluster) {
   auto context_id = id();
   auto callback = [context_id](uint32_t, size_t body_size, uint32_t) {
     auto status = getHeaderMapValue(WasmHeaderMapType::HttpCallResponseHeaders, ":status");
@@ -106,13 +106,13 @@ WasmResult HttpCallContext::httpCall(const std::string& cluster) {
                           "", {}, 5000, callback);
 }
 
-WasmResult HttpCallContext::grpcCall(const std::string& service) {
+WasmResult SideCallContext::grpcCall(const std::string& service) {
   auto context_id = id();
   auto callback = [context_id](GrpcStatus status, size_t) { sendGrpcStatus(context_id, status); };
   return root()->grpcSimpleCall(service, "side.Service", "Call", {}, "", 5000, callback);
 }
 
-WasmResult HttpCallContext::grpcStream(const std::string& cluster) {
+WasmResult SideCallContext::grpcStream(const std::string& cluster) {
   return root()->grpcStreamHandler(cluster, "side.Service", "Stream", {},
                                    std::make_unique<GrpcStreamCloseHandler>(id()));
 }
