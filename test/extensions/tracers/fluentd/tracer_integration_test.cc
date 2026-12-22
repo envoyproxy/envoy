@@ -102,6 +102,7 @@ TEST_F(FluentdTracerIntegrationTest, Span) {
   // Test Span functions
   span->setOperation("test_new");
   span->setTag("test_tag", "test_value");
+  span->setTag(Tracing::WellKnownTagName::HttpStatusCode, "200");
   span->log(SystemTime(std::chrono::seconds(200)), "test_event");
 
   span->setBaggage("test", "foo");
