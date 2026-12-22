@@ -3808,6 +3808,83 @@ TEST(DynamicModuleHttpCalloutTest, CancelPendingRequest) {
             envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest);
 }
 
+// A module starts a callout and a stream from its filter constructor and then fails to create the
+// filter. Either teardown path, onDestroy() or the destructor alone, must release both.
+static void expectFailedFilterCreationReleasesCallouts(bool call_on_destroy) {
+  auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
+  EXPECT_OK(dynamic_module);
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::IsolatedStoreImpl stats_store;
+  auto stats_scope = stats_store.createScope("");
+
+  Upstream::MockClusterManager cluster_manager;
+  auto cluster = std::make_shared<NiceMock<Upstream::MockThreadLocalCluster>>();
+  EXPECT_CALL(cluster_manager, getThreadLocalCluster(_))
+      .WillRepeatedly(testing::Return(cluster.get()));
+  EXPECT_CALL(context, clusterManager()).WillRepeatedly(testing::ReturnRef(cluster_manager));
+
+  auto filter_config_or_status =
+      Envoy::Extensions::DynamicModules::HttpFilters::newDynamicModuleHttpFilterConfig(
+          "filter", "", DefaultMetricsNamespace, false, std::move(dynamic_module.value()),
+          *stats_scope, context);
+  EXPECT_OK(filter_config_or_status);
+
+  // Declared before the filter, so they outlive it even when an assertion below returns early.
+  NiceMock<Http::MockAsyncClientRequest> req(&cluster->async_client_);
+  NiceMock<Http::MockAsyncClientStream> stream;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
+                                                          stats_scope->symbolTable(), 0);
+  filter->setDecoderFilterCallbacks(decoder_callbacks);
+
+  // The module starts a callout and a stream from its filter constructor and then fails to create
+  // the filter, so initializeInModuleFilter() is skipped and the in-module filter stays null.
+  EXPECT_CALL(cluster->async_client_, send_(_, _, _)).WillOnce(testing::Return(&req));
+  uint64_t callout_id = 0;
+  auto callout_headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
+      std::initializer_list<std::pair<std::string, std::string>>{
+          {":method", "GET"}, {":path", "/"}, {":authority", "host"}});
+  ASSERT_EQ(filter->sendHttpCallout(
+                &callout_id, "cluster",
+                std::make_unique<Http::RequestMessageImpl>(std::move(callout_headers)), 1000),
+            envoy_dynamic_module_type_http_callout_init_result_Success);
+
+  EXPECT_CALL(cluster->async_client_, start(_, _)).WillOnce(testing::Return(&stream));
+  uint64_t stream_id = 0;
+  auto stream_headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
+      std::initializer_list<std::pair<std::string, std::string>>{
+          {":method", "GET"}, {":path", "/"}, {":authority", "host"}});
+  ASSERT_EQ(filter->startHttpStream(
+                &stream_id, "cluster",
+                std::make_unique<Http::RequestMessageImpl>(std::move(stream_headers)), false, 1000),
+            envoy_dynamic_module_type_http_callout_init_result_Success);
+
+  // The filter is torn down after the 500. Its callout and stream must not outlive it, since the
+  // async client keeps a reference to callbacks the filter owns.
+  EXPECT_CALL(req, cancel());
+  EXPECT_CALL(stream, reset());
+  if (call_on_destroy) {
+    // onDestroy() itself must release them, so check before the destructor runs, then expect
+    // the destructor to release nothing a second time.
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&req);
+    testing::Mock::VerifyAndClearExpectations(&stream);
+    EXPECT_CALL(req, cancel()).Times(0);
+    EXPECT_CALL(stream, reset()).Times(0);
+  }
+  filter.reset();
+  testing::Mock::VerifyAndClearExpectations(&req);
+  testing::Mock::VerifyAndClearExpectations(&stream);
+}
+
+TEST(DynamicModuleHttpCalloutTest, FailedFilterCreationReleasesCalloutsOnDestroy) {
+  expectFailedFilterCreationReleasesCallouts(/*call_on_destroy=*/true);
+}
+
+TEST(DynamicModuleHttpCalloutTest, FailedFilterCreationReleasesCalloutsInDestructor) {
+  expectFailedFilterCreationReleasesCallouts(/*call_on_destroy=*/false);
+}
+
 TEST(DynamicModuleHttpStreamTest, HttpFilterHttpStreamCalloutOnComplete) {
   auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
   EXPECT_OK(dynamic_module);
