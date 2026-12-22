@@ -271,23 +271,16 @@ ContextConfigImpl::ContextConfigImpl(
 
   const auto& commands = config.tls_params().ssl_conf_commands();
   if (!commands.empty()) {
-    if (commands.size() != 1 || commands[0].name() != "Ciphersuites") {
-      creation_status = absl::InvalidArgumentError(
-          "ssl_conf_commands supports only a single Ciphersuites command");
-      return;
-    }
-    const auto& value = commands[0].value();
-    if (value.empty() || value.find('\0') != std::string::npos) {
-      creation_status = absl::InvalidArgumentError("Invalid ssl_conf_commands Ciphersuites value");
-      return;
-    }
-    if (capabilities_.provides_ciphers_and_curves) {
-      creation_status = absl::InvalidArgumentError(
-          "ssl_conf_commands cannot override ciphers provided by a custom handshaker");
-      return;
-    }
 #ifdef ENVOY_SSL_OPENSSL
-    tls13_cipher_suites_ = value;
+    for (const auto& command : commands) {
+      if (command.name().empty() || command.name().find('\0') != std::string::npos ||
+          command.value().find('\0') != std::string::npos) {
+        creation_status = absl::InvalidArgumentError(
+            "ssl_conf_commands requires non-empty names and disallows embedded NUL bytes");
+        return;
+      }
+    }
+    ssl_conf_commands_.assign(commands.begin(), commands.end());
 #else
     creation_status = absl::InvalidArgumentError("ssl_conf_commands requires an OpenSSL build");
 #endif

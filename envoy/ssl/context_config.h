@@ -37,8 +37,11 @@ public:
    */
   virtual const std::string& cipherSuites() const PURE;
 
-  /** Colon-separated TLS 1.3 cipher suites, or an empty string for library defaults. */
-  virtual const std::string& tls13CipherSuites() const PURE;
+  using SslConfCommands =
+      std::vector<envoy::extensions::transport_sockets::tls::v3::TlsParameters::SslConfCommand>;
+
+  /** OpenSSL configuration commands in the order specified by the caller. */
+  virtual const SslConfCommands& sslConfCommands() const PURE;
 
   /**
    * The ':' delimited list of supported ECDH curves.

@@ -8696,6 +8696,8 @@ TEST_P(SslSocketTest, SslConfCommandsNegotiateTls13IndependentlyOfTls12) {
     cipher_suites:
       - ECDHE-RSA-AES256-GCM-SHA384
     ssl_conf_commands:
+      - name: Groups
+        value: "X25519:P-256"
       - name: Ciphersuites
         value: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
   )EOF",
@@ -8718,6 +8720,17 @@ TEST_P(SslSocketTest, SslConfCommandsNegotiateTls13IndependentlyOfTls12) {
   TestUtilOptionsV2 rejected(listener, client, false, version_);
   testUtilV2(rejected.setExpectedServerStats("ssl.connection_error"));
 
+  // Only the server restricts TLS 1.3 cipher suites now. The groups still need to overlap.
+  command->set_name("Groups");
+  command->set_value("P-384");
+  TestUtilOptionsV2 no_shared_group(listener, client, false, version_);
+  testUtilV2(no_shared_group.setExpectedServerStats("ssl.connection_error"));
+
+  command->set_value("P-256");
+  TestUtilOptionsV2 shared_group(listener, client, true, version_);
+  testUtilV2(shared_group.setExpectedProtocolVersion("TLSv1.3"));
+
+  params->clear_ssl_conf_commands();
   params->set_tls_minimum_protocol_version(TlsParameters::TLSv1_2);
   params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_2);
   TestUtilOptionsV2 legacy(listener, client, true, version_);

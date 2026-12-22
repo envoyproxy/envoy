@@ -97,14 +97,14 @@ message TlsParameters {
     CNSA1_202603 = 2;
   }
 
-  // An OpenSSL command scoped to one TLS context.
+  // A command in OpenSSL configuration file syntax.
   message SslConfCommand {
-    // Only the case-sensitive command name ``Ciphersuites`` is supported.
-    string name = 1 [(validate.rules).string = {const: "Ciphersuites"}];
+    // The command name, for example ``Ciphersuites`` or ``Groups``.
+    string name = 1 [(validate.rules).string = {min_len: 1}];
 
-    // A colon-separated list of TLS 1.3 cipher suite names in preference order,
-    // for example ``TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256``.
-    string value = 2 [(validate.rules).string = {min_len: 1}];
+    // The argument passed to the command. OpenSSL interprets the value according
+    // to the command and the linked library version.
+    string value = 2 [(udpa.annotations.sensitive) = true];
   }
 
   // Minimum TLS protocol version. By default, it's ``TLSv1_2`` for both clients and servers.
@@ -166,16 +166,21 @@ message TlsParameters {
   //   ECDHE-RSA-AES256-GCM-SHA384
   repeated string cipher_suites = 3;
 
-  // Optional `OpenSSL configuration commands <https://docs.openssl.org/3.0/man3/SSL_CONF_cmd/>`_
-  // for this TLS context. Only a single ``Ciphersuites`` command is supported. It sets the
-  // TLS 1.3 cipher suites independently of ``cipher_suites`` and does not enable TLS 1.3.
-  // An empty list preserves the library defaults. Unknown commands, empty values and
-  // unsupported cipher suites cause configuration rejection.
+  // Ordered `OpenSSL configuration commands <https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/>`_
+  // applied to each upstream or downstream TLS context. An empty list preserves the
+  // existing configuration. Commands may repeat and follow OpenSSL semantics. Each
+  // command runs after the common TLS parameters and before the custom handshaker
+  // callback and compliance policy. Later settings can override earlier ones.
   //
-  // This field requires an OpenSSL build and is only supported in ``common_tls_context``.
-  // A custom handshaker that provides its own ciphers cannot use this field.
-  // Compliance policies still apply last.
-  repeated SslConfCommand ssl_conf_commands = 7 [(validate.rules).repeated = {max_items: 1}];
+  // Only OpenSSL builds support this field, and only in ``common_tls_context``.
+  // An unsupported command, a failed command or a failure to finalize the list
+  // causes configuration rejection. Neither names nor values may contain NUL bytes.
+  //
+  // .. attention::
+  //
+  //   Only accept commands from a trusted configuration source. Commands can read files
+  //   accessible to the proxy and change certificate, verification and protocol settings.
+  repeated SslConfCommand ssl_conf_commands = 7;
 
   // If specified, the TLS connection will only support the specified ECDH
   // curves. If not specified, the default curves will be used.

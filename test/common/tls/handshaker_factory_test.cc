@@ -267,29 +267,6 @@ protected:
   Ssl::HandshakerCapabilities capabilities_;
 };
 
-TEST_F(HandshakerFactoryDownstreamTest, SslConfCommandsCannotOverrideCustomCiphers) {
-  HandshakerFactoryImplForDownstreamTest factory;
-  factory.capabilities_.provides_ciphers_and_curves = true;
-  factory.capabilities_.provides_certificates = true;
-  Registry::InjectFactory<Ssl::HandshakerFactory> registered(factory);
-  auto* common = tls_context_.mutable_common_tls_context();
-  auto* custom = common->mutable_custom_handshaker();
-  custom->set_name(factory.name());
-  std::ignore = custom->mutable_typed_config()->PackFrom(Protobuf::BoolValue());
-  auto* command = common->mutable_tls_params()->add_ssl_conf_commands();
-  command->set_name("Ciphersuites");
-  command->set_value("TLS_AES_128_GCM_SHA256");
-
-  CustomProcessObjectForTest object(nullptr);
-  Envoy::ProcessContextImpl process(object);
-  NiceMock<Server::Configuration::MockTransportSocketFactoryContext> context;
-  EXPECT_CALL(context.server_context_.api_, processContext())
-      .WillRepeatedly(Return(ProcessContextOptRef(process)));
-  auto config = ServerContextConfigImpl::create(tls_context_, context, {}, false);
-  EXPECT_EQ(config.status().message(),
-            "ssl_conf_commands cannot override ciphers provided by a custom handshaker");
-}
-
 // TlsCertificate messages can be empty when handshaker provides certificates.
 TEST_F(HandshakerFactoryDownstreamTest, ServerHandshakerProvidesCertificates) {
   HandshakerFactoryImplForDownstreamTest handshaker_factory;

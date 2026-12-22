@@ -11,21 +11,39 @@ requirements (TLS1.2, SNI, etc.). Envoy supports the following TLS features:
 
 * **Configurable ciphers**: Each TLS listener and client can use
   :ref:`cipher_suites <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.cipher_suites>`
-  for TLS 1.2 and earlier. OpenSSL builds can also restrict TLS 1.3 cipher suites per context
-  with the ``Ciphersuites`` command in
-  :ref:`ssl_conf_commands <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.ssl_conf_commands>`.
-  For example, to allow only AES-GCM suites for TLS 1.3, set the following fields in
-  ``common_tls_context`` and retain the existing certificate and validation settings.
+  to configure cipher suites for TLS 1.2 and earlier.
+* **OpenSSL configuration commands**: On OpenSSL builds, each listener or upstream cluster can
+  set an ordered list of
+  :ref:`ssl_conf_commands <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.ssl_conf_commands>`
+  in ``common_tls_context.tls_params``. For example, the following configuration selects key
+  exchange groups and limits TLS 1.3 cipher suites to AES-GCM. It keeps a separate cipher list
+  for TLS 1.2.
 
   .. code-block:: yaml
 
     tls_params:
       tls_maximum_protocol_version: TLSv1_3
+      cipher_suites:
+        - ECDHE-RSA-AES256-GCM-SHA384
       ssl_conf_commands:
+        - name: Groups
+          value: "X25519:P-256"
         - name: Ciphersuites
           value: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
 
-  Omitting the command keeps the library defaults. BoringSSL builds reject the command.
+  Envoy passes each name and value to
+  `SSL_CONF_cmd <https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/>`_ in configuration file
+  mode. The linked OpenSSL version determines which commands and values it accepts. Commands
+  may repeat. They run after the common TLS parameters and before the custom handshaker
+  callback and compliance policy. A command or finalization error rejects the configuration.
+  BoringSSL builds reject non-empty command lists. Omitting the list preserves existing behavior.
+
+  .. attention::
+
+    Use this field only with trusted configuration sources. OpenSSL commands can read files
+    accessible to Envoy and override protocol, certificate and peer verification settings.
+    Prefer dedicated Envoy fields when available and avoid configuring the same setting twice.
+
 * **Client certificates**: Upstream/client connections can present a client certificate in addition
   to server certificate verification.
 * **Certificate verification and pinning**: Certificate verification options include basic chain

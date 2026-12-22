@@ -161,17 +161,6 @@ ContextImpl::ContextImpl(
           capabilities_.provides_sigalgs ? "" : config.signatureAlgorithms(), ctx.ssl_ctx_.get());
       RETURN_ONLY_IF_NOT_OK_REF(creation_status);
     }
-
-#ifdef ENVOY_SSL_OPENSSL
-    const auto& suites = config.tls13CipherSuites();
-    if (!suites.empty() &&
-        !SSL_CTX_set_strict_tls13_cipher_list(ctx.ssl_ctx_.get(), suites.c_str())) {
-      logSslErrorChain();
-      creation_status =
-          absl::InvalidArgumentError("Invalid TLS 1.3 Ciphersuites in ssl_conf_commands");
-      return;
-    }
-#endif
   }
 
   auto verify_mode_or_error = cert_validator_->initializeSslContexts(
@@ -351,6 +340,30 @@ ContextImpl::ContextImpl(
 
   parsed_alpn_protocols_ = parseAlpnProtocols(config.alpnProtocols(), creation_status);
   RETURN_ONLY_IF_NOT_OK_REF(creation_status);
+
+#ifdef ENVOY_SSL_OPENSSL
+  const auto& ssl_conf_commands = config.sslConfCommands();
+  if (!ssl_conf_commands.empty()) {
+    std::vector<SSL_CONF_COMMAND> commands;
+    commands.reserve(ssl_conf_commands.size());
+    for (const auto& command : ssl_conf_commands) {
+      commands.push_back({command.name().c_str(), command.value().c_str()});
+    }
+    for (auto& ctx : tls_contexts_) {
+      size_t failed_index = commands.size();
+      if (!SSL_CTX_apply_conf_commands(ctx.ssl_ctx_.get(), commands.data(), commands.size(),
+                                       &failed_index)) {
+        // OpenSSL error data can contain the command value.
+        ERR_clear_error();
+        creation_status = absl::InvalidArgumentError(
+            failed_index < commands.size()
+                ? fmt::format("OpenSSL rejected ssl_conf_commands[{}]", failed_index)
+                : "Failed to initialize or finalize ssl_conf_commands");
+        return;
+      }
+    }
+  }
+#endif
 
   // As late as possible, run the custom SSL_CTX configuration callback on each
   // SSL_CTX, if set.
