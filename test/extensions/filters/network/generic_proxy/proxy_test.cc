@@ -1962,7 +1962,8 @@ TEST_F(FilterTest, NewStreamAndReplyNormallyWithTracingAndSamplingToTrue) {
   auto active_stream = filter_->activeStreamsForTest().front();
 
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _))
+      .Times(testing::AnyNumber());
   EXPECT_CALL(*span, finishSpan());
 
   EXPECT_CALL(filter_callbacks_.connection_, write(BufferString("test"), false));

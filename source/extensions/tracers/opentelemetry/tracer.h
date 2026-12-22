@@ -48,8 +48,8 @@ public:
          Random::RandomGenerator& random, Runtime::Loader& runtime, Event::Dispatcher& dispatcher,
          OpenTelemetryTracerStats tracing_stats, const ResourceConstSharedPtr resource,
          SamplerSharedPtr sampler, uint64_t max_cache_size, bool set_instrumentation_scope = true,
-         TraceContextFormats outgoing_trace_context = {
-             envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT},
+         TraceContextFormats outgoing_trace_context =
+             {envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT},
          const envoy::config::trace::v3::OpenTelemetryConfig::OtelSemconvStabilityOptIn&
              otel_semconv_stability_opt_in = {});
 

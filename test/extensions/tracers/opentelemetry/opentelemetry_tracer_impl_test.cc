@@ -2842,8 +2842,8 @@ grpc_service:
                                            opt_in_yaml),
                               opentelemetry_config);
     setup(opentelemetry_config);
-    return driver_->startSpan(mock_tracing_config_, request_headers_, stream_info_,
-                              operation_name_, {Tracing::Reason::Sampling, true});
+    return driver_->startSpan(mock_tracing_config_, request_headers_, stream_info_, operation_name_,
+                              {Tracing::Reason::Sampling, true});
   }
 
   Tracing::SpanPtr startSpanWithTags(absl::string_view opt_in_yaml) {

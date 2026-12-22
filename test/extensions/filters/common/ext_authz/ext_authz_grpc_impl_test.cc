@@ -690,7 +690,8 @@ TEST_F(ExtAuthzGrpcClientTest, TestGrpcClientResetOnComplete) {
 
   EXPECT_CALL(span_, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
 
-  EXPECT_CALL(span_, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span_, setTag(testing::An<Tracing::WellKnownTagName>(), _))
+      .Times(testing::AnyNumber());
   EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([this](ResponsePtr&) {
     // Synchronously destroy the client while inside onComplete()!
     client_.reset();
