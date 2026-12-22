@@ -69,12 +69,16 @@ public:
   void iterateHostMap(IterateHostMapCb cb) override;
   std::optional<const DnsHostInfoSharedPtr> getHost(absl::string_view host_name) override;
   Upstream::ResourceAutoIncDecPtr canCreateDnsRequest() override;
+  ResourceLimit* takeDnsRequest() override;
   void forceRefreshHosts() override;
   void setIpVersionToRemove(std::optional<Network::Address::IpVersion> ip_version) override;
   std::optional<Network::Address::IpVersion> getIpVersionToRemove() override;
   void stop() override;
 
 private:
+  // Returns the pending request limit if a new request is allowed, counting an overflow otherwise.
+  ResourceLimit* pendingRequestsIfAllowed();
+
   DnsCacheImpl(Server::Configuration::ServerFactoryContext& server_context,
                const envoy::extensions::common::dynamic_forward_proxy::v3::DnsCacheConfig& config,
                Network::DnsResolverSharedPtr&& resolver,

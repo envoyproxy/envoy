@@ -205,13 +205,28 @@ DnsCacheImpl::loadDnsCacheEntryWithForceRefresh(absl::string_view raw_host, uint
   return {LoadDnsCacheEntryStatus::Loading, std::move(handle), std::nullopt};
 }
 
-Upstream::ResourceAutoIncDecPtr DnsCacheImpl::canCreateDnsRequest() {
+ResourceLimit* DnsCacheImpl::pendingRequestsIfAllowed() {
   auto& current_pending_requests = resource_manager_.pendingRequests();
   if (!current_pending_requests.canCreate()) {
     stats_.dns_rq_pending_overflow_.inc();
     return nullptr;
   }
-  return std::make_unique<Upstream::ResourceAutoIncDec>(current_pending_requests);
+  return &current_pending_requests;
+}
+
+Upstream::ResourceAutoIncDecPtr DnsCacheImpl::canCreateDnsRequest() {
+  ResourceLimit* pending_requests = pendingRequestsIfAllowed();
+  return pending_requests != nullptr
+             ? std::make_unique<Upstream::ResourceAutoIncDec>(*pending_requests)
+             : nullptr;
+}
+
+ResourceLimit* DnsCacheImpl::takeDnsRequest() {
+  ResourceLimit* pending_requests = pendingRequestsIfAllowed();
+  if (pending_requests != nullptr) {
+    pending_requests->inc();
+  }
+  return pending_requests;
 }
 
 void DnsCacheImpl::iterateHostMap(IterateHostMapCb iterate_callback) {

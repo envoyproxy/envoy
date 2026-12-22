@@ -147,6 +147,27 @@ private:
     std::weak_ptr<const Cluster> cluster_;
   };
 
+  // A DNS request counted against a DNS cache's pending request limit. The limit belongs to the
+  // cache, which can be destroyed first on the main thread, so the request is released only while
+  // the cache exists.
+  class PendingDnsRequest {
+  public:
+    PendingDnsRequest(std::weak_ptr<Common::DynamicForwardProxy::DnsCache> cache,
+                      ResourceLimit& limit)
+        : cache_(std::move(cache)), limit_(limit) {}
+    ~PendingDnsRequest() {
+      if (std::shared_ptr<Common::DynamicForwardProxy::DnsCache> cache = cache_.lock();
+          cache != nullptr) {
+        limit_.dec();
+      }
+    }
+
+  private:
+    const std::weak_ptr<Common::DynamicForwardProxy::DnsCache> cache_;
+    ResourceLimit& limit_;
+  };
+  using PendingDnsRequestPtr = std::unique_ptr<PendingDnsRequest>;
+
   // This acts as the bridge for asynchronous host lookup. If the host is not
   // present in the DFP cluster, the DFPHostSelectionHandle will receive a onLoadDnsCacheComplete
   // call unless the LoadDnsCacheEntryHandlePtr is destroyed. Destruction of the
@@ -196,14 +217,16 @@ private:
     void setHandle(Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryHandlePtr&& handle) {
       handle_ = std::move(handle);
     }
-    void setAutoDec(Upstream::ResourceAutoIncDecPtr&& dec) { auto_dec_ = std::move(dec); }
+    void setPendingDnsRequest(PendingDnsRequestPtr&& request) {
+      pending_dns_request_ = std::move(request);
+    }
 
   private:
     friend class LoadBalancer;
 
     Upstream::LoadBalancerContext* context_;
     Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryHandlePtr handle_;
-    Upstream::ResourceAutoIncDecPtr auto_dec_;
+    PendingDnsRequestPtr pending_dns_request_;
     std::weak_ptr<const Cluster> cluster_;
     std::string hostname_;
     OptRef<absl::flat_hash_set<DFPHostSelectionHandle*>> pending_host_selection_handles_;

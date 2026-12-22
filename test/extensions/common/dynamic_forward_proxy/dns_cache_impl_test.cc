@@ -1661,6 +1661,24 @@ TEST_F(DnsCacheImplTest, DnsCacheCircuitBreakersOverflow) {
       TestUtility::findCounter(context_.store_, "dns_cache.foo.dns_rq_pending_overflow")->value());
 }
 
+// takeDnsRequest() counts the request against the pending request limit until the caller releases
+// it, and refuses it when the limit is reached.
+TEST_F(DnsCacheImplTest, TakeDnsRequest) {
+  config_.mutable_dns_cache_circuit_breaker()->mutable_max_pending_requests()->set_value(1);
+  initialize();
+
+  ResourceLimit* pending_requests = dns_cache_->takeDnsRequest();
+  ASSERT_NE(pending_requests, nullptr);
+  EXPECT_EQ(1, pending_requests->count());
+  EXPECT_EQ(dns_cache_->takeDnsRequest(), nullptr);
+  EXPECT_EQ(
+      1,
+      TestUtility::findCounter(context_.store_, "dns_cache.foo.dns_rq_pending_overflow")->value());
+
+  pending_requests->dec();
+  EXPECT_EQ(0, pending_requests->count());
+}
+
 TEST_F(DnsCacheImplTest, UseTcpForDnsLookupsOptionSetDeprecatedField) {
   initialize();
   config_.set_use_tcp_for_dns_lookups(true);
