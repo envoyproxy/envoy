@@ -125,17 +125,16 @@ public:
   create(const envoy::config::route::v3::RetryPolicy& retry_policy,
          ProtobufMessage::ValidationVisitor& validation_visitor,
          Server::Configuration::CommonFactoryContext& common_context, bool refresh_cluster,
-         bool disable_body_buffering, RetryAttemptMutations mutations) {
+         RetryAttemptMutations mutations) {
     absl::Status creation_status = absl::OkStatus();
-    auto ret = std::shared_ptr<TestRefreshRetryPolicy>(new TestRefreshRetryPolicy(
-        retry_policy, validation_visitor, common_context, creation_status, refresh_cluster,
-        disable_body_buffering, std::move(mutations)));
+    auto ret = std::shared_ptr<TestRefreshRetryPolicy>(
+        new TestRefreshRetryPolicy(retry_policy, validation_visitor, common_context,
+                                   creation_status, refresh_cluster, std::move(mutations)));
     RETURN_IF_NOT_OK(creation_status);
     return ret;
   }
 
   bool refreshClusterOnRetry() const override { return refresh_cluster_; }
-  bool disableRequestBodyBuffering() const override { return disable_body_buffering_; }
 
   Router::RetryStatePtr
   createRetryState(Http::RequestHeaderMap& request_headers, const Upstream::ClusterInfo& cluster,
@@ -155,13 +154,11 @@ private:
                          ProtobufMessage::ValidationVisitor& validation_visitor,
                          Server::Configuration::CommonFactoryContext& common_context,
                          absl::Status& creation_status, bool refresh_cluster,
-                         bool disable_body_buffering, RetryAttemptMutations mutations)
+                         RetryAttemptMutations mutations)
       : RetryPolicyImpl(retry_policy, validation_visitor, common_context, creation_status),
-        refresh_cluster_(refresh_cluster), disable_body_buffering_(disable_body_buffering),
-        mutations_(std::move(mutations)) {}
+        refresh_cluster_(refresh_cluster), mutations_(std::move(mutations)) {}
 
   const bool refresh_cluster_;
-  const bool disable_body_buffering_;
   const RetryAttemptMutations mutations_;
 };
 
@@ -188,11 +185,6 @@ public:
       refresh_cluster = it->second.bool_value();
     }
 
-    bool disable_body_buffering = false;
-    if (const auto it = fields.find("disable_body_buffering"); it != fields.end()) {
-      disable_body_buffering = it->second.bool_value();
-    }
-
     RetryAttemptMutations mutations;
     if (const auto it = fields.find("retry_authority"); it != fields.end()) {
       mutations.retry_authority = it->second.string_value();
@@ -205,8 +197,7 @@ public:
     }
 
     return TestRefreshRetryPolicy::create(retry_policy, validation_visitor, context,
-                                          refresh_cluster, disable_body_buffering,
-                                          std::move(mutations));
+                                          refresh_cluster, std::move(mutations));
   }
 
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
@@ -663,15 +654,17 @@ public:
   constexpr static char name[] = "upstream-retry-body-buffer-filter";
 
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool end_stream) override {
-    auto& downstream_info = decoder_callbacks_->streamInfo();
-    if (downstream_info.attemptCount().value_or(1) > 1 && end_stream) {
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
+    if (downstream_info.attemptCount().value_or(1) == 1 && !end_stream) {
+      downstream_info.setShouldDisableRequestBodyBuffering(true);
+    } else if (downstream_info.attemptCount().value_or(1) > 1 && end_stream) {
       injectBufferedBody(downstream_info);
     }
     return Http::FilterHeadersStatus::Continue;
   }
 
   Http::FilterDataStatus decodeData(Buffer::Instance& data, bool) override {
-    auto& downstream_info = decoder_callbacks_->streamInfo();
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
     if (downstream_info.attemptCount().value_or(1) == 1) {
       auto* state = downstream_info.filterState()->getDataMutable<BufferedRetryBodyState>(
           BufferedRetryBodyState::key());
@@ -687,7 +680,7 @@ public:
   }
 
   Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
-    auto& downstream_info = decoder_callbacks_->streamInfo();
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
     if (downstream_info.attemptCount().value_or(1) > 1) {
       injectBufferedBody(downstream_info);
     }
@@ -720,10 +713,10 @@ TEST_P(RetryRefreshIntegrationTest, UpstreamFilterBuffersAndReplaysRequestBodyOn
                                           v3::HttpConnectionManager& hcm) {
     auto* route_action =
         hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0)->mutable_route();
-    Protobuf::Struct retry_cfg;
-    (*retry_cfg.mutable_fields())["retry_on"].set_string_value("5xx");
-    (*retry_cfg.mutable_fields())["disable_body_buffering"].set_bool_value(true);
-    setTestRetryPolicy(*route_action, retry_cfg);
+    auto* retry_policy = route_action->mutable_retry_policy();
+    retry_policy->set_retry_on("5xx");
+    retry_policy->mutable_num_retries()->set_value(1);
+    retry_policy->mutable_retry_back_off()->mutable_base_interval()->set_nanos(1000000);
 
     auto* router_filter_config = hcm.mutable_http_filters(hcm.http_filters_size() - 1);
     envoy::extensions::filters::http::router::v3::Router router_filter;
@@ -823,7 +816,11 @@ public:
   }
 
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool end_stream) override {
-    auto& downstream_info = decoder_callbacks_->streamInfo();
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
+    if (downstream_info.attemptCount().value_or(1) == 1 && !end_stream) {
+      downstream_info.setShouldDisableRequestBodyBuffering(true);
+      return Http::FilterHeadersStatus::Continue;
+    }
     if (downstream_info.attemptCount().value_or(1) > 1) {
       if (end_stream) {
         replay_cb_ = decoder_callbacks_->dispatcher().createSchedulableCallback(
@@ -836,7 +833,7 @@ public:
   }
 
   Http::FilterDataStatus decodeData(Buffer::Instance& data, bool) override {
-    auto& downstream_info = decoder_callbacks_->streamInfo();
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
     if (downstream_info.attemptCount().value_or(1) == 1) {
       auto* state = downstream_info.filterState()->getDataMutable<BufferedRetryBodyState>(
           BufferedRetryBodyState::key());
@@ -852,7 +849,7 @@ public:
   }
 
   Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
-    auto& downstream_info = decoder_callbacks_->streamInfo();
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
     if (downstream_info.attemptCount().value_or(1) > 1) {
       replay_cb_ = decoder_callbacks_->dispatcher().createSchedulableCallback(
           [this]() { replayBufferedBody(/*has_trailers=*/true); });
@@ -865,8 +862,10 @@ public:
 private:
   void replayBufferedBody(bool has_trailers) {
     const auto* state =
-        decoder_callbacks_->streamInfo().filterState()->getDataReadOnly<BufferedRetryBodyState>(
-            BufferedRetryBodyState::key());
+        decoder_callbacks_->upstreamCallbacks()
+            ->downstreamStreamInfo()
+            .filterState()
+            ->getDataReadOnly<BufferedRetryBodyState>(BufferedRetryBodyState::key());
     if (state != nullptr && !state->body.empty()) {
       const size_t split = state->body.size() / 2;
       Buffer::OwnedImpl chunk1(state->body.substr(0, split));
@@ -901,13 +900,12 @@ TEST_P(RetryRefreshIntegrationTest,
                                           v3::HttpConnectionManager& hcm) {
     auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
     // Keep the route buffer limit smaller than the request body so router-side retry buffering
-    // would overflow and abandon retries if disable_body_buffering were not honored.
+    // would overflow and abandon retries if shouldDisableRequestBodyBuffering() were not honored.
     route->mutable_request_body_buffer_limit()->set_value(16);
-    auto* route_action = route->mutable_route();
-    Protobuf::Struct retry_cfg;
-    (*retry_cfg.mutable_fields())["retry_on"].set_string_value("5xx");
-    (*retry_cfg.mutable_fields())["disable_body_buffering"].set_bool_value(true);
-    setTestRetryPolicy(*route_action, retry_cfg);
+    auto* retry_policy = route->mutable_route()->mutable_retry_policy();
+    retry_policy->set_retry_on("5xx");
+    retry_policy->mutable_num_retries()->set_value(1);
+    retry_policy->mutable_retry_back_off()->mutable_base_interval()->set_nanos(1000000);
 
     auto* router_filter_config = hcm.mutable_http_filters(hcm.http_filters_size() - 1);
     envoy::extensions::filters::http::router::v3::Router router_filter;

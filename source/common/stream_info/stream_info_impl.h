@@ -527,6 +527,14 @@ struct StreamInfoImpl : public StreamInfo {
     should_scheme_match_upstream_ = should_match_upstream;
   }
 
+  bool shouldDisableRequestBodyBuffering() const override {
+    return should_disable_request_body_buffering_;
+  }
+
+  void setShouldDisableRequestBodyBuffering(bool disable) override {
+    should_disable_request_body_buffering_ = disable;
+  }
+
   bool shouldDrainConnectionUponCompletion() const override { return should_drain_connection_; }
 
   void setShouldDrainConnectionUponCompletion(bool should_drain) override {
@@ -598,6 +606,7 @@ private:
   Tracing::Reason trace_reason_;
   bool health_check_request_{};
   bool should_scheme_match_upstream_{false};
+  bool should_disable_request_body_buffering_{false};
   bool should_drain_connection_{false};
   bool is_shadow_{false};
   std::optional<uint32_t> codec_stream_id_;

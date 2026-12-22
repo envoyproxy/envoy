@@ -375,25 +375,6 @@ public:
   virtual bool refreshClusterOnRetry() const PURE;
 
   /**
-   * @return whether the router should skip buffering and replaying the request body for retries
-   *         (for example, when an upstream HTTP filter buffers the request body across attempts
-   *         and injects the pre-buffered body on retries via addDecodedData() or
-   *         injectDecodedDataToFilterChain()).
-   *
-   *         When enabled, the router does not buffer request body chunks in
-   *         FilterManager::decodingBuffer() for retries, and retries do not replay
-   *         decodingBuffer() even if internal redirects buffered the body separately. Because no
-   *         upstream filter instance exists while waiting for a retry backoff timer, if an
-   *         attempt fails before downstream end-of-stream and additional body chunks arrive
-   *         during backoff, the router aborts the stream with 503 (EarlyUpstreamReset).
-   *
-   *         Warning: if this returns true and the target cluster (including any cluster selected
-   *         via refreshClusterOnRetry()) does not have an upstream HTTP filter that replays the
-   *         request body, the body will be silently dropped on retry.
-   */
-  virtual bool disableRequestBodyBuffering() const { return false; }
-
-  /**
    * Creates the RetryState to be used for a request with this retry policy.
    * @param request_headers the request headers.
    * @param cluster the upstream cluster info.

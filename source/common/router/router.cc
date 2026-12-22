@@ -838,7 +838,6 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
     cross_cluster_retry_ = effective_retry_policy->refreshClusterOnRetry() &&
                            !hedging_params_.hedge_on_per_try_timeout_ &&
                            callbacks_->downstreamCallbacks().has_value();
-    disable_retry_body_buffering_ = effective_retry_policy->disableRequestBodyBuffering();
   }
 
   absl::InlinedVector<std::reference_wrapper<const ShadowPolicy>, 2> active_shadow_policies;
@@ -890,6 +889,9 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
       *this, std::move(generic_conn_pool), can_send_early_data, can_use_http3,
       static_cast<bool>(upstream_half_close_enabled_) /*enable_half_close*/);
   LinkedList::moveIntoList(std::move(upstream_request), upstream_requests_);
+  if (end_stream) {
+    downstream_end_stream_received_ = true;
+  }
   upstream_requests_.front()->acceptHeadersFromRouter(end_stream);
   if (destroyed_) {
     return false;
@@ -1161,18 +1163,16 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
   ASSERT(upstream_requests_.size() <= 1);
 
   const bool retry_enabled = !retry_complete_ && retry_state_ && retry_state_->enabled();
-  const bool buffer_for_retry = retry_enabled && !disable_retry_body_buffering_;
   const bool redirect_enabled = route_entry_ && route_entry_->internalRedirectPolicy().enabled();
-  // When retry body buffering is disabled and no upstream request is active (mid-upload retry
-  // backoff), skip redirect buffering too so the !buffering check below aborts with
-  // EarlyUpstreamReset instead of absorbing chunks into decodingBuffer() that the next retry
-  // attempt will never replay.
-  const bool buffer_for_redirect =
-      redirect_enabled && !(disable_retry_body_buffering_ && upstream_requests_.empty());
+  const bool disable_body_buffering = callbacks_->streamInfo().shouldDisableRequestBodyBuffering();
   const uint64_t effective_buffer_limit = calculateEffectiveBufferLimit();
 
-  bool buffering = (buffer_for_retry || buffer_for_redirect) && (!request_buffer_overflowed_) &&
-                   !responseCompletedWithoutUpstreamRequest();
+  if (disable_body_buffering && data.length() > 0) {
+    skipped_request_body_buffering_ = true;
+  }
+
+  bool buffering = !disable_body_buffering && (retry_enabled || redirect_enabled) &&
+                   (!request_buffer_overflowed_) && !responseCompletedWithoutUpstreamRequest();
 
   // Check if we would exceed buffer limits, regardless of current buffering state
   // This ensures error details are set even if retry state was cleared due to upstream reset.
@@ -1190,9 +1190,7 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
               "Giving up on buffering.",
               payload_length, effective_buffer_limit);
     cluster_->trafficStats()->retry_or_shadow_abandoned_.inc();
-    if (!disable_retry_body_buffering_) {
-      completeRetry();
-    }
+    completeRetry();
     ENVOY_LOG(debug, "retry or redirect buffer overflow: skipping buffering");
     buffering = false;
     request_buffer_overflowed_ = true;
@@ -1235,6 +1233,7 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
   }
   if (end_stream) {
     shadow_streams_.clear();
+    downstream_end_stream_received_ = true;
   }
   if (buffering) {
     if (!upstream_requests_.empty()) {
@@ -1317,6 +1316,7 @@ Http::FilterTrailersStatus Filter::decodeTrailers(Http::RequestTrailerMap& trail
   // a backoff timer.
   ASSERT(upstream_requests_.size() <= 1);
   downstream_trailers_ = &trailers;
+  downstream_end_stream_received_ = true;
   if (!upstream_requests_.empty()) {
     upstream_requests_.front()->acceptTrailersFromRouter(trailers);
     // An upstream HTTP filter local reply can reset or complete the downstream stream and destroy
@@ -1562,7 +1562,8 @@ void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request) {
                          std::optional<uint64_t>(enumToInt(timeout_response_code_)));
   upstream_request.outlierDetectionTimeoutRecorded(true);
 
-  if (!downstream_response_started_ && !retry_complete_ && retry_state_) {
+  if (!downstream_response_started_ && !retry_complete_ && retry_state_ &&
+      canRetryWithBodyBufferingState()) {
     RetryStatus retry_status = retry_state_->shouldHedgeRetryPerTryTimeout(
         [this, can_use_http3 = upstream_request.upstreamStreamOptions().can_use_http3_]() -> void {
           // Without any knowledge about what's going on in the connection pool, retry the request
@@ -1738,7 +1739,7 @@ bool Filter::maybeRetryReset(Http::StreamResetReason reset_reason,
   // or if we've already retried this upstream request (currently only possible if a per
   // try timeout occurred and hedge_on_per_try_timeout is enabled).
   if (downstream_response_started_ || retry_complete_ || !retry_state_ ||
-      upstream_request.retried()) {
+      upstream_request.retried() || !canRetryWithBodyBufferingState()) {
     return false;
   }
   RetryState::Http3Used was_using_http3 = RetryState::Http3Used::Unknown;
@@ -2089,7 +2090,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
 
   // Check if this upstream request was already retried, for instance after
   // hitting a per try timeout. Don't retry it if we already have.
-  if (!retry_complete_ && retry_state_) {
+  if (!retry_complete_ && retry_state_ && canRetryWithBodyBufferingState()) {
     if (upstream_request.retried()) {
       // We already retried this request (presumably for a per try timeout) so
       // we definitely won't retry it again. Check if we would have retried it
@@ -2383,7 +2384,8 @@ bool Filter::setupRedirect(const Http::ResponseHeaderMap& headers) {
   const uint64_t status_code = Http::Utility::getResponseStatus(headers);
 
   // Redirects are not supported for streaming requests yet.
-  if (downstream_end_stream_ && (!request_buffer_overflowed_) && location != nullptr &&
+  if (downstream_end_stream_ && (!request_buffer_overflowed_) &&
+      (!skipped_request_body_buffering_) && location != nullptr &&
       convertRequestHeadersForInternalRedirect(*downstream_headers_, headers, *location,
                                                status_code) &&
       callbacks_->recreateStream(&headers)) {
@@ -2397,6 +2399,9 @@ bool Filter::setupRedirect(const Http::ResponseHeaderMap& headers) {
     ENVOY_STREAM_LOG(debug, "Internal redirect failed: request incomplete", *callbacks_);
   } else if (request_buffer_overflowed_) {
     ENVOY_STREAM_LOG(debug, "Internal redirect failed: request body overflow", *callbacks_);
+  } else if (skipped_request_body_buffering_) {
+    ENVOY_STREAM_LOG(debug, "Internal redirect failed: request body buffering disabled",
+                     *callbacks_);
   } else if (location == nullptr) {
     ENVOY_STREAM_LOG(debug, "Internal redirect failed: missing location header", *callbacks_);
   }
@@ -2795,7 +2800,8 @@ void Filter::continueDoRetry(bool can_send_early_data, bool can_use_http3,
                                    grpc_request_, hedging_params_.hedge_on_per_try_timeout_);
 
   const bool replay_decoding_buffer =
-      !disable_retry_body_buffering_ && callbacks_->decodingBuffer() != nullptr;
+      !callbacks_->streamInfo().shouldDisableRequestBodyBuffering() &&
+      callbacks_->decodingBuffer() != nullptr;
   UpstreamRequest* upstream_request_tmp = upstream_request.get();
   LinkedList::moveIntoList(std::move(upstream_request), upstream_requests_);
   upstream_requests_.front()->acceptHeadersFromRouter(

@@ -98,7 +98,6 @@ refresh_cluster_on_retry: true
   EXPECT_EQ(RetryPolicy::RETRY_ON_5XX | RetryPolicy::RETRY_ON_CONNECT_FAILURE,
             (*policy_or_error)->retryOn());
   EXPECT_TRUE((*policy_or_error)->refreshClusterOnRetry());
-  EXPECT_FALSE((*policy_or_error)->disableRequestBodyBuffering());
 }
 
 TEST_F(RetryPolicyFactoryTest, DefaultFactoryReturnsErrorOnInvalidBackoffIntervals) {
