@@ -26,6 +26,15 @@ TEST(DsoInstanceTest, SimpleAPI) {
   EXPECT_EQ(dso->envoyGoFilterNewHttpPluginConfig(config), 100);
 }
 
+// simple.so does not export envoyGoFilterSetMemoryLimit, like a library built with an older Go
+// SDK. The symbol is optional, so the library still loads, without memory limit support.
+TEST(DsoInstanceTest, MemoryLimitSymbolIsOptional) {
+  auto path = genSoPath("simple.so");
+  HttpFilterDsoPtr dso(new HttpFilterDsoImpl(path));
+  EXPECT_TRUE(dso->loaded());
+  EXPECT_FALSE(dso->memoryLimitSupported());
+}
+
 TEST(DsoManagerTest, Pub) {
   auto id = "simple.so";
   auto plugin_name = "example";

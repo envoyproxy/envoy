@@ -20,6 +20,19 @@ bool dlsymInternal(T& fn, void* handler, const std::string name, const std::stri
   return true;
 }
 
+// Looks up a symbol that a library may not export, without logging an error when it is missing.
+template <typename T> void dlsymOptional(T& fn, void* handler, const std::string symbol) {
+  if (!handler) {
+    return;
+  }
+
+  fn = reinterpret_cast<T>(dlsym(handler, symbol.c_str()));
+  if (!fn) {
+    // Clear the error so that it is not reported by a later dlerror() call.
+    dlerror();
+  }
+}
+
 Dso::Dso(const std::string dso_name) : dso_name_(dso_name) {
   ENVOY_LOG_MISC(debug, "loading symbols from so file: {}", dso_name);
 
@@ -68,6 +81,9 @@ HttpFilterDsoImpl::HttpFilterDsoImpl(const std::string dso_name) : HttpFilterDso
       envoy_go_filter_go_request_sema_dec_, handler_, dso_name, "envoyGoRequestSemaDec");
   loaded_ &= dlsymInternal<decltype(envoy_go_filter_cleanup_)>(envoy_go_filter_cleanup_, handler_,
                                                                dso_name, "envoyGoFilterCleanUp");
+  // Optional: libraries built with an older Go SDK do not export it.
+  dlsymOptional<decltype(envoy_go_filter_set_memory_limit_)>(
+      envoy_go_filter_set_memory_limit_, handler_, "envoyGoFilterSetMemoryLimit");
 }
 
 GoUint64 HttpFilterDsoImpl::envoyGoFilterNewHttpPluginConfig(httpConfig* p0) {
@@ -119,6 +135,15 @@ void HttpFilterDsoImpl::envoyGoFilterOnHttpDestroy(httpRequest* p0, int p1) {
 void HttpFilterDsoImpl::envoyGoRequestSemaDec(httpRequest* p0) {
   ASSERT(envoy_go_filter_go_request_sema_dec_ != nullptr);
   envoy_go_filter_go_request_sema_dec_(p0);
+}
+
+bool HttpFilterDsoImpl::memoryLimitSupported() const {
+  return envoy_go_filter_set_memory_limit_ != nullptr;
+}
+
+GoInt64 HttpFilterDsoImpl::envoyGoFilterSetMemoryLimit(GoInt64 limit) {
+  ASSERT(envoy_go_filter_set_memory_limit_ != nullptr);
+  return envoy_go_filter_set_memory_limit_(limit);
 }
 
 void HttpFilterDsoImpl::cleanup() {

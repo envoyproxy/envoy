@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +23,7 @@
 #include "source/common/http/headers.h"
 #include "source/common/http/http1/codec_impl.h"
 #include "source/common/http/utility.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/extensions/filters/common/expr/context.h"
 
@@ -1879,6 +1881,7 @@ FilterConfig::FilterConfig(
       concurrency_(context.serverFactoryContext().options().concurrency()),
       continue_on_panic_(proto_config.panic_policy() ==
                          envoy::extensions::filters::http::golang::v3alpha::Config::CONTINUE),
+      memory_limit_bytes_(PROTOBUF_GET_OPTIONAL_WRAPPED(proto_config, library_memory_limit_bytes)),
       stats_(GolangFilterStats::generateStats(stats_prefix, context.scope())), dso_lib_(dso_lib),
       // The metrics that the Go plugin defines itself are named by the plugin alone and are not
       // related to the stat prefix of this filter, so they live in a scope of their own that is
@@ -1887,8 +1890,38 @@ FilterConfig::FilterConfig(
           std::make_shared<MetricStore>(context.serverFactoryContext().scope().createScope(""))),
       secret_reader_(std::make_shared<SecretReader>(proto_config, context)) {};
 
+void FilterConfig::applyMemoryLimit() {
+  if (!memory_limit_bytes_.has_value()) {
+    return;
+  }
+  if (!dso_lib_->memoryLimitSupported()) {
+    stats_.memory_limit_unsupported_.inc();
+    ENVOY_LOG(warn,
+              "golang filter: library {} was built with a Go SDK that does not support "
+              "library_memory_limit_bytes, loading it without a memory limit",
+              so_id_);
+    return;
+  }
+
+  // The proto validation keeps the value within int64. The Go side turns 0 into no limit.
+  const GoInt64 limit = static_cast<GoInt64>(*memory_limit_bytes_);
+  const GoInt64 previous = dso_lib_->envoyGoFilterSetMemoryLimit(limit);
+  constexpr GoInt64 no_limit = std::numeric_limits<GoInt64>::max();
+  const GoInt64 current = limit == 0 ? no_limit : limit;
+  if (previous != current) {
+    auto describe = [](GoInt64 value) {
+      return value == no_limit ? std::string("none") : std::format("{} bytes", value);
+    };
+    ENVOY_LOG(info, "golang filter: memory limit of library {} changed from {} to {}", so_id_,
+              describe(previous), describe(current));
+  }
+}
+
 absl::Status FilterConfig::newGoPluginConfig() {
   ENVOY_LOG(debug, "initializing golang filter config");
+  // Set the limit before the plugin parses its config, so that the parsing runs under it.
+  applyMemoryLimit();
+
   std::string buf;
   auto res = plugin_config_.SerializeToString(&buf);
   ASSERT(res, "SerializeToString should always successful");

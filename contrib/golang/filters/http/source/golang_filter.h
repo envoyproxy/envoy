@@ -89,6 +89,7 @@ public:
   const SecretReader& getSecretReader() const { return *secret_reader_; }
   bool continueOnPanic() const { return continue_on_panic_; }
 
+  // Applies library_memory_limit_bytes, if set, then creates the plugin config in Go.
   absl::Status newGoPluginConfig();
   CAPIStatus defineMetric(uint32_t metric_type, absl::string_view name, uint32_t* metric_id);
   CAPIStatus incrementMetric(uint32_t metric_id, int64_t offset);
@@ -96,12 +97,15 @@ public:
   CAPIStatus recordMetric(uint32_t metric_id, uint64_t value);
 
 private:
+  void applyMemoryLimit();
+
   const std::string plugin_name_;
   const std::string so_id_;
   const std::string so_path_;
   const Protobuf::Any plugin_config_;
   uint32_t concurrency_;
   const bool continue_on_panic_;
+  const std::optional<uint64_t> memory_limit_bytes_;
 
   GolangFilterStats stats_;
 

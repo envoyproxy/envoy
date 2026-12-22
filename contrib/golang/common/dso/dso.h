@@ -49,6 +49,11 @@ public:
   virtual void envoyGoFilterOnHttpStreamComplete(httpRequest* p0) PURE;
   virtual void envoyGoFilterOnHttpDestroy(httpRequest* p0, int p1) PURE;
   virtual void envoyGoRequestSemaDec(httpRequest* p0) PURE;
+
+  // envoyGoFilterSetMemoryLimit is optional: a library built with an older Go SDK does not export
+  // it, and still loads.
+  virtual bool memoryLimitSupported() const PURE;
+  virtual GoInt64 envoyGoFilterSetMemoryLimit(GoInt64 limit) PURE;
 };
 
 class HttpFilterDsoImpl : public HttpFilterDso {
@@ -70,6 +75,8 @@ public:
   void envoyGoFilterOnHttpStreamComplete(httpRequest* p0) override;
   void envoyGoFilterOnHttpDestroy(httpRequest* p0, int p1) override;
   void envoyGoRequestSemaDec(httpRequest* p0) override;
+  bool memoryLimitSupported() const override;
+  GoInt64 envoyGoFilterSetMemoryLimit(GoInt64 limit) override;
   void cleanup() override;
 
 private:
@@ -89,6 +96,7 @@ private:
   void (*envoy_go_filter_on_http_destroy_)(httpRequest* p0, GoUint64 p1) = {nullptr};
   void (*envoy_go_filter_go_request_sema_dec_)(httpRequest* p0) = {nullptr};
   void (*envoy_go_filter_cleanup_)() = {nullptr};
+  GoInt64 (*envoy_go_filter_set_memory_limit_)(GoInt64 limit) = {nullptr};
 };
 
 class ClusterSpecifierDso : public Dso {

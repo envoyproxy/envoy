@@ -143,6 +143,10 @@ extern void envoyGoRequestSemaDec(httpRequest* r);
 // github.com/envoyproxy/envoy/contrib/golang/filters/http/source/go/pkg/http.envoyGoFilterCleanUp
 extern void envoyGoFilterCleanUp();
 
+// go:linkname envoyGoFilterSetMemoryLimit
+// github.com/envoyproxy/envoy/contrib/golang/filters/http/source/go/pkg/http.envoyGoFilterSetMemoryLimit
+extern GoInt64 envoyGoFilterSetMemoryLimit(GoInt64 limit);
+
 // go:linkname envoyGoOnClusterSpecify
 // github.com/envoyproxy/envoy/contrib/golang/router/cluster_specifier/source/go/pkg/cluster_specifier.envoyGoOnClusterSpecify
 extern GoInt64 envoyGoOnClusterSpecify(GoUint64 plugin_ptr, GoUint64 header_ptr, GoUint64 plugin_id,

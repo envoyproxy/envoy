@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <thread>
 
@@ -403,6 +404,79 @@ TEST_F(GolangHttpFilterTest, ContinueStatusFromGoThreadDoesNotUseFilterCallbacks
   EXPECT_EQ(CAPIStatus::CAPIFilterIsDestroy, status);
 
   delete filter->testReq();
+}
+
+class GolangMemoryLimitTest : public testing::Test {
+public:
+  GolangMemoryLimitTest() : dso_lib_(std::make_shared<NiceMock<Dso::MockHttpFilterDsoImpl>>()) {
+    ON_CALL(*dso_lib_, envoyGoFilterNewHttpPluginConfig(_)).WillByDefault(Return(1));
+  }
+
+  std::shared_ptr<FilterConfig> createConfig(const std::string& extra_yaml) {
+    const std::string yaml = R"EOF(
+    library_id: test
+    library_path: test
+    plugin_name: test
+    )EOF" + extra_yaml;
+    envoy::extensions::filters::http::golang::v3alpha::Config proto_config;
+    TestUtility::loadFromYaml(yaml, proto_config);
+    return std::make_shared<FilterConfig>(proto_config, dso_lib_, "", context_);
+  }
+
+  std::shared_ptr<NiceMock<Dso::MockHttpFilterDsoImpl>> dso_lib_;
+  NiceMock<Server::Configuration::MockFactoryContext> context_;
+};
+
+// The limit is set before the plugin parses its config.
+TEST_F(GolangMemoryLimitTest, SetBeforePluginConfig) {
+  auto config = createConfig("library_memory_limit_bytes: 1048576");
+  ON_CALL(*dso_lib_, memoryLimitSupported()).WillByDefault(Return(true));
+  {
+    InSequence s;
+    EXPECT_CALL(*dso_lib_, envoyGoFilterSetMemoryLimit(1048576))
+        .WillOnce(Return(std::numeric_limits<GoInt64>::max()));
+    EXPECT_CALL(*dso_lib_, envoyGoFilterNewHttpPluginConfig(_)).WillOnce(Return(1));
+  }
+  EXPECT_LOG_CONTAINS("info", "memory limit of library test changed from none to 1048576 bytes",
+                      { ASSERT_TRUE(config->newGoPluginConfig().ok()); });
+  EXPECT_EQ(0, config->stats().memory_limit_unsupported_.value());
+}
+
+// A value of 0 removes the limit.
+TEST_F(GolangMemoryLimitTest, ZeroRemovesLimit) {
+  auto config = createConfig("library_memory_limit_bytes: 0");
+  ON_CALL(*dso_lib_, memoryLimitSupported()).WillByDefault(Return(true));
+  EXPECT_CALL(*dso_lib_, envoyGoFilterSetMemoryLimit(0)).WillOnce(Return(1048576));
+  EXPECT_LOG_CONTAINS("info", "memory limit of library test changed from 1048576 bytes to none",
+                      { ASSERT_TRUE(config->newGoPluginConfig().ok()); });
+}
+
+// Setting the limit the library already has logs nothing.
+TEST_F(GolangMemoryLimitTest, UnchangedLimitIsNotLogged) {
+  auto config = createConfig("library_memory_limit_bytes: 1048576");
+  ON_CALL(*dso_lib_, memoryLimitSupported()).WillByDefault(Return(true));
+  EXPECT_CALL(*dso_lib_, envoyGoFilterSetMemoryLimit(1048576)).WillOnce(Return(1048576));
+  EXPECT_LOG_NOT_CONTAINS("info", "memory limit of library",
+                          { ASSERT_TRUE(config->newGoPluginConfig().ok()); });
+}
+
+// Without the field, the Go runtime's limit is left alone.
+TEST_F(GolangMemoryLimitTest, UnsetLeavesRuntimeAlone) {
+  auto config = createConfig("");
+  ON_CALL(*dso_lib_, memoryLimitSupported()).WillByDefault(Return(true));
+  EXPECT_CALL(*dso_lib_, envoyGoFilterSetMemoryLimit(_)).Times(0);
+  ASSERT_TRUE(config->newGoPluginConfig().ok());
+  EXPECT_EQ(0, config->stats().memory_limit_unsupported_.value());
+}
+
+// A library built with an older Go SDK still loads, without a limit.
+TEST_F(GolangMemoryLimitTest, UnsupportedLibraryLoadsWithoutLimit) {
+  auto config = createConfig("library_memory_limit_bytes: 1048576");
+  ON_CALL(*dso_lib_, memoryLimitSupported()).WillByDefault(Return(false));
+  EXPECT_CALL(*dso_lib_, envoyGoFilterSetMemoryLimit(_)).Times(0);
+  EXPECT_LOG_CONTAINS("warn", "does not support library_memory_limit_bytes",
+                      { ASSERT_TRUE(config->newGoPluginConfig().ok()); });
+  EXPECT_EQ(1, config->stats().memory_limit_unsupported_.value());
 }
 
 } // namespace
