@@ -104,21 +104,21 @@ message Config {
   // crashes the process.
   PanicPolicy panic_policy = 7 [(validate.rules).enum = {defined_only: true}];
 
-  // Soft memory limit, in bytes, for the Go runtime of the library. When this config is loaded,
-  // before the plugin parses its configuration, Envoy sets it with Go's
+  // Soft memory limit, in bytes, for the Go runtime of the library. Once the plugin has accepted
+  // this config, Envoy sets the limit with Go's
   // `debug.SetMemoryLimit <https://pkg.go.dev/runtime/debug#SetMemoryLimit>`_. Each library runs
   // its own Go runtime, so the limit applies to this library only. ``0`` removes the limit.
   //
-  // If unset, Envoy leaves the Go runtime as it is, so removing the field does not undo a limit
-  // that was already set: set ``0`` instead.
+  // The limit lasts as long as this config. Filter configs that name the same
+  // :ref:`library_id <envoy_v3_api_field_extensions.filters.http.golang.v3alpha.Config.library_id>`
+  // share one Go runtime, and the newest of them that sets this field decides the limit. When that
+  // config is destroyed, for example because Envoy rejected the update that created it, the limit
+  // of the next newest one applies. Once none is left, the Go runtime gets back the limit it had
+  // before, such as one from ``GOMEMLIMIT``. If unset, this config does not change the limit.
   //
   // The limit is soft. The Go garbage collector runs more often as the library's memory gets close
   // to it, which keeps garbage from piling up, but memory that the plugin still references can
   // grow past it.
-  //
-  // Filter configs that name the same
-  // :ref:`library_id <envoy_v3_api_field_extensions.filters.http.golang.v3alpha.Config.library_id>`
-  // share one Go runtime, and the config loaded last sets the limit, so give them the same value.
   //
   // If the library was built with a Go SDK that does not support this field, Envoy loads the config
   // without the limit, logs a warning and increments the ``memory_limit_unsupported`` counter.

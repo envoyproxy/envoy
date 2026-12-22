@@ -1890,6 +1890,67 @@ FilterConfig::FilterConfig(
           std::make_shared<MetricStore>(context.serverFactoryContext().scope().createScope(""))),
       secret_reader_(std::make_shared<SecretReader>(proto_config, context)) {};
 
+namespace {
+
+constexpr GoInt64 NoMemoryLimit = std::numeric_limits<GoInt64>::max();
+
+std::string describeMemoryLimit(GoInt64 limit) {
+  return limit == NoMemoryLimit ? std::string("none") : std::format("{} bytes", limit);
+}
+
+} // namespace
+
+MemoryLimitRegistry& MemoryLimitRegistry::get() {
+  MUTABLE_CONSTRUCT_ON_FIRST_USE(MemoryLimitRegistry);
+}
+
+MemoryLimitRegistry::HandlePtr MemoryLimitRegistry::add(const std::string& library_id,
+                                                        Dso::HttpFilterDsoPtr dso, uint64_t limit) {
+  // The proto validation keeps the value within int64.
+  const GoInt64 go_limit = limit == 0 ? NoMemoryLimit : static_cast<GoInt64>(limit);
+  absl::MutexLock lock(mutex_);
+  const uint64_t id = next_id_++;
+  auto [it, inserted] = libraries_.try_emplace(library_id);
+  Library& library = it->second;
+  if (inserted) {
+    library.dso = std::move(dso);
+  }
+  library.limits.emplace_back(id, go_limit);
+  const GoInt64 previous = setLimit(library_id, library, go_limit);
+  if (inserted) {
+    library.original = previous;
+  }
+  return std::make_unique<Handle>(*this, library_id, id);
+}
+
+void MemoryLimitRegistry::remove(const std::string& library_id, uint64_t id) {
+  absl::MutexLock lock(mutex_);
+  auto it = libraries_.find(library_id);
+  ASSERT(it != libraries_.end());
+  Library& library = it->second;
+  const bool newest = library.limits.back().first == id;
+  library.limits.remove_if([id](const auto& entry) { return entry.first == id; });
+  if (!newest) {
+    return;
+  }
+  if (!library.limits.empty()) {
+    setLimit(library_id, library, library.limits.back().second);
+    return;
+  }
+  setLimit(library_id, library, library.original);
+  libraries_.erase(it);
+}
+
+GoInt64 MemoryLimitRegistry::setLimit(const std::string& library_id, Library& library,
+                                      GoInt64 limit) {
+  const GoInt64 previous = library.dso->envoyGoFilterSetMemoryLimit(limit);
+  if (previous != limit) {
+    ENVOY_LOG(info, "golang filter: memory limit of library {} changed from {} to {}", library_id,
+              describeMemoryLimit(previous), describeMemoryLimit(limit));
+  }
+  return previous;
+}
+
 void FilterConfig::applyMemoryLimit() {
   if (!memory_limit_bytes_.has_value()) {
     return;
@@ -1902,26 +1963,11 @@ void FilterConfig::applyMemoryLimit() {
               so_id_);
     return;
   }
-
-  // The proto validation keeps the value within int64. The Go side turns 0 into no limit.
-  const GoInt64 limit = static_cast<GoInt64>(*memory_limit_bytes_);
-  const GoInt64 previous = dso_lib_->envoyGoFilterSetMemoryLimit(limit);
-  constexpr GoInt64 no_limit = std::numeric_limits<GoInt64>::max();
-  const GoInt64 current = limit == 0 ? no_limit : limit;
-  if (previous != current) {
-    auto describe = [](GoInt64 value) {
-      return value == no_limit ? std::string("none") : std::format("{} bytes", value);
-    };
-    ENVOY_LOG(info, "golang filter: memory limit of library {} changed from {} to {}", so_id_,
-              describe(previous), describe(current));
-  }
+  memory_limit_ = MemoryLimitRegistry::get().add(so_id_, dso_lib_, *memory_limit_bytes_);
 }
 
 absl::Status FilterConfig::newGoPluginConfig() {
   ENVOY_LOG(debug, "initializing golang filter config");
-  // Set the limit before the plugin parses its config, so that the parsing runs under it.
-  applyMemoryLimit();
-
   std::string buf;
   auto res = plugin_config_.SerializeToString(&buf);
   ASSERT(res, "SerializeToString should always successful");
@@ -1944,6 +1990,8 @@ absl::Status FilterConfig::newGoPluginConfig() {
   }
 
   ENVOY_LOG(debug, "golang filter new plugin config, id: {}", config_id_);
+  // Set the limit only once the plugin has accepted its config.
+  applyMemoryLimit();
   return absl::OkStatus();
 }
 

@@ -1161,8 +1161,8 @@ typed_config:
   EXPECT_EQ("200", response->headers().getStatusValue());
   EXPECT_EQ("4294967296", getHeader(response->headers(), "x-go-memory-limit"));
 
-  // All tests in this process share one Go runtime: remove the limit for the tests that follow.
-  Dso::DsoManager<Dso::HttpFilterDsoImpl>::getDsoByID(MEMORYLIMIT)->envoyGoFilterSetMemoryLimit(0);
+  // The limit goes away with the filter config when the server shuts down, so the tests that
+  // follow, which share this Go runtime, run without it.
   cleanup();
 }
 

@@ -160,8 +160,12 @@ runs more often and returns freed memory to the system sooner, which keeps garba
 It does not cap memory that the plugin still references, and the extra collections cost CPU, so set
 it well above the normal memory use of the library and keep alerting on Envoy's memory.
 
-Filter configs with the same ``library_id`` share one Go runtime, and the config loaded last sets the
-limit. A library built with a Go SDK that does not support the field loads without a limit, and the
+The limit lasts as long as the config that set it. Filter configs with the same ``library_id`` share
+one Go runtime, and the newest of them that sets the field decides the limit. So a rejected config
+update leaves the limit as it was, and once no config sets the field, the Go runtime gets back the
+limit it had before.
+
+A library built with a Go SDK that does not support the field loads without a limit, and the
 ``memory_limit_unsupported`` counter is incremented.
 
 .. _config_http_filters_golang_stats:

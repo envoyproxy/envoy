@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <list>
+#include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 
 #include "envoy/access_log/access_log.h"
@@ -17,7 +20,9 @@
 #include "source/extensions/filters/common/expr/evaluator.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/synchronization/mutex.h"
 #include "contrib/envoy/extensions/filters/http/golang/v3alpha/golang.pb.h"
+#include "contrib/golang/common/dso/dso.h"
 #include "contrib/golang/filters/http/source/processor_state.h"
 #include "contrib/golang/filters/http/source/stats.h"
 
@@ -71,6 +76,53 @@ private:
   absl::flat_hash_map<std::string, Secret::ThreadLocalGenericSecretProviderPtr> secrets_;
 };
 /**
+ * The memory limits that live filter configs set on each Go library, so that a limit lasts as long
+ * as the config that set it. The newest config's limit applies. When a config is destroyed, as it
+ * is when Envoy rejects the update that created it, the limit of the next newest config applies, or
+ * the library's original limit once none is left.
+ */
+class MemoryLimitRegistry : Logger::Loggable<Logger::Id::golang> {
+public:
+  // Takes its config's limit out of the registry when destroyed.
+  class Handle {
+  public:
+    Handle(MemoryLimitRegistry& registry, std::string library_id, uint64_t id)
+        : registry_(registry), library_id_(std::move(library_id)), id_(id) {}
+    ~Handle() { registry_.remove(library_id_, id_); }
+
+  private:
+    MemoryLimitRegistry& registry_;
+    const std::string library_id_;
+    const uint64_t id_;
+  };
+  using HandlePtr = std::unique_ptr<Handle>;
+
+  static MemoryLimitRegistry& get();
+
+  // Sets the memory limit of the library to limit bytes, 0 meaning no limit, until the returned
+  // handle is destroyed.
+  HandlePtr add(const std::string& library_id, Dso::HttpFilterDsoPtr dso, uint64_t limit);
+
+private:
+  struct Library {
+    Dso::HttpFilterDsoPtr dso;
+    // The limit that the Go runtime had before Envoy set one.
+    GoInt64 original{0};
+    // The id and limit of each live config, oldest first.
+    std::list<std::pair<uint64_t, GoInt64>> limits;
+  };
+
+  void remove(const std::string& library_id, uint64_t id);
+  // Returns the previous limit.
+  GoInt64 setLimit(const std::string& library_id, Library& library, GoInt64 limit)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  absl::Mutex mutex_;
+  absl::flat_hash_map<std::string, Library> libraries_ ABSL_GUARDED_BY(mutex_);
+  uint64_t next_id_ ABSL_GUARDED_BY(mutex_){1};
+};
+
+/**
  * Configuration for the HTTP golang extension filter.
  */
 class FilterConfig : public std::enable_shared_from_this<FilterConfig>,
@@ -89,7 +141,7 @@ public:
   const SecretReader& getSecretReader() const { return *secret_reader_; }
   bool continueOnPanic() const { return continue_on_panic_; }
 
-  // Applies library_memory_limit_bytes, if set, then creates the plugin config in Go.
+  // Creates the plugin config in Go, then applies library_memory_limit_bytes if it is set.
   absl::Status newGoPluginConfig();
   CAPIStatus defineMetric(uint32_t metric_type, absl::string_view name, uint32_t* metric_id);
   CAPIStatus incrementMetric(uint32_t metric_id, int64_t offset);
@@ -106,6 +158,7 @@ private:
   uint32_t concurrency_;
   const bool continue_on_panic_;
   const std::optional<uint64_t> memory_limit_bytes_;
+  MemoryLimitRegistry::HandlePtr memory_limit_;
 
   GolangFilterStats stats_;
 
