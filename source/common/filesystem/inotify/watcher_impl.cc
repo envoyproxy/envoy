@@ -32,7 +32,12 @@ WatcherImpl::WatcherImpl(Event::Dispatcher& dispatcher, Filesystem::Instance& fi
       Event::FileTriggerType::Edge, Event::FileReadyType::Read);
 }
 
-WatcherImpl::~WatcherImpl() { close(inotify_fd_); }
+WatcherImpl::~WatcherImpl() {
+  // Destroy the file event before closing the inotify fd so libevent unregisters it while the fd
+  // is still owned by this watcher and cannot be reused by another thread.
+  inotify_event_.reset();
+  close(inotify_fd_);
+}
 
 absl::Status WatcherImpl::addWatch(absl::string_view path, uint32_t events, OnChangedCb callback) {
   // Because of general inotify pain, we always watch the directory that the file lives in,
