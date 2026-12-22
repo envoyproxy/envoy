@@ -216,9 +216,6 @@ private:
   void resetPerTryIdleTimer();
   void onPerTryTimeout();
   void onPerTryIdleTimeout();
-  // Reports an attempt that sent its whole request and ended without response headers to the host's
-  // LB policy data.
-  void reportOutcomeWithoutResponseToLbPolicyData();
   void upstreamLog(AccessLog::AccessLogType access_log_type);
   void resetUpstreamLogFlushTimer();
 

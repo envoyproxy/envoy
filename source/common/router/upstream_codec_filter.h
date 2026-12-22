@@ -38,7 +38,7 @@ public:
   void onAboveWriteBufferHighWatermark() override;
 
   // UpstreamCallbacks
-  void onHostSelected(const Upstream::HostDescriptionConstSharedPtr&) override {}
+  void onHostSelected(const Upstream::HostDescriptionConstSharedPtr& host) override;
   void onUpstreamConnectionEstablished() override;
 
   // Http::StreamFilterBase
@@ -105,6 +105,11 @@ public:
   bool calling_encode_ = false;
   // True once the codec delivered end of stream or reset; the stream must not be touched after.
   bool codec_stream_complete_ = false;
+  // Whether the attempt's host has LB policy data, so an attempt to a host with none copies no host
+  // to report its outcome.
+  bool host_has_lb_policy_data_ = false;
+  // True once final response headers reached a host with LB policy data, reported or not.
+  bool final_response_headers_received_ = false;
 
 private:
   struct ScopedEncodingTracker {
@@ -116,9 +121,14 @@ private:
   StreamInfo::UpstreamTiming& upstreamTiming() {
     return callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo()->upstreamTiming();
   }
+  // Returns the attempt's host when it has LB policy data, and null otherwise.
+  Upstream::HostDescriptionConstSharedPtr hostWithLbPolicyData();
   // Reports the host's final response headers to the host's LB policy data before upstream HTTP
   // filters can hold or replace them.
   void reportResponseToLbPolicyData(const Http::ResponseHeaderMap& headers);
+  // Reports an attempt that sent its whole request and ended without final response headers to
+  // the host's LB policy data.
+  void reportOutcomeWithoutResponseToLbPolicyData();
   bool maybeHandleDeferredReset();
   std::string deferredResetDetails() const;
 };

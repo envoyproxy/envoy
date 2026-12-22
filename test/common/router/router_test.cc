@@ -9724,6 +9724,70 @@ TEST_F(RouterTest, UpstreamRequestOutcomeOnConnectReset) {
   encoder.stream_.resetStream(Http::StreamResetReason::RemoteReset);
 }
 
+// Verify that a hedged attempt cancelled by the response of another attempt reports no status and
+// the time since its request was sent, after the winner reports its response.
+TEST_F(RouterTest, UpstreamRequestOutcomeForCancelledHedge) {
+  enableHedgeOnPerTryTimeout();
+
+  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto* outcome_data_raw_ptr = outcome_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(outcome_data));
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder1 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder1 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder1, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-upstream-rq-per-try-timeout-ms", "5"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(3));
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  router_->retry_state_->expectHedgedPerTryTimeoutRetry();
+  per_try_timeout_->invokeCallback();
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  expectPerTryTimerCreate();
+  router_->retry_state_->callback_();
+  EXPECT_EQ(2U, router_->upstreamRequests().size());
+  test_time_.advanceTimeWait(std::chrono::milliseconds(2));
+
+  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::optional<uint64_t>(200), outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(5), outcome.latency);
+      })
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::nullopt, outcome.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(2), outcome.latency);
+      });
+  EXPECT_CALL(*router_->retry_state_, wouldRetryFromHeaders(_, _, _))
+      .WillOnce(Return(RetryState::RetryDecision::NoRetry));
+  EXPECT_CALL(encoder2.stream_, resetStream(_));
+  response_decoder1->decodeHeaders(
+      Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, true);
+  EXPECT_EQ(0U, router_->upstreamRequests().size());
+}
+
 // Verify that an attempt the client abandons during the upload is not reported, since the host
 // never had the whole request.
 TEST_F(RouterTest, UpstreamRequestOutcomeNotReportedForDisconnectDuringUpload) {

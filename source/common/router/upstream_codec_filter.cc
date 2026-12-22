@@ -59,6 +59,7 @@ void UpstreamCodecFilter::onAboveWriteBufferHighWatermark() {
 }
 
 void UpstreamCodecFilter::onDestroy() {
+  reportOutcomeWithoutResponseToLbPolicyData();
   callbacks_->removeDownstreamWatermarkCallbacks(*this);
   // An upstream filter ended the response before the codec saw end of stream. Reset the codec
   // stream so it drops its callbacks into the soon-to-be-freed GenericUpstream.
@@ -187,11 +188,20 @@ Http::FilterMetadataStatus UpstreamCodecFilter::decodeMetadata(Http::MetadataMap
   return Http::FilterMetadataStatus::Continue;
 }
 
+void UpstreamCodecFilter::onHostSelected(const Upstream::HostDescriptionConstSharedPtr& host) {
+  host_has_lb_policy_data_ = host->lbPolicyDataCount() > 0;
+}
+
+Upstream::HostDescriptionConstSharedPtr UpstreamCodecFilter::hostWithLbPolicyData() {
+  if (!host_has_lb_policy_data_) {
+    return nullptr;
+  }
+  return callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo()->upstreamHost();
+}
+
 void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeaderMap& headers) {
-  const StreamInfo::StreamInfo& stream_info = callbacks_->upstreamCallbacks()->upstreamStreamInfo();
-  const OptRef<const StreamInfo::UpstreamInfo> upstream_info = stream_info.upstreamInfo();
-  const Upstream::HostDescriptionConstSharedPtr host = upstream_info->upstreamHost();
-  if (host == nullptr || host->lbPolicyDataCount() == 0) {
+  const Upstream::HostDescriptionConstSharedPtr host = hostWithLbPolicyData();
+  if (host == nullptr) {
     return;
   }
   const uint64_t response_code = Http::Utility::getResponseStatus(headers);
@@ -199,7 +209,8 @@ void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeade
       response_code != enumToInt(Http::Code::SwitchingProtocols)) {
     return;
   }
-  const StreamInfo::UpstreamTiming& timing = upstream_info->upstreamTiming();
+  final_response_headers_received_ = true;
+  const StreamInfo::UpstreamTiming& timing = upstreamTiming();
   // The TCP and UDP upstreams synthesize their response before the codec sends the request headers,
   // so that response is not the host's.
   if (!timing.first_upstream_tx_byte_sent_.has_value()) {
@@ -213,6 +224,35 @@ void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeade
       *host,
       {response_code, std::chrono::duration_cast<std::chrono::nanoseconds>(
                           timing.first_upstream_rx_byte_received_.value() - request_sent_time)});
+}
+
+void UpstreamCodecFilter::reportOutcomeWithoutResponseToLbPolicyData() {
+  // The HTTP/2 and HTTP/3 codecs pass an informational status they do not handle, such as 105, as
+  // response headers, which stamps the response timing. So only this flag says whether final
+  // response headers arrived.
+  if (!host_has_lb_policy_data_ || final_response_headers_received_) {
+    return;
+  }
+  const OptRef<Http::UpstreamStreamFilterCallbacks> upstream_callbacks =
+      callbacks_->upstreamCallbacks();
+  const StreamInfo::UpstreamTiming& timing = upstreamTiming();
+  // A CONNECT or upgrade request holds its body until the host answers, so its headers are the
+  // whole request the host can get before then.
+  const std::optional<MonotonicTime>& request_sent_time =
+      upstream_callbacks->pausedForConnect() || upstream_callbacks->pausedForWebsocketUpgrade() ||
+              upstream_callbacks->pausedForGenericUpgrade()
+          ? timing.first_upstream_tx_byte_sent_
+          : timing.last_upstream_tx_byte_sent_;
+  // An attempt that ended before the whole request was sent, such as on an upstream filter local
+  // reply, a client disconnect or a host reset during the upload, is not reported, since its time
+  // would include the rest of the upload.
+  if (!request_sent_time.has_value()) {
+    return;
+  }
+  Upstream::HostUtility::reportUpstreamRequestOutcome(
+      *hostWithLbPolicyData(), {std::nullopt, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                callbacks_->dispatcher().timeSource().monotonicTime() -
+                                request_sent_time.value())});
 }
 
 bool UpstreamCodecFilter::maybeHandleDeferredReset() {

@@ -778,7 +778,7 @@ TEST_F(UpstreamRequestTest, CompletedCodecStreamIsNotResetOnDestroy) {
   upstream_request_.reset();
 }
 
-// A websocket upgrade gets no response headers other than the host's 101, so the 101 is reported.
+// A 101 is the host's final answer to an upgrade, so it is reported.
 TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeReportsSwitchingProtocols) {
   Upstream::MockHostLbPolicyData& outcome_data = addUpstreamRequestOutcomeRecipientToHost();
   MockGenericUpstream* mock_upstream_ptr = nullptr;
@@ -800,6 +800,24 @@ TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeReportsSwitchingProtocols) {
 TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeForUnansweredWebsocketUpgrade) {
   downstream_request_header_map_.setConnection("upgrade");
   downstream_request_header_map_.setUpgrade("websocket");
+  Upstream::MockHostLbPolicyData& outcome_data = addUpstreamRequestOutcomeRecipientToHost();
+  MockGenericUpstream* mock_upstream_ptr = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge, /*codec_filter=*/nullptr,
+                            Http::Protocol::Http11);
+
+  EXPECT_CALL(outcome_data, onUpstreamRequestOutcome(_))
+      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
+        EXPECT_EQ(std::nullopt, outcome.response_code);
+      });
+  upstream_request_.reset();
+}
+
+// A generic upgrade holds its body until the host accepts the upgrade, so an attempt that ends
+// before then is reported once its request headers were sent.
+TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeForUnansweredGenericUpgrade) {
+  downstream_request_header_map_.setConnection("upgrade");
+  downstream_request_header_map_.setUpgrade("custom-protocol");
   Upstream::MockHostLbPolicyData& outcome_data = addUpstreamRequestOutcomeRecipientToHost();
   MockGenericUpstream* mock_upstream_ptr = nullptr;
   UpstreamToDownstream* bridge = nullptr;

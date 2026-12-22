@@ -129,14 +129,16 @@ public:
  * How one attempt of an upstream HTTP request to a host went, as Envoy observed it.
  */
 struct UpstreamRequestOutcome {
-  // The status of the response headers the host sent, or empty when the attempt ended before any
-  // arrived, such as on a timeout, a reset, a cancelled hedge or a downstream disconnect.
+  // The status of the response headers the host sent, as the codec decoded them, so the 200 of a
+  // successful HTTP/2 or HTTP/3 upgrade arrives as 101. It is empty when the attempt ended before
+  // final response headers arrived, such as on a timeout, a reset, a cancelled hedge or a
+  // downstream disconnect.
   std::optional<uint64_t> response_code;
-  // The time from when the whole request was sent to the host, or from when its headers were sent
-  // if the response headers arrived first, until the host's response headers arrived. When no
-  // response headers arrived, the time from when the whole request was sent until the attempt
-  // ended, which is only a lower bound of the host's latency. For a CONNECT or upgrade request,
-  // whose body waits for the host's answer, the request headers count as the whole request.
+  // The time from when the codec took the whole request, or its headers if the response headers
+  // arrived first, until the host's response headers arrived. When no final response headers
+  // arrived, the time from when the codec took the whole request until the attempt ended, which is
+  // only a lower bound of the host's latency. For a CONNECT or upgrade request, whose body waits
+  // for the host's answer, the request headers count as the whole request.
   std::chrono::nanoseconds latency{0};
 };
 
@@ -177,12 +179,12 @@ public:
   /**
    * Invoked at most once for each attempt of an upstream HTTP request that Envoy sent to this host.
    * It is called when the host's response headers arrive, before upstream HTTP filters and the
-   * router see them, or when the attempt ends without response headers after the whole request was
-   * sent. Retried attempts and cancelled hedges are reported too. An attempt that ends without
-   * response headers before the whole request was sent, such as on an upstream HTTP filter local
-   * reply or a client disconnect during the upload, is not reported. A response that Envoy
-   * synthesizes before the request headers are sent, as the TCP and UDP upstreams do, is not
-   * reported.
+   * router see them, or when the attempt ends without final response headers after the whole
+   * request was sent. Retried attempts and cancelled hedges are reported too. An attempt that ends
+   * without response headers before the whole request was sent, such as on an upstream HTTP filter
+   * local reply, a client disconnect or a host reset during the upload, is not reported. A response
+   * that Envoy synthesizes before the request headers are sent, as the TCP and UDP upstreams do, is
+   * not reported.
    * NOTE: this method may be called concurrently from multiple threads, including the main
    * thread when an async client request runs there. Please ensure that the implementation is
    * thread-safe.
