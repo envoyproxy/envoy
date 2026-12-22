@@ -1,7 +1,9 @@
 #include <sys/types.h>
 
+#include <chrono>
 #include <format>
 #include <map>
+#include <optional>
 
 #include "envoy/common/exception.h"
 #include "envoy/registry/registry.h"
@@ -2710,6 +2712,122 @@ TEST_F(OpenTelemetryDriverTest, FailedExportIncrementsSpansExportFailed) {
 
   EXPECT_EQ(1U, stats_.counter("tracing.opentelemetry.spans_sent").value());
   EXPECT_EQ(1U, stats_.counter("tracing.opentelemetry.spans_export_failed").value());
+}
+
+// Verifies that grpc_service.timeout is propagated to the gRPC trace export RequestOptions.
+TEST_F(OpenTelemetryDriverTest, GrpcExporterPropagatesTimeout) {
+  const std::string yaml_string = R"EOF(
+    grpc_service:
+      envoy_grpc:
+        cluster_name: fake-cluster
+      timeout: 0.250s
+  )EOF";
+  envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config;
+  TestUtility::loadFromYaml(yaml_string, opentelemetry_config);
+  setup(opentelemetry_config);
+
+  Tracing::TestTraceContextImpl request_headers{
+      {":authority", "test.com"}, {":path", "/"}, {":method", "GET"}};
+  EXPECT_CALL(runtime_.snapshot_, getInteger("tracing.opentelemetry.min_flush_spans", 5U))
+      .WillRepeatedly(Return(1));
+  EXPECT_CALL(*mock_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+        EXPECT_EQ(options.timeout, std::chrono::milliseconds(250));
+        return nullptr;
+      });
+
+  Tracing::SpanPtr span = driver_->startSpan(mock_tracing_config_, request_headers, stream_info_,
+                                             operation_name_, {Tracing::Reason::Sampling, true});
+  ASSERT_NE(span, nullptr);
+  span->finishSpan();
+}
+
+TEST_F(OpenTelemetryDriverTest, GrpcExporterUnsetTimeout) {
+  const std::string yaml_string = R"EOF(
+    grpc_service:
+      envoy_grpc:
+        cluster_name: fake-cluster
+  )EOF";
+  envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config;
+  TestUtility::loadFromYaml(yaml_string, opentelemetry_config);
+  setup(opentelemetry_config);
+
+  Tracing::TestTraceContextImpl request_headers{
+      {":authority", "test.com"}, {":path", "/"}, {":method", "GET"}};
+  EXPECT_CALL(runtime_.snapshot_, getInteger("tracing.opentelemetry.min_flush_spans", 5U))
+      .WillRepeatedly(Return(1));
+  EXPECT_CALL(*mock_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+        EXPECT_EQ(options.timeout, std::nullopt);
+        return nullptr;
+      });
+
+  Tracing::SpanPtr span = driver_->startSpan(mock_tracing_config_, request_headers, stream_info_,
+                                             operation_name_, {Tracing::Reason::Sampling, true});
+  ASSERT_NE(span, nullptr);
+  span->finishSpan();
+}
+
+TEST_F(OpenTelemetryDriverTest, GrpcExporterZeroTimeout) {
+  const std::string yaml_string = R"EOF(
+    grpc_service:
+      envoy_grpc:
+        cluster_name: fake-cluster
+      timeout: 0s
+  )EOF";
+  envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config;
+  TestUtility::loadFromYaml(yaml_string, opentelemetry_config);
+  setup(opentelemetry_config);
+
+  Tracing::TestTraceContextImpl request_headers{
+      {":authority", "test.com"}, {":path", "/"}, {":method", "GET"}};
+  EXPECT_CALL(runtime_.snapshot_, getInteger("tracing.opentelemetry.min_flush_spans", 5U))
+      .WillRepeatedly(Return(1));
+  EXPECT_CALL(*mock_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+        EXPECT_EQ(options.timeout, std::nullopt);
+        return nullptr;
+      });
+
+  Tracing::SpanPtr span = driver_->startSpan(mock_tracing_config_, request_headers, stream_info_,
+                                             operation_name_, {Tracing::Reason::Sampling, true});
+  ASSERT_NE(span, nullptr);
+  span->finishSpan();
+}
+
+TEST_F(OpenTelemetryDriverTest, GrpcExporterSubMillisecondTimeoutRoundsUpToOneMs) {
+  const std::string yaml_string = R"EOF(
+    grpc_service:
+      envoy_grpc:
+        cluster_name: fake-cluster
+      timeout: 0.0005s
+  )EOF";
+  envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config;
+  TestUtility::loadFromYaml(yaml_string, opentelemetry_config);
+  setup(opentelemetry_config);
+
+  Tracing::TestTraceContextImpl request_headers{
+      {":authority", "test.com"}, {":path", "/"}, {":method", "GET"}};
+  EXPECT_CALL(runtime_.snapshot_, getInteger("tracing.opentelemetry.min_flush_spans", 5U))
+      .WillRepeatedly(Return(1));
+  EXPECT_CALL(*mock_client_, sendRaw(_, _, _, _, _, _))
+      .WillOnce([](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                   Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                   const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+        EXPECT_EQ(options.timeout, std::chrono::milliseconds(1));
+        return nullptr;
+      });
+
+  Tracing::SpanPtr span = driver_->startSpan(mock_tracing_config_, request_headers, stream_info_,
+                                             operation_name_, {Tracing::Reason::Sampling, true});
+  ASSERT_NE(span, nullptr);
+  span->finishSpan();
 }
 
 } // namespace OpenTelemetry

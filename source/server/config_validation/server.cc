@@ -216,6 +216,10 @@ void ValidationInstance::shutdown() {
   // do an abbreviated shutdown here since there's less to clean up -- for example, no workers to
   // exit.
   thread_local_.shutdownGlobalThreading();
+  // Destroy the listener manager before shutting down the cluster manager and thread-local
+  // storage so any xDS subscriptions held by listeners (e.g., RDS/VHDS/LDS) unsubscribe while
+  // this instance's gRPC muxes and thread-local gRPC streams are still alive.
+  listener_manager_.reset();
   if (config_.clusterManager() != nullptr) {
     config_.clusterManager()->shutdown();
   }

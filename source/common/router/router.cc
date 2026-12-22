@@ -373,7 +373,7 @@ Filter::Filter(const FilterConfigSharedPtr& config, FilterStats& stats)
       reject_early_connect_data_enabled_(config->reject_connect_request_early_data_),
       drop_kept_body_(ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.filter_manager_per_filter_buffer")),
-      refresh_transport_and_lb_on_retry_(Runtime::runtimeFeatureEnabled(
+      refresh_transport_and_lb_on_retry_(ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.router_refresh_transport_and_lb_on_retry")) {}
 
 Filter::~Filter() {
@@ -1953,6 +1953,16 @@ void Filter::onUpstream1xxHeaders(Http::ResponseHeaderMapPtr&& headers,
   downstream_response_started_ = true;
   final_upstream_request_ = &upstream_request;
   resetOtherUpstreams(upstream_request);
+  // Flush downstream high watermarks that were deferred before the response started, now that
+  // downstream_response_started_ is set and competing hedges have been reset. Fanout may reset or
+  // complete the stream synchronously via an upstream filter's watermark callback, so bail out
+  // before forwarding headers if upstream_request was torn down.
+  if (upstream_request.propagateWatermarksThroughFilterManager()) {
+    upstream_request.maybeHandleDeferredReadDisable();
+    if (upstream_request.cleanedUp()) {
+      return;
+    }
+  }
 
   // Don't send retries after 100-Continue has been sent on. Arguably we could attempt to do a
   // retry, assume the next upstream would also send an 100-Continue and swallow the second one
@@ -2199,6 +2209,16 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // Make sure that for request hedging, we end up with the correct final upstream info.
   callbacks_->streamInfo().setUpstreamInfo(final_upstream_request_->streamInfo().upstreamInfo());
   resetOtherUpstreams(upstream_request);
+  // Flush deferred downstream high watermarks only after retry/redirect checks pass,
+  // downstream_response_started_ is set, and losing hedges are reset, so discarded attempts never
+  // pause upstream filters or charge paused-reading stats. Skipped on end_stream since no body
+  // remains; bail out if a filter watermark callback synchronously tore down the request.
+  if (upstream_request.propagateWatermarksThroughFilterManager() && !end_stream) {
+    upstream_request.maybeHandleDeferredReadDisable();
+    if (upstream_request.cleanedUp()) {
+      return;
+    }
+  }
 
   // Cancel any pending retry timers before finalizing/modifying response headers so
   // onRetryComplete() always precedes onResponseHeaders() and StreamInfo updates are visible to
@@ -2212,7 +2232,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // This ensures that Keep-Alive headers added via response_headers_to_add are preserved, since
   // HCM sanitization (mutateResponseHeaders) will skip removing Keep-Alive when this flag is on.
   // Only relevant for HTTP/1.x downstream connections.
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.preserve_downstream_keepalive")) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.preserve_downstream_keepalive")) {
     const auto protocol = callbacks_->streamInfo().protocol();
     if (protocol.has_value() && *protocol <= Http::Protocol::Http11) {
       headers->removeKeepAlive();

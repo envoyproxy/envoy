@@ -1070,6 +1070,7 @@ envoy_cc_test(
         "//test/integration/filters:repick_cluster_filter_lib",
         "//test/integration/filters:test_filters_proto_cc_proto",
         "//test/mocks/http:http_mocks",
+        "//test/test_common:registry_lib",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/strings",
@@ -1877,6 +1878,7 @@ envoy_cc_test_library(
         "//source/common/quic:active_quic_listener_lib",
         "//source/common/quic:quic_client_factory_lib",
         "//source/common/quic:quic_server_factory_lib",
+        "//source/common/tls:cert_compression_lib",
         "@quiche//:quic_test_tools_session_peer_lib",
     ]) + envoy_select_envoy_mobile_listener([
         "//source/common/listener_manager:listener_manager_lib",
@@ -3871,6 +3873,8 @@ envoy_cc_test(
         ":quic_http_integration_test_lib",
         "//test/test_common:logging_lib",
         "@envoy_api//envoy/extensions/udp_packet_writer/v3:pkg_cc_proto",
+        "@xds//udpa/type/v1:pkg_cc_proto",
+        "@xds//xds/type/v3:pkg_cc_proto",
     ]),
 )
 
@@ -4231,6 +4235,8 @@ envoy_cc_test(
         ":quic_http_integration_test_lib",
         "//source/common/quic:quic_ssl_connection_info_lib",
         "//source/extensions/formatter/cel:config",
+        "//test/common/config:dummy_config_proto_cc_proto",
+        "//test/common/tls/cert_validator:timed_cert_validator",
         "//test/test_common:logging_lib",
         "//test/test_common:utility_lib",
     ]),

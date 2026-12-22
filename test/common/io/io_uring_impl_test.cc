@@ -350,8 +350,11 @@ TEST_F(IoUringImplTest, HasReadyCompletions) {
       [this, &checked, d = dispatcher.get()](uint32_t) {
         // The completion sits in the queue until it is reaped, then the queue is empty again.
         EXPECT_TRUE(io_uring_->hasReadyCompletions());
-        io_uring_->forEveryCompletion(
-            [](Request*, int32_t res, bool) { EXPECT_EQ(res, strlen("test text")); });
+        io_uring_->forEveryCompletion([this](Request*, int32_t res, bool) {
+          EXPECT_EQ(res, strlen("test text"));
+          // The entry is released before the callback so a submission from it has room to flush.
+          EXPECT_FALSE(io_uring_->hasReadyCompletions());
+        });
         EXPECT_FALSE(io_uring_->hasReadyCompletions());
         checked = true;
         d->exit();

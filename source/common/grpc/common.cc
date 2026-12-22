@@ -1,5 +1,6 @@
 #include "source/common/grpc/common.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/protobuf.h"
+#include "source/common/protobuf/utility.h"
 
 #include "absl/container/fixed_array.h"
 #include "absl/strings/match.h"
@@ -252,6 +254,21 @@ Common::getGrpcTimeout(const Http::RequestHeaderMap& request_headers) {
     }
   }
   return std::nullopt;
+}
+
+std::optional<std::chrono::milliseconds>
+Common::getGrpcTimeout(const envoy::config::core::v3::GrpcService& grpc_service) {
+  if (!grpc_service.has_timeout()) {
+    return std::nullopt;
+  }
+  const auto& timeout = grpc_service.timeout();
+  // An explicit timeout of 0 means no timeout.
+  if (timeout.seconds() == 0 && timeout.nanos() == 0) {
+    return std::nullopt;
+  }
+  const uint64_t timeout_ms = DurationUtil::durationToMilliseconds(timeout);
+  // Positive sub-millisecond timeouts round up to 1ms rather than disabling the timeout.
+  return std::chrono::milliseconds(std::max<uint64_t>(1, timeout_ms));
 }
 
 void Common::toGrpcTimeout(const std::chrono::milliseconds& timeout,

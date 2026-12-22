@@ -522,7 +522,7 @@ TEST_F(DynamicModuleLbAbiTest, TimerFiresAndRearms) {
   ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
   auto* timer = new Event::MockTimer(&factory_context_.dispatcher_);
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(25), _));
-  envoy_dynamic_module_callback_lb_config_enable_timer(abiConfig(*loaded.value()), 25);
+  envoy_dynamic_module_callback_lb_config_timer_enable(abiConfig(*loaded.value()), 25);
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(25), _));
   timer->invokeCallback();
   EXPECT_EQ(1, timerCount());
@@ -536,7 +536,7 @@ TEST_F(DynamicModuleLbAbiTest, DisableTimerFromCallbackDoesNotRearm) {
                                 "lb_callout_timer_test_set_disable_on_timer")(1);
   auto* timer = new Event::MockTimer(&factory_context_.dispatcher_);
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(25), _));
-  envoy_dynamic_module_callback_lb_config_enable_timer(abiConfig(*loaded.value()), 25);
+  envoy_dynamic_module_callback_lb_config_timer_enable(abiConfig(*loaded.value()), 25);
   EXPECT_CALL(*timer, disableTimer());
   timer->invokeCallback();
   EXPECT_EQ(1, timerCount());
@@ -548,10 +548,10 @@ TEST_F(DynamicModuleLbAbiTest, EnableTimerAgainReusesTheExistingTimer) {
   ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
   auto* timer = new Event::MockTimer(&factory_context_.dispatcher_);
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(25), _));
-  envoy_dynamic_module_callback_lb_config_enable_timer(abiConfig(*loaded.value()), 25);
+  envoy_dynamic_module_callback_lb_config_timer_enable(abiConfig(*loaded.value()), 25);
   EXPECT_CALL(factory_context_.dispatcher_, createTimer_(_)).Times(0);
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(40), _));
-  envoy_dynamic_module_callback_lb_config_enable_timer(abiConfig(*loaded.value()), 40);
+  envoy_dynamic_module_callback_lb_config_timer_enable(abiConfig(*loaded.value()), 40);
   EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(40), _));
   timer->invokeCallback();
   EXPECT_EQ(1, timerCount());
@@ -561,15 +561,15 @@ TEST_F(DynamicModuleLbAbiTest, EnableTimerWithoutTimerHookDoesNotCreateTimer) {
   auto loaded = load("lb_round_robin");
   ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
   EXPECT_CALL(factory_context_.dispatcher_, createTimer_(_)).Times(0);
-  envoy_dynamic_module_callback_lb_config_enable_timer(abiConfig(*loaded.value()), 25);
-  envoy_dynamic_module_callback_lb_config_disable_timer(abiConfig(*loaded.value()));
+  envoy_dynamic_module_callback_lb_config_timer_enable(abiConfig(*loaded.value()), 25);
+  envoy_dynamic_module_callback_lb_config_timer_disable(abiConfig(*loaded.value()));
 }
 
 TEST_F(DynamicModuleLbAbiTest, DisableTimerWhenNotArmedIsNoOp) {
   auto loaded = load("lb_callout_timer");
   ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
   EXPECT_CALL(factory_context_.dispatcher_, createTimer_(_)).Times(0);
-  envoy_dynamic_module_callback_lb_config_disable_timer(abiConfig(*loaded.value()));
+  envoy_dynamic_module_callback_lb_config_timer_disable(abiConfig(*loaded.value()));
 }
 
 TEST_F(DynamicModuleLbAbiTest, CalloutAndTimerAfterConfigDestroyed) {
@@ -588,8 +588,8 @@ TEST_F(DynamicModuleLbAbiTest, CalloutAndTimerAfterConfigDestroyed) {
                 shared.get(), &callout_id, {"test_cluster", 12}, headers.data(), headers.size(),
                 {nullptr, 0}, 5000));
   EXPECT_EQ(99, callout_id);
-  envoy_dynamic_module_callback_lb_config_enable_timer(shared.get(), 25);
-  envoy_dynamic_module_callback_lb_config_disable_timer(shared.get());
+  envoy_dynamic_module_callback_lb_config_timer_enable(shared.get(), 25);
+  envoy_dynamic_module_callback_lb_config_timer_disable(shared.get());
   EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
       shared.get(), envoy_dynamic_module_type_lb_config_init_mode_AsyncPending));
   EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(shared.get()));
@@ -803,12 +803,12 @@ TEST_F(DynamicModuleLbAbiTest, CalloutsAndTimersOffMainThreadTriggerBug) {
       "envoy_dynamic_module_callback_lb_config_http_callout must be called on the main thread");
 
   EXPECT_ENVOY_BUG(
-      run_off_main([&] { envoy_dynamic_module_callback_lb_config_enable_timer(nullptr, 1000); }),
-      "envoy_dynamic_module_callback_lb_config_enable_timer must be called on the main thread");
+      run_off_main([&] { envoy_dynamic_module_callback_lb_config_timer_enable(nullptr, 1000); }),
+      "envoy_dynamic_module_callback_lb_config_timer_enable must be called on the main thread");
 
   EXPECT_ENVOY_BUG(
-      run_off_main([&] { envoy_dynamic_module_callback_lb_config_disable_timer(nullptr); }),
-      "envoy_dynamic_module_callback_lb_config_disable_timer must be called on the main thread");
+      run_off_main([&] { envoy_dynamic_module_callback_lb_config_timer_disable(nullptr); }),
+      "envoy_dynamic_module_callback_lb_config_timer_disable must be called on the main thread");
 
   EXPECT_ENVOY_BUG(
       run_off_main([&] {

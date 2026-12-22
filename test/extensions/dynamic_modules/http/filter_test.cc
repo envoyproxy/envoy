@@ -784,6 +784,90 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
   }
 }
 
+// Tests of envoy_dynamic_module_callback_http_filter_config_set_rejection_message with the Rust
+// test module: only the Rust SDK exposes the callback.
+class DynamicModuleHttpRejectionMessageTest : public testing::Test {
+public:
+  absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newConfig(const std::string& filter_name) {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath("http", "rust"), false);
+    RELEASE_ASSERT(dynamic_module.ok(), std::string(dynamic_module.status().message()));
+    return newDynamicModuleHttpFilterConfig(filter_name, "", DefaultMetricsNamespace, false,
+                                            std::move(dynamic_module.value()),
+                                            *stats_store_.createScope(""), context_);
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+};
+
+TEST_F(DynamicModuleHttpRejectionMessageTest, MessageIsAppendedToTheError) {
+  EXPECT_THAT(newConfig("config_rejection_message"),
+              HasStatusMessage("Failed to initialize dynamic module: rejected by the module"));
+}
+
+TEST_F(DynamicModuleHttpRejectionMessageTest, ErrorWithoutAMessageIsUnchanged) {
+  EXPECT_THAT(newConfig("config_init_failure"),
+              HasStatusMessage("Failed to initialize dynamic module"));
+}
+
+TEST_F(DynamicModuleHttpRejectionMessageTest, EmptyMessageIsTheSameAsNone) {
+  EXPECT_THAT(newConfig("config_empty_rejection_message"),
+              HasStatusMessage("Failed to initialize dynamic module"));
+}
+
+TEST_F(DynamicModuleHttpRejectionMessageTest, MessageDoesNotRejectAnAcceptedConfiguration) {
+  EXPECT_OK(newConfig("config_rejection_message_accepted"));
+}
+
+// A call on the main thread while the configuration is created records a copy of the message,
+// replacing the one recorded before, and returns true.
+TEST_F(DynamicModuleHttpRejectionMessageTest, CallWhileTheConfigurationIsCreatedIsRecorded) {
+  auto config = newConfig("config_rejection_message_accepted");
+  ASSERT_OK(config);
+  // Reopen the window that envoy_dynamic_module_on_http_filter_config_new holds open.
+  config.value()->rejection_message_frozen_.store(false);
+  std::string message = "recorded";
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+      config.value().get(), {message.data(), message.size()}));
+  message.assign(message.size(), '!');
+  EXPECT_EQ("recorded", config.value()->rejection_message_);
+}
+
+// Once the configuration is created, a call records nothing and returns false.
+TEST_F(DynamicModuleHttpRejectionMessageTest, CallAfterTheConfigurationIsCreatedRecordsNothing) {
+  auto config = newConfig("config_rejection_message_accepted");
+  ASSERT_OK(config);
+  EXPECT_LOG_CONTAINS(
+      "error",
+      "dynamic module http filter config 'config_rejection_message_accepted' can only set a "
+      "rejection message while it is created",
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+          config.value().get(), {"late", 4})));
+  EXPECT_EQ("not used", config.value()->rejection_message_);
+}
+
+// A call off the main thread records nothing, even while the configuration is created, so a thread
+// of the module cannot race the factory that reads the message. A debug build aborts at the Envoy
+// bug in a child process, so the result check runs, and the message check proves anything, only in
+// release and coverage builds.
+TEST_F(DynamicModuleHttpRejectionMessageTest, CallOffTheMainThreadRecordsNothing) {
+  auto config = newConfig("config_rejection_message_accepted");
+  ASSERT_OK(config);
+  // Reopen the window that envoy_dynamic_module_on_http_filter_config_new holds open.
+  config.value()->rejection_message_frozen_.store(false);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread thread([&] {
+          EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+              config.value().get(), {"off thread", 10}));
+        });
+        thread.join();
+      },
+      "envoy_dynamic_module_callback_http_filter_config_set_rejection_message must be called on "
+      "the main thread");
+  EXPECT_EQ("not used", config.value()->rejection_message_);
+}
+
 #ifndef __SANITIZE_ADDRESS__
 // TODO(wbpcode): address sanitizer cannot handle the cross shared libraries vptr casts.
 // and we need to figure out a way to fix it.
@@ -3722,6 +3806,83 @@ TEST(DynamicModuleHttpCalloutTest, CancelPendingRequest) {
   auto late_msg = std::make_unique<Http::RequestMessageImpl>(std::move(late_headers));
   EXPECT_EQ(filter->sendHttpCallout(&id, "cluster", std::move(late_msg), 1000),
             envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest);
+}
+
+// A module starts a callout and a stream from its filter constructor and then fails to create the
+// filter. Either teardown path, onDestroy() or the destructor alone, must release both.
+static void expectFailedFilterCreationReleasesCallouts(bool call_on_destroy) {
+  auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
+  EXPECT_OK(dynamic_module);
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::IsolatedStoreImpl stats_store;
+  auto stats_scope = stats_store.createScope("");
+
+  Upstream::MockClusterManager cluster_manager;
+  auto cluster = std::make_shared<NiceMock<Upstream::MockThreadLocalCluster>>();
+  EXPECT_CALL(cluster_manager, getThreadLocalCluster(_))
+      .WillRepeatedly(testing::Return(cluster.get()));
+  EXPECT_CALL(context, clusterManager()).WillRepeatedly(testing::ReturnRef(cluster_manager));
+
+  auto filter_config_or_status =
+      Envoy::Extensions::DynamicModules::HttpFilters::newDynamicModuleHttpFilterConfig(
+          "filter", "", DefaultMetricsNamespace, false, std::move(dynamic_module.value()),
+          *stats_scope, context);
+  EXPECT_OK(filter_config_or_status);
+
+  // Declared before the filter, so they outlive it even when an assertion below returns early.
+  NiceMock<Http::MockAsyncClientRequest> req(&cluster->async_client_);
+  NiceMock<Http::MockAsyncClientStream> stream;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
+                                                          stats_scope->symbolTable(), 0);
+  filter->setDecoderFilterCallbacks(decoder_callbacks);
+
+  // The module starts a callout and a stream from its filter constructor and then fails to create
+  // the filter, so initializeInModuleFilter() is skipped and the in-module filter stays null.
+  EXPECT_CALL(cluster->async_client_, send_(_, _, _)).WillOnce(testing::Return(&req));
+  uint64_t callout_id = 0;
+  auto callout_headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
+      std::initializer_list<std::pair<std::string, std::string>>{
+          {":method", "GET"}, {":path", "/"}, {":authority", "host"}});
+  ASSERT_EQ(filter->sendHttpCallout(
+                &callout_id, "cluster",
+                std::make_unique<Http::RequestMessageImpl>(std::move(callout_headers)), 1000),
+            envoy_dynamic_module_type_http_callout_init_result_Success);
+
+  EXPECT_CALL(cluster->async_client_, start(_, _)).WillOnce(testing::Return(&stream));
+  uint64_t stream_id = 0;
+  auto stream_headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
+      std::initializer_list<std::pair<std::string, std::string>>{
+          {":method", "GET"}, {":path", "/"}, {":authority", "host"}});
+  ASSERT_EQ(filter->startHttpStream(
+                &stream_id, "cluster",
+                std::make_unique<Http::RequestMessageImpl>(std::move(stream_headers)), false, 1000),
+            envoy_dynamic_module_type_http_callout_init_result_Success);
+
+  // The filter is torn down after the 500. Its callout and stream must not outlive it, since the
+  // async client keeps a reference to callbacks the filter owns.
+  EXPECT_CALL(req, cancel());
+  EXPECT_CALL(stream, reset());
+  if (call_on_destroy) {
+    // onDestroy() itself must release them, so check before the destructor runs, then expect
+    // the destructor to release nothing a second time.
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&req);
+    testing::Mock::VerifyAndClearExpectations(&stream);
+    EXPECT_CALL(req, cancel()).Times(0);
+    EXPECT_CALL(stream, reset()).Times(0);
+  }
+  filter.reset();
+  testing::Mock::VerifyAndClearExpectations(&req);
+  testing::Mock::VerifyAndClearExpectations(&stream);
+}
+
+TEST(DynamicModuleHttpCalloutTest, FailedFilterCreationReleasesCalloutsOnDestroy) {
+  expectFailedFilterCreationReleasesCallouts(/*call_on_destroy=*/true);
+}
+
+TEST(DynamicModuleHttpCalloutTest, FailedFilterCreationReleasesCalloutsInDestructor) {
+  expectFailedFilterCreationReleasesCallouts(/*call_on_destroy=*/false);
 }
 
 TEST(DynamicModuleHttpStreamTest, HttpFilterHttpStreamCalloutOnComplete) {
