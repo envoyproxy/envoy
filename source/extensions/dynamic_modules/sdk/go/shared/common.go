@@ -10,18 +10,22 @@ package shared
 // the layered_runtime bootstrap option, including RTDS layers and values set through the admin
 // /runtime_modify endpoint.
 //
-// NOTE: Envoy obtains these values through a server context that only exists on the main thread.
-// That is why these methods live on the config handles, which are used while a config is being
-// built on the main thread, and not on the per-request or per-stream handles, which run on worker
-// threads where the runtime is not reachable. Read the values you need while building your config
-// and cache them there.
+// Acquire GetRuntime during configuration creation and retain the handle for live worker reads.
+// The legacy GetRuntimeBool/Int/Number methods use a main-thread-only server context and return
+// their defaults on workers.
 type CommonHandle interface {
+	// GetRuntime acquires a borrowed runtime during config creation on the main thread.
+	// Retain it in the config for live worker reads. Returns nil without a server context.
+	GetRuntime() Runtime
+
 	// GetServerConcurrency returns the configured number of worker threads, excluding
 	// the main thread. Call it on the main thread while the server context is available.
 	GetServerConcurrency() uint32
 
 	// GetRuntimeBool reads a runtime value as a boolean, returning defaultValue when the key does
 	// not exist or the stored value is not a boolean.
+	//
+	// Deprecated: use GetRuntime and Runtime.GetBool; retained until at least Envoy 1.45.0.
 	GetRuntimeBool(key string, defaultValue bool) bool
 
 	// GetRuntimeInt reads a runtime value as an unsigned integer, returning defaultValue when the
@@ -32,6 +36,8 @@ type CommonHandle interface {
 	// is truncated toward zero, and in both cases the converted value is returned rather than
 	// defaultValue. Only a negative value, or one beyond the range of a uint64, yields
 	// defaultValue. Use GetRuntimeNumber to read the value without either conversion.
+	//
+	// Deprecated: use GetRuntime and Runtime.GetInt; retained until at least Envoy 1.45.0.
 	GetRuntimeInt(key string, defaultValue uint64) uint64
 
 	// GetRuntimeNumber reads a runtime value as a float64, returning defaultValue when the key does
@@ -40,5 +46,18 @@ type CommonHandle interface {
 	// This is the lossless counterpart to GetRuntimeInt: it returns the value exactly as Envoy
 	// stores it, so it neither rounds nor truncates, and it reads negative values, which
 	// GetRuntimeInt answers with its default.
+	//
+	// Deprecated: use GetRuntime and Runtime.GetNumber; retained until at least Envoy 1.45.0.
 	GetRuntimeNumber(key string, defaultValue float64) float64
+}
+
+// Runtime is a borrowed loader for the owning server's main and worker threads. Its values follow
+// RTDS and admin updates as Envoy delivers new snapshots. Do not call it from a goroutine started
+// by the module or after server shutdown. GetString returns an owned copy, or false for a missing key.
+// Numeric conversions are the same as CommonHandle's legacy runtime getters.
+type Runtime interface {
+	GetBool(key string, defaultValue bool) bool
+	GetInt(key string, defaultValue uint64) uint64
+	GetNumber(key string, defaultValue float64) float64
+	GetString(key string) (string, bool)
 }

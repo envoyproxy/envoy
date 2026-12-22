@@ -2358,10 +2358,11 @@ REGISTER_HTTP_FILTER_CONFIG_FACTORY(GenericSecretCallbacksConfigFactory,
 // RuntimeValues
 // -----------------------------------------------------------------------------
 
-// Reads every runtime type at config creation, which is where the runtime is reachable, and
+// Retains the runtime handle at config creation for live worker reads, and
 // echoes the cached values back as response headers so the integration test can confirm both the
 // configured-value and the fall-back-to-default paths.
 struct RuntimeValues {
+  std::shared_ptr<Runtime> runtime;
   bool bool_value;
   uint64_t int_value;
   double number_value;
@@ -2376,6 +2377,16 @@ public:
 
   HeadersStatus onRequestHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
   HeadersStatus onResponseHeaders(HeaderMap& headers, bool) override {
+    headers.set("x-worker-runtime-bool",
+                values_.runtime->getBool("test.runtime_bool", false) ? "true" : "false");
+    headers.set("x-worker-runtime-int",
+                std::format("{}", values_.runtime->getInt("test.runtime_int", 7)));
+    headers.set("x-worker-runtime-number",
+                std::format("{}", values_.runtime->getNumber("test.runtime_number", 0.5)));
+    headers.set("x-worker-runtime-string",
+                values_.runtime->getString("test.runtime_string").value_or("missing"));
+    headers.set("x-worker-runtime-missing-int",
+                std::format("{}", values_.runtime->getInt("test.runtime_missing_int", 1234)));
     headers.set("x-runtime-bool", values_.bool_value ? "true" : "false");
     headers.set("x-runtime-int", std::format("{}", values_.int_value));
     headers.set("x-runtime-number", std::format("{}", values_.number_value));
@@ -2410,13 +2421,15 @@ class RuntimeValuesConfigFactory : public HttpFilterConfigFactory {
 public:
   std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle& handle,
                                             std::string_view) override {
+    auto runtime = handle.getRuntime();
     const RuntimeValues values{
-        handle.getRuntimeBool("test.runtime_bool", false),
-        handle.getRuntimeInt("test.runtime_int", 7),
-        handle.getRuntimeNumber("test.runtime_number", 0.5),
-        handle.getRuntimeBool("test.runtime_missing_bool", true),
-        handle.getRuntimeInt("test.runtime_missing_int", 1234),
-        handle.getRuntimeNumber("test.runtime_missing_number", 2.5),
+        runtime,
+        runtime->getBool("test.runtime_bool", false),
+        runtime->getInt("test.runtime_int", 7),
+        runtime->getNumber("test.runtime_number", 0.5),
+        runtime->getBool("test.runtime_missing_bool", true),
+        runtime->getInt("test.runtime_missing_int", 1234),
+        runtime->getNumber("test.runtime_missing_number", 2.5),
     };
     return std::make_unique<RuntimeValuesFilterFactory>(values);
   }

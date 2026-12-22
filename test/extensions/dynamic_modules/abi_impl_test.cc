@@ -572,6 +572,49 @@ TEST(CommonAbiImplTest, NullLoadShedPointNeverShedsLoad) {
 // Runtime Tests
 // =============================================================================
 
+TEST(CommonAbiImplTest, RuntimeHandleIsUnavailableWithoutServerContext) {
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_get_runtime());
+  std::thread([] { EXPECT_EQ(nullptr, envoy_dynamic_module_callback_get_runtime()); }).join();
+}
+
+TEST(CommonAbiImplTest, NullRuntimeHandleReturnsDefaults) {
+  envoy_dynamic_module_type_module_buffer key{"missing", 7};
+  EXPECT_TRUE(envoy_dynamic_module_callback_get_runtime_bool_v2(nullptr, key, true));
+  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_bool_v2(nullptr, key, false));
+  EXPECT_EQ(99u, envoy_dynamic_module_callback_get_runtime_int_v2(nullptr, key, 99));
+  EXPECT_DOUBLE_EQ(1.5, envoy_dynamic_module_callback_get_runtime_number_v2(nullptr, key, 1.5));
+  envoy_dynamic_module_type_envoy_buffer result{"untouched", 9};
+  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(nullptr, key, &result));
+  EXPECT_EQ("untouched", absl::string_view(result.ptr, result.length));
+}
+
+TEST(CommonAbiImplTest, RuntimeHandleDoesNotRequireAmbientServerContext) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  envoy_dynamic_module_type_runtime_envoy_ptr runtime;
+  {
+    ScopedThreadLocalServerContextSetter setter(context);
+    runtime = envoy_dynamic_module_callback_get_runtime();
+    EXPECT_EQ(&context.runtime_loader_, runtime);
+  }
+  // The loader is explicit: no server-context singleton is needed for subsequent reads.
+  const std::string text = "value";
+  EXPECT_CALL(context.runtime_loader_.snapshot_, getBoolean(absl::string_view("key"), false))
+      .WillOnce(Return(true));
+  EXPECT_CALL(context.runtime_loader_.snapshot_, getInteger(absl::string_view("key"), 0))
+      .WillOnce(Return(42));
+  EXPECT_CALL(context.runtime_loader_.snapshot_, getDouble(absl::string_view("key"), 0))
+      .WillOnce(Return(-0.25));
+  EXPECT_CALL(context.runtime_loader_.snapshot_, get(absl::string_view("key")))
+      .WillOnce(Return(Envoy::Runtime::Snapshot::ConstStringOptRef(text)));
+  envoy_dynamic_module_type_module_buffer key{"key.trailing bytes", 3};
+  EXPECT_TRUE(envoy_dynamic_module_callback_get_runtime_bool_v2(runtime, key, false));
+  EXPECT_EQ(42u, envoy_dynamic_module_callback_get_runtime_int_v2(runtime, key, 0));
+  EXPECT_DOUBLE_EQ(-0.25, envoy_dynamic_module_callback_get_runtime_number_v2(runtime, key, 0));
+  envoy_dynamic_module_type_envoy_buffer result{nullptr, 0};
+  EXPECT_TRUE(envoy_dynamic_module_callback_get_runtime_string(runtime, key, &result));
+  EXPECT_EQ(text, absl::string_view(result.ptr, result.length));
+}
+
 TEST(CommonAbiImplTest, GetRuntimeBoolReturnsConfiguredValue) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
   EXPECT_CALL(context.runtime_loader_.snapshot_, getBoolean(absl::string_view("some.flag"), false))
@@ -662,7 +705,8 @@ TEST(CommonAbiImplTest, GetRuntimeStringReturnsTheTextOfTheValue) {
   ScopedThreadLocalServerContextSetter setter(context);
   envoy_dynamic_module_type_module_buffer key = {"some.mapping", 12};
   envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
-  ASSERT_TRUE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+  ASSERT_TRUE(envoy_dynamic_module_callback_get_runtime_string(
+      envoy_dynamic_module_callback_get_runtime(), key, &result));
   EXPECT_EQ(text, absl::string_view(result.ptr, result.length));
 }
 
@@ -674,7 +718,8 @@ TEST(CommonAbiImplTest, GetRuntimeStringOfMissingKeyLeavesTheResult) {
   ScopedThreadLocalServerContextSetter setter(context);
   envoy_dynamic_module_type_module_buffer key = {"missing.key", 11};
   envoy_dynamic_module_type_envoy_buffer result = {"untouched", 9};
-  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(
+      envoy_dynamic_module_callback_get_runtime(), key, &result));
   EXPECT_EQ("untouched", absl::string_view(result.ptr, result.length));
 }
 
@@ -688,7 +733,8 @@ TEST(CommonAbiImplTest, GetRuntimeStringHonorsBufferLength) {
   // The key buffer is longer than the key: only its length counts.
   envoy_dynamic_module_type_module_buffer key = {"some.key.and more", 8};
   envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
-  EXPECT_TRUE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+  EXPECT_TRUE(envoy_dynamic_module_callback_get_runtime_string(
+      envoy_dynamic_module_callback_get_runtime(), key, &result));
 }
 
 // Verifies that the callbacks fall back to the caller supplied default, rather than failing
@@ -700,7 +746,8 @@ TEST(CommonAbiImplTest, GetRuntimeBeforeServerContextReturnsDefault) {
   EXPECT_EQ(99u, envoy_dynamic_module_callback_get_runtime_int(key, 99));
   EXPECT_DOUBLE_EQ(9.5, envoy_dynamic_module_callback_get_runtime_number(key, 9.5));
   envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
-  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(
+      envoy_dynamic_module_callback_get_runtime(), key, &result));
 }
 
 // Verifies that calling off the main thread is legal and simply yields the default. The server
@@ -721,7 +768,8 @@ TEST(CommonAbiImplTest, GetRuntimeOffMainThreadReturnsDefaultWithoutEnvoyBug) {
     EXPECT_EQ(7u, envoy_dynamic_module_callback_get_runtime_int(key, 7));
     EXPECT_DOUBLE_EQ(3.5, envoy_dynamic_module_callback_get_runtime_number(key, 3.5));
     envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
-    EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+    EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(
+        envoy_dynamic_module_callback_get_runtime(), key, &result));
   });
   t.join();
 }

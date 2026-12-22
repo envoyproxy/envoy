@@ -136,6 +136,24 @@ functionality is only available through newly added ABI entities.
   ``envoy_dynamic_module_on_program_init``, and if that differs from Envoy's own value Envoy logs
   it and loads the module anyway. Neither Envoy nor your module should depend on it.
 
+Reading runtime values
+----------------------
+
+To follow RTDS or admin runtime updates on the request path, acquire a runtime handle with
+``envoy_dynamic_module_callback_get_runtime`` during configuration creation on the main thread
+and retain it in the module configuration. Pass that handle to
+``envoy_dynamic_module_callback_get_runtime_bool_v2``, ``get_runtime_int_v2``,
+``get_runtime_number_v2``, or ``get_runtime_string`` from the server's main or worker threads.
+The handle identifies the loader, so every read uses the calling thread's current snapshot rather
+than a value cached at configuration creation. Updates reach workers through Envoy's normal
+thread-local snapshot delivery.
+
+The handle is borrowed: do not free it, use it after server shutdown, or read through it from a
+thread created by the module. The Rust SDK exposes ``Runtime``; the C++ and Go config handles
+expose ``getRuntime()`` and ``GetRuntime()``. Retain these handles only while their server is alive.
+The original boolean, integer, and number callbacks remain available with their original behavior,
+including returning the caller's default on worker threads.
+
 Module discovery
 --------------------------
 

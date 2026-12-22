@@ -2042,6 +2042,20 @@ func (mr *MockHttpFilterConfigHandleMockRecorder) GetLogLevel() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetLogLevel", reflect.TypeOf((*MockHttpFilterConfigHandle)(nil).GetLogLevel))
 }
 
+// GetRuntime mocks base method.
+func (m *MockHttpFilterConfigHandle) GetRuntime() shared.Runtime {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetRuntime")
+	ret0, _ := ret[0].(shared.Runtime)
+	return ret0
+}
+
+// GetRuntime indicates an expected call of GetRuntime.
+func (mr *MockHttpFilterConfigHandleMockRecorder) GetRuntime() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRuntime", reflect.TypeOf((*MockHttpFilterConfigHandle)(nil).GetRuntime))
+}
+
 // GetRuntimeBool mocks base method.
 func (m *MockHttpFilterConfigHandle) GetRuntimeBool(key string, defaultValue bool) bool {
 	m.ctrl.T.Helper()

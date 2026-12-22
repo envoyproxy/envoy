@@ -1,10 +1,28 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace Envoy {
 namespace DynamicModules {
+
+/**
+ * A borrowed runtime loader retained from configuration creation for live reads on the owning
+ * server's main or worker threads. Do not use it from module-created threads or after shutdown.
+ * Values follow RTDS/admin updates when Envoy delivers a new snapshot to the calling thread.
+ */
+class Runtime {
+public:
+  virtual ~Runtime() = default;
+  virtual bool getBool(std::string_view key, bool default_value) const = 0;
+  virtual uint64_t getInt(std::string_view key, uint64_t default_value) const = 0;
+  virtual double getNumber(std::string_view key, double default_value) const = 0;
+  // Returns an owned copy of the value's text, or std::nullopt when the key is absent.
+  virtual std::optional<std::string> getString(std::string_view key) const = 0;
+};
 
 /**
  * CommonHandle exposes the host callbacks that are process-wide rather than tied to any single
@@ -16,15 +34,17 @@ namespace DynamicModules {
  * the `layered_runtime` bootstrap option, including RTDS layers and values set through the admin
  * `/runtime_modify` endpoint.
  *
- * NOTE: Envoy reaches the runtime through a server context that only exists on the main thread.
- * That is why these methods live on the config handles, which are used while a config is being
- * built on the main thread, and not on the per-request or per-stream handles, which run on worker
- * threads where the runtime is not reachable. Read the values you need while building your config
- * and cache them there.
+ * Acquire getRuntime() during configuration creation and retain the returned handle for live
+ * reads on Envoy workers. The legacy getRuntimeBool/Int/Number methods use a main-thread-only
+ * server context and return their defaults on workers.
  */
 class CommonHandle {
 public:
   virtual ~CommonHandle();
+
+  // Acquire on the main thread after runtime initialization and retain in the module config.
+  // Returns nullptr when no server context is available. Legacy getters below remain main-only.
+  virtual std::shared_ptr<Runtime> getRuntime() { return nullptr; }
 
   /**
    * Reads a runtime value as a boolean.
@@ -32,6 +52,7 @@ public:
    * @param default_value Returned when the key does not exist or the stored value is not a boolean.
    * @return The runtime value as a boolean, or default_value.
    */
+  [[deprecated("Use getRuntime() and Runtime::getBool; retained until at least Envoy 1.45.0")]]
   virtual bool getRuntimeBool(std::string_view key, bool default_value) = 0;
 
   /**
@@ -48,6 +69,7 @@ public:
    * integer.
    * @return The runtime value as an unsigned integer, or default_value.
    */
+  [[deprecated("Use getRuntime() and Runtime::getInt; retained until at least Envoy 1.45.0")]]
   virtual uint64_t getRuntimeInt(std::string_view key, uint64_t default_value) = 0;
 
   /**
@@ -61,6 +83,7 @@ public:
    * @param default_value Returned when the key does not exist or the stored value is not a number.
    * @return The runtime value as a double, or default_value.
    */
+  [[deprecated("Use getRuntime() and Runtime::getNumber; retained until at least Envoy 1.45.0")]]
   virtual double getRuntimeNumber(std::string_view key, double default_value) = 0;
 };
 

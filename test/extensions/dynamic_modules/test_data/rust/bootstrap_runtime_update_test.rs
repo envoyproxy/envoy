@@ -52,11 +52,17 @@ impl BootstrapExtension for MyBootstrapExtension {
       return;
     };
     // The runtime getters already return the new value.
-    let getter_agrees = match value {
-      RuntimeValue::Bool(value) => get_runtime_bool(key, !value) == value,
-      RuntimeValue::Int(value) => get_runtime_int(key, value + 1) == value,
-      RuntimeValue::Number(value) => get_runtime_number(key, value + 1.0) == value,
-      RuntimeValue::String(ref value) => get_runtime_string(key).as_deref() == Some(value.as_str()),
+    let runtime = Runtime::get().unwrap();
+    // Runtime update callbacks run on the owning server's main thread.
+    let getter_agrees = unsafe {
+      match value {
+        RuntimeValue::Bool(value) => runtime.get_bool(key, !value) == value,
+        RuntimeValue::Int(value) => runtime.get_int(key, value + 1) == value,
+        RuntimeValue::Number(value) => runtime.get_number(key, value + 1.0) == value,
+        RuntimeValue::String(ref value) => {
+          runtime.get_string(key).as_deref() == Some(value.as_str())
+        },
+      }
     };
     envoy_log_info!(
       "Runtime update: {}={:?}, getter agrees: {}",

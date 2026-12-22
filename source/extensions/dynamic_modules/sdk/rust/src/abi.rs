@@ -962,9 +962,53 @@ unsafe extern "C" {
         cluster_name_out: *mut envoy_dynamic_module_type_envoy_buffer,
     ) -> bool;
 }
+pub type envoy_dynamic_module_type_runtime_envoy_ptr = *mut ::std::os::raw::c_void;
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** envoy_dynamic_module_callback_get_runtime_bool is called by the module to read a runtime value
+    /** Returns the current server's runtime handle, or nullptr if no server context is available on
+ this thread. Call this on the main thread after runtime initialization, such as in a config-new
+ hook. No allocation or release is needed. The returned handle is valid until server shutdown.*/
+    pub fn envoy_dynamic_module_callback_get_runtime() -> envoy_dynamic_module_type_runtime_envoy_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** The handle-based getters read the calling thread's current snapshot, including RTDS and admin
+ updates once Envoy delivers them to that thread. They do not cache values in the handle.
+
+ runtime must be nullptr or a handle returned by envoy_dynamic_module_callback_get_runtime for
+ the calling thread's server. A non-null handle may only be used during an event on that server's
+ main or worker threads, before thread-local teardown. A null handle returns default_value.
+ Keys and type conversions have the same semantics as the original runtime getters below.*/
+    pub fn envoy_dynamic_module_callback_get_runtime_bool_v2(
+        runtime: envoy_dynamic_module_type_runtime_envoy_ptr,
+        key: envoy_dynamic_module_type_module_buffer,
+        default_value: bool,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /// See envoy_dynamic_module_callback_get_runtime_bool_v2.
+    pub fn envoy_dynamic_module_callback_get_runtime_int_v2(
+        runtime: envoy_dynamic_module_type_runtime_envoy_ptr,
+        key: envoy_dynamic_module_type_module_buffer,
+        default_value: u64,
+    ) -> u64;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /// See envoy_dynamic_module_callback_get_runtime_bool_v2.
+    pub fn envoy_dynamic_module_callback_get_runtime_number_v2(
+        runtime: envoy_dynamic_module_type_runtime_envoy_ptr,
+        key: envoy_dynamic_module_type_module_buffer,
+        default_value: f64,
+    ) -> f64;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** @deprecated Use envoy_dynamic_module_callback_get_runtime_bool_v2 with a runtime handle.
+ This callback is retained until at least Envoy 1.45.0.
+
+ envoy_dynamic_module_callback_get_runtime_bool is called by the module to read a runtime value
  as a boolean.
 
  @param key is the runtime key to look up.
@@ -978,7 +1022,10 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** envoy_dynamic_module_callback_get_runtime_int is called by the module to read a runtime value as
+    /** @deprecated Use envoy_dynamic_module_callback_get_runtime_int_v2 with a runtime handle.
+ This callback is retained until at least Envoy 1.45.0.
+
+ envoy_dynamic_module_callback_get_runtime_int is called by the module to read a runtime value as
  an unsigned integer.
 
  Because the value is stored as a double, this conversion is lossy at both ends. A value above
@@ -999,7 +1046,10 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** envoy_dynamic_module_callback_get_runtime_number is called by the module to read a runtime value
+    /** @deprecated Use envoy_dynamic_module_callback_get_runtime_number_v2 with a runtime handle.
+ This callback is retained until at least Envoy 1.45.0.
+
+ envoy_dynamic_module_callback_get_runtime_number is called by the module to read a runtime value
  as a double.
 
  This is the lossless counterpart to envoy_dynamic_module_callback_get_runtime_int: it returns
@@ -1022,6 +1072,9 @@ unsafe extern "C" {
  boolean has a text too, for example "80" or "true", so this reads a value of any type. Unlike the
  callbacks above it takes no default value: the result tells whether the key has a value.
 
+ Uses the same handle and threading requirements as
+ envoy_dynamic_module_callback_get_runtime_bool_v2.
+ @param runtime is the borrowed runtime handle, or nullptr.
  @param key is the runtime key to look up.
  @param result is the pointer to the buffer variable where the text of the value will be stored.
  It is left untouched when this returns false.
@@ -1033,6 +1086,7 @@ unsafe extern "C" {
  As for the callbacks above, key must not name one of Envoy's own `envoy.reloadable_features.*`
  or `envoy.restart_features.*` guards.*/
     pub fn envoy_dynamic_module_callback_get_runtime_string(
+        runtime: envoy_dynamic_module_type_runtime_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
         result: *mut envoy_dynamic_module_type_envoy_buffer,
     ) -> bool;

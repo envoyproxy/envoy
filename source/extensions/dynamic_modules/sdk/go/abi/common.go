@@ -36,6 +36,42 @@ func (dymCommonHandle) GetRuntimeNumber(key string, defaultValue float64) float6
 	))
 }
 
+func (dymCommonHandle) GetRuntime() shared.Runtime {
+	runtime := C.envoy_dynamic_module_callback_get_runtime()
+	if runtime == nil {
+		return nil
+	}
+	return &dymRuntime{runtime: runtime}
+}
+
+type dymRuntime struct {
+	runtime C.envoy_dynamic_module_type_runtime_envoy_ptr
+}
+
+func (r *dymRuntime) GetBool(key string, defaultValue bool) bool {
+	return bool(C.envoy_dynamic_module_callback_get_runtime_bool_v2(
+		r.runtime, stringToModuleBuffer(key), C.bool(defaultValue)))
+}
+
+func (r *dymRuntime) GetInt(key string, defaultValue uint64) uint64 {
+	return uint64(C.envoy_dynamic_module_callback_get_runtime_int_v2(
+		r.runtime, stringToModuleBuffer(key), C.uint64_t(defaultValue)))
+}
+
+func (r *dymRuntime) GetNumber(key string, defaultValue float64) float64 {
+	return float64(C.envoy_dynamic_module_callback_get_runtime_number_v2(
+		r.runtime, stringToModuleBuffer(key), C.double(defaultValue)))
+}
+
+func (r *dymRuntime) GetString(key string) (string, bool) {
+	var result C.envoy_dynamic_module_type_envoy_buffer
+	if !bool(C.envoy_dynamic_module_callback_get_runtime_string(
+		r.runtime, stringToModuleBuffer(key), &result)) {
+		return "", false
+	}
+	return C.GoStringN(result.ptr, C.int(result.length)), true
+}
+
 // dymLoadShedPoint implements shared.LoadShedPoint against the C ABI.
 type dymLoadShedPoint struct {
 	hostLoadShedPointPtr C.envoy_dynamic_module_type_load_shed_point_envoy_ptr

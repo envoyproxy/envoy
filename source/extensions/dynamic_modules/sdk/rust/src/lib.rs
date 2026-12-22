@@ -261,6 +261,98 @@ pub unsafe fn get_local_info_node_cluster_name() -> Option<String> {
   Some(unsafe { ffi_helpers::str_lossy_from_raw(buf.ptr as *const u8, buf.length) }.into_owned())
 }
 
+/// A borrowed runtime loader, acquired during configuration creation and retained for live reads
+/// from the server's main and worker threads. It does not own or cache a runtime snapshot.
+#[derive(Clone, Copy)]
+pub struct Runtime {
+  raw: abi::envoy_dynamic_module_type_runtime_envoy_ptr,
+}
+
+// Moving or sharing the handle does not access the loader. Reads require an Envoy event thread.
+unsafe impl Send for Runtime {}
+unsafe impl Sync for Runtime {}
+
+impl Runtime {
+  /// Acquire the current server's runtime on the main thread after runtime initialization.
+  /// Returns `None` when this thread has no server context. Retain the result in the module config.
+  pub fn get() -> Option<Self> {
+    let raw = unsafe { abi::envoy_dynamic_module_callback_get_runtime() };
+    if raw.is_null() {
+      None
+    } else {
+      Some(Self { raw })
+    }
+  }
+
+  /// Read a boolean, or the supplied default for an absent or invalid value.
+  ///
+  /// # Safety
+  /// Call during an event on the owning server's main or worker thread, before server shutdown.
+  /// Do not call from a module-created thread.
+  pub unsafe fn get_bool(&self, key: &str, default_value: bool) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_get_runtime_bool_v2(
+        self.raw,
+        str_to_module_buffer(key),
+        default_value,
+      )
+    }
+  }
+
+  /// Read an unsigned integer, with the conversions described by [`get_runtime_int`].
+  ///
+  /// # Safety
+  /// The requirements of [`Runtime::get_bool`] apply.
+  pub unsafe fn get_int(&self, key: &str, default_value: u64) -> u64 {
+    unsafe {
+      abi::envoy_dynamic_module_callback_get_runtime_int_v2(
+        self.raw,
+        str_to_module_buffer(key),
+        default_value,
+      )
+    }
+  }
+
+  /// Read a number, with the conversions described by [`get_runtime_number`].
+  ///
+  /// # Safety
+  /// The requirements of [`Runtime::get_bool`] apply.
+  pub unsafe fn get_number(&self, key: &str, default_value: f64) -> f64 {
+    unsafe {
+      abi::envoy_dynamic_module_callback_get_runtime_number_v2(
+        self.raw,
+        str_to_module_buffer(key),
+        default_value,
+      )
+    }
+  }
+
+  /// Read the text of a runtime value, returning an owned copy or `None` for an absent key.
+  /// Invalid UTF-8 is converted lossily.
+  ///
+  /// # Safety
+  /// The requirements of [`Runtime::get_bool`] apply.
+  pub unsafe fn get_string(&self, key: &str) -> Option<String> {
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    if !unsafe {
+      abi::envoy_dynamic_module_callback_get_runtime_string(
+        self.raw,
+        str_to_module_buffer(key),
+        &mut result,
+      )
+    } {
+      return None;
+    }
+    Some(
+      unsafe { ffi_helpers::str_lossy_from_raw(result.ptr as *const u8, result.length) }
+        .into_owned(),
+    )
+  }
+}
+
 /// Read a runtime value as a boolean.
 ///
 /// The runtime is the layered key/value configuration described by the `layered_runtime` bootstrap
@@ -275,6 +367,7 @@ pub unsafe fn get_local_info_node_cluster_name() -> Option<String> {
 /// `default_value`. A module that needs a runtime value on the data path should read it while its
 /// configuration is created (for example in `on_http_filter_config_new`, which runs on the main
 /// thread) and cache the result in its own configuration.
+#[deprecated(note = "Use Runtime::get and Runtime::get_bool; retained until at least Envoy 1.45.0")]
 pub fn get_runtime_bool(key: &str, default_value: bool) -> bool {
   unsafe {
     abi::envoy_dynamic_module_callback_get_runtime_bool(str_to_module_buffer(key), default_value)
@@ -294,6 +387,7 @@ pub fn get_runtime_bool(key: &str, default_value: bool) -> bool {
 /// Note that `key` must not name one of Envoy's own `envoy.reloadable_features.*` or
 /// `envoy.restart_features.*` guards: those are boolean guards and Envoy asserts against reading
 /// them as a number in debug builds, so read them with [`get_runtime_bool`] instead.
+#[deprecated(note = "Use Runtime::get and Runtime::get_int; retained until at least Envoy 1.45.0")]
 pub fn get_runtime_int(key: &str, default_value: u64) -> u64 {
   unsafe {
     abi::envoy_dynamic_module_callback_get_runtime_int(str_to_module_buffer(key), default_value)
@@ -310,39 +404,13 @@ pub fn get_runtime_int(key: &str, default_value: u64) -> u64 {
 /// Note that, as with [`get_runtime_int`], `key` must not name one of Envoy's own
 /// `envoy.reloadable_features.*` or `envoy.restart_features.*` guards; read those with
 /// [`get_runtime_bool`] instead.
+#[deprecated(
+  note = "Use Runtime::get and Runtime::get_number; retained until at least Envoy 1.45.0"
+)]
 pub fn get_runtime_number(key: &str, default_value: f64) -> f64 {
   unsafe {
     abi::envoy_dynamic_module_callback_get_runtime_number(str_to_module_buffer(key), default_value)
   }
-}
-
-/// Read a runtime value as a string: the text of the value in the topmost layer that sets the key.
-/// A number or a boolean has a text too, for example `"80"` or `"true"`, so this reads a value of
-/// any type. See [`get_runtime_bool`] for the description of the runtime and the threading
-/// behavior, which are identical here.
-///
-/// Unlike the functions above, this takes no default value: it returns `None` when the key does not
-/// exist or the runtime is not reachable from the calling thread. A value that is not valid UTF-8
-/// is converted lossily.
-///
-/// Note that, as with [`get_runtime_int`], `key` must not name one of Envoy's own
-/// `envoy.reloadable_features.*` or `envoy.restart_features.*` guards; read those with
-/// [`get_runtime_bool`] instead.
-pub fn get_runtime_string(key: &str) -> Option<String> {
-  let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
-    ptr: std::ptr::null(),
-    length: 0,
-  };
-  let found = unsafe {
-    abi::envoy_dynamic_module_callback_get_runtime_string(str_to_module_buffer(key), &mut result)
-  };
-  if !found {
-    return None;
-  }
-  // The buffer is owned by Envoy and valid until the end of the current event hook, so copy it.
-  Some(
-    unsafe { ffi_helpers::str_lossy_from_raw(result.ptr as *const u8, result.length) }.into_owned(),
-  )
 }
 
 /// Register a function pointer under a name in the process-wide function registry.

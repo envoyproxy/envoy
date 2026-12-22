@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -71,6 +72,34 @@ template <class Body> void failClosedVoid(const char* function_name, Body&& body
   }
 }
 
+class RuntimeImpl : public Runtime {
+public:
+  explicit RuntimeImpl(envoy_dynamic_module_type_runtime_envoy_ptr runtime) : runtime_(runtime) {}
+  bool getBool(std::string_view key, bool default_value) const override {
+    return envoy_dynamic_module_callback_get_runtime_bool_v2(runtime_, {key.data(), key.size()},
+                                                             default_value);
+  }
+  uint64_t getInt(std::string_view key, uint64_t default_value) const override {
+    return envoy_dynamic_module_callback_get_runtime_int_v2(runtime_, {key.data(), key.size()},
+                                                            default_value);
+  }
+  double getNumber(std::string_view key, double default_value) const override {
+    return envoy_dynamic_module_callback_get_runtime_number_v2(runtime_, {key.data(), key.size()},
+                                                               default_value);
+  }
+  std::optional<std::string> getString(std::string_view key) const override {
+    envoy_dynamic_module_type_envoy_buffer result{nullptr, 0};
+    if (!envoy_dynamic_module_callback_get_runtime_string(runtime_, {key.data(), key.size()},
+                                                          &result)) {
+      return std::nullopt;
+    }
+    return std::string(result.ptr, result.length);
+  }
+
+private:
+  const envoy_dynamic_module_type_runtime_envoy_ptr runtime_;
+};
+
 /**
  * Implements the CommonHandle process-wide callbacks against the C ABI, as a mixin over the
  * handle interface being implemented. Each concrete config handle derives from
@@ -80,6 +109,11 @@ template <class Body> void failClosedVoid(const char* function_name, Body&& body
  */
 template <class Base> class CommonHandleImpl : public Base {
 public:
+  std::shared_ptr<Runtime> getRuntime() override {
+    auto runtime = envoy_dynamic_module_callback_get_runtime();
+    return runtime == nullptr ? nullptr : std::make_shared<RuntimeImpl>(runtime);
+  }
+
   bool getRuntimeBool(std::string_view key, bool default_value) override {
     return envoy_dynamic_module_callback_get_runtime_bool(
         envoy_dynamic_module_type_module_buffer{key.data(), key.size()}, default_value);

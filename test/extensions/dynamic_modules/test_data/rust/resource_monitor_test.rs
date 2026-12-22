@@ -61,7 +61,9 @@ struct RuntimePressureMonitor {
 
 impl ResourceMonitor for RuntimePressureMonitor {
   fn update_resource_usage(&self) -> ResourceMonitorUpdate {
-    ResourceMonitorUpdate::Pressure(get_runtime_number(&self.runtime_key, 0.0))
+    ResourceMonitorUpdate::Pressure(unsafe {
+      Runtime::get().unwrap().get_number(&self.runtime_key, 0.0)
+    })
   }
 }
 
@@ -93,7 +95,7 @@ impl PendingRuntimePressureMonitor {
 impl ResourceMonitor for PendingRuntimePressureMonitor {
   fn update_resource_usage(&self) -> ResourceMonitorUpdate {
     if let Some(sender) = self.sender.lock().unwrap().as_ref() {
-      let _ = sender.send(get_runtime_number(&self.runtime_key, 0.0));
+      let _ = sender.send(unsafe { Runtime::get().unwrap().get_number(&self.runtime_key, 0.0) });
     }
     ResourceMonitorUpdate::Pending
   }

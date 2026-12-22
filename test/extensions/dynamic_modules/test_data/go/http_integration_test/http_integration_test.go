@@ -1837,25 +1837,28 @@ func (p *GenericSecretCallbacksFilter) OnResponseHeaders(headers shared.HeaderMa
 // RuntimeValues
 // -----------------------------------------------------------------------------
 
-// RuntimeValuesConfigFactory reads every runtime type at config creation, which is where the
-// runtime is reachable, and caches the values so the filter can echo them back on the response.
+// RuntimeValuesConfigFactory caches config-time values and retains a runtime handle for live reads
+// on the worker thread.
 type RuntimeValuesConfigFactory struct {
 	shared.EmptyHttpFilterConfigFactory
 }
 
 func (f *RuntimeValuesConfigFactory) Create(handle shared.HttpFilterConfigHandle,
 	config []byte) (shared.HttpFilterFactory, error) {
+	runtime := handle.GetRuntime()
 	return &RuntimeValuesFilterFactory{
-		boolValue:     handle.GetRuntimeBool("test.runtime_bool", false),
-		intValue:      handle.GetRuntimeInt("test.runtime_int", 7),
-		numberValue:   handle.GetRuntimeNumber("test.runtime_number", 0.5),
-		missingBool:   handle.GetRuntimeBool("test.runtime_missing_bool", true),
-		missingInt:    handle.GetRuntimeInt("test.runtime_missing_int", 1234),
-		missingNumber: handle.GetRuntimeNumber("test.runtime_missing_number", 2.5),
+		runtime:       runtime,
+		boolValue:     runtime.GetBool("test.runtime_bool", false),
+		intValue:      runtime.GetInt("test.runtime_int", 7),
+		numberValue:   runtime.GetNumber("test.runtime_number", 0.5),
+		missingBool:   runtime.GetBool("test.runtime_missing_bool", true),
+		missingInt:    runtime.GetInt("test.runtime_missing_int", 1234),
+		missingNumber: runtime.GetNumber("test.runtime_missing_number", 2.5),
 	}, nil
 }
 
 type RuntimeValuesFilterFactory struct {
+	runtime shared.Runtime
 	shared.EmptyHttpFilterFactory
 	boolValue     bool
 	intValue      uint64
@@ -1877,6 +1880,12 @@ type RuntimeValuesFilter struct {
 func (p *RuntimeValuesFilter) OnResponseHeaders(headers shared.HeaderMap,
 	endOfStream bool) shared.HeadersStatus {
 	f := p.factory
+	headers.Set("x-worker-runtime-bool", strconv.FormatBool(f.runtime.GetBool("test.runtime_bool", false)))
+	headers.Set("x-worker-runtime-int", strconv.FormatUint(f.runtime.GetInt("test.runtime_int", 7), 10))
+	headers.Set("x-worker-runtime-number", strconv.FormatFloat(f.runtime.GetNumber("test.runtime_number", 0.5), 'g', -1, 64))
+	text, _ := f.runtime.GetString("test.runtime_string")
+	headers.Set("x-worker-runtime-string", text)
+	headers.Set("x-worker-runtime-missing-int", strconv.FormatUint(f.runtime.GetInt("test.runtime_missing_int", 1234), 10))
 	headers.Set("x-runtime-bool", strconv.FormatBool(f.boolValue))
 	headers.Set("x-runtime-int", strconv.FormatUint(f.intValue, 10))
 	headers.Set("x-runtime-number", strconv.FormatFloat(f.numberValue, 'g', -1, 64))

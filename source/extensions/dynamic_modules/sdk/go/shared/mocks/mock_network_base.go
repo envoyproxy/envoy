@@ -1044,6 +1044,20 @@ func (mr *MockNetworkFilterConfigHandleMockRecorder) GetLoadShedPoint(name any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetLoadShedPoint", reflect.TypeOf((*MockNetworkFilterConfigHandle)(nil).GetLoadShedPoint), name)
 }
 
+// GetRuntime mocks base method.
+func (m *MockNetworkFilterConfigHandle) GetRuntime() shared.Runtime {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetRuntime")
+	ret0, _ := ret[0].(shared.Runtime)
+	return ret0
+}
+
+// GetRuntime indicates an expected call of GetRuntime.
+func (mr *MockNetworkFilterConfigHandleMockRecorder) GetRuntime() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRuntime", reflect.TypeOf((*MockNetworkFilterConfigHandle)(nil).GetRuntime))
+}
+
 // GetRuntimeBool mocks base method.
 func (m *MockNetworkFilterConfigHandle) GetRuntimeBool(key string, defaultValue bool) bool {
 	m.ctrl.T.Helper()

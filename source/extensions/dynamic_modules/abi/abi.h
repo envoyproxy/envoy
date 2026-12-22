@@ -867,6 +867,49 @@ bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(
 
 // ----------------------------- Runtime -----------------------------------
 //
+// A borrowed handle to the server's runtime loader. Acquire it on the main thread while creating
+// a module configuration, retain it in that configuration, and pass it to the handle-based getters
+// from the main thread or an Envoy worker of the same server. The handle does not own the runtime:
+// it must not be used after the server shuts down or from a thread started by the module.
+typedef void* envoy_dynamic_module_type_runtime_envoy_ptr;
+
+/**
+ * Returns the current server's runtime handle, or nullptr if no server context is available on
+ * this thread. Call this on the main thread after runtime initialization, such as in a config-new
+ * hook. No allocation or release is needed. The returned handle is valid until server shutdown.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_runtime_envoy_ptr envoy_dynamic_module_callback_get_runtime(void);
+
+/**
+ * The handle-based getters read the calling thread's current snapshot, including RTDS and admin
+ * updates once Envoy delivers them to that thread. They do not cache values in the handle.
+ *
+ * runtime must be nullptr or a handle returned by envoy_dynamic_module_callback_get_runtime for
+ * the calling thread's server. A non-null handle may only be used during an event on that server's
+ * main or worker threads, before thread-local teardown. A null handle returns default_value.
+ * Keys and type conversions have the same semantics as the original runtime getters below.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_get_runtime_bool_v2(
+    envoy_dynamic_module_type_runtime_envoy_ptr runtime,
+    envoy_dynamic_module_type_module_buffer key, bool default_value);
+
+/** See envoy_dynamic_module_callback_get_runtime_bool_v2. */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+uint64_t envoy_dynamic_module_callback_get_runtime_int_v2(
+    envoy_dynamic_module_type_runtime_envoy_ptr runtime,
+    envoy_dynamic_module_type_module_buffer key, uint64_t default_value);
+
+/** See envoy_dynamic_module_callback_get_runtime_bool_v2. */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+double envoy_dynamic_module_callback_get_runtime_number_v2(
+    envoy_dynamic_module_type_runtime_envoy_ptr runtime,
+    envoy_dynamic_module_type_module_buffer key, double default_value);
+
+// The original bool/int/number callbacks below are retained for ABI compatibility. They only
+// reach the runtime on the main thread; use the handle-based callbacks for worker-thread reads.
+//
 // The callbacks in this section each read a single value from the Envoy runtime, i.e. the layered
 // key/value configuration described by the `layered_runtime` bootstrap option, including RTDS
 // layers and values set through the admin `/runtime_modify` endpoint. They differ only in the type
@@ -884,6 +927,9 @@ bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(
 // with envoy_dynamic_module_callback_get_runtime_bool instead.
 
 /**
+ * @deprecated Use envoy_dynamic_module_callback_get_runtime_bool_v2 with a runtime handle.
+ * This callback is retained until at least Envoy 1.45.0.
+ *
  * envoy_dynamic_module_callback_get_runtime_bool is called by the module to read a runtime value
  * as a boolean.
  *
@@ -897,6 +943,9 @@ bool envoy_dynamic_module_callback_get_runtime_bool(envoy_dynamic_module_type_mo
                                                     bool default_value);
 
 /**
+ * @deprecated Use envoy_dynamic_module_callback_get_runtime_int_v2 with a runtime handle.
+ * This callback is retained until at least Envoy 1.45.0.
+ *
  * envoy_dynamic_module_callback_get_runtime_int is called by the module to read a runtime value as
  * an unsigned integer.
  *
@@ -917,6 +966,9 @@ uint64_t envoy_dynamic_module_callback_get_runtime_int(envoy_dynamic_module_type
                                                        uint64_t default_value);
 
 /**
+ * @deprecated Use envoy_dynamic_module_callback_get_runtime_number_v2 with a runtime handle.
+ * This callback is retained until at least Envoy 1.45.0.
+ *
  * envoy_dynamic_module_callback_get_runtime_number is called by the module to read a runtime value
  * as a double.
  *
@@ -939,6 +991,9 @@ double envoy_dynamic_module_callback_get_runtime_number(envoy_dynamic_module_typ
  * boolean has a text too, for example "80" or "true", so this reads a value of any type. Unlike the
  * callbacks above it takes no default value: the result tells whether the key has a value.
  *
+ * Uses the same handle and threading requirements as
+ * envoy_dynamic_module_callback_get_runtime_bool_v2.
+ * @param runtime is the borrowed runtime handle, or nullptr.
  * @param key is the runtime key to look up.
  * @param result is the pointer to the buffer variable where the text of the value will be stored.
  * It is left untouched when this returns false.
@@ -952,6 +1007,7 @@ double envoy_dynamic_module_callback_get_runtime_number(envoy_dynamic_module_typ
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_get_runtime_string(
+    envoy_dynamic_module_type_runtime_envoy_ptr runtime,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
 
 // ----------------------------- Function Registry -----------------------------

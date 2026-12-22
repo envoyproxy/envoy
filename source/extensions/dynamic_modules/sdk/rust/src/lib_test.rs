@@ -191,6 +191,42 @@ fn module_buffer_to_string(key: abi::envoy_dynamic_module_type_module_buffer) ->
 }
 
 #[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_runtime(
+) -> abi::envoy_dynamic_module_type_runtime_envoy_ptr {
+  std::ptr::dangling_mut::<u8>() as _
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_runtime_bool_v2(
+  runtime: abi::envoy_dynamic_module_type_runtime_envoy_ptr,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  default_value: bool,
+) -> bool {
+  assert_eq!(runtime, envoy_dynamic_module_callback_get_runtime());
+  envoy_dynamic_module_callback_get_runtime_bool(key, default_value)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_runtime_int_v2(
+  runtime: abi::envoy_dynamic_module_type_runtime_envoy_ptr,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  default_value: u64,
+) -> u64 {
+  assert_eq!(runtime, envoy_dynamic_module_callback_get_runtime());
+  envoy_dynamic_module_callback_get_runtime_int(key, default_value)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_runtime_number_v2(
+  runtime: abi::envoy_dynamic_module_type_runtime_envoy_ptr,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  default_value: f64,
+) -> f64 {
+  assert_eq!(runtime, envoy_dynamic_module_callback_get_runtime());
+  envoy_dynamic_module_callback_get_runtime_number(key, default_value)
+}
+
+#[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_get_runtime_bool(
   key: abi::envoy_dynamic_module_type_module_buffer,
   default_value: bool,
@@ -237,9 +273,11 @@ static MOCK_RUNTIME_STRING_RESULT: std::sync::Mutex<String> = std::sync::Mutex::
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_get_runtime_string(
+  runtime: abi::envoy_dynamic_module_type_runtime_envoy_ptr,
   key: abi::envoy_dynamic_module_type_module_buffer,
   result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
 ) -> bool {
+  assert_eq!(runtime, envoy_dynamic_module_callback_get_runtime());
   let guard = MOCK_RUNTIME_STRINGS.lock().unwrap();
   let Some(value) = guard
     .as_ref()
@@ -266,15 +304,22 @@ fn test_runtime_string_callback() {
     ("some.empty".to_string(), String::new()),
   ]));
   assert_eq!(
-    get_runtime_string("some.mapping").as_deref(),
+    unsafe { Runtime::get().unwrap().get_string("some.mapping") }.as_deref(),
     Some("80:15100,8080:15101")
   );
   // A key that exists with an empty text is not a missing key.
-  assert_eq!(get_runtime_string("some.empty").as_deref(), Some(""));
-  assert_eq!(get_runtime_string("missing.key"), None);
+  assert_eq!(
+    unsafe { Runtime::get().unwrap().get_string("some.empty") }.as_deref(),
+    Some("")
+  );
+  assert_eq!(
+    unsafe { Runtime::get().unwrap().get_string("missing.key") },
+    None
+  );
 }
 
 #[test]
+#[allow(deprecated)] // Exercises the released, context-free SDK functions.
 fn test_runtime_callbacks() {
   *MOCK_RUNTIME_BOOLS.lock().unwrap() = Some(std::collections::HashMap::from([
     ("some.flag".to_string(), true),
@@ -332,6 +377,15 @@ crate::ffi_export! {
   unsafe fn ffi_export_test_unsafe_void_hook() {
     panic!("boom");
   }
+}
+
+#[test]
+fn test_runtime_handle_callbacks() {
+  let runtime = Runtime::get().unwrap();
+  // A retained handle forwards the caller's defaults and does not need to be reacquired.
+  assert!(unsafe { runtime.get_bool("handle.missing", true) });
+  assert_eq!(unsafe { runtime.get_int("handle.missing", 1234) }, 1234);
+  assert_eq!(unsafe { runtime.get_number("handle.missing", 2.5) }, 2.5);
 }
 
 #[test]

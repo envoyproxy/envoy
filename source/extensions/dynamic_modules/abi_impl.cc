@@ -180,6 +180,35 @@ bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(
 
 // ---------------------- Runtime callbacks --------------------------------
 
+envoy_dynamic_module_type_runtime_envoy_ptr envoy_dynamic_module_callback_get_runtime() {
+  auto* context = Envoy::Server::Configuration::ServerFactoryContextInstance::getExisting();
+  return context == nullptr ? nullptr : &context->runtime();
+}
+
+bool envoy_dynamic_module_callback_get_runtime_bool_v2(
+    envoy_dynamic_module_type_runtime_envoy_ptr runtime,
+    envoy_dynamic_module_type_module_buffer key, bool default_value) {
+  return runtime == nullptr ? default_value
+                            : static_cast<Envoy::Runtime::Loader*>(runtime)->snapshot().getBoolean(
+                                  absl::string_view(key.ptr, key.length), default_value);
+}
+
+uint64_t envoy_dynamic_module_callback_get_runtime_int_v2(
+    envoy_dynamic_module_type_runtime_envoy_ptr runtime,
+    envoy_dynamic_module_type_module_buffer key, uint64_t default_value) {
+  return runtime == nullptr ? default_value
+                            : static_cast<Envoy::Runtime::Loader*>(runtime)->snapshot().getInteger(
+                                  absl::string_view(key.ptr, key.length), default_value);
+}
+
+double envoy_dynamic_module_callback_get_runtime_number_v2(
+    envoy_dynamic_module_type_runtime_envoy_ptr runtime,
+    envoy_dynamic_module_type_module_buffer key, double default_value) {
+  return runtime == nullptr ? default_value
+                            : static_cast<Envoy::Runtime::Loader*>(runtime)->snapshot().getDouble(
+                                  absl::string_view(key.ptr, key.length), default_value);
+}
+
 bool envoy_dynamic_module_callback_get_runtime_bool(envoy_dynamic_module_type_module_buffer key,
                                                     bool default_value) {
   const auto snapshot = currentRuntimeSnapshot();
@@ -208,12 +237,13 @@ double envoy_dynamic_module_callback_get_runtime_number(envoy_dynamic_module_typ
 }
 
 bool envoy_dynamic_module_callback_get_runtime_string(
+    envoy_dynamic_module_type_runtime_envoy_ptr runtime,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result) {
-  const auto snapshot = currentRuntimeSnapshot();
-  if (!snapshot.has_value()) {
+  if (runtime == nullptr) {
     return false;
   }
-  const auto value = snapshot->get(absl::string_view(key.ptr, key.length));
+  const auto value = static_cast<Envoy::Runtime::Loader*>(runtime)->snapshot().get(
+      absl::string_view(key.ptr, key.length));
   if (!value.has_value()) {
     return false;
   }

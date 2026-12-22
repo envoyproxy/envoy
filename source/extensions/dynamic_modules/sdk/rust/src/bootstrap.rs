@@ -832,7 +832,7 @@ pub enum RuntimeValue {
   /// Any other number, as read by [`crate::get_runtime_number`].
   Number(f64),
   /// A non-empty string that reads as neither a number nor a boolean, as read by
-  /// [`crate::get_runtime_string`]. The text of a structured value that is not a fractional
+  /// [`crate::Runtime::get_string`]. The text of a structured value that is not a fractional
   /// percent is unspecified.
   String(String),
 }
