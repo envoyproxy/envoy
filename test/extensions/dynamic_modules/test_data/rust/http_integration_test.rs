@@ -205,8 +205,8 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
       config_info_enabled: is_log_enabled(envoy_dynamic_module_type_log_level::Info),
       config_error_enabled: is_log_enabled(envoy_dynamic_module_type_log_level::Error),
     })),
-    // The runtime is only reachable from the main thread, which is where config creation runs,
-    // so every value is read here and cached on the config.
+    // Every value is read here, on the main thread where config creation runs, and cached on the
+    // config.
     "runtime_values" => Some(Box::new(RuntimeValuesFilterConfig {
       bool_value: get_runtime_bool("test.runtime_bool", false),
       int_value: get_runtime_int("test.runtime_int", 7),

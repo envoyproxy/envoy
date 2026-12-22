@@ -2039,9 +2039,9 @@ TEST_P(DynamicModulesIntegrationTest, ListMetadataCallbacks) {
 
 // Reads every runtime type through the module's SDK and confirms both paths: a key present in the
 // static runtime layer yields its configured value, and an absent key yields the default the module
-// passed in. The module reads these while its config is being created, which is the only place the
-// runtime is reachable, so this also pins that config creation runs where the server context is
-// installed.
+// passed in. The module reads these while its config is being created on the main thread, and the
+// Go module also reads them again from its response hook on the worker thread, which must see the
+// same runtime rather than the defaults.
 TEST_P(DynamicModulesIntegrationTest, RuntimeValues) {
   config_helper_.addRuntimeOverride("test.runtime_bool", "true");
   config_helper_.addRuntimeOverride("test.runtime_int", "42");
@@ -2076,6 +2076,24 @@ TEST_P(DynamicModulesIntegrationTest, RuntimeValues) {
   EXPECT_EQ("true", header("x-runtime-missing-bool"));
   EXPECT_EQ("1234", header("x-runtime-missing-int"));
   EXPECT_EQ("2.5", header("x-runtime-missing-number"));
+
+  if (GetParam() == "go") {
+    // Read on the worker thread that runs the stream: the configured value, not the default.
+    EXPECT_EQ("42", header("x-worker-runtime-int"));
+    EXPECT_EQ("1234", header("x-worker-runtime-missing-int"));
+
+    // A change through the admin layer reaches the worker on the next stream, so the read is live
+    // rather than a copy taken when the runtime was first registered.
+    auto modify = IntegrationUtil::makeSingleRequest(lookupPort("admin"), "POST",
+                                                     "/runtime_modify?test.runtime_int=43", "",
+                                                     Http::CodecType::HTTP1, version_);
+    ASSERT_TRUE(modify->complete());
+    EXPECT_EQ("200", modify->headers().getStatusValue());
+    response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
+    EXPECT_EQ("43", header("x-worker-runtime-int"));
+    // The value read at config creation stays cached.
+    EXPECT_EQ("42", header("x-runtime-int"));
+  }
 }
 
 class DynamicModulesLoadShedPointIntegrationTest : public BaseOverloadIntegrationTest,

@@ -1837,8 +1837,9 @@ func (p *GenericSecretCallbacksFilter) OnResponseHeaders(headers shared.HeaderMa
 // RuntimeValues
 // -----------------------------------------------------------------------------
 
-// RuntimeValuesConfigFactory reads every runtime type at config creation, which is where the
-// runtime is reachable, and caches the values so the filter can echo them back on the response.
+// RuntimeValuesConfigFactory reads every runtime type at config creation and caches the values so
+// the filter can echo them back on the response, and keeps its handle to read one again from the
+// worker thread of each stream.
 type RuntimeValuesConfigFactory struct {
 	shared.EmptyHttpFilterConfigFactory
 }
@@ -1852,11 +1853,14 @@ func (f *RuntimeValuesConfigFactory) Create(handle shared.HttpFilterConfigHandle
 		missingBool:   handle.GetRuntimeBool("test.runtime_missing_bool", true),
 		missingInt:    handle.GetRuntimeInt("test.runtime_missing_int", 1234),
 		missingNumber: handle.GetRuntimeNumber("test.runtime_missing_number", 2.5),
+		configHandle:  handle,
 	}, nil
 }
 
 type RuntimeValuesFilterFactory struct {
 	shared.EmptyHttpFilterFactory
+	// Kept from config creation to read the runtime again on the worker thread of a stream.
+	configHandle  shared.HttpFilterConfigHandle
 	boolValue     bool
 	intValue      uint64
 	numberValue   float64
@@ -1883,6 +1887,11 @@ func (p *RuntimeValuesFilter) OnResponseHeaders(headers shared.HeaderMap,
 	headers.Set("x-runtime-missing-bool", strconv.FormatBool(f.missingBool))
 	headers.Set("x-runtime-missing-int", strconv.FormatUint(f.missingInt, 10))
 	headers.Set("x-runtime-missing-number", strconv.FormatFloat(f.missingNumber, 'g', -1, 64))
+	// These run on the worker thread of the stream.
+	headers.Set("x-worker-runtime-int",
+		strconv.FormatUint(f.configHandle.GetRuntimeInt("test.runtime_int", 7), 10))
+	headers.Set("x-worker-runtime-missing-int",
+		strconv.FormatUint(f.configHandle.GetRuntimeInt("test.runtime_missing_int", 1234), 10))
 	return shared.HeadersStatusContinue
 }
 
