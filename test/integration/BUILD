@@ -947,6 +947,7 @@ envoy_cc_test(
     deps = [
         ":http_protocol_integration_lib",
         ":socket_interface_swap_lib",
+        "//envoy/server:filter_config_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/http:header_map_lib",
         "//source/extensions/filters/http/buffer:config",
@@ -968,6 +969,7 @@ envoy_cc_test(
         "//test/mocks/upstream:retry_priority_factory_mocks",
         "//test/mocks/upstream:retry_priority_mocks",
         "//test/test_common:logging_lib",
+        "//test/test_common:registry_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
         "@abseil-cpp//absl/synchronization",

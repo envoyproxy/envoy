@@ -930,7 +930,7 @@ public:
                               const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                               absl::string_view details);
 
-  void resetStream(StreamResetReason reason, absl::string_view transport_failure_reason);
+  virtual void resetStream(StreamResetReason reason, absl::string_view transport_failure_reason);
 
   // Possibly increases buffer_limit_ to the value of limit.
   void setBufferLimit(uint64_t limit);

@@ -9093,13 +9093,13 @@ enum class BufferedResponseEnd { Headers, Data, Trailers };
 
 class RouterDeferredResetTest
     : public RouterTest,
-      public testing::WithParamInterface<std::tuple<BufferedResponseEnd, bool>> {};
+      public testing::WithParamInterface<std::tuple<BufferedResponseEnd, bool, bool>> {};
 
 INSTANTIATE_TEST_SUITE_P(ResponseEnd, RouterDeferredResetTest,
                          testing::Combine(testing::Values(BufferedResponseEnd::Headers,
                                                           BufferedResponseEnd::Data,
                                                           BufferedResponseEnd::Trailers),
-                                          testing::Bool()));
+                                          testing::Bool(), testing::Bool()));
 
 // Completing the upstream response removes the request and synchronously destroys its filters.
 // Returning from the encoder callback must not deliver the deferred reset and remove it again.
@@ -9125,17 +9125,23 @@ TEST_P(RouterDeferredResetTest, BufferedUpstreamResponseDoesNotRemoveRequestTwic
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http2);
   EXPECT_CALL(callbacks_, addDownstreamWatermarkCallbacks(_));
-  EXPECT_CALL(callbacks_, removeDownstreamWatermarkCallbacks(_));
+  bool watermark_callbacks_removed = false;
+  EXPECT_CALL(callbacks_, removeDownstreamWatermarkCallbacks(_)).WillOnce([&] {
+    watermark_callbacks_removed = true;
+  });
   EXPECT_CALL(callbacks_, resetStream(_, _)).Times(0);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
   Http::TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
-  router_->decodeHeaders(headers, true);
+  router_->decodeHeaders(headers, std::get<2>(GetParam()));
   ASSERT_EQ(1, router_->upstreamRequests().size());
   auto* upstream_request = router_->upstreamRequests().front().get();
   EXPECT_CALL(callbacks_.dispatcher_, deferredDelete_(upstream_request));
+  // Queue a read disable before headers reach the router, including when headers themselves
+  // are held until after the codec reset.
+  upstream_request->readDisableOrDefer(true);
 
   bool response_complete = false;
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
@@ -9171,7 +9177,11 @@ TEST_P(RouterDeferredResetTest, BufferedUpstreamResponseDoesNotRemoveRequestTwic
         Http::TestResponseTrailerMapImpl{{"trailer", "value"}}));
   }
 
+  EXPECT_CALL(encoder.stream_, resetStream(Http::StreamResetReason::RemoteResetNoError));
+  EXPECT_CALL(encoder.stream_, resetStream(Http::StreamResetReason::LocalReset)).Times(0);
   encoder.stream_.resetStream(Http::StreamResetReason::RemoteResetNoError);
+  EXPECT_TRUE(watermark_callbacks_removed);
+  EXPECT_FALSE(filter->callbacks_->upstreamCallbacks()->upstream().has_value());
   EXPECT_FALSE(response_complete);
   EXPECT_FALSE(filters_destroyed);
   EXPECT_EQ(1, router_->upstreamRequests().size());
