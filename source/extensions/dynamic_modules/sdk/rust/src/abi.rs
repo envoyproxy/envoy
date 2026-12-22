@@ -5340,7 +5340,8 @@ unsafe extern "C" {
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @param result_buffer_vector is the pointer to the array of envoy_dynamic_module_type_envoy_buffer
  where the chunks will be stored. The lifetime of the buffer is guaranteed until the end of the
- current callback.
+ current callback, or until
+ envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice takes those bytes.
  @return true if the buffer is available, false otherwise.*/
     pub fn envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -5387,7 +5388,8 @@ unsafe extern "C" {
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @param result_buffer_vector is the pointer to the array of envoy_dynamic_module_type_envoy_buffer
  where the chunks will be stored. The lifetime of the buffer is guaranteed until the end of the
- current callback.
+ current callback, or until
+ envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice takes those bytes.
  @return true if the buffer is available, false otherwise.*/
     pub fn envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -5428,17 +5430,24 @@ unsafe extern "C" {
  envoy_dynamic_module_callback_network_filter_buffer_slice_delete. A module that takes the whole
  buffer calls this until it returns false.
 
- A slice Envoy allocated moves to the module without a copy, as a read by the default socket
- does. Bytes in a slice that Envoy does not own are copied into a new slice first. That covers an
- external fragment added by another filter and a read the io_uring socket hands over as a
- fragment. TLS decrypts into slices Envoy allocated, so a TLS read moves too. Envoy sets the
- slice boundaries, so the module does not choose how many bytes one holds. Handing the bytes
- back to Envoy through a write, an inject or an append copies them.
+ A slice Envoy allocated, such as one the default socket reads into, moves to the module without
+ a copy. Bytes in a slice that Envoy does not own are copied into a new slice first, and Envoy
+ releases the original before this returns. That covers an external fragment added by another
+ filter and a read the io_uring socket hands over as a fragment. TLS decrypts into slices Envoy
+ allocated, so a TLS read moves too. Envoy sets the slice boundaries, so the module does not
+ choose how many bytes one holds. Handing the bytes back to Envoy through a write, an inject or an
+ append copies them.
+
+ After a take only data refers to the taken bytes. A chunk that
+ envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks returned over them must not
+ be used again, since a copied slice's original is already gone, so a module gets the chunks again
+ after a take.
 
  Taking bytes out of the read buffer lowers its length as a drain does, so it can re-enable
  reading once the buffer falls below its low watermark. From then on the connection's buffer
  limit and memory accounting no longer cover the slice, so a module that keeps slices bounds them
- itself. A slice keeps its whole allocation, which can be 16 KiB for a read of one byte, so a
+ itself, such as with envoy_dynamic_module_callback_network_filter_read_disable until it frees
+ some. A slice keeps its whole allocation, which can be 16 KiB for a read of one byte, so a
  module bounds the number of slices it keeps, or copies short ones out and deletes them.
 
  This is valid wherever envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks is,

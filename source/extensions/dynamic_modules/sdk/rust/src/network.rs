@@ -338,7 +338,8 @@ pub trait EnvoyNetworkFilter {
   /// them.
   ///
   /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and the
-  /// connection's buffer limit and memory accounting no longer cover what the filter keeps. A
+  /// connection's buffer limit and memory accounting no longer cover what the filter keeps, so
+  /// bound it, such as with [`EnvoyNetworkFilter::read_disable`] until the filter drops some. A
   /// slice keeps its whole allocation, which can be 16 KiB for a read of one byte, so bound the
   /// number of slices a filter keeps, or copy short ones out and drop them.
   ///
@@ -1532,7 +1533,8 @@ impl std::ops::Deref for EnvoyBufferSlice {
     if self.length == 0 {
       return &[];
     }
-    // SAFETY: Envoy keeps `length` bytes at `data` alive until this value deletes the slice.
+    // SAFETY: `length` bytes at `data` stay alive until `release` runs in `drop`, whether Envoy or
+    // `new_for_test` allocated them.
     unsafe { std::slice::from_raw_parts(self.data, self.length) }
   }
 }
@@ -1542,8 +1544,8 @@ impl std::ops::DerefMut for EnvoyBufferSlice {
     if self.length == 0 {
       return &mut [];
     }
-    // SAFETY: The bytes are writable and owned by this value alone, as `Deref` states, and
-    // `&mut self` makes this the only reference to them.
+    // SAFETY: The bytes stay alive as `Deref` states. They are writable and nothing but this value
+    // refers to them, as the `Send` impl states, and `&mut self` makes this the only reference.
     unsafe { std::slice::from_raw_parts_mut(self.data, self.length) }
   }
 }

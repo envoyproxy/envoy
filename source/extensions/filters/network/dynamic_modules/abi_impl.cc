@@ -166,6 +166,10 @@ bool takeFrontSlice(Buffer::Instance* buffer,
     return false;
   }
   Buffer::SliceDataPtr slice = buffer->extractMutableFrontSlice();
+  // A drain also releases the zero-length fragments that now lead the buffer, such as the one the
+  // HTTP/1 codec adds to count a written response, and once the buffer is empty no later take
+  // reaches them. A drain of no bytes releases only those.
+  buffer->drain(0);
   const absl::Span<uint8_t> bytes = slice->getMutableData();
   data->ptr = reinterpret_cast<char*>(bytes.data());
   data->length = bytes.size();

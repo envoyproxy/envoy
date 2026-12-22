@@ -4546,7 +4546,8 @@ fn test_take_write_buffer_front_slice() {
 
 #[test]
 fn test_buffer_slice_with_no_bytes() {
-  // An empty slice may come with a null pointer, which must not reach `from_raw_parts`.
+  // Envoy never hands over an empty slice, but one with a null pointer must still not reach
+  // `from_raw_parts`.
   let raw = Box::into_raw(Box::new(b"".to_vec()))
     as abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr;
   let mut slice = EnvoyBufferSlice::from_raw(

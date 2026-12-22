@@ -553,6 +553,66 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSlice) {
   filter_->setCurrentWriteBufferForTest(nullptr);
 }
 
+// A drain releases the zero-length fragments behind the bytes it drains, so a take does too. The
+// fragment between the two slices is released by the first take, not by the second.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceReleasesEmptyFragment) {
+  bool released = false;
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest("first");
+  buffer.addBufferFragment(
+      *Buffer::OwnedBufferFragmentImpl::create(
+           absl::string_view(),
+           [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
+             released = true;
+             delete fragment;
+           })
+           .release());
+  buffer.appendSliceForTest("second");
+  filter_->setCurrentReadBufferForTest(&buffer);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeReadSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_EQ("first", absl::string_view(data.ptr, data.length));
+  EXPECT_TRUE(released);
+  EXPECT_EQ(1, buffer.sliceCount());
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+// The HTTP/1 codec ends each response with a zero-length fragment, whose release counts the
+// response as written. Taking every slice of the response runs its drain trackers and releases
+// that fragment, as draining it would.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceReleasesResponseEnd) {
+  bool drained = false;
+  bool released = false;
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest("response");
+  buffer.addDrainTracker([&drained]() { drained = true; });
+  buffer.addBufferFragment(
+      *Buffer::OwnedBufferFragmentImpl::create(
+           absl::string_view(),
+           [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
+             released = true;
+             delete fragment;
+           })
+           .release());
+  filter_->setCurrentWriteBufferForTest(&buffer);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeWriteSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_EQ("response", absl::string_view(data.ptr, data.length));
+  EXPECT_EQ(nullptr, takeWriteSlice(&data));
+  EXPECT_TRUE(drained);
+  EXPECT_TRUE(released);
+  EXPECT_EQ(0, buffer.sliceCount());
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  filter_->setCurrentWriteBufferForTest(nullptr);
+}
+
 // The write buffer is gone again once on_write returns.
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceAfterOnWrite) {
   Buffer::OwnedImpl buffer("response");
