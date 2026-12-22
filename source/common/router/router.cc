@@ -7,12 +7,14 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/timer.h"
 #include "envoy/grpc/status.h"
 #include "envoy/http/conn_pool.h"
 #include "envoy/runtime/runtime.h"
+#include "envoy/stream_info/filter_state.h"
 #include "envoy/upstream/cluster_manager.h"
 #include "envoy/upstream/health_check_host_monitor.h"
 #include "envoy/upstream/upstream.h"
@@ -366,6 +368,14 @@ FilterUtility::finalHedgingParams(const RouteEntry& route,
   return hedging_params;
 }
 
+Filter::Filter(const FilterConfigSharedPtr& config, FilterStats& stats)
+    : config_(config), stats_(stats),
+      reject_early_connect_data_enabled_(config->reject_connect_request_early_data_),
+      drop_kept_body_(ENVOY_RUNTIME_FEATURE_ENABLED(
+          "envoy.reloadable_features.filter_manager_per_filter_buffer")),
+      refresh_transport_and_lb_on_retry_(ENVOY_RUNTIME_FEATURE_ENABLED(
+          "envoy.reloadable_features.router_refresh_transport_and_lb_on_retry")) {}
+
 Filter::~Filter() {
   // Upstream resources should already have been cleaned.
   ASSERT(upstream_requests_.empty());
@@ -426,7 +436,7 @@ void Filter::chargeUpstreamCode(uint64_t response_status_code,
       cluster_->loadReportStats().upstream_rq_dropped_.inc();
     }
     if (upstream_host && Http::CodeUtility::is5xx(response_status_code)) {
-      upstream_host->stats().rq_error_.inc();
+      Upstream::HostUtility::chargeRequestError(*upstream_host);
     }
   }
 }
@@ -680,50 +690,7 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
                                        !config_->suppress_envoy_headers_);
 
   // Fetch a connection pool for the upstream cluster.
-  const auto& upstream_http_protocol_options =
-      cluster_->httpProtocolOptions().upstreamHttpProtocolOptions();
-  if (upstream_http_protocol_options && (upstream_http_protocol_options->auto_sni() ||
-                                         upstream_http_protocol_options->auto_san_validation())) {
-    // Default the header to Host/Authority header.
-    absl::string_view header_value = headers.getHostValue();
-
-    // Check whether `override_auto_sni_header` is specified.
-    if (const auto& override_header = upstream_http_protocol_options->override_auto_sni_header();
-        !override_header.empty()) {
-      // Use the header value from `override_auto_sni_header` to set the SNI value.
-      const auto override_header_value = headers.get(Http::LowerCaseString(override_header));
-      if (override_header_value.size() > 1) {
-        ENVOY_STREAM_LOG(info, "Multiple values for auto sni header '{}' and use the first one",
-                         *callbacks_, override_header);
-      }
-      if (!override_header_value.empty() && !override_header_value[0]->value().empty()) {
-        header_value = override_header_value[0]->value().getStringView();
-      }
-    }
-
-    auto& filter_state = callbacks_->streamInfo().filterState();
-
-    // Parse the authority header value to extract the host and check if it's an IP address.
-    const auto parsed_authority = Http::Utility::parseAuthority(header_value);
-
-    if (!parsed_authority.is_ip_address_ && upstream_http_protocol_options->auto_sni() &&
-        !filter_state->hasIndexedData(StreamInfo::FilterStateIndex::UpstreamServerName)) {
-      filter_state->setIndexedData<StreamInfo::FilterStateIndex::UpstreamServerName>(
-          std::make_shared<Network::UpstreamServerName>(parsed_authority.host_),
-          StreamInfo::FilterState::LifeSpan::FilterChain);
-    }
-
-    if (upstream_http_protocol_options->auto_san_validation() &&
-        !filter_state->hasIndexedData(StreamInfo::FilterStateIndex::UpstreamSubjectAltNames)) {
-      filter_state->setIndexedData<StreamInfo::FilterStateIndex::UpstreamSubjectAltNames>(
-          std::make_shared<Network::UpstreamSubjectAltNames>(
-              std::vector<std::string>{std::string(parsed_authority.host_)}),
-          StreamInfo::FilterState::LifeSpan::FilterChain);
-    }
-  }
-
-  transport_socket_options_ = Network::TransportSocketOptionsUtility::fromFilterState(
-      *callbacks_->streamInfo().filterState());
+  updateUpstreamTransportSocketOptions(headers);
 
   if (auto downstream_connection = downstreamConnection(); downstream_connection != nullptr) {
     if (auto typed_state = downstream_connection->streamInfo()
@@ -786,7 +753,7 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
       ENVOY_STREAM_LOG(debug, "Continuing stream now that host resolution is complete\n",
                        *callbacks_);
       callbacks_->continueDecoding();
-    } else {
+    } else if (!destroyed_) {
       ENVOY_STREAM_LOG(debug, "Aborting stream after host resolution is complete\n", *callbacks_);
     }
   });
@@ -923,10 +890,18 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
       static_cast<bool>(upstream_half_close_enabled_) /*enable_half_close*/);
   LinkedList::moveIntoList(std::move(upstream_request), upstream_requests_);
   upstream_requests_.front()->acceptHeadersFromRouter(end_stream);
+  if (destroyed_) {
+    return false;
+  }
+
+  // An upstream HTTP filter local reply that is not retried completes the downstream response and
+  // cleans up the upstream request before acceptHeadersFromRouter() returns.
+  const bool response_completed_by_upstream_local_reply = responseCompletedWithoutUpstreamRequest();
 
   // If the upstream HTTP filters dropped this request by sending a local reply, we should not
   // start any shadow streams since the request won't be proxied upstream.
-  if (saw_local_reply_) {
+  if (saw_local_reply_ || response_completed_by_upstream_local_reply ||
+      (!upstream_requests_.empty() && upstream_requests_.front()->sentLocalReply())) {
     active_shadow_policies.clear();
   }
 
@@ -964,10 +939,17 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
       // NOLINTNEXTLINE(bugprone-use-after-move)
       shadow_headers = Http::createHeaderMap<Http::RequestHeaderMapImpl>(*original_shadow_headers);
     }
+    if (shadow_policy.timeout().has_value() || shadow_policy.retryPolicy() != nullptr) {
+      // With respect_expected_rq_timeout, the mirror's router would take its timeout from the
+      // headers of the primary request, which may hold the primary's per try timeout, instead of
+      // the timeout covering all the mirror attempts. The header mutations can still set them.
+      shadow_headers->removeEnvoyExpectedRequestTimeoutMs();
+      shadow_headers->removeEnvoyUpstreamRequestTimeoutMs();
+    }
     applyShadowPolicyHeaders(shadow_policy, *shadow_headers);
     auto options =
         Http::AsyncClient::RequestOptions()
-            .setTimeout(timeout_.global_timeout_)
+            .setTimeout(shadow_policy.timeout().value_or(timeout_.global_timeout_))
             .setParentSpan(callbacks_->activeSpan())
             .setChildSpanName("mirror")
             .setSampled(shadow_policy.traceSampled())
@@ -984,6 +966,11 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
             .setDiscardResponseBody(true)
             .setFilterConfig(config_)
             .setParentContext(Http::AsyncClient::ParentContext{&callbacks_->streamInfo()});
+    if (shadow_policy.retryPolicy() != nullptr) {
+      // TODO(wdauchy): share the body with the primary's buffer, e.g. via ref-counted read-only
+      // slices, instead of a copy per mirror.
+      options.setRetryPolicy(shadow_policy.retryPolicy()).setBufferBodyForRetry(!end_stream);
+    }
 
     // The last policy can move the metadata since no later policy needs it.
     if (shadow_metadata.has_value()) {
@@ -1019,8 +1006,10 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
   }
 
   // If this was called due to asynchronous host selection, the caller should continueDecoding
-  // if and only if we did not send a local reply.
-  return !saw_local_reply_;
+  // if and only if neither the router nor an upstream HTTP filter sent a local reply that
+  // completed the response.
+  return !saw_local_reply_ &&
+         (!response_completed_by_upstream_local_reply || upstream_half_close_enabled_);
 }
 
 GenericConnPoolPtr Filter::createConnPool(Upstream::ThreadLocalCluster& cluster,
@@ -1174,7 +1163,8 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
   const bool redirect_enabled = route_entry_ && route_entry_->internalRedirectPolicy().enabled();
   const uint64_t effective_buffer_limit = calculateEffectiveBufferLimit();
 
-  bool buffering = (retry_enabled || redirect_enabled) && (!request_buffer_overflowed_);
+  bool buffering = (retry_enabled || redirect_enabled) && (!request_buffer_overflowed_) &&
+                   !responseCompletedWithoutUpstreamRequest();
 
   // Check if we would exceed buffer limits, regardless of current buffering state
   // This ensures error details are set even if retry state was cleared due to upstream reset.
@@ -1240,21 +1230,35 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
     if (!upstream_requests_.empty()) {
       Buffer::OwnedImpl copy(data);
       upstream_requests_.front()->acceptDataFromRouter(copy, end_stream);
+      if (destroyed_) {
+        return Http::FilterDataStatus::StopIterationNoBuffer;
+      }
     }
 
-    // If we are potentially going to retry or buffer shadow this request we need to buffer.
-    // This will not cause the connection manager to 413 because before we hit the
-    // buffer limit we give up on retries and buffering. We must buffer using addDecodedData()
-    // so that all buffered data is available by the time we do request complete processing and
-    // potentially shadow. Additionally, we can't do a copy here because there's a check down
-    // this stack for whether `data` is the same buffer as already buffered data.
-    const uint64_t length_before_keeping = getLength(callbacks_->decodingBuffer());
-    callbacks_->addDecodedData(data, true);
-    kept_body_length_ += getLength(callbacks_->decodingBuffer()) - length_before_keeping;
+    if (responseCompletedWithoutUpstreamRequest()) {
+      // An upstream HTTP filter local reply completed the response during acceptDataFromRouter().
+      // Drop any body buffered on earlier frames instead of keeping this frame.
+      dropKeptBody(callbacks_->decodingBuffer(), data);
+    } else {
+      // If we are potentially going to retry or redirect this request we need to buffer.
+      // This will not cause the connection manager to 413 because before we hit the
+      // buffer limit we give up on retries and buffering. We must buffer using addDecodedData()
+      // so that all buffered data is available by the time we do request complete processing and
+      // potentially shadow. Additionally, we can't do a copy here because there's a check down
+      // this stack for whether `data` is the same buffer as already buffered data.
+      const uint64_t length_before_keeping = getLength(callbacks_->decodingBuffer());
+      callbacks_->addDecodedData(data, true);
+      kept_body_length_ += getLength(callbacks_->decodingBuffer()) - length_before_keeping;
+    }
   } else {
     if (!upstream_requests_.empty()) {
       upstream_requests_.front()->acceptDataFromRouter(data, end_stream);
-    } else {
+      // An upstream HTTP filter local reply can reset or complete the downstream stream and
+      // destroy this filter before acceptDataFromRouter() returns.
+      if (destroyed_) {
+        return Http::FilterDataStatus::StopIterationNoBuffer;
+      }
+    } else if (!responseCompletedWithoutUpstreamRequest()) {
       // not buffering any data for retry, shadow, and internal redirect, and there will be
       // no more upstream request, abort the request and clean up.
       cleanup();
@@ -1305,6 +1309,11 @@ Http::FilterTrailersStatus Filter::decodeTrailers(Http::RequestTrailerMap& trail
   downstream_trailers_ = &trailers;
   if (!upstream_requests_.empty()) {
     upstream_requests_.front()->acceptTrailersFromRouter(trailers);
+    // An upstream HTTP filter local reply can reset or complete the downstream stream and destroy
+    // this filter before acceptTrailersFromRouter() returns.
+    if (destroyed_) {
+      return Http::FilterTrailersStatus::StopIteration;
+    }
   }
 
   const size_t shadow_count = shadow_streams_.size();
@@ -1438,8 +1447,12 @@ void Filter::onRequestComplete() {
   Event::Dispatcher& dispatcher = callbacks_->dispatcher();
   downstream_request_complete_time_ = dispatcher.timeSource().monotonicTime();
 
-  // Possible that we got an immediate reset.
-  if (!upstream_requests_.empty()) {
+  // Possible that we got an immediate reset. An upstream HTTP filter local reply on the last
+  // request frame can also be retried synchronously, leaving no upstream request but a pending
+  // retry. A retry waiting for its backoff timer still needs the global timeout, which
+  // continueDoRetry() does not arm. completeRetry() cancels the backoff timer but does not clear
+  // pending_retries_, hence the retry_complete_ check.
+  if (!upstream_requests_.empty() || (pending_retries_ > 0 && !retry_complete_)) {
     // Even if we got an immediate reset, we could still shadow, but that is a riskier change and
     // seems unnecessary right now.
     if (timeout_.global_timeout_.count() > 0 && !response_timeout_) {
@@ -1456,6 +1469,7 @@ void Filter::onRequestComplete() {
 }
 
 void Filter::onDestroy() {
+  destroyed_ = true;
   // Cancel any in-flight host selection
   if (host_selection_cancelable_) {
     host_selection_cancelable_->cancel();
@@ -1470,6 +1484,9 @@ void Filter::onDestroy() {
     shadow_stream->removeWatermarkCallbacks();
     shadow_stream->cancel();
   }
+  // The filter can be destroyed while decodeData() or decodeTrailers() is on the stack. Clear the
+  // list so that they do not touch the cancelled streams again.
+  shadow_streams_.clear();
 
   cleanup();
   retry_state_.reset();
@@ -1485,34 +1502,38 @@ void Filter::onResponseTimeout() {
 
     // We want to record the upstream timeouts and increase the stats counters in all the cases.
     // For example, we also want to record the stats in the case of BiDi streaming APIs where we
-    // might have already seen the headers.
-    cluster_->trafficStats()->upstream_rq_timeout_.inc();
-    if (request_vcluster_) {
-      request_vcluster_->stats().upstream_rq_timeout_.inc();
-    }
-    if (route_stats_context_.has_value()) {
-      route_stats_context_->stats().upstream_rq_timeout_.inc();
-    }
-
-    if (upstream_request->upstreamHost()) {
-      upstream_request->upstreamHost()->stats().rq_timeout_.inc();
-    }
-
-    if (upstream_request->awaitingHeaders()) {
-      if (cluster_->timeoutBudgetStats().has_value()) {
-        // Cancel firing per-try timeout information, because the per-try timeout did not come into
-        // play when the global timeout was hit.
-        upstream_request->recordTimeoutBudget(false);
+    // might have already seen the headers. An upstream HTTP filter local reply never reached the
+    // upstream host, so do not attribute a timeout to the host or cluster when an encoder filter
+    // pauses that local reply until the route timeout fires.
+    if (!upstream_request->sentLocalReply()) {
+      cluster_->trafficStats()->upstream_rq_timeout_.inc();
+      if (request_vcluster_) {
+        request_vcluster_->stats().upstream_rq_timeout_.inc();
+      }
+      if (route_stats_context_.has_value()) {
+        route_stats_context_->stats().upstream_rq_timeout_.inc();
       }
 
-      // If this upstream request already hit a "soft" timeout, then it
-      // already recorded a timeout into outlier detection. Don't do it again.
-      if (!upstream_request->outlierDetectionTimeoutRecorded()) {
-        updateOutlierDetection(Upstream::Outlier::Result::LocalOriginTimeout, *upstream_request,
-                               std::optional<uint64_t>(enumToInt(timeout_response_code_)));
+      if (upstream_request->upstreamHost()) {
+        upstream_request->upstreamHost()->stats().rq_timeout_.inc();
       }
 
-      chargeUpstreamAbort(timeout_response_code_, false, *upstream_request);
+      if (upstream_request->awaitingHeaders()) {
+        if (cluster_->timeoutBudgetStats().has_value()) {
+          // Cancel firing per-try timeout information, because the per-try timeout did not come
+          // into play when the global timeout was hit.
+          upstream_request->recordTimeoutBudget(false);
+        }
+
+        // If this upstream request already hit a "soft" timeout, then it
+        // already recorded a timeout into outlier detection. Don't do it again.
+        if (!upstream_request->outlierDetectionTimeoutRecorded()) {
+          updateOutlierDetection(Upstream::Outlier::Result::LocalOriginTimeout, *upstream_request,
+                                 std::optional<uint64_t>(enumToInt(timeout_response_code_)));
+        }
+
+        chargeUpstreamAbort(timeout_response_code_, false, *upstream_request);
+      }
     }
     upstream_request->resetStream();
   }
@@ -1578,6 +1599,9 @@ void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Cou
     return;
   }
 
+  // UpstreamFilterManager::sendLocalReply() disables per-try timers and blocks re-arming them.
+  ASSERT(!upstream_request.sentLocalReply());
+
   error_counter.inc();
   if (upstream_request.upstreamHost()) {
     upstream_request.upstreamHost()->stats().rq_timeout_.inc();
@@ -1636,7 +1660,7 @@ void Filter::updateOutlierDetection(Upstream::Outlier::Result result,
 void Filter::chargeUpstreamAbort(Http::Code code, bool dropped, UpstreamRequest& upstream_request) {
   if (downstream_response_started_) {
     if (upstream_request.grpcRqSuccessDeferred()) {
-      upstream_request.upstreamHost()->stats().rq_error_.inc();
+      Upstream::HostUtility::chargeRequestError(*upstream_request.upstreamHost());
       stats_.rq_reset_after_downstream_response_started_.inc();
     }
   } else {
@@ -1648,7 +1672,7 @@ void Filter::chargeUpstreamAbort(Http::Code code, bool dropped, UpstreamRequest&
     // timeout_response_code_ is used for code above, where this member can
     // assume values such as 204 (NoContent).
     if (upstream_host.has_value() && !Http::CodeUtility::is5xx(enumToInt(code))) {
-      upstream_host->stats().rq_error_.inc();
+      Upstream::HostUtility::chargeRequestError(*upstream_host);
     }
   }
 }
@@ -1740,7 +1764,7 @@ bool Filter::maybeRetryReset(Http::StreamResetReason reset_reason,
     pending_retries_++;
 
     if (upstream_request.upstreamHost()) {
-      upstream_request.upstreamHost()->stats().rq_error_.inc();
+      Upstream::HostUtility::chargeRequestError(*upstream_request.upstreamHost());
     }
 
     auto request_ptr = upstream_request.removeFromList(upstream_requests_);
@@ -1908,15 +1932,15 @@ void Filter::handleNon5xxResponseHeaders(std::optional<Grpc::Status::GrpcStatus>
   if (grpc_request_) {
     if (end_stream) {
       if (grpc_status && !Http::CodeUtility::is5xx(grpc_to_http_status)) {
-        upstream_request.upstreamHost()->stats().rq_success_.inc();
+        Upstream::HostUtility::chargeRequestSuccess(*upstream_request.upstreamHost());
       } else {
-        upstream_request.upstreamHost()->stats().rq_error_.inc();
+        Upstream::HostUtility::chargeRequestError(*upstream_request.upstreamHost());
       }
     } else {
       upstream_request.grpcRqSuccessDeferred(true);
     }
   } else {
-    upstream_request.upstreamHost()->stats().rq_success_.inc();
+    Upstream::HostUtility::chargeRequestSuccess(*upstream_request.upstreamHost());
   }
 }
 
@@ -1929,6 +1953,16 @@ void Filter::onUpstream1xxHeaders(Http::ResponseHeaderMapPtr&& headers,
   downstream_response_started_ = true;
   final_upstream_request_ = &upstream_request;
   resetOtherUpstreams(upstream_request);
+  // Flush downstream high watermarks that were deferred before the response started, now that
+  // downstream_response_started_ is set and competing hedges have been reset. Fanout may reset or
+  // complete the stream synchronously via an upstream filter's watermark callback, so bail out
+  // before forwarding headers if upstream_request was torn down.
+  if (upstream_request.propagateWatermarksThroughFilterManager()) {
+    upstream_request.maybeHandleDeferredReadDisable();
+    if (upstream_request.cleanedUp()) {
+      return;
+    }
+  }
 
   // Don't send retries after 100-Continue has been sent on. Arguably we could attempt to do a
   // retry, assume the next upstream would also send an 100-Continue and swallow the second one
@@ -1985,62 +2019,70 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
 
   ASSERT(!host_selection_cancelable_);
 
-  // When grpc-status appears in response headers, convert grpc-status to HTTP status code
-  // for outlier detection. This does not currently change any stats or logging and does not
-  // handle the case when an error grpc-status is sent as a trailer.
+  // Local replies generated by upstream HTTP filters did not come from the upstream host, so they
+  // must not affect outlier detection, host health, ORCA load reports, host or upstream response
+  // code stats, or upstream timing, and are not followed as internal redirects. They can still be
+  // retried.
+  const bool upstream_filter_local_reply = upstream_request.sentLocalReply();
+
   std::optional<Grpc::Status::GrpcStatus> grpc_status;
   uint64_t grpc_to_http_status = 0;
-  uint64_t response_code_for_outlier_detection = response_code;
-  if (grpc_request_) {
-    grpc_status = Grpc::Common::getGrpcStatus(*headers);
-    if (grpc_status.has_value()) {
-      grpc_to_http_status = Grpc::Utility::grpcToHttpStatus(grpc_status.value());
-      response_code_for_outlier_detection = grpc_to_http_status;
-    }
-  } else {
-    // Check cluster's http_protocol_options if different code should be reported to
-    // outlier detector.
-    std::optional<bool> matched = cluster_->processHttpForOutlierDetection(*headers);
-    if (matched.has_value()) {
-      // Outlier detector distinguishes only two values:
-      // Anything >= 500 is error.
-      // Anything < 500 is success.
-      if (!matched.value()) {
-        // Matcher returned non-match.
-        // report success to outlier detector.
-        response_code_for_outlier_detection = 200;
-      } else {
-        // Matcher returned match (treat the response as error).
-        // If the original status code was error (>= 500), then report the
-        // original status code to the outlier detector.
-        if (response_code < 500) {
-          response_code_for_outlier_detection = 500;
+  if (!upstream_filter_local_reply) {
+    // When grpc-status appears in response headers, convert grpc-status to HTTP status code
+    // for outlier detection. This does not currently change any stats or logging and does not
+    // handle the case when an error grpc-status is sent as a trailer.
+    uint64_t response_code_for_outlier_detection = response_code;
+    if (grpc_request_) {
+      grpc_status = Grpc::Common::getGrpcStatus(*headers);
+      if (grpc_status.has_value()) {
+        grpc_to_http_status = Grpc::Utility::grpcToHttpStatus(grpc_status.value());
+        response_code_for_outlier_detection = grpc_to_http_status;
+      }
+    } else {
+      // Check cluster's http_protocol_options if different code should be reported to
+      // outlier detector.
+      std::optional<bool> matched = cluster_->processHttpForOutlierDetection(*headers);
+      if (matched.has_value()) {
+        // Outlier detector distinguishes only two values:
+        // Anything >= 500 is error.
+        // Anything < 500 is success.
+        if (!matched.value()) {
+          // Matcher returned non-match.
+          // report success to outlier detector.
+          response_code_for_outlier_detection = 200;
+        } else {
+          // Matcher returned match (treat the response as error).
+          // If the original status code was error (>= 500), then report the
+          // original status code to the outlier detector.
+          if (response_code < 500) {
+            response_code_for_outlier_detection = 500;
+          }
         }
       }
     }
-  }
 
-  maybeProcessOrcaLoadReport(*headers, upstream_request);
+    maybeProcessOrcaLoadReport(*headers, upstream_request);
 
-  // Check for degraded header
-  const bool is_degraded = headers->EnvoyDegraded() != nullptr;
+    // Check for degraded header
+    const bool is_degraded = headers->EnvoyDegraded() != nullptr;
 
-  // Ejection has priority over degradation: 5xx errors always trigger ejection logic.
-  if (response_code_for_outlier_detection >= 500) {
-    upstream_request.upstreamHost()->outlierDetector().putResult(
-        Upstream::Outlier::Result::ExtOriginRequestFailed, response_code_for_outlier_detection);
-  } else if (is_degraded) {
-    // Only mark as degraded if response is successful (not 5xx).
-    upstream_request.upstreamHost()->outlierDetector().putResult(
-        Upstream::Outlier::Result::ExtOriginRequestDegraded, response_code_for_outlier_detection);
-  } else {
-    upstream_request.upstreamHost()->outlierDetector().putResult(
-        Upstream::Outlier::Result::ExtOriginRequestSuccess, response_code_for_outlier_detection);
-  }
+    // Ejection has priority over degradation: 5xx errors always trigger ejection logic.
+    if (response_code_for_outlier_detection >= 500) {
+      upstream_request.upstreamHost()->outlierDetector().putResult(
+          Upstream::Outlier::Result::ExtOriginRequestFailed, response_code_for_outlier_detection);
+    } else if (is_degraded) {
+      // Only mark as degraded if response is successful (not 5xx).
+      upstream_request.upstreamHost()->outlierDetector().putResult(
+          Upstream::Outlier::Result::ExtOriginRequestDegraded, response_code_for_outlier_detection);
+    } else {
+      upstream_request.upstreamHost()->outlierDetector().putResult(
+          Upstream::Outlier::Result::ExtOriginRequestSuccess, response_code_for_outlier_detection);
+    }
 
-  if (headers->EnvoyImmediateHealthCheckFail() != nullptr) {
-    upstream_request.upstreamHost()->healthChecker().setUnhealthy(
-        Upstream::HealthCheckHostMonitor::UnhealthyType::ImmediateHealthCheckFail);
+    if (headers->EnvoyImmediateHealthCheckFail() != nullptr) {
+      upstream_request.upstreamHost()->healthChecker().setUnhealthy(
+          Upstream::HealthCheckHostMonitor::UnhealthyType::ImmediateHealthCheckFail);
+    }
   }
 
   bool could_not_retry = false;
@@ -2069,7 +2111,9 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
       if (retry_status == RetryStatus::Yes) {
         runRetryOptionsPredicates(upstream_request);
         pending_retries_++;
-        upstream_request.upstreamHost()->stats().rq_error_.inc();
+        if (!upstream_filter_local_reply) {
+          Upstream::HostUtility::chargeRequestError(*upstream_request.upstreamHost());
+        }
         Http::CodeStats& code_stats = httpContext().codeStats();
         code_stats.chargeBasicResponseStat(cluster_->statsScope(), stats_.stat_names_.retry_,
                                            static_cast<Http::Code>(response_code),
@@ -2092,7 +2136,9 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
     }
   }
 
-  if (route_entry_->internalRedirectPolicy().enabled() &&
+  // A local reply's Location header was not sent by the upstream host, so it is not followed as an
+  // internal redirect.
+  if (!upstream_filter_local_reply && route_entry_->internalRedirectPolicy().enabled() &&
       route_entry_->internalRedirectPolicy().shouldRedirectForResponseCode(
           static_cast<Http::Code>(response_code)) &&
       setupRedirect(*headers)) {
@@ -2105,7 +2151,9 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // flight awaiting headers or scheduled retries. If so, exit to give them a
   // chance to return before returning a response downstream.
   if (could_not_retry && (numRequestsAwaitingHeaders() > 0 || pending_retries_ > 0)) {
-    upstream_request.upstreamHost()->stats().rq_error_.inc();
+    if (!upstream_filter_local_reply) {
+      Upstream::HostUtility::chargeRequestError(*upstream_request.upstreamHost());
+    }
 
     // Reset the stream because there are other in-flight requests that we'll
     // wait around for and we're not interested in consuming any body/trailers.
@@ -2116,8 +2164,8 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   }
 
   // Only send upstream service time if we received the complete request and this is not a
-  // premature response.
-  if (DateUtil::timePointValid(downstream_request_complete_time_)) {
+  // premature response. A local reply from an upstream HTTP filter never reached the upstream.
+  if (!upstream_filter_local_reply && DateUtil::timePointValid(downstream_request_complete_time_)) {
     Event::Dispatcher& dispatcher = callbacks_->dispatcher();
     MonotonicTime response_received_time = dispatcher.timeSource().monotonicTime();
     std::chrono::milliseconds ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2127,12 +2175,14 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
     }
   }
 
-  upstream_request.upstreamCanary(
-      (headers->EnvoyUpstreamCanary() && headers->EnvoyUpstreamCanary()->value() == "true") ||
-      upstream_request.upstreamHost()->canary());
-  chargeUpstreamCode(response_code, *headers, upstream_request.upstreamHost(), false);
-  if (!Http::CodeUtility::is5xx(response_code)) {
-    handleNon5xxResponseHeaders(grpc_status, upstream_request, end_stream, grpc_to_http_status);
+  if (!upstream_filter_local_reply) {
+    upstream_request.upstreamCanary(
+        (headers->EnvoyUpstreamCanary() && headers->EnvoyUpstreamCanary()->value() == "true") ||
+        upstream_request.upstreamHost()->canary());
+    chargeUpstreamCode(response_code, *headers, upstream_request.upstreamHost(), false);
+    if (!Http::CodeUtility::is5xx(response_code)) {
+      handleNon5xxResponseHeaders(grpc_status, upstream_request, end_stream, grpc_to_http_status);
+    }
   }
 
   // Append routing cookies
@@ -2140,8 +2190,18 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
     headers->addReferenceKey(Http::Headers::get().SetCookie, header_value);
   }
 
-  callbacks_->streamInfo().setResponseCodeDetails(
-      StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+  // Keep the response code details of an upstream HTTP filter local reply. Filters can also set
+  // details on the upstream stream info for real upstream responses, so check sentLocalReply()
+  // rather than whether details are set. The upstream request is only deferred-deleted, so its
+  // details stay valid through encodeHeaders() below.
+  absl::string_view details = StreamInfo::ResponseCodeDetails::get().ViaUpstream;
+  if (upstream_filter_local_reply) {
+    if (upstream_request.streamInfo().responseCodeDetails().has_value()) {
+      details = *upstream_request.streamInfo().responseCodeDetails();
+    }
+    upstream_request.copyLocalReplyStreamInfoToDownstream(callbacks_->streamInfo());
+  }
+  callbacks_->streamInfo().setResponseCodeDetails(details);
 
   callbacks_->streamInfo().setResponseCode(response_code);
   downstream_response_started_ = true;
@@ -2149,6 +2209,16 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // Make sure that for request hedging, we end up with the correct final upstream info.
   callbacks_->streamInfo().setUpstreamInfo(final_upstream_request_->streamInfo().upstreamInfo());
   resetOtherUpstreams(upstream_request);
+  // Flush deferred downstream high watermarks only after retry/redirect checks pass,
+  // downstream_response_started_ is set, and losing hedges are reset, so discarded attempts never
+  // pause upstream filters or charge paused-reading stats. Skipped on end_stream since no body
+  // remains; bail out if a filter watermark callback synchronously tore down the request.
+  if (upstream_request.propagateWatermarksThroughFilterManager() && !end_stream) {
+    upstream_request.maybeHandleDeferredReadDisable();
+    if (upstream_request.cleanedUp()) {
+      return;
+    }
+  }
 
   // Cancel any pending retry timers before finalizing/modifying response headers so
   // onRetryComplete() always precedes onResponseHeaders() and StreamInfo updates are visible to
@@ -2162,7 +2232,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // This ensures that Keep-Alive headers added via response_headers_to_add are preserved, since
   // HCM sanitization (mutateResponseHeaders) will skip removing Keep-Alive when this flag is on.
   // Only relevant for HTTP/1.x downstream connections.
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.preserve_downstream_keepalive")) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.preserve_downstream_keepalive")) {
     const auto protocol = callbacks_->streamInfo().protocol();
     if (protocol.has_value() && *protocol <= Http::Protocol::Http11) {
       headers->removeKeepAlive();
@@ -2177,8 +2247,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
     onUpstreamComplete(upstream_request);
   }
 
-  callbacks_->encodeHeaders(std::move(headers), end_stream,
-                            StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+  callbacks_->encodeHeaders(std::move(headers), end_stream, details);
 }
 
 void Filter::onUpstreamData(Buffer::Instance& data, UpstreamRequest& upstream_request,
@@ -2197,7 +2266,7 @@ void Filter::onUpstreamData(Buffer::Instance& data, UpstreamRequest& upstream_re
   if (end_stream) {
     // gRPC request termination without trailers is an error.
     if (upstream_request.grpcRqSuccessDeferred()) {
-      upstream_request.upstreamHost()->stats().rq_error_.inc();
+      Upstream::HostUtility::chargeRequestError(*upstream_request.upstreamHost());
     }
     onUpstreamComplete(upstream_request);
   }
@@ -2223,13 +2292,15 @@ void Filter::onUpstreamTrailers(Http::ResponseTrailerMapPtr&& trailers,
     std::optional<Grpc::Status::GrpcStatus> grpc_status = Grpc::Common::getGrpcStatus(*trailers);
     if (grpc_status &&
         !Http::CodeUtility::is5xx(Grpc::Utility::grpcToHttpStatus(grpc_status.value()))) {
-      upstream_request.upstreamHost()->stats().rq_success_.inc();
+      Upstream::HostUtility::chargeRequestSuccess(*upstream_request.upstreamHost());
     } else {
-      upstream_request.upstreamHost()->stats().rq_error_.inc();
+      Upstream::HostUtility::chargeRequestError(*upstream_request.upstreamHost());
     }
   }
 
-  maybeProcessOrcaLoadReport(*trailers, upstream_request);
+  if (!upstream_request.sentLocalReply()) {
+    maybeProcessOrcaLoadReport(*trailers, upstream_request);
+  }
 
   onUpstreamComplete(upstream_request);
 
@@ -2241,13 +2312,25 @@ void Filter::onUpstreamMetadata(Http::MetadataMapPtr&& metadata_map) {
 }
 
 void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
+  const bool upstream_filter_local_reply = upstream_request.sentLocalReply();
   if (!downstream_end_stream_) {
-    if (upstream_half_close_enabled_) {
-      // Continue request if downstream is not done yet.
+    // With upstream half-close enabled, keep sending the request if the upstream finished its
+    // response first. An upstream HTTP filter local reply has already reset the upstream stream,
+    // so there is nothing to keep sending to.
+    if (upstream_half_close_enabled_ && !upstream_filter_local_reply) {
       return;
     }
     upstream_request.resetStream();
   }
+
+  // A local reply from an upstream HTTP filter never reached the upstream host, so its timing is
+  // not recorded in the timeout budget, outlier detection, or upstream response timing stats.
+  if (upstream_filter_local_reply) {
+    callbacks_->dispatcher().deferredDelete(upstream_request.removeFromList(upstream_requests_));
+    cleanup();
+    return;
+  }
+
   Event::Dispatcher& dispatcher = callbacks_->dispatcher();
   std::chrono::milliseconds response_time = std::chrono::duration_cast<std::chrono::milliseconds>(
       dispatcher.timeSource().monotonicTime() - downstream_request_complete_time_);
@@ -2507,6 +2590,69 @@ void Filter::completeRetry() {
   }
 }
 
+void Filter::clearRouterAutoSniAndSan() {
+  auto& filter_state = callbacks_->streamInfo().filterState();
+  if (auto_sni_applied_) {
+    filter_state->clearIndexedData(StreamInfo::FilterStateIndex::UpstreamServerName,
+                                   StreamInfo::FilterState::LifeSpan::FilterChain);
+    auto_sni_applied_ = false;
+  }
+  if (auto_san_applied_) {
+    filter_state->clearIndexedData(StreamInfo::FilterStateIndex::UpstreamSubjectAltNames,
+                                   StreamInfo::FilterState::LifeSpan::FilterChain);
+    auto_san_applied_ = false;
+  }
+}
+
+void Filter::updateUpstreamTransportSocketOptions(const Http::RequestHeaderMap& headers) {
+  const auto& upstream_http_protocol_options =
+      cluster_->httpProtocolOptions().upstreamHttpProtocolOptions();
+  if (upstream_http_protocol_options && (upstream_http_protocol_options->auto_sni() ||
+                                         upstream_http_protocol_options->auto_san_validation())) {
+    // Default the header to Host/Authority header.
+    absl::string_view header_value = headers.getHostValue();
+
+    // Check whether `override_auto_sni_header` is specified.
+    if (const auto& override_header = upstream_http_protocol_options->override_auto_sni_header();
+        !override_header.empty()) {
+      // Use the header value from `override_auto_sni_header` to set the SNI value.
+      const auto override_header_value = headers.get(Http::LowerCaseString(override_header));
+      if (override_header_value.size() > 1) {
+        ENVOY_STREAM_LOG(info, "Multiple values for auto sni header '{}' and use the first one",
+                         *callbacks_, override_header);
+      }
+      if (!override_header_value.empty() && !override_header_value[0]->value().empty()) {
+        header_value = override_header_value[0]->value().getStringView();
+      }
+    }
+
+    auto& filter_state = callbacks_->streamInfo().filterState();
+
+    // Parse the authority header value to extract the host and check if it's an IP address.
+    const auto parsed_authority = Http::Utility::parseAuthority(header_value);
+
+    if (!parsed_authority.is_ip_address_ && upstream_http_protocol_options->auto_sni() &&
+        !filter_state->hasIndexedData(StreamInfo::FilterStateIndex::UpstreamServerName)) {
+      filter_state->setIndexedData<StreamInfo::FilterStateIndex::UpstreamServerName>(
+          std::make_shared<Network::UpstreamServerName>(parsed_authority.host_),
+          StreamInfo::FilterState::LifeSpan::FilterChain);
+      auto_sni_applied_ = true;
+    }
+
+    if (upstream_http_protocol_options->auto_san_validation() &&
+        !filter_state->hasIndexedData(StreamInfo::FilterStateIndex::UpstreamSubjectAltNames)) {
+      filter_state->setIndexedData<StreamInfo::FilterStateIndex::UpstreamSubjectAltNames>(
+          std::make_shared<Network::UpstreamSubjectAltNames>(
+              std::vector<std::string>{std::string(parsed_authority.host_)}),
+          StreamInfo::FilterState::LifeSpan::FilterChain);
+      auto_san_applied_ = true;
+    }
+  }
+
+  transport_socket_options_ = Network::TransportSocketOptionsUtility::fromFilterState(
+      *callbacks_->streamInfo().filterState());
+}
+
 void Filter::doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry) {
   if (retry_complete_) {
     IS_ENVOY_BUG("doRetry called after retry completion");
@@ -2524,6 +2670,21 @@ void Filter::doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry 
     // attempt before potentially creating a new one.
     host_selection_cancelable_->cancel();
     host_selection_cancelable_.reset();
+  }
+
+  // Refresh LB metadata_match_, router-applied auto-SNI/SAN + transport_socket_options_, and
+  // upstream :scheme when onRetryAttempt updates headers, FilterState, or DynamicMetadata across
+  // attempts. Note that the cached route is not refreshed on retry; cluster refresh is gated
+  // separately by cross_cluster_retry_ below.
+  //
+  // On non-hedged retries, clear router-applied auto-SNI/SAN before onRetryAttempt() so Attempt 1
+  // transport-socket values do not leak into Attempt 2. Pre-router downstream overrides leave
+  // auto_sni_applied_/auto_san_applied_ false and are kept, and overrides set in onRetryAttempt()
+  // run after this call and are also kept. Skip mutating auto-SNI/SAN and
+  // transport_socket_options_ when hedge_on_per_try_timeout_ is enabled because earlier attempts
+  // remain in flight and share downstream FilterState and transport_socket_options_.
+  if (refresh_transport_and_lb_on_retry_ && !hedging_params_.hedge_on_per_try_timeout_) {
+    clearRouterAutoSniAndSan();
   }
 
   if (retry_state_) {
@@ -2554,6 +2715,13 @@ void Filter::doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry 
                      cluster_info->name());
     expired_clusters_.emplace_back(std::move(cluster_));
     cluster_ = std::move(cluster_info);
+  }
+
+  if (refresh_transport_and_lb_on_retry_) {
+    metadata_match_.reset();
+    if (!hedging_params_.hedge_on_per_try_timeout_) {
+      updateUpstreamTransportSocketOptions(*downstream_headers_);
+    }
   }
 
   // Update retry stats for the retry attempt before doing host selection, so that the stats are
@@ -2601,6 +2769,13 @@ void Filter::doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry 
 void Filter::continueDoRetry(bool can_send_early_data, bool can_use_http3,
                              TimeoutRetry is_timeout_retry, GenericConnPoolPtr generic_conn_pool) {
   ASSERT(generic_conn_pool != nullptr);
+  if (refresh_transport_and_lb_on_retry_) {
+    FilterUtility::setUpstreamScheme(
+        *downstream_headers_,
+        callbacks_->streamInfo().downstreamAddressProvider().sslConnection() != nullptr,
+        generic_conn_pool->host()->transportSocketFactory().sslCtx() != nullptr,
+        callbacks_->streamInfo().shouldSchemeMatchUpstream());
+  }
   maybeEnableUpstreamHalfClose(*generic_conn_pool);
   UpstreamRequestPtr upstream_request = std::make_unique<UpstreamRequest>(
       *this, std::move(generic_conn_pool), can_send_early_data, can_use_http3,
@@ -2644,7 +2819,8 @@ void Filter::continueDoRetry(bool can_send_early_data, bool can_use_http3,
                                                                  downstream_end_stream_);
     }
 
-    if (downstream_trailers_) {
+    if (!upstream_requests_.empty() && (upstream_requests_.front().get() == upstream_request_tmp) &&
+        downstream_trailers_) {
       upstream_requests_.front()->acceptTrailersFromRouter(*downstream_trailers_);
     }
   }

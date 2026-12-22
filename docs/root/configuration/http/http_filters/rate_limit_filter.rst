@@ -36,17 +36,13 @@ in the route's ``typed_per_filter_config``. This replaces the deprecated
 An empty ``rate_limits`` list on a route is the same as not setting the field, so it does not stop
 the virtual host rate limits. To exempt a route from them, set ``vh_rate_limits`` to ``IGNORE``:
 
-.. code-block:: yaml
-
-  routes:
-  - match:
-      prefix: "/healthz"
-    route:
-      cluster: backend
-    typed_per_filter_config:
-      envoy.filters.http.ratelimit:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-        vh_rate_limits: IGNORE
+.. yamlinclude:: _include/rate-limit-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
 
 If the rate limit service is called, and the response for any of the descriptors is over limit, a
 429 response is returned (the response is configurable via :ref:`rate_limited_status <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.rate_limited_status>`). The rate limit filter also sets the :ref:`x-envoy-ratelimited<config_http_filters_router_x-envoy-ratelimited>` header,
@@ -71,15 +67,14 @@ The header is not emitted for an upstream-generated 429 response, when rate limi
 enforced, when a custom status other than 429 is configured, or when the service does not return an
 over-limit descriptor status. The option is disabled by default.
 
-.. code-block:: yaml
-
-  domain: foo
-  enable_retry_after_header: true
-  rate_limit_service:
-    transport_api_version: V3
-    grpc_service:
-      envoy_grpc:
-        cluster_name: rate_limit_service
+.. yamlinclude:: _include/rate-limit-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ratelimit]
+       typed_config
+    :emphasize: enable_retry_after_header
 
 .. _config_http_filters_rate_limit_composing_actions:
 
@@ -231,9 +226,51 @@ The rate limit filter outputs statistics in the ``cluster.<route target cluster>
   ok, Counter, Total under limit responses from the rate limit service
   error, Counter, Total errors contacting the rate limit service
   over_limit, Counter, total over limit responses from the rate limit service
+  over_limit_overridden, Counter, Total over limit responses allowed by a response consumer
   shadow_over_limit, Counter, Total responses from the rate limit service with a descriptor over limit in shadow mode
+  stream_done_error, Counter, Total errors from ``apply_on_stream_done`` calls to the rate limit service
   failure_mode_allowed, Counter, "Total requests that were error(s) but were allowed through because
   of :ref:`failure_mode_deny <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.failure_mode_deny>` set to false."
+
+Two-step quota modes and response consumers
+-------------------------------------------
+
+Set :ref:`request_quota_mode
+<envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.request_quota_mode>` to
+``CHECK`` to evaluate limits on the request path without consuming quota. Set
+:ref:`stream_done_quota_mode
+<envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.stream_done_quota_mode>` to
+``CONSUME`` to deduct actual usage unconditionally on ``apply_on_stream_done`` rules. The client
+requires the rate limit service to echo the requested ``quota_mode`` in ``RateLimitResponse`` and
+treats any mismatch as a service error. Echo validation for ``DEFAULT`` requests can be temporarily
+disabled with ``envoy.reloadable_features.ratelimit_validate_default_quota_mode_echo``. The filter
+skips ``CONSUME`` when this filter rejects the request locally, and records stream-done failures in
+``stream_done_error``. Because ``CONSUME`` is non-idempotent, Envoy disables retries on ``CONSUME``
+calls for ``envoy_grpc`` clients (overriding ``GrpcService.retry_policy``); ``google_grpc`` clients
+control retries separately through gRPC ``channel_args`` and ``service_config``.
+
+.. warning::
+
+  ``request_quota_mode`` applies to every route handled by this filter instance. If you set it to
+  ``CHECK``, routes without ``apply_on_stream_done`` rules never deduct quota. Use a separate filter
+  instance for routes that need single-step consumption.
+
+Configure :ref:`response_consumer
+<envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.response_consumer>` to inspect
+per-descriptor statuses before enforcement. This option requires a registered
+``ResponseConsumerFactory`` extension and requires ``request_quota_mode`` to be ``CHECK``. The
+filter invokes the consumer only when ``filter_enforced`` is enabled and the filter generates at
+least one descriptor. It applies backend ``dynamic_metadata`` and ``request_headers_to_add`` before
+calling the consumer, even if the filter later rejects the request.
+
+On ``OK`` or ``OverLimit``, the consumer can keep the default decision, allow an over-limit
+request, or force rejection. Allowing an over-limit request increments ``ok`` and
+``over_limit_overridden``, and suppresses ``over_limit``, ``x-envoy-ratelimited``,
+``X-RateLimit-*``, and backend ``response_headers_to_add``. Forcing rejection on ``OK`` suppresses
+``X-RateLimit-*`` and ``Retry-After`` headers. On ``Error``, the filter always increments ``error`` and follows
+``failure_mode_deny`` or ``failure_mode_deny_percent``, ignoring consumer allow or reject
+decisions. Requesting a route-cache clear applies only when the request continues, and refreshes
+the route context before ``apply_on_stream_done`` runs.
 
 Dynamic Metadata
 ----------------

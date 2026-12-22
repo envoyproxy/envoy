@@ -74,7 +74,7 @@ public:
       otel_config.set_service_name("my-service");
       otel_config.mutable_grpc_service()->mutable_envoy_grpc()->set_cluster_name("grpc-receiver");
       *otel_config.mutable_grpc_service()->mutable_timeout() =
-          Protobuf::util::TimeUtil::MillisecondsToDuration(250);
+          Protobuf::util::TimeUtil::SecondsToDuration(30);
 
       tracing.mutable_provider()->set_name("envoy.tracers.opentelemetry");
       std::ignore = tracing.mutable_provider()->mutable_typed_config()->PackFrom(otel_config);
@@ -139,6 +139,7 @@ TEST_P(OpenTelemetryTraceExporterIntegrationTest, GrpcExporter) {
         << "Expected to receive " << num_expected_exports << " export requests, but got " << i;
     ExportTraceServiceRequest req;
     ASSERT_TRUE(stream->waitForGrpcMessage(*dispatcher_, req, timeout));
+    EXPECT_EQ("30000m", stream->headers().getGrpcTimeoutValue());
     stream->startGrpcStream();
     ExportTraceServiceResponse resp;
     stream->sendGrpcMessage(resp);

@@ -57,29 +57,13 @@ the ``envoy.lb`` metadata namespace. This metadata can then be:
 
 Extract multiple values from streaming responses for logging and monitoring:
 
-.. code-block:: yaml
-
-  response_rules:
-    content_parser:
-      name: envoy.content_parsers.json
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.content_parsers.json.v3.JsonContentParser
-        rules:
-        - rule:
-            selectors:
-            - key: "usage"
-            - key: "total_tokens"
-            on_present:
-              metadata_namespace: envoy.audit
-              key: tokens
-              type: NUMBER
-        - rule:
-            selectors:
-            - key: "model"
-            on_present:
-              metadata_namespace: envoy.audit
-              key: model_name
-              type: STRING
+.. yamlinclude:: _include/sse-to-metadata-filter-multiple-values.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.sse_to_metadata]
+       typed_config.response_rules
 
 How It Works
 ------------
@@ -182,83 +166,37 @@ Advanced Configurations
 
 Write the same value to multiple metadata namespaces, useful during migrations:
 
-.. code-block:: yaml
-
-  response_rules:
-    content_parser:
-      name: envoy.content_parsers.json
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.content_parsers.json.v3.JsonContentParser
-        rules:
-        - rule:
-            selectors:
-            - key: "usage"
-            - key: "total_tokens"
-            on_present:
-              metadata_namespace: old.namespace
-              key: tokens
-              type: NUMBER
-        - rule:
-            selectors:
-            - key: "usage"
-            - key: "total_tokens"
-            on_present:
-              metadata_namespace: new.namespace
-              key: tokens
-              type: NUMBER
+.. yamlinclude:: _include/sse-to-metadata-filter-multiple-namespaces.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.sse_to_metadata]
+       typed_config.response_rules
 
 **Preserving Existing Metadata**
 
 Avoid overwriting previously set metadata values:
 
-.. code-block:: yaml
-
-  response_rules:
-    content_parser:
-      name: envoy.content_parsers.json
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.content_parsers.json.v3.JsonContentParser
-        rules:
-        - rule:
-            selectors:
-            - key: "usage"
-            - key: "total_tokens"
-            on_present:
-              metadata_namespace: envoy.lb
-              key: tokens
-              type: NUMBER
-              preserve_existing_metadata_value: true
+.. yamlinclude:: _include/sse-to-metadata-filter-preserve-existing.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.sse_to_metadata]
+       typed_config.response_rules
 
 **Using on_present, on_missing, and on_error Together**
 
 Write fallback values when extraction fails to ensure metadata is always available for downstream processing:
 
-.. code-block:: yaml
-
-  response_rules:
-    content_parser:
-      name: envoy.content_parsers.json
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.content_parsers.json.v3.JsonContentParser
-        rules:
-        - rule:
-            selectors:
-            - key: "usage"
-            - key: "total_tokens"
-            on_present:
-              metadata_namespace: envoy.lb
-              key: tokens
-              type: NUMBER
-            on_missing:
-              metadata_namespace: envoy.lb
-              key: tokens
-              value:
-                number_value: -1
-            on_error:
-              metadata_namespace: envoy.lb
-              key: tokens
-              value:
-                number_value: 0
+.. yamlinclude:: _include/sse-to-metadata-filter-fallback-values.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.sse_to_metadata]
+       typed_config.response_rules
 
 In this configuration:
 
@@ -322,17 +260,14 @@ Performance Considerations
 The filter can stop processing the SSE stream early **only when ALL rules** have ``stop_processing_after_matches > 0`` AND
 all those limits have been reached. This provides significant performance benefits by avoiding parsing of remaining events:
 
-.. code-block:: yaml
-
-  rules:
-  - rule:
-      selectors: [{ key: "request_id" }]
-      on_present: { ... }
-    stop_processing_after_matches: 1  # Stop after first match
-  - rule:
-      selectors: [{ key: "model" }]
-      on_present: { ... }
-    stop_processing_after_matches: 1  # Stop after first match
+.. yamlinclude:: _include/sse-to-metadata-filter-early-termination.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.sse_to_metadata]
+       typed_config.response_rules
+       content_parser.typed_config.rules
 
 In this example, after both ``request_id`` and ``model`` are extracted from the first event, the filter stops processing
 the stream entirely, providing **substantial CPU and memory savings** for long-running streams.
@@ -341,17 +276,14 @@ the stream entirely, providing **substantial CPU and memory savings** for long-r
 
 When mixing rules with different strategies (some with limits, some without), the performance benefit is **minimal**:
 
-.. code-block:: yaml
-
-  rules:
-  - rule:
-      selectors: [{ key: "model" }]
-      on_present: { ... }
-    stop_processing_after_matches: 1  # Extract first occurrence
-  - rule:
-      selectors: [{ key: "usage" }, { key: "total_tokens" }]
-      on_present: { ... }
-    # Default: 0 - extract last occurrence
+.. yamlinclude:: _include/sse-to-metadata-filter-mixed-strategies.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.sse_to_metadata]
+       typed_config.response_rules
+       content_parser.typed_config.rules
 
 **Result**: The filter must process the **entire stream** to get the final token count. The only savings are skipping
 the ``model`` selector evaluation after the first match (negligible CPU cost compared to JSON parsing).

@@ -299,7 +299,6 @@ envoy_cc_library(
         "//envoy/upstream:load_balancer_interface",
         "//envoy/upstream:upstream_interface",
         "//source/common/config:well_known_names",
-        "//source/common/runtime:runtime_lib",
         "@abseil-cpp//absl/functional:function_ref",
     ],
 )
@@ -325,6 +324,7 @@ envoy_cc_library(
     srcs = ["load_stats_reporter_impl.cc"],
     hdrs = ["load_stats_reporter_impl.h"],
     deps = [
+        ":host_utility_lib",
         "//envoy/common:optref_lib",
         "//envoy/event:dispatcher_interface",
         "//envoy/stats:stats_macros",
@@ -489,6 +489,7 @@ envoy_cc_library(
         "//source/common/runtime:runtime_lib",
         "//source/common/stats:stats_matcher_lib",
         "//source/server:transport_socket_config_lib",
+        "@abseil-cpp//absl/synchronization",
     ],
 )
 
@@ -508,6 +509,7 @@ envoy_cc_library(
         "//source/common/protobuf",
         "//source/common/protobuf:utility_lib",
         "//source/common/runtime:runtime_features_lib",
+        "//source/common/stats:utility_lib",
         "//source/common/stream_info:filter_state_lib",
         "//source/extensions/matching/common_inputs/transport_socket:config_lib",
         "//source/server:generic_factory_context_lib",

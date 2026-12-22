@@ -1,0 +1,22 @@
+static_resources:
+  clusters:
+  - name: service
+    connect_timeout: 0.25s
+    circuit_breakers:
+      thresholds:
+      - priority: "DEFAULT"
+        max_requests: 75
+        max_pending_requests: 35
+        retry_budget:
+          budget_percent:
+            value: 25.0
+          min_retry_concurrency: 10
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8080

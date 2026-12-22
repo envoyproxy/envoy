@@ -371,6 +371,7 @@ private:
   void bufferBody(const char* data, size_t length) override;
   CallbackResult onMessageComplete() override;
   void onChunkHeader(bool is_final_chunk) override;
+  void onObsoleteLineFolding() override { stats_.obsolete_line_folding_.inc(); }
 
   // Internal implementations of ParserCallbacks methods,
   // and virtual methods for connection-specific implementations.

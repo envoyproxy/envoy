@@ -501,6 +501,7 @@ api_listener:
   EXPECT_EQ(EMPTY_STRING, connection.transportFailureReason());
   EXPECT_EQ(EMPTY_STRING, connection.localCloseReason());
   EXPECT_FALSE(connection.congestionWindowInBytes().has_value());
+  EXPECT_FALSE(connection.writeBufferLength().has_value());
   std::stringstream os;
   connection.dumpState(os, 0);
   EXPECT_EQ("SyntheticConnection", os.str());

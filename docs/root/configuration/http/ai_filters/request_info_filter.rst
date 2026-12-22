@@ -4,9 +4,10 @@ Request info
 ============
 
 The request info AI filter publishes the requested model, streaming preference,
-output token cap, and message and tool counts as :ref:`envoy.data.ai.v3.RequestInfo
-<envoy_v3_api_msg_data.ai.v3.RequestInfo>` typed dynamic metadata, under
-``envoy.ai.request_info`` by default. It never modifies or rejects the request.
+output token cap, message and tool counts, and requested output type as
+:ref:`envoy.data.ai.v3.RequestInfo <envoy_v3_api_msg_data.ai.v3.RequestInfo>`
+typed dynamic metadata, under ``envoy.ai.request_info`` by default. It never
+modifies or rejects the request.
 
 * This AI filter should be configured with the type URL
   ``type.googleapis.com/envoy.extensions.http.ai_filters.request_info.v3.RequestInfo``.
@@ -33,16 +34,26 @@ when it runs first:
   :header: Attribute, OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini
   :widths: 1, 1, 1, 1, 1
 
-  ``model``, ``model``, ``model``, ``model``, model segment of the request path
-  ``stream``, ``stream``, ``stream``, ``stream``, "``:generateContent`` (``false``) or ``:streamGenerateContent`` (``true``) operation in the request path"
+  ``model``, ``model``, ``model``, "``model``, or the model segment of the request path on Vertex AI", model segment of the request path
+  ``stream``, ``stream``, ``stream``, "``stream``, or ``true`` for ``:streamRawPredict`` on Vertex AI when the body names none", "``:generateContent`` (``false``) or ``:streamGenerateContent`` (``true``) operation in the request path"
   ``max_output_tokens``, "``max_completion_tokens``, else ``max_tokens``", ``max_output_tokens``, ``max_tokens``, "``generationConfig.maxOutputTokens`` (camelCase or snake_case)"
   ``message_count``, ``messages``, "``input`` (a string counts as one message)", ``messages``, ``contents``
   ``tool_count``, ``tools``, ``tools``, ``tools``, ``tools``
+  ``output_type``, "``modalities`` and ``response_format.type``", ``text.format.type``, "``output_config.format.type``, else ``output_format.type``", "``generationConfig.responseModalities`` and ``generationConfig.responseMimeType`` (camelCase or snake_case)"
 
-Without an API, only ``model`` and ``stream`` are read. Every value is
+The table shows each API's built-in layouts. For any API, ``model`` and ``stream`` are read from
+the path where the request's :ref:`binding <config_http_ai_filters_transcoder_instructions>`
+carries them there: the path's value wins for a field the binding removes from the body, and
+otherwise only fills in what the body leaves out. A route binding such as
+``/gateway/{model}/{chat|chat-stream}`` does this for OpenAI Chat Completions too.
+
+Without an API, only ``model`` and ``stream`` are read. ``output_type`` is
+normalized to OpenTelemetry GenAI semantic convention values (``text``,
+``json``, ``image``, ``speech``) and left empty when absent or unrecognized;
+when multiple modalities or both modalities and a format/MIME field are set,
+precedence is ``image`` > ``speech`` > format/MIME > ``text``. Every value is
 client-declared and optional. A value Envoy cannot use (wrong type, out of
-range, or a string over 256 bytes) is ignored and counted by
-``partial``.
+range, or a string over 256 bytes) is ignored and counted by ``partial``.
 
 The record is written before the held request headers are released, so later
 decode filters see it from their first request-headers callback. An

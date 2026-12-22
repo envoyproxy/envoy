@@ -29,7 +29,6 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/quic/quic_io_handle_wrapper.h"
 #include "source/common/runtime/runtime_features.h"
-#include "source/common/tls/cert_compression.h"
 
 #include "absl/numeric/int128.h"
 #include "absl/strings/str_cat.h"
@@ -261,15 +260,22 @@ Network::ConnectionSocketPtr createConnectionSocket(
   // `recent_received_addresses_` cache in
   // https://github.com/envoyproxy/envoy/blob/main/source/common/network/io_socket_handle_impl.h.
   constexpr size_t max_addresses_cache_size = 4u;
+  auto local_addr_or_loopback = local_addr ? local_addr : getLoopbackAddress(peer_addr);
   auto connection_socket = createDatagramSocket(
       // Use the loopback address if `local_addr` is null, to pass in the socket interface used to
       // create the IoHandle, without having to make the more expensive `getifaddrs` call.
-      local_addr ? local_addr : getLoopbackAddress(peer_addr), peer_addr, netns,
+      local_addr_or_loopback, peer_addr, netns,
       Network::SocketCreationOptions{false, max_addresses_cache_size});
   connection_socket->setDetectedTransportProtocol("quic");
   if (!connection_socket->isOpen()) {
     ENVOY_LOG_MISC(error, "Failed to create quic socket");
-    return connection_socket;
+    // Wrap an unopened IoHandle rather than leaving io_handle_ null so callers can safely
+    // reference ioHandle() before connect() closes the QUIC connection asynchronously, matching
+    // the post-close() state when socket option setup fails below.
+    auto fallback_socket = std::make_unique<Network::ConnectionSocketImpl>(
+        std::make_unique<Network::IoSocketHandleImpl>(), local_addr_or_loopback, peer_addr);
+    fallback_socket->setDetectedTransportProtocol("quic");
+    return fallback_socket;
   }
   if (!Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.disable_quic_ip_packet_info_socket_options")) {
@@ -491,14 +497,6 @@ quic::QuicEcnCodepoint getQuicEcnCodepointFromTosByte(uint8_t tos_byte) {
   // bits of the TOS byte of the IP header.
   constexpr uint8_t kEcnMask = 0b00000011;
   return static_cast<quic::QuicEcnCodepoint>(tos_byte & kEcnMask);
-}
-
-void registerCertCompression(SSL_CTX* ssl_ctx) {
-  if (Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.tls_certificate_compression_brotli")) {
-    Extensions::TransportSockets::Tls::CertCompression::registerBrotli(ssl_ctx);
-  }
-  Extensions::TransportSockets::Tls::CertCompression::registerZlib(ssl_ctx);
 }
 
 } // namespace Quic
