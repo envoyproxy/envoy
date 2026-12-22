@@ -604,11 +604,11 @@ private:
   uint64_t packets_retransmitted_{};
   uint64_t bytes_sent_{};
   Tracing::Reason trace_reason_;
-  bool health_check_request_{};
-  bool should_scheme_match_upstream_{false};
-  bool should_disable_request_body_buffering_{false};
-  bool should_drain_connection_{false};
-  bool is_shadow_{false};
+  bool health_check_request_ : 1 = false;
+  bool should_scheme_match_upstream_ : 1 = false;
+  bool should_disable_request_body_buffering_ : 1 = false;
+  bool should_drain_connection_ : 1 = false;
+  bool is_shadow_ : 1 = false;
   std::optional<uint32_t> codec_stream_id_;
 };
 

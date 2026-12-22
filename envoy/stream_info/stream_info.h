@@ -1203,7 +1203,7 @@ public:
    * - Retries are only initiated after downstream end-of-stream has been observed (mid-upload
    *   upstream failures fail closed without retrying).
    * - Internal redirects are skipped if any request body bytes were received without router
-   *   buffering (bodyless requests can still redirect).
+   *   buffering (requests without a body can still redirect).
    *
    * Warning: if this is enabled and a target cluster on retry (including any cluster selected via
    * RetryPolicy::refreshClusterOnRetry()) does not have an upstream HTTP filter that replays the
