@@ -1310,7 +1310,21 @@ Network::FilterStatus Filter::onNewConnection() {
 }
 
 bool Filter::startUpstreamSecureTransport() {
+  // There is no upstream before the connection pool is ready or after either side closed.
+  if (upstream_ == nullptr) {
+    ENVOY_CONN_LOG(debug, "secure transport not started: there is no upstream connection",
+                   read_callbacks_->connection());
+    return false;
+  }
   bool switched_to_tls = upstream_->startUpstreamSecureTransport();
+  // A transport socket can close the upstream during its own switch and still report success, and
+  // the close clears upstream_. The switch has then failed.
+  if (upstream_ == nullptr) {
+    ENVOY_CONN_LOG(debug,
+                   "secure transport not started: the upstream connection closed during the switch",
+                   read_callbacks_->connection());
+    return false;
+  }
   if (switched_to_tls) {
     StreamInfo::UpstreamInfo& upstream_info = *getStreamInfo().upstreamInfo();
     upstream_info.setUpstreamSslConnection(upstream_->getUpstreamConnectionSslInfo());
