@@ -74,7 +74,8 @@ message OpenTelemetryConfig {
   // ``User-Agent`` header is missing or ``-``, and ``http.response.status_code`` when there is no
   // response.
   message OtelSemconvStabilityOptIn {
-    // Emit the legacy Envoy attribute names. If not specified, the default is true.
+    // Emit the legacy Envoy attribute names. If not specified, the default is true. If both fields
+    // are false, the tracer omits the attributes listed above.
     google.protobuf.BoolValue emit_legacy_tags = 1;
 
     // Emit the OpenTelemetry semantic convention attribute names. If not specified, the default
