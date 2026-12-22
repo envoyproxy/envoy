@@ -413,6 +413,7 @@ Http::LocalErrorStatus CompressorFilter::onLocalReply(const LocalReplyData&) {
 Http::FilterHeadersStatus CompressorFilter::encodeHeaders(Http::ResponseHeaderMap& headers,
                                                           bool end_stream) {
   const auto& config = config_->responseDirectionConfig();
+  // Return early before eligibility checks, Vary insertion, and status header stamping.
   if (config.disableOnLocalReply() && is_local_reply_) {
     config.stats().not_compressed_.inc();
     return Http::FilterHeadersStatus::Continue;
@@ -645,6 +646,7 @@ CompressorFilter::chooseEncoding(const Http::ResponseHeaderMap& headers) const {
       continue;
     }
 
+    // Exclude compressors disabled on local replies so they do not overshadow an enabled sibling.
     if (is_local_reply_ && filter_config->responseDirectionConfig().disableOnLocalReply()) {
       continue;
     }
