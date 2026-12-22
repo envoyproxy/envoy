@@ -362,6 +362,35 @@ envoy_cc_test(
     ],
 )
 
+envoy_cc_benchmark_binary(
+    name = "clusters_handler_speed_test",
+    srcs = envoy_select_admin_functionality(["clusters_handler_speed_test.cc"]),
+    rbe_pool = {"build": "linux_x64_small"},
+    deps = [
+        "//envoy/http:query_params_interface",
+        "//envoy/server:admin_interface",
+        "//envoy/thread:thread_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:basic_resource_lib",
+        "//source/common/http:header_map_lib",
+        "//source/common/memory:stats_lib",
+        "//source/common/network:utility_lib",
+        "//source/common/upstream:upstream_lib",
+        "//source/server/admin:clusters_handler_lib",
+        "//test/mocks/server:admin_stream_mocks",
+        "//test/mocks/server:instance_mocks",
+        "//test/mocks/upstream:cluster_info_mocks",
+        "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/mocks/upstream:cluster_mocks",
+        "//test/test_common:thread_factory_for_test_lib",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@benchmark",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/endpoint/v3:pkg_cc_proto",
+    ],
+)
+
 envoy_cc_test(
     name = "clusters_handler_test",
     srcs = envoy_select_admin_functionality(["clusters_handler_test.cc"]),
