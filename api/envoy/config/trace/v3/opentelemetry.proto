@@ -71,7 +71,7 @@ message OpenTelemetryConfig {
   //
   // ``http.response.status_code``, ``http.request.body.size``, ``http.response.body.size`` and
   // ``http.request.resend_count`` are integers. The tracer omits ``user_agent.original`` when the
-  // request has no ``User-Agent`` header, and ``http.response.status_code`` when there is no
+  // ``User-Agent`` header is missing or ``-``, and ``http.response.status_code`` when there is no
   // response.
   message OtelSemconvStabilityOptIn {
     // Emit the legacy Envoy attribute names. If not specified, the default is true.
