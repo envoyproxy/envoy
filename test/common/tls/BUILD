@@ -182,7 +182,6 @@ envoy_cc_test(
         },
     },
     deps = [
-        "//test/common/stats:stat_test_utility_lib",
         "ssl_certs_test_lib",
         ":ssl_test_utils",
         "//source/common/common:base64_lib",
@@ -195,6 +194,7 @@ envoy_cc_test(
         "//source/common/tls:context_lib",
         "//source/common/tls:server_context_config_lib",
         "//source/common/tls:server_context_lib",
+        "//test/common/stats:stat_test_utility_lib",
         "//test/common/tls/cert_validator:timed_cert_validator",
         "//test/common/tls/ocsp/test_data:ocsp_resp_infos",
         "//test/common/tls/test_data:cert_infos",
