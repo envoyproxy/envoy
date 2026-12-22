@@ -1687,6 +1687,22 @@ TEST_P(DisableOnLocalReplyTest, SkipsCompression) {
   EXPECT_EQ(0, stats_.counter("test.compressor.test.test.header_compressor_used").value());
 }
 
+TEST_P(DisableOnLocalReplyTest, SkipsCompressionWhenLocalReplyOwnerSet) {
+  setUpLocalReplyFilter(/*disable_on_local_reply=*/true);
+  decoder_callbacks_.stream_info_.filterState()->setIndexedData(
+      StreamInfo::FilterStateIndex::LocalReplyOwner,
+      std::make_shared<StreamInfo::FilterState::Object>(),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+
+  Http::TestResponseHeaderMapImpl headers{
+      {":status", "403"}, {"content-length", "256"}, {"content-type", "text/plain"}};
+  doResponseNoCompression(headers);
+  EXPECT_FALSE(headers.has("content-encoding"));
+  EXPECT_FALSE(headers.has("vary"));
+  EXPECT_FALSE(headers.has("x-envoy-compression-status"));
+  EXPECT_EQ(0, stats_.counter("test.compressor.test.test.header_compressor_used").value());
+}
+
 TEST_P(DisableOnLocalReplyTest, SmallContentLengthSkipsStatsAndStatusHeader) {
   setUpLocalReplyFilter(/*disable_on_local_reply=*/true);
   triggerLocalReply();
@@ -3112,15 +3128,16 @@ TEST_F(MultipleFiltersTest, DisableOnLocalReplyDoesNotOvershadowEnabledSibling) 
 
   Http::TestResponseHeaderMapImpl headers{
       {":status", "403"}, {"content-length", "256"}, {"content-type", "text/plain"}};
-  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter1_->encodeHeaders(headers, false));
-  EXPECT_FALSE(headers.has("content-encoding"));
-  EXPECT_FALSE(headers.has("vary"));
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter2_->encodeHeaders(headers, false));
   EXPECT_EQ("test2", headers.get_("content-encoding"));
   EXPECT_TRUE(headers.has("vary"));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter1_->encodeHeaders(headers, false));
+  EXPECT_EQ("test2", headers.get_("content-encoding"));
   EXPECT_EQ(0, stats1_.counter("test1.compressor.test1.test.response.compressed").value());
   EXPECT_EQ(1, stats1_.counter("test1.compressor.test1.test.response.not_compressed").value());
   EXPECT_EQ(0, stats1_.counter("test1.compressor.test1.test.header_compressor_used").value());
+  EXPECT_EQ(0,
+            stats1_.counter("test1.compressor.test1.test.header_compressor_overshadowed").value());
   EXPECT_EQ(1, stats2_.counter("test2.compressor.test2.test.response.compressed").value());
   EXPECT_EQ(1, stats2_.counter("test2.compressor.test2.test.header_compressor_used").value());
   EXPECT_EQ(0,

@@ -414,7 +414,7 @@ Http::FilterHeadersStatus CompressorFilter::encodeHeaders(Http::ResponseHeaderMa
                                                           bool end_stream) {
   const auto& config = config_->responseDirectionConfig();
   // Return early before eligibility checks, Vary insertion, and status header stamping.
-  if (config.disableOnLocalReply() && is_local_reply_) {
+  if (config.disableOnLocalReply() && isLocalReply()) {
     config.stats().not_compressed_.inc();
     return Http::FilterHeadersStatus::Continue;
   }
@@ -632,6 +632,7 @@ CompressorFilter::chooseEncoding(const Http::ResponseHeaderMap& headers) const {
       streamInfo().filterState()->getDataReadOnly<CompressorRegistry>(compressorRegistryKey());
   ASSERT(typed_state != nullptr);
 
+  const bool is_local_reply = isLocalReply();
   for (const auto& filter_config : (*typed_state).filter_configs_) {
     // A compressor filter may be limited to compress certain Content-Types. If the response's
     // content type doesn't match the configured content type values or matchers, then it must be
@@ -647,7 +648,7 @@ CompressorFilter::chooseEncoding(const Http::ResponseHeaderMap& headers) const {
     }
 
     // Exclude compressors disabled on local replies so they do not overshadow an enabled sibling.
-    if (is_local_reply_ && filter_config->responseDirectionConfig().disableOnLocalReply()) {
+    if (is_local_reply && filter_config->responseDirectionConfig().disableOnLocalReply()) {
       continue;
     }
 
@@ -1005,6 +1006,13 @@ StreamInfo::StreamInfo& CompressorFilter::streamInfo() const {
   }
   ASSERT(decoder_callbacks_ != nullptr);
   return decoder_callbacks_->streamInfo();
+}
+
+bool CompressorFilter::isLocalReply() const {
+  return is_local_reply_ ||
+         (decoder_callbacks_ != nullptr &&
+          streamInfo().filterState()->hasIndexedData(
+              StreamInfo::FilterStateIndex::LocalReplyOwner));
 }
 
 } // namespace Compressor

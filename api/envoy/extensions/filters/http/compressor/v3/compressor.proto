@@ -121,8 +121,8 @@ message Compressor {
     // the most valid reason for skipping the compression.
     bool status_header_enabled = 5;
 
-    // When ``true``, disables compression on Envoy-generated local replies (default ``false``).
-    // Affected local replies also skip ``Vary``, ``x-envoy-compression-status``, and
+    // When ``true``, disables compression on local replies sent via ``sendLocalReply()``
+    // (default ``false``). Skips ``Vary``, ``x-envoy-compression-status``, and
     // ``Accept-Encoding``/eligibility stats, while still incrementing ``not_compressed``.
     bool disable_on_local_reply = 7;
   }
