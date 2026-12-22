@@ -15,6 +15,8 @@
 #include "test/integration/http_integration.h"
 #include "test/test_common/logging.h"
 
+#include "absl/synchronization/notification.h"
+
 namespace Envoy {
 
 namespace {
@@ -2083,12 +2085,18 @@ TEST_P(DynamicModulesIntegrationTest, RuntimeValues) {
     EXPECT_EQ("1234", header("x-worker-runtime-missing-int"));
 
     // A change through the admin layer reaches the worker on the next stream, so the read is live
-    // rather than a copy taken when the runtime was first registered.
-    auto modify = IntegrationUtil::makeSingleRequest(lookupPort("admin"), "POST",
-                                                     "/runtime_modify?test.runtime_int=43", "",
-                                                     Http::CodecType::HTTP1, version_);
-    ASSERT_TRUE(modify->complete());
-    EXPECT_EQ("200", modify->headers().getStatusValue());
+    // rather than a copy taken when the runtime was first registered. The change is made on the
+    // main thread, as an admin request would make it, so this also runs in a build without admin.
+    absl::Notification modified;
+    test_server_->server().dispatcher().post([&] {
+      const absl::Status status =
+          test_server_->server().runtime().mergeValues({{"test.runtime_int", "43"}});
+      EXPECT_TRUE(status.ok()) << status;
+      modified.Notify();
+    });
+    modified.WaitForNotification();
+    // The merge only posts the new snapshot to each worker, so wait for the workers to run it.
+    test_server_->waitForWorkerThreads();
     response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
     EXPECT_EQ("43", header("x-worker-runtime-int"));
     // The value read at config creation stays cached.
