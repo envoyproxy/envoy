@@ -61,6 +61,7 @@ constexpr const char* CookieTailHttpOnlyFormatString = ";path={};Max-Age={};secu
 constexpr const char* CookieDomainFormatString = ";domain={}";
 
 constexpr const char* OIDCLogoutUrlBaseFormatString = "{0}?id_token_hint={1}&client_id={2}";
+constexpr const char* OIDCLogoutUrlWithoutIdTokenFormatString = "{0}?client_id={1}";
 constexpr const char* OIDCLogoutUrlPostLogoutRedirectFormatString = "&post_logout_redirect_uri={0}";
 
 constexpr absl::string_view UnauthorizedBodyMessage = "OAuth flow failed.";
@@ -341,6 +342,9 @@ getAuthType(envoy::extensions::filters::http::oauth2::v3::OAuth2Config_AuthType 
   case envoy::extensions::filters::http::oauth2::v3::OAuth2Config_AuthType::
       OAuth2Config_AuthType_PRIVATE_KEY_JWT:
     return AuthType::PrivateKeyJwt;
+  case envoy::extensions::filters::http::oauth2::v3::OAuth2Config_AuthType::
+      OAuth2Config_AuthType_CLIENT_ASSERTION:
+    return AuthType::ClientAssertion;
   case envoy::extensions::filters::http::oauth2::v3::OAuth2Config_AuthType::
       OAuth2Config_AuthType_URL_ENCODED_BODY:
   default:
@@ -1284,7 +1288,7 @@ Http::FilterHeadersStatus OAuth2Filter::decodeHeaders(Http::RequestHeaderMap& he
 
 absl::StatusOr<std::string> OAuth2Filter::getClientCredential() {
   if (config_->authType() != AuthType::PrivateKeyJwt) {
-    // The credential is returned by value, so the shared secret is copied exactly once here.
+    // The credential is returned by value, so the client credential is copied exactly once here.
     return std::string(config_->clientSecret());
   }
 
@@ -1597,8 +1601,10 @@ Http::FilterHeadersStatus OAuth2Filter::signOutUser(const Http::RequestHeaderMap
     const std::string id_token =
         Http::Utility::parseCookieValue(headers, config_->cookieNames().id_token_);
     std::string oidc_logout_url =
-        fmt::format(OIDCLogoutUrlBaseFormatString, config_->endSessionEndpoint(), id_token,
-                    config_->clientId());
+        id_token.empty() ? fmt::format(OIDCLogoutUrlWithoutIdTokenFormatString,
+                                       config_->endSessionEndpoint(), config_->clientId())
+                         : fmt::format(OIDCLogoutUrlBaseFormatString, config_->endSessionEndpoint(),
+                                       id_token, config_->clientId());
 
     if (!config_->disablePostLogoutRedirectUri()) {
       std::string redirect_uri;

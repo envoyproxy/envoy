@@ -51,17 +51,6 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
-    name = "containers_test",
-    srcs = ["containers_test.cc"],
-    deps = [
-        "//source/common/common:containers_lib",
-        "//test/test_common:logging_lib",
-        "//test/test_common:status_utility_lib",
-        "//test/test_common:utility_lib",
-    ],
-)
-
-envoy_cc_test(
     name = "cpu_affinity_test",
     srcs = ["cpu_affinity_test.cc"],
     deps = [

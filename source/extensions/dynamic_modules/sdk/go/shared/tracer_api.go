@@ -1,0 +1,127 @@
+//go:generate mockgen -source=tracer_api.go -destination=mocks/mock_tracer_api.go -package=mocks
+package shared
+
+// TraceReason is the reason Envoy decided to trace, or not trace, a request.
+type TraceReason uint32
+
+const (
+	TraceReasonNotTraceable TraceReason = iota
+	TraceReasonHealthCheck
+	TraceReasonSampling
+	TraceReasonServiceForced
+	TraceReasonClientForced
+)
+
+// TracerSpan is a single trace span, created per StartSpan or SpawnChild call and alive until
+// Envoy destroys it. Every method is called by the single thread that owns it, so it may keep
+// mutable per-span state without synchronization.
+type TracerSpan interface {
+	// SetOperation updates the span's operation name.
+	//
+	// operation aliases Envoy-owned memory valid only for the duration of this call.
+	SetOperation(operation UnsafeEnvoyBuffer)
+
+	// SetTag sets a tag on the span.
+	//
+	// key and value alias Envoy-owned memory valid only for the duration of this call.
+	SetTag(key, value UnsafeEnvoyBuffer)
+
+	// ReserveTags reserves capacity for tags that will be set via SetTag.
+	ReserveTags(tagsSize uint64)
+
+	// Log records a log event on the span.
+	//
+	// event aliases Envoy-owned memory valid only for the duration of this call.
+	Log(timestampNs int64, event UnsafeEnvoyBuffer)
+
+	// Finish finishes the span and reports it.
+	Finish()
+
+	// InjectContext is called when Envoy needs to propagate trace context to an upstream
+	// request. Use envoySpan's Set/Remove methods to write propagation headers.
+	InjectContext(envoySpan TracerSpanHandle)
+
+	// SpawnChild creates a child span. Returning nil results in a NullSpan being used for the
+	// child.
+	//
+	// name aliases Envoy-owned memory valid only for the duration of this call.
+	SpawnChild(name UnsafeEnvoyBuffer, startTimeNs int64) TracerSpan
+
+	// SetSampled overrides the sampling decision.
+	SetSampled(sampled bool)
+
+	// UseLocalDecision reports whether Envoy's own sampling decision should be used (true) or the
+	// module's own (false).
+	UseLocalDecision() bool
+
+	// GetBaggage returns a baggage value by key.
+	//
+	// key aliases Envoy-owned memory valid only for the duration of this call. The returned
+	// string need only stay reachable until this call returns.
+	GetBaggage(key UnsafeEnvoyBuffer) (string, bool)
+
+	// SetBaggage sets a baggage key/value pair.
+	//
+	// key and value alias Envoy-owned memory valid only for the duration of this call.
+	SetBaggage(key, value UnsafeEnvoyBuffer)
+
+	// GetTraceID returns the trace ID.
+	//
+	// Unlike GetBaggage, the returned bytes must stay valid until the span is destroyed, per the
+	// ABI. The SDK keeps them reachable that long, so a fresh value on every call is fine.
+	GetTraceID() (string, bool)
+
+	// GetSpanID returns the span ID. Same lifetime requirement as GetTraceID.
+	GetSpanID() (string, bool)
+}
+
+// EmptyTracerSpan is a no-op TracerSpan. Embed it to get forward-compatible defaults for the
+// optional methods.
+type EmptyTracerSpan struct{}
+
+func (s *EmptyTracerSpan) ReserveTags(uint64) {}
+
+func (s *EmptyTracerSpan) UseLocalDecision() bool { return true }
+
+func (s *EmptyTracerSpan) GetBaggage(UnsafeEnvoyBuffer) (string, bool) { return "", false }
+
+func (s *EmptyTracerSpan) SetBaggage(UnsafeEnvoyBuffer, UnsafeEnvoyBuffer) {}
+
+func (s *EmptyTracerSpan) GetTraceID() (string, bool) { return "", false }
+
+func (s *EmptyTracerSpan) GetSpanID() (string, bool) { return "", false }
+
+// TracerConfig produces spans for one tracer entry.
+//
+// A single instance is created once on the main thread when the tracer is loaded. StartSpan is
+// then called from whichever thread handles the request being traced, so it must be safe for
+// concurrent use.
+type TracerConfig interface {
+	// StartSpan starts a new span. Returning nil results in a NullSpan being used.
+	//
+	// operationName aliases Envoy-owned memory valid only for the duration of this call.
+	StartSpan(handle TracerSpanHandle, operationName UnsafeEnvoyBuffer, traced bool,
+		reason TraceReason) TracerSpan
+
+	// OnDestroy is called when Envoy destroys the tracer configuration. Every span this
+	// configuration produced has already been destroyed by then.
+	OnDestroy()
+}
+
+// EmptyTracerConfig is a no-op OnDestroy for TracerConfig implementations with nothing to clean
+// up. It does not implement StartSpan, since that method has no sensible default.
+type EmptyTracerConfig struct{}
+
+// OnDestroy implements TracerConfig.
+func (c *EmptyTracerConfig) OnDestroy() {}
+
+// TracerConfigFactory parses the configuration for one tracer entry and builds the TracerConfig
+// that produces its spans.
+type TracerConfigFactory interface {
+	// Create parses unparsedConfig and returns the tracer configuration, or an error if the
+	// configuration is invalid. A nil TracerConfig with no error is also a failure; either way,
+	// Envoy rejects the configuration.
+	//
+	// unparsedConfig aliases Envoy-owned memory valid only for the duration of this call.
+	Create(handle TracerConfigHandle, unparsedConfig UnsafeEnvoyBuffer) (TracerConfig, error)
+}

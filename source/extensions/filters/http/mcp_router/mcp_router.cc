@@ -2153,7 +2153,7 @@ void McpRouterFilter::lazyInitSingleBackend(const McpBackendConfig& backend,
   auto stream_cb = std::make_shared<BackendStreamCallbacks>(
       backend.name,
       [weak_self = weak_from_this(), backend_name = backend.name,
-       on_init_complete = std::move(on_init_complete)](BackendResponse resp) {
+       on_init_complete](BackendResponse resp) {
         auto self = weak_self.lock();
         if (!self) {
           return;

@@ -931,6 +931,39 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_get_local_info_node_name may be called by the dynamic module to
+ get the id of the server's node. The --service-node option overrides the bootstrap's node id.
+ NOTE: This function must be called on the main thread.
+
+ @param node_name_out is the output buffer where the node id owned by Envoy will be stored. It
+ is valid until the end of the current event hook. Copy it if it is needed beyond that hook.
+ @return true if the node id was read, false if called off the main thread, before the server
+ context was initialized, or after it was cleared during shutdown. On failure, node_name_out
+ is set to an empty buffer. These invalid calls trigger an ENVOY_BUG (aborting in debug builds).*/
+    pub fn envoy_dynamic_module_callback_get_local_info_node_name(
+        node_name_out: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_get_local_info_node_cluster_name may be called by the dynamic
+ module to get the cluster of the server's node. The --service-cluster option overrides the
+ bootstrap's node cluster.
+ NOTE: This function must be called on the main thread.
+
+ @param cluster_name_out is the output buffer where the node's cluster name owned by Envoy will
+ be stored. It is valid until the end of the current event hook. Copy it if it is needed beyond
+ that hook.
+ @return true if the cluster name was read, false if called off the main thread, before the
+ server context was initialized, or after it was cleared during shutdown. On failure,
+ cluster_name_out is set to an empty buffer. These invalid calls trigger an ENVOY_BUG
+ (aborting in debug builds).*/
+    pub fn envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+        cluster_name_out: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_get_runtime_bool is called by the module to read a runtime value
  as a boolean.
 
@@ -1272,6 +1305,20 @@ pub enum envoy_dynamic_module_type_http_filter_stream_reset_reason {
     LocalReset = 0,
     LocalRefusedStreamReset = 1,
 }
+#[repr(u32)]
+/** envoy_dynamic_module_type_http_filter_skippable_hook names a per-stream HTTP filter event hook
+ that an HTTP filter configuration can disable through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks. Each value is one bit, so a set
+ of hooks is the bitwise OR of their values. The request headers hook cannot be disabled.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_http_filter_skippable_hook {
+    RequestBody = 1,
+    RequestTrailers = 2,
+    ResponseHeaders = 4,
+    ResponseBody = 8,
+    ResponseTrailers = 16,
+    StreamComplete = 32,
+}
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_config_new is called by the main thread when the http
@@ -1284,7 +1331,8 @@ unsafe extern "C" {
  @param config is the configuration for the module.
  @return envoy_dynamic_module_type_http_filter_config_module_ptr is the pointer to the
  in-module HTTP filter configuration. Returning nullptr indicates a failure to initialize the
- module. When it fails, the filter configuration will be rejected.*/
+ module. When it fails, the filter configuration will be rejected. A rejection message may be set
+ with envoy_dynamic_module_callback_http_filter_config_set_rejection_message before returning.*/
     pub fn envoy_dynamic_module_on_http_filter_config_new(
         filter_config_envoy_ptr: envoy_dynamic_module_type_http_filter_config_envoy_ptr,
         name: envoy_dynamic_module_type_envoy_buffer,
@@ -1368,7 +1416,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_request_body is called when a new data frame of the HTTP
- request body is received.
+ request body is received. Envoy does not call it for a filter whose configuration disables it
+ through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1385,7 +1434,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_request_trailers is called when the HTTP request trailers are
- received.
+ received. Envoy does not call it for a filter whose configuration disables it through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1401,7 +1451,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_response_headers is called when the HTTP response headers are
- received.
+ received. Envoy does not call it for a filter whose configuration disables it through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1419,7 +1470,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_response_body is called when a new data frame of the HTTP
- response body is received.
+ response body is received. Envoy does not call it for a filter whose configuration disables it
+ through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1437,7 +1489,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_response_trailers is called when the HTTP response trailers
- are received.
+ are received. Envoy does not call it for a filter whose configuration disables it through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1454,6 +1507,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_stream_complete is called when the HTTP stream is complete.
  This is called before envoy_dynamic_module_on_http_filter_destroy and access logs are flushed.
+ Envoy does not call it for a filter whose configuration disables it through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  same filter is on the stack, because a hook that ends the stream completes it inline.
@@ -2311,6 +2366,74 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_filter_config_disable_hooks is called by the module during
+ envoy_dynamic_module_on_http_filter_config_new to tell Envoy not to call some per-stream event
+ hooks for every HTTP filter created from that configuration. One module can serve many
+ configurations, so each configuration disables its own hooks. A call adds its hooks to those
+ that the configuration's earlier calls disabled.
+
+ Envoy does not call a disabled hook. It goes on with the stream as if the hook had returned
+ Continue, so a configuration may only disable a hook whose implementation always returns Continue
+ and does nothing else. Disabling any other hook silently drops its work, such as changing the
+ response headers, reading or buffering a body, or the end of stream that the response headers,
+ request and response body and request and response trailers hooks report. A configuration that
+ disables envoy_dynamic_module_on_http_filter_stream_complete learns that the stream ended only
+ from envoy_dynamic_module_on_http_filter_destroy. The module still exports every hook it
+ disables, since Envoy resolves them when it loads the configuration.
+
+ A disabled hook continues its direction as a hook that returns Continue does, so a filter that
+ can stop a direction, such as one whose request headers hook waits for a callout, must not
+ disable that direction's later hooks. The hooks stay disabled for every filter of the
+ configuration, whatever per-route configuration the filter resolves.
+
+ This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ A call at any other time disables nothing and returns false, and a call off the main thread also
+ reports an Envoy bug. A call whose hooks hold a bit that this Envoy's
+ envoy_dynamic_module_type_http_filter_skippable_hook does not define also disables nothing and
+ returns false, and Envoy logs it, so a module built against a newer header learns that this
+ Envoy keeps calling those hooks. A module that calls this needs an Envoy that defines it, as
+ with every callback.
+
+ @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ envoy_dynamic_module_on_http_filter_config_new received.
+ @param hooks is the bitwise OR of the envoy_dynamic_module_type_http_filter_skippable_hook values
+ of the hooks to disable.
+ @return true if Envoy accepted the call, including for 0, and false if it refused the call and
+ disabled none of the hooks, because envoy_dynamic_module_on_http_filter_config_new had returned,
+ the call was made off the main thread or hooks holds a bit this Envoy does not define.*/
+    pub fn envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+        filter_config_envoy_ptr: envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+        hooks: u64,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_filter_config_set_rejection_message is called by the
+ module during envoy_dynamic_module_on_http_filter_config_new to set the rejection message for
+ a configuration that the hook refuses by returning nullptr. Envoy copies the buffer
+ immediately, so the module does not need to keep it alive after this call returns.
+
+ Envoy includes a non-empty message in the error with which it rejects a configuration that the
+ hook refuses. If the hook returns a configuration instead, the message is not used.
+
+ This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ A call after the hook returned a configuration records nothing and returns false. So does a call
+ off the main thread, which also reports an Envoy bug.
+
+ @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ envoy_dynamic_module_on_http_filter_config_new received.
+ @param rejection_message is the rejection details string owned by the module. An empty message is
+ treated the same as not setting a rejection message.
+ @return true if Envoy recorded the message, and false if it did not, because
+ envoy_dynamic_module_on_http_filter_config_new had returned or the call was made off the main
+ thread.*/
+    pub fn envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+        filter_config_envoy_ptr: envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+        rejection_message: envoy_dynamic_module_type_module_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_get_header is called by the module to get the
  value of the header with the given key. Since a header can have multiple values, the
  index is used to get the specific value. This returns the number of values for the given key, so
@@ -2609,14 +2732,17 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_append_body is called by the module to append
- the given data to the end of the body.
+ the given data to the end of the body. Appending no data changes nothing, so it never creates a
+ buffered body that does not exist yet.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
  @param body_type is the type of the body to append to (request/response,
  received/buffered body).
  @param data is the body data to be appended.
- @return true if the body is available, false otherwise.*/
+ @return true if the body is available, false otherwise. An empty append to a buffered body
+ returns true even when no body is buffered yet, and false, as any other append, once the stream
+ completed, while the local reply hook runs or after the filter was destroyed.*/
     pub fn envoy_dynamic_module_callback_http_append_body(
         filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
         body_type: envoy_dynamic_module_type_http_body_type,
@@ -3365,6 +3491,43 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** Read a string field from a stream filter state object without serializing the object.
+
+ @param filter_envoy_ptr is the pointer to the HTTP filter.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result must be non-null. It receives a borrowed string, valid until the object is
+ modified or replaced or the current event hook returns, whichever comes first. On failure it
+ receives an empty buffer.
+ @return true for a string field, including an empty string. False if stream info, the object or
+ the field is missing, the object does not support field access, or the field is not a string.*/
+    pub fn envoy_dynamic_module_callback_http_get_filter_state_field_string(
+        filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Read a signed integer field from a stream filter state object without serializing the object.
+
+ @param filter_envoy_ptr is the pointer to the HTTP filter.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result must be non-null. It receives the integer on success and is unchanged on failure.
+ @return true for an integer field, including zero. False in the same cases as
+ envoy_dynamic_module_callback_http_get_filter_state_field_string, except that an integer
+ field succeeds and a string field fails.*/
+    pub fn envoy_dynamic_module_callback_http_get_filter_state_field_int(
+        filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut i64,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_has_filter_state is called by the module to check whether a
  filter state entry with the given key exists, regardless of its type. Unlike the getter
  callbacks, this does not read or serialize the stored object.
@@ -3951,7 +4114,12 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_filter_continue_decoding is called by the module to continue
- decoding the HTTP request.
+ decoding the HTTP request after a request headers, body or trailers event hook stopped it. Call
+ it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ call is ignored while the request is iterating, which includes a call from inside the request
+ headers hook. To resume the request from inside a body or trailers hook, return Continue from
+ that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ is dropped too.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.*/
@@ -3962,7 +4130,12 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_filter_continue_encoding is called by the module to continue
- encoding the HTTP response.
+ encoding the HTTP response after a response headers, body or trailers event hook stopped it. Call
+ it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ call is ignored while the response is iterating, which includes a call from inside the response
+ headers hook. To resume the response from inside a body or trailers hook, return Continue from
+ that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ is dropped too.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.*/
@@ -4277,6 +4450,16 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_span_is_sampled returns whether the span is sampled.
+
+ @param span is the pointer to the span (either active span or child span).
+ @return true if the span is sampled, false otherwise.*/
+    pub fn envoy_dynamic_module_callback_http_span_is_sampled(
+        span: envoy_dynamic_module_type_span_envoy_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_span_spawn_child creates a child span with the given
  operation name. The child span is owned by the module and must be finished by calling
  envoy_dynamic_module_callback_http_child_span_finish.
@@ -4580,6 +4763,17 @@ pub type envoy_dynamic_module_type_network_filter_module_ptr = *const ::std::os:
  done by envoy_dynamic_module_callback_network_filter_scheduler_delete. Since its lifecycle is
  owned/managed by the module, this has _module_ptr suffix.*/
 pub type envoy_dynamic_module_type_network_filter_scheduler_module_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_network_filter_timer_module_ptr is a raw pointer to the
+ DynamicModuleNetworkFilterTimer class in Envoy. The timer runs on the connection's worker thread,
+ so the timer, its callback, and its deletion are all confined to that single thread.
+
+ OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ lifetime of the pointer. Notably, it must be explicitly destroyed by the module when the timer is
+ no longer needed. The creation of this pointer is done by
+ envoy_dynamic_module_callback_network_filter_timer_new and the destruction is done by
+ envoy_dynamic_module_callback_network_filter_timer_delete. Since its lifecycle is owned/managed
+ by the module, this has _module_ptr suffix.*/
+pub type envoy_dynamic_module_type_network_filter_timer_module_ptr = *mut ::std::os::raw::c_void;
 /** envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr is a raw pointer to the
  DynamicModuleNetworkFilterConfigScheduler class in Envoy.
 
@@ -4590,6 +4784,16 @@ pub type envoy_dynamic_module_type_network_filter_scheduler_module_ptr = *mut ::
  destruction is done by envoy_dynamic_module_callback_network_filter_config_scheduler_delete.
  Since its lifecycle is owned/managed by the module, this has _module_ptr suffix.*/
 pub type envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_network_filter_config_timer_module_ptr is a raw pointer to the
+ DynamicModuleNetworkFilterConfigTimer class in Envoy. The timer runs on the main thread.
+
+ OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ lifetime of the pointer. Notably, it must be explicitly destroyed by the module when the timer is
+ no longer needed. The creation of this pointer is done by
+ envoy_dynamic_module_callback_network_filter_config_timer_new and the destruction is done by
+ envoy_dynamic_module_callback_network_filter_config_timer_delete. Since its lifecycle is
+ owned/managed by the module, this has _module_ptr suffix.*/
+pub type envoy_dynamic_module_type_network_filter_config_timer_module_ptr = *mut ::std::os::raw::c_void;
 #[repr(u32)]
 /** envoy_dynamic_module_type_on_network_filter_data_status represents the status of the filter
  after processing data. This corresponds to `Network::FilterStatus` in envoy/network/filter.h.*/
@@ -4827,6 +5031,32 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_on_network_filter_config_timer_fired is called on the main thread when a
+ timer created by envoy_dynamic_module_callback_network_filter_config_timer_new fires.
+
+ This is optional. Only modules that create config timers need to implement it.
+
+ The timer is one-shot per Envoy semantics; the module re-arms it by calling
+ envoy_dynamic_module_callback_network_filter_config_timer_enable again for periodic behavior.
+
+ If the module calls envoy_dynamic_module_callback_network_filter_config_timer_delete on this
+ timer from inside this hook, the deletion is deferred until the hook returns, so timer_ptr stays
+ usable until then. The timer is freed when the hook returns, so a call to
+ envoy_dynamic_module_callback_network_filter_config_timer_enable made after that delete has no
+ lasting effect: the timer will not fire.
+
+ @param filter_config_envoy_ptr is the pointer to the DynamicModuleNetworkFilterConfig object.
+ @param filter_config_module_ptr is the pointer to the in-module network filter configuration
+ created by envoy_dynamic_module_on_network_filter_config_new.
+ @param timer_ptr is the pointer to the timer that fired.*/
+    pub fn envoy_dynamic_module_on_network_filter_config_timer_fired(
+        filter_config_envoy_ptr: envoy_dynamic_module_type_network_filter_config_envoy_ptr,
+        filter_config_module_ptr: envoy_dynamic_module_type_network_filter_config_module_ptr,
+        timer_ptr: envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark is called when the
  write buffer for the connection goes over its high watermark. This can be used to implement
  flow control by disabling reads when the write buffer is full.
@@ -4853,6 +5083,70 @@ unsafe extern "C" {
     pub fn envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
         filter_module_ptr: envoy_dynamic_module_type_network_filter_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_network_filter_write_buffer_drained is called after a write to the
+ transport socket leaves the connection's own write buffer empty, once the module has called
+ envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events. Bytes a write
+ filter is still holding are not in that buffer, so they don't hold the event back.
+
+ It is delivered on the connection's worker thread from the dispatcher, after the write and the
+ callbacks it ran inside have returned, so it never runs inside another event hook of the same
+ filter. That matters because Envoy's write path can run inside a hook: for example,
+ envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport flushes clear-text
+ bytes first when it is called from the read callback. Writes that empty the buffer before the
+ event is delivered raise it once.
+
+ When it is delivered, the event is raised only if the buffer is still empty and the connection
+ is still open. So it is not raised once the connection is closing or closed: during a FlushWrite
+ or FlushWriteAndDelay close, after a NoFlush close, when the transport socket closes or the peer
+ resets the connection, or once both directions have ended. Bytes written in the meantime also
+ hold it back, until a later write empties the buffer again. Closing is terminal: once the
+ connection has closed,
+ envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length returns false.
+
+ Whether both directions have ended is judged from the end of stream this filter sees in each
+ direction. If a read filter ahead of it stops iteration on the read that ends the stream, the
+ event can still be raised once just before the connection closes.
+
+ This is optional: a module that doesn't implement it never gets the event.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ corresponding network filter.
+ @param filter_module_ptr is the pointer to the in-module network filter created by
+ envoy_dynamic_module_on_network_filter_new.*/
+    pub fn envoy_dynamic_module_on_network_filter_write_buffer_drained(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        filter_module_ptr: envoy_dynamic_module_type_network_filter_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_network_filter_timer_fired is called when a timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new fires. It runs on the connection's worker
+ thread, so it can safely touch the filter's state without synchronization.
+
+ This is optional. Only modules that create timers need to implement it.
+
+ The timer is one-shot per Envoy semantics; the module re-arms it by calling
+ envoy_dynamic_module_callback_network_filter_timer_enable again for periodic behavior.
+
+ If the module calls envoy_dynamic_module_callback_network_filter_timer_delete on this timer from
+ inside this hook, the deletion is deferred until the hook returns, so timer_ptr stays usable
+ until then. The timer is freed when the hook returns, so a call to
+ envoy_dynamic_module_callback_network_filter_timer_enable made after that delete has no lasting
+ effect: the timer will not fire.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ corresponding network filter.
+ @param filter_module_ptr is the pointer to the in-module network filter that owns the timer.
+ @param timer_ptr is the pointer to the timer that fired.*/
+    pub fn envoy_dynamic_module_on_network_filter_timer_fired(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        filter_module_ptr: envoy_dynamic_module_type_network_filter_module_ptr,
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -6155,9 +6449,13 @@ unsafe extern "C" {
  downstream connection's transport socket is of startTLS type. At the moment it is the only
  transport socket type which can be programmatically converted from non-secure to secure mode.
 
+ Before the first switch the connection writes the clear-text bytes it still buffers, so this
+ call can run the module's connection event and write buffer watermark hooks, and close the
+ connection before it returns. A false return means that no switch happened and is final when
+ the connection was closed. See Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- @return true if the downstream transport was successfully converted to secure mode, false
- otherwise.*/
+ @return true if secure transport is active on the downstream connection when this call returns.*/
     pub fn envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
@@ -6172,9 +6470,13 @@ unsafe extern "C" {
  it is the only transport socket type which can be programmatically converted from non-secure
  mode to secure mode.
 
+ Before the first switch the upstream connection writes the clear-text bytes it still buffers,
+ so this call can run connection callbacks, which may reach the module's hooks, and close the
+ upstream connection before it returns. A false return means that no switch happened and is final
+ when the connection was closed. See Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- @return true if the upstream transport was successfully converted to secure mode, false
- otherwise.*/
+ @return true if secure transport is active on the upstream connection when this call returns.*/
     pub fn envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
@@ -6294,6 +6596,46 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length is called by the
+ module to get the number of bytes in the connection's own write buffer that it has not yet
+ handed to its transport socket. Unlike
+ envoy_dynamic_module_callback_network_filter_get_write_buffer_size, which is the data passing
+ through this filter's write callback, this is the connection's buffer. Bytes a write filter is
+ still holding, and the kernel's send buffer, are not counted. Before a happy eyeballs connection
+ picks its connection, this includes the writes it holds to replay on the winner, which haven't
+ been through the write filters yet.
+
+ Call it on the connection's worker thread, from within a network filter callback.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @param length is the pointer to receive the number of bytes.
+ @return true if *length was set. False if the connection does not report it, for example a QUIC
+ connection, or once the connection has closed, which discards whatever was unwritten.*/
+    pub fn envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        length: *mut u64,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events is called by the
+ module to receive envoy_dynamic_module_on_network_filter_write_buffer_drained after writes to the
+ transport socket leave the connection's write buffer empty; that event's comment says when it is
+ delivered. Filters that don't call it pay nothing per write. Calling it again has no further
+ effect. A buffer that is already empty when
+ this is called raises no event; use
+ envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length to check it.
+ Call it on the connection's worker thread, from within a network filter callback.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @return true if the events are enabled. False if the connection does not report its write
+ buffer, for example a QUIC connection, or has closed.*/
+    pub fn envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_network_filter_scheduler_new is called by the module to create a
  new network filter scheduler. The scheduler is used to dispatch network filter operations from
  any thread including the ones managed by the module.
@@ -6398,6 +6740,199 @@ unsafe extern "C" {
     pub fn envoy_dynamic_module_callback_network_filter_config_scheduler_commit(
         scheduler_module_ptr: envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr,
         event_id: u64,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_new creates a new timer on the connection's
+ worker thread. The timer is created disarmed; call
+ envoy_dynamic_module_callback_network_filter_timer_enable to arm it.
+
+ When the timer fires, envoy_dynamic_module_on_network_filter_timer_fired is called on the
+ connection's worker thread.
+
+ This must be called on the connection's worker thread, for example from a network filter event
+ hook.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @return the new timer, or NULL if the filter has been destroyed or its read filter callbacks
+ have not been set yet.
+
+ NOTE: it is the caller's responsibility to delete the timer using
+ envoy_dynamic_module_callback_network_filter_timer_delete when it is no longer needed, on the
+ connection's worker thread. A timer that outlives the filter never fires; Envoy disarms it when
+ the filter is destroyed, but the module must still delete it.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_new(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+    ) -> envoy_dynamic_module_type_network_filter_timer_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_enable enables the timer with a given delay.
+ If the timer is already enabled, it is reset to the new delay. Once the filter has been
+ destroyed this has no effect: the timer stays disarmed and
+ envoy_dynamic_module_callback_network_filter_timer_enabled returns false.
+
+ This must be called on the connection's worker thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new.
+ @param delay_milliseconds is the delay in milliseconds before the timer fires. Delays longer than
+ 365 days are clamped to 365 days.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_enable(
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
+        delay_milliseconds: u64,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_disable disables the timer without
+ destroying it. The timer can be re-enabled later using
+ envoy_dynamic_module_callback_network_filter_timer_enable.
+
+ This must be called on the connection's worker thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_disable(
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_enabled checks whether the timer is currently
+ armed.
+
+ This must be called on the connection's worker thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new.
+ @return true if the timer is currently enabled, false otherwise.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_enabled(
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_timer_delete deletes a timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new. The timer is automatically disabled
+ before deletion.
+
+ This must be called on the connection's worker thread. It is valid to call it after the filter
+ has been destroyed, as long as it is still on that worker thread. The underlying Envoy timer is
+ removed from that worker dispatcher's timer list in its destructor, so calling this from any
+ other thread is undefined behavior. Only a call from the main thread is detected: it logs an
+ Envoy bug and does nothing. A call from any other thread, such as a thread the module created, is
+ not detected and races the worker.
+
+ If the module calls this from inside envoy_dynamic_module_on_network_filter_timer_fired for that
+ same timer, the deletion is deferred until that hook returns, so the timer pointer the hook
+ received stays usable until then.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_timer_new.*/
+    pub fn envoy_dynamic_module_callback_network_filter_timer_delete(
+        timer_ptr: envoy_dynamic_module_type_network_filter_timer_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_config_timer_new creates a new timer on the main
+ thread. The timer is created disarmed; call
+ envoy_dynamic_module_callback_network_filter_config_timer_enable to arm it.
+
+ When the timer fires, envoy_dynamic_module_on_network_filter_config_timer_fired is called on the
+ main thread as long as the filter configuration is still alive. Envoy destroys a filter
+ configuration once its listener or filter chain is gone or an ECDS update has replaced it, and
+ the last connection that uses it has closed. Until then, each connection opened before the
+ change keeps the old configuration alive, so its timer keeps firing beside the new one's for as
+ long as such a connection stays open.
+
+ This must be called on the main thread, for example from
+ envoy_dynamic_module_on_network_filter_config_new or from a config scheduled event. Off the main
+ thread an Envoy bug is logged and the returned timer can't be armed.
+
+ @param filter_config_envoy_ptr is the pointer to the DynamicModuleNetworkFilterConfig object.
+ @return the new timer. It is never NULL.
+
+ NOTE: it is the caller's responsibility to delete the timer using
+ envoy_dynamic_module_callback_network_filter_config_timer_delete when it is no longer needed. A
+ module should delete its timers no later than
+ envoy_dynamic_module_on_network_filter_config_destroy.*/
+    pub fn envoy_dynamic_module_callback_network_filter_config_timer_new(
+        filter_config_envoy_ptr: envoy_dynamic_module_type_network_filter_config_envoy_ptr,
+    ) -> envoy_dynamic_module_type_network_filter_config_timer_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_config_timer_enable enables the timer with a given
+ delay. If the timer is already enabled, it is reset to the new delay. Once the filter
+ configuration has been destroyed this has no effect: the timer stays disarmed and
+ envoy_dynamic_module_callback_network_filter_config_timer_enabled returns false.
+
+ This must be called on the main thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_config_timer_new.
+ @param delay_milliseconds is the delay in milliseconds before the timer fires. Delays longer than
+ 365 days are clamped to 365 days.*/
+    pub fn envoy_dynamic_module_callback_network_filter_config_timer_enable(
+        timer_ptr: envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+        delay_milliseconds: u64,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_config_timer_disable disables the timer without
+ destroying it. The timer can be re-enabled later using
+ envoy_dynamic_module_callback_network_filter_config_timer_enable.
+
+ This must be called on the main thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_config_timer_new.*/
+    pub fn envoy_dynamic_module_callback_network_filter_config_timer_disable(
+        timer_ptr: envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_config_timer_enabled checks whether the timer is
+ currently armed.
+
+ This must be called on the main thread.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_config_timer_new.
+ @return true if the timer is currently enabled, false otherwise.*/
+    pub fn envoy_dynamic_module_callback_network_filter_config_timer_enabled(
+        timer_ptr: envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_config_timer_delete deletes a timer created by
+ envoy_dynamic_module_callback_network_filter_config_timer_new. The timer is automatically
+ disabled before deletion.
+
+ The underlying Envoy timer is removed from the main thread dispatcher's timer list in its
+ destructor. A filter configuration can be released by a worker thread, which then runs the
+ module's configuration destroy hook, so this may be called from a worker thread: the deletion is
+ then posted to the main thread dispatcher. From the moment a worker thread calls this, the timer
+ can't be armed, and a fire that hasn't started yet never calls
+ envoy_dynamic_module_on_network_filter_config_timer_fired, even while that deletion is still
+ pending. A fire already under way on the main thread finishes, so it may still call that hook
+ once after a worker thread's call to this returns. Do not call it from a thread that Envoy did
+ not create.
+
+ If the module calls this from inside envoy_dynamic_module_on_network_filter_config_timer_fired
+ for that same timer, the deletion is deferred until that hook returns, so the timer pointer the
+ hook received stays usable until then.
+
+ @param timer_ptr is the pointer to the timer created by
+ envoy_dynamic_module_callback_network_filter_config_timer_new.*/
+    pub fn envoy_dynamic_module_callback_network_filter_config_timer_delete(
+        timer_ptr: envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -9469,6 +10004,57 @@ unsafe extern "C" {
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
         result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[repr(u32)]
+/** envoy_dynamic_module_type_filter_state_source selects the filter state that the
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_* functions read.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_filter_state_source {
+    Stream = 0,
+    Upstream = 1,
+    Sentinel = 2147483647,
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get a string field of a filter state object without serializing the object. The returned buffer
+ is borrowed from the object and may only be used during the current log callback.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the borrowed string, or an empty buffer when this returns false.
+ @return true if the field holds a string. False if the source is not one this Envoy knows, if the
+ source has no filter state, which for the upstream source includes a stream without a selected
+ upstream connection, if no object is stored under the key, if the object does not support field
+ access, if the object has no value for the field, or if the field holds a number.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get an integer field of a filter state object without serializing the object.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the integer. It is left unchanged when this returns false.
+ @return true if the field holds an integer. False in the same cases as
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
+ field returns false and an integer field returns true.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut i64,
     ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -13015,6 +13601,12 @@ unsafe extern "C" {
  instance (i.e., per worker thread) and can be used to attach per-host state for load balancing
  decisions such as moving averages or request tracking.
 
+ The value stays with the host rather than its position, so it follows the host when a membership
+ update moves the host to another index. A membership update that removes the host drops the value
+ without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ such as by host address, to free it. A host added later starts with no value, even one that was
+ removed before, and a host that moves to another priority may lose its value.
+
  The data is only valid for the lifetime of the load balancer instance. It is not shared across
  worker threads. Callers are responsible for managing the memory pointed to by the stored value
  if it represents a pointer.
@@ -13803,7 +14395,8 @@ unsafe extern "C" {
  @return true if the operation is successful, false otherwise.
 
  Note that the buffer pointed by the pointer stored in result is owned by Envoy, and
- is guaranteed to be valid for the duration of the current host-selection callback.*/
+ is guaranteed to be valid until the end of the current host-selection callback unless the module
+ sets the same key again.*/
     pub fn envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
         context_envoy_ptr: envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
@@ -13995,8 +14588,8 @@ unsafe extern "C" {
  envoy_dynamic_module_on_cluster_lb_choose_host. Envoy delivers the result later on the thread
  that called envoy_dynamic_module_on_cluster_lb_choose_host for this selection, never inside this
  call. Envoy drops the result when that call answered synchronously and when the selection was
- cancelled first. It also drops a result for a load balancer that is already gone, so the request
- then waits for its own timeout, which is a known limitation. Envoy tells selections apart by
+ cancelled first. When the load balancer is destroyed, Envoy fails every selection still in flight
+ with no host and drops any result that arrives after that. Envoy tells selections apart by
  ``context_envoy_ptr``, which every attempt of the same request shares and which a later request
  can reuse once the earlier one is gone, so a result that arrives after another selection with the
  same pointer has started on this load balancer counts as the result of that selection. A module
@@ -14390,15 +14983,15 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** envoy_dynamic_module_on_lb_config_timer is called on the main thread when the periodic timer
- fires. If the module does not implement this,
- envoy_dynamic_module_callback_lb_config_enable_timer does nothing.
+    /** envoy_dynamic_module_on_lb_config_timer_fired is called on the main thread when the periodic
+ timer fires. If the module does not implement this,
+ envoy_dynamic_module_callback_lb_config_timer_enable does nothing.
 
  Runs on the main thread concurrently with workers; shared config state must be synchronized.
 
  @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  @param lb_config_module_ptr is the pointer to the in-module load balancer config.*/
-    pub fn envoy_dynamic_module_on_lb_config_timer(
+    pub fn envoy_dynamic_module_on_lb_config_timer_fired(
         lb_config_envoy_ptr: envoy_dynamic_module_type_lb_config_envoy_ptr,
         lb_config_module_ptr: envoy_dynamic_module_type_lb_config_module_ptr,
     );
@@ -14615,6 +15208,12 @@ unsafe extern "C" {
  identified by priority and index within all hosts. This data is stored per load balancer instance
  (i.e., per worker thread) and can be used to attach per-host state for load balancing decisions
  such as moving averages or request tracking.
+
+ The value stays with the host rather than its position, so it follows the host when a membership
+ update moves the host to another index. A membership update that removes the host drops the value
+ without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ such as by host address, to free it. A host added later starts with no value, even one that was
+ removed before, and a host that moves to another priority may lose its value.
 
  The data is only valid for the lifetime of the load balancer instance. It is not shared across
  worker threads. Callers are responsible for managing the memory pointed to by the stored value
@@ -14942,6 +15541,23 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_lb_get_healthy_host_stat returns the value of a per-host stat
+ for a healthy host at the given priority and index.
+
+ @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
+ @param priority is the priority level.
+ @param index is the index of the host within healthy hosts.
+ @param stat is the host stat to query.
+ @return the stat value, or 0 if the host was not found or the stat is invalid.*/
+    pub fn envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr: envoy_dynamic_module_type_lb_envoy_ptr,
+        priority: u32,
+        index: usize,
+        stat: envoy_dynamic_module_type_host_stat,
+    ) -> u64;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_lb_config_define_counter is called by the module during
  initialization to create a template for generating Stats::Counters with the given name and
  labels during the lifecycle of the module.
@@ -15168,11 +15784,11 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** envoy_dynamic_module_callback_lb_config_enable_timer is called by the module to arm a periodic
- timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer and re-arms
- until disable. In C, this is a no-op when the module does not implement
- envoy_dynamic_module_on_lb_config_timer. Rust SDK modules always export this symbol. Must be
- called on the main thread. Off the main thread a debug build aborts, and other builds do
+    /** envoy_dynamic_module_callback_lb_config_timer_enable is called by the module to arm a periodic
+ timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer_fired and
+ re-arms until disable. In C, this is a no-op when the module does not implement
+ envoy_dynamic_module_on_lb_config_timer_fired. Rust SDK modules always export this symbol. Must
+ be called on the main thread. Off the main thread a debug build aborts, and other builds do
  nothing. An interval of 0 re-arms at 0 and runs on every main-thread event loop iteration.
 
  Envoy stops the timer on its own only when it destroys the load balancer configuration, after
@@ -15181,19 +15797,19 @@ unsafe extern "C" {
 
  @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  @param interval_milliseconds is the timer interval in milliseconds.*/
-    pub fn envoy_dynamic_module_callback_lb_config_enable_timer(
+    pub fn envoy_dynamic_module_callback_lb_config_timer_enable(
         lb_config_envoy_ptr: envoy_dynamic_module_type_lb_config_envoy_ptr,
         interval_milliseconds: u64,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** envoy_dynamic_module_callback_lb_config_disable_timer is called by the module to stop the timer
+    /** envoy_dynamic_module_callback_lb_config_timer_disable is called by the module to stop the timer
  on the main thread. This is a no-op when the timer is not armed. Must be called on the main
  thread. Off the main thread a debug build aborts, and other builds do nothing.
 
  @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.*/
-    pub fn envoy_dynamic_module_callback_lb_config_disable_timer(
+    pub fn envoy_dynamic_module_callback_lb_config_timer_disable(
         lb_config_envoy_ptr: envoy_dynamic_module_type_lb_config_envoy_ptr,
     );
 }
@@ -15686,7 +16302,7 @@ unsafe extern "C" {
  @param key is the key string owned by the module.
  @param value is the value string owned by the module.
  @return true if the operation was successful, false otherwise (e.g. no connection context
- available or the key already exists and is read-only).*/
+ available).*/
     pub fn envoy_dynamic_module_callback_cert_validator_set_filter_state(
         config_envoy_ptr: envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
@@ -15701,7 +16317,8 @@ unsafe extern "C" {
 
  @param config_envoy_ptr is the verification call pointer provided to do_verify_cert_chain.
  @param key is the key string owned by the module.
- @param value_out is the output buffer where the value owned by Envoy will be stored.
+ @param value_out is the output buffer where the value owned by Envoy will be stored. The value
+ is valid until the module sets the same key again or the hook returns.
  @return true if the value was found, false otherwise.*/
     pub fn envoy_dynamic_module_callback_cert_validator_get_filter_state(
         config_envoy_ptr: envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
@@ -18535,9 +19152,7 @@ pub type envoy_dynamic_module_type_stat_sink_config_module_ptr = *const ::std::o
 /** envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr is an opaque handle to the metric
  snapshot for a single flush. It is passed to the snapshot read-back callbacks.
 
- OWNERSHIP: Envoy owns the pointer. Valid only during the flush event hook. A handle returned by
- envoy_dynamic_module_callback_stat_sink_snapshot_retain is instead valid until the module passes
- it to envoy_dynamic_module_callback_stat_sink_snapshot_release.*/
+ OWNERSHIP: Envoy owns the pointer. Valid only during the flush event hook.*/
 pub type envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr = *mut ::std::os::raw::c_void;
 /** envoy_dynamic_module_type_stat_sink_config_scheduler_module_ptr is a raw pointer to the
  DynamicModuleStatsSinkConfigScheduler class in Envoy.
@@ -18586,8 +19201,7 @@ unsafe extern "C" {
  The module can iterate over counters, gauges, and text readouts via the snapshot callbacks.
 
  This is called on the main thread during the periodic stats flush. Implementations must not
- block. A module that needs the snapshot after this call returns, for example to format it off
- the main thread, keeps it with envoy_dynamic_module_callback_stat_sink_snapshot_retain.
+ block.
 
  @param config_module_ptr is the pointer to the in-module configuration object.
  @param snapshot_envoy_ptr is the opaque snapshot handle. Valid only during this call.*/
@@ -18629,51 +19243,6 @@ unsafe extern "C" {
         config_envoy_ptr: envoy_dynamic_module_type_stat_sink_config_envoy_ptr,
         config_module_ptr: envoy_dynamic_module_type_stat_sink_config_module_ptr,
         event_id: u64,
-    );
-}
-#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
-unsafe extern "C" {
-    /** envoy_dynamic_module_callback_stat_sink_snapshot_retain keeps the snapshot readable after the
- flush event hook returns, so a module can read and format it off the main thread.
-
- Envoy takes a reference on every stat in the snapshot and copies their values: counter values and
- deltas, gauge values, text readout values, and histogram sample counts, sums, and buckets. The
- snapshot callbacks on the returned handle report those copied values, so every read reflects the
- time of this call. Stat names and tags are read on demand from the referenced stats.
-
- The returned handle may be read and released on any thread, but by one thread at a time. The
- module must release it with envoy_dynamic_module_callback_stat_sink_snapshot_release, and must
- do so before envoy_dynamic_module_on_stat_sink_config_destroy returns. A stat stays in the
- store while a handle references it, even after its scope is removed or it is evicted, so it
- keeps appearing in later flush snapshots and a stat created again under its name gets it back
- with its value. A handle still held when the next flush starts keeps such stats in that flush,
- and retaining every flush before releasing the previous one keeps them indefinitely.
-
- With the handle passed to envoy_dynamic_module_on_stat_sink_flush, this must be called on the
- main thread during that hook. With a retained handle that has not been released, it may be called
- on any thread, by the thread currently reading that handle. The new handle then reports the
- values that handle copied, so they date from the first retain rather than from this call. Its
- cost is linear in the number of stats but does no name decoding.
-
- @param snapshot_envoy_ptr is the handle passed to envoy_dynamic_module_on_stat_sink_flush, or a
-        handle previously returned by this callback and not yet released.
- @return a new snapshot handle that every snapshot callback accepts. The module owns its lifetime
-         and must release it as described above.*/
-    pub fn envoy_dynamic_module_callback_stat_sink_snapshot_retain(
-        snapshot_envoy_ptr: envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr,
-    ) -> envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr;
-}
-#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
-unsafe extern "C" {
-    /** envoy_dynamic_module_callback_stat_sink_snapshot_release drops a snapshot handle returned by
- envoy_dynamic_module_callback_stat_sink_snapshot_retain, along with its stat references. It may
- be called on any thread. The handle must not be used afterwards.
-
- @param retained_snapshot_envoy_ptr is a handle returned by
-        envoy_dynamic_module_callback_stat_sink_snapshot_retain. It must not be the handle passed
-        to envoy_dynamic_module_on_stat_sink_flush.*/
-    pub fn envoy_dynamic_module_callback_stat_sink_snapshot_release(
-        retained_snapshot_envoy_ptr: envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -18875,10 +19444,7 @@ unsafe extern "C" {
  A module aggregating observations from envoy_dynamic_module_on_stat_sink_on_histogram_complete
  can use the raw name returned by envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram
  to associate those observations with an owned copy of this name and its tags. No tag extraction
- or histogram statistics computation is performed by these callbacks.
-
- They also accept a handle returned by envoy_dynamic_module_callback_stat_sink_snapshot_retain,
- on which they are valid until the handle is released.*/
+ or histogram statistics computation is performed by these callbacks.*/
     pub fn envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
         snapshot_envoy_ptr: envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr,
         index: usize,
@@ -22398,6 +22964,489 @@ unsafe extern "C" {
  envoy_dynamic_module_callback_resource_monitor_config_scheduler_new.*/
     pub fn envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete(
         scheduler_module_ptr: envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr,
+    );
+}
+/** envoy_dynamic_module_type_socket_interface_config_envoy_ptr is a raw pointer to the
+ DynamicModuleSocketInterfaceConfig class in Envoy.
+
+ OWNERSHIP: Envoy owns the pointer. It remains valid until
+ envoy_dynamic_module_on_socket_interface_config_destroy returns, or until
+ envoy_dynamic_module_on_socket_interface_config_new returns if that returns nullptr.*/
+pub type envoy_dynamic_module_type_socket_interface_config_envoy_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_socket_interface_config_module_ptr is a pointer to an in-module socket
+ interface configuration.
+
+ OWNERSHIP: The module is responsible for managing the lifetime of the pointer.*/
+pub type envoy_dynamic_module_type_socket_interface_config_module_ptr = *const ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_socket_interface_socket_module_ptr is a pointer to the in-module state
+ of one socket the module created. Envoy passes it back on every per-socket hook and to
+ envoy_dynamic_module_on_socket_interface_socket_close. It may be null for a socket that sets no
+ envoy_dynamic_module_type_socket_interface_socket_flag.
+
+ OWNERSHIP: The module is responsible for managing the lifetime of the pointer.*/
+pub type envoy_dynamic_module_type_socket_interface_socket_module_ptr = *const ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr is a handle that reports
+ readiness events of one socket to Envoy with
+ envoy_dynamic_module_callback_socket_interface_io_ready. Envoy hands it to the module with
+ envoy_dynamic_module_on_socket_interface_set_socket_handle.
+
+ OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ lifetime of the pointer, and must delete it with
+ envoy_dynamic_module_callback_socket_interface_io_ready_delete. Since its lifecycle is owned by
+ the module, this has the _module_ptr suffix.*/
+pub type envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_socket_interface_io_slice is one writable slice of an Envoy read
+ buffer, passed to envoy_dynamic_module_on_socket_interface_io_read. The module writes the bytes
+ it read into the slice. The memory is owned by Envoy and valid only during the call.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_socket_interface_io_slice {
+    pub ptr: *mut ::std::os::raw::c_char,
+    pub length: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_socket_interface_io_slice",
+    ][::std::mem::size_of::<envoy_dynamic_module_type_socket_interface_io_slice>()
+        - 16usize];
+    [
+        "Alignment of envoy_dynamic_module_type_socket_interface_io_slice",
+    ][::std::mem::align_of::<envoy_dynamic_module_type_socket_interface_io_slice>()
+        - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_io_slice::ptr",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_socket_interface_io_slice, ptr)
+        - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_io_slice::length",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_socket_interface_io_slice, length)
+        - 8usize];
+};
+/** envoy_dynamic_module_type_socket_interface_address is an address the module reports for a
+ connection it hands Envoy with envoy_dynamic_module_on_socket_interface_accept.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_socket_interface_address {
+    pub address: envoy_dynamic_module_type_module_buffer,
+    pub port: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_socket_interface_address",
+    ][::std::mem::size_of::<envoy_dynamic_module_type_socket_interface_address>()
+        - 24usize];
+    [
+        "Alignment of envoy_dynamic_module_type_socket_interface_address",
+    ][::std::mem::align_of::<envoy_dynamic_module_type_socket_interface_address>()
+        - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_address::address",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_socket_interface_address, address)
+        - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_address::port",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_socket_interface_address, port)
+        - 16usize];
+};
+#[repr(u32)]
+/** envoy_dynamic_module_type_socket_interface_socket_type mirrors the type of sockets Envoy
+ supports.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_socket_type {
+    Stream = 0,
+    Datagram = 1,
+}
+/** envoy_dynamic_module_type_socket_interface_creation_options mirrors the socket creation options
+ Envoy carries for a socket. The module decides how to honor them on its own socket.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_socket_interface_creation_options {
+    pub mptcp_enabled: bool,
+    pub max_addresses_cache_size: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_socket_interface_creation_options",
+    ][::std::mem::size_of::<
+        envoy_dynamic_module_type_socket_interface_creation_options,
+    >() - 16usize];
+    [
+        "Alignment of envoy_dynamic_module_type_socket_interface_creation_options",
+    ][::std::mem::align_of::<
+        envoy_dynamic_module_type_socket_interface_creation_options,
+    >() - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_creation_options::mptcp_enabled",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_socket_interface_creation_options, mptcp_enabled
+    ) - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_creation_options::max_addresses_cache_size",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_socket_interface_creation_options,
+        max_addresses_cache_size
+    ) - 8usize];
+};
+#[repr(u32)]
+/** envoy_dynamic_module_type_socket_interface_creation_result is returned by
+ envoy_dynamic_module_on_socket_interface_socket.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_creation_result {
+    UseDefault = 0,
+    Created = 1,
+    AlreadyConnected = 2,
+    Error = 3,
+}
+#[repr(u32)]
+/** envoy_dynamic_module_type_socket_interface_socket_flag is a bitmask the module writes for a
+ socket it creates or accepts. A socket sets at most one flag, and only while hot restart is
+ disabled, since a hot-restarted Envoy adopts its parent's listen sockets without their module
+ state; Envoy rejects a socket that sets a flag while hot restart is enabled.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_socket_flag {
+    DelegateIo = 1,
+    HandsOverConnections = 2,
+}
+#[repr(u32)]
+/// envoy_dynamic_module_type_socket_interface_io_status is returned by the per-socket hooks.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_io_status {
+    Success = 0,
+    Again = 1,
+    Error = 2,
+    NotImplemented = 3,
+}
+#[repr(u32)]
+/** envoy_dynamic_module_type_socket_interface_io_event is a bitmask of the readiness events the
+ module reports with envoy_dynamic_module_callback_socket_interface_io_ready.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_io_event {
+    Read = 1,
+    Write = 2,
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_config_new is called by the main thread when Envoy
+ creates the socket interface during server initialization, before clusters, listeners and
+ worker threads are created.
+
+ @param config_envoy_ptr is the pointer to the DynamicModuleSocketInterfaceConfig object in Envoy.
+ @param name is the socket_interface_name from the configuration. It is owned by Envoy and valid
+ only for the duration of this call.
+ @param config is the socket interface configuration bytes owned by Envoy and valid only for the
+ duration of this call.
+ @return a pointer to the in-module socket interface configuration. Returning nullptr indicates a
+ failure to initialize the module, and Envoy fails to start.*/
+    pub fn envoy_dynamic_module_on_socket_interface_config_new(
+        config_envoy_ptr: envoy_dynamic_module_type_socket_interface_config_envoy_ptr,
+        name: envoy_dynamic_module_type_envoy_buffer,
+        config: envoy_dynamic_module_type_envoy_buffer,
+    ) -> envoy_dynamic_module_type_socket_interface_config_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_config_destroy is called once the socket interface and
+ every socket the module created are gone, on the thread that releases the last of them, or
+ during startup when Envoy rejects the configuration after the module has created its own. The
+ module may be unloaded once this returns, so it must stop the threads it started before
+ returning.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.*/
+    pub fn envoy_dynamic_module_on_socket_interface_config_destroy(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_ip_family_supported is called on any thread to ask
+ whether the module supports the given address family. Envoy treats the interface as supporting
+ a family the module or the host supports, so a module that declines a family the host supports
+ leaves that family to the standard socket interface rather than disabling it. Envoy still asks
+ the module for the sockets of a family it declines, and the module returns UseDefault for them.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param domain is the address family, such as AF_INET, AF_INET6 or AF_UNIX.
+ @return true if the module supports the address family.*/
+    pub fn envoy_dynamic_module_on_socket_interface_ip_family_supported(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        domain: ::std::os::raw::c_int,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_socket is called when Envoy creates a socket, on the
+ thread that creates it. It runs concurrently on several threads, so implementations must be
+ thread-safe.
+
+ When the module creates the socket, it hands the file descriptor to Envoy, which owns and closes
+ it from the point this returns. The file descriptor must have the requested address family and
+ socket type, and an IP stream socket must take TCP_NODELAY, as TCP does; Envoy rejects one that
+ does not, as it does a flag the socket cannot use, closing
+ the file descriptor and treating the creation as failed. It must also be non-blocking, which
+ Envoy does not check: a blocking one stalls its thread. Envoy does not tell the hook whether the
+ socket becomes a listen or a client socket, and a client socket that sets HandsOverConnections
+ fails its connect at once. On an IPv6 socket, the module sets IPV6_V6ONLY to socket_v6only
+ itself, before binding it, as the standard socket interface does for both values. A module that
+ declines a family in envoy_dynamic_module_on_socket_interface_ip_family_supported is still asked
+ for that family's sockets and returns UseDefault for them.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_type is the type of the socket.
+ @param address is the address the socket is created for: the IP address or, for AF_UNIX, the
+ path, which for an abstract socket is "@" followed by the name. It is empty when Envoy creates
+ the socket without a concrete address.
+ @param port is the port of the address, or 0 for AF_UNIX sockets and empty addresses.
+ @param domain is the address family of the socket, such as AF_INET, AF_INET6 or AF_UNIX.
+ @param socket_v6only is whether the socket must be IPv6-only.
+ @param options are the socket creation options from Envoy.
+ @param fd_out is where the module writes the file descriptor of the created socket before it
+ returns Created or AlreadyConnected.
+ @param flags_out is where the module writes a bitmask of
+ envoy_dynamic_module_type_socket_interface_socket_flag values for the created socket. Envoy
+ initializes it to 0, which leaves the socket's I/O to the kernel.
+ @param socket_module_ptr_out is where the module writes the per-socket state of the created
+ socket. It is required when the socket sets a flag, and may be left null otherwise. Envoy calls
+ envoy_dynamic_module_on_socket_interface_socket_close for a non-null state.
+ @return the outcome of the creation.*/
+    pub fn envoy_dynamic_module_on_socket_interface_socket(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_type: envoy_dynamic_module_type_socket_interface_socket_type,
+        address: envoy_dynamic_module_type_envoy_buffer,
+        port: u32,
+        domain: ::std::os::raw::c_int,
+        socket_v6only: bool,
+        options: *const envoy_dynamic_module_type_socket_interface_creation_options,
+        fd_out: *mut i64,
+        flags_out: *mut u32,
+        socket_module_ptr_out: *mut envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+    ) -> envoy_dynamic_module_type_socket_interface_creation_result;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_socket_close is called on the thread that closes a
+ socket with a non-null per-socket state, after Envoy closed its file descriptor. The module
+ releases its per-socket state here; bytes it took in
+ envoy_dynamic_module_on_socket_interface_io_write and has not sent yet are its own to flush or
+ drop; since the file descriptor number may already belong to another socket, a module that
+ writes them later keeps its own dup(2) of it and closes that once done. This hook must not
+ block.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.*/
+    pub fn envoy_dynamic_module_on_socket_interface_socket_close(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_socket_duplicate is called when Envoy copies a socket
+ that sets a flag, for example a listen socket for each worker when the listener does not use
+ reuse_port, or on a listener update. The module creates the copy's file descriptor, for example
+ with dup(2), and its own per-socket state, and the copy keeps the original's flags. The file
+ descriptor must have the original's address family and type, and an IP one must take
+ TCP_NODELAY. Envoy refuses the original's own file descriptor or per-socket state, which it
+ neither closes nor releases, and closes and releases any other copy it rejects. This hook is
+ required when the module implements the I/O hooks or the accept hook.
+
+ Envoy copies a listen socket on the main thread during a listener update while the socket's
+ worker may be calling envoy_dynamic_module_on_socket_interface_accept on it, so the module
+ synchronizes the listen socket's state between the two hooks. An update that changes only the
+ listener's filter chains keeps the workers accepting on the original socket and never accepts on
+ the copy, so all copies of a listen socket hand over connections from one shared source.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket being copied.
+ @param fd_out is where the module writes the file descriptor of the copy before it returns
+ Success.
+ @param duplicate_socket_module_ptr_out is where the module writes the per-socket state of the
+ copy before it returns Success.
+ @return Success when the copy is created, or Error, in which case the copy is a socket whose
+ operations fail. A failed copy of a listen socket fails the listener that needed it, and on a
+ listener update also removes the listener it replaces.*/
+    pub fn envoy_dynamic_module_on_socket_interface_socket_duplicate(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        fd_out: *mut i64,
+        duplicate_socket_module_ptr_out: *mut envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_set_socket_handle is called for a socket that sets a
+ flag, on the thread that creates the socket, right after Envoy wraps the socket. The module
+ stores the handle, reports readiness with
+ envoy_dynamic_module_callback_socket_interface_io_ready, and deletes it with
+ envoy_dynamic_module_callback_socket_interface_io_ready_delete. This hook is required when the
+ module implements the I/O hooks or the accept hook.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.
+ @param io_ready_handle_module_ptr is the readiness handle of the socket.*/
+    pub fn envoy_dynamic_module_on_socket_interface_set_socket_handle(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        io_ready_handle_module_ptr: envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_io_read is called by the worker thread of a socket that
+ sets the DelegateIo flag when Envoy reads from it. The module reads however it chooses and fills
+ the slices in order, stopping at the first slice it does not fill completely, since Envoy commits
+ the byte count as one prefix across the slices. The slices are owned by Envoy and valid only
+ during this call. This hook is required when the module implements the I/O hooks.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.
+ @param slices are the writable slices of the Envoy read buffer.
+ @param num_slices is the number of slices.
+ @param peek is whether Envoy only peeks at the data, as listener filters do with MSG_PEEK, in
+ which case the module copies the bytes without consuming them. A consuming read after a peek
+ returns the peeked bytes at once, since listener filters drain them in a loop that does not
+ expect Again or the end of the stream.
+ @param bytes_transferred is where the module writes the number of bytes it wrote into the
+ slices before it returns Success. Success with 0 bytes means the end of the stream.
+ @return the outcome of the read.*/
+    pub fn envoy_dynamic_module_on_socket_interface_io_read(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        slices: *mut envoy_dynamic_module_type_socket_interface_io_slice,
+        num_slices: usize,
+        peek: bool,
+        bytes_transferred: *mut u64,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_io_write is called by the worker thread of a socket that
+ sets the DelegateIo flag when Envoy writes to it. The module takes a prefix of the bytes, in
+ order across the buffers, and stops at the first buffer it does not take completely. Envoy
+ treats Success with 0 bytes as Again. After Again, the module reports Write readiness with
+ envoy_dynamic_module_callback_socket_interface_io_ready once it can take more bytes, unless the
+ kernel signals it. Bytes the module takes count as sent, so Envoy's write buffer limits no longer
+ bound them; the module bounds what it buffers and returns Again once full. The buffers are owned
+ by Envoy and valid only during this call. This hook is required when the module implements the
+ I/O hooks.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.
+ @param buffers are the buffers of bytes to write.
+ @param num_buffers is the number of buffers.
+ @param bytes_transferred is where the module writes the number of bytes it took before it
+ returns Success. Envoy clamps it to the total length of the buffers.
+ @return the outcome of the write.*/
+    pub fn envoy_dynamic_module_on_socket_interface_io_write(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        buffers: *const envoy_dynamic_module_type_envoy_buffer,
+        num_buffers: usize,
+        bytes_transferred: *mut u64,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_io_shutdown is called by the worker thread of a socket
+ that sets the DelegateIo flag when Envoy shuts down one side of it. This hook is optional even
+ when the module implements the I/O hooks; without it, Envoy calls shutdown(2) on the file
+ descriptor.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.
+ @param how is the shutdown operation, such as SHUT_RD, SHUT_WR or SHUT_RDWR.
+ @return the outcome of the shutdown, or NotImplemented to have Envoy call shutdown(2) on the
+ file descriptor.*/
+    pub fn envoy_dynamic_module_on_socket_interface_io_shutdown(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        how: ::std::os::raw::c_int,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_accept is called by the worker thread of a listen
+ socket that sets the HandsOverConnections flag, in place of accept(2), after the module reported
+ Read readiness on it and while the listener accepts connections. The module hands Envoy the file
+ descriptor of an established connection, for example one it received over its own transport,
+ and Envoy runs it through the listener's filter chains like any accepted connection. Envoy keeps
+ calling this hook until it returns Again or the listener stops accepting.
+
+ From the point this returns Success, Envoy owns the file descriptor and closes it. It must be a
+ connected stream socket of the listen socket's address family, and an IP one must take
+ TCP_NODELAY, as TCP does. An AF_UNIX one needs a name, which Envoy reports as the peer address,
+ unless the module reports the peer address. Envoy rejects a file descriptor that does not, as it
+ does a flag the connection cannot use, closing the file descriptor. It also refuses the listen
+ socket's own file descriptor or per-socket state, which it neither closes nor releases. It must
+ also be non-blocking, which Envoy does not check. After Error, Envoy calls this hook again only
+ once the module reports Read or the listener is re-enabled.
+
+ This hook is optional, and independent of the I/O hooks.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the listen socket.
+ @param fd_out is where the module writes the file descriptor of the accepted connection before
+ it returns Success.
+ @param flags_out is where the module writes the flags of the accepted connection, where only
+ DelegateIo is valid. Envoy initializes it to 0.
+ @param accepted_socket_module_ptr_out is where the module writes the per-socket state of the
+ accepted connection, which follows the same rules as the state of a created socket.
+ @param local_address_out is where the module writes the local address of the connection, for
+ example the destination of a connection it received over its own transport. Envoy uses it for
+ filter chain matching only when the listener's address is a wildcard IP address or has port 0,
+ since such a listen socket is never bound and reads its address back as the wildcard; otherwise
+ the connection keeps the listener's address. Envoy initializes it to empty.
+ @param peer_address_out is where the module writes the peer address of the connection, which
+ filters such as RBAC and x-forwarded-for handling trust as the client's. On a dual-stack wildcard
+ listener, a v4-mapped peer becomes IPv4 only beside a v4-mapped local address, reported or the
+ file descriptor's, so an IPv4 client reported over a native IPv6 connection stays IPv6 and IPv4
+ rules do not match it. Envoy initializes it to empty. The memory of both addresses must stay
+ valid until the module's next accept call for the listen socket.
+ @return Success when a connection is handed over, Again when no connection is pending, or Error
+ when the accept failed.*/
+    pub fn envoy_dynamic_module_on_socket_interface_accept(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        fd_out: *mut i64,
+        flags_out: *mut u32,
+        accepted_socket_module_ptr_out: *mut envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        local_address_out: *mut envoy_dynamic_module_type_socket_interface_address,
+        peer_address_out: *mut envoy_dynamic_module_type_socket_interface_address,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_socket_interface_io_ready reports readiness the kernel does not
+ signal, for example bytes the module read ahead into its own buffers, or a connection pending on
+ a listen socket that sets HandsOverConnections. Envoy keeps a reported Read until the matching
+ hook returns Again, and a reported Write until it delivers it, and delivers them on the socket's
+ worker while Envoy wants those events and once a connecting socket has connected, including
+ readiness reported before Envoy registered the socket with its worker.
+
+ This can be called from any thread, and is a no-op once the socket is closed.
+
+ @param io_ready_handle_module_ptr is the readiness handle of the socket handed to the module
+ with envoy_dynamic_module_on_socket_interface_set_socket_handle.
+ @param events is a bitmask of envoy_dynamic_module_type_socket_interface_io_event values.*/
+    pub fn envoy_dynamic_module_callback_socket_interface_io_ready(
+        io_ready_handle_module_ptr: envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
+        events: u32,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_socket_interface_io_ready_delete deletes the readiness handle
+ created by Envoy and handed to the module with
+ envoy_dynamic_module_on_socket_interface_set_socket_handle.
+
+ This can be called from any thread, at any time. The handle holds no reference to the socket,
+ so deleting it after the socket closed is harmless, as is reporting readiness on it.
+
+ @param io_ready_handle_module_ptr is the readiness handle of the socket.*/
+    pub fn envoy_dynamic_module_callback_socket_interface_io_ready_delete(
+        io_ready_handle_module_ptr: envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
     );
 }
 /** envoy_dynamic_module_type_local_address_selector_config_envoy_ptr is a raw pointer to the

@@ -72,36 +72,20 @@ Peak EWMA works in conjunction with Envoy's health management systems:
 
 For comprehensive host health management, configure Peak EWMA alongside:
 
-.. code-block:: yaml
+.. yamlinclude:: _include/peak-ewma.yaml
+    :path: static_resources.clusters[name=service]
+    :emphasize:
+       health_checks
+       outlier_detection
+       load_balancing_policy
 
-  cluster:
-    # Health checking removes unresponsive hosts
-    health_checks:
-    - timeout: 5s
-      interval: 10s
-      http_health_check:
-        path: "/health"
-
-    # Outlier detection removes hosts with high error rates
-    outlier_detection:
-      consecutive_5xx: 3
-      interval: 30s
-      base_ejection_time: 30s
-
-    # Peak EWMA optimizes among remaining healthy hosts
-    load_balancing_policy:
-      policies:
-      - typed_extension_config:
-          name: envoy.load_balancing_policies.peak_ewma
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.peak_ewma.v3alpha.PeakEwma
-            decay_time: 10s
-
-  # HTTP filter configuration - required for RTT measurement
-  http_filters:
-  - name: envoy.filters.http.peak_ewma
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.peak_ewma.v3alpha.PeakEwmaConfig
+.. yamlinclude:: _include/peak-ewma.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize: [name=envoy.filters.http.peak_ewma]
 
 Configuration Parameters
 ------------------------
@@ -134,38 +118,21 @@ Example configuration
 
 **Minimal configuration** with defaults suitable for most deployments:
 
-.. code-block:: yaml
+.. yamlinclude:: _include/peak-ewma.yaml
+    :path: static_resources.clusters[name=service_minimal].load_balancing_policy
 
-  cluster:
-    load_balancing_policy:
-      policies:
-      - typed_extension_config:
-          name: envoy.load_balancing_policies.peak_ewma
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.peak_ewma.v3alpha.PeakEwma
-
-  # HTTP filter configuration - required for RTT measurement
-  http_filters:
-  - name: envoy.filters.http.peak_ewma
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.peak_ewma.v3alpha.PeakEwmaConfig
+.. yamlinclude:: _include/peak-ewma.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize: [name=envoy.filters.http.peak_ewma]
 
 **Complete configuration** showing all available parameters:
 
-.. code-block:: yaml
-
-  cluster:
-    load_balancing_policy:
-      policies:
-      - typed_extension_config:
-          name: envoy.load_balancing_policies.peak_ewma
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.peak_ewma.v3alpha.PeakEwma
-            decay_time: 10s
-            aggregation_interval: 100ms
-            max_samples_per_host: 1000
-            default_rtt: 10ms
-            penalty_value: 1000000.0
+.. yamlinclude:: _include/peak-ewma.yaml
+    :path: static_resources.clusters[name=service_complete].load_balancing_policy
 
 Statistics
 ----------

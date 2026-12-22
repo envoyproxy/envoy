@@ -35,5 +35,10 @@ absl::Status RdsRouteConfigProviderImpl::onConfigUpdate() {
   return absl::OkStatus();
 }
 
+void RdsRouteConfigProviderImpl::onConfigUpdateComplete(const std::function<void()>& complete) {
+  // FIFO ordering also waits for scoped-route slots updated by the subscription's hooks.
+  tls_.runOnAllThreads([](OptRef<ThreadLocalConfig>) {}, complete);
+}
+
 } // namespace Rds
 } // namespace Envoy

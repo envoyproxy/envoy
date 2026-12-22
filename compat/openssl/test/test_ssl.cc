@@ -12,6 +12,7 @@
 #include <ossl.h> // For ossl_SSL_SESSION_get0_hostname() (no BoringSSL equivalent exists).
 #endif
 
+#include <atomic>
 #include <future>
 #include <thread>
 
@@ -179,19 +180,19 @@ TEST(SSLTest, SSL_CIPHER_get_min_version) {
       {"ECDHE-ECDSA-CHACHA20-POLY1305", TLS1_2_VERSION},
       {"ECDHE-RSA-CHACHA20-POLY1305", TLS1_2_VERSION},
       {"ECDHE-PSK-CHACHA20-POLY1305", TLS1_2_VERSION},
-      {"ECDHE-ECDSA-AES128-SHA", SSL3_VERSION},
-      {"ECDHE-RSA-AES128-SHA", SSL3_VERSION},
-      {"ECDHE-PSK-AES128-CBC-SHA", SSL3_VERSION},
-      {"ECDHE-ECDSA-AES256-SHA", SSL3_VERSION},
-      {"ECDHE-RSA-AES256-SHA", SSL3_VERSION},
-      {"ECDHE-PSK-AES256-CBC-SHA", SSL3_VERSION},
+      {"ECDHE-ECDSA-AES128-SHA", TLS1_VERSION},
+      {"ECDHE-RSA-AES128-SHA", TLS1_VERSION},
+      {"ECDHE-PSK-AES128-CBC-SHA", TLS1_VERSION},
+      {"ECDHE-ECDSA-AES256-SHA", TLS1_VERSION},
+      {"ECDHE-RSA-AES256-SHA", TLS1_VERSION},
+      {"ECDHE-PSK-AES256-CBC-SHA", TLS1_VERSION},
       {"AES128-GCM-SHA256", TLS1_2_VERSION},
       {"AES256-GCM-SHA384", TLS1_2_VERSION},
-      {"AES128-SHA", SSL3_VERSION},
-      {"PSK-AES128-CBC-SHA", SSL3_VERSION},
-      {"AES256-SHA", SSL3_VERSION},
-      {"PSK-AES256-CBC-SHA", SSL3_VERSION},
-      {"DES-CBC3-SHA", SSL3_VERSION},
+      {"AES128-SHA", TLS1_VERSION},
+      {"PSK-AES128-CBC-SHA", TLS1_VERSION},
+      {"AES256-SHA", TLS1_VERSION},
+      {"PSK-AES256-CBC-SHA", TLS1_VERSION},
+      {"DES-CBC3-SHA", TLS1_VERSION},
   };
 
   bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
@@ -252,6 +253,52 @@ TEST(SSLTest, SSL_set_ocsp_response) {
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), response1, sizeof(response1)));
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), response2, sizeof(response2)));
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), nullptr, 0));
+}
+
+TEST(SSLTest, SSL_set1_group_ids) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  const uint16_t groups[]{SSL_GROUP_X25519, SSL_GROUP_SECP256R1};
+  EXPECT_TRUE(SSL_set1_group_ids(ssl.get(), groups, 2));
+
+  // An id that no group has is refused, and the groups are as they were.
+  const uint16_t unknown[]{SSL_GROUP_X25519, 0xffff};
+  EXPECT_FALSE(SSL_set1_group_ids(ssl.get(), unknown, 2));
+}
+
+TEST(SSLTest, SSL_set_options) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  // It returns the options as they are after.
+  EXPECT_TRUE(SSL_set_options(ssl.get(), SSL_OP_NO_TICKET) & SSL_OP_NO_TICKET);
+  EXPECT_TRUE(SSL_set_options(ssl.get(), SSL_OP_CIPHER_SERVER_PREFERENCE) & SSL_OP_NO_TICKET);
+}
+
+#ifdef BSSL_COMPAT
+// Handshake hints are for BoringSSL's split handshake, which OpenSSL has nothing like: nothing
+// is made, and none are taken. BoringSSL itself does, so this is only for the compat layer.
+TEST(SSLTest, handshake_hints_are_not_supported) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  bssl::ScopedCBB cbb;
+  ASSERT_TRUE(CBB_init(cbb.get(), 16));
+  EXPECT_FALSE(SSL_serialize_capabilities(ssl.get(), cbb.get()));
+
+  const uint8_t hints[]{1, 2, 3};
+  EXPECT_FALSE(SSL_set_handshake_hints(ssl.get(), hints, sizeof(hints)));
+}
+#endif // BSSL_COMPAT
+
+// The compat layer cannot send post-handshake alerts on OpenSSL; it must
+// return an error instead of terminating the process.
+TEST(SSLTest, SSL_send_fatal_alert) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  EXPECT_EQ(-1, SSL_send_fatal_alert(ssl.get(), SSL_AD_ACCESS_DENIED));
 }
 
 TEST(SSLTest, SSL_SESSION_should_be_single_use) {
@@ -685,6 +732,8 @@ struct Sigalgs {
 
 class SSLTestWithSigalgs : public testing::TestWithParam<Sigalgs> {};
 
+static std::atomic<uint16_t> server_sigalg_used{0};
+
 TEST_P(SSLTestWithSigalgs, TestSSLGetPeerSignatureAlgorithm) {
   TempFile server_2_key_pem{server_2_key_pem_str};
   TempFile server_2_cert_chain_pem{server_2_cert_chain_pem_str};
@@ -705,6 +754,12 @@ TEST_P(SSLTestWithSigalgs, TestSSLGetPeerSignatureAlgorithm) {
       ASSERT_EQ(1, SSL_CTX_set1_sigalgs_list(ctx.get(), sigalgs.server_sigalgs))
           << ERR_error_string(ERR_get_error(), nullptr);
     }
+    server_sigalg_used = 0;
+    SSL_CTX_set_info_callback(ctx.get(), [](const SSL* ssl, int type, int) {
+      if (type == SSL_CB_HANDSHAKE_DONE) {
+        server_sigalg_used = SSL_get_signature_algorithm_used(ssl);
+      }
+    });
     bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
 
     struct sockaddr_in addr;
@@ -725,6 +780,7 @@ TEST_P(SSLTestWithSigalgs, TestSSLGetPeerSignatureAlgorithm) {
     ASSERT_EQ(1, SSL_set_fd(ssl.get(), client));
     ASSERT_EQ(1, SSL_accept(ssl.get())) << ERR_error_string(ERR_get_error(), nullptr);
     ASSERT_EQ(1, SSL_is_server(ssl.get()));
+    ASSERT_EQ(sigalgs.expected_sigalg, server_sigalg_used);
 
     char buf[sizeof(MESSAGE)];
     ASSERT_EQ(sizeof(MESSAGE), SSL_read(ssl.get(), buf, sizeof(buf)));

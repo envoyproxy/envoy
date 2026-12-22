@@ -1239,6 +1239,76 @@ impl LogContext {
     }
   }
 
+  /// Read a string field of a filter state object without serializing the object.
+  ///
+  /// `source` selects the logged stream's filter state or the filter state of the connection used
+  /// by its selected upstream attempt. Returns `None` if the source has no filter state, if no
+  /// object is stored under `key`, if the object has no field access or no value for `field`, or
+  /// if the field holds an integer. The value is borrowed for this log callback; copy it before
+  /// retaining it asynchronously.
+  pub fn get_filter_state_field_string(
+    &self,
+    source: abi::envoy_dynamic_module_type_filter_state_source,
+    key: &str,
+    field: &str,
+  ) -> Option<EnvoyBuffer<'_>> {
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: ptr::null_mut(),
+      length: 0,
+    };
+    if unsafe {
+      abi::envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        self.envoy_ptr,
+        source,
+        abi::envoy_dynamic_module_type_module_buffer {
+          ptr: key.as_ptr() as *const _,
+          length: key.len(),
+        },
+        abi::envoy_dynamic_module_type_module_buffer {
+          ptr: field.as_ptr() as *const _,
+          length: field.len(),
+        },
+        &mut result,
+      )
+    } {
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) })
+    } else {
+      None
+    }
+  }
+
+  /// Read an integer field of a filter state object without serializing the object.
+  ///
+  /// Returns `None` in the same cases as [`Self::get_filter_state_field_string`], except that a
+  /// string field returns `None` and an integer field returns its value.
+  pub fn get_filter_state_field_int(
+    &self,
+    source: abi::envoy_dynamic_module_type_filter_state_source,
+    key: &str,
+    field: &str,
+  ) -> Option<i64> {
+    let mut result: i64 = 0;
+    if unsafe {
+      abi::envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+        self.envoy_ptr,
+        source,
+        abi::envoy_dynamic_module_type_module_buffer {
+          ptr: key.as_ptr() as *const _,
+          length: key.len(),
+        },
+        abi::envoy_dynamic_module_type_module_buffer {
+          ptr: field.as_ptr() as *const _,
+          length: field.len(),
+        },
+        &mut result,
+      )
+    } {
+      Some(result)
+    } else {
+      None
+    }
+  }
+
   /// Get the trace ID.
   ///
   /// Note: This is not currently supported and always returns `None`.

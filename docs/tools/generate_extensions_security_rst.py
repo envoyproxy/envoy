@@ -6,7 +6,6 @@ from collections import defaultdict
 import os
 import pathlib
 import sys
-import tarfile
 
 from envoy.base import utils
 
@@ -23,17 +22,10 @@ def format_item(extension, metadata):
     return item
 
 
-def filter_output(tarinfo):
-    return (
-        None if (lambda n: n == "external" or n.startswith("external/") or n.startswith("tools"))(
-            tarinfo.name.lstrip("./")) else tarinfo)
-
-
 def main():
     metadata_filepath = sys.argv[1]
     contrib_metadata_filepath = sys.argv[2]
-    output_filename = sys.argv[3]
-    generated_rst_dir = os.path.dirname(output_filename)
+    generated_rst_dir = sys.argv[3]
     security_rst_root = os.path.join(generated_rst_dir, "intro/arch_overview/security")
     extension_db = utils.from_yaml(metadata_filepath)
 
@@ -57,9 +49,6 @@ def main():
             for extension in sorted(extensions)
             if extension_db[extension].get('status') != 'wip')
         output_path.write_text(content)
-
-    with tarfile.open(output_filename, "w:gz") as tar:
-        tar.add(generated_rst_dir, arcname=".", filter=filter_output)
 
 
 if __name__ == '__main__':

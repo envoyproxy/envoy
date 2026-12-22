@@ -116,6 +116,26 @@ TEST_P(AdminInstanceTest, LogLevelSetting) {
             postCallback("/logging?group=unknown-logger-id:trace", header_map, response));
 }
 
+TEST_P(AdminInstanceTest, LogLevelWarnAlias) {
+  Http::TestResponseHeaderMapImpl header_map;
+  Buffer::OwnedImpl response;
+  spdlog::logger& admin_logger = Logger::Registry::getLog(Logger::Id::admin);
+
+  Logger::Context::disableFineGrainLogger();
+
+  EXPECT_EQ(Http::Code::OK, postCallback("/logging?level=trace", header_map, response));
+  EXPECT_EQ(Http::Code::OK, postCallback("/logging?level=warn", header_map, response));
+  EXPECT_EQ(admin_logger.level(), spdlog::level::warn);
+
+  EXPECT_EQ(Http::Code::OK, postCallback("/logging?level=trace", header_map, response));
+  EXPECT_EQ(Http::Code::OK, postCallback("/logging?paths=admin:warn", header_map, response));
+  EXPECT_EQ(admin_logger.level(), spdlog::level::warn);
+
+  EXPECT_EQ(Http::Code::OK, postCallback("/logging?level=trace", header_map, response));
+  EXPECT_EQ(Http::Code::OK, postCallback("/logging?admin=warn", header_map, response));
+  EXPECT_EQ(admin_logger.level(), spdlog::level::warn);
+}
+
 TEST_P(AdminInstanceTest, LogLevelGroupWithoutFineGrain) {
   Http::TestResponseHeaderMapImpl header_map;
   Buffer::OwnedImpl response;

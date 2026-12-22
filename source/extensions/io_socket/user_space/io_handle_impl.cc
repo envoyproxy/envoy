@@ -47,6 +47,13 @@ uint64_t moveUpTo(Buffer::Instance& dst, Buffer::Instance& src, uint64_t max_len
   dst.move(src, res, /*reset_drain_trackers_and_accounting=*/true);
   return res;
 }
+
+bool shouldReturnConnReset(bool receive_data_reset, uint64_t pending_data_length) {
+  return receive_data_reset &&
+         (pending_data_length == 0 ||
+          !Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.user_space_socket_read_pending_data_before_rst"));
+}
 } // namespace
 
 const Network::Address::InstanceConstSharedPtr& IoHandleImpl::getCommonInternalAddress() {
@@ -128,7 +135,7 @@ Api::IoCallUint64Result IoHandleImpl::readv(uint64_t max_length, Buffer::RawSlic
   if (!isOpen()) {
     return {0, Network::IoSocketError::create(SOCKET_ERROR_BADF)};
   }
-  if (receive_data_reset_) {
+  if (shouldReturnConnReset(receive_data_reset_, pending_received_data_.length())) {
     return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
   }
   if (pending_received_data_.length() == 0) {
@@ -165,7 +172,7 @@ Api::IoCallUint64Result IoHandleImpl::read(Buffer::Instance& buffer,
   if (!isOpen()) {
     return {0, Network::IoSocketError::create(SOCKET_ERROR_BADF)};
   }
-  if (receive_data_reset_) {
+  if (shouldReturnConnReset(receive_data_reset_, pending_received_data_.length())) {
     return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
   }
   if (pending_received_data_.length() == 0) {
@@ -281,7 +288,7 @@ Api::IoCallUint64Result IoHandleImpl::recv(void* buffer, size_t length, int flag
   if (!isOpen()) {
     return {0, Network::IoSocketError::getIoSocketEbadfError()};
   }
-  if (receive_data_reset_) {
+  if (shouldReturnConnReset(receive_data_reset_, pending_received_data_.length())) {
     return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
   }
   // No data and the writer closed.
@@ -438,6 +445,12 @@ void PassthroughStateImpl::mergeInto(envoy::config::core::v3::Metadata& metadata
   state_ = State::Done;
 }
 
+void PassthroughStateImpl::setCloseDetails(absl::string_view close_details) {
+  close_details_ = std::string(close_details);
+  ENVOY_LOG(trace, "passthrough state {} close details: {}", static_cast<void*>(this),
+            close_details_);
+}
+
 std::pair<IoHandleImplPtr, IoHandleImplPtr>
 IoHandleFactory::createIoHandlePair(PassthroughStatePtr state) {
   PassthroughStateSharedPtr shared_state;
@@ -454,13 +467,10 @@ IoHandleFactory::createIoHandlePair(PassthroughStatePtr state) {
 }
 
 std::pair<IoHandleImplPtr, IoHandleImplPtr>
-IoHandleFactory::createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStatePtr state) {
-  PassthroughStateSharedPtr shared_state;
-  if (state != nullptr) {
-    shared_state = std::move(state);
-  } else {
-    shared_state = std::make_shared<PassthroughStateImpl>();
-  }
+IoHandleFactory::createBufferLimitedIoHandlePair(uint32_t buffer_size,
+                                                 PassthroughStateSharedPtr state) {
+  PassthroughStateSharedPtr shared_state =
+      state != nullptr ? std::move(state) : std::make_shared<PassthroughStateImpl>();
   auto p = std::pair<IoHandleImplPtr, IoHandleImplPtr>{new IoHandleImpl(shared_state),
                                                        new IoHandleImpl(shared_state)};
   // This buffer watermark setting emulates the OS socket buffer parameter

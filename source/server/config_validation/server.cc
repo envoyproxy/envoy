@@ -62,8 +62,9 @@ ValidationInstance::ValidationInstance(
       api_(new Api::ValidationImpl(thread_factory, store, time_system, file_system,
                                    random_generator_, bootstrap_, process_context)),
       dispatcher_(api_->allocateDispatcher("main_thread")),
-      access_log_manager_(options.fileFlushIntervalMsec(), options.fileFlushMinSizeKB(), *api_,
-                          *dispatcher_, access_log_lock, store),
+      access_log_manager_(options.fileFlushIntervalMsec(), options.fileFlushMinSizeKB(),
+                          options.fileBufferMaxSizeKB(), *api_, *dispatcher_, access_log_lock,
+                          store),
       grpc_context_(stats_store_.symbolTable()), http_context_(stats_store_.symbolTable()),
       router_context_(stats_store_.symbolTable()), time_system_(time_system),
       server_contexts_(*this), quic_stat_names_(stats_store_.symbolTable()) {
@@ -215,6 +216,10 @@ void ValidationInstance::shutdown() {
   // do an abbreviated shutdown here since there's less to clean up -- for example, no workers to
   // exit.
   thread_local_.shutdownGlobalThreading();
+  // Destroy the listener manager before shutting down the cluster manager and thread-local
+  // storage so any xDS subscriptions held by listeners (e.g., RDS/VHDS/LDS) unsubscribe while
+  // this instance's gRPC muxes and thread-local gRPC streams are still alive.
+  listener_manager_.reset();
   if (config_.clusterManager() != nullptr) {
     config_.clusterManager()->shutdown();
   }

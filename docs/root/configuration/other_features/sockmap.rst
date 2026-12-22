@@ -27,12 +27,12 @@ interrupted.
 Building Envoy with sockmap support
 -----------------------------------
 
-The eBPF datapath is only compiled when Envoy is built with ``--define=sockmap=enabled``, which
-links ``libbpf``:
+The eBPF datapath is only compiled when Envoy is built with ``--//bazel:enable_sockmap=True``,
+which links ``libbpf``:
 
 .. code-block:: bash
 
-  bazel build --define=sockmap=enabled //source/exe:envoy-static
+  bazel build --//bazel:enable_sockmap=True //source/exe:envoy-static
 
 Default builds compile a no-op stub instead. The extension is still registered, so configuring
 ``bpf_program_path`` in a default build logs a warning and leaves every socket on the standard
@@ -63,14 +63,7 @@ Example configuration
 Register the socket interface as a bootstrap extension and select it as the default socket
 interface:
 
-.. code-block:: yaml
-
-  bootstrap_extensions:
-  - name: envoy.extensions.network.socket_interface.sockmap
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.network.socket_interface.sockmap.v3.Sockmap
-      bpf_program_path: /etc/envoy/sockmap_kern.o
-  default_socket_interface: "envoy.extensions.network.socket_interface.sockmap"
+.. yamlinclude:: _include/sockmap-socket-interface.yaml
 
 The example accelerates proxy-to-proxy hops, which is the default. Accelerating application-to-proxy
 hops additionally requires setting ``cgroup_path``.

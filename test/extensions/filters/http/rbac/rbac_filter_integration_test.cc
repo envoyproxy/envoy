@@ -1971,11 +1971,9 @@ typed_config:
 // The stats are identical in the legacy tag-extraction mode (IPv4) and the explicit tags mode
 // (IPv6).
 TEST_P(RBACIntegrationTest, StatsTagsAndNamesAreIdenticalInBothModes) {
-  // The mode is read during server initialization, so it must be set directly rather than with
-  // addRuntimeOverride().
   const bool explicit_tags = version_ == Network::Address::IpVersion::v6;
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                explicit_tags);
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicit_tags ? "true" : "false");
   config_helper_.prependFilter(R"EOF(
 name: rbac
 typed_config:
@@ -2107,6 +2105,62 @@ typed_config:
 
   auto resp = codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
       {":method", "GET"}, {":path", "/admin;x/secret"}, {":scheme", "http"}, {":authority", "h"}});
+
+  ASSERT_TRUE(resp->waitForEndStream());
+  ASSERT_EQ("403", resp->headers().getStatusValue());
+}
+
+TEST_P(RBACIntegrationTest, RouteRbacWithNoPolicyWithMultiValueHeader) {
+  config_helper_.prependFilter(R"EOF(
+name: envoy.filters.http.rbac
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+)EOF");
+
+  // Add route level RBAC, that requires Envoy to match on the header value.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* vh = hcm.mutable_route_config()->mutable_virtual_hosts(0);
+        vh->clear_routes();
+
+        // route[0]: admin-tier → per-route RBAC DENY-ALL (rules { action: ALLOW } with zero
+        // policies).
+        const std::string admin_route_yaml = R"EOF(
+name: admin-tier
+match:
+  prefix: "/"
+  headers:
+    - name: x-api-tier
+      string_match:
+        exact: admin
+route:
+  cluster: cluster_0
+typed_per_filter_config:
+  envoy.filters.http.rbac:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+    rbac:
+      rules:
+        action: ALLOW
+)EOF";
+        TestUtility::loadFromYaml(admin_route_yaml, *vh->add_routes());
+
+        // route[1]: catch-all.
+        auto* default_route = vh->add_routes();
+        default_route->set_name("default");
+        default_route->mutable_match()->set_prefix("/");
+        default_route->mutable_route()->set_cluster("cluster_0");
+      });
+
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  Http::TestRequestHeaderMapImpl bypass_headers{
+      {":method", "GET"}, {":path", "/resource"}, {":scheme", "http"}, {":authority", "h"}};
+  // Check the route match with RBAC policy works with multiple value header.
+  bypass_headers.addCopy("x-api-tier", "admin");
+  bypass_headers.addCopy("x-api-tier", "x");
+  auto resp = codec_client_->makeHeaderOnlyRequest(bypass_headers);
 
   ASSERT_TRUE(resp->waitForEndStream());
   ASSERT_EQ("403", resp->headers().getStatusValue());
