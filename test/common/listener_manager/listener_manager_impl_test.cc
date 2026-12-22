@@ -12289,7 +12289,19 @@ public:
     EXPECT_CALL(*second_worker_, onListenerAddressesDrain(_, _)).Times(::testing::AnyNumber());
   }
 
+  Event::MockTimer* replaceFilterChain(const std::vector<std::string>& kept_addresses,
+                                       Event::MockTimer** idle_check_timer);
+
+  uint64_t filterChainsDraining() {
+    return server_.stats_store_
+        .gauge("listener_manager.total_filter_chains_draining",
+               Stats::Gauge::ImportMode::NeverImport)
+        .value();
+  }
+
   MockWorker* second_worker_ = new MockWorker();
+  ListenerHandle* listener_foo_ = nullptr;
+  std::vector<std::shared_ptr<NiceMock<Network::MockListenSocket>>> sockets_;
 };
 
 // The sockets of a removed address are closed once all workers have stopped accepting connections
@@ -12338,6 +12350,149 @@ TEST_P(ListenerManagerImplInPlaceAddressUpdateWithTwoWorkersTest, RemoveAddress)
   EXPECT_TRUE(sockets[1]->isOpen());
 
   EXPECT_CALL(*listener_foo, onDestroy());
+}
+
+// Adds listener foo on 127.0.0.1 and 127.0.0.2 to both workers, then applies an update in place
+// that replaces its filter chain foo with bar and keeps the given addresses. It returns the drain
+// timer of the replaced listener, and sets the idle check timer when the update drains only filter
+// chains.
+Event::MockTimer* ListenerManagerImplInPlaceAddressUpdateWithTwoWorkersTest::replaceFilterChain(
+    const std::vector<std::string>& kept_addresses, Event::MockTimer** idle_check_timer) {
+  EXPECT_CALL(*worker_, start(_, _, _));
+  EXPECT_CALL(*second_worker_, start(_, _, _));
+  EXPECT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
+  for (int i = 0; i < 4; i++) {
+    sockets_.push_back(std::make_shared<NiceMock<Network::MockListenSocket>>());
+  }
+  EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, default_bind_type, _, _))
+      .WillOnce(Return(sockets_[0]))
+      .WillOnce(Return(sockets_[1]))
+      .WillOnce(Return(sockets_[2]))
+      .WillOnce(Return(sockets_[3]));
+  listener_foo_ = expectListenerCreate(false, true);
+  EXPECT_CALL(*worker_, addListener(Eq(std::nullopt), _, _, _, _));
+  EXPECT_CALL(*second_worker_, addListener(Eq(std::nullopt), _, _, _, _));
+  EXPECT_TRUE(addOrUpdateListener(listenerProto({"127.0.0.1", "127.0.0.2"})));
+  worker_->callAddCompletion();
+  second_worker_->callAddCompletion();
+
+  auto listener_proto = listenerProto(kept_addresses);
+  listener_proto.mutable_filter_chains(0)->set_name("bar");
+  expectFilterChainBuild();
+  EXPECT_CALL(server_.validation_context_, dynamicValidationVisitor());
+  EXPECT_CALL(*worker_, addListener(Optional(_), _, _, _, _));
+  EXPECT_CALL(*second_worker_, addListener(Optional(_), _, _, _, _));
+  if (kept_addresses.size() == 1) {
+    EXPECT_CALL(*worker_, stopListenerAddresses(_, _, _));
+    EXPECT_CALL(*second_worker_, stopListenerAddresses(_, _, _));
+  }
+  // The drain timer is created before the idle check timer, and gmock matches the newest
+  // expectation first.
+  if (idle_check_timer != nullptr) {
+    *idle_check_timer = new Event::MockTimer(&server_.dispatcher_);
+    EXPECT_CALL(**idle_check_timer, enableTimer(std::chrono::milliseconds(1000), _));
+  }
+  auto* drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  EXPECT_TRUE(addOrUpdateListener(listener_proto));
+  worker_->callAddCompletion();
+  second_worker_->callAddCompletion();
+  return drain_timer;
+}
+
+// Answers the next count of the worker with the given number of connections.
+void expectCount(MockWorker& worker, uint64_t connections) {
+  EXPECT_CALL(worker, countFilterChainConnections(_, _, _))
+      .WillOnce(
+          [connections](uint64_t,
+                        std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>>,
+                        std::function<void(uint64_t)> on_count) { on_count(connections); });
+}
+
+// The filter chain that an in place LDS update replaced is checked again while one of the two
+// workers has a connection on it, and released early once neither has.
+TEST_P(ListenerManagerImplInPlaceAddressUpdateWithTwoWorkersTest,
+       ReplacedFilterChainReleasedOnceNoWorkerHasConnections) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "true"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  Event::MockTimer* idle_check_timer = nullptr;
+  Event::MockTimer* drain_timer = replaceFilterChain({"127.0.0.1", "127.0.0.2"}, &idle_check_timer);
+  EXPECT_EQ(1, filterChainsDraining());
+
+  expectCount(*worker_, 0);
+  expectCount(*second_worker_, 1);
+  EXPECT_CALL(*idle_check_timer, enableTimer(std::chrono::milliseconds(2000), _));
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _)).Times(0);
+  EXPECT_CALL(*second_worker_, removeFilterChains(_, _, _)).Times(0);
+  idle_check_timer->invokeCallback();
+  EXPECT_EQ(1, filterChainsDraining());
+
+  expectCount(*worker_, 0);
+  expectCount(*second_worker_, 0);
+  EXPECT_CALL(*drain_timer, enabled()).WillOnce(Return(true));
+  EXPECT_CALL(*drain_timer, disableTimer());
+  EXPECT_CALL(
+      *worker_,
+      removeFilterChains(_, ElementsAre(Pointee(Property(&Network::FilterChain::name, "foo"))), _));
+  EXPECT_CALL(
+      *second_worker_,
+      removeFilterChains(_, ElementsAre(Pointee(Property(&Network::FilterChain::name, "foo"))), _));
+  idle_check_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_CALL(*listener_foo_, onDestroy());
+  second_worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+}
+
+// A count that arrives from one worker after the drain timer released the filter chain changes
+// nothing.
+TEST_P(ListenerManagerImplInPlaceAddressUpdateWithTwoWorkersTest,
+       CountAfterDrainTimerChangesNothing) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "true"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  Event::MockTimer* idle_check_timer = nullptr;
+  Event::MockTimer* drain_timer = replaceFilterChain({"127.0.0.1", "127.0.0.2"}, &idle_check_timer);
+
+  expectCount(*worker_, 0);
+  std::function<void(uint64_t)> pending_on_count;
+  EXPECT_CALL(*second_worker_, countFilterChainConnections(_, _, _))
+      .WillOnce([&pending_on_count](
+                    uint64_t,
+                    std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>>,
+                    std::function<void(uint64_t)> on_count) { pending_on_count = on_count; });
+  idle_check_timer->invokeCallback();
+
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _));
+  EXPECT_CALL(*second_worker_, removeFilterChains(_, _, _));
+  drain_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_CALL(*listener_foo_, onDestroy());
+  second_worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _)).Times(0);
+  EXPECT_CALL(*second_worker_, removeFilterChains(_, _, _)).Times(0);
+  pending_on_count(0);
+}
+
+// An update that removes an address and a filter chain keeps the full drain time without counting
+// connections.
+TEST_P(ListenerManagerImplInPlaceAddressUpdateWithTwoWorkersTest,
+       RemovedAddressAndFilterChainKeepDrainTime) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "true"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  EXPECT_CALL(*worker_, countFilterChainConnections(_, _, _)).Times(0);
+  EXPECT_CALL(*second_worker_, countFilterChainConnections(_, _, _)).Times(0);
+  replaceFilterChain({"127.0.0.1"}, nullptr);
+  EXPECT_EQ(1, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo_, onDestroy());
 }
 #endif
 

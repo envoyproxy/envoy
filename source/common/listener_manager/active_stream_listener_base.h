@@ -220,6 +220,16 @@ public:
   uint64_t numConnectionsOnFilterChains(
       const absl::flat_hash_set<const Network::FilterChain*>& filter_chains) const {
     uint64_t connections = 0;
+    // Walk the smaller of the two and look its filter chains up in the other.
+    if (filter_chains.size() <= connections_by_context_.size()) {
+      for (const Network::FilterChain* filter_chain : filter_chains) {
+        if (auto it = connections_by_context_.find(filter_chain);
+            it != connections_by_context_.end()) {
+          connections += it->second->connections_.size();
+        }
+      }
+      return connections;
+    }
     for (const auto& [filter_chain, collection] : connections_by_context_) {
       if (filter_chains.contains(filter_chain)) {
         connections += collection->connections_.size();

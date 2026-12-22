@@ -174,10 +174,11 @@ public:
 
   /**
    * Count the connections of the listener with the given tag that use one of the filter chains.
-   * @param listener_tag supplies the tag passed to addListener().
+   * @param listener_tag supplies the tag passed to addListener(). A tag the worker does not know
+   * counts 0.
    * @param filter_chains supplies the filter chains to count the connections of.
    * @param on_count supplies the callback that receives the count. It is called on the worker
-   * thread. No locking is performed by the worker.
+   * thread, and not at all if the worker stops first. No locking is performed by the worker.
    */
   virtual void countFilterChainConnections(
       uint64_t listener_tag,

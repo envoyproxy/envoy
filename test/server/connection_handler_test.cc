@@ -2627,6 +2627,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChainsOfStoppedAddresses) {
   handler_->stopListenerAddresses(*test_listener, {address2});
   // The connection of the stopped address counts for its filter chain.
   EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(1, {filter_chain_.get()}));
+  EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(1, {filter_chain_.get(), nullptr}));
   EXPECT_EQ(0UL, handler_->numConnectionsOnFilterChains(1, {}));
   EXPECT_EQ(0UL, handler_->numConnectionsOnFilterChains(2, {filter_chain_.get()}));
 
