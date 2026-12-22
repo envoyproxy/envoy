@@ -399,9 +399,13 @@ void ClusterManagerImpl::postOrQueue(TlsUpdateCb&& cb) {
   }
 }
 
-void ClusterManagerImpl::startBatch() { active_batches_++; }
+void ClusterManagerImpl::startBatch() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  active_batches_++;
+}
 
 void ClusterManagerImpl::endBatch() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
   ASSERT(active_batches_ > 0); // LCOV_EXCL_LINE
   active_batches_--;
   // When all nested batches have completed, drain and dispatch all accumulated
@@ -1297,6 +1301,7 @@ void ClusterManagerImpl::drainConnections(absl::string_view cluster,
                                           DrainConnectionsHostPredicate predicate) {
   ENVOY_LOG_EVENT(debug, "drain_connections_call", "drainConnections called for cluster {}",
                   cluster);
+  flushPendingTlsCallbacks();
   tls_.runOnAllThreads([cluster = std::string(cluster),
                         predicate](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
     auto cluster_entry = cluster_manager->thread_local_clusters_.find(cluster);
@@ -1311,6 +1316,7 @@ void ClusterManagerImpl::drainConnections(DrainConnectionsHostPredicate predicat
                                           ConnectionPool::DrainBehavior drain_behavior) {
   ENVOY_LOG_EVENT(debug, "drain_connections_call_for_all_clusters",
                   "drainConnections called for all clusters");
+  flushPendingTlsCallbacks();
   tls_.runOnAllThreads(
       [predicate, drain_behavior](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
         for (const auto& cluster_entry : cluster_manager->thread_local_clusters_) {
@@ -1323,6 +1329,7 @@ void ClusterManagerImpl::drainOrCloseConnPools(DrainConnectionsPoolPredicate pre
                                                ConnectionPool::DrainBehavior drain_behavior) {
   ENVOY_LOG_EVENT(debug, "drain_connections_by_pool_predicate",
                   "drainOrCloseConnPools called with pool predicate");
+  flushPendingTlsCallbacks();
   tls_.runOnAllThreads(
       [predicate, drain_behavior](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
         cluster_manager->drainOrCloseConnPools(predicate, drain_behavior);
@@ -1345,8 +1352,8 @@ void ClusterManagerImpl::postThreadLocalRemoveHosts(const Cluster& cluster,
                                                     const HostVector& hosts_removed) {
   // Drain the connection pools for the given hosts. For deferred clusters have
   // been created.
-  tls_.runOnAllThreads([name = cluster.info()->name(),
-                        hosts_removed](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
+  postOrQueue([name = cluster.info()->name(),
+               hosts_removed](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
     cluster_manager->removeHosts(name, hosts_removed);
   });
 }
@@ -1714,6 +1721,7 @@ ClusterManagerImpl::ClusterInitializationObject::ClusterInitializationObject(
 }
 
 void ClusterManagerImpl::postThreadLocalHealthFailure(const HostSharedPtr& host) {
+  flushPendingTlsCallbacks();
   tls_.runOnAllThreads([host](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
     cluster_manager->onHostHealthFailure(host);
   });
@@ -2003,6 +2011,7 @@ void ClusterManagerImpl::notifyClusterDiscoveryStatus(absl::string_view name,
     break;
   }
   // Let all worker threads know how the discovery completed.
+  flushPendingTlsCallbacks();
   tls_.runOnAllThreads(
       [name = std::string(name), status](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
         ENVOY_LOG(
@@ -2024,6 +2033,7 @@ Config::EdsResourcesCacheOptRef ClusterManagerImpl::edsResourcesCache() {
 void ClusterManagerImpl::createNetworkObserverRegistries(
     Quic::EnvoyQuicNetworkObserverRegistryFactory& factory) {
 #ifdef ENVOY_ENABLE_QUIC
+  flushPendingTlsCallbacks();
   tls_.runOnAllThreads([&factory](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
     ENVOY_LOG(trace, "cm: create network observer registry in {}",
               cluster_manager->thread_local_dispatcher_.name());

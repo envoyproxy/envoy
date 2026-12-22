@@ -334,6 +334,7 @@ public:
 
   bool removeCluster(absl::string_view cluster, const bool remove_ignored = false) override;
   void shutdown() override {
+    ASSERT(active_batches_ == 0);
     shutdown_ = true;
     for (auto& [name, handle] : cds_pauses_) {
       if (handle) {
@@ -453,7 +454,7 @@ public:
    * Returns a valid ClusterUpdateBatch if the
    * runtime feature flag is enabled, or nullptr if disabled.
    */
-  ClusterUpdateBatchPtr createSourceBatch() override;
+  [[nodiscard]] ClusterUpdateBatchPtr createSourceBatch() override;
 
 protected:
   // ClusterManagerImpl's constructor should not be invoked directly; create instances from the

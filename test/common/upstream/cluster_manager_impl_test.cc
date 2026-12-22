@@ -3756,12 +3756,14 @@ TEST_F(ClusterManagerImplTest, BatchClusterUpdatesBasic) {
 }
 
 // Verifies that nested RAII batches properly increment and decrement the active batch
-// counter, ensuring that pending thread-local actions are only flushed when the outermost
-// batch exits its scope.
+// counter, ensuring that pending thread-local callbacks are only flushed in a single broadcast
+// when the outermost batch exits its scope.
 TEST_F(ClusterManagerImplTest, BatchClusterUpdatesNested) {
   createWithBasicStaticCluster();
 
   {
+    EXPECT_CALL(factory_.tls_, runOnAllThreads(_)).Times(0);
+
     auto outer_batch = cluster_manager_->createSourceBatch();
     EXPECT_NE(nullptr, outer_batch);
     EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
@@ -3773,8 +3775,15 @@ TEST_F(ClusterManagerImplTest, BatchClusterUpdatesNested) {
       EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
           makeStaticCluster("nested_inner_cluster", 11016), "v1", true));
     }
+    // Inner batch ended without broadcasting.
     EXPECT_TRUE(cluster_manager_->hasCluster("nested_outer_cluster"));
     EXPECT_TRUE(cluster_manager_->hasCluster("nested_inner_cluster"));
+    EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("nested_outer_cluster"));
+    EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("nested_inner_cluster"));
+
+    Mock::VerifyAndClearExpectations(&factory_.tls_);
+    // Closing the outermost batch dispatches a single broadcast for both updates.
+    EXPECT_CALL(factory_.tls_, runOnAllThreads(_)).Times(1);
   }
 
   EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("nested_outer_cluster"));
@@ -4048,6 +4057,99 @@ TEST_F(ClusterManagerImplTest, BatchClusterUpdatesDeferredAdsMuxStartupInActiveB
   EXPECT_TRUE(cluster_manager_->hasCluster("ads_cluster"));
   EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("cluster_0"));
   EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("ads_cluster"));
+}
+
+// Verifies that removed-host drains go through the batch queue so workers apply the membership
+// update (dropping the removed host) before draining its connection pools, in a single broadcast.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesRemoveHostsQueuedInOrder) {
+  create(defaultConfig());
+
+  const auto dynamic_cluster = parseClusterFromV3Yaml(R"EOF(
+    name: dynamic_eds_cluster
+    connect_timeout: 0.250s
+    type: EDS
+    eds_cluster_config:
+      eds_config:
+        path_config_source:
+          path: /dev/null
+  )EOF");
+
+  auto mock_cluster = std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  mock_cluster->info_->name_ = "dynamic_eds_cluster";
+  HostSharedPtr host1 = makeTestHost(mock_cluster->info_, "tcp://127.0.0.1:80");
+  mock_cluster->priority_set_.getMockHostSet(0)->hosts_ = {host1};
+  mock_cluster->priority_set_.getMockHostSet(0)->healthy_hosts_ = {host1};
+
+  std::function<void()> cluster_init_callback;
+  EXPECT_CALL(*mock_cluster, initialize(_)).WillOnce(SaveArg<0>(&cluster_init_callback));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(dynamic_cluster), _, true))
+      .WillOnce(Return(std::make_pair(mock_cluster, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(dynamic_cluster, "v1"));
+  cluster_init_callback();
+
+  ThreadLocalCluster* tls_cluster = cluster_manager_->getThreadLocalCluster("dynamic_eds_cluster");
+  ASSERT_NE(nullptr, tls_cluster);
+
+  // Attach a mock HTTP connection pool for host1 so removeHosts() triggers drainConnections().
+  auto* pool = new NiceMock<Http::ConnectionPool::MockInstance>();
+  EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _)).WillOnce(Return(pool));
+  auto pool_data =
+      tls_cluster->httpConnPool(host1, ResourcePriority::Default, Http::Protocol::Http11, nullptr);
+  ASSERT_TRUE(pool_data.has_value());
+
+  std::vector<std::string> events;
+  auto member_cb_handle = tls_cluster->prioritySet().addMemberUpdateCb(
+      [&events, host1](const HostVector&, const HostVector& hosts_removed) {
+        if (!hosts_removed.empty() && hosts_removed[0] == host1) {
+          events.push_back("membership_updated");
+        }
+      });
+  EXPECT_CALL(*pool, drainConnections(ConnectionPool::DrainBehavior::DrainAndDelete))
+      .WillOnce([&events](ConnectionPool::DrainBehavior) { events.push_back("pool_drained"); });
+
+  {
+    EXPECT_CALL(factory_.tls_, runOnAllThreads(_)).Times(0);
+    auto batch = cluster_manager_->createSourceBatch();
+    ASSERT_NE(nullptr, batch);
+
+    mock_cluster->priority_set_.getMockHostSet(0)->hosts_.clear();
+    mock_cluster->priority_set_.getMockHostSet(0)->healthy_hosts_.clear();
+    mock_cluster->priority_set_.runUpdateCallbacks(0, {}, {host1});
+
+    EXPECT_TRUE(events.empty());
+    Mock::VerifyAndClearExpectations(&factory_.tls_);
+    EXPECT_CALL(factory_.tls_, runOnAllThreads(_)).Times(1);
+  }
+
+  EXPECT_EQ(events, (std::vector<std::string>{"membership_updated", "pool_drained"}));
+}
+
+// Verifies that direct thread-local posts on the cluster manager slot (such as drainConnections)
+// flush any queued batch callbacks first so they never overtake queued cluster additions/updates.
+TEST_F(ClusterManagerImplTest, BatchClusterUpdatesDirectPostFlushesQueueFirst) {
+  createWithBasicStaticCluster();
+
+  {
+    EXPECT_CALL(factory_.tls_, runOnAllThreads(_)).Times(0);
+    auto batch = cluster_manager_->createSourceBatch();
+    ASSERT_NE(nullptr, batch);
+
+    EXPECT_TRUE(
+        *cluster_manager_->addOrUpdateCluster(makeStaticCluster("batched_cluster", 11099), "v1"));
+    EXPECT_EQ(nullptr, cluster_manager_->getThreadLocalCluster("batched_cluster"));
+
+    Mock::VerifyAndClearExpectations(&factory_.tls_);
+    // Direct drainConnections must flush the queued cluster add first (1st broadcast) and then
+    // post the drain (2nd broadcast).
+    EXPECT_CALL(factory_.tls_, runOnAllThreads(_)).Times(2);
+    cluster_manager_->drainConnections("batched_cluster", [](const Host&) { return true; });
+    EXPECT_NE(nullptr, cluster_manager_->getThreadLocalCluster("batched_cluster"));
+
+    Mock::VerifyAndClearExpectations(&factory_.tls_);
+    // Queue is now empty, so closing the batch emits no extra broadcast.
+    EXPECT_CALL(factory_.tls_, runOnAllThreads(_)).Times(0);
+  }
 }
 
 } // namespace
