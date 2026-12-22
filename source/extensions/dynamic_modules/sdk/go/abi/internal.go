@@ -606,6 +606,9 @@ type dymHttpFilterHandle struct {
 	streamCallbacks  map[uint64]shared.HttpStreamCallback
 
 	recordedSharedData []unsafe.Pointer
+	// createSharedDataKeys holds the keys SetData wrote while Create ran, which a failed Create
+	// blanks.
+	createSharedDataKeys []string
 
 	downstreamWatermarkCallbacks shared.DownstreamWatermarkCallbacks
 }
@@ -1197,6 +1200,10 @@ func (h *dymHttpFilterHandle) SetData(key string, value any) {
 	wrapper := &httpFilterSharedDataWrapper{data: value}
 	pointer := sharedDataManager.record(wrapper)
 	h.recordedSharedData = append(h.recordedSharedData, pointer)
+	if h.plugin == nil {
+		// Create has not returned, so this key is blanked if it fails.
+		h.createSharedDataKeys = append(h.createSharedDataKeys, key)
+	}
 
 	// Covert pointer to uintptr to string safely.
 	stringValue := strconv.FormatUint(uint64(uintptr(pointer)), 10)
@@ -1206,6 +1213,16 @@ func (h *dymHttpFilterHandle) SetData(key string, value any) {
 func (h *dymHttpFilterHandle) clearData() {
 	for _, pointer := range h.recordedSharedData {
 		sharedDataManager.remove(pointer)
+	}
+}
+
+// releaseFailedCreateData releases what Create stored for a filter Envoy did not get, and blanks
+// each key it set. The 500 still runs the response hooks of the stream's other filters, so a key
+// left in the metadata would name the address of released data.
+func (h *dymHttpFilterHandle) releaseFailedCreateData() {
+	h.clearData()
+	for _, key := range h.createSharedDataKeys {
+		h.SetMetadata("composer.shared_data", key, "")
 	}
 }
 
@@ -2368,7 +2385,19 @@ func envoy_dynamic_module_on_http_filter_new(
 	// Create the plugin wrapper.
 
 	pluginWrapper := newDymStreamPluginHandle(hostPluginPtr)
+	// No stream complete hook reaches a wrapper Envoy did not get, so release what Create stored
+	// when it returns no filter or panics. This runs before the panic barrier above.
+	defer func() {
+		if modulePtr == nil {
+			pluginWrapper.releaseFailedCreateData()
+		}
+	}()
 	pluginWrapper.plugin = factoryWrapper.pluginFactory.Create(pluginWrapper)
+	if pluginWrapper.plugin == nil {
+		// Envoy answers a stream whose filter it could not create with a 500.
+		pluginWrapper.Log(shared.LogLevelWarn, "http filter factory returned no filter, failing the stream")
+		return nil
+	}
 	pluginPtr := pluginManager.record(pluginWrapper)
 	return C.envoy_dynamic_module_type_http_filter_module_ptr(pluginPtr)
 }
