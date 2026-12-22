@@ -217,18 +217,19 @@ Http::FilterMetadataStatus UpstreamCodecFilter::decodeMetadata(Http::MetadataMap
 }
 
 void UpstreamCodecFilter::onHostSelected(const Upstream::HostDescriptionConstSharedPtr& host) {
-  host_has_lb_policy_data_ = host->lbPolicyDataCount() > 0;
+  host_receives_upstream_request_outcome_ =
+      Upstream::HostUtility::receivesUpstreamRequestOutcome(*host);
 }
 
-Upstream::HostDescriptionConstSharedPtr UpstreamCodecFilter::hostWithLbPolicyData() {
-  if (!host_has_lb_policy_data_) {
+Upstream::HostDescriptionConstSharedPtr UpstreamCodecFilter::upstreamRequestOutcomeHost() {
+  if (!host_receives_upstream_request_outcome_) {
     return nullptr;
   }
   return callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo()->upstreamHost();
 }
 
 void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeaderMap& headers) {
-  const Upstream::HostDescriptionConstSharedPtr host = hostWithLbPolicyData();
+  const Upstream::HostDescriptionConstSharedPtr host = upstreamRequestOutcomeHost();
   if (host == nullptr) {
     return;
   }
@@ -258,7 +259,7 @@ void UpstreamCodecFilter::reportOutcomeWithoutResponseToLbPolicyData() {
   // The codecs pass an informational status they do not handle, such as 105, as response headers,
   // which stamps the response timing. So only this flag says whether final response headers
   // arrived.
-  if (!host_has_lb_policy_data_ || final_response_headers_received_) {
+  if (!host_receives_upstream_request_outcome_ || final_response_headers_received_) {
     return;
   }
   const OptRef<Http::UpstreamStreamFilterCallbacks> upstream_callbacks =
@@ -278,7 +279,7 @@ void UpstreamCodecFilter::reportOutcomeWithoutResponseToLbPolicyData() {
     return;
   }
   Upstream::HostUtility::reportUpstreamRequestOutcome(
-      *hostWithLbPolicyData(), {std::nullopt, std::chrono::duration_cast<std::chrono::nanoseconds>(
+      *upstreamRequestOutcomeHost(), {std::nullopt, std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 callbacks_->dispatcher().timeSource().monotonicTime() -
                                 request_sent_time.value())});
 }

@@ -622,6 +622,12 @@ TEST(HostUtilityTest, LbPolicyDataReceivesOnlyWhatItOptsInto) {
         });
   }
   HostUtility::reportUpstreamRequestOutcome(host, {204, std::chrono::milliseconds(3)});
+  EXPECT_TRUE(HostUtility::receivesUpstreamRequestOutcome(host));
+
+  NiceMock<MockHostDescription> orca_only_host;
+  orca_only_host.addLbPolicyData(std::make_unique<MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/true, /*receives_upstream_request_outcome=*/false));
+  EXPECT_FALSE(HostUtility::receivesUpstreamRequestOutcome(orca_only_host));
 }
 
 } // namespace

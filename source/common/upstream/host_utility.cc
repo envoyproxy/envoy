@@ -260,6 +260,13 @@ void HostUtility::reportUpstreamRequestOutcome(const HostDescription& host,
       [&outcome](HostLbPolicyData& data) { data.onUpstreamRequestOutcome(outcome); });
 }
 
+bool HostUtility::receivesUpstreamRequestOutcome(const HostDescription& host) {
+  bool receives = false;
+  forEachLbPolicyDataIf(host, &HostLbPolicyData::receivesUpstreamRequestOutcome,
+                        [&receives](HostLbPolicyData&) { receives = true; });
+  return receives;
+}
+
 // The host stat is updated first and the host load updates of the cluster are marked second, see
 // HostLoadUpdates.
 void HostUtility::chargeRequestIssued(const HostDescription& host) {
