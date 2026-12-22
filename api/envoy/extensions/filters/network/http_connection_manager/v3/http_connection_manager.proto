@@ -341,7 +341,7 @@ message HttpConnectionManager {
   // The action for an
   // :ref:`overload_exemption_matcher
   // <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.overload_exemption_matcher>`.
-  // Matching requests bypass ``envoy.overload_actions.stop_accepting_requests`` and
+  // A request that matches bypasses ``envoy.overload_actions.stop_accepting_requests`` and
   // ``envoy.load_shed_points.http_connection_manager_decode_headers``.
   message BypassOverload {
   }
@@ -1110,9 +1110,9 @@ message HttpConnectionManager {
   // the Overload Manager has been triggered.
   bool append_local_overload = 57;
 
-  // Requests for which this matcher results in a
+  // A request for which this matcher results in a
   // :ref:`BypassOverload <envoy_v3_api_msg_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.BypassOverload>`
-  // action are exempt from rejection by ``envoy.overload_actions.stop_accepting_requests`` and
+  // action is exempt from rejection by ``envoy.overload_actions.stop_accepting_requests`` and
   // ``envoy.load_shed_points.http_connection_manager_decode_headers`` for this connection manager.
   // If unset, or if the matcher does not result in an action, the request is not exempt. Other
   // overload actions and load shed points still apply, including connection rejection, codec

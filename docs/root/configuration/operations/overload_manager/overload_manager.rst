@@ -263,9 +263,9 @@ Exempting trusted requests
 To allow selected requests through while shedding ordinary traffic, configure the HTTP connection
 manager's :ref:`overload_exemption_matcher
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.overload_exemption_matcher>`.
-Requests for which the matcher results in a :ref:`BypassOverload
+A request for which the matcher results in a :ref:`BypassOverload
 <envoy_v3_api_msg_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.BypassOverload>`
-action bypass ``envoy.overload_actions.stop_accepting_requests`` and
+action bypasses ``envoy.overload_actions.stop_accepting_requests`` and
 ``envoy.load_shed_points.http_connection_manager_decode_headers``. By default, no requests are exempt.
 The exemption applies only to that HTTP connection manager; other connection managers on the same
 listener retain their own rejection policy. Other overload actions and load shed points, including
