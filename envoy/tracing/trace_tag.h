@@ -1,6 +1,7 @@
 #pragma once
 
-#include <string>
+#include <array>
+#include <cstddef>
 
 #include "absl/strings/string_view.h"
 
@@ -8,47 +9,100 @@ namespace Envoy {
 namespace Tracing {
 
 /**
- * The desired value type for a typed span tag. Tracers that support typed span
- * attributes (e.g. OpenTelemetry) may emit the tag as a native attribute of this
- * type; tracers without such support keep treating the value as a string.
+ * Tracing tag names that Envoy sets on spans.
  */
-enum class TagValueType { String, Int, Double, Bool };
+enum class WellKnownTagName {
+  Component,
+  DbInstance,
+  DbStatement,
+  DbUser,
+  DbType,
+  Error,
+  HttpMethod,
+  HttpStatusCode,
+  HttpUrl,
+  MessageBusDestination,
+  PeerAddress,
+  PeerHostname,
+  PeerIpv4,
+  PeerIpv6,
+  PeerPort,
+  PeerService,
+  SpanKind,
+  DownstreamCluster,
+  ErrorReason,
+  GrpcAuthority,
+  GrpcContentType,
+  GrpcMessage,
+  GrpcPath,
+  GrpcStatusCode,
+  GrpcTimeout,
+  GuidXClientTraceId,
+  GuidXRequestId,
+  HttpProtocol,
+  NodeId,
+  RequestSize,
+  ResponseFlags,
+  ResponseSize,
+  RetryCount,
+  Status,
+  UpstreamAddress,
+  UpstreamCluster,
+  UpstreamClusterName,
+  UserAgent,
+  Zone,
+};
+
+inline constexpr std::array<absl::string_view, 39> WellKnownTagNameViews = {
+    "component",
+    "db.instance",
+    "db.statement",
+    "db.user",
+    "db.type",
+    "error",
+    "http.method",
+    "http.status_code",
+    "http.url",
+    "message_bus.destination",
+    "peer.address",
+    "peer.hostname",
+    "peer.ipv4",
+    "peer.ipv6",
+    "peer.port",
+    "peer.service",
+    "span.kind",
+    "downstream_cluster",
+    "error.reason",
+    "grpc.authority",
+    "grpc.content_type",
+    "grpc.message",
+    "grpc.path",
+    "grpc.status_code",
+    "grpc.timeout",
+    "guid:x-client-trace-id",
+    "guid:x-request-id",
+    "http.protocol",
+    "node_id",
+    "request_size",
+    "response_flags",
+    "response_size",
+    "retry.count",
+    "status",
+    "upstream_address",
+    "upstream_cluster",
+    "upstream_cluster.name",
+    "user_agent",
+    "zone",
+};
+
+static_assert(WellKnownTagNameViews.size() == static_cast<size_t>(WellKnownTagName::Zone) + 1);
 
 /**
- * A tracing tag name and its OpenTelemetry semantic convention name.
+ * @return the default name of a well known tag.
  */
-class Tag {
-public:
-  /**
-   * @param name the legacy Envoy name of the tag.
-   * @param sem_conv_name the semantic convention name, or empty if the tag has none.
-   * @param sem_conv_type the value type of the semantic convention attribute.
-   */
-  explicit Tag(absl::string_view name, absl::string_view sem_conv_name = "",
-               TagValueType sem_conv_type = TagValueType::String)
-      : name_(name), sem_conv_name_(sem_conv_name.empty() ? name : sem_conv_name),
-        sem_conv_type_(sem_conv_type) {}
-
-  absl::string_view name() const { return name_; }
-
-  /**
-   * @return the semantic convention name, or name() if the tag has none.
-   */
-  absl::string_view semConvName() const { return sem_conv_name_; }
-
-  TagValueType semConvType() const { return sem_conv_type_; }
-
-  operator absl::string_view() const { return name_; }
-
-  bool operator==(const Tag& other) const {
-    return name_ == other.name_ && sem_conv_name_ == other.sem_conv_name_;
-  }
-
-private:
-  const std::string name_;
-  const std::string sem_conv_name_;
-  const TagValueType sem_conv_type_;
-};
+inline absl::string_view wellKnownTagNameToView(WellKnownTagName name) {
+  return WellKnownTagNameViews[static_cast<size_t>(name)];
+}
 
 } // namespace Tracing
 } // namespace Envoy

@@ -304,7 +304,6 @@ private:
  */
 class Span : public ZipkinBase, public Tracing::Span {
 public:
-  using Tracing::Span::setTag;
   /**
    * Default constructor. Creates an empty span.
    */
@@ -567,6 +566,9 @@ public:
    */
   void finishSpan() override;
   void setTag(absl::string_view name, absl::string_view value) override;
+  void setTag(Tracing::WellKnownTagName name, absl::string_view value) override {
+    setTag(Tracing::wellKnownTagNameToView(name), value);
+  }
   void log(SystemTime timestamp, const std::string& event) override;
   void setSampled(bool val) override { sampled_ = val; }
   bool exportedSpan() const override { return sampled_; }

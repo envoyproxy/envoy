@@ -65,9 +65,36 @@ void callSampler(const SamplerSharedPtr& sampler, const StreamInfo::StreamInfo& 
   }
 }
 
-bool isPlaceholderTagValue(const Tracing::Tag& tag, absl::string_view value) {
-  return (value == "-" && tag.name() == Tracing::Tags::get().UserAgent.name()) ||
-         (value == "0" && tag.name() == Tracing::Tags::get().HttpStatusCode.name());
+struct SemanticConventionAttribute {
+  absl::string_view name;
+  bool is_int;
+};
+
+std::optional<SemanticConventionAttribute>
+semanticConventionAttribute(Tracing::WellKnownTagName name) {
+  switch (name) {
+  case Tracing::WellKnownTagName::HttpMethod:
+    return SemanticConventionAttribute{"http.request.method", false};
+  case Tracing::WellKnownTagName::HttpStatusCode:
+    return SemanticConventionAttribute{"http.response.status_code", true};
+  case Tracing::WellKnownTagName::HttpUrl:
+    return SemanticConventionAttribute{"url.full", false};
+  case Tracing::WellKnownTagName::RequestSize:
+    return SemanticConventionAttribute{"http.request.body.size", true};
+  case Tracing::WellKnownTagName::ResponseSize:
+    return SemanticConventionAttribute{"http.response.body.size", true};
+  case Tracing::WellKnownTagName::RetryCount:
+    return SemanticConventionAttribute{"http.request.resend_count", true};
+  case Tracing::WellKnownTagName::UserAgent:
+    return SemanticConventionAttribute{"user_agent.original", false};
+  default:
+    return std::nullopt;
+  }
+}
+
+bool isPlaceholderTagValue(Tracing::WellKnownTagName name, absl::string_view value) {
+  return (name == Tracing::WellKnownTagName::UserAgent && value == "-") ||
+         (name == Tracing::WellKnownTagName::HttpStatusCode && value == "0");
 }
 
 } // namespace
@@ -273,36 +300,37 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
   setAttribute(name, normalizeTagValueAndUpdateStatus(name, value));
 }
 
-void Span::setTag(const Tracing::Tag& tag, absl::string_view value) {
-  value = normalizeTagValueAndUpdateStatus(tag.name(), value);
-  const bool has_semantic_convention_name = tag.name() != tag.semConvName();
-  if (!has_semantic_convention_name || parent_tracer_.emitLegacyTags()) {
-    setAttribute(tag.name(), value);
+void Span::setTag(Tracing::WellKnownTagName name, absl::string_view value) {
+  const absl::string_view legacy_name = Tracing::wellKnownTagNameToView(name);
+  value = normalizeTagValueAndUpdateStatus(legacy_name, value);
+  const std::optional<SemanticConventionAttribute> attribute = semanticConventionAttribute(name);
+  if (!attribute.has_value() || parent_tracer_.emitLegacyTags()) {
+    setAttribute(legacy_name, value);
   }
-  if (!has_semantic_convention_name || !parent_tracer_.emitSemanticConventionTags() ||
-      isPlaceholderTagValue(tag, value)) {
+  if (!attribute.has_value() || !parent_tracer_.emitSemanticConventionTags() ||
+      isPlaceholderTagValue(name, value)) {
     return;
   }
   int64_t int_value;
-  if (tag.semConvType() == Tracing::TagValueType::Int && absl::SimpleAtoi(value, &int_value)) {
-    setAttribute(tag.semConvName(), int_value);
+  if (attribute->is_int && absl::SimpleAtoi(value, &int_value)) {
+    setAttribute(attribute->name, int_value);
   } else {
-    setAttribute(tag.semConvName(), value);
+    setAttribute(attribute->name, value);
   }
 }
 
 absl::string_view Span::normalizeTagValueAndUpdateStatus(absl::string_view name,
                                                          absl::string_view value) {
-  if (name == Tracing::Tags::get().HttpMethod) {
+  if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpMethod)) {
     static constexpr std::array<absl::string_view, 10> KnownMethods{
         "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"};
     if (std::find(KnownMethods.begin(), KnownMethods.end(), value) == KnownMethods.end()) {
       value = "_OTHER";
     }
   }
-  if (name == Tracing::Tags::get().GrpcStatusCode) {
+  if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().GrpcStatusCode)) {
     span_.mutable_status()->set_code(convertGrpcStatusToTraceStatusCode(span_.kind(), value));
-  } else if (name == Tracing::Tags::get().HttpStatusCode) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpStatusCode)) {
     uint64_t status_code;
     // For HTTP status codes in the 5xx range, as well as any other code the client failed to
     // interpret, span status MUST be set to Error.

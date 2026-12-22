@@ -107,7 +107,7 @@ TEST_F(HttpConnManFinalizerImplTest, OriginalAndLongPath) {
   stream_info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(remote_address);
 
   EXPECT_CALL(span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpUrl, Eq(path_prefix + expected_path)));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpMethod, Eq("GET")));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpProtocol, Eq("HTTP/2")));
@@ -141,7 +141,7 @@ TEST_F(HttpConnManFinalizerImplTest, NoGeneratedId) {
   stream_info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(remote_address);
 
   EXPECT_CALL(span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpUrl, Eq(path_prefix + expected_path)));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpMethod, Eq("GET")));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpProtocol, Eq("HTTP/2")));
@@ -174,7 +174,7 @@ TEST_F(HttpConnManFinalizerImplTest, Connect) {
   stream_info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(remote_address);
 
   EXPECT_CALL(span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpUrl, Eq("")));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpMethod, Eq("CONNECT")));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpProtocol, Eq("HTTP/2")));
@@ -372,7 +372,7 @@ TEST_F(HttpConnManFinalizerImplTest, UnixDomainSocketPeerAddressTag) {
 
   // Check that the PeerAddress is populated correctly for Unix domain sockets.
   EXPECT_CALL(span, setTag(testing::An<absl::string_view>(), _)).Times(AnyNumber());
-  EXPECT_CALL(span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(AnyNumber());
+  EXPECT_CALL(span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(AnyNumber());
   EXPECT_CALL(span, setTag(Tracing::Tags::get().PeerAddress, Eq(remote_address->logicalName())));
 
   HttpTracerUtility::finalizeDownstreamSpan(span, &request_headers, &response_headers,
@@ -417,7 +417,7 @@ ree:
   EXPECT_CALL(*host_, metadata()).WillRepeatedly(Return(host_metadata));
 
   EXPECT_CALL(span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
 
   expectSetCustomTags({
       {"{ tag: aa, literal: { value: a } }", true, "a"},
@@ -730,7 +730,7 @@ TEST_F(HttpConnManFinalizerImplTest, GrpcErrorTag) {
   stream_info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(remote_address);
 
   EXPECT_CALL(span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpMethod, Eq("POST")));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpProtocol, Eq("HTTP/2")));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpStatusCode, Eq("200")));
@@ -778,7 +778,7 @@ TEST_F(HttpConnManFinalizerImplTest, GrpcTrailersOnly) {
   stream_info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(remote_address);
 
   EXPECT_CALL(span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpMethod, Eq("POST")));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpProtocol, Eq("HTTP/2")));
   EXPECT_CALL(span, setTag(Tracing::Tags::get().HttpStatusCode, Eq("200")));
@@ -811,7 +811,7 @@ TEST_F(HttpConnManFinalizerImplTest, CustomTagOverwritesCommonTag) {
   TestUtility::loadFromYaml(custom_tag_str, custom_tag);
   custom_tags_.emplace(custom_tag.tag(), CustomTagUtility::createCustomTag(custom_tag));
   EXPECT_CALL(span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
 
   {
     // ensure our setTag(..., "override_component") happens later, taking precedence

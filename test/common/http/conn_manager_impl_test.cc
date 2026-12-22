@@ -1639,7 +1639,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlow) {
 
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   // Verify tag is set based on the request headers.
   EXPECT_CALL(*span, setTag(":method", Eq("GET")));
   for (const TracingTagSuite& s : tracing_tag_cases) {
@@ -1754,7 +1754,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanAndTraceDecisionRefreshA
 
     EXPECT_CALL(*span, finishSpan());
     EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-    EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
 
     ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
     filter->callbacks_->streamInfo().setResponseCodeDetails("");
@@ -1829,7 +1829,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanAndTraceDecisionRefreshA
 
     EXPECT_CALL(*span, finishSpan());
     EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-    EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
 
     ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
     filter->callbacks_->streamInfo().setResponseCodeDetails("");
@@ -1864,7 +1864,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowWithHcmOperati
       .WillRepeatedly(Return(&route_config_provider_.route_config_->route_->route_tracing_));
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -1929,7 +1929,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowWithRouteOpera
       Formatter::FormatterImpl::create("route_upstream_op").value();
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -1998,7 +1998,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowWithOperationF
       Formatter::FormatterImpl::create("route_upstream_op").value();
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -2065,7 +2065,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
   EXPECT_EQ(true, route_config_provider_.route_config_->route_->decorator_.propagate());
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -2134,7 +2134,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
           [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -2201,7 +2201,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
           [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -2287,7 +2287,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
   EXPECT_EQ(true, route_config_provider_.route_config_->route_->decorator_.propagate());
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -2374,7 +2374,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
           [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -2460,7 +2460,7 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
           [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(
       runtime_.snapshot_,
       featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
@@ -2744,7 +2744,7 @@ TEST_F(HttpConnectionManagerImplTest, SpanTagSetInOnStreamCompleteIsFinalized) {
 
   // Catch-all first so gmock LIFO gives the specific setTag priority.
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   {
     InSequence s;
     EXPECT_CALL(*span, setTag("custom.endpoint", Eq("backend-a")));
@@ -2792,7 +2792,7 @@ TEST_F(HttpConnectionManagerImplTest, SpanTagSetInOnStreamCompleteIsFinalizedOnR
 
   // Catch-all first so gmock LIFO gives the specific setTag priority.
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   {
     InSequence s;
     EXPECT_CALL(*span, setTag("custom.endpoint", Eq("unknown")));
@@ -3338,7 +3338,7 @@ TEST_F(HttpConnectionManagerImplTest, SkipFinalizeDownstreamSpanWhenNotRecording
 
   // finalizeDownstreamSpan-owned methods must not fire when not wanted
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(0);
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(0);
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(0);
   EXPECT_CALL(*span, log(_, _)).Times(0);
   // but finishSpan must still be called
   EXPECT_CALL(*span, finishSpan());

@@ -10,71 +10,54 @@ namespace Envoy {
 namespace Tracing {
 
 /**
- * OpenTelemetry standard HTTP/Network semantic convention tag names.
- * Follows: https://opentelemetry.io/docs/specs/semconv/http/http-spans/
- */
-class SemanticConventionTagValues {
-public:
-  const std::string HttpRequestMethod = "http.request.method";
-  const std::string HttpResponseStatusCode = "http.response.status_code";
-  const std::string UrlFull = "url.full";
-  const std::string HttpRequestResendCount = "http.request.resend_count";
-  const std::string HttpRequestSize = "http.request.body.size";
-  const std::string HttpResponseSize = "http.response.body.size";
-  const std::string UserAgentOriginal = "user_agent.original";
-};
-
-using SemanticConventionTags = ConstSingleton<SemanticConventionTagValues>;
-
-/**
  * Tracing tag names.
  */
 class TracingTagValues {
 public:
   // OpenTracing standard tag names.
-  const Tag Component{"component"};
-  const Tag DbInstance{"db.instance"};
-  const Tag DbStatement{"db.statement"};
-  const Tag DbUser{"db.user"};
-  const Tag DbType{"db.type"};
-  const Tag Error{"error"};
-  const Tag HttpMethod{"http.method", SemanticConventionTags::get().HttpRequestMethod};
-  const Tag HttpStatusCode{"http.status_code", SemanticConventionTags::get().HttpResponseStatusCode, TagValueType::Int};
-  const Tag HttpUrl{"http.url", SemanticConventionTags::get().UrlFull};
-  const Tag MessageBusDestination{"message_bus.destination"};
+  const WellKnownTagName Component = WellKnownTagName::Component;
+  const WellKnownTagName DbInstance = WellKnownTagName::DbInstance;
+  const WellKnownTagName DbStatement = WellKnownTagName::DbStatement;
+  const WellKnownTagName DbUser = WellKnownTagName::DbUser;
+  const WellKnownTagName DbType = WellKnownTagName::DbType;
+  const WellKnownTagName Error = WellKnownTagName::Error;
+  const WellKnownTagName HttpMethod = WellKnownTagName::HttpMethod;
+  const WellKnownTagName HttpStatusCode = WellKnownTagName::HttpStatusCode;
+  const WellKnownTagName HttpUrl = WellKnownTagName::HttpUrl;
+  const WellKnownTagName MessageBusDestination = WellKnownTagName::MessageBusDestination;
   // Downstream remote address for the downstream span and upstream remote address for the upstream
   // span.
-  const Tag PeerAddress{"peer.address"};
-  const Tag PeerHostname{"peer.hostname"};
-  const Tag PeerIpv4{"peer.ipv4"};
-  const Tag PeerIpv6{"peer.ipv6"};
-  const Tag PeerPort{"peer.port"};
-  const Tag PeerService{"peer.service"};
-  const Tag SpanKind{"span.kind"};
+  const WellKnownTagName PeerAddress = WellKnownTagName::PeerAddress;
+  const WellKnownTagName PeerHostname = WellKnownTagName::PeerHostname;
+  const WellKnownTagName PeerIpv4 = WellKnownTagName::PeerIpv4;
+  const WellKnownTagName PeerIpv6 = WellKnownTagName::PeerIpv6;
+  const WellKnownTagName PeerPort = WellKnownTagName::PeerPort;
+  const WellKnownTagName PeerService = WellKnownTagName::PeerService;
+  const WellKnownTagName SpanKind = WellKnownTagName::SpanKind;
 
   // Non-standard tag names.
-  const Tag DownstreamCluster{"downstream_cluster"};
-  const Tag ErrorReason{"error.reason"};
-  const Tag GrpcAuthority{"grpc.authority"};
-  const Tag GrpcContentType{"grpc.content_type"};
-  const Tag GrpcMessage{"grpc.message"};
-  const Tag GrpcPath{"grpc.path"};
-  const Tag GrpcStatusCode{"grpc.status_code"};
-  const Tag GrpcTimeout{"grpc.timeout"};
-  const Tag GuidXClientTraceId{"guid:x-client-trace-id"};
-  const Tag GuidXRequestId{"guid:x-request-id"};
-  const Tag HttpProtocol{"http.protocol"};
-  const Tag NodeId{"node_id"};
-  const Tag RequestSize{"request_size", SemanticConventionTags::get().HttpRequestSize, TagValueType::Int};
-  const Tag ResponseFlags{"response_flags"};
-  const Tag ResponseSize{"response_size", SemanticConventionTags::get().HttpResponseSize, TagValueType::Int};
-  const Tag RetryCount{"retry.count", SemanticConventionTags::get().HttpRequestResendCount, TagValueType::Int};
-  const Tag Status{"status"};
-  const Tag UpstreamAddress{"upstream_address"};
-  const Tag UpstreamCluster{"upstream_cluster"};
-  const Tag UpstreamClusterName{"upstream_cluster.name"};
-  const Tag UserAgent{"user_agent", SemanticConventionTags::get().UserAgentOriginal};
-  const Tag Zone{"zone"};
+  const WellKnownTagName DownstreamCluster = WellKnownTagName::DownstreamCluster;
+  const WellKnownTagName ErrorReason = WellKnownTagName::ErrorReason;
+  const WellKnownTagName GrpcAuthority = WellKnownTagName::GrpcAuthority;
+  const WellKnownTagName GrpcContentType = WellKnownTagName::GrpcContentType;
+  const WellKnownTagName GrpcMessage = WellKnownTagName::GrpcMessage;
+  const WellKnownTagName GrpcPath = WellKnownTagName::GrpcPath;
+  const WellKnownTagName GrpcStatusCode = WellKnownTagName::GrpcStatusCode;
+  const WellKnownTagName GrpcTimeout = WellKnownTagName::GrpcTimeout;
+  const WellKnownTagName GuidXClientTraceId = WellKnownTagName::GuidXClientTraceId;
+  const WellKnownTagName GuidXRequestId = WellKnownTagName::GuidXRequestId;
+  const WellKnownTagName HttpProtocol = WellKnownTagName::HttpProtocol;
+  const WellKnownTagName NodeId = WellKnownTagName::NodeId;
+  const WellKnownTagName RequestSize = WellKnownTagName::RequestSize;
+  const WellKnownTagName ResponseFlags = WellKnownTagName::ResponseFlags;
+  const WellKnownTagName ResponseSize = WellKnownTagName::ResponseSize;
+  const WellKnownTagName RetryCount = WellKnownTagName::RetryCount;
+  const WellKnownTagName Status = WellKnownTagName::Status;
+  const WellKnownTagName UpstreamAddress = WellKnownTagName::UpstreamAddress;
+  const WellKnownTagName UpstreamCluster = WellKnownTagName::UpstreamCluster;
+  const WellKnownTagName UpstreamClusterName = WellKnownTagName::UpstreamClusterName;
+  const WellKnownTagName UserAgent = WellKnownTagName::UserAgent;
+  const WellKnownTagName Zone = WellKnownTagName::Zone;
 
   // Tag values.
   const std::string Canceled = "canceled";

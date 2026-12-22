@@ -18,6 +18,13 @@ class Span;
 using SpanPtr = std::unique_ptr<Span>;
 
 /**
+ * The desired value type for a typed span tag. Tracers that support typed span
+ * attributes (e.g. OpenTelemetry) may emit the tag as a native attribute of this
+ * type; tracers without such support keep treating the value as a string.
+ */
+enum class TagValueType { String, Int, Double, Bool };
+
+/**
  * The upstream service type.
  */
 enum class ServiceType {
@@ -79,14 +86,11 @@ public:
   virtual void setTag(absl::string_view name, absl::string_view value) PURE;
 
   /**
-   * Attach metadata to a Span using a structured Tag definition.
-   * Implementations can override this to specialize tag naming based on ID (e.g. OTel).
-   * @param tag the tag metadata object
+   * Attach a well known tag to a Span.
+   * @param name the well known name of the tag
    * @param value the value to associate with the tag
    */
-  virtual void setTag(const Tag& tag, absl::string_view value) {
-    setTag(tag.name(), value);
-  }
+  virtual void setTag(WellKnownTagName name, absl::string_view value) PURE;
 
   /**
    * Attach a typed tag to a Span.

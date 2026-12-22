@@ -33,7 +33,6 @@ using ExpectedSpansSharedPtr = std::shared_ptr<std::vector<ExpectedSpan>>;
 
 class Span : public Tracing::Span {
 public:
-  using Tracing::Span::setTag;
   Span(const std::string& operation_name, ExpectedSpansSharedPtr& expected_spans)
       : operation_name_(operation_name), expected_spans_(expected_spans) {
     ENVOY_LOG_MISC(trace, "TestTracer creating span with operation: {}", operation_name);
@@ -68,6 +67,10 @@ public:
     ENVOY_LOG_MISC(trace, "TestTracer setTag: {}={}", name, value);
     tags_.insert_or_assign(std::string(name), std::string(value));
     ENVOY_LOG_MISC(trace, "TestTracer tags size: {}", tags_.size());
+  }
+
+  void setTag(Tracing::WellKnownTagName name, absl::string_view value) override {
+    setTag(Tracing::wellKnownTagNameToView(name), value);
   }
 
   void setOperation(absl::string_view operation_name) override {

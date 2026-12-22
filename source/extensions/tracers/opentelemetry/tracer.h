@@ -116,7 +116,7 @@ public:
   // Tracing::Span functions
   void setOperation(absl::string_view /*operation*/) override;
   void setTag(absl::string_view /*name*/, absl::string_view /*value*/) override;
-  void setTag(const Tracing::Tag& /*tag*/, absl::string_view /*value*/) override;
+  void setTag(Tracing::WellKnownTagName /*name*/, absl::string_view /*value*/) override;
   void setTypedTag(absl::string_view name, absl::string_view value,
                    Tracing::TagValueType type) override;
   void reserveTags(size_t size) override;

@@ -259,7 +259,7 @@ TEST_F(UpstreamRequestTest, DecodeHeadersGrpcSpanAnnotations) {
   EXPECT_CALL(router_filter_interface_.callbacks_.active_span_, spawnChild_)
       .WillOnce(Return(child_span));
   EXPECT_CALL(*child_span, setTag(testing::An<absl::string_view>(), _)).Times(AnyNumber());
-  EXPECT_CALL(*child_span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(AnyNumber());
+  EXPECT_CALL(*child_span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(AnyNumber());
   EXPECT_CALL(*child_span, setTag(Tracing::Tags::get().GrpcStatusCode, Eq("1")));
   EXPECT_CALL(*child_span, setTag(Tracing::Tags::get().GrpcMessage, Eq("failure")));
 
@@ -290,7 +290,7 @@ TEST_F(UpstreamRequestTest,
   EXPECT_CALL(router_filter_interface_.callbacks_.active_span_, spawnChild_)
       .WillOnce(Return(child_span));
   EXPECT_CALL(*child_span, setTag(testing::An<absl::string_view>(), _)).Times(AnyNumber());
-  EXPECT_CALL(*child_span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(AnyNumber());
+  EXPECT_CALL(*child_span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(AnyNumber());
   EXPECT_CALL(*child_span, setTag(Tracing::Tags::get().GrpcStatusCode, Eq("1")));
   EXPECT_CALL(*child_span, setTag(Tracing::Tags::get().GrpcMessage, Eq("failure")));
 

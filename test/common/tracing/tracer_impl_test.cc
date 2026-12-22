@@ -333,7 +333,7 @@ TEST_F(TracerImplTest, BasicFunctionalityNodeSet) {
   const std::string operation_name = "egress test";
   EXPECT_CALL(*driver_, startSpan_(_, _, _, operation_name, _)).WillOnce(Return(span));
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(*span, setTag(Tracing::Tags::get().NodeId, Eq("node_name")));
 
   tracer_->startSpan(config_, trace_context_, stream_info_, {Reason::Sampling, true});
@@ -347,7 +347,7 @@ TEST_F(TracerImplTest, ChildGrpcUpstreamSpanTest) {
   const std::string operation_name = "egress test";
   EXPECT_CALL(*driver_, startSpan_(_, _, _, operation_name, _)).WillOnce(Return(span));
   EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
-  EXPECT_CALL(*span, setTag(testing::An<const Tracing::Tag&>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(testing::AnyNumber());
   EXPECT_CALL(*span, setTag(Tracing::Tags::get().NodeId, Eq("node_name")));
 
   auto parent_span =
@@ -375,7 +375,7 @@ TEST_F(TracerImplTest, ChildGrpcUpstreamSpanTest) {
 
   EXPECT_CALL(*second_span, setTag(testing::An<absl::string_view>(), _))
       .Times(testing::AnyNumber());
-  EXPECT_CALL(*second_span, setTag(testing::An<const Tracing::Tag&>(), _))
+  EXPECT_CALL(*second_span, setTag(testing::An<Tracing::WellKnownTagName>(), _))
       .Times(testing::AnyNumber());
   EXPECT_CALL(*second_span, setTag(Tracing::Tags::get().HttpProtocol, Eq("HTTP/2")));
   EXPECT_CALL(*second_span, setTag(Tracing::Tags::get().UpstreamAddress, Eq(expected_ip + ":0")));
