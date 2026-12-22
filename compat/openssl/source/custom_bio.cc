@@ -39,3 +39,7 @@ UserFuncs* UserFuncs::find(const BIO_METHOD* meth) {
   auto it = user_funcs().find(meth);
   return (it == user_funcs().end()) ? nullptr : &it->second;
 }
+
+void UserFuncs::remove(const BIO_METHOD* meth) {
+  user_funcs().erase(meth);
+}
