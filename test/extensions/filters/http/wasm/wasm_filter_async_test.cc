@@ -1,4 +1,5 @@
 #include "test/extensions/filters/http/wasm/wasm_filter_test_base.h"
+#include "test/test_common/test_runtime.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -120,7 +121,11 @@ TEST_P(WasmHttpFilterTest, AsyncCallBadCall) {
             filter().decodeHeaders(request_headers, false));
 }
 
+// With the runtime guard disabled, a response delivered inline from send() fails the dispatch.
 TEST_P(WasmHttpFilterTest, AsyncCallBadCluster) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.wasm_http_call_deliver_inline_response", "false"}});
   setupTest("async_call");
   setupFilter();
 
@@ -139,6 +144,70 @@ TEST_P(WasmHttpFilterTest, AsyncCallBadCluster) {
       });
 
   EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("async_call rejected")));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+            filter().decodeHeaders(request_headers, false));
+}
+
+// A response delivered inline from send(), e.g. a local reply from an upstream HTTP filter of the
+// target cluster, is passed to on_http_call_response() instead of failing the dispatch.
+TEST_P(WasmHttpFilterTest, AsyncCallInlineLocalReply) {
+  setupTest("async_call");
+  setupFilter();
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/bad"}};
+  Http::MockAsyncClientRequest request(&cluster_manager_.thread_local_cluster_.async_client_);
+  cluster_manager_.initializeThreadLocalClusters({"cluster"});
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_, httpAsyncClient());
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        Http::ResponseMessagePtr response(new Http::ResponseMessageImpl(
+            Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "403"}}}));
+        response->body().add("local reply");
+        // The request completes inside send(), which then returns nullptr.
+        cb.onSuccess(request, std::move(response));
+        // The response must not be delivered while the plugin is still in dispatch_http_call().
+        EXPECT_NE(proxy_wasm::current_context_, nullptr);
+        return nullptr;
+      });
+
+  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("async_call rejected"))).Times(0);
+  if (std::get<1>(GetParam()) == "rust") {
+    EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")));
+  }
+  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq(":status -> 403")));
+  EXPECT_CALL(filter(), log_(spdlog::level::debug, Eq("local reply")));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+            filter().decodeHeaders(request_headers, false));
+}
+
+// Same as above for the "no healthy upstream" inline 503, which has no body.
+TEST_P(WasmHttpFilterTest, AsyncCallBadClusterInlineResponse) {
+  setupTest("async_call");
+  setupFilter();
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/bad"}};
+  Http::MockAsyncClientRequest request(&cluster_manager_.thread_local_cluster_.async_client_);
+  cluster_manager_.initializeThreadLocalClusters({"cluster"});
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_, httpAsyncClient());
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        Http::ResponseMessagePtr response(new Http::ResponseMessageImpl(
+            Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "503"}}}));
+        cb.onSuccess(request, std::move(response));
+        return nullptr;
+      });
+
+  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("async_call rejected"))).Times(0);
+  // The test plugins log "async_call failed" for a response without a body.
+  // TODO(PiotrSikora): Switching back to the original context is inconsistent between SDKs.
+  if (std::get<1>(GetParam()) == "rust") {
+    EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")));
+    EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("async_call failed")));
+  } else {
+    EXPECT_CALL(rootContext(), log_(spdlog::level::info, Eq("async_call failed")));
+  }
   EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
             filter().decodeHeaders(request_headers, false));
 }

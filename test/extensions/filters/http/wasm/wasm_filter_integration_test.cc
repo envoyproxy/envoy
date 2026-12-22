@@ -583,6 +583,116 @@ typed_config:
   EXPECT_EQ(0, test_server_->counter(absl::StrCat(stat_prefix, "vm_reload_failure"))->value());
 }
 
+// A dispatch_http_call whose response is a local reply sent inline, before AsyncClient::send()
+// returns: from an upstream Wasm filter (cluster_0) or from the router when the cluster has no
+// healthy hosts (no_hosts). The downstream plugin forwards the call response to the client, or
+// answers 500 if the dispatch fails.
+class WasmHttpCallInlineResponseTest
+    : public HttpIntegrationTest,
+      public testing::TestWithParam<std::tuple<std::string, std::string>> {
+public:
+  WasmHttpCallInlineResponseTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP1, Network::Address::IpVersion::v4) {}
+
+  std::string wasmFilter(absl::string_view root_id) {
+    return TestEnvironment::substitute(absl::StrCat(R"EOF(
+name: envoy.filters.http.wasm
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+  config:
+    name: )EOF",
+                                                    root_id, R"EOF(
+    root_id: )EOF",
+                                                    root_id, R"EOF(
+    vm_config:
+      runtime: envoy.wasm.runtime.)EOF",
+                                                    std::get<0>(GetParam()), R"EOF(
+      allow_precompiled: true
+      code:
+        local:
+          filename: "{{ test_rundir }}/test/extensions/filters/http/wasm/test_data/http_call_cpp.wasm"
+)EOF"));
+  }
+
+  void initializeFilters() {
+    // Upstream HTTP filters need explicit upstream protocol options on the cluster.
+    setUpstreamProtocol(Http::CodecType::HTTP1);
+    // The downstream request never continues, so the upstream filter on cluster_0 only sees the
+    // HTTP call.
+    config_helper_.prependFilter(wasmFilter("local_reply"), false);
+    config_helper_.prependFilter(wasmFilter("http_call"));
+    // A cluster without endpoints and without upstream filters.
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* no_hosts = bootstrap.mutable_static_resources()->add_clusters();
+      *no_hosts = bootstrap.static_resources().clusters(0);
+      no_hosts->set_name("no_hosts");
+      no_hosts->clear_typed_extension_protocol_options();
+      no_hosts->mutable_load_assignment()->set_cluster_name("no_hosts");
+      no_hosts->mutable_load_assignment()->clear_endpoints();
+    });
+    HttpIntegrationTest::initialize();
+  }
+
+  IntegrationStreamDecoderPtr sendRequest(absl::string_view cluster) {
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    Http::TestRequestHeaderMapImpl request_headers = default_request_headers_;
+    request_headers.addCopy(Http::LowerCaseString("x-cluster"), cluster);
+    auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+    EXPECT_TRUE(response->waitForEndStream());
+    EXPECT_TRUE(response->complete());
+    codec_client_->close();
+    return response;
+  }
+
+  void disableInlineResponse() {
+    config_helper_.addRuntimeOverride(
+        "envoy.reloadable_features.wasm_http_call_deliver_inline_response", "false");
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(Runtimes, WasmHttpCallInlineResponseTest,
+                         Common::Wasm::sandbox_runtime_and_cpp_values,
+                         Common::Wasm::wasmTestParamsToString);
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(WasmHttpCallInlineResponseTest);
+
+TEST_P(WasmHttpCallInlineResponseTest, UpstreamLocalReplyIsDelivered) {
+  initializeFilters();
+  auto response = sendRequest("cluster_0");
+  EXPECT_EQ("403", response->headers().getStatusValue());
+  EXPECT_EQ("local reply from upstream wasm", response->body());
+}
+
+TEST_P(WasmHttpCallInlineResponseTest, UpstreamLocalReplyDispatchFailsWithGuardDisabled) {
+  disableInlineResponse();
+  initializeFilters();
+  auto response = sendRequest("cluster_0");
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("dispatch failed", response->body());
+}
+
+TEST_P(WasmHttpCallInlineResponseTest, NoHealthyUpstreamIsDelivered) {
+  initializeFilters();
+  auto response = sendRequest("no_hosts");
+  EXPECT_EQ("503", response->headers().getStatusValue());
+  EXPECT_EQ("no healthy upstream", response->body());
+}
+
+TEST_P(WasmHttpCallInlineResponseTest, NoHealthyUpstreamDispatchFailsWithGuardDisabled) {
+  disableInlineResponse();
+  initializeFilters();
+  auto response = sendRequest("no_hosts");
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("dispatch failed", response->body());
+}
+
+// An unknown cluster fails before AsyncClient::send(), so the guard does not matter.
+TEST_P(WasmHttpCallInlineResponseTest, UnknownClusterDispatchFails) {
+  initializeFilters();
+  auto response = sendRequest("unknown");
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("dispatch failed", response->body());
+}
+
 } // namespace
 } // namespace Wasm
 } // namespace Extensions

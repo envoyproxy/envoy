@@ -264,6 +264,13 @@ envoy_wasm_cc_binary(
     deps = ["@proxy-wasm-cpp-sdk//contrib:contrib_lib"],
 )
 
+envoy_wasm_cc_binary(
+    name = "http_call_cpp.wasm",
+    srcs = ["test_http_call_cpp.cc"],
+    precompile = envoy_select_wasm_v8_bool(),
+    deps = ["@proxy-wasm-cpp-sdk//contrib:contrib_lib"],
+)
+
 # NB: this target is compiled both to native code and to Wasm. Hence the generic rule.
 proto_library(
     name = "test_proto",

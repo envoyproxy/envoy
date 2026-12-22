@@ -27,6 +27,7 @@
 #include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/extensions/common/wasm/plugin.h"
 #include "source/extensions/common/wasm/wasm.h"
@@ -932,6 +933,16 @@ WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_head
   auto http_request =
       thread_local_cluster->httpAsyncClient().send(std::move(message), handler, options);
   if (!http_request) {
+    // send() also returns nullptr when the request completed inline with a response, e.g. a local
+    // reply from an upstream HTTP filter of the cluster, or "no healthy upstream". onSuccess() has
+    // then been deferred until the current VM call returns, so keep the token for it to deliver
+    // the response to the plugin.
+    if (handler.succeeded_ &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.wasm_http_call_deliver_inline_response")) {
+      *token_ptr = token;
+      return WasmResult::Ok;
+    }
     http_request_.erase(token);
     return WasmResult::InternalFailure;
   }

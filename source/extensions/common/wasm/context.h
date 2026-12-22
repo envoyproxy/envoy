@@ -301,6 +301,7 @@ protected:
     void onSuccess(const Http::AsyncClient::Request&,
                    Envoy::Http::ResponseMessagePtr&& response) override {
       request_ = nullptr;
+      succeeded_ = true;
       context_->onHttpCallSuccess(token_, std::move(response));
     }
     void onFailure(const Http::AsyncClient::Request&,
@@ -315,6 +316,8 @@ protected:
     Context* context_;
     uint32_t token_;
     Http::AsyncClient::Request* request_;
+    // Set once onSuccess() has been called, including when send() calls it inline.
+    bool succeeded_{false};
   };
 
   struct GrpcCallClientHandler : public Grpc::RawAsyncRequestCallbacks {

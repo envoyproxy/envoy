@@ -255,6 +255,7 @@ envoy_extension_cc_test(
         "//test/extensions/filters/http/wasm/test_data:body_cpp.wasm",
         "//test/extensions/filters/http/wasm/test_data:headers_cpp.wasm",
         "//test/extensions/filters/http/wasm/test_data:headers_cpp_source.wasm",
+        "//test/extensions/filters/http/wasm/test_data:http_call_cpp.wasm",
         "//test/extensions/filters/http/wasm/test_data:panic_cpp.wasm",
     ]) + envoy_select_wasm_rust_tests([
         "//test/extensions/filters/http/wasm/test_data:deferred_data_rust.wasm",
