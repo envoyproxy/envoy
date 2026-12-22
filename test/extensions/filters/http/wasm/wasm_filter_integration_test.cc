@@ -583,10 +583,10 @@ typed_config:
   EXPECT_EQ(0, test_server_->counter(absl::StrCat(stat_prefix, "vm_reload_failure"))->value());
 }
 
-// A dispatch_http_call whose response is a local reply sent inline, before AsyncClient::send()
-// returns: from an upstream Wasm filter (cluster_0) or from the router when the cluster has no
-// healthy hosts (no_hosts). The downstream plugin forwards the call response to the client, or
-// answers 500 if the dispatch fails.
+// An HTTP call, gRPC call or gRPC stream whose response is a local reply sent inline, before the
+// dispatch returns: from an upstream Wasm filter (cluster_0) or from the router when the cluster
+// has no healthy hosts (no_hosts). The downstream plugin forwards the HTTP call response, or the
+// gRPC status, to the client, or answers 500 if the dispatch fails.
 class WasmHttpCallInlineResponseTest
     : public HttpIntegrationTest,
       public testing::TestWithParam<std::tuple<std::string, std::string>> {
@@ -633,10 +633,12 @@ typed_config:
     HttpIntegrationTest::initialize();
   }
 
-  IntegrationStreamDecoderPtr sendRequest(absl::string_view cluster) {
+  IntegrationStreamDecoderPtr sendRequest(absl::string_view cluster,
+                                          absl::string_view call_type = "http") {
     codec_client_ = makeHttpConnection(lookupPort("http"));
     Http::TestRequestHeaderMapImpl request_headers = default_request_headers_;
     request_headers.addCopy(Http::LowerCaseString("x-cluster"), cluster);
+    request_headers.addCopy(Http::LowerCaseString("x-call-type"), call_type);
     auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
     EXPECT_TRUE(response->waitForEndStream());
     EXPECT_TRUE(response->complete());
@@ -646,7 +648,7 @@ typed_config:
 
   void disableInlineResponse() {
     config_helper_.addRuntimeOverride(
-        "envoy.reloadable_features.wasm_http_call_deliver_inline_response", "false");
+        "envoy.reloadable_features.wasm_deliver_inline_async_response", "false");
   }
 };
 
@@ -689,6 +691,61 @@ TEST_P(WasmHttpCallInlineResponseTest, NoHealthyUpstreamDispatchFailsWithGuardDi
 TEST_P(WasmHttpCallInlineResponseTest, UnknownClusterDispatchFails) {
   initializeFilters();
   auto response = sendRequest("unknown");
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("dispatch failed", response->body());
+}
+
+// The upstream 403 local reply reaches a gRPC client as grpc-status 7 (PermissionDenied), and the
+// router's 503 as 14 (Unavailable).
+TEST_P(WasmHttpCallInlineResponseTest, GrpcCallUpstreamLocalReplyIsDelivered) {
+  initializeFilters();
+  auto response = sendRequest("cluster_0", "grpc");
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("grpc-status 7", response->body());
+}
+
+TEST_P(WasmHttpCallInlineResponseTest, GrpcCallNoHealthyUpstreamIsDelivered) {
+  initializeFilters();
+  auto response = sendRequest("no_hosts", "grpc");
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("grpc-status 14", response->body());
+}
+
+TEST_P(WasmHttpCallInlineResponseTest, GrpcCallDispatchFailsWithGuardDisabled) {
+  disableInlineResponse();
+  initializeFilters();
+  auto response = sendRequest("cluster_0", "grpc");
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("dispatch failed", response->body());
+}
+
+// A GrpcService naming a missing cluster fails before the request is sent, so the dispatch still
+// fails.
+TEST_P(WasmHttpCallInlineResponseTest, GrpcCallUnknownClusterDispatchFails) {
+  initializeFilters();
+  auto response = sendRequest("unknown", "grpc_service");
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("dispatch failed", response->body());
+}
+
+TEST_P(WasmHttpCallInlineResponseTest, GrpcStreamUpstreamLocalReplyIsDelivered) {
+  initializeFilters();
+  auto response = sendRequest("cluster_0", "grpc_stream");
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("grpc-status 7", response->body());
+}
+
+TEST_P(WasmHttpCallInlineResponseTest, GrpcStreamNoHealthyUpstreamIsDelivered) {
+  initializeFilters();
+  auto response = sendRequest("no_hosts", "grpc_stream");
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("grpc-status 14", response->body());
+}
+
+TEST_P(WasmHttpCallInlineResponseTest, GrpcStreamDispatchFailsWithGuardDisabled) {
+  disableInlineResponse();
+  initializeFilters();
+  auto response = sendRequest("cluster_0", "grpc_stream");
   EXPECT_EQ("500", response->headers().getStatusValue());
   EXPECT_EQ("dispatch failed", response->body());
 }

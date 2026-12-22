@@ -268,6 +268,7 @@ envoy_wasm_cc_binary(
     name = "http_call_cpp.wasm",
     srcs = ["test_http_call_cpp.cc"],
     precompile = envoy_select_wasm_v8_bool(),
+    protobuf = "lite",
     deps = ["@proxy-wasm-cpp-sdk//contrib:contrib_lib"],
 )
 

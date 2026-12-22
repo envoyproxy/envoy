@@ -125,7 +125,7 @@ TEST_P(WasmHttpFilterTest, AsyncCallBadCall) {
 TEST_P(WasmHttpFilterTest, AsyncCallBadCluster) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.wasm_http_call_deliver_inline_response", "false"}});
+      {{"envoy.reloadable_features.wasm_deliver_inline_async_response", "false"}});
   setupTest("async_call");
   setupFilter();
 

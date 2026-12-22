@@ -329,10 +329,10 @@ RUNTIME_GUARD(envoy_reloadable_features_validate_retry_priority_config_at_load);
 // route configuration instead of sending another VHDS request and waiting for the response.
 RUNTIME_GUARD(envoy_reloadable_features_vhds_answered_alias_cache);
 RUNTIME_GUARD(envoy_reloadable_features_vhds_overrides_rds_virtual_hosts_with_same_name);
-// When a Wasm dispatch_http_call() completes inline with a response, e.g. a local reply from an
-// upstream HTTP filter of the target cluster, deliver it to on_http_call_response() instead of
-// failing the dispatch.
-RUNTIME_GUARD(envoy_reloadable_features_wasm_http_call_deliver_inline_response);
+// When a Wasm dispatch_http_call(), dispatch_grpc_call() or open_grpc_stream() completes inline,
+// e.g. with a local reply from an upstream HTTP filter of the target cluster, deliver the result to
+// the plugin instead of failing the dispatch.
+RUNTIME_GUARD(envoy_reloadable_features_wasm_deliver_inline_async_response);
 RUNTIME_GUARD(envoy_reloadable_features_xds_continue_on_watch_update_error);
 RUNTIME_GUARD(envoy_reloadable_features_xds_failover_to_primary_enabled);
 // When a never-notified SDS watch is added for a secret name that another watch on the same mux

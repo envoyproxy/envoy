@@ -937,9 +937,8 @@ WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_head
     // reply from an upstream HTTP filter of the cluster, or "no healthy upstream". onSuccess() has
     // then been deferred until the current VM call returns, so keep the token for it to deliver
     // the response to the plugin.
-    if (handler.succeeded_ &&
-        Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.wasm_http_call_deliver_inline_response")) {
+    if (handler.succeeded_ && Runtime::runtimeFeatureEnabled(
+                                  "envoy.reloadable_features.wasm_deliver_inline_async_response")) {
       *token_ptr = token;
       return WasmResult::Ok;
     }
@@ -992,6 +991,17 @@ WasmResult Context::grpcCall(std::string_view grpc_service, std::string_view ser
                            std::make_unique<::Envoy::Buffer::OwnedImpl>(toAbslStringView(request)),
                            handler, Tracing::NullSpan::instance(), options);
   if (!grpc_request) {
+    // sendRaw() also returns nullptr when the call completed inline after the request was sent,
+    // e.g. a local reply from an upstream HTTP filter of the cluster, or "no healthy upstream".
+    // The close has then been deferred until the current VM call returns, so keep the token for it
+    // to deliver the status to the plugin. A missing cluster or a stream creation failure, before
+    // the request is sent, still fails the dispatch.
+    if (handler.request_sent_ && handler.completed_ &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.wasm_deliver_inline_async_response")) {
+      *token_ptr = token;
+      return WasmResult::Ok;
+    }
     grpc_call_request_.erase(token);
     return WasmResult::InternalFailure;
   }
@@ -1038,6 +1048,14 @@ WasmResult Context::grpcStream(std::string_view grpc_service, std::string_view s
   auto grpc_stream = grpc_client->startRaw(toAbslStringView(service_name),
                                            toAbslStringView(method_name), handler, options);
   if (!grpc_stream) {
+    // startRaw() also returns nullptr when the stream was closed inline after the request was sent,
+    // as in grpcCall(). Keep the token for the deferred close to reach the plugin.
+    if (handler.request_sent_ && handler.remote_closed_ &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.wasm_deliver_inline_async_response")) {
+      *token_ptr = token;
+      return WasmResult::Ok;
+    }
     grpc_stream_.erase(token);
     return WasmResult::InternalFailure;
   }
