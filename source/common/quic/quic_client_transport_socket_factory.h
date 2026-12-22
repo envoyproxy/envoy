@@ -73,6 +73,9 @@ private:
   // installation agree for the lifetime of this factory; a runtime flag flip only affects
   // factories created afterwards.
   const bool client_certificates_enabled_;
+  // The value of envoy.reloadable_features.quic_upstream_apply_tls_settings, latched at
+  // construction so that all workers agree for the lifetime of this factory.
+  const bool apply_tls_settings_;
 };
 
 class QuicClientTransportSocketConfigFactory

@@ -11,6 +11,7 @@
 #include "source/common/tls/cert_compression.h"
 #include "source/common/tls/context_config_impl.h"
 #include "source/common/tls/context_impl.h"
+#include "source/common/tls/utility.h"
 
 #include "absl/strings/str_cat.h"
 #include "quiche/quic/core/crypto/quic_client_session_cache.h"
@@ -85,6 +86,29 @@ absl::Status configureQuicClientCertChain(SSL_CTX* quic_ssl_ctx,
   return absl::OkStatus();
 }
 
+// Applies the configured key exchange groups, signature algorithms and compliance policy to the
+// QUICHE client config, which otherwise uses the TLS library's defaults. Cipher suites and protocol
+// versions are skipped, since QUIC is TLS 1.3 only.
+absl::Status applyTlsParamsForQuic(const Ssl::ClientContextConfig& config,
+                                   quic::QuicCryptoClientConfig& crypto_config) {
+  using Extensions::TransportSockets::Tls::Utility::compliancePolicyToSslPolicy;
+  using Extensions::TransportSockets::Tls::Utility::validateCipherCurveAndSigalgsOnSslCtx;
+
+  const Ssl::HandshakerCapabilities capabilities = config.capabilities();
+  RETURN_IF_NOT_OK(validateCipherCurveAndSigalgsOnSslCtx(
+      /*cipher_suites=*/"",
+      capabilities.provides_ciphers_and_curves ? absl::string_view() : config.ecdhCurves(),
+      capabilities.provides_sigalgs ? absl::string_view() : config.signatureAlgorithms(),
+      crypto_config.ssl_ctx()));
+  if (const auto policy = config.compliancePolicy(); policy.has_value()) {
+    const auto ssl_policy_or_error = compliancePolicyToSslPolicy(*policy);
+    RETURN_IF_NOT_OK(ssl_policy_or_error.status());
+    // QUICHE applies the policy to each connection last, as it overrides the settings above.
+    crypto_config.set_ssl_compliance_policy(*ssl_policy_or_error);
+  }
+  return absl::OkStatus();
+}
+
 } // namespace
 
 absl::StatusOr<std::unique_ptr<QuicClientTransportSocketFactory>>
@@ -127,7 +151,9 @@ QuicClientTransportSocketFactory::QuicClientTransportSocketFactory(
     : QuicTransportSocketFactoryBase(factory_context.statsScope(), "client"),
       tls_slot_(factory_context.serverFactoryContext().threadLocal()),
       client_certificates_enabled_(Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.quic_upstream_client_certificates")) {
+          "envoy.reloadable_features.quic_upstream_client_certificates")),
+      apply_tls_settings_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_upstream_apply_tls_settings")) {
   auto factory_or_error = Extensions::TransportSockets::Tls::ClientSslSocketFactory::create(
       std::move(config), factory_context.serverFactoryContext().sslContextManager(),
       factory_context.statsScope());
@@ -175,11 +201,29 @@ std::shared_ptr<quic::QuicCryptoClientConfig> QuicClientTransportSocketFactory::
         clientContextConfig()->certificateValidationContext()->trustChainVerification() ==
             envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext::
                 ACCEPT_UNTRUSTED;
+    // Without a session cache, QUICHE does not resume sessions.
+    std::unique_ptr<quic::QuicClientSessionCache> session_cache;
+    if (!apply_tls_settings_ || clientContextConfig()->maxSessionKeys() > 0) {
+      session_cache = std::make_unique<quic::QuicClientSessionCache>();
+    }
     // If the context has been updated, update the crypto config.
     tls_config.client_context_ = context;
     tls_config.crypto_config_ = std::make_shared<quic::QuicCryptoClientConfig>(
         std::make_unique<Quic::EnvoyQuicProofVerifier>(std::move(context), accept_untrusted),
-        std::make_unique<quic::QuicClientSessionCache>());
+        std::move(session_cache));
+
+    if (apply_tls_settings_) {
+      absl::Status status =
+          applyTlsParamsForQuic(*clientContextConfig(), *tls_config.crypto_config_);
+      if (!status.ok()) {
+        // The TLS context for TCP has validated the same settings, so a failure here means a bug.
+        // Fail closed rather than connecting with the TLS library's defaults.
+        IS_ENVOY_BUG(absl::StrCat("Failed to apply TLS parameters for QUIC: ", status.message()));
+        tls_config.client_context_ = nullptr;
+        tls_config.crypto_config_ = nullptr;
+        return nullptr;
+      }
+    }
 
     using Extensions::TransportSockets::Tls::CertCompression;
     CertCompression::registerAlgorithms(
