@@ -1500,7 +1500,9 @@ void Filter::onResponseTimeout() {
   // response code details can tell a stalled connection or request send apart from a slow
   // upstream. This has to happen before the list is drained below.
   std::string details = StreamInfo::ResponseCodeDetails::get().ResponseTimeout;
-  if (!upstream_requests_.empty() &&
+  // A request whose upstream filter sent a local reply never waited on the upstream, so it keeps
+  // the bare detail.
+  if (!upstream_requests_.empty() && !upstream_requests_.front()->sentLocalReply() &&
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.response_timeout_phase_details")) {
     UpstreamRequest& newest = *upstream_requests_.front();
     if (!newest.hadUpstream()) {
