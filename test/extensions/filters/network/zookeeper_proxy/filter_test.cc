@@ -43,7 +43,7 @@ public:
         enable_per_opcode_response_bytes_metrics, enable_per_opcode_decoder_error_metrics,
         enable_latency_threshold_metrics, default_latency_threshold,
         ZooKeeperFilterConfig::parseLatencyThresholdOverrides(latency_threshold_overrides).value(),
-        scope_);
+        response_error_codes_, scope_);
     filter_ = std::make_unique<ZooKeeperFilter>(config_, time_system_);
     filter_->initializeReadFilterCallbacks(filter_callbacks_);
   }
@@ -767,6 +767,7 @@ public:
 
   Stats::TestUtil::TestStore store_;
   Stats::Scope& scope_{*store_.rootScope()};
+  Protobuf::RepeatedField<int32_t> response_error_codes_;
   ZooKeeperFilterConfigSharedPtr config_;
   std::unique_ptr<ZooKeeperFilter> filter_;
   std::string stat_prefix_{"test.zookeeper"};
@@ -1522,6 +1523,25 @@ TEST_F(ZooKeeperFilterTest, ResponseErrorsUsePerOpcodeLatencyThresholds) {
   EXPECT_EQ(2UL, config_->stats().getdata_resp_fast_.value());
   EXPECT_EQ(2UL, config_->stats().exists_resp_slow_.value());
   EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+}
+
+TEST_F(ZooKeeperFilterTest, OnlyConfiguredErrorsCount) {
+  response_error_codes_.Add(-1);
+  response_error_codes_.Add(-7);
+  initialize();
+  const auto& stats = config_->stats();
+
+  filter_->onResponse(OpCodes::GetData, 1, 0, -101, std::chrono::milliseconds(10));
+  filter_->onResponse(OpCodes::GetData, 2, 0, -101, std::chrono::milliseconds(200));
+  EXPECT_EQ(0UL, stats.response_error_.value());
+
+  filter_->onResponse(OpCodes::GetData, 3, 0, -1, std::chrono::milliseconds(10));
+  filter_->onResponse(OpCodes::GetData, 4, 0, -7, std::chrono::milliseconds(200));
+  EXPECT_EQ(2UL, stats.response_error_.value());
+  EXPECT_EQ(1UL, stats.response_error_fast_.value());
+  EXPECT_EQ(1UL, stats.response_error_slow_.value());
+  EXPECT_EQ(2UL, stats.getdata_resp_fast_.value());
+  EXPECT_EQ(2UL, stats.getdata_resp_slow_.value());
 }
 
 TEST_F(ZooKeeperFilterTest, ResponseErrorsWithoutLatencyThresholds) {

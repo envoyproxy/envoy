@@ -46,15 +46,15 @@ Every configured ZooKeeper proxy filter has statistics rooted at *<stat_prefix>.
 
 ``_decoder_error`` are per-opcode metrics and will only be emitted when :ref:`enable_per_opcode_decoder_error_metrics <envoy_v3_api_field_extensions.filters.network.zookeeper_proxy.v3.ZooKeeperProxy.enable_per_opcode_decoder_error_metrics>` is set to ``true``.
 
-``response_error`` counts decoded replies with a nonzero error code in the top-level
-ZooKeeper reply header. This includes application results such as ``NONODE`` and
-``NODEEXISTS``. For a multi request, only the top-level code counts. Connection
-handshakes, watch events and messages that fail to decode are excluded.
+``response_error`` counts nonzero codes in the top-level reply header, including
+``NONODE`` and ``NODEEXISTS``. Set :ref:`response_error_codes <envoy_v3_api_field_extensions.filters.network.zookeeper_proxy.v3.ZooKeeperProxy.response_error_codes>`
+to restrict the count. For example, ``response_error_codes: [-1, -7]`` counts only
+``SYSTEMERROR`` and ``OPERATIONTIMEOUT``. For multi requests, only the top-level
+result counts. Handshakes, watch events and decoding failures are excluded.
 
 When latency threshold metrics are enabled, ``response_error_fast`` and
-``response_error_slow`` split these replies using the same thresholds as the
-per-opcode response counters. Replies with errors still contribute to those
-per-opcode counters.
+``response_error_slow`` split these errors using the existing per-opcode thresholds.
+All decoded replies still contribute to the per-opcode response counters.
 
 The following counters are available:
 
@@ -147,7 +147,7 @@ The following counters are available:
   getephemerals_rq, Counter, Number of getephemerals requests
   getallchildrennumber_rq, Counter, Number of getallchildrennumber requests
   close_rq, Counter, Number of close requests
-  response_error, Counter, Number of decoded replies with a nonzero error code
+  response_error, Counter, Number of decoded replies counted as errors
   response_error_fast, Counter, Number of error replies at or below the latency threshold
   response_error_slow, Counter, Number of error replies above the latency threshold
   response_bytes, Counter, Number of bytes in decoded response messages

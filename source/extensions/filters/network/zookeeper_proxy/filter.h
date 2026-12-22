@@ -17,6 +17,7 @@
 #include "source/common/stats/symbol_table.h"
 #include "source/extensions/filters/network/zookeeper_proxy/decoder.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 
 namespace Envoy {
@@ -260,6 +261,7 @@ public:
                         const bool enable_latency_threshold_metrics,
                         const std::chrono::milliseconds default_latency_threshold,
                         const LatencyThresholdOverrideMap& latency_threshold_override_map,
+                        const Protobuf::RepeatedField<int32_t>& response_error_codes,
                         Stats::Scope& scope);
 
   // Parses the latency threshold overrides from the config into a map keyed by the opcode enum
@@ -269,6 +271,9 @@ public:
 
   const ZooKeeperProxyStats& stats() { return stats_; }
   uint32_t maxPacketBytes() const { return max_packet_bytes_; }
+  bool isResponseError(int32_t error) const {
+    return error != 0 && (response_error_codes_.empty() || response_error_codes_.contains(error));
+  }
 
   // The OpCodeInfo is created as a public member of ZooKeeperFilterConfig.
   // Therefore, its lifetime is tied to that of ZooKeeperFilterConfig.
@@ -352,6 +357,7 @@ private:
   const std::chrono::milliseconds default_latency_threshold_;
   // Key: opcode enum value defined in decoder.h, value: latency threshold override in millisecond.
   const LatencyThresholdOverrideMap latency_threshold_override_map_;
+  const absl::flat_hash_set<int32_t> response_error_codes_;
 };
 
 using ZooKeeperFilterConfigSharedPtr = std::shared_ptr<ZooKeeperFilterConfig>;
