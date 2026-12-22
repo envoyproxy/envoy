@@ -2331,9 +2331,9 @@ TEST_F(RouterTest, UpgradeWithBodyTimeoutBeforeSwitchingProtocolsReportsLocalOri
   response_timeout_->invokeCallback();
 }
 
-// If an upstream filter holds the headers of a bodyless upgrade, the host never saw the request, so
-// the timeout is a connection level failure even though the upgrade is otherwise exempt from the
-// last request byte check.
+// If an upstream filter holds the headers of an upgrade that has no body, the host never saw the
+// request, so the timeout is a connection level failure even though the upgrade is otherwise exempt
+// from the last request byte check.
 TEST_F(RouterTest, BodylessUpgradeHeldByUpstreamFilterReportsLocalOriginTimeout) {
   auto hold_filter = std::make_shared<HoldHeadersFilter>();
   EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, createFilterChain(_))
