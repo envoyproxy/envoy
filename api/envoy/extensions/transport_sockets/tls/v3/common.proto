@@ -167,19 +167,20 @@ message TlsParameters {
   repeated string cipher_suites = 3;
 
   // Ordered `OpenSSL configuration commands <https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/>`_
-  // applied to each upstream or downstream TLS context. An empty list preserves the
-  // existing configuration. Commands may repeat and follow OpenSSL semantics. Each
-  // command runs after the common TLS parameters and before the custom handshaker
-  // callback and compliance policy. Later settings can override earlier ones.
+  // for each upstream or downstream TLS context. OpenSSL builds accept only
+  // ``Ciphersuites``, ``Groups``, ``Curves``, ``SignatureAlgorithms``, ``ClientSignatureAlgorithms``,
+  // ``MinProtocol`` and ``MaxProtocol``. Names are case insensitive. Use Envoy's certificate
+  // and validation fields to configure credentials and trust.
   //
-  // Only OpenSSL builds support this field, and only in ``common_tls_context``.
-  // An unsupported command, a failed command or a failure to finalize the list
-  // causes configuration rejection. Neither names nor values may contain NUL bytes.
+  // Commands may repeat. They run after the common TLS parameters and before the custom
+  // handshaker callback and compliance policy. Later settings can override earlier ones.
+  // Only ``common_tls_context`` supports this field. Unsupported commands, embedded NUL bytes
+  // and errors applying or finalizing the list cause configuration rejection.
   //
   // .. attention::
   //
-  //   Only accept commands from a trusted configuration source. Commands can read files
-  //   accessible to the proxy and change certificate, verification and protocol settings.
+  //   A non-empty list disables both stateful and stateless downstream session resumption.
+  //   An empty list preserves the existing behavior on all builds.
   repeated SslConfCommand ssl_conf_commands = 7;
 
   // If specified, the TLS connection will only support the specified ECDH

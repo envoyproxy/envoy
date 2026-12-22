@@ -14,8 +14,7 @@ extern "C" int SSL_CTX_apply_conf_commands(SSL_CTX* ctx, const SSL_CONF_COMMAND*
   }
 
   const unsigned int flags = ossl_SSL_CONF_FLAG_FILE | ossl_SSL_CONF_FLAG_CLIENT |
-                             ossl_SSL_CONF_FLAG_SERVER | ossl_SSL_CONF_FLAG_CERTIFICATE |
-                             ossl_SSL_CONF_FLAG_SHOW_ERRORS;
+                             ossl_SSL_CONF_FLAG_SERVER | ossl_SSL_CONF_FLAG_SHOW_ERRORS;
   ossl.ossl_SSL_CONF_CTX_set_flags(conf.get(), flags);
   ossl.ossl_SSL_CONF_CTX_set_ssl_ctx(conf.get(), ctx);
   for (size_t i = 0; i < count; ++i) {

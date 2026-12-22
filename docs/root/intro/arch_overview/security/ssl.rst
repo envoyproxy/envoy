@@ -31,18 +31,22 @@ requirements (TLS1.2, SNI, etc.). Envoy supports the following TLS features:
         - name: Ciphersuites
           value: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
 
-  Envoy passes each name and value to
-  `SSL_CONF_cmd <https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/>`_ in configuration file
-  mode. The linked OpenSSL version determines which commands and values it accepts. Commands
-  may repeat. They run after the common TLS parameters and before the custom handshaker
-  callback and compliance policy. A command or finalization error rejects the configuration.
-  BoringSSL builds reject non-empty command lists. Omitting the list preserves existing behavior.
+  Envoy accepts ``Ciphersuites``, ``Groups``, ``Curves``, ``SignatureAlgorithms``,
+  ``ClientSignatureAlgorithms``, ``MinProtocol`` and ``MaxProtocol``. It passes these commands
+  to `SSL_CONF_cmd <https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/>`_ in configuration
+  file mode. Names are case insensitive and may repeat. The linked OpenSSL version
+  determines which values it accepts. Use Envoy's TLS certificate and validation fields
+  for private keys, certificates and trusted CAs.
+
+  Commands run after the common TLS parameters and before the custom handshaker callback
+  and compliance policy. Envoy rejects unsupported commands and errors applying or
+  finalizing the list. BoringSSL builds reject non-empty lists.
 
   .. attention::
 
-    Use this field only with trusted configuration sources. OpenSSL commands can read files
-    accessible to Envoy and override protocol, certificate and peer verification settings.
-    Prefer dedicated Envoy fields when available and avoid configuring the same setting twice.
+    Configuring any command disables both stateful and stateless downstream session
+    resumption. Each downstream connection performs a full handshake. Omit the list
+    to preserve the existing behavior.
 
 * **Client certificates**: Upstream/client connections can present a client certificate in addition
   to server certificate verification.

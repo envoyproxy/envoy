@@ -225,7 +225,7 @@ protected:
   bssl::UniquePtr<X509> cert_chain_;
   std::string cert_chain_file_path_;
   Server::Configuration::CommonFactoryContext& factory_context_;
-  const unsigned tls_max_version_;
+  unsigned tls_max_version_;
   // Server-wide shared TLS stat name builtins, kept alive for this context's lifetime.
   const std::shared_ptr<TlsBuiltinStatNames> builtin_stat_names_;
   const Ssl::HandshakerCapabilities capabilities_;

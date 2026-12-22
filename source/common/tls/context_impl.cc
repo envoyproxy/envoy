@@ -99,6 +99,7 @@ ContextImpl::ContextImpl(
 
   tls_contexts_.resize(std::max(static_cast<size_t>(1), tls_certificates.size()));
 
+  unsigned tls_min_version = config.minProtocolVersion();
   std::vector<SSL_CTX*> ssl_contexts(tls_contexts_.size());
   for (size_t i = 0; i < tls_contexts_.size(); i++) {
     auto& ctx = tls_contexts_[i];
@@ -119,32 +120,13 @@ ContextImpl::ContextImpl(
             params->compliance_policy.value() == TlsProto::FIPS_202205 && !FIPS_mode()) {
           ENVOY_LOG(warn, "Per-certificate FIPS conformance policy applied on a non-FIPS build");
         }
-        // Cross-validate cert-level min and max against the context floor and ceiling. A cert-only
-        // override of one bound is merged with the inherited context bound here, where both values
-        // are available as resolved version constants.
-        const unsigned ctx_min = config.minProtocolVersion();
-        const unsigned ctx_max = config.maxProtocolVersion();
-        const unsigned cert_min =
-            params->min_protocol_version != TlsProto::TLS_AUTO
-                ? Utility::tlsVersionFromProto(params->min_protocol_version, ctx_min)
-                : ctx_min;
-        const unsigned cert_max =
-            params->max_protocol_version != TlsProto::TLS_AUTO
-                ? Utility::tlsVersionFromProto(params->max_protocol_version, ctx_max)
-                : ctx_max;
-        if (cert_min > cert_max) {
-          creation_status = absl::InvalidArgumentError(
-              "Per-certificate tls_params: effective min protocol version exceeds effective max "
-              "(considering inherited context bounds)");
-          return;
-        }
       }
     }
 
-    rc = SSL_CTX_set_min_proto_version(ctx.ssl_ctx_.get(), config.minProtocolVersion());
+    rc = SSL_CTX_set_min_proto_version(ctx.ssl_ctx_.get(), tls_min_version);
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
 
-    rc = SSL_CTX_set_max_proto_version(ctx.ssl_ctx_.get(), config.maxProtocolVersion());
+    rc = SSL_CTX_set_max_proto_version(ctx.ssl_ctx_.get(), tls_max_version_);
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
 
     // Caps the plaintext of every record sent, handshake messages included.
@@ -394,6 +376,43 @@ ContextImpl::ContextImpl(
     }
     creation_status = setCompliancePolicy(policy.value());
     if (!creation_status.ok()) {
+      return;
+    }
+  }
+
+#ifdef ENVOY_SSL_OPENSSL
+  if (!ssl_conf_commands.empty()) {
+    // SSL_new starts on the first context. Both certificate selection paths must use
+    // its final protocol bounds, including any overrides made by the handshaker.
+    const SSL_CTX* base = tls_contexts_.front().ssl_ctx_.get();
+    tls_min_version = SSL_CTX_get_min_proto_version(base);
+    tls_max_version_ = SSL_CTX_get_max_proto_version(base);
+    // OpenSSL returns zero when MaxProtocol is set to None (no upper bound).
+    if (tls_max_version_ == 0) {
+      tls_max_version_ = TLS1_3_VERSION;
+    }
+    if (tls_min_version > tls_max_version_) {
+      creation_status = absl::InvalidArgumentError(
+          "ssl_conf_commands: effective min protocol version exceeds effective max");
+      return;
+    }
+  }
+#endif
+
+  // A certificate can override just one bound and inherit the other from the context.
+  for (const auto& ctx : tls_contexts_) {
+    if (!ctx.tls_params_.has_value()) {
+      continue;
+    }
+    const auto& params = *ctx.tls_params_;
+    const unsigned cert_min =
+        Utility::tlsVersionFromProto(params.min_protocol_version, tls_min_version);
+    const unsigned cert_max =
+        Utility::tlsVersionFromProto(params.max_protocol_version, tls_max_version_);
+    if (cert_min > cert_max) {
+      creation_status = absl::InvalidArgumentError(
+          "Per-certificate tls_params: effective min protocol version exceeds effective max "
+          "(considering inherited context bounds)");
       return;
     }
   }
