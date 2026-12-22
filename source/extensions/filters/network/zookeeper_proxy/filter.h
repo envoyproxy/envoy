@@ -115,6 +115,9 @@ namespace ZooKeeperProxy {
   COUNTER(checkwatches_rq)                                                                         \
   COUNTER(removewatches_rq)                                                                        \
   COUNTER(check_rq)                                                                                \
+  COUNTER(response_error)                                                                          \
+  COUNTER(response_error_fast)                                                                     \
+  COUNTER(response_error_slow)                                                                     \
   COUNTER(response_bytes)                                                                          \
   COUNTER(connect_resp_bytes)                                                                      \
   COUNTER(ping_resp_bytes)                                                                         \

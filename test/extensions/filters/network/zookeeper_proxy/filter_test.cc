@@ -1491,10 +1491,57 @@ TEST_F(ZooKeeperFilterTest, WatchEvent) {
   EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
 }
 
+TEST_F(ZooKeeperFilterTest, ResponseErrorsUsePerOpcodeLatencyThresholds) {
+  LatencyThresholdOverrideList overrides;
+  auto* threshold = overrides.Add();
+  threshold->set_opcode(LatencyThresholdOverride::GetData);
+  threshold->mutable_threshold()->set_nanos(200000000);
+  initialize(true, true, true, true, std::chrono::milliseconds(100), overrides);
+
+  Buffer::OwnedImpl requests = encodePathWatch("/foo", false);
+  requests.add(encodePathWatch("/bar", false, 1001, enumToSignedInt(OpCodes::Exists)));
+  requests.add(encodePathWatch("/baz", false, 1002));
+  requests.add(encodePathWatch("/qux", false, 1003, enumToSignedInt(OpCodes::Exists)));
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(requests, false));
+
+  // At 200 ms GetData is exactly at its threshold, while Exists exceeds the default.
+  time_system_.advanceTimeWait(std::chrono::milliseconds(200));
+  Buffer::OwnedImpl first = encodeResponseHeader(1000, 2000, -101); // No such node.
+  first.add(encodeResponse(1001, 2001, 0, "/bar"));
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onWrite(first, false));
+  EXPECT_EQ(1UL, config_->stats().response_error_fast_.value());
+  EXPECT_EQ(0UL, config_->stats().response_error_slow_.value());
+
+  Buffer::OwnedImpl second = encodeResponse(1002, 2002, 0, "/baz");
+  second.add(encodeResponseHeader(1003, 2003, -7)); // Operation timed out.
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onWrite(second, false));
+
+  EXPECT_EQ(2UL, config_->stats().response_error_.value());
+  EXPECT_EQ(1UL, config_->stats().response_error_fast_.value());
+  EXPECT_EQ(1UL, config_->stats().response_error_slow_.value());
+  EXPECT_EQ(2UL, config_->stats().getdata_resp_fast_.value());
+  EXPECT_EQ(2UL, config_->stats().exists_resp_slow_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+}
+
+TEST_F(ZooKeeperFilterTest, ResponseErrorsWithoutLatencyThresholds) {
+  initialize(false, false, false, false);
+  Buffer::OwnedImpl request = encodePathWatch("/foo", false);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(request, false));
+  Buffer::OwnedImpl reply = encodeResponseHeader(1000, 2000, -101);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onWrite(reply, false));
+
+  EXPECT_EQ(1UL, config_->stats().response_error_.value());
+  EXPECT_EQ(0UL, config_->stats().response_error_fast_.value());
+  EXPECT_EQ(0UL, config_->stats().response_error_slow_.value());
+  EXPECT_EQ(1UL, config_->stats().getdata_resp_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+}
+
 TEST_F(ZooKeeperFilterTest, MissingXid) {
   initialize();
 
-  Buffer::OwnedImpl data = encodeResponseHeader(1000, 2000, 0);
+  Buffer::OwnedImpl data = encodeResponseHeader(1000, 2000, -101);
 
   EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(data, false));
   EXPECT_EQ(0UL, config_->stats().getdata_resp_.value());
@@ -1502,6 +1549,7 @@ TEST_F(ZooKeeperFilterTest, MissingXid) {
   EXPECT_EQ(0UL, config_->stats().getdata_resp_slow_.value());
   EXPECT_EQ(0UL, config_->stats().response_bytes_.value());
   EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
+  EXPECT_EQ(0UL, config_->stats().response_error_.value());
 }
 
 // |REQ1 -----------|

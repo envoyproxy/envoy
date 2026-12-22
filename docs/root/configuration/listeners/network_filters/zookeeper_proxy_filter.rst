@@ -46,6 +46,16 @@ Every configured ZooKeeper proxy filter has statistics rooted at *<stat_prefix>.
 
 ``_decoder_error`` are per-opcode metrics and will only be emitted when :ref:`enable_per_opcode_decoder_error_metrics <envoy_v3_api_field_extensions.filters.network.zookeeper_proxy.v3.ZooKeeperProxy.enable_per_opcode_decoder_error_metrics>` is set to ``true``.
 
+``response_error`` counts decoded replies with a nonzero error code in the top-level
+ZooKeeper reply header. This includes application results such as ``NONODE`` and
+``NODEEXISTS``. For a multi request, only the top-level code counts. Connection
+handshakes, watch events and messages that fail to decode are excluded.
+
+When latency threshold metrics are enabled, ``response_error_fast`` and
+``response_error_slow`` split these replies using the same thresholds as the
+per-opcode response counters. Replies with errors still contribute to those
+per-opcode counters.
+
 The following counters are available:
 
 .. csv-table::
@@ -137,6 +147,9 @@ The following counters are available:
   getephemerals_rq, Counter, Number of getephemerals requests
   getallchildrennumber_rq, Counter, Number of getallchildrennumber requests
   close_rq, Counter, Number of close requests
+  response_error, Counter, Number of decoded replies with a nonzero error code
+  response_error_fast, Counter, Number of error replies at or below the latency threshold
+  response_error_slow, Counter, Number of error replies above the latency threshold
   response_bytes, Counter, Number of bytes in decoded response messages
   connect_resp_bytes, Counter, Number of bytes in decoded connect response messages
   ping_resp_bytes, Counter, Number of bytes in decoded ping response messages

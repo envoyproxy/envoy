@@ -510,15 +510,24 @@ void ZooKeeperFilter::onResponse(const OpCodes opcode, const int32_t xid, const 
   if (iter != config_->op_code_map_.end()) {
     const ZooKeeperFilterConfig::OpCodeInfo& opcode_info = iter->second;
     opcode_info.resp_counter_->inc();
+    if (error != 0) {
+      config_->stats_.response_error_.inc();
+    }
     opcode_latency = opcode_info.latency_name_;
     opname = opcode_info.opname_;
 
     switch (config_->errorBudgetDecision(opcode, latency)) {
     case ErrorBudgetResponseType::Fast:
       opcode_info.resp_fast_counter_->inc();
+      if (error != 0) {
+        config_->stats_.response_error_fast_.inc();
+      }
       break;
     case ErrorBudgetResponseType::Slow:
       opcode_info.resp_slow_counter_->inc();
+      if (error != 0) {
+        config_->stats_.response_error_slow_.inc();
+      }
       break;
     case ErrorBudgetResponseType::None:
       break;
