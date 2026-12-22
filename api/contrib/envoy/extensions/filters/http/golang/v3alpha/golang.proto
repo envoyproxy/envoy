@@ -109,9 +109,10 @@ message Config {
   // `debug.SetMemoryLimit <https://pkg.go.dev/runtime/debug#SetMemoryLimit>`_. Each library runs
   // its own Go runtime, so the limit applies to this library only. ``0`` removes the limit.
   //
-  // The limit lasts as long as this config. Filter configs that name the same
+  // The limit lasts as long as this config. Filter configs that load the same library file share
+  // one Go runtime, even with different
   // :ref:`library_id <envoy_v3_api_field_extensions.filters.http.golang.v3alpha.Config.library_id>`
-  // share one Go runtime, and the newest of them that sets this field decides the limit. When that
+  // values, and the newest of them that sets this field decides the limit. When that
   // config is destroyed, for example because Envoy rejected the update that created it, the limit
   // of the next newest one applies. Once none is left, the Go runtime gets back the limit it had
   // before, such as one from ``GOMEMLIMIT``. If unset, this config does not change the limit.

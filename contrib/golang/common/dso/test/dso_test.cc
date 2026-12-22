@@ -35,6 +35,18 @@ TEST(DsoInstanceTest, MemoryLimitSymbolIsOptional) {
   EXPECT_FALSE(dso->memoryLimitSupported());
 }
 
+// Loading one file under two ids gives two Dso objects with one dlopen handle, so they share the
+// library's Go runtime.
+TEST(DsoManagerTest, IdsOfOneFileShareHandle) {
+  auto path = genSoPath("simple.so");
+  auto first = DsoManager<HttpFilterDsoImpl>::load("one_file_a", path);
+  auto second = DsoManager<HttpFilterDsoImpl>::load("one_file_b", path);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(first, second);
+  EXPECT_EQ(first->handle(), second->handle());
+}
+
 TEST(DsoManagerTest, Pub) {
   auto id = "simple.so";
   auto plugin_name = "example";

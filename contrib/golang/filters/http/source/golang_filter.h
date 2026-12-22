@@ -86,12 +86,13 @@ public:
   // Takes its config's limit out of the registry when destroyed.
   class Handle {
   public:
-    Handle(MemoryLimitRegistry& registry, std::string library_id, uint64_t id)
-        : registry_(registry), library_id_(std::move(library_id)), id_(id) {}
-    ~Handle() { registry_.remove(library_id_, id_); }
+    Handle(MemoryLimitRegistry& registry, const void* runtime, std::string library_id, uint64_t id)
+        : registry_(registry), runtime_(runtime), library_id_(std::move(library_id)), id_(id) {}
+    ~Handle() { registry_.remove(runtime_, library_id_, id_); }
 
   private:
     MemoryLimitRegistry& registry_;
+    const void* const runtime_;
     const std::string library_id_;
     const uint64_t id_;
   };
@@ -99,8 +100,8 @@ public:
 
   static MemoryLimitRegistry& get();
 
-  // Sets the memory limit of the library to limit bytes, 0 meaning no limit, until the returned
-  // handle is destroyed.
+  // Sets the memory limit of the library's Go runtime to limit bytes, 0 meaning no limit, until the
+  // returned handle is destroyed. library_id is used in logs.
   HandlePtr add(const std::string& library_id, Dso::HttpFilterDsoPtr dso, uint64_t limit);
 
 private:
@@ -112,13 +113,14 @@ private:
     std::list<std::pair<uint64_t, GoInt64>> limits;
   };
 
-  void remove(const std::string& library_id, uint64_t id);
+  void remove(const void* runtime, const std::string& library_id, uint64_t id);
   // Returns the previous limit.
   GoInt64 setLimit(const std::string& library_id, Library& library, GoInt64 limit)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   absl::Mutex mutex_;
-  absl::flat_hash_map<std::string, Library> libraries_ ABSL_GUARDED_BY(mutex_);
+  // Keyed by dlopen handle: library ids that load the same file share one Go runtime.
+  absl::flat_hash_map<const void*, Library> libraries_ ABSL_GUARDED_BY(mutex_);
   uint64_t next_id_ ABSL_GUARDED_BY(mutex_){1};
 };
 

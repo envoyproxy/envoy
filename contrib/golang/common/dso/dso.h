@@ -19,6 +19,9 @@ public:
   Dso(const std::string dso_name);
   virtual ~Dso();
   bool loaded() { return loaded_; }
+  // The dlopen handle. Dso objects that load the same file get the same handle, and so share the
+  // library's globals, such as its Go runtime.
+  const void* handle() const { return handler_; }
   /*
    * Clean up resources that are referenced on the Golang side.
    */

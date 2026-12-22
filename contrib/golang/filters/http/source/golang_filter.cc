@@ -1908,9 +1908,10 @@ MemoryLimitRegistry::HandlePtr MemoryLimitRegistry::add(const std::string& libra
                                                         Dso::HttpFilterDsoPtr dso, uint64_t limit) {
   // The proto validation keeps the value within int64.
   const GoInt64 go_limit = limit == 0 ? NoMemoryLimit : static_cast<GoInt64>(limit);
+  const void* runtime = dso->handle();
   absl::MutexLock lock(mutex_);
   const uint64_t id = next_id_++;
-  auto [it, inserted] = libraries_.try_emplace(library_id);
+  auto [it, inserted] = libraries_.try_emplace(runtime);
   Library& library = it->second;
   if (inserted) {
     library.dso = std::move(dso);
@@ -1920,12 +1921,12 @@ MemoryLimitRegistry::HandlePtr MemoryLimitRegistry::add(const std::string& libra
   if (inserted) {
     library.original = previous;
   }
-  return std::make_unique<Handle>(*this, library_id, id);
+  return std::make_unique<Handle>(*this, runtime, library_id, id);
 }
 
-void MemoryLimitRegistry::remove(const std::string& library_id, uint64_t id) {
+void MemoryLimitRegistry::remove(const void* runtime, const std::string& library_id, uint64_t id) {
   absl::MutexLock lock(mutex_);
-  auto it = libraries_.find(library_id);
+  auto it = libraries_.find(runtime);
   ASSERT(it != libraries_.end());
   Library& library = it->second;
   const bool newest = library.limits.back().first == id;
