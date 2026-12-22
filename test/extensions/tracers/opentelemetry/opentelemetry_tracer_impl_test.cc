@@ -2953,8 +2953,10 @@ otel_semconv_stability_opt_in:
   span->setTag(Tracing::Tags::get().UserAgent, "curl/8.0.1");
   span->setTag(Tracing::Tags::get().HttpStatusCode, "503");
   span->setTag(Tracing::Tags::get().HttpProtocol, "HTTP/1.1");
+  span->setTag(Tracing::Tags::get().HttpUrl, "http://test.com/");
   EXPECT_EQ(attributes(*span), (std::map<std::string, std::string>{
                                    {"http.protocol", "HTTP/1.1"},
+                                   {"http.url", "http://test.com/"},
                                }));
   EXPECT_EQ(statusCode(*span), ::opentelemetry::proto::trace::v1::Status::STATUS_CODE_ERROR);
 }
