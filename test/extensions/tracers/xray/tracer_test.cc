@@ -81,7 +81,7 @@ void XRayTracerTest::commonAsserts(daemon::Segment& s) {
               IsSupersetOf(StructMatchers(
                   IsStructString("method", expected_->http_method),
                   IsStructString("url", expected_->http_url),
-                  IsStructString(Tracing::Tags::get().UserAgent, expected_->user_agent))));
+                  IsStructString(Tracing::Tags::get().UserAgent.name(), expected_->user_agent))));
   EXPECT_EQ(expected_->direction, s.annotations().at("direction").c_str());
 }
 
@@ -108,7 +108,7 @@ TEST_F(XRayTracerTest, SerializeSpanTest) {
     EXPECT_FALSE(s.throttle()); /*request throttled*/
     EXPECT_THAT(
         s.http().response().fields(),
-        UnorderedElementsAre(IsStructNumber(Tracing::Tags::get().Status, expected_status_code),
+        UnorderedElementsAre(IsStructNumber(Tracing::Tags::get().Status.name(), expected_status_code),
                              IsStructNumber("content_length", expected_content_length)));
     EXPECT_THAT(
         s.http().request().fields(),
@@ -159,7 +159,7 @@ TEST_F(XRayTracerTest, SerializeSpanTestXForwardedForSet) {
     EXPECT_FALSE(s.throttle()); /*request throttled*/
     EXPECT_THAT(
         s.http().response().fields(),
-        UnorderedElementsAre(IsStructNumber(Tracing::Tags::get().Status, expected_status_code),
+        UnorderedElementsAre(IsStructNumber(Tracing::Tags::get().Status.name(), expected_status_code),
                              IsStructNumber("content_length", expected_content_length)));
     EXPECT_THAT(
         s.http().request().fields(),
@@ -204,7 +204,7 @@ TEST_F(XRayTracerTest, SerializeSpanTestServerError) {
     EXPECT_TRUE(s.fault());  /*server error*/
     EXPECT_FALSE(s.error()); /*client error*/
     EXPECT_THAT(s.http().response().fields(),
-                Contains(IsStructNumber(Tracing::Tags::get().Status, expected_status_code)));
+                Contains(IsStructNumber(Tracing::Tags::get().Status.name(), expected_status_code)));
   };
 
   ON_CALL(config_, operationName()).WillByDefault(Return(Tracing::OperationName::Egress));
@@ -240,7 +240,7 @@ TEST_F(XRayTracerTest, SerializeSpanTestClientError) {
     EXPECT_TRUE(s.error());     /*client error*/
     EXPECT_FALSE(s.throttle()); /*request throttled*/
     EXPECT_THAT(s.http().response().fields(),
-                Contains(IsStructNumber(Tracing::Tags::get().Status, expected_status_code)));
+                Contains(IsStructNumber(Tracing::Tags::get().Status.name(), expected_status_code)));
   };
 
   ON_CALL(config_, operationName()).WillByDefault(Return(Tracing::OperationName::Egress));
@@ -275,7 +275,7 @@ TEST_F(XRayTracerTest, SerializeSpanTestClientErrorWithThrottle) {
     EXPECT_TRUE(s.error());    /*client error*/
     EXPECT_TRUE(s.throttle()); /*request throttled*/
     EXPECT_THAT(s.http().response().fields(),
-                Contains(IsStructNumber(Tracing::Tags::get().Status, expected_status_code)));
+                Contains(IsStructNumber(Tracing::Tags::get().Status.name(), expected_status_code)));
   };
 
   ON_CALL(config_, operationName()).WillByDefault(Return(Tracing::OperationName::Egress));
