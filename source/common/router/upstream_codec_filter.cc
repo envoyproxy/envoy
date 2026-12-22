@@ -255,9 +255,9 @@ void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeade
 }
 
 void UpstreamCodecFilter::reportOutcomeWithoutResponseToLbPolicyData() {
-  // The HTTP/2 and HTTP/3 codecs pass an informational status they do not handle, such as 105, as
-  // response headers, which stamps the response timing. So only this flag says whether final
-  // response headers arrived.
+  // The codecs pass an informational status they do not handle, such as 105, as response headers,
+  // which stamps the response timing. So only this flag says whether final response headers
+  // arrived.
   if (!host_has_lb_policy_data_ || final_response_headers_received_) {
     return;
   }

@@ -13,6 +13,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using ::testing::_;
 using ::testing::Contains;
 using ::testing::Return;
 using ::testing::ReturnRef;
@@ -588,6 +589,39 @@ TEST_P(HostUtilityLoadStatsTest, LatchRequestStatsDoesNotMarkHostLoadUpdates) {
   EXPECT_EQ(1U, host->stats().rqSuccess().value());
   EXPECT_EQ(3U, host->stats().rqError().value());
   EXPECT_FALSE(host_load_updates.take());
+}
+
+// ORCA load reports and upstream request outcomes each reach only the LB policy data entries that
+// opt into them.
+TEST(HostUtilityTest, LbPolicyDataReceivesOnlyWhatItOptsInto) {
+  NiceMock<MockHostDescription> host;
+  auto orca_only = std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
+                                                          /*receives_upstream_request_outcome=*/false);
+  auto outcome_only = std::make_unique<MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
+  auto both = std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
+                                                     /*receives_upstream_request_outcome=*/true);
+  MockHostLbPolicyData* orca_only_ptr = orca_only.get();
+  MockHostLbPolicyData* outcome_only_ptr = outcome_only.get();
+  MockHostLbPolicyData* both_ptr = both.get();
+  host.addLbPolicyData(std::move(orca_only));
+  host.addLbPolicyData(std::move(outcome_only));
+  host.addLbPolicyData(std::move(both));
+
+  std::vector<HostLbPolicyData*> orca_recipients;
+  HostUtility::forEachOrcaLoadReportRecipient(
+      host, [&orca_recipients](HostLbPolicyData& data) { orca_recipients.push_back(&data); });
+  EXPECT_EQ((std::vector<HostLbPolicyData*>{orca_only_ptr, both_ptr}), orca_recipients);
+
+  EXPECT_CALL(*orca_only_ptr, onUpstreamRequestOutcome(_)).Times(0);
+  for (MockHostLbPolicyData* data : {outcome_only_ptr, both_ptr}) {
+    EXPECT_CALL(*data, onUpstreamRequestOutcome(_))
+        .WillOnce([](const UpstreamRequestOutcome& outcome) {
+          EXPECT_EQ(std::optional<uint64_t>(204), outcome.response_code);
+          EXPECT_EQ(std::chrono::milliseconds(3), outcome.latency);
+        });
+  }
+  HostUtility::reportUpstreamRequestOutcome(host, {204, std::chrono::milliseconds(3)});
 }
 
 } // namespace

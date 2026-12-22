@@ -108,7 +108,7 @@ public:
   // Whether the attempt's host has LB policy data, so an attempt to a host with none copies no host
   // to report its outcome.
   bool host_has_lb_policy_data_ = false;
-  // True once final response headers reached a host with LB policy data, reported or not.
+  // True once final response headers arrived from a host with LB policy data, reported or not.
   bool final_response_headers_received_ = false;
 
 private:

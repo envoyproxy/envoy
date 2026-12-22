@@ -841,7 +841,8 @@ TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeForUnansweredGenericUpgrade) {
 }
 
 // A response that the upstream synthesizes while the request headers are encoded, as the TCP
-// upstream does, is not the host's, so it is not reported.
+// upstream does, is not the host's, so it is not reported, and neither is the attempt once its
+// whole request was sent.
 TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeNotReportedForSynthesizedResponse) {
   Upstream::MockHostLbPolicyData& outcome_data = addUpstreamRequestOutcomeRecipientToHost();
   EXPECT_CALL(outcome_data, onUpstreamRequestOutcome(_)).Times(0);
@@ -866,18 +867,19 @@ TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeNotReportedForSynthesizedRespo
       });
   pool_callbacks->onPoolReady(std::move(mock_upstream), host_, connection_info_provider_,
                               stream_info_, std::nullopt);
+  Buffer::OwnedImpl request_body("request body");
+  upstream_request_->acceptDataFromRouter(request_body, true);
   upstream_request_.reset();
 }
 
-// The HTTP/2 and HTTP/3 codecs pass an informational status they do not handle, such as 105, as
-// response headers. It is not the host's answer, so an attempt that ends after it is reported
-// without a status.
+// The codecs pass an informational status they do not handle, such as 105, as response headers.
+// It is not the host's answer, so an attempt that ends after it is reported without a status.
 TEST_F(UpstreamRequestTest, UpstreamRequestOutcomeAfterUnhandledInformationalHeaders) {
   Upstream::MockHostLbPolicyData& outcome_data = addUpstreamRequestOutcomeRecipientToHost();
   MockGenericUpstream* mock_upstream_ptr = nullptr;
   UpstreamToDownstream* bridge = nullptr;
   std::shared_ptr<UpstreamCodecFilter> codec_filter;
-  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge, &codec_filter);
+  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge, &codec_filter, Http::Protocol::Http2);
   Buffer::OwnedImpl request_body("request body");
   codec_filter->decodeData(request_body, true);
 

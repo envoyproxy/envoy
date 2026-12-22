@@ -178,13 +178,15 @@ public:
 
   /**
    * Invoked at most once for each attempt of an upstream HTTP request that Envoy sent to this host.
-   * It is called when the host's response headers arrive, before upstream HTTP filters and the
-   * router see them, or when the attempt ends without final response headers after the whole
+   * It is called when the host's final response headers arrive, before upstream HTTP filters and
+   * the router see them, or when the attempt ends without final response headers after the whole
    * request was sent. Retried attempts and cancelled hedges are reported too. An attempt that ends
-   * without response headers before the whole request was sent, such as on an upstream HTTP filter
-   * local reply, a client disconnect or a host reset during the upload, is not reported. A response
-   * that Envoy synthesizes before the request headers are sent, as the TCP and UDP upstreams do, is
-   * not reported.
+   * without final response headers before the whole request was sent, such as on an upstream HTTP
+   * filter local reply, a client disconnect or a host reset during the upload, is not reported. For
+   * a CONNECT or upgrade request, the request headers count as the whole request. A response that
+   * Envoy synthesizes before the request headers are sent, as the TCP and UDP upstreams do, is not
+   * reported. A response that an upstream extension makes after that, as a dynamic module HTTP-TCP
+   * bridge can, is reported as the host's.
    * NOTE: this method may be called concurrently from multiple threads, including the main
    * thread when an async client request runs there. Please ensure that the implementation is
    * thread-safe.
