@@ -32,7 +32,8 @@ class BufferedAsyncClientTest : public testing::Test {
 public:
   BufferedAsyncClientTest()
       : api_(Api::createApiForTest()), dispatcher_(api_->allocateDispatcher("test_thread")),
-        method_descriptor_(helloworld::Greeter::descriptor()->FindMethodByName("SayHello")) {
+        method_descriptor_(Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
+            "helloworld.Greeter.SayHello")) {
     ON_CALL(context_, api()).WillByDefault(ReturnRef(*api_));
 
     config_.mutable_envoy_grpc()->set_cluster_name("test_cluster");
