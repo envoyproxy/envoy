@@ -500,8 +500,9 @@ namespace {
 
 void addLocalReplyRoute(ConfigHelper& config_helper, const std::string& body) {
   config_helper.addConfigModifier(
-      [body](envoy::extensions::filters::network::http_connection_manager::v3::
-                 HttpConnectionManager& cm) {
+      [body](
+          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              cm) {
         auto* vh = cm.mutable_route_config()->mutable_virtual_hosts()->Mutable(0);
         auto* direct_route = vh->add_routes();
         direct_route->mutable_match()->set_path("/local-reply");

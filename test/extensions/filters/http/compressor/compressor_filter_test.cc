@@ -1668,8 +1668,8 @@ protected:
   }
 
   void triggerLocalReply(const std::string& body = "denied") {
-    Http::StreamFilterBase::LocalReplyData local_reply_data{
-        Http::Code::Forbidden, std::nullopt, "authz_denied", false, body};
+    Http::StreamFilterBase::LocalReplyData local_reply_data{Http::Code::Forbidden, std::nullopt,
+                                                            "authz_denied", false, body};
     EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
   }
 };
@@ -3123,8 +3123,8 @@ TEST_F(MultipleFiltersTest, DisableOnLocalReplyDoesNotOvershadowEnabledSibling) 
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter1_->decodeHeaders(req_headers, false));
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter2_->decodeHeaders(req_headers, false));
 
-  Http::StreamFilterBase::LocalReplyData local_reply_data{
-      Http::Code::Forbidden, std::nullopt, "authz_denied", false, "denied"};
+  Http::StreamFilterBase::LocalReplyData local_reply_data{Http::Code::Forbidden, std::nullopt,
+                                                          "authz_denied", false, "denied"};
   EXPECT_EQ(Http::LocalErrorStatus::Continue, filter1_->onLocalReply(local_reply_data));
   EXPECT_EQ(Http::LocalErrorStatus::Continue, filter2_->onLocalReply(local_reply_data));
 
