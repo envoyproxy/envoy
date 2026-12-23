@@ -2,9 +2,9 @@
 
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
+#include "envoy/local_info/local_info.h"
 #include "envoy/network/connection.h"
 #include "envoy/network/drain_decision.h"
-#include "envoy/upstream/locality.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/cleanup.h"
@@ -343,10 +343,20 @@ bool DynamicModuleCluster::usesPersistentHostSets() const {
   return priority_set_.hostSetFactory() == &PersistentHostSet::create;
 }
 
+OptRef<const envoy::config::core::v3::Locality> DynamicModuleCluster::localLocality() const {
+  const auto& node = server_context_.localInfo().node();
+  if (!node.has_locality()) {
+    return {};
+  }
+  return node.locality();
+}
+
 PersistentHostSet& DynamicModuleCluster::persistentHostSet(uint32_t priority) {
   ASSERT(usesPersistentHostSets());
   priority_set_.getOrCreateHostSet(priority);
-  return static_cast<PersistentHostSet&>(*priority_set_.hostSetsPerPriority()[priority]);
+  auto& host_set = static_cast<PersistentHostSet&>(*priority_set_.hostSetsPerPriority()[priority]);
+  host_set.setLocalLocality(localLocality());
+  return host_set;
 }
 
 void DynamicModuleCluster::updateHostsFromSnapshot(uint32_t priority,
@@ -510,18 +520,21 @@ DynamicModuleCluster::workerSlotGet() {
 
 namespace {
 // Builds hosts-per-locality from a host vector using value-based locality comparison.
-Upstream::HostsPerLocalityConstSharedPtr buildHostsPerLocality(const Upstream::HostVector& hosts) {
-  absl::node_hash_map<envoy::config::core::v3::Locality, Upstream::HostVector,
-                      Upstream::LocalityHash, Upstream::LocalityEqualTo>
-      per_locality_hosts;
+Upstream::HostsPerLocalityConstSharedPtr
+buildHostsPerLocality(const Upstream::HostVector& hosts,
+                      OptRef<const envoy::config::core::v3::Locality> local_locality) {
+  LocalityMap<Upstream::HostVector> per_locality_hosts;
   for (const auto& host : hosts) {
     per_locality_hosts[host->locality()].push_back(host);
   }
   std::vector<Upstream::HostVector> locality_hosts;
-  for (auto& [_, h] : per_locality_hosts) {
-    locality_hosts.push_back(std::move(h));
-  }
-  return std::make_shared<Upstream::HostsPerLocalityImpl>(std::move(locality_hosts), false);
+  locality_hosts.reserve(per_locality_hosts.size());
+  const bool has_local_locality = forEachLocalityLocalFirst(
+      per_locality_hosts, local_locality, [&locality_hosts](Upstream::HostVector& locality) {
+        locality_hosts.push_back(std::move(locality));
+      });
+  return std::make_shared<Upstream::HostsPerLocalityImpl>(std::move(locality_hosts),
+                                                          has_local_locality);
 }
 } // namespace
 
@@ -549,6 +562,15 @@ bool DynamicModuleCluster::addHosts(
   ASSERT(metadata.empty() || metadata.size() == addresses.size());
   result_hosts.clear();
   result_hosts.reserve(addresses.size());
+
+  // Zone aware load balancing supports only priority 0 in the local cluster, so apply the check
+  // that other cluster types run on their endpoints.
+  envoy::config::endpoint::v3::LocalityLbEndpoints endpoints;
+  endpoints.set_priority(priority);
+  if (const absl::Status status = validateEndpoints({&endpoints}, {}); !status.ok()) {
+    ENVOY_LOG(error, "{}", status.message());
+    return false;
+  }
 
   auto cluster_info = info();
 
@@ -641,7 +663,7 @@ bool DynamicModuleCluster::addHosts(
       added_hosts.emplace_back(host);
     }
 
-    auto hosts_per_locality = buildHostsPerLocality(*all_hosts);
+    auto hosts_per_locality = buildHostsPerLocality(*all_hosts, localLocality());
 
     priority_set_.updateHosts(
         priority, Upstream::HostSetImpl::partitionHosts(all_hosts, std::move(hosts_per_locality)),
@@ -694,7 +716,7 @@ bool DynamicModuleCluster::updateHostHealth(Upstream::HostSharedPtr host,
     for (const auto& h : hosts) {
       if (h.get() == host.get()) {
         auto all_hosts = std::make_shared<Upstream::HostVector>(hosts);
-        auto hosts_per_locality = buildHostsPerLocality(*all_hosts);
+        auto hosts_per_locality = buildHostsPerLocality(*all_hosts, localLocality());
         priority_set_.updateHosts(
             p, Upstream::HostSetImpl::partitionHosts(all_hosts, std::move(hosts_per_locality)), {},
             {}, {}, std::nullopt, std::nullopt);
@@ -797,7 +819,7 @@ size_t DynamicModuleCluster::removeHosts(const std::vector<Upstream::HostSharedP
       continue;
     }
 
-    auto hosts_per_locality = buildHostsPerLocality(*remaining_hosts);
+    auto hosts_per_locality = buildHostsPerLocality(*remaining_hosts, localLocality());
     priority_set_.updateHosts(
         priority,
         Upstream::HostSetImpl::partitionHosts(remaining_hosts, std::move(hosts_per_locality)), {},

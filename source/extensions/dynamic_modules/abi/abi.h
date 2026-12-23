@@ -13450,7 +13450,8 @@ void envoy_dynamic_module_on_cluster_worker_timer_fired(
  * the corresponding created host pointer. On failure, the array contents are undefined. The array
  * must be pre-allocated by the caller with at least ``count`` entries.
  * @return true if all hosts were added successfully, false if any host failed (e.g., invalid
- * address or weight). On failure, no hosts are added.
+ * address or weight), or if ``priority`` is above 0 and this is the local cluster, the one that
+ * ``local_cluster_name`` names in the bootstrap. On failure, no hosts are added.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_add_hosts(
