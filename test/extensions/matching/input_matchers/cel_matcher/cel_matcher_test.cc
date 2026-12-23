@@ -664,7 +664,9 @@ TEST_F(CelConfigMatcherTest, LegacyConfigIgnoresEnvoyRuntimeOptions) {
   ASSERT_TRUE(Protobuf::TextFormat::ParseFromString(
       RequestHeaderStringConcatCelString, config.mutable_expr_match()->mutable_cel_expr_parsed()));
   config.mutable_cel_config()->set_enable_string_concat(true);
-  ASSERT_TRUE(legacy->ParseFromString(config.SerializeAsString()));
+  std::string serialized_config;
+  ASSERT_TRUE(config.SerializeToString(&serialized_config));
+  ASSERT_TRUE(legacy->ParseFromString(serialized_config));
 
   auto matcher_tree = buildMatcherTreeWithCustomMatch(*legacy);
   setRequestHeader("ab");
