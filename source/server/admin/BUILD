@@ -43,6 +43,7 @@ envoy_cc_library(
         ":admin_factory_context",
         ":admin_filter_lib",
         ":clusters_handler_lib",
+        ":clusters_request_lib",
         ":config_dump_handler_lib",
         ":config_tracker_lib",
         ":init_dump_handler_lib",
@@ -354,6 +355,20 @@ envoy_cc_library(
         "//source/common/upstream:host_utility_lib",
         "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
+    name = "clusters_request_lib",
+    srcs = ["clusters_request.cc"],
+    hdrs = ["clusters_request.h"],
+    deps = [
+        ":clusters_handler_lib",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/http:codes_interface",
+        "//envoy/server:admin_interface",
+        "//envoy/upstream:cluster_manager_interface",
+        "//source/common/buffer:buffer_lib",
     ],
 )
 

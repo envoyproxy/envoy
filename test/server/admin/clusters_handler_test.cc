@@ -2,9 +2,11 @@
 #include "envoy/upstream/admin_endpoint_provider.h"
 
 #include "source/common/network/address_impl.h"
+#include "source/server/admin/clusters_request.h"
 
 #include "test/common/upstream/utility.h"
 #include "test/mocks/event/mocks.h"
+#include "test/mocks/upstream/cluster_manager.h"
 #include "test/server/admin/admin_instance.h"
 
 using testing::Return;
@@ -14,13 +16,32 @@ using testing::ReturnRef;
 namespace Envoy {
 namespace Server {
 
+namespace {
+
+// Makes the mock cluster manager list and look up the clusters in `cluster_maps`.
+void setClusters(Upstream::MockClusterManager& cluster_manager,
+                 const Upstream::ClusterManager::ClusterInfoMaps& cluster_maps) {
+  ON_CALL(cluster_manager, clusters()).WillByDefault(ReturnPointee(&cluster_maps));
+  ON_CALL(cluster_manager, getActiveCluster(testing::_))
+      .WillByDefault(
+          [&cluster_maps](absl::string_view name) -> OptRef<const Upstream::Cluster> {
+            const auto it = cluster_maps.active_clusters_.find(name);
+            if (it == cluster_maps.active_clusters_.end()) {
+              return std::nullopt;
+            }
+            return it->second.get();
+          });
+}
+
+} // namespace
+
 INSTANTIATE_TEST_SUITE_P(IpVersions, AdminInstanceTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
 TEST_P(AdminInstanceTest, ClustersJsonAndText) {
   Upstream::ClusterManager::ClusterInfoMaps cluster_maps;
-  ON_CALL(server_.cluster_manager_, clusters()).WillByDefault(ReturnPointee(&cluster_maps));
+  setClusters(server_.cluster_manager_, cluster_maps);
 
   NiceMock<Upstream::MockClusterMockPrioritySet> cluster;
   cluster_maps.active_clusters_.emplace(cluster.info_->name_, cluster);
@@ -250,7 +271,7 @@ fake_cluster::1.2.3.4:80::local_origin_success_rate::93.2
 
 TEST_P(AdminInstanceTest, TestClusterFilter) {
   Upstream::ClusterManager::ClusterInfoMaps cluster_maps;
-  ON_CALL(server_.cluster_manager_, clusters()).WillByDefault(ReturnPointee(&cluster_maps));
+  setClusters(server_.cluster_manager_, cluster_maps);
 
   auto createCluster = [&](const std::string& name) {
     auto cluster = std::make_unique<NiceMock<Upstream::MockClusterMockPrioritySet>>();
@@ -443,7 +464,7 @@ public:
 // in both JSON and text, without being real load-balanced hosts.
 TEST_P(AdminInstanceTest, ClustersAdminEndpoints) {
   Upstream::ClusterManager::ClusterInfoMaps cluster_maps;
-  ON_CALL(server_.cluster_manager_, clusters()).WillByDefault(ReturnPointee(&cluster_maps));
+  setClusters(server_.cluster_manager_, cluster_maps);
 
   FakeAdminEndpointProvider provider;
   Upstream::AdminEndpointProvider::AdminEndpoint endpoint;
@@ -497,7 +518,7 @@ TEST_P(AdminInstanceTest, ClustersAdminEndpoints) {
 // An AdminEndpoint with a null address is skipped in both JSON and text rendering.
 TEST_P(AdminInstanceTest, ClustersAdminEndpointsNullAddressSkipped) {
   Upstream::ClusterManager::ClusterInfoMaps cluster_maps;
-  ON_CALL(server_.cluster_manager_, clusters()).WillByDefault(ReturnPointee(&cluster_maps));
+  setClusters(server_.cluster_manager_, cluster_maps);
 
   FakeAdminEndpointProvider provider;
   // Null-address endpoint: must be skipped.
@@ -532,6 +553,49 @@ TEST_P(AdminInstanceTest, ClustersAdminEndpointsNullAddressSkipped) {
     EXPECT_THAT(response.toString(),
                 testing::HasSubstr("envoy://none:cluster-a/node-a::hostname::node-a"));
   }
+}
+
+// A cluster that is removed while the response is being streamed is skipped.
+TEST(ClustersRequestTest, ClusterRemovedBetweenChunks) {
+  NiceMock<Upstream::MockClusterManager> cluster_manager;
+  Upstream::ClusterManager::ClusterInfoMaps cluster_maps;
+  setClusters(cluster_manager, cluster_maps);
+
+  std::map<std::string, std::unique_ptr<NiceMock<Upstream::MockClusterMockPrioritySet>>> clusters;
+  for (const std::string name : {"cluster_a", "cluster_b", "cluster_c"}) {
+    auto cluster = std::make_unique<NiceMock<Upstream::MockClusterMockPrioritySet>>();
+    ON_CALL(*cluster->info_, name()).WillByDefault(testing::ReturnRefOfCopy(name));
+    ON_CALL(Const(*cluster), outlierDetector()).WillByDefault(Return(nullptr));
+    cluster_maps.active_clusters_.emplace(name, *cluster);
+    clusters.emplace(name, std::move(cluster));
+  }
+
+  // The chunk size makes each chunk hold a single cluster.
+  ClustersRequest request(cluster_manager, std::nullopt, 1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  EXPECT_EQ(Http::Code::OK, request.start(response_headers));
+  Buffer::OwnedImpl response;
+  EXPECT_TRUE(request.nextChunk(response));
+
+  // The order of the clusters is unspecified, so pick one that has not been written yet.
+  std::string removed;
+  for (const auto& [name, cluster] : clusters) {
+    if (!absl::StrContains(response.toString(), name)) {
+      removed = name;
+      break;
+    }
+  }
+  ASSERT_FALSE(removed.empty());
+  cluster_maps.active_clusters_.erase(removed);
+  clusters.erase(removed);
+
+  while (request.nextChunk(response)) {
+  }
+  EXPECT_EQ(2, clusters.size());
+  for (const auto& [name, cluster] : clusters) {
+    EXPECT_THAT(response.toString(), testing::HasSubstr(name));
+  }
+  EXPECT_THAT(response.toString(), testing::Not(testing::HasSubstr(removed)));
 }
 
 } // namespace Server

@@ -412,6 +412,8 @@ envoy_cc_test(
         "//test/common/upstream:utility_lib",
         "//test/mocks/event:event_mocks",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
+        "//source/server/admin:clusters_request_lib",
+        "//test/mocks/upstream:cluster_manager_mocks",
     ],
 )
 
