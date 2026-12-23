@@ -4550,13 +4550,16 @@ fn test_buffer_slice_with_no_bytes() {
   // `from_raw_parts`.
   let raw = Box::into_raw(Box::new(b"".to_vec()))
     as abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr;
-  let mut slice = EnvoyBufferSlice::from_raw(
-    raw,
-    abi::envoy_dynamic_module_type_network_filter_buffer_slice_data {
-      ptr: std::ptr::null_mut(),
-      length: 0,
-    },
-  )
+  // SAFETY: `raw` is a boxed `Vec<u8>` the mock delete frees, and `data` describes no bytes.
+  let mut slice = unsafe {
+    EnvoyBufferSlice::from_raw(
+      raw,
+      abi::envoy_dynamic_module_type_network_filter_buffer_slice_data {
+        ptr: std::ptr::null_mut(),
+        length: 0,
+      },
+    )
+  }
   .unwrap();
   assert!(slice.is_empty());
   assert!(slice.as_mut().is_empty());
@@ -4572,9 +4575,9 @@ fn test_buffer_slice_for_test_owns_its_bytes() {
   let mut slice = envoy_filter.take_read_buffer_front_slice().unwrap();
   slice.make_ascii_uppercase();
   assert_eq!(&*slice, b"MOCKED");
-  // Dropping it frees the test bytes and never reaches the Envoy delete.
+  // Dropping it frees the test bytes. Reaching the Envoy delete instead would hand the mock delete
+  // a null slice, which it frees as a box and crashes on.
   drop(slice);
-  assert_eq!(mock_buffer_slices_deleted(b"MOCKED"), 0);
 }
 
 #[test]

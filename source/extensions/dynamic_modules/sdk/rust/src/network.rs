@@ -330,11 +330,11 @@ pub trait EnvoyNetworkFilter {
   /// of the same length would, and the returned [`EnvoyBufferSlice`] owns them until it is
   /// dropped. Call this until it returns `None` to take the whole buffer.
   ///
-  /// A slice Envoy allocated, as the default socket does for its reads, moves without a copy.
-  /// Bytes Envoy does not own, such as an external fragment or a fragment from the io_uring
-  /// socket, are copied into a new slice first. Envoy chooses where one slice ends and the next
-  /// begins. Handing the bytes back to Envoy, such as with [`EnvoyNetworkFilter::write`], copies
-  /// them.
+  /// A slice with its own storage, such as one the default socket or TLS reads into, moves
+  /// without a copy. A slice backed by a buffer fragment, such as an external fragment or a read
+  /// from the io_uring socket, is copied into a new slice first. Envoy chooses where one slice ends
+  /// and the next begins. Handing the bytes back to Envoy, such as with
+  /// [`EnvoyNetworkFilter::write`], copies them.
   ///
   /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and neither the
   /// connection's buffer limit nor a stream's memory account counts what the filter keeps, so
@@ -349,7 +349,10 @@ pub trait EnvoyNetworkFilter {
 
   /// Take ownership of the first slice of the write buffer, as
   /// [`EnvoyNetworkFilter::take_read_buffer_front_slice`] does for the read buffer. The write
-  /// buffer exists only during [`NetworkFilter::on_write`], so this returns `None` outside it.
+  /// buffer exists only during [`NetworkFilter::on_write`], so this returns `None` outside it. A
+  /// take runs the slice's drain trackers as a drain does, so the codec that wrote the bytes counts
+  /// them as sent, such as for its flood protection, while the filter still holds them, and a
+  /// filter that keeps write slices bounds them itself.
   fn take_write_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;
 
   /// Prepend data to the beginning of the read buffer.
@@ -1498,7 +1501,11 @@ unsafe impl Sync for EnvoyBufferSlice {}
 
 impl EnvoyBufferSlice {
   /// Wraps a slice Envoy returned from a take callback, or returns `None` for a null slice.
-  pub(crate) fn from_raw(
+  ///
+  /// # Safety
+  /// A non-null `raw` is a slice a take callback returned that nothing has deleted yet, and `data`
+  /// describes that slice's bytes. The returned value deletes `raw` when it is dropped.
+  pub(crate) unsafe fn from_raw(
     raw: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
     data: abi::envoy_dynamic_module_type_network_filter_buffer_slice_data,
   ) -> Option<Self> {
@@ -1531,7 +1538,9 @@ impl std::ops::Deref for EnvoyBufferSlice {
   type Target = [u8];
 
   fn deref(&self) -> &[u8] {
-    if self.length == 0 {
+    // Not `ffi_helpers::slice_from_raw_or_empty`, which logs through Envoy, so a module's tests
+    // that read a `new_for_test` slice would fail to link without Envoy.
+    if self.data.is_null() || self.length == 0 {
       return &[];
     }
     // SAFETY: `length` bytes at `data` stay alive until `release` runs in `drop`, whether Envoy or
@@ -1542,7 +1551,7 @@ impl std::ops::Deref for EnvoyBufferSlice {
 
 impl std::ops::DerefMut for EnvoyBufferSlice {
   fn deref_mut(&mut self) -> &mut [u8] {
-    if self.length == 0 {
+    if self.data.is_null() || self.length == 0 {
       return &mut [];
     }
     // SAFETY: The bytes stay alive as `Deref` states. They are writable and nothing but this value
@@ -1635,7 +1644,8 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
     if !taken {
       return None;
     }
-    EnvoyBufferSlice::from_raw(raw, data)
+    // SAFETY: The take returned true, so `raw` is a slice nothing has deleted and `data` its bytes.
+    unsafe { EnvoyBufferSlice::from_raw(raw, data) }
   }
 
   fn take_write_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice> {
@@ -1652,7 +1662,8 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
     if !taken {
       return None;
     }
-    EnvoyBufferSlice::from_raw(raw, data)
+    // SAFETY: The take returned true, so `raw` is a slice nothing has deleted and `data` its bytes.
+    unsafe { EnvoyBufferSlice::from_raw(raw, data) }
   }
 
   fn prepend_read_buffer(&mut self, data: &[u8]) {

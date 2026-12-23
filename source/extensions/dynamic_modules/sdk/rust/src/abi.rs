@@ -5430,13 +5430,12 @@ unsafe extern "C" {
  envoy_dynamic_module_callback_network_filter_buffer_slice_delete. A module that takes the whole
  buffer calls this until it returns false.
 
- A slice Envoy allocated, such as one the default socket reads into, moves to the module without
- a copy. Bytes in a slice that Envoy does not own are copied into a new slice first, and Envoy
- releases the original before this returns. That covers an external fragment added by another
- filter and a read the io_uring socket hands over as a fragment. TLS decrypts into slices Envoy
- allocated, so a TLS read moves too. Envoy sets the slice boundaries, so the module does not
- choose how many bytes one holds. Handing the bytes back to Envoy through a write, an inject or an
- append copies them.
+ A slice with its own storage, such as one the default socket or TLS reads into, moves to the
+ module without a copy. A slice backed by a buffer fragment, whoever allocated it, is copied into
+ a new slice first, and Envoy releases the fragment before this returns. That covers an external
+ fragment added by another filter and a read the io_uring socket hands over as a fragment. Envoy
+ sets the slice boundaries, so the module does not choose how many bytes one holds. Handing the
+ bytes back to Envoy through a write, an inject or an append copies them.
 
  After a take only the data out parameter refers to the taken bytes. A chunk that
  envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks returned over them must not

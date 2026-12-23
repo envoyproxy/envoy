@@ -155,7 +155,8 @@ toEnvoyDetectedCloseType(envoy_dynamic_module_type_detected_close_type close_typ
   return std::nullopt;
 }
 
-// Moves the front slice of `buffer` to the caller. A slice Envoy allocated moves without a copy.
+// Moves the front slice of `buffer` to the caller. A slice with its own storage moves without a
+// copy, and one backed by a buffer fragment is copied.
 // extractMutableFrontSlice() runs the slice's drain trackers and credits its memory account first,
 // so the slice that leaves refers to nothing else and can be freed on any thread. The out
 // parameters are checked before the slice leaves, so a bad call loses no bytes.
