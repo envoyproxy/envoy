@@ -240,9 +240,8 @@ void IpTaggingFilter::onDestroy() {}
 
 Http::FilterHeadersStatus IpTaggingFilter::decodeHeaders(Http::RequestHeaderMap& headers, bool) {
 
-  const bool is_internal_request = headers.EnvoyInternalRequest() &&
-                                   (headers.EnvoyInternalRequest()->value() ==
-                                    Http::Headers::get().EnvoyInternalRequestValues.True.c_str());
+  const bool is_internal_request = headers.getEnvoyInternalRequestValue() ==
+                                   Http::Headers::get().EnvoyInternalRequestValues.True;
 
   if ((is_internal_request && config_->requestType() == FilterRequestType::EXTERNAL) ||
       (!is_internal_request && config_->requestType() == FilterRequestType::INTERNAL) ||

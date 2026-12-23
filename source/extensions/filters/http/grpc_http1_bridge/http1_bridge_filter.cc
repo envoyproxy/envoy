@@ -114,7 +114,7 @@ Http::FilterTrailersStatus Http1BridgeFilter::encodeTrailers(Http::ResponseTrail
     // Here we check for grpc-status. If it's not zero, we change the response code. We assume
     // that if a reset comes in and we disconnect the HTTP/1.1 client it will raise some type
     // of exception/error that the response was not complete.
-    const Http::HeaderEntry* grpc_status_header = trailers.GrpcStatus();
+    const auto grpc_status_header = trailers.GrpcStatus();
     if (grpc_status_header) {
       uint64_t grpc_status_code;
       if (!absl::SimpleAtoi(grpc_status_header->value().getStringView(), &grpc_status_code) ||
@@ -124,7 +124,7 @@ Http::FilterTrailersStatus Http1BridgeFilter::encodeTrailers(Http::ResponseTrail
       response_headers_->setGrpcStatus(grpc_status_header->value().getStringView());
     }
 
-    const Http::HeaderEntry* grpc_message_header = trailers.GrpcMessage();
+    const auto grpc_message_header = trailers.GrpcMessage();
     if (grpc_message_header) {
       response_headers_->setGrpcMessage(grpc_message_header->value().getStringView());
     }

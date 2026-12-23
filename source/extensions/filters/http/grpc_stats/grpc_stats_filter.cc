@@ -213,8 +213,7 @@ public:
         config_->context_.chargeStat(*cluster_, Grpc::Context::Protocol::Grpc, request_names_,
                                      headers.getStatusValue() == "200");
       } else if (!connect_streaming_response_) {
-        config_->context_.chargeStat(*cluster_, Grpc::Context::Protocol::Grpc, request_names_,
-                                     headers.GrpcStatus());
+        chargeGrpcStatus(headers.GrpcStatus());
       }
       if (end_stream) {
         maybeChargeUpstreamStat();
@@ -258,14 +257,20 @@ public:
 
   Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap& trailers) override {
     if (grpc_request_ && doStatTracking()) {
-      config_->context_.chargeStat(*cluster_, Grpc::Context::Protocol::Grpc, request_names_,
-                                   trailers.GrpcStatus());
+      chargeGrpcStatus(trailers.GrpcStatus());
       maybeChargeUpstreamStat();
     }
     return Http::FilterTrailersStatus::Continue;
   }
 
   bool doStatTracking() const { return do_stat_tracking_; }
+
+  void chargeGrpcStatus(Http::HeaderEntryOptConstRef grpc_status) {
+    if (grpc_status != nullptr) {
+      config_->context_.chargeStat(*cluster_, Grpc::Context::Protocol::Grpc, request_names_,
+                                   grpc_status);
+    }
+  }
 
   void maybeWriteFilterState() {
     if (!config_->emit_filter_state_) {

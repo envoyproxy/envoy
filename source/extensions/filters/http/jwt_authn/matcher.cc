@@ -122,10 +122,11 @@ public:
 
   bool matches(const Http::RequestHeaderMap& headers) const override {
     if (BaseMatcherImpl::matchRoute(headers)) {
-      if (headers.Path() == nullptr) {
+      const auto path_entry = headers.Path();
+      if (path_entry == nullptr) {
         return false;
       }
-      const Http::HeaderString& path = headers.Path()->value();
+      const Http::HeaderString& path = path_entry->value();
       const absl::string_view query_string = Http::Utility::findQueryStringStart(path);
       absl::string_view path_view = path.getStringView();
       path_view.remove_suffix(query_string.length());
