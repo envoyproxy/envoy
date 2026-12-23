@@ -49,14 +49,25 @@ pub trait ClusterConfig: Send + Sync {
 /// This trait must be implemented by the module to handle cluster lifecycle events.
 /// The object is created per cluster and is responsible for host discovery.
 ///
-/// Implementations must be `Send + Sync` since they may be accessed from multiple threads.
+/// Every hook takes `&self`, and implementations must be `Send + Sync`, so a module keeps the state
+/// that its hooks change behind a lock or in an atomic. Envoy calls [`Cluster::on_worker_event`] on
+/// every worker thread and [`Cluster::new_load_balancer`] on the main thread and every worker
+/// thread. It calls the other hooks on the main thread, and a worker can be inside one of those two
+/// hooks at the same time.
+///
+/// A call that adds, removes or updates hosts can run other hooks on the main thread before it
+/// returns. It runs [`ClusterLb::on_host_membership_update`] once the cluster has a load balancer
+/// there. A call that removes hosts that still wait for their first active health check, or adds a
+/// host whose first check fails at once, can finish warming the cluster, which runs
+/// [`Cluster::new_load_balancer`]. A module therefore does not hold a lock that either of those
+/// hooks takes across such a call, since the nested hook would deadlock.
 pub trait Cluster: Send + Sync {
   /// Called when cluster initialization begins.
   ///
   /// The module should perform initial host discovery (e.g., add hosts via
   /// [`EnvoyCluster::add_hosts`]) and then call [`EnvoyCluster::pre_init_complete`]
   /// to signal that the initial set of hosts is ready.
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster);
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster);
 
   /// Create a new load balancer instance for a worker thread.
   ///
@@ -90,24 +101,26 @@ pub trait Cluster: Send + Sync {
 
   /// Called when the server initialization is complete (PostInit lifecycle stage).
   ///
-  /// This is called on the main thread after all clusters have finished initialization and
-  /// before workers are started. This is the appropriate place to start background discovery
-  /// tasks or establish connections that depend on the server being fully operational.
-  fn on_server_initialized(&mut self, _envoy_cluster: &dyn EnvoyCluster) {}
+  /// This is called on the main thread once the clusters and listeners that Envoy waits for at
+  /// startup have initialized, and before workers are started. A cluster that was added while Envoy
+  /// still waited for its listeners can be warming at this point, and a cluster that is created
+  /// after this stage never gets this call. This is the appropriate place to start background
+  /// discovery tasks or establish connections that depend on the server being fully operational.
+  fn on_server_initialized(&self, _envoy_cluster: &dyn EnvoyCluster) {}
 
   /// Called when Envoy begins draining.
   ///
   /// This is called on the main thread before workers are stopped. The module can still use
   /// cluster operations during drain. This is the appropriate place to stop accepting new hosts,
   /// close persistent connections, or de-register from service discovery.
-  fn on_drain_started(&mut self, _envoy_cluster: &dyn EnvoyCluster) {}
+  fn on_drain_started(&self, _envoy_cluster: &dyn EnvoyCluster) {}
 
   /// Called when Envoy is about to exit (ShutdownExit lifecycle stage).
   ///
   /// The module must invoke [`CompletionCallback::done`] exactly once when it has finished
   /// cleanup. Envoy will wait for the callback before terminating. This is the appropriate
   /// place to flush batched data, close gRPC connections, or signal external systems.
-  fn on_shutdown(&mut self, _envoy_cluster: &dyn EnvoyCluster, completion: CompletionCallback) {
+  fn on_shutdown(&self, _envoy_cluster: &dyn EnvoyCluster, completion: CompletionCallback) {
     completion.done();
   }
 
@@ -122,7 +135,7 @@ pub trait Cluster: Send + Sync {
   /// * `response_headers` is a list of key-value pairs of the response headers. This is optional.
   /// * `response_body` is the response body chunks. This is optional.
   fn on_http_callout_done(
-    &mut self,
+    &self,
     _envoy_cluster: &dyn EnvoyCluster,
     _callout_id: u64,
     _result: abi::envoy_dynamic_module_type_http_callout_result,
@@ -3042,8 +3055,8 @@ ffi_export! {
     cluster_envoy_ptr: abi::envoy_dynamic_module_type_cluster_envoy_ptr,
     cluster_module_ptr: abi::envoy_dynamic_module_type_cluster_module_ptr,
   ) {
-    let cluster = cluster_module_ptr as *mut Box<dyn Cluster>;
-    let cluster = &mut *cluster;
+    let cluster = cluster_module_ptr as *const *const dyn Cluster;
+    let cluster = &**cluster;
     let envoy_cluster = EnvoyClusterImpl::new(cluster_envoy_ptr);
     cluster.on_init(&envoy_cluster);
   }
@@ -3281,8 +3294,8 @@ ffi_export! {
     cluster_envoy_ptr: abi::envoy_dynamic_module_type_cluster_envoy_ptr,
     cluster_module_ptr: abi::envoy_dynamic_module_type_cluster_module_ptr,
   ) {
-    let cluster = cluster_module_ptr as *mut Box<dyn Cluster>;
-    let cluster = &mut *cluster;
+    let cluster = cluster_module_ptr as *const *const dyn Cluster;
+    let cluster = &**cluster;
     cluster.on_server_initialized(&EnvoyClusterImpl::new(cluster_envoy_ptr));
   }
 }
@@ -3296,8 +3309,8 @@ ffi_export! {
     cluster_envoy_ptr: abi::envoy_dynamic_module_type_cluster_envoy_ptr,
     cluster_module_ptr: abi::envoy_dynamic_module_type_cluster_module_ptr,
   ) {
-    let cluster = cluster_module_ptr as *mut Box<dyn Cluster>;
-    let cluster = &mut *cluster;
+    let cluster = cluster_module_ptr as *const *const dyn Cluster;
+    let cluster = &**cluster;
     cluster.on_drain_started(&EnvoyClusterImpl::new(cluster_envoy_ptr));
   }
 }
@@ -3313,8 +3326,8 @@ ffi_export! {
     completion_callback: abi::envoy_dynamic_module_type_event_cb,
     completion_context: *mut std::os::raw::c_void,
   ) {
-    let cluster = cluster_module_ptr as *mut Box<dyn Cluster>;
-    let cluster = &mut *cluster;
+    let cluster = cluster_module_ptr as *const *const dyn Cluster;
+    let cluster = &**cluster;
     let completion = CompletionCallback::new(completion_callback, completion_context);
     cluster.on_shutdown(&EnvoyClusterImpl::new(cluster_envoy_ptr), completion);
   }
@@ -3335,8 +3348,8 @@ ffi_export! {
     body_chunks: *const abi::envoy_dynamic_module_type_envoy_buffer,
     body_chunks_size: usize,
   ) {
-    let cluster = cluster_module_ptr as *mut Box<dyn Cluster>;
-    let cluster = &mut *cluster;
+    let cluster = cluster_module_ptr as *const *const dyn Cluster;
+    let cluster = &**cluster;
 
     let headers = if headers_size > 0 {
       Some(crate::ffi_helpers::slice_from_raw_or_empty(
