@@ -265,8 +265,8 @@ void UpstreamCodecFilter::reportResultWithoutResponseToLbPolicyData() {
   const OptRef<Http::UpstreamStreamFilterCallbacks> upstream_callbacks =
       callbacks_->upstreamCallbacks();
   const StreamInfo::UpstreamTiming& timing = upstreamTiming();
-  // A CONNECT or upgrade request whose body Envoy holds until the host answers has sent the whole
-  // request the host can get before then once its headers are sent.
+  // While Envoy holds the body of a CONNECT or upgrade request until the host answers, the request
+  // headers are all the host can get, so the attempt is timed from them.
   const std::optional<MonotonicTime>& request_sent_time =
       upstream_callbacks->pausedForConnect() || upstream_callbacks->pausedForWebsocketUpgrade() ||
               upstream_callbacks->pausedForGenericUpgrade()

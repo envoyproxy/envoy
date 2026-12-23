@@ -202,11 +202,12 @@ public:
   // Whether the filter was destroyed before onUpstreamConnectionEstablished() returned.
   bool destroyed_during_on_upstream_connection_established_{false};
 
-private:
+  // Sends the local reply now, as a filter that answers asynchronously would.
   void sendLocalReply() {
     decoder_callbacks_->sendLocalReply(code_, body_, modify_headers_, std::nullopt, details_);
   }
 
+private:
   TriggerPhase phase_;
   Http::Code code_;
   std::string body_;
@@ -961,6 +962,32 @@ TEST_F(RouterUpstreamFilterTest, UpstreamRequestResultNotReportedForUpstreamFilt
   sendDefaultRequest(false);
   Buffer::OwnedImpl request_body("request body");
   router_->decodeData(request_body, true);
+  EXPECT_TRUE(decoder_filter->destroyed_);
+}
+
+// An upstream filter local reply sent after the whole request went out and before the host
+// answered is reported to the host's LB policy data once, without a status.
+TEST_F(RouterUpstreamFilterTest, UpstreamRequestResultForUpstreamFilterLocalReplyAfterRequest) {
+  auto decoder_filter = std::make_shared<UpstreamLocalReplyDecoderFilter>(
+      UpstreamLocalReplyDecoderFilter::TriggerPhase::None);
+
+  initWithCodecFilter();
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  connPool().host_->addLbPolicyData(std::move(result_data));
+  EXPECT_CALL(*cluster_info_, createFilterChain(_)).WillOnce(addFilters(nullptr, decoder_filter));
+  NiceMock<Http::MockRequestEncoder> encoder;
+  EXPECT_CALL(connPool(), newStream(_, _, _)).WillOnce(poolReadyWith(encoder));
+  EXPECT_CALL(encoder, encodeHeaders(_, true));
+
+  sendDefaultRequest(true);
+
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+      });
+  decoder_filter->sendLocalReply();
   EXPECT_TRUE(decoder_filter->destroyed_);
 }
 

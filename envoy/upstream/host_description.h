@@ -136,9 +136,9 @@ struct UpstreamRequestResult {
   std::optional<uint64_t> response_code;
   // The time from when the codec took the whole request, or its headers if the response headers
   // arrived first, until the host's response headers arrived. When no final response headers
-  // arrived, the time from when the codec took the whole request until the attempt ended, which is
-  // only a lower bound of the host's latency. For a CONNECT or upgrade request whose body Envoy
-  // holds until the host answers, the request headers count as the whole request.
+  // arrived, the time from when the codec took the whole request until the attempt ended, which
+  // says how long Envoy waited, not how fast the host answered. For a CONNECT or upgrade request
+  // whose body Envoy holds until the host answers, the request headers count as the whole request.
   std::chrono::nanoseconds latency{0};
 };
 
