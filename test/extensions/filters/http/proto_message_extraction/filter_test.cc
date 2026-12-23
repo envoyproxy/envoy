@@ -2851,12 +2851,37 @@ protected:
     EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter.decodeData(*data, end_stream));
   }
 
-  static void sendResponse(Filter& filter, const ApiKey& response) {
+  static void sendResponseHeaders(Filter& filter) {
     TestResponseHeaderMapImpl headers{{":status", "200"}, {"content-type", "application/grpc"}};
     EXPECT_EQ(Envoy::Http::FilterHeadersStatus::Continue, filter.encodeHeaders(headers, false));
-    Envoy::Buffer::InstancePtr data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
-    EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter.encodeData(*data, true));
   }
+
+  static void sendResponseMessage(Filter& filter, const ApiKey& response, bool end_stream) {
+    Envoy::Buffer::InstancePtr data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
+    EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter.encodeData(*data, end_stream));
+  }
+
+  static void sendResponse(Filter& filter, const ApiKey& response) {
+    sendResponseHeaders(filter);
+    sendResponseMessage(filter, response, true);
+  }
+
+  static constexpr absl::string_view kStreamingConfig = R"pb(
+mode: FIRST_AND_LAST
+extraction_by_method: {
+  key: "apikeys.ApiKeys.CreateApiKeyInStream"
+  value: {
+    request_extraction_by_field: {
+      key: "parent"
+      value: EXTRACT
+    }
+    response_extraction_by_field: {
+      key: "name"
+      value: EXTRACT
+    }
+  }
+}
+    )pb";
 };
 
 // Two unary calls of the same method on one worker thread, both requests before either response,
@@ -2916,22 +2941,7 @@ fields {
 // Two client-streaming calls of the same method on one worker thread, with their request messages
 // interleaved.
 TEST_F(FilterTestStreamIsolation, InterleavedStreamingRequestsKeepTheirOwnRequestMetadata) {
-  setUp(R"pb(
-mode: FIRST_AND_LAST
-extraction_by_method: {
-  key: "apikeys.ApiKeys.CreateApiKeyInStream"
-  value: {
-    request_extraction_by_field: {
-      key: "parent"
-      value: EXTRACT
-    }
-    response_extraction_by_field: {
-      key: "name"
-      value: EXTRACT
-    }
-  }
-}
-    )pb");
+  setUp(kStreamingConfig);
   StreamCallbacks callbacks_a;
   StreamCallbacks callbacks_b;
   std::unique_ptr<Filter> stream_a = makeFilter(callbacks_a);
@@ -2948,6 +2958,61 @@ extraction_by_method: {
   EXPECT_EQ(extractedValue(callbacks_a.request_metadata, "requests", "last", "parent"), "a-2");
   EXPECT_EQ(extractedValue(callbacks_b.request_metadata, "requests", "first", "parent"), "b-1");
   EXPECT_EQ(extractedValue(callbacks_b.request_metadata, "requests", "last", "parent"), "b-2");
+}
+
+// Two server-streaming calls of the same method on one worker thread, with their response messages
+// interleaved.
+TEST_F(FilterTestStreamIsolation, InterleavedStreamingResponsesKeepTheirOwnResponseMetadata) {
+  setUp(kStreamingConfig);
+  StreamCallbacks callbacks_a;
+  StreamCallbacks callbacks_b;
+  std::unique_ptr<Filter> stream_a = makeFilter(callbacks_a);
+  std::unique_ptr<Filter> stream_b = makeFilter(callbacks_b);
+
+  sendRequestHeaders(*stream_a, "/apikeys.ApiKeys/CreateApiKeyInStream");
+  sendRequestMessage(*stream_a, makeCreateApiKeyRequest(R"pb(parent: "project-a")pb"), true);
+  sendRequestHeaders(*stream_b, "/apikeys.ApiKeys/CreateApiKeyInStream");
+  sendRequestMessage(*stream_b, makeCreateApiKeyRequest(R"pb(parent: "project-b")pb"), true);
+
+  sendResponseHeaders(*stream_a);
+  sendResponseMessage(*stream_a, makeCreateApiKeyResponse(R"pb(name: "a-1")pb"), false);
+  sendResponseHeaders(*stream_b);
+  sendResponseMessage(*stream_b, makeCreateApiKeyResponse(R"pb(name: "b-1")pb"), false);
+  sendResponseMessage(*stream_a, makeCreateApiKeyResponse(R"pb(name: "a-2")pb"), true);
+  sendResponseMessage(*stream_b, makeCreateApiKeyResponse(R"pb(name: "b-2")pb"), true);
+
+  EXPECT_EQ(extractedValue(callbacks_a.response_metadata, "responses", "first", "name"), "a-1");
+  EXPECT_EQ(extractedValue(callbacks_a.response_metadata, "responses", "last", "name"), "a-2");
+  EXPECT_EQ(extractedValue(callbacks_b.response_metadata, "responses", "first", "name"), "b-1");
+  EXPECT_EQ(extractedValue(callbacks_b.response_metadata, "responses", "last", "name"), "b-2");
+}
+
+// All the messages of a direction arrive in one buffer that also ends it, so the first message has
+// to be kept until the last one is processed.
+TEST_F(FilterTestStreamIsolation, MessagesInOneFinalBufferSetFirstAndLast) {
+  setUp(kStreamingConfig);
+  StreamCallbacks callbacks;
+  std::unique_ptr<Filter> stream = makeFilter(callbacks);
+
+  sendRequestHeaders(*stream, "/apikeys.ApiKeys/CreateApiKeyInStream");
+  Envoy::Buffer::OwnedImpl request_data;
+  for (absl::string_view pb :
+       {R"pb(parent: "p-1")pb", R"pb(parent: "p-2")pb", R"pb(parent: "p-3")pb"}) {
+    request_data.move(*Envoy::Grpc::Common::serializeToGrpcFrame(makeCreateApiKeyRequest(pb)));
+  }
+  EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, stream->decodeData(request_data, true));
+
+  sendResponseHeaders(*stream);
+  Envoy::Buffer::OwnedImpl response_data;
+  for (absl::string_view pb : {R"pb(name: "n-1")pb", R"pb(name: "n-2")pb", R"pb(name: "n-3")pb"}) {
+    response_data.move(*Envoy::Grpc::Common::serializeToGrpcFrame(makeCreateApiKeyResponse(pb)));
+  }
+  EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, stream->encodeData(response_data, true));
+
+  EXPECT_EQ(extractedValue(callbacks.request_metadata, "requests", "first", "parent"), "p-1");
+  EXPECT_EQ(extractedValue(callbacks.request_metadata, "requests", "last", "parent"), "p-3");
+  EXPECT_EQ(extractedValue(callbacks.response_metadata, "responses", "first", "name"), "n-1");
+  EXPECT_EQ(extractedValue(callbacks.response_metadata, "responses", "last", "name"), "n-3");
 }
 
 // Unary calls of the same method on several threads at once, as on Envoy's worker threads, which

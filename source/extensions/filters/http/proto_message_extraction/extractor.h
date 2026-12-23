@@ -3,7 +3,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "envoy/extensions/filters/http/proto_message_extraction/v3/config.pb.h"
 #include "envoy/extensions/filters/http/proto_message_extraction/v3/config.pb.validate.h"
@@ -26,18 +25,9 @@ using ::Envoy::Protobuf::Type;
 
 using TypeFinder = std::function<const Envoy::Protobuf::Type*(const std::string&)>;
 
-// The extraction results of one stream: the first and the last extracted message of each
-// direction.
-struct ExtractedMessageResult {
-  std::vector<::Envoy::Extensions::HttpFilters::ProtoMessageExtraction::ExtractedMessageMetadata>
-      request_data;
-  std::vector<::Envoy::Extensions::HttpFilters::ProtoMessageExtraction::ExtractedMessageMetadata>
-      response_data;
-};
-
 // An extractor is created once per configured gRPC method and is shared by all streams on all
 // worker threads, so it must be stateless: it returns the extraction result of a message and the
-// caller keeps it for its own stream.
+// caller keeps what it needs of it for its own stream.
 class Extractor {
 public:
   virtual ~Extractor() = default;
