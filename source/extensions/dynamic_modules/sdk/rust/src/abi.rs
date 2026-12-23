@@ -1331,7 +1331,8 @@ unsafe extern "C" {
  @param config is the configuration for the module.
  @return envoy_dynamic_module_type_http_filter_config_module_ptr is the pointer to the
  in-module HTTP filter configuration. Returning nullptr indicates a failure to initialize the
- module. When it fails, the filter configuration will be rejected.*/
+ module. When it fails, the filter configuration will be rejected. A rejection message may be set
+ with envoy_dynamic_module_callback_http_filter_config_set_rejection_message before returning.*/
     pub fn envoy_dynamic_module_on_http_filter_config_new(
         filter_config_envoy_ptr: envoy_dynamic_module_type_http_filter_config_envoy_ptr,
         name: envoy_dynamic_module_type_envoy_buffer,
@@ -2403,6 +2404,32 @@ unsafe extern "C" {
     pub fn envoy_dynamic_module_callback_http_filter_config_disable_hooks(
         filter_config_envoy_ptr: envoy_dynamic_module_type_http_filter_config_envoy_ptr,
         hooks: u64,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_filter_config_set_rejection_message is called by the
+ module during envoy_dynamic_module_on_http_filter_config_new to set the rejection message for
+ a configuration that the hook refuses by returning nullptr. Envoy copies the buffer
+ immediately, so the module does not need to keep it alive after this call returns.
+
+ Envoy includes a non-empty message in the error with which it rejects a configuration that the
+ hook refuses. If the hook returns a configuration instead, the message is not used.
+
+ This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ A call after the hook returned a configuration records nothing and returns false. So does a call
+ off the main thread, which also reports an Envoy bug.
+
+ @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ envoy_dynamic_module_on_http_filter_config_new received.
+ @param rejection_message is the rejection details string owned by the module. An empty message is
+ treated the same as not setting a rejection message.
+ @return true if Envoy recorded the message, and false if it did not, because
+ envoy_dynamic_module_on_http_filter_config_new had returned or the call was made off the main
+ thread.*/
+    pub fn envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+        filter_config_envoy_ptr: envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+        rejection_message: envoy_dynamic_module_type_module_buffer,
     ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]

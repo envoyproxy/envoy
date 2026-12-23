@@ -367,10 +367,12 @@ void DnsCacheImpl::removeHost(const std::string& host, const PrimaryHostInfo& pr
 
 void DnsCacheImpl::forceRefreshHosts() {
   ENVOY_LOG(debug, "beginning DNS cache force refresh");
+  dns_refresh_stopped_ = false;
   // Tell the underlying resolver to reset itself since we likely just went through a network
   // transition and parameters may have changed.
   resolver_->resetNetworking();
 
+  const MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
   absl::ReaderMutexLock reader_lock{primary_hosts_lock_};
   for (auto& primary_host : primary_hosts_) {
     // Avoid holding the lock for longer than necessary by just triggering the refresh timer for
@@ -388,6 +390,9 @@ void DnsCacheImpl::forceRefreshHosts() {
     if (timeout_interval_.count() > 0) {
       ASSERT(!primary_host.second->timeout_timer_->enabled());
     }
+    // The addresses predate the refresh, so they are marked expired; if stop() interrupts the
+    // refresh, restart() then re-resolves right away instead of waiting out the old TTL.
+    primary_host.second->host_info_->updateStale(now, std::chrono::seconds(0));
     primary_host.second->refresh_timer_->enableTimer(std::chrono::milliseconds(0), nullptr);
     ENVOY_LOG_EVENT(debug, "force_refresh_host", "force refreshing host='{}'", primary_host.first);
   }
@@ -405,6 +410,7 @@ std::optional<Network::Address::IpVersion> DnsCacheImpl::getIpVersionToRemove() 
 
 void DnsCacheImpl::stop() {
   ENVOY_LOG(debug, "stopping DNS cache");
+  dns_refresh_stopped_ = true;
   // Tell the underlying resolver to reset itself since we likely just went through a network
   // transition and parameters may have changed.
   resolver_->resetNetworking();
@@ -424,6 +430,43 @@ void DnsCacheImpl::stop() {
     primary_host.second->refresh_timer_->disableTimer();
     ENVOY_LOG_EVENT(debug, "stop_host", "stop host='{}'", primary_host.first);
   }
+}
+
+bool DnsCacheImpl::restart() {
+  ASSERT(main_thread_dispatcher_.isThreadSafe());
+  if (!dns_refresh_stopped_) {
+    return false;
+  }
+  ENVOY_LOG(debug, "restarting DNS cache");
+  dns_refresh_stopped_ = false;
+  // stop() reset the resolver while the network was unavailable, so reset it again before lookups
+  // resume.
+  resolver_->resetNetworking();
+
+  const MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
+  absl::ReaderMutexLock reader_lock{primary_hosts_lock_};
+  for (auto& primary_host : primary_hosts_) {
+    // A host added while stopped can have a lookup in flight; it re-arms the timer itself.
+    if (primary_host.second->active_query_ != nullptr) {
+      continue;
+    }
+    // When disable_dns_refresh_on_failure is set, failed hosts with no cached address resolve on
+    // demand and never had a refresh timer running. A host which keeps a cached address after a
+    // failed refresh is not marked failed and is re-armed below.
+    if (config_.disable_dns_refresh_on_failure() &&
+        primary_host.second->host_info_->firstResolveComplete() &&
+        primary_host.second->host_info_->resolutionStatus() ==
+            Network::DnsResolver::ResolutionStatus::Failure) {
+      continue;
+    }
+    // Refresh when the current addresses expire: right away if there are none (the lookup was
+    // cancelled or failed) or they already expired.
+    const auto time_until_stale = std::chrono::duration_cast<std::chrono::milliseconds>(
+        primary_host.second->host_info_->staleAtTime() - now);
+    primary_host.second->refresh_timer_->enableTimer(
+        std::max(time_until_stale, std::chrono::milliseconds(0)), nullptr);
+  }
+  return true;
 }
 
 void DnsCacheImpl::startResolve(const std::string& host, PrimaryHostInfo& host_info) {
@@ -870,6 +913,8 @@ bool DnsCacheImpl::DnsHostInfoImpl::isStale() {
   return parent_.main_thread_dispatcher_.timeSource().monotonicTime() >
          static_cast<MonotonicTime>(stale_at_time_);
 }
+
+MonotonicTime DnsCacheImpl::DnsHostInfoImpl::staleAtTime() const { return stale_at_time_.load(); }
 
 void DnsCacheImpl::DnsHostInfoImpl::setAddresses(
     std::vector<Network::Address::InstanceConstSharedPtr>&& list, absl::string_view details,

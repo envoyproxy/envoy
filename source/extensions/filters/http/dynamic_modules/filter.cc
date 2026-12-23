@@ -94,11 +94,9 @@ void DynamicModuleHttpFilter::onDestroy() {
 };
 
 void DynamicModuleHttpFilter::destroy(OptRef<Event::Dispatcher> dispatcher) {
-  if (in_module_filter_ == nullptr) {
-    return;
-  }
-
-  // Detach from the module first so that nothing below can re-enter an event hook.
+  // Detach from the module first so that nothing below can re-enter an event hook. The callouts
+  // and streams are released even when there is no in-module filter, since the module can start
+  // them from its filter constructor and still fail to create the filter.
   const envoy_dynamic_module_type_http_filter_module_ptr in_module_filter = in_module_filter_;
   in_module_filter_ = nullptr;
 
@@ -129,6 +127,10 @@ void DynamicModuleHttpFilter::destroy(OptRef<Event::Dispatcher> dispatcher) {
   decoder_callbacks_ = nullptr;
   encoder_callbacks_ = nullptr;
   downstream_watermark_callbacks_registered_ = false;
+
+  if (in_module_filter == nullptr) {
+    return;
+  }
 
   // A module event hook can end the stream, which tears the filter chain down on the module's own
   // stack, so the in-module filter has to outlive that hook. Deferring the destroy hook also keeps

@@ -1411,6 +1411,44 @@ TEST_F(RouterTest, EnvoyUpstreamServiceTime) {
   EXPECT_TRUE(verifyHostUpstreamStats(1, 0));
 }
 
+// With envoy.reloadable_features.preserve_downstream_keepalive enabled, the router removes the
+// upstream's Keep-Alive header from a response to an HTTP/1.1 downstream, and with it disabled the
+// header reaches the connection manager. The guard is read for every request, so a runtime change
+// applies to the next one.
+TEST_F(RouterTest, UpstreamKeepAliveFollowsPreserveDownstreamKeepAliveGuard) {
+  TestScopedRuntime scoped_runtime;
+  ON_CALL(callbacks_.stream_info_, protocol()).WillByDefault(Return(Http::Protocol::Http11));
+  const auto upstream_keep_alive_reaches_downstream = [this]() -> bool {
+    recreateFilter();
+    NiceMock<Http::MockRequestEncoder> encoder;
+    Http::ResponseDecoder* response_decoder = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http11);
+    expectResponseTimerCreate();
+
+    Http::TestRequestHeaderMapImpl headers;
+    HttpTestUtility::addDefaultHeaders(headers);
+    router_->decodeHeaders(headers, true);
+
+    bool has_keep_alive = false;
+    EXPECT_CALL(callbacks_, encodeHeaders_(_, true))
+        .WillOnce([&has_keep_alive](Http::ResponseHeaderMap& response_headers, bool) {
+          has_keep_alive = response_headers.KeepAlive() != nullptr;
+        });
+    response_decoder->decodeHeaders(Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{
+                                        {":status", "200"}, {"keep-alive", "timeout=5"}}),
+                                    true);
+    router_->onDestroy();
+    return has_keep_alive;
+  };
+
+  EXPECT_FALSE(upstream_keep_alive_reaches_downstream());
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.preserve_downstream_keepalive", "false"}});
+  EXPECT_TRUE(upstream_keep_alive_reaches_downstream());
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.preserve_downstream_keepalive", "true"}});
+  EXPECT_FALSE(upstream_keep_alive_reaches_downstream());
+}
+
 // Test that x-envoy-degraded header causes ExtOriginRequestDegraded to be reported
 TEST_F(RouterTest, OutlierDetectionDegradedHeaderWithSuccessResponse) {
   NiceMock<Http::MockRequestEncoder> encoder;
