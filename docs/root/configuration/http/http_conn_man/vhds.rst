@@ -57,6 +57,12 @@ When a route configuration entry is updated, if the
 that route configuration is replaced with a new one. The virtual hosts received on the previous subscription stay in
 the virtual host table, but are no longer subscribed to.
 
+.. note::
+
+  This is Envoy's existing behavior for historical reasons, not the intended semantics of the VHDS
+  API: virtual hosts received on the previous subscription are neither updated nor removed and may
+  keep being used. It should be fixed in the future.
+
 Compatibility with Scoped RDS
 -----------------------------
 

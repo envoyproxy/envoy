@@ -329,22 +329,21 @@ message ExtensionConfigSource {
 // specifying where to fetch the resources from, so all non-``xdstp://`` resources listed here are
 // fetched from that same xDS stream. ``xdstp://`` resources (when supported) do not have this
 // restriction and instead come from whatever server is configured for the specified authority.
+//
+// Entries in both lists are sent verbatim on the wire (via ``DiscoveryRequest.resource_names`` for
+// SotW or ``DeltaDiscoveryRequest.resource_names_subscribe`` for Delta). At least one entry must be
+// set across both lists when this configuration is set explicitly, to avoid falling back to legacy
+// empty-list wildcard semantics.
 message ResourceCollection {
-  // Resources to subscribe to in the xDS subscription (via ``DiscoveryRequest.resource_names`` for
-  // SotW or ``DeltaDiscoveryRequest.resource_names_subscribe`` for Delta). Each element is the
-  // exact resource name or collection sent on the wire, and takes one of the following forms:
-  //
-  // * An ordinary resource name.
-  // [#comment: * A prefixed glob collection ``<prefix>/*``, with a non-empty prefix.]
-  // * An ``xdstp://`` list or glob collection. Note that Envoy does not currently support
-  //   ``xdstp://`` collections here.
-  // * The wildcard collection ``*``. If set, it must be the only element in the list.
-  //
-  // Must contain at least one element when this configuration is set explicitly, to avoid
-  // falling back to legacy empty-list wildcard semantics. Elements must be unique.
-  repeated string resources = 1 [(validate.rules).repeated = {
-    min_items: 1
-    unique: true
-    items {string {min_len: 1}}
-  }];
+  // Individual resources to subscribe to. Must not be ``*`` or end in ``/*``. May be old-style
+  // names or ``xdstp://`` names.
+  repeated string individual_resources = 1
+      [(validate.rules).repeated = {items {string {min_len: 1}}}];
+
+  // Collection resources to subscribe to. May be old-style names or ``xdstp://`` names. If an
+  // entry ends in ``/*``, it is a glob collection; ``*`` is the wildcard collection, and if
+  // present it must be the only entry across both lists; otherwise, the entry is a list
+  // collection. Note that Envoy does not currently support list collections.
+  repeated string collection_resources = 2
+      [(validate.rules).repeated = {items {string {min_len: 1}}}];
 }

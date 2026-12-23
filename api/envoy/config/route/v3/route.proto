@@ -220,13 +220,20 @@ message Vhds {
       [(xds.annotations.v3.field_status).work_in_progress = true];
 
   // Optional collection of virtual host resources to subscribe to by default. Entries in
-  // :ref:`resources <envoy_v3_api_field_config.core.v3.ResourceCollection.resources>` are sent
+  // :ref:`individual_resources
+  // <envoy_v3_api_field_config.core.v3.ResourceCollection.individual_resources>` and
+  // :ref:`collection_resources
+  // <envoy_v3_api_field_config.core.v3.ResourceCollection.collection_resources>` are sent
   // verbatim in ``DeltaDiscoveryRequest.resource_names_subscribe``. When unset, VHDS starts with
   // an empty resource list.
   //
-  // A change to ``resources`` replaces the VHDS subscription with a new one. The virtual hosts
-  // received on the previous subscription stay in the routing table, but are no longer subscribed
-  // to, so the server is not expected to send updates or removals for them.
+  // .. note::
+  //
+  //   For historical reasons, Envoy currently handles a change to ``default_resources`` by
+  //   replacing the VHDS subscription with a new one, and the virtual hosts received on the
+  //   previous subscription stay in the routing table without an active subscription, so they
+  //   are neither updated nor removed. This is a known limitation of Envoy's current
+  //   implementation that should be fixed in the future, not the intended semantics of this API.
   core.v3.ResourceCollection default_resources = 3
       [(xds.annotations.v3.field_status).work_in_progress = true];
 }

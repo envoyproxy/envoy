@@ -28,6 +28,7 @@
 #include "source/common/version/api_version.h"
 #include "source/common/version/api_version_struct.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "udpa/type/v1/typed_struct.pb.h"
 #include "xds/type/v3/typed_struct.pb.h"
 
@@ -445,18 +446,27 @@ public:
                                               bool is_terminal_filter,
                                               bool last_filter_in_current_config);
 
-  // Validates a list of resource names in a ResourceCollection for an xDS subscription. Each entry
-  // must be a non-empty resource name, a non-empty '<prefix>/*' glob collection, or the wildcard
-  // '*'. Entries must be unique and '*' must be the only entry if present.
-  static absl::Status
-  validateResourceCollection(const Protobuf::RepeatedPtrField<std::string>& resources);
+  // Validates an explicitly set ResourceCollection for an xDS subscription. At least one resource
+  // must be set across individual_resources and collection_resources. Individual resources must
+  // be non-empty and must not be '*' or end in '/*'. Collection resources must be the wildcard '*'
+  // or a '<prefix>/*' glob collection with a non-empty prefix; list collections are not supported
+  // yet. Entries must be unique and '*' must be the only entry across both lists if present.
+  static absl::Status validateResourceCollection(
+      const envoy::config::core::v3::ResourceCollection& resource_collection);
 
   /**
-   * @param resources the resource names of a ResourceCollection.
-   * @return true if the list consists solely of the wildcard ``*``.
+   * @param resource_collection the ResourceCollection to check.
+   * @return true if the collection consists solely of the wildcard ``*``.
    */
-  static bool
-  isWildcardResourceCollection(const Protobuf::RepeatedPtrField<std::string>& resources);
+  static bool isWildcardResourceCollection(
+      const envoy::config::core::v3::ResourceCollection& resource_collection);
+
+  /**
+   * @param resource_collection the ResourceCollection to read.
+   * @return the union of the individual and collection resource names, as sent on the wire.
+   */
+  static absl::flat_hash_set<std::string>
+  resourceCollectionNames(const envoy::config::core::v3::ResourceCollection& resource_collection);
 
   /**
    * Prepares the DNS failure refresh backoff strategy given the cluster configuration.
