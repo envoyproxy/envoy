@@ -24,20 +24,12 @@ public:
   PeakEwmaLbProto lb_config_;
 };
 
-struct PeakEwmaCreator : public Logger::Loggable<Logger::Id::upstream> {
-  Upstream::LoadBalancerPtr operator()(Upstream::LoadBalancerParams params,
-                                       OptRef<const Upstream::LoadBalancerConfig> lb_config,
-                                       const Upstream::ClusterInfo& cluster_info,
-                                       Runtime::Loader& runtime,
-                                       Envoy::Random::RandomGenerator& random,
-                                       TimeSource& time_source);
-};
-
 /**
- * Builds one worker load balancer per worker on that worker's own priority set. It holds only
- * state shared read-only with the workers and never refers back to the thread aware load balancer.
+ * Builds one worker load balancer per worker on the priority set the worker hands it. It holds
+ * only state every worker may share and never refers back to the thread aware load balancer.
  */
-class PeakEwmaLbFactory : public Upstream::LoadBalancerFactory {
+class PeakEwmaLbFactory : public Upstream::LoadBalancerFactory,
+                          public Logger::Loggable<Logger::Id::upstream> {
 public:
   PeakEwmaLbFactory(OptRef<const Upstream::LoadBalancerConfig> lb_config,
                     const Upstream::ClusterInfo& cluster_info, Runtime::Loader& runtime,
@@ -45,9 +37,7 @@ public:
       : lb_config_(lb_config), cluster_info_(cluster_info), runtime_(runtime), random_(random),
         time_source_(time_source) {}
 
-  Upstream::LoadBalancerPtr create(Upstream::LoadBalancerParams params) override {
-    return PeakEwmaCreator()(params, lb_config_, cluster_info_, runtime_, random_, time_source_);
-  }
+  Upstream::LoadBalancerPtr create(Upstream::LoadBalancerParams params) override;
 
   bool recreateOnHostChangeDeprecated() const override { return false; }
 

@@ -34,7 +34,6 @@ namespace {
 class PeakEwmaTestPeer;
 } // namespace
 
-class PeakEwmaLoadBalancerFactory;
 class PeakEwmaLoadBalancer;
 class Cost;
 
