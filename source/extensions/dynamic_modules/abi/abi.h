@@ -872,7 +872,12 @@ bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(
 // layers and values set through the admin `/runtime_modify` endpoint. They differ only in the type
 // they read the value as, and all share the following semantics.
 //
-//  * They may be called from any thread.
+//  * They may be called from any thread. Envoy's main and worker threads read the runtime of the
+//    server that loaded the module, including RTDS and admin updates, which reach a worker when
+//    Envoy posts the new snapshot to it, as for Envoy's own reads. A thread Envoy does not manage,
+//    such as one the module starts, cannot reach the runtime.
+//  * A read takes a reference on the snapshot every thread shares, as Envoy's own per-request
+//    reads do, so a value that need not follow RTDS is better read once and cached in the config.
 //  * key is only read during the call.
 //  * default_value is returned whenever the key does not exist, the stored value cannot be read as
 //    the requested type, or the runtime is not reachable from the calling thread.

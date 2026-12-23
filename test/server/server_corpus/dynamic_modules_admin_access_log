@@ -1,0 +1,19 @@
+admin {
+  access_log {
+    name: "envoy.access_loggers.dynamic_modules"
+    typed_config {
+      [type.googleapis.com/envoy.extensions.access_loggers.dynamic_modules.v3.DynamicModuleAccessLog] {
+        dynamic_module_config {
+          name: "no_such_module"
+        }
+        logger_name: "logger"
+      }
+    }
+  }
+  address {
+    socket_address {
+      address: "127.0.0.1"
+      port_value: 0
+    }
+  }
+}
