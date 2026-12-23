@@ -222,16 +222,20 @@ TEST_F(PeakEwmaConfigTest, InitializeAttachesHostDataOnMainThread) {
 
   auto host = std::make_shared<NiceMock<Upstream::MockHost>>();
   priority_set_.getMockHostSet(0)->hosts_ = {host};
+  auto p1_host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.getMockHostSet(1)->hosts_ = {p1_host};
 
   auto talb = factory.create(OptRef<const Upstream::LoadBalancerConfig>(*config_result.value()),
                              *cluster_info_, priority_set_, runtime_, random_, time_source_);
   EXPECT_FALSE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
   ASSERT_TRUE(talb->initialize().ok());
-  EXPECT_TRUE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+  ASSERT_TRUE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+  EXPECT_EQ(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>()->rtt_samples_.size(), 1000);
+  EXPECT_TRUE(p1_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
 
   auto added_host = std::make_shared<NiceMock<Upstream::MockHost>>();
-  priority_set_.getMockHostSet(0)->hosts_.push_back(added_host);
-  priority_set_.getMockHostSet(0)->runCallbacks({added_host}, {});
+  priority_set_.getMockHostSet(1)->hosts_.push_back(added_host);
+  priority_set_.getMockHostSet(1)->runCallbacks({added_host}, {});
   EXPECT_TRUE(added_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
 }
 
@@ -273,15 +277,18 @@ TEST_F(PeakEwmaConfigTest, WorkerLoadBalancerUsesWorkerPrioritySetAndAddsNoHostD
                              *cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_TRUE(talb->initialize().ok());
 
+  // A worker builds its load balancer on an empty priority set, and hosts reach it later through
+  // a worker side priority update.
   NiceMock<Upstream::MockPrioritySet> worker_priority_set;
-  auto worker_host = std::make_shared<NiceMock<Upstream::MockHost>>();
-  worker_priority_set.getMockHostSet(0)->hosts_ = {worker_host};
-  worker_priority_set.getMockHostSet(0)->healthy_hosts_ = {worker_host};
-  EXPECT_CALL(*worker_host, addLbPolicyData(_)).Times(0);
-
   Upstream::LoadBalancerParams params{worker_priority_set, nullptr};
   auto lb = talb->factory()->create(params);
   ASSERT_NE(lb, nullptr);
+
+  auto worker_host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  EXPECT_CALL(*worker_host, addLbPolicyData(_)).Times(0);
+  worker_priority_set.getMockHostSet(0)->hosts_ = {worker_host};
+  worker_priority_set.getMockHostSet(0)->healthy_hosts_ = {worker_host};
+  worker_priority_set.getMockHostSet(0)->runCallbacks({worker_host}, {});
   EXPECT_EQ(lb->chooseHost(nullptr).host, worker_host);
 }
 
