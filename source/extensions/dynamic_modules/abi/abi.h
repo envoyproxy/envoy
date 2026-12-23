@@ -5333,10 +5333,11 @@ bool envoy_dynamic_module_callback_network_filter_drain_write_buffer(
  * buffer limit nor a stream's memory account counts the slice, so a module that keeps slices bounds
  * them itself. A module that keeps read slices can call
  * envoy_dynamic_module_callback_network_filter_read_disable on the worker thread until it frees
- * some. A slice keeps the whole allocation its producer made, which is 16 KiB for a socket or TLS
- * read even of one byte, and can be far larger than its bytes when a filter or a codec added them
- * in one block that was partly drained since. The module sees only the bytes, so a module that
- * bounds its memory closely copies the bytes it keeps out and deletes the slices.
+ * some. A slice keeps the whole allocation behind it, which is 16 KiB for a socket or TLS read even
+ * of one byte, whole 4 KiB pages for a copied fragment, and can be far larger than its bytes when a
+ * filter or a codec added them in one block that was partly drained since. The module sees only
+ * the bytes, so a module that bounds its memory closely copies the bytes it keeps out and deletes
+ * the slices.
  *
  * This is valid wherever envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks is,
  * and must be called on the connection's worker thread.
@@ -5360,7 +5361,9 @@ bool envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
  * buffer. The write buffer is only available during envoy_dynamic_module_on_network_filter_write,
  * so this returns false outside it. A take runs the slice's drain trackers as a drain does, so the
  * codec that wrote the bytes counts them as sent, such as for its flood protection, while the
- * module still holds them, and a module that keeps write slices bounds them itself.
+ * module still holds them. Kept write slices never reach the connection's write buffer either, so
+ * its high watermark does not pause the writer, and a module that keeps them stops taking once it
+ * holds its budget, or closes the connection.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param slice is set to the taken slice when this returns true.

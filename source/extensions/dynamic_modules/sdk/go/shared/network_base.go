@@ -6,9 +6,9 @@ package shared
 type NetworkBuffer interface {
 	// GetChunks returns the current buffer as Envoy-owned chunks.
 	//
-	// For a read buffer, the chunks are valid after the first OnRead callback for the lifetime of
-	// the connection. For a write buffer, they are valid only during OnWrite. Copy the data if you
-	// need to retain it after the current callback.
+	// For a read buffer, this works after the first OnRead callback for the lifetime of the
+	// connection. For a write buffer, it works only during OnWrite. The chunks stay valid until the
+	// current callback returns or a drain removes their bytes, so copy the data to retain it.
 	GetChunks() []UnsafeEnvoyBuffer
 
 	// GetSize returns the total size of the current buffer in bytes.

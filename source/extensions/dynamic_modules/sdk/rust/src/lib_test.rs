@@ -4431,6 +4431,10 @@ thread_local! {
 }
 static MOCK_DELETED_BUFFER_SLICES: std::sync::Mutex<Vec<Vec<u8>>> =
   std::sync::Mutex::new(Vec::new());
+// No test deletes a null slice on purpose, so a count above zero means a slice that Envoy did not
+// hand over reached the delete.
+static MOCK_NULL_BUFFER_SLICE_DELETES: std::sync::atomic::AtomicUsize =
+  std::sync::atomic::AtomicUsize::new(0);
 
 fn mock_buffer_slices_deleted(bytes: &[u8]) -> usize {
   MOCK_DELETED_BUFFER_SLICES
@@ -4483,6 +4487,11 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_take_write_buffer
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_buffer_slice_delete(
   slice: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
 ) {
+  // Envoy ignores a null slice, and so does the mock.
+  if slice.is_null() {
+    MOCK_NULL_BUFFER_SLICE_DELETES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    return;
+  }
   let slice = unsafe { Box::from_raw(slice as *mut Vec<u8>) };
   MOCK_DELETED_BUFFER_SLICES
     .lock()
@@ -4575,9 +4584,13 @@ fn test_buffer_slice_for_test_owns_its_bytes() {
   let mut slice = envoy_filter.take_read_buffer_front_slice().unwrap();
   slice.make_ascii_uppercase();
   assert_eq!(&*slice, b"MOCKED");
-  // Dropping it frees the test bytes. Reaching the Envoy delete instead would hand the mock delete
-  // a null slice, which it frees as a box and crashes on.
+  // Dropping it frees the test bytes and never reaches the Envoy delete, which would get the null
+  // slice the test value carries.
   drop(slice);
+  assert_eq!(
+    MOCK_NULL_BUFFER_SLICE_DELETES.load(std::sync::atomic::Ordering::SeqCst),
+    0
+  );
 }
 
 #[test]

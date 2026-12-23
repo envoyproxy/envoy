@@ -362,7 +362,7 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, DrainReadBufferZeroLength) {
 // Tests for take_read_buffer_front_slice, take_write_buffer_front_slice and buffer_slice_delete.
 // =============================================================================
 
-// Socket reads land in slices Envoy allocated, so taking one hands the module the same bytes
+// Socket reads land in slices with their own storage, so taking one hands the module the same bytes
 // without a copy, one slice at a time, until the buffer is empty.
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceMovesWithoutCopy) {
   Buffer::OwnedImpl buffer;
@@ -400,8 +400,8 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceMovesW
   filter_->setCurrentReadBufferForTest(nullptr);
 }
 
-// Envoy does not own an external fragment's bytes, so the module gets a copy, and the fragment is
-// released when it leaves the buffer rather than when the module deletes the copy.
+// An external fragment's slice has no storage of its own, so the module gets a copy, and the
+// fragment is released when it leaves the buffer rather than when the module deletes the copy.
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceCopiesExternalFragment) {
   const std::string external = "external";
   bool released = false;
@@ -562,7 +562,7 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceReleas
   Buffer::OwnedImpl buffer;
   buffer.appendSliceForTest("first");
   buffer.addBufferFragment(*Buffer::OwnedBufferFragmentImpl::create(
-                                absl::string_view(),
+                                absl::string_view("", 0),
                                 [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
                                   released = true;
                                   delete fragment;
@@ -592,7 +592,7 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceRelea
   buffer.appendSliceForTest("response");
   buffer.addDrainTracker([&drained]() { drained = true; });
   buffer.addBufferFragment(*Buffer::OwnedBufferFragmentImpl::create(
-                                absl::string_view(),
+                                absl::string_view("", 0),
                                 [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
                                   released = true;
                                   delete fragment;

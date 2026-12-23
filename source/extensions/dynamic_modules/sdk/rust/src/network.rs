@@ -339,10 +339,11 @@ pub trait EnvoyNetworkFilter {
   /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and neither the
   /// connection's buffer limit nor a stream's memory account counts what the filter keeps, so
   /// bound it. A filter that keeps read slices can call [`EnvoyNetworkFilter::read_disable`] until
-  /// it drops some. A slice keeps the whole allocation its producer made, which is 16 KiB for a
-  /// socket or TLS read even of one byte, and can be far larger than its bytes when a filter or a
-  /// codec added them in one block that was partly drained since. The filter sees only the bytes,
-  /// so a filter that bounds its memory closely copies the bytes it keeps out and drops the slices.
+  /// it drops some. A slice keeps the whole allocation behind it, which is 16 KiB for a socket or
+  /// TLS read even of one byte, whole 4 KiB pages for a copied fragment, and can be far larger than
+  /// its bytes when a filter or a codec added them in one block that was partly drained since. The
+  /// filter sees only the bytes, so a filter that bounds its memory closely copies the bytes it
+  /// keeps out and drops the slices.
   ///
   /// This is valid wherever [`EnvoyNetworkFilter::get_read_buffer_chunks`] is.
   fn take_read_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;
@@ -351,8 +352,10 @@ pub trait EnvoyNetworkFilter {
   /// [`EnvoyNetworkFilter::take_read_buffer_front_slice`] does for the read buffer. The write
   /// buffer exists only during [`NetworkFilter::on_write`], so this returns `None` outside it. A
   /// take runs the slice's drain trackers as a drain does, so the codec that wrote the bytes counts
-  /// them as sent, such as for its flood protection, while the filter still holds them, and a
-  /// filter that keeps write slices bounds them itself.
+  /// them as sent, such as for its flood protection, while the filter still holds them. Kept write
+  /// slices never reach the connection's write buffer either, so its high watermark does not pause
+  /// the writer, and a filter that keeps them stops taking once it holds its budget, or closes the
+  /// connection.
   fn take_write_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;
 
   /// Prepend data to the beginning of the read buffer.
