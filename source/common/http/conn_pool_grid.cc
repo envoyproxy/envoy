@@ -112,6 +112,17 @@ bool ConnectivityGrid::WrapperCallbacks::shouldAttemptSecondHttp3Connection() {
   if (grid_.destroying_) {
     return false;
   }
+  // Don't start a new attempt if the caller's ResponseDecoder is no longer alive (for example,
+  // after a concurrent TCP attempt succeeded and the request completed while primary HTTP/3
+  // remained pending). When ResponseDecoderHandle is disabled, fall back to checking whether the
+  // caller has already been notified.
+  if (decoder_handle_ != nullptr) {
+    if (!decoder_handle_->get().has_value()) {
+      return false;
+    }
+  } else if (hasNotifiedCaller()) {
+    return false;
+  }
   // Make sure each wrapper callbacks only tries HTTP/3 alternate addresses
   // once.
   if (has_tried_http3_alternate_address_) {
