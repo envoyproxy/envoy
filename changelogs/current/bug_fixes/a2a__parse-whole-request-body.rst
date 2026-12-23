@@ -1,7 +1,9 @@
 Updated the :ref:`A2A filter <config_http_filters_a2a>` to parse the whole request body instead of
-stopping once the fields for the request's method were collected. A key repeated after that point,
-such as a second ``method``, was never parsed, so the dynamic metadata kept the earlier value while
-a last-key-wins upstream acted on the later one. Parsing now finishes when the root JSON object
-closes, and a repeated key updates the extracted value. A body larger than
-``max_request_body_size`` is now rejected with ``413`` even when the extracted fields come before
-the limit.
+stopping once the fields for the request's method were collected, so its dynamic metadata matches
+what a last-key-wins upstream acts on. A repeated key now replaces the earlier value, including a
+repeated object or list such as ``params``, and the last ``jsonrpc`` and ``method`` decide whether
+the request is valid. Each value is stored under its own key, so a key containing ``.`` or an object
+with an empty key no longer overwrites another field. Parsing completes at the end of the stream, so
+bytes after the root JSON object are rejected with ``400``, and a body larger than
+``max_request_body_size`` is rejected with ``413`` even when the root object closes before the
+limit.

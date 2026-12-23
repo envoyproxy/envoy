@@ -516,10 +516,9 @@ TEST_F(A2aFilterTest, RepeatedParamsObjectReplacesEarlierCopy) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
-  Buffer::OwnedImpl buffer(
-      R"({"jsonrpc":"2.0","id":1,"method":"message/send",)"
-      R"("params":{"metadata":{"authentication":{"role":"admin"}}},)"
-      R"("params":{"message":{"role":"user","messageId":"m1"}}})");
+  Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"message/send",)"
+                           R"("params":{"metadata":{"authentication":{"role":"admin"}}},)"
+                           R"("params":{"message":{"role":"user","messageId":"m1"}}})");
   Protobuf::Struct captured;
   EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
   EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
@@ -556,6 +555,43 @@ TEST_F(A2aFilterTest, RepeatedListReplacesEarlierCopy) {
                           .list_value();
   ASSERT_EQ(1, parts.values_size());
   EXPECT_EQ("second", parts.values(0).struct_value().fields().at("text").string_value());
+}
+
+// An object with an empty key does not end its parent object, so the fields after it stay in
+// "params" instead of overwriting top-level fields such as "method".
+TEST_F(A2aFilterTest, EmptyKeyObjectDoesNotMoveFieldsToRoot) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get",)"
+                           R"("params":{"":{},"id":"t1","method":"tasks/cancel"}})");
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+
+  EXPECT_EQ("tasks/get", captured.fields().at("method").string_value());
+  EXPECT_EQ(1, captured.fields().at("id").number_value());
+  EXPECT_EQ("t1", captured.fields().at("params").struct_value().fields().at("id").string_value());
+}
+
+// A key that contains a "." is its own key, so it cannot overwrite a field whose name follows the
+// last ".".
+TEST_F(A2aFilterTest, DottedKeyDoesNotOverwriteField) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get",)"
+                           R"("params":{"id":"t1","x.id":"t2"},"x.method":"tasks/cancel"})");
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+
+  EXPECT_EQ("tasks/get", captured.fields().at("method").string_value());
+  EXPECT_EQ("t1", captured.fields().at("params").struct_value().fields().at("id").string_value());
 }
 
 // Bytes after the root object are still parsed, so a body that is not a single JSON value is
@@ -634,8 +670,7 @@ TEST_F(A2aFilterTest, RootObjectEndingAtLimit) {
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
     Buffer::OwnedImpl first(json);
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark,
-              filter_->decodeData(first, false));
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(first, false));
 
     Buffer::OwnedImpl second(more_bytes ? " " : "");
     if (more_bytes) {

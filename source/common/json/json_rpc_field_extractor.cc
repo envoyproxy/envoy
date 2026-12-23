@@ -12,7 +12,7 @@ JsonRpcFieldExtractor::JsonRpcFieldExtractor(Protobuf::Struct& metadata,
                                              const JsonRpcParserConfig& config)
     : root_metadata_(metadata), config_(config) {
   // Start with temp storage
-  context_stack_.push({&temp_storage_, nullptr, ""});
+  context_stack_.push({&temp_storage_, nullptr});
 }
 
 JsonRpcFieldExtractor* JsonRpcFieldExtractor::StartObject(absl::string_view name) {
@@ -23,27 +23,18 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::StartObject(absl::string_view name
 
   depth_++;
 
-  if (!name.empty()) {
-    path_stack_.push_back(std::string(name));
-    // Update cached path
-    if (!current_path_cache_.empty()) {
-      current_path_cache_ += ".";
-    }
-    current_path_cache_ += name;
-  }
-
+  // Push exactly one frame for every object, so EndObject always pops the matching one. An object
+  // with an empty key ({"": {}}) gets its own frame instead of popping its parent's.
   if (context_stack_.top().is_list()) {
     auto* nested = context_stack_.top().list_ptr->add_values()->mutable_struct_value();
-    context_stack_.push({nested, nullptr, ""});
-  } else if (context_stack_.top().struct_ptr) {
-    if (!name.empty()) {
-      auto& field = (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)];
-      // A repeated key replaces the earlier value instead of merging into it (last key wins).
-      field.Clear();
-      context_stack_.push({field.mutable_struct_value(), nullptr, std::string(name)});
-    } else if (depth_ == 1) {
-      context_stack_.push({&temp_storage_, nullptr, ""});
-    }
+    context_stack_.push({nested, nullptr});
+  } else if (depth_ == 1) {
+    context_stack_.push({&temp_storage_, nullptr});
+  } else {
+    auto& field = (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)];
+    // A repeated key replaces the earlier value instead of merging into it (last key wins).
+    field.Clear();
+    context_stack_.push({field.mutable_struct_value(), nullptr});
   }
   return this;
 }
@@ -54,16 +45,6 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::EndObject() {
   }
   if (depth_ > 0) {
     depth_--;
-    if (!path_stack_.empty()) {
-      // Update cached path before removing from stack
-      size_t last_dot = current_path_cache_.rfind('.');
-      if (last_dot != std::string::npos) {
-        current_path_cache_.resize(last_dot);
-      } else {
-        current_path_cache_.clear();
-      }
-      path_stack_.pop_back();
-    }
     if (context_stack_.size() > 1) {
       context_stack_.pop();
     }
@@ -90,22 +71,14 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::StartList(absl::string_view name) 
     return this;
   }
 
-  if (!name.empty()) {
-    path_stack_.push_back(std::string(name));
-    if (!current_path_cache_.empty()) {
-      current_path_cache_ += ".";
-    }
-    current_path_cache_ += name;
-  }
-
   if (context_stack_.top().is_list()) {
     auto* list = context_stack_.top().list_ptr->add_values()->mutable_list_value();
-    context_stack_.push({nullptr, list, ""});
-  } else if (context_stack_.top().struct_ptr) {
+    context_stack_.push({nullptr, list});
+  } else {
     auto& field = (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)];
     // A repeated key replaces the earlier list instead of appending to it (last key wins).
     field.Clear();
-    context_stack_.push({nullptr, field.mutable_list_value(), std::string(name)});
+    context_stack_.push({nullptr, field.mutable_list_value()});
   }
 
   return this;
@@ -118,36 +91,13 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::EndList() {
     }
     return this;
   }
-  if (!path_stack_.empty() && context_stack_.top().is_list()) {
-    size_t last_dot = current_path_cache_.rfind('.');
-    if (last_dot != std::string::npos) {
-      current_path_cache_.resize(last_dot);
-    } else {
-      current_path_cache_.clear();
-    }
-    path_stack_.pop_back();
+  if (parsing_complete_) {
+    return this;
   }
   if (context_stack_.size() > 1) {
     context_stack_.pop();
   }
   return this;
-}
-
-std::string JsonRpcFieldExtractor::buildFullPath(absl::string_view name) const {
-  std::string full_path;
-  if (!name.empty()) {
-    if (!current_path_cache_.empty()) {
-      full_path.reserve(current_path_cache_.size() + 1 + name.size());
-      full_path = current_path_cache_;
-      full_path += ".";
-      full_path += name;
-    } else {
-      full_path = std::string(name);
-    }
-  } else {
-    full_path = current_path_cache_;
-  }
-  return full_path;
 }
 
 JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderString(absl::string_view name,
@@ -156,13 +106,12 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderString(absl::string_view nam
   if (array_depth_ > 0 || parsing_complete_) {
     return this;
   }
-  std::string full_path = buildFullPath(name);
-  ENVOY_LOG_MISC(debug, "render string name {} path {}, value {}", name, full_path, value);
+  ENVOY_LOG_MISC(debug, "render string name {}, value {}", name, value);
 
   // Store in temp storage
   Protobuf::Value proto_value;
   proto_value.set_string_value(std::string(value));
-  storeField(full_path, proto_value);
+  storeField(name, proto_value);
   return this;
 }
 
@@ -175,11 +124,9 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderBool(absl::string_view name,
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_bool_value(value);
-  storeField(full_path, proto_value);
+  storeField(name, proto_value);
   return this;
 }
 
@@ -200,11 +147,9 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderInt64(absl::string_view name
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_number_value(static_cast<double>(value));
-  storeField(full_path, proto_value);
+  storeField(name, proto_value);
   return this;
 }
 
@@ -217,11 +162,9 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderUint64(absl::string_view nam
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_number_value(static_cast<double>(value));
-  storeField(full_path, proto_value);
+  storeField(name, proto_value);
   return this;
 }
 
@@ -235,11 +178,9 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderDouble(absl::string_view nam
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_number_value(value);
-  storeField(full_path, proto_value);
+  storeField(name, proto_value);
   return this;
 }
 
@@ -256,11 +197,9 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderNull(absl::string_view name)
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_null_value(Protobuf::NULL_VALUE);
-  storeField(full_path, proto_value);
+  storeField(name, proto_value);
   return this;
 }
 
@@ -269,20 +208,16 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderBytes(absl::string_view name
   return RenderString(name, value);
 }
 
-void JsonRpcFieldExtractor::storeField(const std::string& path, const Protobuf::Value& value) {
+void JsonRpcFieldExtractor::storeField(absl::string_view name, const Protobuf::Value& value) {
   if (context_stack_.empty()) {
     return;
   }
-  // Store in nested structure in temp storage
+  // Store in nested structure in temp storage. The value is stored under its own key name, so a
+  // key that contains a "." (such as "x.id") is not mistaken for a nested path ("id").
   if (context_stack_.top().is_list()) {
     *context_stack_.top().list_ptr->add_values() = value;
-  } else if (context_stack_.top().struct_ptr) {
-    auto* current = context_stack_.top().struct_ptr;
-    size_t last_dot = path.rfind('.');
-    std::string field_name = (last_dot != std::string::npos) ? path.substr(last_dot + 1) : path;
-    if (!field_name.empty()) {
-      (*current->mutable_fields())[field_name] = value;
-    }
+  } else if (context_stack_.top().struct_ptr && !name.empty()) {
+    (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)] = value;
   }
 }
 

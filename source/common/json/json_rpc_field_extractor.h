@@ -56,8 +56,8 @@ public:
   const std::string& getMethod() const { return method_; }
 
 protected:
-  // Stores a field in temporary storage
-  void storeField(const std::string& path, const Protobuf::Value& value);
+  // Stores a field in temporary storage under its key name
+  void storeField(absl::string_view name, const Protobuf::Value& value);
 
   // Data migration helpers
   void copySelectedFields();
@@ -65,9 +65,6 @@ protected:
 
   // Validation
   void validateRequiredFields();
-
-  // Path helper
-  std::string buildFullPath(absl::string_view name) const;
 
   // Check if it is a valid JSON-RPC request or response.
   void checkValidJsonRpc(absl::string_view name,
@@ -89,14 +86,10 @@ protected:
   struct NestedContext {
     Protobuf::Struct* struct_ptr{nullptr};
     Protobuf::ListValue* list_ptr{nullptr};
-    std::string field_name;
     // NOLINTNEXTLINE(readability-identifier-naming)
     bool is_list() const { return list_ptr != nullptr; }
   };
   std::stack<NestedContext> context_stack_;
-
-  // Current path tracking (e.g., {"params", "user", "id"})
-  std::vector<std::string> path_stack_;
 
   // Fields copied to the final metadata
   absl::flat_hash_set<std::string> extracted_fields_;
@@ -117,9 +110,6 @@ protected:
 
   int depth_{0};
   int array_depth_{0};
-
-  // Cache for path building
-  std::string current_path_cache_;
 };
 
 } // namespace Json

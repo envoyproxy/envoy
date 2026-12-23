@@ -344,12 +344,13 @@ TEST_F(JsonRpcFieldExtractorTest, RepeatedListReplacesEarlierList) {
   extractor.RenderInt32("id", 7);
   extractor.EndObject();
 
-  EXPECT_THAT(metadata.fields(),
-              UnorderedElementsAre(
-                  IsStructString("jsonrpc", "2.0"), IsStructString("method", "method_list"),
-                  IsStructNumber("id", 7),
-                  IsStructStruct("params", UnorderedElementsAre(IsStructList(
-                                               "list", ElementsAre(IsStructValueString("second0")))))));
+  EXPECT_THAT(
+      metadata.fields(),
+      UnorderedElementsAre(
+          IsStructString("jsonrpc", "2.0"), IsStructString("method", "method_list"),
+          IsStructNumber("id", 7),
+          IsStructStruct("params", UnorderedElementsAre(IsStructList(
+                                       "list", ElementsAre(IsStructValueString("second0")))))));
 }
 
 TEST_F(JsonRpcFieldExtractorTest, LaterInvalidJsonRpcVersionMakesRequestInvalid) {
@@ -420,6 +421,57 @@ TEST_F(JsonRpcFieldExtractorTest, LaterStringMethodReplacesNonStringMethod) {
   EXPECT_THAT(metadata.fields(),
               UnorderedElementsAre(IsStructString("jsonrpc", "2.0"),
                                    IsStructString("method", "method1"), IsStructNumber("id", 1)));
+}
+
+TEST_F(JsonRpcFieldExtractorTest, EmptyKeyObjectKeepsParentObject) {
+  ExtractorTestJsonRpcParserConfig config;
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.RenderString("method", "method1");
+  extractor.StartObject("params");
+  // An object with an empty key must not end the enclosing "params" object.
+  extractor.StartObject("");
+  extractor.EndObject();
+  extractor.RenderString("param1", "value1");
+  extractor.RenderString("method", "method2");
+  extractor.EndObject();
+  extractor.RenderInt32("id", 1);
+  extractor.EndObject();
+
+  EXPECT_EQ("method1", extractor.getMethod());
+  EXPECT_THAT(metadata.fields(),
+              UnorderedElementsAre(IsStructString("jsonrpc", "2.0"),
+                                   IsStructString("method", "method1"), IsStructNumber("id", 1),
+                                   IsStructStruct("params", UnorderedElementsAre(IsStructString(
+                                                                "param1", "value1")))));
+}
+
+TEST_F(JsonRpcFieldExtractorTest, DottedKeyIsNotANestedPath) {
+  ExtractorTestJsonRpcParserConfig config;
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.RenderString("method", "method1");
+  extractor.StartObject("params");
+  extractor.RenderString("param1", "value1");
+  // Keys that contain a "." are distinct keys, not the paths "params.param1" or "id".
+  extractor.RenderString("x.param1", "other");
+  extractor.EndObject();
+  extractor.RenderInt32("id", 1);
+  extractor.RenderString("params.param1", "other");
+  extractor.RenderString("x.id", "other");
+  extractor.EndObject();
+
+  EXPECT_THAT(metadata.fields(),
+              UnorderedElementsAre(IsStructString("jsonrpc", "2.0"),
+                                   IsStructString("method", "method1"), IsStructNumber("id", 1),
+                                   IsStructStruct("params", UnorderedElementsAre(IsStructString(
+                                                                "param1", "value1")))));
 }
 
 TEST_F(JsonRpcFieldExtractorTest, InvalidJsonRpcMissingVersion) {
