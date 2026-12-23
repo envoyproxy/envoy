@@ -102,6 +102,7 @@ fn metadata_path_to_abi(
 /// The object is created when the corresponding Envoy Http filter config is created, and it is
 /// dropped when the corresponding Envoy Http filter config is destroyed. Therefore, the
 /// implementation is recommended to implement the [`Drop`] trait to handle the necessary cleanup.
+/// Envoy drops the object on the main thread.
 ///
 /// Implementations must also be `Sync` since they are accessed from worker threads.
 pub trait HttpFilterConfig<EHF: EnvoyHttpFilter>: Sync {

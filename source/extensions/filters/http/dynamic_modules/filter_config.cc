@@ -19,6 +19,22 @@ namespace Extensions {
 namespace DynamicModules {
 namespace HttpFilters {
 
+namespace {
+
+// Deletes a configuration on the main thread, where its destroy hook runs and its callouts and
+// streams belong. A worker can release the last reference, for example when a stream outlives a
+// configuration update. The main dispatcher outlives every worker, and unlike a posted callback,
+// what it is handed for deletion is also deleted when it shuts down.
+void deleteOnMainThread(const Event::DispatcherThreadDeletable* config,
+                        Event::Dispatcher& main_dispatcher) {
+  Event::DispatcherThreadDeletableConstPtr config_to_delete(config);
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    main_dispatcher.deleteInDispatcherThread(std::move(config_to_delete));
+  }
+}
+
+} // namespace
+
 absl::string_view
 ThreadLocalMetricVecCache::makeKey(size_t id,
                                    const envoy_dynamic_module_type_module_buffer* label_values,
@@ -260,24 +276,7 @@ DynamicModuleHttpFilterConfig::~DynamicModuleHttpFilterConfig() {
 }
 
 DynamicModuleHttpPerRouteFilterConfig::~DynamicModuleHttpPerRouteFilterConfig() {
-  if (main_dispatcher_.isThreadSafe()) {
-    (*destroy_)(config_);
-    return;
-  }
-  // The module builds its per-route configuration on the main thread, and the destroy hook is
-  // documented to run there as well: a module is free to use configuration callbacks from it, and
-  // those require the main thread. A route configuration can be released on a worker thread when
-  // an RDS update replaces it, so hand the in-module configuration to the main dispatcher, along
-  // with the module handle that has to outlive the call.
-  //
-  // If the main dispatcher has already exited then the posted callback is destroyed together with
-  // the dispatcher and the hook runs at that point instead, still on the main thread.
-  main_dispatcher_.post(
-      [config = config_, destroy = destroy_, module = std::move(dynamic_module_)]() mutable {
-        (*destroy)(config);
-        // The module is unloaded only after its destroy hook has returned.
-        module.reset();
-      });
+  (*destroy_)(config_);
 }
 
 absl::StatusOr<DynamicModuleHttpPerRouteFilterConfigConstSharedPtr>
@@ -301,8 +300,12 @@ newDynamicModuleHttpPerRouteConfig(const absl::string_view filter_name,
     return absl::InvalidArgumentError("Failed to initialize per-route dynamic module");
   }
 
-  return std::make_shared<const DynamicModuleHttpPerRouteFilterConfig>(
-      filter_config_envoy_ptr, destroy.value(), std::move(dynamic_module), main_dispatcher);
+  return DynamicModuleHttpPerRouteFilterConfigConstSharedPtr(
+      new DynamicModuleHttpPerRouteFilterConfig(filter_config_envoy_ptr, destroy.value(),
+                                                std::move(dynamic_module)),
+      [&main_dispatcher](const DynamicModuleHttpPerRouteFilterConfig* config) {
+        deleteOnMainThread(config, main_dispatcher);
+      });
 }
 
 absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilterConfig(
@@ -424,9 +427,13 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   auto on_local_reply = dynamic_module->getFunctionPointer<OnHttpFilterLocalReplyType>(
       "envoy_dynamic_module_on_http_filter_local_reply");
 
-  auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
-      filter_name, filter_config, metrics_namespace, std::move(dynamic_module), stats_scope,
-      context, init_manager, load_shed_point_provider);
+  auto config = DynamicModuleHttpFilterConfigSharedPtr(
+      new DynamicModuleHttpFilterConfig(filter_name, filter_config, metrics_namespace,
+                                        std::move(dynamic_module), stats_scope, context,
+                                        init_manager, load_shed_point_provider),
+      [](DynamicModuleHttpFilterConfig* config) {
+        deleteOnMainThread(config, config->main_thread_dispatcher_);
+      });
   config->scheduler_target_->initialize(config->main_thread_dispatcher_, config);
 
   const void* filter_config_envoy_ptr = (*constructor.value())(

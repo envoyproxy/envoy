@@ -6,6 +6,7 @@
 #include <string>
 #include <tuple>
 
+#include "envoy/event/dispatcher_thread_deletable.h"
 #include "envoy/init/manager.h"
 #include "envoy/secret/secret_provider.h"
 #include "envoy/server/factory_context.h"
@@ -166,6 +167,7 @@ private:
  */
 class DynamicModuleHttpFilterConfig
     : public std::enable_shared_from_this<DynamicModuleHttpFilterConfig>,
+      public Event::DispatcherThreadDeletable,
       public Logger::Loggable<Logger::Id::dynamic_modules> {
 public:
   /**
@@ -189,7 +191,7 @@ public:
       OptRef<Init::Manager> init_manager = std::nullopt,
       OptRef<Server::LoadShedPointProvider> load_shed_point_provider = std::nullopt);
 
-  ~DynamicModuleHttpFilterConfig();
+  ~DynamicModuleHttpFilterConfig() override;
 
   // The corresponding in-module configuration.
   envoy_dynamic_module_type_http_filter_config_module_ptr in_module_config_ = nullptr;
@@ -521,15 +523,14 @@ private:
 using DynamicModuleHttpFilterConfigScheduler =
     DynamicModuleScheduler<DynamicModuleHttpFilterConfig>;
 
-class DynamicModuleHttpPerRouteFilterConfig : public Router::RouteSpecificFilterConfig {
+class DynamicModuleHttpPerRouteFilterConfig : public Router::RouteSpecificFilterConfig,
+                                              public Event::DispatcherThreadDeletable {
 public:
   DynamicModuleHttpPerRouteFilterConfig(
       envoy_dynamic_module_type_http_filter_config_module_ptr config,
       OnHttpPerRouteConfigDestroyType destroy,
-      Extensions::DynamicModules::DynamicModulePtr dynamic_module,
-      Event::Dispatcher& main_dispatcher)
-      : config_(config), destroy_(destroy), dynamic_module_(std::move(dynamic_module)),
-        main_dispatcher_(main_dispatcher) {}
+      Extensions::DynamicModules::DynamicModulePtr dynamic_module)
+      : config_(config), destroy_(destroy), dynamic_module_(std::move(dynamic_module)) {}
   ~DynamicModuleHttpPerRouteFilterConfig() override;
 
   envoy_dynamic_module_type_http_filter_config_module_ptr config_;
@@ -537,7 +538,6 @@ public:
 private:
   OnHttpPerRouteConfigDestroyType destroy_;
   Extensions::DynamicModules::DynamicModulePtr dynamic_module_;
-  Event::Dispatcher& main_dispatcher_;
 };
 
 using DynamicModuleHttpFilterConfigSharedPtr = std::shared_ptr<DynamicModuleHttpFilterConfig>;
