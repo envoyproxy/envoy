@@ -235,6 +235,27 @@ TEST_F(PeakEwmaConfigTest, InitializeAttachesHostDataOnMainThread) {
   EXPECT_TRUE(added_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
 }
 
+// The thread aware load balancer sizes each host's RTT ring from the configured
+// max_samples_per_host.
+TEST_F(PeakEwmaConfigTest, InitializeSizesHostDataFromConfig) {
+  Factory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  PeakEwmaLbProto proto;
+  proto.mutable_max_samples_per_host()->set_value(10);
+  auto config_result = factory.loadConfig(context, proto);
+  ASSERT_TRUE(config_result.ok());
+
+  auto host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.getMockHostSet(0)->hosts_ = {host};
+
+  auto talb = factory.create(OptRef<const Upstream::LoadBalancerConfig>(*config_result.value()),
+                             *cluster_info_, priority_set_, runtime_, random_, time_source_);
+  ASSERT_TRUE(talb->initialize().ok());
+  ASSERT_TRUE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+  EXPECT_EQ(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>()->max_samples_, 10);
+  EXPECT_FALSE(talb->factory()->recreateOnHostChangeDeprecated());
+}
+
 // A worker load balancer picks from the worker's own priority set and never adds host data, since
 // every worker shares the hosts and HostDescription::addLbPolicyData is not thread safe.
 TEST_F(PeakEwmaConfigTest, WorkerLoadBalancerUsesWorkerPrioritySetAndAddsNoHostData) {

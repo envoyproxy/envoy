@@ -35,8 +35,7 @@ Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
   const size_t max_samples =
       maxSamplesPerHost(config != nullptr ? config->lb_config_ : default_config);
   return std::make_unique<PeakEwmaThreadAwareLoadBalancer>(
-      std::make_shared<PeakEwmaLbFactory>(lb_config, cluster_info, priority_set, runtime, random,
-                                          time_source),
+      std::make_shared<PeakEwmaLbFactory>(lb_config, cluster_info, runtime, random, time_source),
       priority_set, max_samples);
 }
 
