@@ -1,6 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "envoy/event/dispatcher.h"
 #include "envoy/server/resource_monitor.h"
@@ -174,6 +177,49 @@ public:
 private:
   const DynamicModuleResourceMonitorConfigSharedPtr config_;
 };
+
+/**
+ * Resource monitor that reports the memory of a dynamic module, which the module reports through
+ * envoy_dynamic_module_on_program_get_memory_usage, relative to a heap size. It calls none of the
+ * resource monitor event hooks of the module. Logs a warning on the first refresh that the module
+ * does not report.
+ */
+class DynamicModuleMemoryResourceMonitor : public Server::SynchronousFeedbackResourceMonitor {
+public:
+  DynamicModuleMemoryResourceMonitor(Extensions::DynamicModules::DynamicModulePtr dynamic_module,
+                                     uint64_t max_heap_size_bytes)
+      : dynamic_module_(std::move(dynamic_module)), max_heap_size_bytes_(max_heap_size_bytes) {}
+
+  // Server::SynchronousFeedbackResourceMonitor
+  Server::ResourceUsage getResourceUsage() override;
+  void updateResourceUsage(Server::ResourceUpdateCallbacks& callbacks) override;
+
+private:
+  // Returns the pressure that the module reports now, or nullopt if the module does not report its
+  // memory.
+  std::optional<double> readResourcePressure() const;
+
+  const Extensions::DynamicModules::DynamicModulePtr dynamic_module_;
+  const uint64_t max_heap_size_bytes_;
+  // The pressure of the last successful refresh, which a load shed point reads when the module does
+  // not report, since it cannot fail its check. Only the main thread writes it, so the workers that
+  // read it at each decision never write its cache line.
+  std::atomic<double> last_resource_pressure_{0};
+  // Only the main thread refreshes the resource.
+  bool warned_module_does_not_report_{false};
+};
+
+/**
+ * Creates a resource monitor that reports the memory of a dynamic module. Must be called on the
+ * main thread.
+ * @param dynamic_module the loaded dynamic module.
+ * @param max_heap_size_bytes the heap size that the pressure is relative to, greater than 0.
+ * @return the resource monitor, or an error if the module does not export
+ * envoy_dynamic_module_on_program_get_memory_usage.
+ */
+absl::StatusOr<Server::ResourceMonitorPtr>
+newDynamicModuleMemoryResourceMonitor(Extensions::DynamicModules::DynamicModulePtr dynamic_module,
+                                      uint64_t max_heap_size_bytes);
 
 } // namespace DynamicModules
 } // namespace ResourceMonitors

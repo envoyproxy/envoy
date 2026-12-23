@@ -1,0 +1,14 @@
+overload_manager:
+  resource_monitors:
+  - name: "queue_latency"
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+      dynamic_module_config:
+        name: "my_module"
+      resource_monitor_name: "latency"
+  loadshed_points:
+  - name: "envoy.load_shed_points.http_connection_manager_decode_headers"
+    triggers:
+    - name: "queue_latency"
+      threshold:
+        value: 0.9

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <limits>
 #include <string>
 #include <thread>
@@ -8,6 +9,7 @@
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -400,6 +402,145 @@ TEST_F(DynamicModuleSynchronousFeedbackResourceMonitorTest, IgnoresAcceptedLoadW
   config_->on_load_accepted_ = nullptr;
   monitor_->onLoadAccepted("envoy.load_shed_points.tcp_listener_accept");
   EXPECT_TRUE(accepted_load_shed_points.empty());
+}
+
+class DynamicModuleMemoryResourceMonitorTest : public testing::Test {
+public:
+  static constexpr uint64_t MaxHeapSizeBytes = 4096;
+
+  void SetUp() override {
+    auto dynamic_module = Extensions::DynamicModules::newDynamicModule(
+        Extensions::DynamicModules::testSharedObjectPath("program_memory_usage", "c"),
+        /*do_not_close=*/false);
+    ASSERT_OK(dynamic_module.status());
+    auto set_memory_usage =
+        dynamic_module.value()->getFunctionPointer<void (*)(bool, uint64_t, uint64_t)>(
+            "set_memory_usage");
+    ASSERT_OK(set_memory_usage.status());
+    // The monitor keeps the module loaded, so the setter stays valid.
+    set_memory_usage_ = set_memory_usage.value();
+    auto monitor =
+        newDynamicModuleMemoryResourceMonitor(std::move(dynamic_module.value()), MaxHeapSizeBytes);
+    ASSERT_OK(monitor.status());
+    owned_monitor_ = std::move(monitor.value());
+    monitor_ = dynamic_cast<Server::SynchronousFeedbackResourceMonitor*>(owned_monitor_.get());
+    ASSERT_NE(nullptr, monitor_);
+  }
+
+  void reportReservedBytes(uint64_t reserved_bytes) {
+    set_memory_usage_(/*tracks=*/true, reserved_bytes, /*refused=*/0);
+  }
+  void stopReporting() { set_memory_usage_(/*tracks=*/false, 0, 0); }
+
+  testing::StrictMock<MockResourceUpdateCallbacks> callbacks_;
+  void (*set_memory_usage_)(bool, uint64_t, uint64_t){nullptr};
+  Server::ResourceMonitorPtr owned_monitor_;
+  Server::SynchronousFeedbackResourceMonitor* monitor_{nullptr};
+};
+
+TEST_F(DynamicModuleMemoryResourceMonitorTest, ReportsReservedBytesOverHeapSize) {
+  for (const auto& [reserved_bytes, expected] :
+       std::vector<std::pair<uint64_t, double>>{{1024, 0.25}, {0, 0}, {4096, 1}, {3 * 4096, 1}}) {
+    SCOPED_TRACE(reserved_bytes);
+    reportReservedBytes(reserved_bytes);
+    EXPECT_EQ(Server::ResourceUsage{expected}, monitor_->getResourceUsage());
+    // The refresh reads the same pressure.
+    EXPECT_CALL(callbacks_, onSuccess(Server::ResourceUsage{expected}));
+    monitor_->updateResourceUsage(callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&callbacks_);
+  }
+}
+
+TEST_F(DynamicModuleMemoryResourceMonitorTest, FailsUpdateWhenModuleDoesNotReport) {
+  reportReservedBytes(1024);
+  EXPECT_CALL(callbacks_, onSuccess(Server::ResourceUsage{0.25}));
+  monitor_->updateResourceUsage(callbacks_);
+
+  stopReporting();
+  EXPECT_CALL(callbacks_, onFailure(HasStatus(absl::StatusCode::kInternal,
+                                              "the module does not report its memory usage")));
+  monitor_->updateResourceUsage(callbacks_);
+}
+
+TEST_F(DynamicModuleMemoryResourceMonitorTest, KeepsLastRefreshedPressureWhenModuleDoesNotReport) {
+  // Before the first successful refresh, a load shed point reads no pressure.
+  stopReporting();
+  EXPECT_EQ(Server::ResourceUsage{0}, monitor_->getResourceUsage());
+
+  reportReservedBytes(2048);
+  EXPECT_CALL(callbacks_, onSuccess(Server::ResourceUsage{0.5}));
+  monitor_->updateResourceUsage(callbacks_);
+  stopReporting();
+  EXPECT_EQ(Server::ResourceUsage{0.5}, monitor_->getResourceUsage());
+
+  // A read on the shed path does not record its pressure, so only a refresh moves the fallback.
+  reportReservedBytes(3072);
+  EXPECT_EQ(Server::ResourceUsage{0.75}, monitor_->getResourceUsage());
+  stopReporting();
+  EXPECT_EQ(Server::ResourceUsage{0.5}, monitor_->getResourceUsage());
+
+  // A failed refresh keeps it as well.
+  EXPECT_CALL(callbacks_, onFailure(_));
+  monitor_->updateResourceUsage(callbacks_);
+  EXPECT_EQ(Server::ResourceUsage{0.5}, monitor_->getResourceUsage());
+}
+
+TEST_F(DynamicModuleMemoryResourceMonitorTest, WarnsOnceWhenModuleDoesNotReport) {
+  reportReservedBytes(1024);
+  EXPECT_CALL(callbacks_, onSuccess(_));
+  EXPECT_LOG_NOT_CONTAINS("warn", "does not report its memory usage",
+                          monitor_->updateResourceUsage(callbacks_));
+
+  stopReporting();
+  EXPECT_CALL(callbacks_, onFailure(_)).Times(2);
+  EXPECT_LOG_CONTAINS("warn",
+                      "The dynamic module of a memory resource monitor does not report its memory "
+                      "usage, so the monitor keeps the pressure of its last successful refresh, or "
+                      "0 before one, until it does. Either the module never registered a memory "
+                      "usage source, such as with memory::report_memory_usage in the Rust SDK, it "
+                      "has not allocated memory yet, or it stopped reporting",
+                      monitor_->updateResourceUsage(callbacks_));
+  EXPECT_LOG_NOT_CONTAINS("warn", "does not report its memory usage",
+                          monitor_->updateResourceUsage(callbacks_));
+}
+
+TEST_F(DynamicModuleMemoryResourceMonitorTest, ConcurrentReadsSeeReportedPressures) {
+  // Workers read the pressure while the module alternates between two reports and no report, so
+  // every read is one of the two reported pressures. It also gives TSan concurrent reads of the
+  // hook and of the last pressure. A refresh first records a reported pressure as the last one, so
+  // a read while the module does not report never sees the initial 0.
+  reportReservedBytes(1024);
+  EXPECT_CALL(callbacks_, onSuccess(Server::ResourceUsage{0.25}));
+  monitor_->updateResourceUsage(callbacks_);
+  std::vector<std::thread> workers;
+  std::atomic<int> unexpected_reads{0};
+  for (int worker = 0; worker < 4; ++worker) {
+    workers.emplace_back([this, &unexpected_reads] {
+      for (int read = 0; read < 10000; ++read) {
+        const double resource_pressure = monitor_->getResourceUsage().resource_pressure_;
+        if (resource_pressure != 0.25 && resource_pressure != 0.75) {
+          ++unexpected_reads;
+        }
+      }
+    });
+  }
+  for (int report = 0; report < 1000; ++report) {
+    switch (report % 3) {
+    case 0:
+      reportReservedBytes(3072);
+      break;
+    case 1:
+      stopReporting();
+      break;
+    default:
+      reportReservedBytes(1024);
+      break;
+    }
+  }
+  for (std::thread& worker : workers) {
+    worker.join();
+  }
+  EXPECT_EQ(0, unexpected_reads.load());
 }
 
 } // namespace

@@ -10,3 +10,11 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
 }
 
 int get_init_calls(void) { return atomic_load(&init_calls); }
+
+// Reports memory even after the failed init, so that a test can check that Envoy does not ask.
+bool envoy_dynamic_module_on_program_get_memory_usage(
+    envoy_dynamic_module_type_memory_usage* usage) {
+  usage->reserved_bytes = 1;
+  usage->refused_allocations = 0;
+  return true;
+}
