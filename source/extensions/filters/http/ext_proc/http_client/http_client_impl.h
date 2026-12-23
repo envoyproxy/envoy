@@ -54,6 +54,9 @@ private:
   Server::Configuration::ServerFactoryContext& context_;
   std::shared_ptr<const Http::HttpServiceHeadersApplicator> headers_applicator_;
   Http::AsyncClient::OngoingRequest* active_request_{};
+  // The finished request whose reply is being delivered to the callbacks. Set only during that
+  // call, so that getStreamInfo() can return its stream info. It is never cancelled.
+  const Http::AsyncClient::OngoingRequest* completed_request_{};
   Envoy::Extensions::Common::ExternalProcessing::RequestCallbacks<
       envoy::service::ext_proc::v3::ProcessingResponse>* callbacks_{};
 };

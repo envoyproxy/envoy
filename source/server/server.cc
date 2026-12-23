@@ -189,60 +189,104 @@ void InstanceBase::failHealthcheck(bool fail) {
   server_stats_->live_.set(live_.load());
 }
 
-MetricSnapshotImpl::MetricSnapshotImpl(Stats::Store& store,
-                                       Upstream::ClusterManager& cluster_manager,
-                                       TimeSource& time_source) {
-  store.forEachSinkedCounter(
-      [this](std::size_t size) {
-        snapped_counters_.reserve(size);
-        counters_.reserve(size);
-      },
-      [this](Stats::Counter& counter) {
-        snapped_counters_.push_back(Stats::CounterSharedPtr(&counter));
-        counters_.push_back({counter.latch(), counter});
-      });
+namespace {
 
-  store.forEachSinkedGauge(
-      [this](std::size_t size) {
-        snapped_gauges_.reserve(size);
-        gauges_.reserve(size);
-      },
-      [this](Stats::Gauge& gauge) {
-        snapped_gauges_.push_back(Stats::GaugeSharedPtr(&gauge));
-        gauges_.push_back(gauge);
-      });
+// Local implementation of Stats::MetricSnapshot used to flush metrics to sinks. We could
+// potentially have a single class instance held in a static and have a clear() method to avoid some
+// vector constructions and reservations, but I'm not sure it's worth the extra complexity until it
+// shows up in perf traces.
+// TODO(mattklein123): One thing we probably want to do is switch from returning vectors of metrics
+//                     to a lambda based callback iteration API. This would require less vector
+//                     copying and probably be a cleaner API in general.
+class MetricSnapshotImpl : public Stats::MetricSnapshot {
+public:
+  // MetricSnapshotImpl captures a snapshot of metrics by latching the delta usage.
+  explicit MetricSnapshotImpl(Stats::Store& store, Upstream::ClusterManager& cluster_manager,
+                              TimeSource& time_source) {
+    store.forEachSinkedCounter(
+        [this](std::size_t size) {
+          snapped_counters_.reserve(size);
+          counters_.reserve(size);
+        },
+        [this](Stats::Counter& counter) {
+          snapped_counters_.push_back(Stats::CounterSharedPtr(&counter));
+          counters_.push_back({counter.latch(), counter});
+        });
 
-  store.forEachSinkedHistogram(
-      [this](std::size_t size) {
-        snapped_histograms_.reserve(size);
-        histograms_.reserve(size);
-      },
-      [this](Stats::ParentHistogram& histogram) {
-        snapped_histograms_.push_back(Stats::ParentHistogramSharedPtr(&histogram));
-        histograms_.push_back(histogram);
-      });
+    store.forEachSinkedGauge(
+        [this](std::size_t size) {
+          snapped_gauges_.reserve(size);
+          gauges_.reserve(size);
+        },
+        [this](Stats::Gauge& gauge) {
+          snapped_gauges_.push_back(Stats::GaugeSharedPtr(&gauge));
+          gauges_.push_back(gauge);
+        });
 
-  store.forEachSinkedTextReadout(
-      [this](std::size_t size) {
-        snapped_text_readouts_.reserve(size);
-        text_readouts_.reserve(size);
-      },
-      [this](Stats::TextReadout& text_readout) {
-        snapped_text_readouts_.push_back(Stats::TextReadoutSharedPtr(&text_readout));
-        text_readouts_.push_back(text_readout);
-      });
+    store.forEachSinkedHistogram(
+        [this](std::size_t size) {
+          snapped_histograms_.reserve(size);
+          histograms_.reserve(size);
+        },
+        [this](Stats::ParentHistogram& histogram) {
+          snapped_histograms_.push_back(Stats::ParentHistogramSharedPtr(&histogram));
+          histograms_.push_back(histogram);
+        });
 
-  Upstream::HostUtility::forEachHostMetric(
-      cluster_manager,
-      [this](Stats::PrimitiveCounterSnapshot&& metric) {
-        host_counters_.emplace_back(std::move(metric));
-      },
-      [this](Stats::PrimitiveGaugeSnapshot&& metric) {
-        host_gauges_.emplace_back(std::move(metric));
-      });
+    store.forEachSinkedTextReadout(
+        [this](std::size_t size) {
+          snapped_text_readouts_.reserve(size);
+          text_readouts_.reserve(size);
+        },
+        [this](Stats::TextReadout& text_readout) {
+          snapped_text_readouts_.push_back(Stats::TextReadoutSharedPtr(&text_readout));
+          text_readouts_.push_back(text_readout);
+        });
 
-  snapshot_time_ = time_source.systemTime();
-}
+    Upstream::HostUtility::forEachHostMetric(
+        cluster_manager,
+        [this](Stats::PrimitiveCounterSnapshot&& metric) {
+          host_counters_.emplace_back(std::move(metric));
+        },
+        [this](Stats::PrimitiveGaugeSnapshot&& metric) {
+          host_gauges_.emplace_back(std::move(metric));
+        });
+
+    snapshot_time_ = time_source.systemTime();
+  }
+
+  // Stats::MetricSnapshot
+  const std::vector<CounterSnapshot>& counters() override { return counters_; }
+  const std::vector<std::reference_wrapper<const Stats::Gauge>>& gauges() override {
+    return gauges_;
+  };
+  const std::vector<std::reference_wrapper<const Stats::ParentHistogram>>& histograms() override {
+    return histograms_;
+  }
+  const std::vector<std::reference_wrapper<const Stats::TextReadout>>& textReadouts() override {
+    return text_readouts_;
+  }
+  const std::vector<Stats::PrimitiveCounterSnapshot>& hostCounters() override {
+    return host_counters_;
+  }
+  const std::vector<Stats::PrimitiveGaugeSnapshot>& hostGauges() override { return host_gauges_; }
+  SystemTime snapshotTime() const override { return snapshot_time_; }
+
+private:
+  std::vector<Stats::CounterSharedPtr> snapped_counters_;
+  std::vector<CounterSnapshot> counters_;
+  std::vector<Stats::GaugeSharedPtr> snapped_gauges_;
+  std::vector<std::reference_wrapper<const Stats::Gauge>> gauges_;
+  std::vector<Stats::ParentHistogramSharedPtr> snapped_histograms_;
+  std::vector<std::reference_wrapper<const Stats::ParentHistogram>> histograms_;
+  std::vector<Stats::TextReadoutSharedPtr> snapped_text_readouts_;
+  std::vector<std::reference_wrapper<const Stats::TextReadout>> text_readouts_;
+  std::vector<Stats::PrimitiveCounterSnapshot> host_counters_;
+  std::vector<Stats::PrimitiveGaugeSnapshot> host_gauges_;
+  SystemTime snapshot_time_;
+};
+
+} // namespace
 
 void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, Stats::Store& store,
                                        Upstream::ClusterManager& cm, TimeSource& time_source) {

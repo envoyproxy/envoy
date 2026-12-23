@@ -715,7 +715,7 @@ Network::UpstreamTransportSocketFactory& HostDescriptionImplBase::resolveTranspo
     Network::TransportSocketOptionsConstSharedPtr transport_socket_options) const {
   auto match = cluster_->transportSocketMatcher().resolve(
       endpoint_metadata, locality_metadata_.get(), transport_socket_options);
-  match.stats_.total_match_count_.inc();
+  match.stats_.match_total_.inc();
   ENVOY_LOG(debug, "transport socket match, socket {} selected for host with address {}",
             match.name_, dest_address ? dest_address->asString() : "empty");
 
@@ -1720,6 +1720,12 @@ ClusterInfoImpl::ClusterInfoImpl(
   }
   if (max_connection_duration.has_value()) {
     optional_timeouts_.set<OptionalTimeoutNames::MaxConnectionDuration>(*max_connection_duration);
+  }
+
+  const std::optional<std::chrono::milliseconds> pending_rq_timeout =
+      PROTOBUF_GET_OPTIONAL_MS(config.queuing_policies(), pending_rq_timeout);
+  if (pending_rq_timeout.has_value()) {
+    optional_timeouts_.set<OptionalTimeoutNames::PendingRqTimeout>(*pending_rq_timeout);
   }
 
   if (config.has_eds_cluster_config()) {

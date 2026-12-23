@@ -41,7 +41,7 @@ EnvoyQuicClientStream::EnvoyQuicClientStream(
 }
 
 void EnvoyQuicClientStream::setResponseDecoder(Http::ResponseDecoder& decoder) {
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.use_response_decoder_handle")) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.use_response_decoder_handle")) {
     response_decoder_handle_ = decoder.createResponseDecoderHandle();
   }
   response_decoder_ = &decoder;

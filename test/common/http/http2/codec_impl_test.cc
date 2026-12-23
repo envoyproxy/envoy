@@ -3947,6 +3947,60 @@ TEST_P(Http2CodecImplTest, PingFloodCounterReset) {
   EXPECT_TRUE(isBufferFloodError(server_wrapper_->status_));
 }
 
+// verify that an upstream local reset counts toward the total outbound frame limit
+TEST_P(Http2CodecImplTest, ClientLocalResetCountsTowardOutboundFrameLimit) {
+  max_outbound_frames_ = 1;
+  initialize();
+
+  Buffer::OwnedImpl buffer;
+  ON_CALL(client_connection_, write(_, _)).WillByDefault([&buffer](Buffer::Instance& frame, bool) {
+    buffer.move(frame);
+  });
+  auto* violation_callback =
+      new NiceMock<Event::MockSchedulableCallback>(&client_connection_.dispatcher_);
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  ASSERT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  EXPECT_FALSE(violation_callback->enabled_);
+
+  request_encoder_->getStream().resetStream(StreamResetReason::LocalReset);
+
+  const auto& stats = client_->http2CodecStats();
+  EXPECT_TRUE(violation_callback->enabled_);
+  EXPECT_EQ(1, stats.tx_reset_.value());
+  EXPECT_EQ(1, stats.outbound_flood_.value());
+  EXPECT_EQ(0, stats.outbound_control_frames_active_.value());
+}
+
+// verify that protocol errors and codec-generated resets count toward the control frame limit
+TEST_P(Http2CodecImplTest, ClientProtocolResetsCountTowardOutboundControlFrameLimit) {
+  initialize();
+
+  Buffer::OwnedImpl buffer;
+  ON_CALL(client_connection_, write(_, _)).WillByDefault([&buffer](Buffer::Instance& frame, bool) {
+    buffer.move(frame);
+  });
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  ASSERT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  request_encoder_->getStream().resetStream(StreamResetReason::ProtocolError);
+
+  const auto& stats = client_->http2CodecStats();
+  EXPECT_EQ(1, stats.outbound_control_frames_active_.value());
+
+  auto& encoder = client_->newStream(response_decoder_);
+  ASSERT_OK(encoder.encodeHeaders(request_headers, false));
+  const auto stream_id = encoder.getStream().codecStreamId();
+  ASSERT_TRUE(stream_id.has_value());
+  client_->adapter()->SubmitRst(stream_id.value(), http2::adapter::Http2ErrorCode::PROTOCOL_ERROR);
+  ASSERT_OK(client_->sendPendingFrames());
+
+  EXPECT_EQ(2, stats.tx_reset_.value());
+  EXPECT_EQ(2, stats.outbound_control_frames_active_.value());
+}
+
 // Verify that codec detects flood of outbound HEADER frames
 TEST_P(Http2CodecImplTest, ResponseHeadersFlood) {
   initialize();

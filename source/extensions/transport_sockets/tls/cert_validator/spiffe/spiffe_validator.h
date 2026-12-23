@@ -24,6 +24,7 @@
 #include "source/common/tls/cert_validator/san_matcher.h"
 #include "source/common/tls/stats.h"
 
+#include "openssl/sha.h"
 #include "openssl/ssl.h"
 #include "openssl/x509v3.h"
 
@@ -52,6 +53,9 @@ struct SpiffeData {
   // the cache entry from being evicted while it is still in use. Empty for trust
   // bundles loaded from a SPIFFE bundle map, which are not PEM and not cached.
   std::vector<std::shared_ptr<CaCertList>> ca_cert_lists_;
+  // SHA-256 of the inputs the fields above are parsed from: the trust domain to bundle mapping and
+  // the raw bundle contents, including any CRLs. Used for the TLS session ID context.
+  std::array<uint8_t, SHA256_DIGEST_LENGTH> trust_bundles_digest_{};
 };
 
 class SPIFFEValidator : public CertValidator, Logger::Loggable<Logger::Id::secret> {
@@ -83,6 +87,7 @@ public:
 
   void updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md, uint8_t hash_buffer[EVP_MAX_MD_SIZE],
                                 unsigned hash_length) override;
+  bool supportsSessionResumption() const override { return supports_session_resumption_; }
   std::optional<uint32_t> daysUntilFirstCertExpires() const override;
   std::string getCaFileName() const override { return ca_file_name_; }
   std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const override;
@@ -116,12 +121,18 @@ private:
   bool require_client_certificate_{true};
   bool allow_expired_certificate_{false};
   bool suppress_client_ca_list_{false};
+  // False if the trust bundles are updated in place, or are selected per connection by workload
+  // trust domain, since the session ID context reflects neither.
+  bool supports_session_resumption_{true};
 
   std::string ca_file_name_;
   // The name of the validation context, which the names of the CA certificates start with.
   std::string ca_cert_name_;
   std::shared_ptr<SpiffeData> spiffe_data_;
   std::vector<SanMatcherPtr> subject_alt_name_matchers_;
+  // SHA-256 of the settings, other than the trust bundles, that affect whether a peer certificate
+  // is accepted, for the TLS session ID context.
+  std::array<uint8_t, SHA256_DIGEST_LENGTH> config_digest_{};
   SslStats& stats_;
   TimeSource& time_source_;
   using SpiffeTrustBundles = Config::DataSource::ProviderSingleton<SpiffeData>;
