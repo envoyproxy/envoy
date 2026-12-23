@@ -137,8 +137,8 @@ struct UpstreamRequestResult {
   // The time from when the codec took the whole request, or its headers if the response headers
   // arrived first, until the host's response headers arrived. When no final response headers
   // arrived, the time from when the codec took the whole request until the attempt ended, which is
-  // only a lower bound of the host's latency. For a CONNECT or upgrade request, whose body waits
-  // for the host's answer, the request headers count as the whole request.
+  // only a lower bound of the host's latency. For a CONNECT or upgrade request whose body Envoy
+  // holds until the host answers, the request headers count as the whole request.
   std::chrono::nanoseconds latency{0};
 };
 
@@ -172,9 +172,9 @@ public:
   }
 
   /**
-   * @return true if this host data wants onUpstreamRequestResult() callbacks. The router reads it
-   *         when it selects the host for an attempt, so it should not change once the host data is
-   *         attached.
+   * @return true if this host data wants onUpstreamRequestResult() callbacks. Envoy reads it
+   *         when it selects the host for an attempt and again for each report, so it should not
+   *         change once the host data is attached.
    */
   virtual bool receivesUpstreamRequestResult() const { return false; }
 
