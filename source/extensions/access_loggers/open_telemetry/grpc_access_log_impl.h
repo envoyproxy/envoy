@@ -1,7 +1,10 @@
 #pragma once
 
+#include <chrono>
 #include <memory>
+#include <optional>
 
+#include "envoy/common/time.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/extensions/access_loggers/grpc/v3/als.pb.h"
 #include "envoy/extensions/access_loggers/open_telemetry/v3/logs_service.pb.h"
@@ -10,6 +13,7 @@
 #include "envoy/server/factory_context.h"
 #include "envoy/thread_local/thread_local.h"
 
+#include "source/common/common/logger.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/access_loggers/common/grpc_access_logger.h"
 #include "source/extensions/tracers/opentelemetry/resource_detectors/resource_provider.h"
@@ -56,40 +60,53 @@ public:
       const ::Envoy::Extensions::Tracers::OpenTelemetry::ResourceProvider& resource_provider);
 
 private:
+  // Per-logger periodic throttle backed by the worker dispatcher's TimeSource.
+  class WarningLogThrottle {
+  public:
+    WarningLogThrottle(TimeSource& time_source, std::chrono::milliseconds interval)
+        : time_source_(time_source), interval_(interval) {}
+
+    bool shouldLog() {
+      const MonotonicTime now = time_source_.monotonicTime();
+      if (!last_log_time_.has_value() || (now - *last_log_time_) >= interval_) {
+        last_log_time_ = now;
+        return true;
+      }
+      return false;
+    }
+
+  private:
+    TimeSource& time_source_;
+    const std::chrono::milliseconds interval_;
+    std::optional<MonotonicTime> last_log_time_;
+  };
+
   class OTelLogRequestCallbacks
       : public Grpc::AsyncRequestCallbacks<
-            opentelemetry::proto::collector::logs::v1::ExportLogsServiceResponse> {
+            opentelemetry::proto::collector::logs::v1::ExportLogsServiceResponse>,
+        public Logger::Loggable<Logger::Id::misc> {
   public:
-    OTelLogRequestCallbacks(Common::GrpcAccessLoggerStats& stats, uint32_t sending_log_entries,
+    OTelLogRequestCallbacks(Common::GrpcAccessLoggerStats& stats,
+                            WarningLogThrottle& failure_log_throttle,
+                            WarningLogThrottle& partial_success_log_throttle,
+                            uint32_t sending_log_entries,
                             std::function<void(OTelLogRequestCallbacks*)> deletion)
-        : stats_(stats), sending_log_entries_(sending_log_entries), deletion_(deletion) {}
+        : stats_(stats), failure_log_throttle_(failure_log_throttle),
+          partial_success_log_throttle_(partial_success_log_throttle),
+          sending_log_entries_(sending_log_entries), deletion_(deletion) {}
 
     void onCreateInitialMetadata(Http::RequestHeaderMap&) override {}
 
     void onSuccess(Grpc::ResponsePtr<
                        opentelemetry::proto::collector::logs::v1::ExportLogsServiceResponse>&& resp,
-                   Tracing::Span&) override {
-      const uint32_t partial_rejected_log_entries =
-          (resp && resp->has_partial_success()) ? resp->partial_success().rejected_log_records()
-                                                : 0;
-      // For the unexpected case where partial rejected log entries are more than
-      // sending log entries, we just regard all of them are dropped.
-      if (sending_log_entries_ < partial_rejected_log_entries) {
-        stats_.logs_dropped_.add(sending_log_entries_);
-      } else {
-        stats_.logs_dropped_.add(partial_rejected_log_entries);
-        stats_.logs_written_.add(sending_log_entries_ - partial_rejected_log_entries);
-      }
+                   Tracing::Span&) override;
 
-      deletion_(this);
-    }
-
-    void onFailure(Grpc::Status::GrpcStatus, const std::string&, Tracing::Span&) override {
-      stats_.logs_dropped_.add(sending_log_entries_);
-      deletion_(this);
-    }
+    void onFailure(Grpc::Status::GrpcStatus status, const std::string& message,
+                   Tracing::Span&) override;
 
     Common::GrpcAccessLoggerStats& stats_;
+    WarningLogThrottle& failure_log_throttle_;
+    WarningLogThrottle& partial_success_log_throttle_;
     const uint32_t sending_log_entries_;
     std::function<void(OTelLogRequestCallbacks*)> deletion_;
   };
@@ -107,6 +124,8 @@ private:
 
   opentelemetry::proto::logs::v1::ScopeLogs* root_;
   Common::GrpcAccessLoggerStats stats_;
+  WarningLogThrottle failure_log_throttle_;
+  WarningLogThrottle partial_success_log_throttle_;
 
   // Hold the ownership of `OTelLogRequestCallbacks` and `OTelLogRequestCallbacks.deletion_` called
   // in the callback time will be responsible to remove itself from map for deletion. If

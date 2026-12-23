@@ -15,20 +15,23 @@ static_resources:
     filter_chains:
     - filter_chain_match:
         transport_protocol: "postgres"
+      # postgres_proxy answers the plaintext SSLRequest, then the socket switches to TLS.
       transport_socket:
-        name: envoy.transport_sockets.tls
+        name: envoy.transport_sockets.starttls
         typed_config:
-          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-          common_tls_context:
-            tls_certificates:
-            - certificate_chain: {filename: "certs/servercert.pem"}
-              private_key: {filename: "certs/serverkey.pem"}
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.starttls.v3.StartTlsConfig
+          cleartext_socket_config: {}
+          tls_socket_config:
+            common_tls_context:
+              tls_certificates:
+              - certificate_chain: {filename: "certs/servercert.pem"}
+                private_key: {filename: "certs/serverkey.pem"}
       filters:
       - name: envoy.filters.network.postgres_proxy
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.postgres_proxy.v3alpha.PostgresProxy
           stat_prefix: postgres
-          terminate_ssl: true
+          downstream_ssl: REQUIRE
       - name: envoy.filters.network.tcp_proxy
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy

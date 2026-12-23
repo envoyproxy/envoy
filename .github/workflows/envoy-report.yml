@@ -163,7 +163,7 @@ jobs:
       run: |
         mkdir months
         gcloud storage cp "gs://${BUCKET}/${PREFIX}/month/*.json" months/
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: ci-report-months
         path: months
@@ -218,7 +218,7 @@ jobs:
         repo: ${{ env.REPO }}
         months: months
         slack-channel: ${{ env.SLACK_CHANNEL }}
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: ci-report-${{ steps.report.outputs.frame }}
         path: ci-report.json
@@ -408,7 +408,7 @@ jobs:
             ci-report.json > /dev/null
         jq '{checked: .generated}' ci-report.json > checked.json
         cat checked.json
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: ci-report-live
         path: |
@@ -678,13 +678,13 @@ jobs:
         else
             echo "::warning::Could not draw the on-call badge"
         fi
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       if: steps.publish.outputs.published || steps.tasks.outputs.tasks
       with:
         name: oncall
         path: out
         retention-days: 1
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       if: steps.tasks.outputs.reviews
       with:
         name: oncall-reviews
@@ -788,7 +788,7 @@ jobs:
         ./yearindex data
         ls -l data/stats/year
         echo "made=true" >> "${GITHUB_OUTPUT}"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       if: steps.index.outputs.made
       with:
         name: year-index

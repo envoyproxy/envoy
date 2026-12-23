@@ -18,6 +18,8 @@
 #include "source/extensions/dynamic_modules/abi_conversions.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 
+#include "absl/base/attributes.h"
+
 // NOLINT(namespace-envoy)
 
 namespace {
@@ -33,6 +35,7 @@ using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterCon
 using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterConfigSharedPtr;
 using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterScheduler;
 using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpPerRouteFilterConfig;
+using Envoy::Extensions::DynamicModules::HttpFilters::ThreadLocalMetricVecCache;
 using Envoy::Http::RequestHeaderMapImpl;
 using Envoy::Http::RequestHeaderMapOptRef;
 using Envoy::Http::RequestTrailerMapImpl;
@@ -64,6 +67,8 @@ void bodyBufferToModule(const Buffer::Instance& buffer,
   }
 }
 
+// The pool keeps every label value it encodes until the pool is destroyed, and the scope copies the
+// names it keeps, so callers pass a pool that lives only for the one record.
 static Stats::StatNameTagVector buildTagsForModuleMetric(
     Stats::StatNameDynamicPool& stat_name_pool, const Stats::StatNameVec& label_names,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length) {
@@ -77,6 +82,42 @@ static Stats::StatNameTagVector buildTagsForModuleMetric(
     tags.push_back(Stats::StatNameTag(label_names[i], label_value));
   }
   return tags;
+}
+
+// Returns the child of a labeled metric for one label value tuple. A tuple the calling thread has
+// resolved before comes from the config's cache, which skips interning the label values and
+// building the tagged name that the stats store looks up. It stays out of line, so the unlabeled
+// path of each metric callback keeps its size.
+template <class MetricType, class VecHandle>
+ABSL_ATTRIBUTE_NOINLINE MetricType&
+resolveLabeledMetric(DynamicModuleHttpFilter& filter, size_t id, const VecHandle& vec,
+                     envoy_dynamic_module_type_module_buffer* label_values,
+                     size_t label_values_length) {
+  DynamicModuleHttpFilterConfig& config = *filter.getFilterConfigSharedPtr();
+  ThreadLocalMetricVecCache* cache = config.metricVecCache();
+  char key_buffer[ThreadLocalMetricVecCache::MaxKeyLength];
+  absl::string_view key;
+  if (cache != nullptr) {
+    key = ThreadLocalMetricVecCache::makeKey(id, label_values, label_values_length, key_buffer);
+    if (key.empty()) {
+      // The tuple is too long to cache, or the metric ID is out of the key's range.
+      cache = nullptr;
+    } else if (MetricType* cached = cache->find<MetricType>(key); cached != nullptr) {
+      return *cached;
+    }
+  }
+  Stats::StatNameDynamicPool dynamic_pool(filter.symbolTable());
+  auto tags =
+      buildTagsForModuleMetric(dynamic_pool, vec.labelNames(), label_values, label_values_length);
+  MetricType& metric = vec.resolve(config.metrics().scope(), tags);
+  if (cache != nullptr && cache->insert(key, metric)) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "the labeled metric cache of filter {} on this thread is full at {} "
+                        "entries, so a label value tuple it does not hold is resolved on every "
+                        "record",
+                        config.filterName(), ThreadLocalMetricVecCache::MaxEntries);
+  }
+  return metric;
 }
 
 bool skipEmptyBufferedAppend() {
@@ -679,6 +720,7 @@ envoy_dynamic_module_callback_http_filter_config_define_counter(
   }
   *counter_id_ptr = filter_config->metrics().addCounterVec(
       MetricRegistry::CounterVecHandle(main_stat_name, std::move(label_names_vec)));
+  filter_config->createMetricVecCache();
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -706,9 +748,8 @@ envoy_dynamic_module_callback_http_filter_increment_counter(
   if (label_values_length != counter->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), counter->labelNames(),
-                                       label_values, label_values_length);
-  counter->add(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Counter>(*filter, id, *counter, label_values, label_values_length)
+      .add(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -744,6 +785,7 @@ envoy_dynamic_module_callback_http_filter_config_define_gauge(
   }
   *gauge_id_ptr = filter_config->metrics().addGaugeVec(
       MetricRegistry::GaugeVecHandle(main_stat_name, std::move(label_names_vec), import_mode));
+  filter_config->createMetricVecCache();
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -768,9 +810,8 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
   if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), gauge->labelNames(), label_values,
-                                       label_values_length);
-  gauge->increase(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Gauge>(*filter, id, *gauge, label_values, label_values_length)
+      .add(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -795,9 +836,8 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
   if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), gauge->labelNames(), label_values,
-                                       label_values_length);
-  gauge->decrease(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Gauge>(*filter, id, *gauge, label_values, label_values_length)
+      .sub(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -822,9 +862,8 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
   if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), gauge->labelNames(), label_values,
-                                       label_values_length);
-  gauge->set(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Gauge>(*filter, id, *gauge, label_values, label_values_length)
+      .set(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -860,6 +899,7 @@ envoy_dynamic_module_callback_http_filter_config_define_histogram(
   }
   *histogram_id_ptr = filter_config->metrics().addHistogramVec(
       MetricRegistry::HistogramVecHandle(main_stat_name, std::move(label_names_vec), unit));
+  filter_config->createMetricVecCache();
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -885,9 +925,8 @@ envoy_dynamic_module_callback_http_filter_record_histogram_value(
   if (label_values_length != hist->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  auto tags = buildTagsForModuleMetric(filter->getStatNamePool(), hist->labelNames(), label_values,
-                                       label_values_length);
-  hist->recordValue(filter->getFilterConfigSharedPtr()->metrics().scope(), tags, value);
+  resolveLabeledMetric<Stats::Histogram>(*filter, id, *hist, label_values, label_values_length)
+      .recordValue(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1064,6 +1103,13 @@ bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     uint64_t hooks) {
   return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)->disableHooks(hooks);
+}
+
+bool envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer rejection_message) {
+  return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)
+      ->setRejectionMessage(moduleBufferToStringView(rejection_message));
 }
 
 envoy_dynamic_module_type_load_shed_point_envoy_ptr
@@ -1927,6 +1973,43 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
   const std::string& stored = filter->filter_state_scratch_.back();
   result->ptr = const_cast<char*>(stored.data());
   result->length = stored.size();
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_filter_state_field_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  *result = {nullptr, 0};
+  const auto* stream_info = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr)->streamInfo();
+  if (stream_info == nullptr) {
+    return false;
+  }
+  const auto value = ContextAccessor::getFilterStateField(
+      *stream_info, envoy_dynamic_module_type_filter_state_source_Stream, key, field);
+  const auto* string_value = absl::get_if<absl::string_view>(&value);
+  if (string_value == nullptr) {
+    return false;
+  }
+  *result = {string_value->data(), string_value->size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_filter_state_field_int(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result) {
+  const auto* stream_info = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr)->streamInfo();
+  if (stream_info == nullptr) {
+    return false;
+  }
+  const auto value = ContextAccessor::getFilterStateField(
+      *stream_info, envoy_dynamic_module_type_filter_state_source_Stream, key, field);
+  const auto* int_value = absl::get_if<int64_t>(&value);
+  if (int_value == nullptr) {
+    return false;
+  }
+  *result = *int_value;
   return true;
 }
 

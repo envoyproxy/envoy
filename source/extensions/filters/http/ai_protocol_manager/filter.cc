@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 
 #include "envoy/common/exception.h"
 #include "envoy/data/ai/v3/token_usage.pb.h"
@@ -10,6 +11,8 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/utility.h"
 #include "source/common/config/utility.h"
+#include "source/common/coroutine/dispatcher_executor.h"
+#include "source/common/coroutine/launch.h"
 #include "source/common/grpc/common.h"
 #include "source/common/http/header_utility.h"
 #include "source/common/http/headers.h"
@@ -17,11 +20,15 @@
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
 #include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
+#include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
+#include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_chain_bridge.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/schema.h"
+#include "source/extensions/filters/http/ai_protocol_manager/stream_payload.h"
 
+#include "absl/status/status.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -51,34 +58,40 @@ bool contentTypeMatches(absl::string_view content_type, absl::string_view expect
   return absl::EqualsIgnoreCase(normalized, expected);
 }
 
-// application/json or any +json structured-syntax suffix; parameters and
-// case are ignored.
-bool isJsonContentType(absl::string_view content_type) {
+// Unframed HTTP JSON (`application/json` or any `+json` structured-syntax suffix),
+// excluding length-prefixed framed RPC envelopes (`application/grpc+json`,
+// `application/grpc-web+json`, `application/connect+json`). Parameters and case
+// are ignored.
+bool isUnframedJsonContentType(absl::string_view content_type) {
   const absl::string_view normalized = StringUtil::trim(StringUtil::cropRight(content_type, ";"));
-  return absl::EqualsIgnoreCase(normalized, "application/json") ||
-         absl::EndsWithIgnoreCase(normalized, "+json");
+  if (absl::EqualsIgnoreCase(normalized, "application/json")) {
+    return true;
+  }
+  if (!absl::EndsWithIgnoreCase(normalized, "+json")) {
+    return false;
+  }
+  return !absl::StartsWithIgnoreCase(normalized, "application/grpc+") &&
+         !absl::StartsWithIgnoreCase(normalized, "application/grpc-web+") &&
+         !absl::StartsWithIgnoreCase(normalized, "application/connect+");
 }
 
-// Whether an unconfigured route's request can be held to end of stream.
-//
-// Holding the headers is only safe if the client finishes its request before it
-// wants a response. A full-duplex stream -- gRPC or Connect streaming, an
-// upgrade, CONNECT -- may instead wait on a response the held upstream cannot
-// produce, and stall until it times out.
-bool canHoldRequest(const Http::RequestHeaderMap& headers) {
+// Whether the request carries an unframed HTTP JSON body that can be held to
+// end of stream without stalling. A full-duplex or tunnel stream -- gRPC or
+// Connect streaming, an upgrade, CONNECT -- may wait on a response the held
+// upstream cannot produce, and non-JSON media types (e.g. multipart/form-data,
+// form-encoded, binary uploads) cannot be parsed by the JSON parser.
+bool canHoldJsonRequest(const Http::RequestHeaderMap& headers) {
   if (Grpc::Common::isGrpcRequestHeaders(headers) ||
-      Grpc::Common::isConnectStreamingRequestHeaders(headers)) {
+      Grpc::Common::isConnectStreamingRequestHeaders(headers) ||
+      Http::Utility::isUpgrade(headers) || Http::HeaderUtility::isConnect(headers)) {
     return false;
   }
-  if (Http::Utility::isUpgrade(headers) || Http::HeaderUtility::isConnect(headers)) {
-    return false;
-  }
-  return isJsonContentType(headers.getContentTypeValue());
+  return isUnframedJsonContentType(headers.getContentTypeValue());
 }
 
 // Whether a response carries an unframed unary JSON body (`application/json`
-// or a `+json` structured-syntax suffix, excluding gRPC / Connect streaming
-// envelopes and upgraded connections).
+// or a `+json` structured-syntax suffix, excluding gRPC / gRPC-Web / Connect
+// streaming envelopes and upgraded connections).
 bool isJsonResponse(const Http::ResponseHeaderMap& headers, bool end_stream) {
   if (Grpc::Common::isGrpcResponseHeaders(headers, end_stream) ||
       Grpc::Common::isConnectStreamingResponseHeaders(headers)) {
@@ -87,7 +100,7 @@ bool isJsonResponse(const Http::ResponseHeaderMap& headers, bool end_stream) {
   if (Http::Utility::isUpgrade(headers)) {
     return false;
   }
-  return isJsonContentType(headers.getContentTypeValue());
+  return isUnframedJsonContentType(headers.getContentTypeValue());
 }
 
 // Extraction requires an unencoded body: every entry and comma-separated
@@ -264,23 +277,24 @@ absl::StatusOr<FilterConfigSharedPtr> FilterConfig::create(
 }
 
 void AiProtocolManagerFilter::onDestroy() {
-  if (decode_bridge_ != nullptr) {
-    // Detach the bridge first so all registered BufferManagers on this path are detached and
-    // their callbacks disarmed before cancelling coroutines in filter_manager_.
-    decode_bridge_->detachFromFilterChain();
-  }
-  if (decode_manager_ != nullptr) {
-    decode_manager_->onDestroy();
+  payload_rejected_ = true;
+  encode_rejected_ = true;
+  if (std::optional<Coroutine::DetachedHandle> handle = std::move(passthrough_handle_);
+      handle.has_value()) {
+    handle->cancel();
   }
   if (encode_bridge_ != nullptr) {
     encode_bridge_->detachFromFilterChain();
   }
-  if (encode_manager_ != nullptr) {
-    encode_manager_->onDestroy();
-  }
   if (filter_manager_ != nullptr) {
     filter_manager_->cancel();
   }
+  if (decode_bridge_ != nullptr) {
+    // Detach the bridge so all registered BufferManagers on this path are detached and
+    // their callbacks disarmed.
+    decode_bridge_->detachFromFilterChain();
+  }
+  decode_payload_reader_.reset();
 }
 
 Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHeaderMap& headers,
@@ -299,13 +313,23 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
     return Http::FilterHeadersStatus::Continue;
   }
 
-  // Copy what the route declared; see the note on route_has_request_ for why the
+  // Only hold unframed HTTP JSON payloads: full-duplex/tunnel streams (gRPC,
+  // Connect streaming, upgrades, CONNECT) can stall if held, and non-JSON
+  // content types (e.g. multipart/form-data, form-encoded, binary uploads)
+  // cannot be parsed by the JSON parser.
+  if (!canHoldJsonRequest(headers)) {
+    ENVOY_LOG(trace, "ai_protocol_manager: skipping non-JSON, full-duplex, or tunnel request");
+    return Http::FilterHeadersStatus::Continue;
+  }
+
+  // Copy what the route declared; see the note on request_mode_ for why the
   // config is not held by pointer.
   const RouteConfig* route_config =
       Http::Utility::resolveMostSpecificPerFilterConfig<RouteConfig>(decoder_callbacks_);
+  const bool route_has_request = route_config != nullptr && route_config->hasRequest();
+  const LLMProtocol route_api =
+      route_has_request ? route_config->requestProtocol() : LLMProtocol::Unspecified;
   if (route_config != nullptr) {
-    route_has_request_ = route_config->hasRequest();
-    request_protocol_ = route_config->requestProtocol();
     route_response_protocol_ = route_config->responseProtocol();
     route_request_binding_ = route_config->requestBinding();
     route_response_binding_ = route_config->responseBinding();
@@ -314,37 +338,37 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
   // Check if an earlier filter set the request API in filter state. It overrides a
   // route-level API, or marks the request as an AI endpoint on unconfigured routes.
   StreamInfo::FilterState& filter_state = *decoder_callbacks_->streamInfo().filterState();
-  const LLMProtocol named = RequestLlmProtocol::fromFilterState(filter_state);
-  if (route_has_request_) {
-    if (named != LLMProtocol::Unspecified) {
-      request_protocol_ = named;
-    } else if (request_protocol_ != LLMProtocol::Unspecified) {
+  const LLMProtocol filter_state_api = RequestLlmProtocol::fromFilterState(filter_state);
+  request_protocol_ = filter_state_api != LLMProtocol::Unspecified ? filter_state_api : route_api;
+
+  // Classify how to handle this JSON request:
+  // - Named wire API (from route or filter state) -> Strict (malformed JSON -> 400).
+  // - Unnamed per-route `request {}` or `parse_unconfigured_routes` -> BestEffort
+  //   (malformed JSON fails open).
+  // - Otherwise -> Skip.
+  if (request_protocol_ != LLMProtocol::Unspecified) {
+    request_mode_ = RequestMode::Strict;
+    if (filter_state_api == LLMProtocol::Unspecified) {
       // Write the route's API to filter state so an upstream filter chain instance
       // (which cannot access per-route config) can still read the client's API.
       filter_state.setData(FilterStateKeys::LlmProtocolRequest,
-                           std::make_shared<RequestLlmProtocol>(request_protocol_),
+                           std::make_shared<RequestLlmProtocol>(route_api),
                            StreamInfo::FilterState::LifeSpan::FilterChain);
-    }
-    // The route's binding is how its clients carry the route's API, so it lapses for another.
-    if (request_protocol_ != route_config->requestProtocol()) {
+    } else if (route_api != LLMProtocol::Unspecified && filter_state_api != route_api) {
+      // The route's binding is how its clients carry the route's API, so it lapses for another.
       route_request_binding_ = nullptr;
     }
-    ENVOY_LOG(debug, "ai_protocol_manager: AI endpoint with request API {}",
+    ENVOY_LOG(debug, "ai_protocol_manager: strict AI endpoint with request API {}",
               llmProtocolName(request_protocol_));
-  } else if (named != LLMProtocol::Unspecified && canHoldRequest(headers)) {
-    // Filter state alone marks the request as an AI endpoint (for dynamic classifiers
-    // or upstream filter chains), provided the request can be buffered without stalling.
-    route_has_request_ = true;
-    request_protocol_ = named;
-    ENVOY_LOG(debug, "ai_protocol_manager: AI endpoint with request API {} from filter state",
-              llmProtocolName(request_protocol_));
+  } else if (route_has_request || config_->parseUnconfiguredRoutes()) {
+    request_mode_ = RequestMode::BestEffort;
+  } else {
+    request_mode_ = RequestMode::Skip;
   }
 
-  // Declared AI endpoints are parsed strictly; other routes are only parsed if
-  // parse_unconfigured_routes is enabled and the request can be buffered without stalling.
   // TODO(penguingao): on best-effort parse failure, flush buffered headers/body immediately
   // and stream the rest through instead of buffering until end-of-stream.
-  if (!isAiEndpoint() && (!config_->parseUnconfiguredRoutes() || !canHoldRequest(headers))) {
+  if (request_mode_ == RequestMode::Skip) {
     ENVOY_LOG(trace, "ai_protocol_manager: route has no payload to inspect, passing through");
     return Http::FilterHeadersStatus::Continue;
   }
@@ -399,10 +423,11 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
   decode_bridge_ = std::make_unique<DecoderFilterChainBridge>(*decoder_callbacks_, config_->stats(),
                                                               bridge_buffer_limit);
   // A request small enough to stay within the in-memory threshold (the stream's decoder buffer
-  // limit by default, or the configured max_in_memory_bytes cap) is held in memory and replayed
+  // limit by default, or the configured max_in_memory_bytes cap) is held in memory and forwarded
   // from there without storage IO. Past that point it spills to the external buffer.
-  decode_manager_ = std::make_shared<BufferManager>(BufferManager::Config{max_in_memory_bytes},
-                                                    config_->bufferFactory(), *decode_bridge_);
+  decode_buffer_manager_ = std::make_unique<BufferManager>(
+      BufferManager::Config{max_in_memory_bytes}, config_->bufferFactory(), *decode_bridge_);
+  decode_chain_writer_ = std::make_unique<ChainWriter>(*decode_bridge_);
 
   // Pin the headers so routing and admission filters do not act on them before
   // the payload is offloaded. decodeData() still fires while iteration is stopped
@@ -413,10 +438,10 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
 }
 
 uint32_t AiProtocolManagerFilter::inlineStringThresholdBytes() const {
-  // The filter's configured value is the default. A declared endpoint's payload
+  // The filter's configured value is the default. A declared API's payload
   // schema may pin its own, because what has to stay inline for the payload to
   // validate is a property of the wire API, not of the deployment.
-  if (isAiEndpoint()) {
+  if (request_protocol_ != LLMProtocol::Unspecified) {
     if (const PayloadSchema* payload_schema = AdapterRegistry::get(request_protocol_).schema();
         payload_schema != nullptr) {
       if (const std::optional<uint32_t> pinned =
@@ -449,7 +474,7 @@ bool AiProtocolManagerFilter::feedParser(const Buffer::Instance& data, bool end_
   }
 
   if (!status.ok()) {
-    if (isAiEndpoint()) {
+    if (request_mode_ == RequestMode::Strict) {
       config_->stats().request_parse_error_.inc();
       rejectInvalidPayload(status);
       return false;
@@ -475,51 +500,54 @@ void AiProtocolManagerFilter::rejectInvalidPayload(const absl::Status& status) {
   ENVOY_LOG(debug, "ai_protocol_manager: rejecting request: {}", status.message());
   payload_rejected_ = true;
   request_parser_.reset();
+  if (decode_bridge_ != nullptr) {
+    decode_bridge_->detachFromFilterChain();
+  }
+  decode_payload_reader_.reset();
   decoder_callbacks_->sendLocalReply(Http::Code::BadRequest, status.message(), nullptr,
                                      std::nullopt, "ai_protocol_manager_invalid_json");
 }
 
 Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& data,
                                                            bool end_stream) {
-  if (payload_rejected_) {
+  if (decodeRejected()) {
     // Already terminated by the local reply; drop whatever is still in flight.
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
-  if (decode_manager_ == nullptr) {
+  if (decode_buffer_manager_ == nullptr) {
     // decodeHeaders() decided this stream is none of our business.
     return Http::FilterDataStatus::Continue;
   }
 
-  if (request_parser_ != nullptr) {
-    // The framing promised a body but no byte of one arrived -- a chunked request
-    // whose only chunk is the terminator, or an empty terminal DATA frame. There
-    // is no payload to validate, so the request passes through, the same as one
-    // that ended on its headers. The parser has been fed nothing exactly when the
-    // manager has been given nothing, since every frame reaches both.
-    if (end_stream && data.length() == 0 && decode_manager_->empty()) {
-      request_parser_.reset();
-    } else if (!feedParser(data, end_stream)) {
-      return Http::FilterDataStatus::StopIterationNoBuffer;
-    }
+  // The framing promised a body but no byte of one arrived -- a chunked request
+  // whose only chunk is the terminator, or an empty terminal DATA frame. There
+  // is no payload to validate or forward, so let the headers and terminal frame flow.
+  if (end_stream && data.length() == 0 && decode_buffer_manager_->empty()) {
+    request_parser_.reset();
+    return Http::FilterDataStatus::Continue;
   }
 
-  decode_manager_->onData(data, end_stream);
+  if (request_parser_ != nullptr && !feedParser(data, end_stream)) {
+    return Http::FilterDataStatus::StopIterationNoBuffer;
+  }
+
+  decode_buffer_manager_->onData(data, end_stream);
   if (end_stream) {
     finalizeDecode(/*has_trailers=*/false);
   }
-  // Hold the chain here; the BufferManager replays the payload once told to.
+  // Hold the chain here until the payload is forwarded into decode_chain_writer_.
   return Http::FilterDataStatus::StopIterationNoBuffer;
 }
 
 Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::RequestTrailerMap&) {
-  if (payload_rejected_) {
+  if (decodeRejected()) {
     return Http::FilterTrailersStatus::StopIteration;
   }
-  if (decode_manager_ == nullptr) {
+  if (decode_buffer_manager_ == nullptr) {
     return Http::FilterTrailersStatus::Continue;
   }
-  // A trailer-only request (no body) has nothing to replay; let the trailers flow.
-  if (decode_manager_->empty()) {
+  // A trailer-only request (no body) has nothing to forward; let the trailers flow.
+  if (decode_buffer_manager_->empty()) {
     return Http::FilterTrailersStatus::Continue;
   }
 
@@ -533,41 +561,56 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::Request
   }
 
   finalizeDecode(/*has_trailers=*/true);
-  // Hold the trailers behind the replayed body until the replay-done callback
+  // Hold the trailers behind the forwarded body until the completion callback
   // above releases them.
   return Http::FilterTrailersStatus::StopIteration;
 }
 
 void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
-  decode_manager_->endStream();
+  decode_buffer_manager_->endStream();
+  if (decodeRejected()) {
+    // A synchronous ExternalBuffer::write() failure during the terminal onData() or endStream()
+    // already sent the 500 local reply via DecoderFilterChainBridge::onUnrecoverableError().
+    return;
+  }
+  decode_payload_reader_ = BufferManager::exportPayloadReader(std::move(decode_buffer_manager_));
   auto on_complete = [this, has_trailers](absl::Status status) {
+    if (decodeRejected()) {
+      return;
+    }
     if (!status.ok()) {
-      ENVOY_LOG(error, "ai_protocol_manager: replay failed: {}", status.message());
-      if (!payload_rejected_) {
+      ENVOY_LOG(error, "ai_protocol_manager: request pipeline failed: {}", status.message());
+      if (isExternalBufferError(status) && decode_bridge_ != nullptr) {
+        decode_payload_reader_.reset();
+        decode_bridge_->notifyUnrecoverableError();
+      } else {
         payload_rejected_ = true;
+        if (decode_bridge_ != nullptr) {
+          decode_bridge_->detachFromFilterChain();
+        }
+        decode_payload_reader_.reset();
         decoder_callbacks_->sendLocalReply(Http::Code::BadGateway, status.message(), nullptr,
                                            std::nullopt, "ai_protocol_manager_replay_error");
       }
       return;
     }
     if (has_trailers) {
-      // Body fully replayed; release the held trailers (they carry END_STREAM) so
+      // Body fully forwarded; release the held trailers (they carry END_STREAM) so
       // they follow the body in order.
       decoder_callbacks_->continueDecoding();
     } else {
-      // Terminate the stream with an empty end_stream data frame after the replayed
-      // body (also releases the held headers when the body was empty).
+      // Terminate the stream with an empty end_stream data frame after the forwarded body.
       Buffer::OwnedImpl end_marker;
       decoder_callbacks_->injectDecodedDataToFilterChain(end_marker, /*end_stream=*/true);
     }
   };
 
-  if (request_parsed_ && !payload_rejected_) {
+  if (request_parsed_) {
     ASSERT(request_headers_ != nullptr);
     const AiFilterContext context{.stream_info = decoder_callbacks_->streamInfo(),
                                   .request_headers = *request_headers_,
                                   .request_protocol = request_protocol_,
-                                  .request_payload_bytes = decode_manager_->length(),
+                                  .request_payload_bytes = decode_payload_reader_->length(),
                                   .response_protocol = route_response_protocol_,
                                   .request_binding = request_binding_,
                                   .response_binding = route_response_binding_};
@@ -595,19 +638,41 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
     // behave differently.
     filter_manager_ = std::make_unique<FilterManager>(std::move(filters));
     filter_manager_->startRequest(
-        std::move(request_json_), decode_manager_.get(), decoder_callbacks_->dispatcher(),
-        decoder_callbacks_->streamInfo(), std::move(on_complete), request_headers_,
+        std::move(request_json_), decode_chain_writer_.get(), decode_payload_reader_.get(),
+        decoder_callbacks_->dispatcher(), decoder_callbacks_->streamInfo(), std::move(on_complete),
+        request_headers_,
         [this](Http::Code code, std::string details) {
+          if (decodeRejected()) {
+            return;
+          }
           ENVOY_LOG(debug, "ai_protocol_manager: rejecting request via local reply: {} {}",
                     static_cast<uint32_t>(code), details);
           payload_rejected_ = true;
+          if (decode_bridge_ != nullptr) {
+            decode_bridge_->detachFromFilterChain();
+          }
+          decode_payload_reader_.reset();
           decoder_callbacks_->sendLocalReply(code, details, nullptr, std::nullopt,
                                              "ai_protocol_manager_filter_rejected");
         },
         config_->alwaysSerializeRequest(), request_protocol_,
         clientPathMatcher(request_headers_->getPathValue(), request_binding_));
   } else {
-    decode_manager_->replay(0, decode_manager_->length(), std::move(on_complete));
+    auto executor =
+        std::make_shared<Coroutine::DispatcherExecutor>(decoder_callbacks_->dispatcher());
+    auto completed = std::make_shared<bool>(false);
+    Coroutine::DetachedHandle handle = Coroutine::launch(
+        streamPayload(*decode_payload_reader_, 0, decode_payload_reader_->length(),
+                      *decode_chain_writer_),
+        std::move(executor),
+        [completed, on_complete = std::move(on_complete)](absl::Status status) mutable {
+          *completed = true;
+          on_complete(std::move(status));
+        },
+        Coroutine::StartMode::Inline);
+    if (!*completed) {
+      passthrough_handle_ = std::move(handle);
+    }
   }
 }
 
@@ -641,14 +706,12 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::encodeHeaders(Http::ResponseH
       config_->tokenUsageEnabled() &&
       (route_config != nullptr || filter_state_request_api != LLMProtocol::Unspecified ||
        config_->includeUnconfiguredRoutes());
-  // TODO(penguingao): consider add request only / response only AI filter chain
-  // when there is a need. Currently, all AI filters handle both request and
-  // response.
-  // A response runs the AI filters when its request was an AI call: a declared endpoint, or one
-  // whose API a filter named.
-  const bool can_filter_response =
-      filter_manager_ != nullptr && !payload_rejected_ &&
-      (isAiEndpoint() || filter_state_request_api != LLMProtocol::Unspecified);
+  // A response runs the AI filters when its request was a strict AI call (a named endpoint, or
+  // one whose API a filter named/detected) and at least one filter in the chain handles responses.
+  const bool can_filter_response = filter_manager_ != nullptr &&
+                                   filter_manager_->hasResponseFilters() && !decodeRejected() &&
+                                   (request_mode_ == RequestMode::Strict ||
+                                    filter_state_request_api != LLMProtocol::Unspecified);
 
   if (!can_filter_response && !want_token_usage) {
     return Http::FilterHeadersStatus::Continue;
@@ -697,16 +760,14 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::encodeHeaders(Http::ResponseH
     headers.removeContentLength();
     encode_bridge_ = std::make_unique<EncoderFilterChainBridge>(
         *encoder_callbacks_, *decoder_callbacks_, config_->stats());
-    encode_manager_ = std::make_shared<BufferManager>(
-        BufferManager::Config{encoder_callbacks_->encoderBufferLimit()}, config_->bufferFactory(),
-        *encode_bridge_);
+    encode_chain_writer_ = std::make_unique<ChainWriter>(*encode_bridge_);
     if (is_sse) {
       filter_manager_->startSseResponse(
-          config_->bufferFactory(), *encode_bridge_, *encode_manager_,
+          config_->bufferFactory(), *encode_bridge_, *encode_chain_writer_,
           [this](absl::Status status) { onEncodeComplete(std::move(status)); });
     } else if (is_json) {
       filter_manager_->startUnaryResponse(
-          config_->bufferFactory(), *encode_bridge_, *encode_manager_,
+          config_->bufferFactory(), *encode_bridge_, *encode_chain_writer_,
           [this](absl::Status status) { onEncodeComplete(std::move(status)); });
     }
   }
@@ -773,8 +834,8 @@ Http::FilterDataStatus AiProtocolManagerFilter::encodeData(Buffer::Instance& dat
     }
   }
 
-  if (encode_manager_ != nullptr) {
-    if (encode_rejected_) {
+  if (encode_chain_writer_ != nullptr) {
+    if (encodeRejected()) {
       data.drain(data.length());
       return Http::FilterDataStatus::StopIterationNoBuffer;
     }
@@ -797,8 +858,8 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::encodeTrailers(Http::Respons
     finalizeResponseHandling();
   }
 
-  if (encode_manager_ != nullptr) {
-    if (encode_rejected_) {
+  if (encode_chain_writer_ != nullptr) {
+    if (encodeRejected()) {
       return Http::FilterTrailersStatus::StopIteration;
     }
     encode_has_trailers_ = true;
@@ -814,10 +875,18 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::encodeTrailers(Http::Respons
 }
 
 void AiProtocolManagerFilter::onEncodeComplete(absl::Status status) {
+  if (encodeRejected()) {
+    return;
+  }
   if (!status.ok()) {
     ENVOY_LOG(error, "ai_protocol_manager: response filter chain failed: {}", status.message());
-    if (!encode_rejected_) {
+    if (isExternalBufferError(status) && encode_bridge_ != nullptr) {
+      encode_bridge_->notifyUnrecoverableError();
+    } else {
       encode_rejected_ = true;
+      if (encode_bridge_ != nullptr) {
+        encode_bridge_->detachFromFilterChain();
+      }
       encoder_callbacks_->sendLocalReply(Http::Code::BadGateway, status.message(), nullptr,
                                          std::nullopt, "ai_protocol_manager_response_error");
     }

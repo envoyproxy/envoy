@@ -516,7 +516,8 @@ HttpHealthCheckerImpl::HttpActiveHealthCheckSession::healthCheckResult(uint64_t 
     // the expected response.
     if (!PayloadMatcher::match(parent_.receive_bytes_, *response_body_)) {
       if (response_headers_->EnvoyImmediateHealthCheckFail() != nullptr) {
-        host_->healthFlagSet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL);
+        parent_.health_flag_callbacks_.set(*host_,
+                                           Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL);
       }
       return HealthCheckResult::Failed;
     }
@@ -531,7 +532,7 @@ HttpHealthCheckerImpl::HttpActiveHealthCheckSession::healthCheckResult(uint64_t 
     // TODO(mattklein123): This will not force a host set rebuild of the host was already failed.
     // This is something we could do in the future but seems unnecessary right now.
     if (response_headers_->EnvoyImmediateHealthCheckFail() != nullptr) {
-      host_->healthFlagSet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL);
+      parent_.health_flag_callbacks_.set(*host_, Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL);
     }
 
     if (parent_.http_status_checker_.inRetriableRanges(response_code)) {

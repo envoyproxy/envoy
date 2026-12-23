@@ -174,3 +174,16 @@ TEST(EVPTest, test_EVP_PKEY_get_raw_public_key_X25519) {
     ASSERT_EQ(raw[i], expected_raw[i]);
   }
 }
+
+TEST(EVPTest, test_EVP_PKEY_dup_ref) {
+  EXPECT_EQ(nullptr, EVP_PKEY_dup_ref(nullptr));
+
+  bssl::UniquePtr<EVP_PKEY> key(EVP_PKEY_new());
+  ASSERT_TRUE(key);
+  bssl::UniquePtr<EVP_PKEY> ref(EVP_PKEY_dup_ref(key.get()));
+  ASSERT_EQ(key.get(), ref.get());
+
+  // The reference keeps the object alive.
+  key.reset();
+  EXPECT_EQ(EVP_PKEY_NONE, EVP_PKEY_id(ref.get()));
+}
