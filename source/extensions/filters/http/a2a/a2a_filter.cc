@@ -124,6 +124,7 @@ Http::FilterDataStatus A2aFilter::decodeData(Buffer::Instance& data, bool end_st
             bytes_parsed_, end_stream);
 
   const uint32_t max_size = getMaxRequestBodySize();
+  uint32_t bytes_parsed_in_this_call = 0;
 
   for (const Buffer::RawSlice& slice : data.getRawSlices()) {
     const char* start = static_cast<const char*>(slice.mem_);
@@ -136,11 +137,7 @@ Http::FilterDataStatus A2aFilter::decodeData(Buffer::Instance& data, bool end_st
     if (len > 0) {
       auto status = parser_->parse({start, len});
       bytes_parsed_ += len;
-
-      if (parser_->isAllFieldsCollected()) {
-        ENVOY_LOG(debug, "a2a early parse termination: found all fields");
-        return completeParsing();
-      }
+      bytes_parsed_in_this_call += len;
 
       if (!status.ok()) {
         config_->stats().invalid_json_.inc();
@@ -155,23 +152,27 @@ Http::FilterDataStatus A2aFilter::decodeData(Buffer::Instance& data, bool end_st
     }
   }
 
-  // If we are here, we haven't collected all fields yet.
-  bool size_limit_hit = (max_size > 0 && bytes_parsed_ == max_size);
-  if (end_stream || size_limit_hit) {
+  // Wait for end_stream even after the root object closes, so bytes after it are still checked
+  // and a body larger than max_request_body_size is still rejected.
+  const bool has_unparsed_bytes = bytes_parsed_in_this_call < data.length();
+  const bool size_limit_hit = (max_size > 0 && bytes_parsed_ == max_size);
+  const bool body_too_large =
+      size_limit_hit && (has_unparsed_bytes || !parser_->isParsingComplete());
+
+  if (body_too_large) {
+    config_->stats().body_too_large_.inc();
+    ENVOY_LOG(debug, "request body is too large.");
+    is_a2a_request_ = false;
+    decoder_callbacks_->sendLocalReply(Http::Code::PayloadTooLarge, "request body is too large.",
+                                       nullptr, std::nullopt, "a2a_filter_body_too_large");
+    return Http::FilterDataStatus::StopIterationNoBuffer;
+  }
+
+  if (end_stream) {
     auto final_status = parser_->finishParse();
     if (!final_status.ok()) {
-      // TODO(tyxia) Support the case that size limit hit before optional fields.
-      if (size_limit_hit) {
-        config_->stats().body_too_large_.inc();
-        ENVOY_LOG(debug, "request body is too large.");
-        is_a2a_request_ = false;
-        decoder_callbacks_->sendLocalReply(Http::Code::PayloadTooLarge,
-                                           "request body is too large.", nullptr, std::nullopt,
-                                           "a2a_filter_body_too_large");
-      } else {
-        config_->stats().invalid_json_.inc();
-        handleParseError("not a valid JSON (incomplete).");
-      }
+      config_->stats().invalid_json_.inc();
+      handleParseError("not a valid JSON (incomplete).");
       return Http::FilterDataStatus::StopIterationNoBuffer;
     }
     return completeParsing();

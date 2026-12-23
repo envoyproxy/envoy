@@ -90,11 +90,6 @@ const std::vector<AttributeExtractionRule>& getTaskPushNotificationConfigDeleteR
 }
 
 void A2aParserConfig::initializeDefaults() {
-  // Parse the whole request body. Stopping once the routing fields are collected would skip a key
-  // repeated later in the body, such as a second "method", which a last-key-wins upstream acts on
-  // while policy decisions use the earlier value.
-  early_stop_enabled_ = false;
-
   // Always extract core JSON-RPC fields
   always_extract_.insert("jsonrpc");
   always_extract_.insert("method");
@@ -148,12 +143,6 @@ absl::Status A2aJsonParser::parse(absl::string_view data) {
 
   auto status = stream_parser_->Parse(data);
   ENVOY_LOG(trace, "A2A JSON parse status: {}", status.ToString());
-
-  if (extractor_->shouldStopParsing()) {
-    ENVOY_LOG(trace, "Parser stopped early - all required fields collected");
-    all_fields_collected_ = true;
-    return finishParse();
-  }
   return status;
 }
 
@@ -201,7 +190,6 @@ void A2aJsonParser::reset() {
   extractor_.reset();
   stream_parser_.reset();
   parsing_started_ = false;
-  all_fields_collected_ = false;
 }
 
 } // namespace A2a

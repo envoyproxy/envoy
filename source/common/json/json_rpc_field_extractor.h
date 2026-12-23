@@ -42,9 +42,9 @@ public:
   JsonRpcFieldExtractor* RenderBytes(absl::string_view name, absl::string_view value) override;
 
   /**
-   * @return true if the extractor has found all required fields and can stop parsing early.
+   * @return true once the root object has closed. Later events are ignored.
    */
-  bool shouldStopParsing() const { return can_stop_parsing_; }
+  bool isParsingComplete() const { return parsing_complete_; }
 
   /**
    * Finalizes extraction by moving data from temporary storage to the final metadata struct.
@@ -56,9 +56,6 @@ public:
   const std::string& getMethod() const { return method_; }
 
 protected:
-  // Internal state checks for early-stop optimization
-  void checkEarlyStop();
-
   // Stores a field in temporary storage
   void storeField(const std::string& path, const Protobuf::Value& value);
 
@@ -77,7 +74,6 @@ protected:
                          std::optional<absl::string_view> value = std::nullopt);
 
   // Protocol-specific interface
-  virtual bool isNotification(const std::string& method) const = 0;
   virtual absl::string_view protocolName() const = 0;
   virtual absl::string_view jsonRpcVersion() const = 0;
   virtual absl::string_view jsonRpcField() const = 0;
@@ -102,8 +98,7 @@ protected:
   // Current path tracking (e.g., {"params", "user", "id"})
   std::vector<std::string> path_stack_;
 
-  // Field tracking for optimization
-  absl::flat_hash_set<std::string> collected_fields_;
+  // Fields copied to the final metadata
   absl::flat_hash_set<std::string> extracted_fields_;
 
   // Protocol state
@@ -114,8 +109,8 @@ protected:
   bool has_result_{false};
   bool has_error_{false};
 
-  // Optimization flag
-  bool can_stop_parsing_{false};
+  // Set once the root object closes
+  bool parsing_complete_{false};
 
   // Validation state
   std::vector<std::string> missing_required_fields_;
@@ -125,10 +120,6 @@ protected:
 
   // Cache for path building
   std::string current_path_cache_;
-  size_t fields_needed_{0};
-  size_t fields_collected_count_{0};
-  bool fields_needed_updated_{false};
-  bool is_notification_{false};
 };
 
 } // namespace Json

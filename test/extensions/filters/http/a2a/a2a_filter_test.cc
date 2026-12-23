@@ -29,6 +29,14 @@ public:
     filter_->setDecoderFilterCallbacks(decoder_callbacks_);
   }
 
+  void setRejectMode() {
+    envoy::extensions::filters::http::a2a::v3::A2a proto_config;
+    proto_config.set_traffic_mode(envoy::extensions::filters::http::a2a::v3::A2a::REJECT);
+    config_ = std::make_shared<A2aFilterConfig>(proto_config, "test_prefix", *scope_.rootScope());
+    filter_ = std::make_unique<A2aFilter>(config_);
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  }
+
   Stats::IsolatedStoreImpl scope_;
   A2aFilterStats stats_;
   A2aFilterConfigSharedPtr config_;
@@ -283,16 +291,18 @@ TEST_F(A2aFilterTest, ParsingAlreadyComplete) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
-  // A complete request: parsing finishes when the root object closes.
+  // A complete request. The root object closes, but parsing completes only at end_stream so that
+  // any bytes after the root object are still checked.
   const std::string json =
       R"({ "jsonrpc": "2.0", "method": "tasks/pushNotificationConfig/delete", "id": "1", "params": {"id": "t1", "pushNotificationConfigId": "c1"} })";
   Buffer::OwnedImpl buffer(json);
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
 
-  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, false)); // Complete
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(empty, true)); // Complete
 
-  // Subsequent call with more data (e.g. trailing characters or just another chunk)
+  // A later call returns Continue immediately as parsing_complete_ is true.
   Buffer::OwnedImpl buffer2(" more data");
-  // Should return Continue immediately as parsing_complete_ is true
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer2, true));
 }
 
@@ -434,6 +444,229 @@ TEST_F(A2aFilterTest, BodyOverLimitAfterAllFieldsIsRejected) {
               sendLocalReply(Http::Code::PayloadTooLarge, "request body is too large.", _, _, _));
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
   EXPECT_EQ(1, config_->stats().body_too_large_.value());
+}
+
+// A non-string "method" after a valid one decides the request, as a last-key-wins upstream sees it,
+// so the request is not valid A2A.
+TEST_F(A2aFilterTest, LaterNonStringMethodIsRejected) {
+  setRejectMode();
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(
+      R"({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t1"},"method":5})");
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             "request must be a valid JSON-RPC 2.0 message for A2A", _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+}
+
+// A string "method" after a non-string one is the method the upstream acts on.
+TEST_F(A2aFilterTest, LaterStringMethodIsUsed) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(
+      R"({"jsonrpc":"2.0","id":1,"method":{"name":"tasks/get"},"method":"tasks/cancel",)"
+      R"("params":{"id":"t1"}})");
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+  EXPECT_EQ("tasks/cancel", captured.fields().at("method").string_value());
+}
+
+// A "jsonrpc" other than "2.0" after a valid one decides the request, so it is not valid A2A.
+TEST_F(A2aFilterTest, LaterInvalidJsonRpcVersionIsRejected) {
+  setRejectMode();
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(
+      R"({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t1"},"jsonrpc":"1.0"})");
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             "request must be a valid JSON-RPC 2.0 message for A2A", _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+}
+
+// A "jsonrpc" of "2.0" after an invalid one decides the request, so it is valid A2A.
+TEST_F(A2aFilterTest, LaterValidJsonRpcVersionIsAccepted) {
+  setRejectMode();
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(
+      R"({"jsonrpc":"1.0","id":1,"method":"tasks/get","params":{"id":"t1"},"jsonrpc":"2.0"})");
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+  EXPECT_EQ("tasks/get", captured.fields().at("method").string_value());
+}
+
+// A repeated "params" object replaces the earlier one, so a block only the first copy carries does
+// not reach the metadata when the upstream never gets it.
+TEST_F(A2aFilterTest, RepeatedParamsObjectReplacesEarlierCopy) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(
+      R"({"jsonrpc":"2.0","id":1,"method":"message/send",)"
+      R"("params":{"metadata":{"authentication":{"role":"admin"}}},)"
+      R"("params":{"message":{"role":"user","messageId":"m1"}}})");
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+
+  const auto& params = captured.fields().at("params").struct_value().fields();
+  EXPECT_FALSE(params.contains("metadata"));
+  EXPECT_EQ("user", params.at("message").struct_value().fields().at("role").string_value());
+}
+
+// A repeated list key replaces the earlier list instead of appending to it.
+TEST_F(A2aFilterTest, RepeatedListReplacesEarlierCopy) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":)"
+                           R"({"parts":[{"kind":"text","text":"first"}],)"
+                           R"("parts":[{"kind":"text","text":"second"}]}}})");
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+
+  const auto& parts = captured.fields()
+                          .at("params")
+                          .struct_value()
+                          .fields()
+                          .at("message")
+                          .struct_value()
+                          .fields()
+                          .at("parts")
+                          .list_value();
+  ASSERT_EQ(1, parts.values_size());
+  EXPECT_EQ("second", parts.values(0).struct_value().fields().at("text").string_value());
+}
+
+// Bytes after the root object are still parsed, so a body that is not a single JSON value is
+// rejected.
+TEST_F(A2aFilterTest, TrailingBytesAfterRootObjectAreRejected) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get"} garbage)");
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::BadRequest, _, _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+  EXPECT_EQ(1, config_->stats().invalid_json_.value());
+}
+
+// The same check holds when the trailing bytes arrive in a later chunk.
+TEST_F(A2aFilterTest, TrailingBytesInLaterChunkAreRejected) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl first(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get"})");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(first, false));
+
+  Buffer::OwnedImpl second("garbage");
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::BadRequest, _, _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(second, true));
+  EXPECT_EQ(1, config_->stats().invalid_json_.value());
+}
+
+// Whitespace after the root object is valid JSON.
+TEST_F(A2aFilterTest, TrailingWhitespaceAfterRootObjectIsAccepted) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/get\"} \r\n\t ");
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+}
+
+// Padding after the root object that takes the body past max_request_body_size gets a 413.
+TEST_F(A2aFilterTest, PaddingAfterRootObjectOverLimitIsRejected) {
+  envoy::extensions::filters::http::a2a::v3::A2a proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::a2a::v3::A2a::PASS_THROUGH);
+  proto_config.mutable_max_request_body_size()->set_value(100);
+  config_ = std::make_shared<A2aFilterConfig>(proto_config, "test_prefix", *scope_.rootScope());
+  filter_ = std::make_unique<A2aFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  std::string json = R"({"jsonrpc":"2.0","id":1,"method":"tasks/get"})";
+  json.append(200, ' ');
+  Buffer::OwnedImpl buffer(json);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::PayloadTooLarge, "request body is too large.", _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+  EXPECT_EQ(1, config_->stats().body_too_large_.value());
+}
+
+// A root object that ends exactly at max_request_body_size waits for end_stream: an empty final
+// chunk completes the request, while any further byte is over the limit.
+TEST_F(A2aFilterTest, RootObjectEndingAtLimit) {
+  const std::string json = R"({"jsonrpc":"2.0","id":1,"method":"tasks/get"})";
+  for (const bool more_bytes : {false, true}) {
+    envoy::extensions::filters::http::a2a::v3::A2a proto_config;
+    proto_config.set_traffic_mode(envoy::extensions::filters::http::a2a::v3::A2a::PASS_THROUGH);
+    proto_config.mutable_max_request_body_size()->set_value(json.size());
+    config_ = std::make_shared<A2aFilterConfig>(proto_config, "test_prefix", *scope_.rootScope());
+    filter_ = std::make_unique<A2aFilter>(config_);
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+    Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                           {"content-type", "application/json"}};
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+    Buffer::OwnedImpl first(json);
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark,
+              filter_->decodeData(first, false));
+
+    Buffer::OwnedImpl second(more_bytes ? " " : "");
+    if (more_bytes) {
+      EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::PayloadTooLarge,
+                                                     "request body is too large.", _, _, _));
+      EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(second, true));
+    } else {
+      EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(second, true));
+    }
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  }
+}
+
+// A body that is a JSON array completes at end_stream and is not valid A2A.
+TEST_F(A2aFilterTest, EmptyArrayBody) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+  Buffer::OwnedImpl buffer("[]");
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+}
+
+TEST_F(A2aFilterTest, EmptyArrayBodyIsRejectedInRejectMode) {
+  setRejectMode();
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+  Buffer::OwnedImpl buffer("[]");
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             "request must be a valid JSON-RPC 2.0 message for A2A", _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
 }
 
 } // namespace

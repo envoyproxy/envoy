@@ -17,7 +17,6 @@ namespace {
 class ExtractorTestJsonRpcParserConfig : public JsonRpcParserConfig {
 public:
   ExtractorTestJsonRpcParserConfig() { initializeDefaultsImpl(); }
-  void disableEarlyStop() { early_stop_enabled_ = false; }
 
 protected:
   void initializeDefaults() override { initializeDefaultsImpl(); }
@@ -44,7 +43,6 @@ public:
   bool list_supported = false;
 
 protected:
-  bool isNotification(const std::string& method) const override { return method == "notification"; }
   absl::string_view protocolName() const override { return "TestProtocol"; }
   absl::string_view jsonRpcVersion() const override { return "2.0"; }
   absl::string_view jsonRpcField() const override { return "jsonrpc"; }
@@ -256,65 +254,35 @@ TEST_F(JsonRpcFieldExtractorTest, NoListSupport) {
                                                       IsStructNumber("id", 3)));
 }
 
-TEST_F(JsonRpcFieldExtractorTest, EarlyStop) {
+TEST_F(JsonRpcFieldExtractorTest, IgnoresEventsAfterRootObjectCloses) {
   ExtractorTestJsonRpcParserConfig config;
-  config.addMethodConfig("early_stop_method", {AttributeExtractionRule("params.foo")});
   Protobuf::Struct metadata;
   TestJsonRpcFieldExtractor extractor(metadata, config);
+  extractor.list_supported = true;
 
   extractor.StartObject("");
   extractor.RenderString("jsonrpc", "2.0");
-  extractor.RenderString("method", "early_stop_method");
+  extractor.RenderString("method", "method1");
   extractor.StartObject("params");
-  extractor.RenderString("foo", "bar");
+  extractor.RenderString("param1", "value1");
   extractor.EndObject();
   extractor.RenderInt32("id", 6);
-  // can_stop_parsing_ should be true now.
-  EXPECT_TRUE(extractor.shouldStopParsing());
-  // This should be ignored.
-  extractor.RenderString("ignored_param", "ignored_value");
+  // Every field for the method is collected, but the root object is still open.
+  EXPECT_FALSE(extractor.isParsingComplete());
+  extractor.EndObject();
+  EXPECT_TRUE(extractor.isParsingComplete());
+
+  // Nothing after the root object changes the result.
+  extractor.StartObject("ignored_object");
+  extractor.EndObject();
+  extractor.StartList("ignored_list");
+  extractor.EndList();
+  extractor.RenderString("method", "method2");
   extractor.RenderBool("ignored_bool", true);
   extractor.RenderInt64("ignored_int64", 123);
   extractor.RenderUint64("ignored_uint64", 456);
   extractor.RenderDouble("ignored_double", 1.23);
   extractor.RenderNull("ignored_null");
-  extractor.EndObject();
-  extractor.finalizeExtraction();
-
-  EXPECT_TRUE(extractor.isValidJsonRpc());
-  EXPECT_EQ("early_stop_method", extractor.getMethod());
-
-  EXPECT_THAT(metadata.fields(),
-              UnorderedElementsAre(
-                  IsStructString("jsonrpc", "2.0"), IsStructString("method", "early_stop_method"),
-                  IsStructNumber("id", 6),
-                  IsStructStruct("params", UnorderedElementsAre(IsStructString("foo", "bar")))));
-}
-
-TEST_F(JsonRpcFieldExtractorTest, EarlyStopDisabledParsesWholeObject) {
-  ExtractorTestJsonRpcParserConfig config;
-  config.addMethodConfig("early_stop_method", {AttributeExtractionRule("params.foo")});
-  config.disableEarlyStop();
-  Protobuf::Struct metadata;
-  TestJsonRpcFieldExtractor extractor(metadata, config);
-
-  extractor.StartObject("");
-  extractor.RenderString("jsonrpc", "2.0");
-  extractor.RenderString("method", "early_stop_method");
-  extractor.StartObject("params");
-  extractor.RenderString("foo", "bar");
-  extractor.EndObject();
-  extractor.RenderInt32("id", 6);
-  // Every field for the method is collected, but parsing continues.
-  EXPECT_FALSE(extractor.shouldStopParsing());
-  // A repeated key later in the object is still seen.
-  extractor.RenderString("method", "method1");
-  extractor.StartObject("params");
-  extractor.RenderString("param1", "value1");
-  extractor.EndObject();
-  extractor.EndObject();
-  // The root object is complete.
-  EXPECT_TRUE(extractor.shouldStopParsing());
 
   EXPECT_TRUE(extractor.isValidJsonRpc());
   EXPECT_EQ("method1", extractor.getMethod());
@@ -325,27 +293,133 @@ TEST_F(JsonRpcFieldExtractorTest, EarlyStopDisabledParsesWholeObject) {
                                                                 "param1", "value1")))));
 }
 
-TEST_F(JsonRpcFieldExtractorTest, EarlyStopNotification) {
+TEST_F(JsonRpcFieldExtractorTest, RepeatedKeysLastOccurrenceWins) {
   ExtractorTestJsonRpcParserConfig config;
-  config.addMethodConfig("notification", {});
   Protobuf::Struct metadata;
   TestJsonRpcFieldExtractor extractor(metadata, config);
 
   extractor.StartObject("");
   extractor.RenderString("jsonrpc", "2.0");
-  extractor.RenderString("method", "notification");
-  // can_stop_parsing_ should be true now.
-  EXPECT_TRUE(extractor.shouldStopParsing());
-  // This should be ignored.
-  extractor.RenderString("ignored_param", "ignored_value");
+  extractor.RenderString("method", "method2");
+  extractor.StartObject("params");
+  extractor.RenderString("param1", "first");
+  extractor.RenderString("param2", "first");
   extractor.EndObject();
-  extractor.finalizeExtraction();
+  extractor.RenderInt32("id", 6);
+  extractor.RenderString("method", "method1");
+  // The repeated object replaces the earlier one instead of merging into it.
+  extractor.StartObject("params");
+  extractor.RenderString("param1", "second");
+  extractor.EndObject();
+  extractor.EndObject();
 
   EXPECT_TRUE(extractor.isValidJsonRpc());
-  EXPECT_EQ("notification", extractor.getMethod());
+  EXPECT_EQ("method1", extractor.getMethod());
+  EXPECT_THAT(metadata.fields(),
+              UnorderedElementsAre(IsStructString("jsonrpc", "2.0"),
+                                   IsStructString("method", "method1"), IsStructNumber("id", 6),
+                                   IsStructStruct("params", UnorderedElementsAre(IsStructString(
+                                                                "param1", "second")))));
+}
 
-  EXPECT_THAT(metadata.fields(), UnorderedElementsAre(IsStructString("jsonrpc", "2.0"),
-                                                      IsStructString("method", "notification")));
+TEST_F(JsonRpcFieldExtractorTest, RepeatedListReplacesEarlierList) {
+  ExtractorTestJsonRpcParserConfig config;
+  config.addMethodConfig("method_list", {AttributeExtractionRule("params.list")});
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+  extractor.list_supported = true;
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.RenderString("method", "method_list");
+  extractor.StartObject("params");
+  extractor.StartList("list");
+  extractor.RenderString("", "first0");
+  extractor.RenderString("", "first1");
+  extractor.EndList();
+  extractor.StartList("list");
+  extractor.RenderString("", "second0");
+  extractor.EndList();
+  extractor.EndObject();
+  extractor.RenderInt32("id", 7);
+  extractor.EndObject();
+
+  EXPECT_THAT(metadata.fields(),
+              UnorderedElementsAre(
+                  IsStructString("jsonrpc", "2.0"), IsStructString("method", "method_list"),
+                  IsStructNumber("id", 7),
+                  IsStructStruct("params", UnorderedElementsAre(IsStructList(
+                                               "list", ElementsAre(IsStructValueString("second0")))))));
+}
+
+TEST_F(JsonRpcFieldExtractorTest, LaterInvalidJsonRpcVersionMakesRequestInvalid) {
+  ExtractorTestJsonRpcParserConfig config;
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.RenderString("method", "method1");
+  extractor.RenderInt32("id", 1);
+  extractor.RenderString("jsonrpc", "1.0");
+  extractor.EndObject();
+
+  EXPECT_FALSE(extractor.isValidJsonRpc());
+  EXPECT_TRUE(metadata.fields().empty());
+}
+
+TEST_F(JsonRpcFieldExtractorTest, LaterValidJsonRpcVersionMakesRequestValid) {
+  ExtractorTestJsonRpcParserConfig config;
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "1.0");
+  extractor.RenderString("method", "method1");
+  extractor.RenderInt32("id", 1);
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.EndObject();
+
+  EXPECT_TRUE(extractor.isValidJsonRpc());
+  EXPECT_EQ("method1", extractor.getMethod());
+}
+
+TEST_F(JsonRpcFieldExtractorTest, LaterNonStringMethodMakesRequestInvalid) {
+  ExtractorTestJsonRpcParserConfig config;
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.RenderString("method", "method1");
+  extractor.RenderInt32("id", 1);
+  extractor.RenderInt32("method", 5);
+  extractor.EndObject();
+
+  EXPECT_FALSE(extractor.isValidJsonRpc());
+  EXPECT_EQ("", extractor.getMethod());
+  EXPECT_TRUE(metadata.fields().empty());
+}
+
+TEST_F(JsonRpcFieldExtractorTest, LaterStringMethodReplacesNonStringMethod) {
+  ExtractorTestJsonRpcParserConfig config;
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.StartObject("method");
+  extractor.RenderString("name", "method2");
+  extractor.EndObject();
+  extractor.RenderInt32("id", 1);
+  extractor.RenderString("method", "method1");
+  extractor.EndObject();
+
+  EXPECT_TRUE(extractor.isValidJsonRpc());
+  EXPECT_EQ("method1", extractor.getMethod());
+  EXPECT_THAT(metadata.fields(),
+              UnorderedElementsAre(IsStructString("jsonrpc", "2.0"),
+                                   IsStructString("method", "method1"), IsStructNumber("id", 1)));
 }
 
 TEST_F(JsonRpcFieldExtractorTest, InvalidJsonRpcMissingVersion) {
