@@ -23,7 +23,7 @@ namespace Stats {
  * own, so the vector must outlive it, and it exposes no owning pointers, so callers cannot extend
  * the lifetime of the stats. Like `absl::Span`, it converts implicitly from the vector it views.
  */
-template <class StatType> class StatRange {
+template <class StatType> class RangeView {
 public:
   class Iterator {
   public:
@@ -50,7 +50,7 @@ public:
     bool operator!=(const Iterator& other) const { return stat_ != other.stat_; }
 
   private:
-    friend class StatRange;
+    friend class RangeView;
     explicit Iterator(const RefcountPtr<StatType>* stat) : stat_(stat) {}
 
     const RefcountPtr<StatType>* stat_{nullptr};
@@ -59,12 +59,12 @@ public:
   /**
    * Constructs an empty view.
    */
-  StatRange() = default;
+  RangeView() = default;
 
   /**
    * @param stats the stats to view, which must outlive the view.
    */
-  StatRange(const std::vector<RefcountPtr<StatType>>& stats)
+  RangeView(const std::vector<RefcountPtr<StatType>>& stats)
       : stats_(stats.data()), size_(stats.size()) {}
 
   Iterator begin() const { return Iterator(stats_); }
@@ -116,7 +116,7 @@ public:
   /**
    * @return the stats in the snapshot, valid until the snapshot is released or destroyed.
    */
-  StatRange<StatType> stats() const { return holds_; }
+  RangeView<StatType> stats() const { return holds_; }
 
   /**
    * Releases the snapshot off the main thread, leaving it empty. Each reference that is not the
@@ -152,10 +152,10 @@ public:
   StoreSnapshot(const StoreSnapshot&) = delete;
   StoreSnapshot& operator=(const StoreSnapshot&) = delete;
 
-  StatRange<Counter> counters() const { return counters_.stats(); }
-  StatRange<Gauge> gauges() const { return gauges_.stats(); }
-  StatRange<ParentHistogram> histograms() const { return histograms_.stats(); }
-  StatRange<TextReadout> textReadouts() const { return text_readouts_.stats(); }
+  RangeView<Counter> counters() const { return counters_.stats(); }
+  RangeView<Gauge> gauges() const { return gauges_.stats(); }
+  RangeView<ParentHistogram> histograms() const { return histograms_.stats(); }
+  RangeView<TextReadout> textReadouts() const { return text_readouts_.stats(); }
 
 private:
   StatSnapshot<Counter> counters_;

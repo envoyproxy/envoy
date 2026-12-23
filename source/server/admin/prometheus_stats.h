@@ -22,10 +22,6 @@ namespace Server {
  */
 class PrometheusStatsFormatter {
 public:
-  // The stats to render, by reference. Their owner, such as a `Stats::StoreSnapshot`, must keep
-  // them alive while they are rendered.
-  template <class StatType> using StatRefs = Stats::StatRange<StatType>;
-
   // Responsible for converting groups of metrics into the raw output format (such as prometheus
   // text exposition format or prometheus protobuf exposition format).
   class OutputFormat {
@@ -93,14 +89,16 @@ public:
    * split across chunks. The fixed_tags are added to every emitted metric unless the metric has its
    * own tag with the same name.
    *
-   * The metric vectors, custom_namespaces and output_format must outlive this object. The
-   * cluster_manager and params are only used in the constructor.
+   * The views do not hold the stats, so their owner, such as a `Stats::StoreSnapshot`, must
+   * outlive this object, as must custom_namespaces and output_format. The cluster_manager and
+   * params are only used in the constructor.
    */
   class ChunkedRenderer {
   public:
-    ChunkedRenderer(const StatRefs<Stats::Counter>& counters, const StatRefs<Stats::Gauge>& gauges,
-                    const StatRefs<Stats::ParentHistogram>& histograms,
-                    const StatRefs<Stats::TextReadout>& text_readouts,
+    ChunkedRenderer(Stats::RangeView<Stats::Counter> counters,
+                    Stats::RangeView<Stats::Gauge> gauges,
+                    Stats::RangeView<Stats::ParentHistogram> histograms,
+                    Stats::RangeView<Stats::TextReadout> text_readouts,
                     const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
                     const Stats::CustomStatNamespaces& custom_namespaces,
                     OutputFormat& output_format, Stats::TagSpan fixed_tags);
@@ -156,10 +154,10 @@ public:
    * same name.
    * @return uint64_t total number of metric types inserted in response.
    */
-  static uint64_t statsAsPrometheus(const StatRefs<Stats::Counter>& counters,
-                                    const StatRefs<Stats::Gauge>& gauges,
-                                    const StatRefs<Stats::ParentHistogram>& histograms,
-                                    const StatRefs<Stats::TextReadout>& text_readouts,
+  static uint64_t statsAsPrometheus(Stats::RangeView<Stats::Counter> counters,
+                                    Stats::RangeView<Stats::Gauge> gauges,
+                                    Stats::RangeView<Stats::ParentHistogram> histograms,
+                                    Stats::RangeView<Stats::TextReadout> text_readouts,
                                     const Upstream::ClusterManager& cluster_manager,
                                     const Http::RequestHeaderMap& request_headers,
                                     Http::ResponseHeaderMap& response_headers,
@@ -167,29 +165,29 @@ public:
                                     const Stats::CustomStatNamespaces& custom_namespaces,
                                     Stats::TagSpan fixed_tags);
 
-  static uint64_t statsAsPrometheusText(const StatRefs<Stats::Counter>& counters,
-                                        const StatRefs<Stats::Gauge>& gauges,
-                                        const StatRefs<Stats::ParentHistogram>& histograms,
-                                        const StatRefs<Stats::TextReadout>& text_readouts,
+  static uint64_t statsAsPrometheusText(Stats::RangeView<Stats::Counter> counters,
+                                        Stats::RangeView<Stats::Gauge> gauges,
+                                        Stats::RangeView<Stats::ParentHistogram> histograms,
+                                        Stats::RangeView<Stats::TextReadout> text_readouts,
                                         const Upstream::ClusterManager& cluster_manager,
                                         Buffer::Instance& response, const StatsParams& params,
                                         const Stats::CustomStatNamespaces& custom_namespaces,
                                         Stats::TagSpan fixed_tags);
 
-  static uint64_t statsAsPrometheusProtobuf(const StatRefs<Stats::Counter>& counters,
-                                            const StatRefs<Stats::Gauge>& gauges,
-                                            const StatRefs<Stats::ParentHistogram>& histograms,
-                                            const StatRefs<Stats::TextReadout>& text_readouts,
+  static uint64_t statsAsPrometheusProtobuf(Stats::RangeView<Stats::Counter> counters,
+                                            Stats::RangeView<Stats::Gauge> gauges,
+                                            Stats::RangeView<Stats::ParentHistogram> histograms,
+                                            Stats::RangeView<Stats::TextReadout> text_readouts,
                                             const Upstream::ClusterManager& cluster_manager,
                                             Http::ResponseHeaderMap& response_headers,
                                             Buffer::Instance& response, const StatsParams& params,
                                             const Stats::CustomStatNamespaces& custom_namespaces,
                                             Stats::TagSpan fixed_tags);
 
-  static uint64_t generateWithOutputFormat(const StatRefs<Stats::Counter>& counters,
-                                           const StatRefs<Stats::Gauge>& gauges,
-                                           const StatRefs<Stats::ParentHistogram>& histograms,
-                                           const StatRefs<Stats::TextReadout>& text_readouts,
+  static uint64_t generateWithOutputFormat(Stats::RangeView<Stats::Counter> counters,
+                                           Stats::RangeView<Stats::Gauge> gauges,
+                                           Stats::RangeView<Stats::ParentHistogram> histograms,
+                                           Stats::RangeView<Stats::TextReadout> text_readouts,
                                            const Upstream::ClusterManager& cluster_manager,
                                            Buffer::Instance& response, const StatsParams& params,
                                            const Stats::CustomStatNamespaces& custom_namespaces,

@@ -26,7 +26,7 @@ using testing::IsEmpty;
 using testing::NiceMock;
 using testing::UnorderedElementsAre;
 
-template <class StatType> std::vector<std::string> names(StatRange<StatType> stats) {
+template <class StatType> std::vector<std::string> names(RangeView<StatType> stats) {
   std::vector<std::string> ret;
   for (const StatType& stat : stats) {
     ret.push_back(stat.name());
@@ -144,39 +144,39 @@ TEST_F(StoreSnapshotTest, ScopeSnapshotHoldsAcceptedStats) {
   EXPECT_THAT(TestUtil::histograms(store_), IsEmpty());
 }
 
-// Iterating a `StatRange` yields references, never owning pointers.
+// Iterating a `RangeView` yields references, never owning pointers.
 static_assert(
-    std::is_same_v<decltype(*std::declval<StatRange<Counter>::Iterator>()), const Counter&>);
+    std::is_same_v<decltype(*std::declval<RangeView<Counter>::Iterator>()), const Counter&>);
 
-// A `StatRange` presents the stats of a vector of references in place, taking no references of its
+// A `RangeView` presents the stats of a vector of references in place, taking no references of its
 // own.
-TEST_F(StoreSnapshotTest, StatRangeViewsStatsInPlace) {
+TEST_F(StoreSnapshotTest, RangeViewPresentsStatsInPlace) {
   store_.rootScope()->counterFromString("a");
   store_.rootScope()->counterFromString("b");
   const std::vector<CounterSharedPtr> counters = TestUtil::counters(store_);
   ASSERT_EQ(2, counters.size());
   const uint32_t refs = counters[0]->use_count();
 
-  const StatRange<Counter> range = counters;
+  const RangeView<Counter> view = counters;
   EXPECT_EQ(refs, counters[0]->use_count());
-  EXPECT_FALSE(range.empty());
-  EXPECT_EQ(2, range.size());
-  EXPECT_EQ(counters[0].get(), &range.front());
-  EXPECT_EQ(counters[1].get(), &range[1]);
-  EXPECT_EQ(counters[0]->name(), range.begin()->name());
+  EXPECT_FALSE(view.empty());
+  EXPECT_EQ(2, view.size());
+  EXPECT_EQ(counters[0].get(), &view.front());
+  EXPECT_EQ(counters[1].get(), &view[1]);
+  EXPECT_EQ(counters[0]->name(), view.begin()->name());
 
   std::vector<const Counter*> visited;
-  for (const Counter& counter : range) {
+  for (const Counter& counter : view) {
     visited.push_back(&counter);
   }
   EXPECT_THAT(visited, ElementsAre(counters[0].get(), counters[1].get()));
-  StatRange<Counter>::Iterator iter = range.begin();
+  RangeView<Counter>::Iterator iter = view.begin();
   EXPECT_EQ(counters[0].get(), &*iter++);
   EXPECT_EQ(counters[1].get(), &*iter);
-  EXPECT_EQ(range.end(), ++iter);
+  EXPECT_EQ(view.end(), ++iter);
 
-  EXPECT_TRUE(StatRange<Counter>().empty());
-  EXPECT_EQ(StatRange<Counter>().begin(), StatRange<Counter>().end());
+  EXPECT_TRUE(RangeView<Counter>().empty());
+  EXPECT_EQ(RangeView<Counter>().begin(), RangeView<Counter>().end());
 }
 
 TEST_F(StoreSnapshotTest, StatSnapshotHoldsStatsOfOneType) {

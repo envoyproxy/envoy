@@ -729,8 +729,7 @@ private:
 template <class StatType>
 class StatFamilies : public PrometheusStatsFormatter::ChunkedRenderer::MetricFamilies {
 public:
-  StatFamilies(const PrometheusStatsFormatter::StatRefs<StatType>& metrics,
-               const StatsParams& params)
+  StatFamilies(Stats::RangeView<StatType> metrics, const StatsParams& params)
       : sort_(!params.unordered_) {
     // Return early to avoid crashing when getting the symbol table from the first metric.
     if (metrics.empty()) {
@@ -992,9 +991,9 @@ void PrometheusStatsFormatter::OutputFormat::setFixedTags(Stats::TagSpan fixed_t
 }
 
 PrometheusStatsFormatter::ChunkedRenderer::ChunkedRenderer(
-    const StatRefs<Stats::Counter>& counters, const StatRefs<Stats::Gauge>& gauges,
-    const StatRefs<Stats::ParentHistogram>& histograms,
-    const StatRefs<Stats::TextReadout>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
     const Stats::CustomStatNamespaces& custom_namespaces, OutputFormat& output_format,
     Stats::TagSpan fixed_tags)
@@ -1086,9 +1085,9 @@ PrometheusStatsFormatter::makeOutputFormat(const StatsParams& params,
 }
 
 uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
-    const StatRefs<Stats::Counter>& counters, const StatRefs<Stats::Gauge>& gauges,
-    const StatRefs<Stats::ParentHistogram>& histograms,
-    const StatRefs<Stats::TextReadout>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
     const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
     OutputFormat& output_format, Stats::TagSpan fixed_tags) {
@@ -1101,9 +1100,9 @@ uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheusText(
-    const StatRefs<Stats::Counter>& counters, const StatRefs<Stats::Gauge>& gauges,
-    const StatRefs<Stats::ParentHistogram>& histograms,
-    const StatRefs<Stats::TextReadout>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
     const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
     Stats::TagSpan fixed_tags) {
@@ -1114,9 +1113,9 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusText(
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
-    const StatRefs<Stats::Counter>& counters, const StatRefs<Stats::Gauge>& gauges,
-    const StatRefs<Stats::ParentHistogram>& histograms,
-    const StatRefs<Stats::TextReadout>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
     Buffer::Instance& response, const StatsParams& params,
     const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan fixed_tags) {
@@ -1131,9 +1130,9 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheus(
-    const StatRefs<Stats::Counter>& counters, const StatRefs<Stats::Gauge>& gauges,
-    const StatRefs<Stats::ParentHistogram>& histograms,
-    const StatRefs<Stats::TextReadout>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, const Http::RequestHeaderMap& request_headers,
     Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
     const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
