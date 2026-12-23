@@ -25,10 +25,12 @@ public:
 };
 
 struct PeakEwmaCreator : public Logger::Loggable<Logger::Id::upstream> {
-  Upstream::LoadBalancerPtr operator()(
-      Upstream::LoadBalancerParams params, OptRef<const Upstream::LoadBalancerConfig> lb_config,
-      const Upstream::ClusterInfo& cluster_info, const Upstream::PrioritySet& priority_set,
-      Runtime::Loader& runtime, Envoy::Random::RandomGenerator& random, TimeSource& time_source);
+  Upstream::LoadBalancerPtr operator()(Upstream::LoadBalancerParams params,
+                                       OptRef<const Upstream::LoadBalancerConfig> lb_config,
+                                       const Upstream::ClusterInfo& cluster_info,
+                                       Runtime::Loader& runtime,
+                                       Envoy::Random::RandomGenerator& random,
+                                       TimeSource& time_source);
 };
 
 /**
@@ -44,8 +46,7 @@ public:
         time_source_(time_source) {}
 
   Upstream::LoadBalancerPtr create(Upstream::LoadBalancerParams params) override {
-    return PeakEwmaCreator()(params, lb_config_, cluster_info_, params.priority_set, runtime_,
-                             random_, time_source_);
+    return PeakEwmaCreator()(params, lb_config_, cluster_info_, runtime_, random_, time_source_);
   }
 
   bool recreateOnHostChangeDeprecated() const override { return false; }

@@ -253,6 +253,7 @@ TEST_F(PeakEwmaConfigTest, InitializeSizesHostDataFromConfig) {
   ASSERT_TRUE(talb->initialize().ok());
   ASSERT_TRUE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
   EXPECT_EQ(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>()->max_samples_, 10);
+  EXPECT_EQ(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>()->rtt_samples_.size(), 10);
   EXPECT_FALSE(talb->factory()->recreateOnHostChangeDeprecated());
 }
 

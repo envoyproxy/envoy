@@ -48,7 +48,7 @@ size_t maxSamplesPerHost(const Config& config) {
   return config.has_max_samples_per_host() ? config.max_samples_per_host().value() : 1000;
 }
 
-// PeakEwmaHostDataAttacher implementation.
+// Host data attachment implementation.
 
 PeakEwmaHostDataAttacher::PeakEwmaHostDataAttacher(const Upstream::PrioritySet& priority_set,
                                                    size_t max_samples)

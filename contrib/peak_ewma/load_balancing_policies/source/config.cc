@@ -5,10 +5,11 @@ namespace Extensions {
 namespace LoadBalancingPolicies {
 namespace PeakEwma {
 
-Upstream::LoadBalancerPtr PeakEwmaCreator::operator()(
-    Upstream::LoadBalancerParams params, OptRef<const Upstream::LoadBalancerConfig> lb_config,
-    const Upstream::ClusterInfo& cluster_info, const Upstream::PrioritySet& /* priority_set */,
-    Runtime::Loader& runtime, Envoy::Random::RandomGenerator& random, TimeSource& time_source) {
+Upstream::LoadBalancerPtr
+PeakEwmaCreator::operator()(Upstream::LoadBalancerParams params,
+                            OptRef<const Upstream::LoadBalancerConfig> lb_config,
+                            const Upstream::ClusterInfo& cluster_info, Runtime::Loader& runtime,
+                            Envoy::Random::RandomGenerator& random, TimeSource& time_source) {
 
   const auto* config = dynamic_cast<const TypedPeakEwmaLbConfig*>(lb_config.ptr());
   if (config == nullptr) {

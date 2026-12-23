@@ -85,7 +85,7 @@ private:
  * Peak EWMA Load Balancer Implementation.
  *
  * Uses host-attached atomic ring buffers for RTT sample storage. Worker threads
- * record RTT samples directly into host objects. Main thread periodically processes
+ * record RTT samples directly into host objects. Each worker's chooseHost() processes
  * these samples to update EWMA values. Load balancing uses Power of Two Choices
  * algorithm with latency-aware cost function.
  *
@@ -110,7 +110,7 @@ public:
 private:
   friend struct GlobalHostStats;
 
-  // Host data lookup. PeakEwmaHostDataAttacher attaches the data on the main thread.
+  // Host data lookup. The thread aware load balancer attaches the data on the main thread.
   PeakEwmaHostLbPolicyData* getPeakEwmaData(Upstream::HostConstSharedPtr host);
 
   // Inline aggregation - processes host-attached sample data.
