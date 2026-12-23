@@ -16510,7 +16510,9 @@ int envoy_dynamic_module_on_cert_validator_get_ssl_verify_mode(
  * envoy_dynamic_module_on_cert_validator_update_digest is called to contribute to the session
  * context hash. The module should provide bytes that uniquely identify its validation configuration
  * so that configuration changes invalidate existing TLS sessions. Envoy reads the buffer
- * immediately after this event hook returns, so it must remain valid until then.
+ * immediately after this event hook returns, so it must remain valid until then. Envoy currently
+ * never resumes a downstream session with this validator, so the digest has no effect on
+ * resumption.
  *
  * @param config_module_ptr is the pointer to the in-module cert validator configuration.
  * @param out_data is a pointer to a buffer that the module should fill with the digest data.
