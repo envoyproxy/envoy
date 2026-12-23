@@ -276,6 +276,32 @@ TEST(SSLTest, SSL_set_options) {
   EXPECT_TRUE(SSL_set_options(ssl.get(), SSL_OP_CIPHER_SERVER_PREFERENCE) & SSL_OP_NO_TICKET);
 }
 
+TEST(SSLTest, SSL_get_min_max_proto_version) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  ASSERT_TRUE(SSL_set_min_proto_version(ssl.get(), TLS1_2_VERSION));
+  ASSERT_TRUE(SSL_set_max_proto_version(ssl.get(), TLS1_3_VERSION));
+  EXPECT_EQ(TLS1_2_VERSION, SSL_get_min_proto_version(ssl.get()));
+  EXPECT_EQ(TLS1_3_VERSION, SSL_get_max_proto_version(ssl.get()));
+}
+
+TEST(SSLTest, SSL_set_strict_cipher_list) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  ASSERT_TRUE(SSL_set_strict_cipher_list(ssl.get(), "ECDHE-RSA-AES256-GCM-SHA384"));
+  EXPECT_FALSE(SSL_set_strict_cipher_list(ssl.get(), "rubbish:garbage"));
+}
+
+TEST(SSLTest, SSL_set1_sigalgs_list) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  ASSERT_TRUE(SSL_set1_sigalgs_list(ssl.get(), "rsa_pss_rsae_sha256"));
+  EXPECT_FALSE(SSL_set1_sigalgs_list(ssl.get(), "rubbish"));
+}
+
 TEST(SSLTest, SSL_CTX_set_max_send_fragment) {
   bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
 
@@ -287,6 +313,24 @@ TEST(SSLTest, SSL_CTX_set_max_send_fragment) {
   EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(ctx.get(), 16384));
   EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(ctx.get(), 100));    // clamped up to 512
   EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(ctx.get(), 100000)); // clamped down to 16384
+}
+
+TEST(SSLTest, SSL_used_hello_retry_request) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  // No HelloRetryRequest has happened on a fresh connection.
+  EXPECT_EQ(0, SSL_used_hello_retry_request(ssl.get()));
+}
+
+TEST(SSLTest, SSL_set_get_compliance_policy) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  EXPECT_EQ(ssl_compliance_policy_none, SSL_get_compliance_policy(ssl.get()));
+
+  ASSERT_EQ(1, SSL_set_compliance_policy(ssl.get(), ssl_compliance_policy_fips_202205));
+  EXPECT_EQ(ssl_compliance_policy_fips_202205, SSL_get_compliance_policy(ssl.get()));
 }
 
 #ifdef BSSL_COMPAT
