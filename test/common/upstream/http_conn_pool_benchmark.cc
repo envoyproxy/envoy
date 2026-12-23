@@ -12,13 +12,13 @@
 #include "source/common/config/null_grpc_mux_impl.h"
 #include "source/common/upstream/load_balancer_context_base.h"
 
-#include "test/common/upstream/cluster_manager_impl_test_common.h"
 #include "test/common/upstream/test_cluster_manager.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/utility.h"
 
 #include "benchmark/benchmark.h"
 #include "gmock/gmock.h"
@@ -87,7 +87,8 @@ static_resources:
                 address: 127.0.0.1
                 port_value: 11002
 )EOF";
-    envoy::config::bootstrap::v3::Bootstrap bootstrap = parseBootstrapFromV3Yaml(yaml);
+    envoy::config::bootstrap::v3::Bootstrap bootstrap;
+    TestUtility::loadFromYaml(yaml, bootstrap);
     cluster_manager_ = TestClusterManagerImpl::createTestClusterManager(bootstrap, factory_,
                                                                         factory_.server_context_);
     ON_CALL(factory_.server_context_, clusterManager())

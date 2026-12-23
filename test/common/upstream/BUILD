@@ -1221,8 +1221,8 @@ envoy_benchmark_test(
 envoy_cc_benchmark_binary(
     name = "http_conn_pool_benchmark",
     srcs = ["http_conn_pool_benchmark.cc"],
+    rbe_pool = {"build": "linux_x64_small"},
     deps = [
-        ":cluster_manager_impl_test_common",
         ":test_cluster_manager",
         "//envoy/common:optref_lib",
         "//envoy/http:conn_pool_interface",
@@ -1237,6 +1237,7 @@ envoy_cc_benchmark_binary(
         "//test/test_common:registry_lib",
         "//test/test_common:simulated_time_system_lib",
         "//test/test_common:status_utility_lib",
+        "//test/test_common:utility_lib",
         "@benchmark",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
     ],
