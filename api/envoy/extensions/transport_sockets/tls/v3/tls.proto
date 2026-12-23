@@ -184,7 +184,7 @@ message TlsKeyLog {
 }
 
 // TLS context shared by both client and server TLS contexts.
-// [#next-free-field: 18]
+// [#next-free-field: 19]
 message CommonTlsContext {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.auth.CommonTlsContext";
 
@@ -375,4 +375,10 @@ message CommonTlsContext {
   // wire. This field has no effect on QUIC.
   google.protobuf.UInt32Value max_send_fragment = 17
       [(validate.rules).uint32 = {lte: 16384 gte: 512}];
+
+  // Certificate compression (RFC 8879) settings. A listener that enables both algorithms prefers
+  // brotli. On a QUIC listener, every filter chain must use the same effective settings, so an unset
+  // configuration and an explicit ``zlib: true`` are equivalent. Changing the effective settings
+  // replaces the listener instead of updating its filter chains in place.
+  CertificateCompression certificate_compression = 18;
 }

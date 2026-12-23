@@ -777,6 +777,8 @@ protected:
   const bool trailers_after_exhausted_window_ = false;
   // Latched value of the `http2_reject_pseudo_header_after_regular_header` runtime feature.
   const bool reject_pseudo_header_after_regular_header_ = false;
+  // latched on client connections for `http2_exclude_upstream_local_resets_from_control_flood`
+  bool exclude_local_resets_from_control_flood_ = false;
 
   // Status for any errors encountered by the nghttp2 callbacks.
   // nghttp2 library uses single return code to indicate callback failure and
@@ -784,8 +786,7 @@ protected:
   // `codec_callback_status_` is valid iff nghttp call returned NGHTTP2_ERR_CALLBACK_FAILURE.
   Status codec_callback_status_;
 
-  // Set if the type of frame that is about to be sent is PING or SETTINGS with the ACK flag set, or
-  // RST_STREAM.
+  // set when the next frame counts toward max_outbound_control_frames
   bool is_outbound_flood_monitored_control_frame_ = 0;
   ProtocolConstraints protocol_constraints_;
 

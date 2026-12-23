@@ -101,8 +101,9 @@ public:
   }
   bool isProcessingHeader() { return filterState() == FilterState::ProcessingHeader; }
 
+  // Only safe on the worker thread: this dereferences the filter callbacks, which are owned by the
+  // stream. Code that may run on a Go thread must use Filter::isThreadSafe() instead.
   bool isThreadSafe() { return getFilterCallbacks()->dispatcher().isThreadSafe(); };
-  Event::Dispatcher& getDispatcher() { return getFilterCallbacks()->dispatcher(); }
 
   /* data buffer */
   // add data to state buffer

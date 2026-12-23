@@ -1008,6 +1008,111 @@ TEST_P(IntegrationTest, PrefixMatchTreeRouting) {
   codec_client_->close();
 }
 
+// Verifies routing via the match tree API using HttpRequestPathMatchInput and
+// HttpRequestQueryParamMatchInput.
+TEST_P(IntegrationTest, PathAndQueryParamMatchTreeRouting) {
+  const std::string vhost_yaml = R"EOF(
+    name: vhost
+    domains: ["matcher.com"]
+    matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.request_path
+          typed_config:
+            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+            lowercase: true
+        prefix_match_map:
+          map:
+            "/api":
+              matcher:
+                matcher_list:
+                  matchers:
+                  - predicate:
+                      and_matcher:
+                        predicate:
+                        - or_matcher:
+                            predicate:
+                            - single_predicate:
+                                input:
+                                  name: envoy.matching.inputs.request_path
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                                    lowercase: true
+                                value_match:
+                                  exact: "/api"
+                            - single_predicate:
+                                input:
+                                  name: envoy.matching.inputs.request_path
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                                    lowercase: true
+                                value_match:
+                                  prefix: "/api/"
+                        - single_predicate:
+                            input:
+                              name: query_params
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput
+                                query_param: "version"
+                            value_match:
+                              exact: "2"
+                    on_match:
+                      action:
+                        name: route
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.config.route.v3.Route
+                          match:
+                            prefix: /
+                          route:
+                            cluster: cluster_0
+  )EOF";
+
+  envoy::config::route::v3::VirtualHost virtual_host;
+  TestUtility::loadFromYaml(vhost_yaml, virtual_host);
+
+  config_helper_.addVirtualHost(virtual_host);
+  autonomous_upstream_ = true;
+
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  // Case-insensitive segment prefix '/API' with matching query param routes to cluster_0.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/API?version=2&other=1"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("200"));
+  }
+
+  // Non-segment-boundary '/apix' does not match the '/api' or '/api/' matcher.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/apix?version=2"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("404"));
+  }
+
+  // Mismatched query param returns 404.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/api/items?version=1"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("404"));
+  }
+
+  codec_client_->close();
+}
+
 // This is a regression for https://github.com/envoyproxy/envoy/issues/2715 and validates that a
 // pending request is not sent on a connection that has been half-closed.
 TEST_P(IntegrationTest, UpstreamDisconnectWithTwoRequests) {
@@ -1317,6 +1422,63 @@ TEST_P(IntegrationTest, MissingDelimiter) {
   EXPECT_THAT(log, HasSubstr("http1.codec_error"));
   EXPECT_THAT(log, HasSubstr("DPE"));
   EXPECT_THAT(log, Not(HasSubstr("DC")));
+}
+
+// With `reject_obsolete_line_folding` on the connection manager, a request with a folded header
+// gets a 400 that names the cause, and nothing reaches the upstream.
+TEST_P(IntegrationTest, RejectObsFoldInRequest) {
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        hcm.mutable_http_protocol_options()->mutable_reject_obsolete_line_folding()->set_value(
+            true);
+      });
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  initialize();
+
+  std::string response;
+  sendRawHttpAndWaitForResponse(
+      lookupPort("http"), "GET / HTTP/1.1\r\nHost: host\r\nfoo: bar\r\n baz\r\n\r\n", &response);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 400 Bad Request\r\n"));
+  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("400 http1.obsolete_line_folding"));
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("http1.obsolete_line_folding")->value(), 1);
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_rq_total")->value(), 0);
+}
+
+// With `reject_obsolete_line_folding` on the cluster, an upstream response with a folded header
+// fails as a protocol error and the client gets a 502.
+TEST_P(IntegrationTest, RejectObsFoldInResponse) {
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    ConfigHelper::HttpProtocolOptions protocol_options;
+    protocol_options.mutable_explicit_http_config()
+        ->mutable_http_protocol_options()
+        ->mutable_reject_obsolete_line_folding()
+        ->set_value(true);
+    ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
+                                     protocol_options);
+  });
+  initialize();
+
+  auto tcp_client = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(tcp_client->write("GET / HTTP/1.1\r\nHost: host\r\n\r\n"));
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  std::string data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch("\r\n\r\n"), &data));
+  ASSERT_TRUE(fake_upstream_connection->write("HTTP/1.1 200 OK\r\n"
+                                              "foo: bar\r\n"
+                                              " baz\r\n"
+                                              "Content-Length: 0\r\n\r\n"));
+
+  tcp_client->waitForData("\r\n\r\n", false);
+  EXPECT_THAT(tcp_client->data(), StartsWith("HTTP/1.1 502 Bad Gateway\r\n"));
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+  tcp_client->close();
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.http1.obsolete_line_folding")->value(), 1);
 }
 
 TEST_P(IntegrationTest, ConnectionTermination) {
