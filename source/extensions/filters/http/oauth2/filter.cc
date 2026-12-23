@@ -632,9 +632,8 @@ DecryptResult decryptCbc(absl::string_view encrypted, absl::string_view secret) 
 
 std::string encrypt(absl::string_view plaintext, absl::string_view secret,
                     Random::RandomGenerator& random) {
-  // Legacy CBC encryption is the default during the rolling-upgrade window so that newly upgraded
-  // instances stay wire-compatible with older instances that only know CBC. Operators must flip
-  // this flag to true cluster-wide (after the binary rollout is complete) to be protected against
+  // GCM encryption is the default. Legacy CBC encryption is only kept for operators who disabled
+  // the flag because they still run older instances that only know CBC. It leaves them exposed to
   // CVE-2026-47775.
   // TODO: remove this branch and the runtime flag once operators have completed their migration.
   if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.oauth2_use_gcm_encryption")) {
