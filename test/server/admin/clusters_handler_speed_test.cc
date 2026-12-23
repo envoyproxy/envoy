@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,7 +23,6 @@
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/health_check.pb.h"
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
-#include "envoy/http/query_params.h"
 #include "envoy/server/admin.h"
 #include "envoy/thread/thread.h"
 
@@ -32,12 +32,9 @@
 #include "source/common/memory/stats.h"
 #include "source/common/network/utility.h"
 #include "source/common/upstream/upstream_impl.h"
-#include "source/server/admin/clusters_handler.h"
 #include "source/server/admin/clusters_request.h"
 
 #include "test/benchmark/main.h"
-#include "test/mocks/server/admin_stream.h"
-#include "test/mocks/server/instance.h"
 #include "test/mocks/upstream/cluster.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/cluster_manager.h"
@@ -126,36 +123,6 @@ public:
   ClusterInfoMaps clusters_;
 };
 
-class FastMockAdminStream : public testing::NiceMock<MockAdminStream> {
-public:
-  // AdminStream
-  Http::Utility::QueryParamsMulti queryParams() const override { return params_; }
-
-  Http::Utility::QueryParamsMulti params_;
-};
-
-// Runs a non-streaming handler as a Request, as AdminImpl does for /clusters.
-// TODO: remove this once the JSON output is streamed too.
-class BufferedClustersRequest : public Admin::Request {
-public:
-  BufferedClustersRequest(ClustersHandler& handler, AdminStream& admin_stream)
-      : handler_(handler), admin_stream_(admin_stream) {}
-
-  // Admin::Request
-  Http::Code start(Http::ResponseHeaderMap& response_headers) override {
-    return handler_.handlerClusters(response_headers, response_, admin_stream_);
-  }
-  bool nextChunk(Buffer::Instance& response) override {
-    response.move(response_);
-    return false;
-  }
-
-private:
-  ClustersHandler& handler_;
-  AdminStream& admin_stream_;
-  Buffer::OwnedImpl response_;
-};
-
 // Tracks the peak allocated heap from construction until stop() is called. This uses the
 // allocator's count of allocated bytes rather than the resident memory of the process, because the
 // allocator keeps freed memory resident for reuse, which would hide most of what a request needs.
@@ -197,8 +164,7 @@ struct ResponseStats {
 
 class ClustersHandlerSpeedTest {
 public:
-  ClustersHandlerSpeedTest() : handler_(server_) {
-    ON_CALL(server_, clusterManager()).WillByDefault(testing::ReturnRef(cluster_manager_));
+  ClustersHandlerSpeedTest() {
     locality_->set_region("us-east-1");
     locality_->set_zone("us-east-1a");
     locality_->set_sub_zone("rack-1");
@@ -233,13 +199,10 @@ public:
 
   // Issues a /clusters request, draining each chunk as if it had been written to the network.
   ResponseStats request(bool json) {
-    admin_stream_.params_ = {};
-    if (json) {
-      admin_stream_.params_.add("format", "json");
-    }
-
     auto response_headers = Http::ResponseHeaderMapImpl::create();
-    Admin::RequestPtr request = makeRequest(json);
+    Admin::RequestPtr request = std::make_unique<ClustersRequest>(
+        cluster_manager_, json ? ClustersRequest::Format::Json : ClustersRequest::Format::Text,
+        std::nullopt);
     const Http::Code code = request->start(*response_headers);
     RELEASE_ASSERT(code == Http::Code::OK, "expected /clusters to succeed");
 
@@ -257,14 +220,6 @@ public:
   }
 
 private:
-  Admin::RequestPtr makeRequest(bool json) {
-    if (json) {
-      return std::make_unique<BufferedClustersRequest>(handler_, admin_stream_);
-    }
-    return std::make_unique<ClustersRequest>(cluster_manager_, ClustersRequest::Format::Text,
-                                             std::nullopt);
-  }
-
   Upstream::HostVectorConstSharedPtr makeHosts(uint64_t cluster_index, uint64_t count) {
     auto hosts = std::make_shared<Upstream::HostVector>();
     hosts->reserve(count);
@@ -287,18 +242,13 @@ private:
     return hosts;
   }
 
-  testing::NiceMock<MockInstance> server_;
   FastMockClusterManager cluster_manager_;
-  // Shared by all requests, since gmock searches all existing mocks whenever one is destroyed. With
-  // many clusters that would take longer than the request.
-  FastMockAdminStream admin_stream_;
   // Only used to construct the hosts, so a single one is shared by all of them.
   const std::shared_ptr<Upstream::MockClusterInfo> host_cluster_info_{
       std::make_shared<testing::NiceMock<Upstream::MockClusterInfo>>()};
   const std::shared_ptr<envoy::config::core::v3::Locality> locality_{
       std::make_shared<envoy::config::core::v3::Locality>()};
   std::vector<std::unique_ptr<FastMockCluster>> clusters_;
-  ClustersHandler handler_;
   uint64_t num_clusters_{0};
   uint64_t hosts_per_cluster_{0};
 };

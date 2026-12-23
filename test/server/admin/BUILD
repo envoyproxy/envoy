@@ -367,7 +367,6 @@ envoy_cc_benchmark_binary(
     srcs = envoy_select_admin_functionality(["clusters_handler_speed_test.cc"]),
     rbe_pool = {"build": "linux_x64_small"},
     deps = [
-        "//envoy/http:query_params_interface",
         "//envoy/server:admin_interface",
         "//envoy/thread:thread_interface",
         "//source/common/buffer:buffer_lib",
@@ -376,10 +375,7 @@ envoy_cc_benchmark_binary(
         "//source/common/memory:stats_lib",
         "//source/common/network:utility_lib",
         "//source/common/upstream:upstream_lib",
-        "//source/server/admin:clusters_handler_lib",
         "//source/server/admin:clusters_request_lib",
-        "//test/mocks/server:admin_stream_mocks",
-        "//test/mocks/server:instance_mocks",
         "//test/mocks/upstream:cluster_info_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "//test/mocks/upstream:cluster_mocks",
