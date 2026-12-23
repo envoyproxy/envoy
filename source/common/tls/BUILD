@@ -274,6 +274,7 @@ envoy_cc_library(
     deps = [
         ":ja4_fingerprint_lib",
         "//source/common/common:hex_lib",
+        "//source/common/runtime:runtime_features_lib",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:span",
