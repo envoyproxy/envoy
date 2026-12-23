@@ -21,8 +21,10 @@ namespace Lua {
  */
 class BufferWrapper : public BaseLuaObject<BufferWrapper> {
 public:
-  BufferWrapper(Http::RequestOrResponseHeaderMap& headers, Buffer::Instance& data)
-      : data_(data), headers_(headers) {}
+  // is_chunk says that the buffer holds only a part of the body.
+  BufferWrapper(Http::RequestOrResponseHeaderMap& headers, Buffer::Instance& data,
+                bool is_chunk = false)
+      : data_(data), headers_(headers), is_chunk_(is_chunk) {}
 
   static ExportedFunctions exportedFunctions() {
     return {{"length", static_luaLength},
@@ -53,6 +55,7 @@ private:
 
   Buffer::Instance& data_;
   Http::RequestOrResponseHeaderMap& headers_;
+  const bool is_chunk_;
 };
 
 class MetadataMapWrapper;

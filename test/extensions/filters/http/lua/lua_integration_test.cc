@@ -1839,6 +1839,47 @@ typed_config:
   testRewriteResponse(FILTER_AND_CODE);
 }
 
+// Chunks of a request can be rewritten before its headers are sent, because the upstream connection
+// is not ready yet. The headers must not carry the length of a chunk then, or an HTTP/1 upstream
+// takes the rest of the body for another request.
+TEST_P(LuaIntegrationTest, RewriteRequestChunksBeforeHeadersAreSent) {
+  if (downstreamProtocol() != Http::CodecType::HTTP1 ||
+      upstreamProtocol() != Http::CodecType::HTTP1 || !testing_downstream_filter_) {
+    return;
+  }
+  initializeFilter(R"EOF(
+name: lua
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+  default_source_code:
+    inline_string: |
+      function envoy_on_request(request_handle)
+        for chunk in request_handle:bodyChunks() do
+          if chunk:length() > 0 then
+            chunk:setBytes("rewritten")
+          end
+        end
+      end
+)EOF");
+  // The first chunk arrives with the headers.
+  IntegrationTcpClientPtr client = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(client->write("POST /test/long/url HTTP/1.1\r\nHost: foo.lyft.com\r\n"
+                            "Transfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n",
+                            false, false));
+  FakeRawConnectionPtr upstream;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+  ASSERT_TRUE(upstream->waitForData(FakeRawConnection::waitForInexactMatch("rewritten")));
+  ASSERT_TRUE(client->write("3\r\nbye\r\n0\r\n\r\n", false, false));
+  std::string received;
+  ASSERT_TRUE(
+      upstream->waitForData(FakeRawConnection::waitForInexactMatch("\r\n0\r\n\r\n"), &received));
+  EXPECT_THAT(received, testing::HasSubstr("transfer-encoding: chunked"));
+  EXPECT_THAT(received, testing::Not(testing::HasSubstr("content-length")));
+  EXPECT_THAT(received, testing::HasSubstr("9\r\nrewritten\r\n9\r\nrewritten\r\n0\r\n\r\n"));
+  client->close();
+  ASSERT_TRUE(upstream->close());
+}
+
 TEST_P(LuaIntegrationTest, RewriteResponseBufferWithoutHeaderReplaceContentLength) {
   const std::string FILTER_AND_CODE =
       R"EOF(

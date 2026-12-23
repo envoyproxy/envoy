@@ -422,7 +422,9 @@ Http::FilterDataStatus StreamHandleWrapper::onData(Buffer::Instance& data, bool 
   if (state_ == State::WaitForBodyChunk) {
     ENVOY_LOG(trace, "resuming for next body chunk");
     Filters::Common::Lua::LuaDeathRef<Filters::Common::Lua::BufferWrapper> wrapper(
-        Filters::Common::Lua::BufferWrapper::create(coroutine_.luaState(), headers_, data), true);
+        Filters::Common::Lua::BufferWrapper::create(coroutine_.luaState(), headers_, data,
+                                                    /*is_chunk=*/true),
+        true);
     state_ = State::Running;
     coroutine_status_ = resumeCoroutine(1, yield_callback_);
   } else if (state_ == State::WaitForBody && end_stream_) {
