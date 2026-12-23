@@ -448,7 +448,7 @@ uint64_t ConnectionHandlerImpl::numConnectionsOnFilterChains(
     if (auto tcp_listener = details.tcpListener(); tcp_listener.has_value()) {
       connections += tcp_listener->numConnectionsOnFilterChains(filter_chains);
     } else {
-      // Only TCP listeners track their connections by filter chain.
+      // Only TCP listeners are counted here, so UDP and internal listeners report one.
       connections += 1;
     }
   };
