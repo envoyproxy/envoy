@@ -1,7 +1,17 @@
 #pragma once
 
-#include "envoy/server/factory_context.h"
+#include <chrono>
+#include <cstdint>
+#include <string>
 
+#include "envoy/common/optref.h"
+#include "envoy/event/dispatcher.h"
+#include "envoy/event/timer.h"
+#include "envoy/server/factory_context.h"
+#include "envoy/singleton/instance.h"
+#include "envoy/stats/scope.h"
+
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
@@ -39,6 +49,46 @@ constexpr absl::string_view PerRouteConfigErrorStat = "per_route_config_error";
  */
 void incrementLoadFailure(OptRef<Server::Configuration::CommonFactoryContext> context,
                           absl::string_view config_name, absl::string_view leaf);
+
+// Stat names for the memory that loaded modules report, under ``dynamic_modules.memory.``.
+constexpr absl::string_view MemoryStatPrefix = "memory";
+// The bytes that the modules of a name have reserved for their allocations.
+constexpr absl::string_view MemoryReservedBytesStat = "reserved_bytes";
+// The allocations that the modules of a name refused under their memory limits.
+constexpr absl::string_view MemoryRefusedAllocationsStat = "refused_allocations";
+
+/**
+ * Sets the ``dynamic_modules.memory.`` statistics from the memory that each loaded module reports
+ * through envoy_dynamic_module_on_program_get_memory_usage, on a main thread timer of its own. Each
+ * statistic is tagged with ``module_name``, the sanitized name in the registry of loaded modules,
+ * and sums the objects whose names sanitize alike. A server has one reporter, which polls every
+ * loaded module of the process.
+ */
+class MemoryStatsReporter : public Singleton::Instance {
+public:
+  MemoryStatsReporter(Event::Dispatcher& main_thread_dispatcher, Stats::Scope& scope,
+                      std::chrono::milliseconds interval);
+  ~MemoryStatsReporter() override;
+
+  /**
+   * Creates the reporter of the server on the first call with a server factory context, which is
+   * the context of the load or else the ServerFactoryContextInstance of the process, and does
+   * nothing without one. The reporter reports at the ``stats_flush_interval`` of the bootstrap
+   * configuration, read from the proto, since a load can run before the server creates its stats
+   * configuration. A call with a context must be on the main thread.
+   * @param context the server factory context of the load, if it has one.
+   */
+  static void startIfNeeded(OptRef<Server::Configuration::ServerFactoryContext> context);
+
+private:
+  void report();
+
+  Stats::Scope& scope_;
+  const std::chrono::milliseconds interval_;
+  // The sanitized names whose gauge the last report set.
+  absl::flat_hash_set<std::string> reported_names_;
+  const Event::TimerPtr timer_;
+};
 
 } // namespace DynamicModules
 } // namespace Extensions

@@ -14,6 +14,8 @@ envoy_cc_library(
     srcs = [
         "background_fetch_manager.cc",
         "dynamic_module_stats.cc",
+        "dynamic_modules.cc",
+        "module_registry.cc",
         "program_init_state.cc",
     ] + select({
         "//bazel:windows_x86_64": ["win32/dynamic_modules.cc"],
@@ -23,22 +25,28 @@ envoy_cc_library(
         "background_fetch_manager.h",
         "dynamic_module_stats.h",
         "dynamic_modules.h",
+        "module_registry.h",
         "program_init_state.h",
     ],
     external_deps = ["ssl"],
     deps = [
         "//envoy/common:exception_lib",
         "//envoy/common:optref_lib",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:timer_interface",
         "//envoy/init:manager_interface",
         "//envoy/server:factory_context_interface",
+        "//envoy/singleton:instance_interface",
         "//envoy/singleton:manager_interface",
         "//envoy/stats:stats_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:hex_lib",
         "//source/common/common:logger_lib",
         "//source/common/common:macros",
+        "//source/common/common:thread_lib",
         "//source/common/common:utility_lib",
         "//source/common/config:remote_data_fetcher_lib",
+        "//source/common/protobuf:utility_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:utility_lib",
         "//source/extensions/common/wasm:remote_async_datasource_lib",
@@ -50,6 +58,7 @@ envoy_cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/types:span",
+        "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/dynamic_modules/v3:pkg_cc_proto",
     ],
@@ -193,6 +202,7 @@ go_library(
 exports_files(
     [
         "sdk/go/internal/scheduler/scheduler_test.go",
+        "sdk/go/memory/memory_test.go",
         "sdk/go/shared/headers_test.go",
         "sdk/go/shared/types_test.go",
     ],
@@ -232,4 +242,16 @@ go_library(
         "//source/extensions/dynamic_modules:go_sdk_internal_scheduler",
         "//source/extensions/dynamic_modules:go_sdk_shared",
     ],
+)
+
+go_library(
+    name = "go_sdk_memory",
+    srcs = [
+        "sdk/go/memory/memory.go",
+        "//source/extensions/dynamic_modules/abi:abi.h",
+    ],
+    cgo = True,
+    importpath = "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/memory",
+    visibility = ["//visibility:public"],
+    deps = ["//source/extensions/dynamic_modules:go_sdk_internal_recovery"],
 )

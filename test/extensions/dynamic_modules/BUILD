@@ -32,6 +32,7 @@ envoy_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:program_init_count",
         "//test/extensions/dynamic_modules/test_data/c:program_init_fail",
         "//test/extensions/dynamic_modules/test_data/c:program_init_fail_once",
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_usage",
         "//test/extensions/dynamic_modules/test_data/rust:abi_version_mismatch",
         "//test/extensions/dynamic_modules/test_data/rust:no_op",
         "//test/extensions/dynamic_modules/test_data/rust:no_program_init",
@@ -57,14 +58,18 @@ envoy_cc_dyn_module_test(
         "//source/extensions/dynamic_modules/abi",
         "//test/extensions/dynamic_modules/test_data/c:matcher_no_op_static",
         "//test/extensions/dynamic_modules/test_data/c:program_init_fail_static",
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_usage_static",
         "//test/extensions/dynamic_modules/test_data/rust:listener_no_op_static",
         "//test/extensions/dynamic_modules/test_data/rust:no_op_static",
+        "//test/mocks/event:event_mocks",
         "//test/mocks/init:init_mocks",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/test_common:environment_lib",
         "//test/test_common:logging_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:test_runtime_lib",
+        "//test/test_common:thread_factory_for_test_lib",
+        "//test/test_common:utility_lib",
         "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/dynamic_modules/v3:pkg_cc_proto",
     ],
@@ -135,6 +140,13 @@ go_test(
     name = "go_sdk_scheduler_test",
     srcs = ["//source/extensions/dynamic_modules:sdk/go/internal/scheduler/scheduler_test.go"],
     embed = ["//source/extensions/dynamic_modules:go_sdk_internal_scheduler"],
+    tags = ["nocoverage"],
+)
+
+go_test(
+    name = "go_sdk_memory_test",
+    srcs = ["//source/extensions/dynamic_modules:sdk/go/memory/memory_test.go"],
+    embed = ["//source/extensions/dynamic_modules:go_sdk_memory"],
     tags = ["nocoverage"],
 )
 

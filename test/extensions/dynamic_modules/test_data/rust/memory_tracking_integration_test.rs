@@ -1,5 +1,9 @@
 use abi::*;
-use envoy_proxy_dynamic_modules_rust_sdk::memory::{MemoryResourceMonitor, TrackingAllocator};
+use envoy_proxy_dynamic_modules_rust_sdk::memory::{
+  report_memory_usage,
+  MemoryResourceMonitor,
+  TrackingAllocator,
+};
 use envoy_proxy_dynamic_modules_rust_sdk::resource_monitor::{
   EnvoyResourceMonitorConfig,
   ResourceMonitor,
@@ -18,6 +22,7 @@ declare_all_init_functions!(
 );
 
 fn init() -> bool {
+  report_memory_usage(&ALLOCATOR);
   true
 }
 
