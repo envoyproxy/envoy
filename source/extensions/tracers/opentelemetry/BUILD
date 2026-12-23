@@ -45,6 +45,7 @@ envoy_cc_library(
         "//envoy/thread_local:thread_local_interface",
         "//envoy/tracing:trace_context_interface",
         "//source/common/config:utility_lib",
+        "//source/common/grpc:common_lib",
         "//source/common/http:http_service_headers_lib",
         "//source/common/singleton:const_singleton",
         "//source/common/tracing:http_tracer_lib",

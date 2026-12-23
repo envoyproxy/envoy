@@ -187,6 +187,8 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//source/common/filter:config_discovery_lib",
+        "//source/common/http:filter_chain_helper_lib",
         "//source/common/http:filter_manager_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/http:http_mocks",
@@ -276,8 +278,11 @@ envoy_cc_benchmark_binary(
     deps = [
         "//source/common/buffer:buffer_lib",
         "//source/common/buffer:watermark_buffer_lib",
+        "//source/common/filter:config_discovery_lib",
+        "//source/common/http:filter_chain_helper_lib",
         "//source/common/http:filter_manager_lib",
         "//source/common/http:header_map_lib",
+        "//source/extensions/filters/http/common:pass_through_filter_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/http:http_mocks",
         "//test/mocks/local_reply:local_reply_mocks",
@@ -721,6 +726,14 @@ envoy_cc_test(
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_test(
+    name = "lower_case_string_test",
+    srcs = ["lower_case_string_test.cc"],
+    deps = [
+        "//envoy/http:lower_case_string",
     ],
 )
 

@@ -223,6 +223,7 @@ envoy_cc_library(
         "//envoy/stats:timespan_interface",
         "//source/common/common:linked_object",
         "//source/common/conn_pool:conn_pool_base_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:timespan_lib",
         "//source/common/upstream:upstream_lib",
     ],
@@ -349,6 +350,7 @@ envoy_cc_library(
         "//source/common/http/matching:inputs_lib",
         "//source/common/local_reply:local_reply_lib",
         "//source/common/matcher:matcher_lib",
+        "@abseil-cpp//absl/base:core_headers",
         "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
     ],
 )

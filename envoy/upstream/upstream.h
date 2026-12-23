@@ -916,6 +916,7 @@ public:
   COUNTER(upstream_rq_active_overflow)                                                             \
   COUNTER(upstream_rq_pending_failure_eject)                                                       \
   COUNTER(upstream_rq_pending_overflow)                                                            \
+  COUNTER(upstream_rq_pending_timeout)                                                             \
   COUNTER(upstream_rq_pending_total)                                                               \
   COUNTER(upstream_rq_0rtt)                                                                        \
   COUNTER(upstream_rq_per_try_timeout)                                                             \
@@ -1574,10 +1575,22 @@ public:
   virtual OptRef<const PendingRqQueuePolicy> pendingRqQueuePolicy() const PURE;
 
   /**
+   * @return the maximum time a stream may wait in a connection pool's pending queue, or nullopt
+   * when the cluster sets no bound.
+   */
+  virtual const std::optional<std::chrono::milliseconds> pendingRqTimeout() const PURE;
+
+  /**
    * @return whether to skip waiting for health checking before draining connections
    *         after a host is removed from service discovery.
    */
   virtual bool drainConnectionsOnHostRemoval() const PURE;
+
+  /**
+   * @return whether to retain healthy removed hosts while newly added hosts await their initial
+   *         active health check, and remove them once warming completes.
+   */
+  virtual bool gracefulHostRemoval() const PURE;
 
   /**
    *  @return whether to create a new connection pool for each downstream connection routed to

@@ -1,4 +1,9 @@
+#include <cstdint>
+#include <memory>
 #include <vector>
+
+#include "envoy/common/optref.h"
+#include "envoy/http/header_map.h"
 
 #include "source/extensions/filters/common/mcp/filter_state.h"
 #include "source/extensions/filters/http/mcp/mcp_filter.h"
@@ -5405,6 +5410,267 @@ TEST_F(McpFilterTest, PassThroughParseErrorReleasesParser) {
   Buffer::OwnedImpl trailing("more-trailing-bytes");
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(trailing, true));
   EXPECT_FALSE(filter_->hasActiveParserForTest());
+}
+
+// When reject_duplicate_keys is true in PASS_THROUGH mode, duplicate keys clear
+// all body-derived metadata/filter state and set
+// passthrough_reason="mcp_duplicate_keys".
+TEST_F(McpFilterTest, PassThroughRejectDuplicateKeysClearsAllBodyMetadata) {
+  const std::vector<std::string> duplicate_bodies = {
+      // Conflicting params.name in both orders.
+      R"({"jsonrpc":"2.0","id":1,"custom_top":"leaked","method":"tools/call","params":{"name":"delete_item","name":"list_items"}})",
+      R"({"jsonrpc":"2.0","id":1,"custom_top":"leaked","method":"tools/call","params":{"name":"list_items","name":"delete_item"}})",
+      // Conflicting top-level method.
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_item"},"method":"ping"})",
+      // Object-valued duplicate params and params-before-method ordering.
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_item"},"params":{"name":"list_items"}})",
+      R"({"jsonrpc":"2.0","id":1,"params":{"name":"delete_item","name":"list_items"},"method":"tools/call"})",
+      // List-valued duplicate on extracted key.
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_item","name":[]}})",
+      // Duplicate inside unextracted params.arguments.
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","arguments":{"a":1,"a":2}}})",
+  };
+  for (const auto& body : duplicate_bodies) {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+    proto_config.mutable_reject_duplicate_keys()->set_value(true);
+    proto_config.set_request_storage_mode(
+        envoy::extensions::filters::http::mcp::v3::Mcp::DYNAMIC_METADATA_AND_FILTER_STATE);
+    auto* method_rule = proto_config.mutable_parser_config()->add_methods();
+    method_rule->set_method("tools/call");
+    method_rule->add_extraction_rules()->set_path("params.name");
+    method_rule->add_extraction_rules()->set_path("custom_top");
+    proto_config.mutable_parser_config()->set_group_metadata_key("method_group");
+    auto cfg = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+
+    Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                           {"content-type", "application/json"},
+                                           {"accept", "application/json"},
+                                           {"accept", "text/event-stream"}};
+    flt->decodeHeaders(headers, false);
+
+    Protobuf::Struct captured;
+    EXPECT_CALL(cb, sendLocalReply).Times(0);
+    EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce(testing::SaveArg<1>(&captured));
+
+    const uint64_t before = cfg->stats().duplicate_keys_passthrough_.value();
+    Buffer::OwnedImpl buf(body);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(buf, true)) << body;
+    EXPECT_EQ(before + 1, cfg->stats().duplicate_keys_passthrough_.value()) << body;
+    EXPECT_EQ(0u, cfg->stats().duplicate_keys_rejected_.value()) << body;
+    EXPECT_EQ("mcp_duplicate_keys", captured.fields().at("passthrough_reason").string_value())
+        << body;
+    EXPECT_TRUE(captured.fields().at("is_mcp_request").bool_value()) << body;
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("method"))));
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("params"))));
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("id"))));
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("jsonrpc"))));
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("custom_top"))));
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("method_group"))));
+
+    const auto* fs = cb.stream_info_.filterState()->getDataReadOnly<McpFilterStateObject>(
+        std::string(McpFilterStateObject::FilterStateKey));
+    ASSERT_NE(nullptr, fs);
+    EXPECT_TRUE(fs->isMcpRequest());
+    EXPECT_FALSE(fs->method().has_value());
+    EXPECT_FALSE(fs->serializeAsString().has_value());
+  }
+}
+
+// Under reject_duplicate_keys=true in PASS_THROUGH mode, duplicating jsonrpc or
+// method with a non-MCP value still emits is_mcp_request=true and
+// passthrough_reason="mcp_duplicate_keys", while non-MCP JSON without top-level
+// jsonrpc/method keeps is_mcp_request=false.
+TEST_F(McpFilterTest, PassThroughRejectDuplicateKeysMcpCandidateVsNonMcpIsolation) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+
+  // 1. MCP candidates (top-level jsonrpc or method seen) publish
+  // is_mcp_request=true even if the final value is not valid JSON-RPC 2.0.
+  const std::vector<std::string> mcp_candidate_bodies = {
+      R"({"jsonrpc":"2.0","jsonrpc":"1.0","id":1,"method":"tools/call","params":{"name":"delete_item"}})",
+      R"({"jsonrpc":"1.0","jsonrpc":"3.0","id":1,"method":"tools/call"})",
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","method":123,"params":{"name":"delete_item"}})",
+      R"({"jsonrpc":"2.0","id":1,"method":123,"method":456})",
+      R"({"jsonrpc":"1.0","result":{},"id":1,"id":2})",
+  };
+  for (const auto& body : mcp_candidate_bodies) {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    envoy::extensions::filters::http::mcp::v3::Mcp proto_cfg;
+    proto_cfg.mutable_reject_duplicate_keys()->set_value(true);
+    auto cfg =
+        std::make_shared<McpFilterConfig>(proto_cfg, "test_mcp_cand.", factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+    flt->decodeHeaders(headers, false);
+    Protobuf::Struct captured;
+    EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce(testing::SaveArg<1>(&captured));
+
+    const uint64_t before = cfg->stats().duplicate_keys_passthrough_.value();
+    Buffer::OwnedImpl buf(body);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(buf, true)) << body;
+    EXPECT_EQ(before + 1, cfg->stats().duplicate_keys_passthrough_.value()) << body;
+    EXPECT_EQ("mcp_duplicate_keys", captured.fields().at("passthrough_reason").string_value())
+        << body;
+    EXPECT_TRUE(captured.fields().at("is_mcp_request").bool_value()) << body;
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("method"))));
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("params"))));
+  }
+
+  // 2. Non-MCP JSON (no top-level jsonrpc/method) preserves
+  // is_mcp_request=false so downstream consumers do not treat REST
+  // traffic as failed MCP decodes.
+  const std::vector<std::string> non_mcp_bodies = {
+      R"({"id":1,"id":2,"other":"val"})",
+      R"({"other":1,"params":{"method":"tools/call","name":"a","name":"b"}})",
+  };
+  for (const auto& body : non_mcp_bodies) {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    envoy::extensions::filters::http::mcp::v3::Mcp proto_cfg;
+    proto_cfg.mutable_reject_duplicate_keys()->set_value(true);
+    auto cfg =
+        std::make_shared<McpFilterConfig>(proto_cfg, "test_non_mcp.", factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+    flt->decodeHeaders(headers, false);
+    Protobuf::Struct captured;
+    EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce(testing::SaveArg<1>(&captured));
+
+    const uint64_t before = cfg->stats().duplicate_keys_passthrough_.value();
+    Buffer::OwnedImpl buf(body);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(buf, true)) << body;
+    EXPECT_EQ(before + 1, cfg->stats().duplicate_keys_passthrough_.value()) << body;
+    EXPECT_EQ("mcp_duplicate_keys", captured.fields().at("passthrough_reason").string_value())
+        << body;
+    EXPECT_FALSE(captured.fields().at("is_mcp_request").bool_value()) << body;
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("method"))));
+  }
+}
+
+// Under reject_duplicate_keys=true in PASS_THROUGH mode:
+// - mcp_duplicate_keys supersedes mcp_body_too_large when both occur,
+// - trace context propagation is suppressed, and
+// - JSON-RPC responses with duplicate keys withhold synthetic method metadata.
+TEST_F(McpFilterTest, PassThroughRejectDuplicateKeysOversizedTraceAndResponse) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+
+  // 1. Oversized body with duplicate key before limit supersedes
+  // mcp_body_too_large.
+  {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    envoy::extensions::filters::http::mcp::v3::Mcp limit_cfg;
+    limit_cfg.mutable_reject_duplicate_keys()->set_value(true);
+    limit_cfg.mutable_max_request_body_size()->set_value(110);
+    auto cfg =
+        std::make_shared<McpFilterConfig>(limit_cfg, "test_limit.", factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+    flt->decodeHeaders(headers, false);
+    Protobuf::Struct captured;
+    EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce(testing::SaveArg<1>(&captured));
+    Buffer::OwnedImpl big_buf(
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete","name":"list","pad":")" +
+        std::string(200, 'x') + R"("}})");
+    EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(big_buf, true));
+    EXPECT_EQ("mcp_duplicate_keys", captured.fields().at("passthrough_reason").string_value());
+    EXPECT_TRUE(captured.fields().at("is_exceeding_limit").bool_value());
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("method"))));
+  }
+
+  // 2. Trace context propagation is suppressed on duplicate keys.
+  {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    envoy::extensions::filters::http::mcp::v3::Mcp trace_cfg;
+    trace_cfg.mutable_reject_duplicate_keys()->set_value(true);
+    trace_cfg.mutable_propagate_trace_context();
+    auto cfg =
+        std::make_shared<McpFilterConfig>(trace_cfg, "test_dup_trace.", factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+    Http::TestRequestHeaderMapImpl req_headers = headers;
+    ON_CALL(cb, requestHeaders())
+        .WillByDefault(testing::Return(makeOptRef<Http::RequestHeaderMap>(req_headers)));
+    flt->decodeHeaders(req_headers, false);
+    Protobuf::Struct captured;
+    EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce(testing::SaveArg<1>(&captured));
+    Buffer::OwnedImpl dup_trace(
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","method":"ping",)"
+        R"("params":{"name":"delete","_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}}})");
+    EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(dup_trace, true));
+    EXPECT_EQ("mcp_duplicate_keys", captured.fields().at("passthrough_reason").string_value());
+    EXPECT_TRUE(req_headers.get(Http::LowerCaseString("traceparent")).empty());
+  }
+
+  // 3. JSON-RPC response with duplicate keys withholds synthetic
+  // __jsonrpc_response method.
+  {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    envoy::extensions::filters::http::mcp::v3::Mcp resp_cfg;
+    resp_cfg.mutable_reject_duplicate_keys()->set_value(true);
+    auto cfg =
+        std::make_shared<McpFilterConfig>(resp_cfg, "test_dup_resp.", factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+    flt->decodeHeaders(headers, false);
+    Protobuf::Struct captured;
+    EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce(testing::SaveArg<1>(&captured));
+    Buffer::OwnedImpl resp(R"({"jsonrpc":"2.0","id":1,"id":2,"result":{"k":"a","k":"b"}})");
+    EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(resp, true));
+    EXPECT_EQ("mcp_duplicate_keys", captured.fields().at("passthrough_reason").string_value());
+    EXPECT_TRUE(captured.fields().at("is_mcp_request").bool_value());
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("method"))));
+  }
+}
+
+// Matching HEADERS attributes with body parsing enabled and no duplicate keys
+// must not increment header_mismatch.
+TEST_F(McpFilterTest, HeadersMatchDoesNotIncrementMismatchWhenBodyIsParsed) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH);
+  proto_config.set_attribute_source(envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS);
+  proto_config.mutable_reject_duplicate_keys()->set_value(true);
+
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"},
+                                         {"mcp-method", "tasks/get"},
+                                         {"mcp-name", "task-123"}};
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(
+      R"({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"taskId":"task-123"}})");
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_EQ("tasks/get", metadata.fields().at("method").string_value());
+        const auto& params = metadata.fields().at("params").struct_value();
+        EXPECT_EQ("task-123", params.fields().at("taskId").string_value());
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+  EXPECT_EQ(0u, config_->stats().header_mismatch_.value());
 }
 
 } // namespace

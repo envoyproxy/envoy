@@ -455,6 +455,30 @@ TEST_F(DubboRouterTest, PoolTimeout) {
       .poolFailure(ConnectionPool::PoolFailureReason::Timeout);
 }
 
+// A pending request timeout arrives asynchronously, so decoding continues, but it is not reported
+// to outlier detection.
+TEST_F(DubboRouterTest, PoolPendingTimeout) {
+  initializeRouter();
+
+  EXPECT_CALL(callbacks_, sendLocalReply(_, _))
+      .WillOnce([&](const DubboFilters::DirectResponse& response, bool end_stream) -> void {
+        auto& app_ex = dynamic_cast<const AppException&>(response);
+        EXPECT_EQ(ResponseStatus::ServerError, app_ex.status_);
+        // As the overflow reply, it names no upstream address.
+        EXPECT_EQ("dubbo upstream request: pending request timeout", std::string(app_ex.what()));
+        EXPECT_FALSE(end_stream);
+      });
+  startRequest(MessageType::Request);
+
+  EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_
+                  .host_->outlier_detector_,
+              putResult(_, _))
+      .Times(0);
+  EXPECT_CALL(callbacks_, continueDecoding());
+  context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_
+      .poolFailure(ConnectionPool::PoolFailureReason::PendingTimeout);
+}
+
 TEST_F(DubboRouterTest, PoolOverflowFailure) {
   initializeRouter();
 

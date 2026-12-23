@@ -1087,6 +1087,64 @@ TEST_F(VhdsTest, SecondRdsUpdateWhileWarmingAppliesWaitForWarmOnInitFalseImmedia
   EXPECT_FALSE(routeConfiguration(*config_update_info).vhds().wait_for_warm_on_init().value());
 }
 
+TEST_F(VhdsTest, OnRdsUpdateWithReuseSerializedGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.rds_reuse_serialized_route_config", "false"}});
+
+  // Non-VHDS route configuration update.
+  const auto non_vhds_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: non_vhds_route
+virtual_hosts:
+- name: rds_vhost
+  domains: ["example.com"]
+  routes:
+  - match: { prefix: "/" }
+    route: { cluster: service_a }
+)EOF");
+  RouteConfigUpdatePtr non_vhds_receiver = makeReceiver();
+  EXPECT_OK(non_vhds_receiver->onRdsUpdate(non_vhds_config, "1"));
+  EXPECT_TRUE(TestUtility::protoEqual(non_vhds_config, routeConfiguration(*non_vhds_receiver)));
+
+  // VHDS route configuration update followed by a VHDS update and a second RDS update merging both.
+  const auto vhds_route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+virtual_hosts:
+- name: rds_vhost_1
+  domains: ["rds1.example.com"]
+  routes:
+  - match: { prefix: "/" }
+    route: { cluster: rds_service }
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+)EOF");
+  RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(vhds_route_config);
+
+  auto vhds_vhost = buildVirtualHost("vhds_vhost", "vhds.example.com");
+  const auto added_resources = buildAddedResources({vhds_vhost});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  const Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      decoded_resources.refvec_, removed_resources, "1"));
+
+  auto updated_rds_config = vhds_route_config;
+  updated_rds_config.mutable_virtual_hosts(0)->set_name("rds_vhost_2");
+  EXPECT_OK(config_update_info->onRdsUpdate(updated_rds_config, "2"));
+
+  const auto current_config = routeConfiguration(*config_update_info);
+  ASSERT_EQ(2, current_config.virtual_hosts_size());
+  EXPECT_EQ("rds_vhost_2", current_config.virtual_hosts(0).name());
+  EXPECT_EQ("vhds_vhost", current_config.virtual_hosts(1).name());
+}
+
 } // namespace
 } // namespace Router
 } // namespace Envoy

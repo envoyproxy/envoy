@@ -16,11 +16,30 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
 namespace AiProtocolManager {
+
+namespace {
+
+constexpr absl::string_view ExternalBufferErrorPayloadUrl =
+    "type.envoyproxy.io/envoy.extensions.filters.http.ai_protocol_manager.external_buffer_error";
+
+} // namespace
+
+absl::Status externalBufferError(absl::string_view message) {
+  absl::Status status = absl::DataLossError(message);
+  status.SetPayload(ExternalBufferErrorPayloadUrl, absl::Cord{});
+  return status;
+}
+
+bool isExternalBufferError(const absl::Status& status) {
+  return status.GetPayload(ExternalBufferErrorPayloadUrl).has_value();
+}
 // Bridges a single ExternalBuffer::read() call into a cancellable LeafAwaitable.
 //
 // ExternalBuffer::read() is single-flight and intentionally non-cancellable (e.g., backing stores
@@ -53,13 +72,13 @@ protected:
         if (PayloadReaderSharedPtr reader = weak_reader.lock(); reader != nullptr) {
           reader->failed_ = true;
         }
-        result = absl::DataLossError("external buffer read failed");
+        result = externalBufferError("external buffer read failed");
       } else if (data == nullptr || data->length() != expected_length) {
         // ExternalBuffer's ReadCallback contract guarantees exact-length reads (no short reads).
         if (PayloadReaderSharedPtr reader = weak_reader.lock(); reader != nullptr) {
           reader->failed_ = true;
         }
-        result = absl::DataLossError("external buffer returned invalid chunk");
+        result = externalBufferError("external buffer returned invalid chunk");
       } else {
         result = std::move(data);
       }
@@ -119,7 +138,7 @@ PayloadReaderSharedPtr PayloadReader::createFailed(uint64_t length) {
 Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> PayloadReader::readChunk(uint64_t offset,
                                                                               uint64_t length) {
   if (failed_) {
-    co_return absl::DataLossError("external buffer failed");
+    co_return externalBufferError("external buffer failed");
   }
   if (offset > total_length_ || length > total_length_ - offset) {
     co_return absl::InvalidArgumentError("payload read range out of bounds");
@@ -137,7 +156,7 @@ Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> PayloadReader::readChunk(ui
 
   ASSIGN_OR_CO_RETURN(Coroutine::SemaphoreReservation permit, co_await read_sem_->acquire(1));
   if (failed_) {
-    co_return absl::DataLossError("external buffer failed");
+    co_return externalBufferError("external buffer failed");
   }
 
   co_return co_await ReadExternalBuffer(*this, offset, length, std::move(permit));
