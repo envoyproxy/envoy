@@ -30,6 +30,10 @@ class ClustersHandler : public HandlerContextBase {
 public:
   ClustersHandler(Server::Instance& server);
 
+  // Fills in the status of a single cluster, for the JSON output.
+  static void setClusterStatus(const Upstream::Cluster& cluster,
+                               envoy::admin::v3::ClusterStatus& cluster_status);
+
   // Writes the text for a single cluster.
   static void writeClusterAsText(const Upstream::Cluster& cluster, Buffer::Instance& response);
 

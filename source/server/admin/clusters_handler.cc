@@ -120,6 +120,106 @@ void setHealthFlag(Upstream::Host::HealthFlag flag, const Upstream::Host& host,
   }
 }
 
+void ClustersHandler::setClusterStatus(const Upstream::Cluster& cluster,
+                                       envoy::admin::v3::ClusterStatus& cluster_status) {
+  Upstream::ClusterInfoConstSharedPtr cluster_info = cluster.info();
+  cluster_status.set_name(cluster_info->name());
+  cluster_status.set_observability_name(cluster_info->observabilityName());
+  if (const auto& name = cluster_info->edsServiceName(); !name.empty()) {
+    cluster_status.set_eds_service_name(name);
+  }
+  addCircuitBreakerSettingsAsJson(
+      envoy::config::core::v3::RoutingPriority::DEFAULT,
+      cluster.info()->resourceManager(Upstream::ResourcePriority::Default), cluster_status);
+  addCircuitBreakerSettingsAsJson(envoy::config::core::v3::RoutingPriority::HIGH,
+                                  cluster.info()->resourceManager(Upstream::ResourcePriority::High),
+                                  cluster_status);
+
+  const Upstream::Outlier::Detector* outlier_detector = cluster.outlierDetector();
+  if (outlier_detector != nullptr &&
+      outlier_detector->successRateEjectionThreshold(
+          Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::ExternalOrigin) > 0.0) {
+    cluster_status.mutable_success_rate_ejection_threshold()->set_value(
+        outlier_detector->successRateEjectionThreshold(
+            Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::ExternalOrigin));
+  }
+  if (outlier_detector != nullptr &&
+      outlier_detector->successRateEjectionThreshold(
+          Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::LocalOrigin) > 0.0) {
+    cluster_status.mutable_local_origin_success_rate_ejection_threshold()->set_value(
+        outlier_detector->successRateEjectionThreshold(
+            Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::LocalOrigin));
+  }
+
+  cluster_status.set_added_via_api(cluster_info->addedViaApi());
+
+  for (auto& host_set : cluster.prioritySet().hostSetsPerPriority()) {
+    for (auto& host : host_set->hosts()) {
+      envoy::admin::v3::HostStatus& host_status = *cluster_status.add_host_statuses();
+      Network::Utility::addressToProtobufAddress(*host->address(), *host_status.mutable_address());
+      host_status.set_hostname(host->hostname());
+      host_status.mutable_locality()->MergeFrom(host->locality());
+
+      for (const auto& [counter_name, counter] : host->counters()) {
+        auto& metric = *host_status.add_stats();
+        metric.set_name(std::string(counter_name));
+        metric.set_value(counter.get().value());
+        metric.set_type(envoy::admin::v3::SimpleMetric::COUNTER);
+      }
+
+      for (const auto& [gauge_name, gauge] : host->gauges()) {
+        auto& metric = *host_status.add_stats();
+        metric.set_name(std::string(gauge_name));
+        metric.set_value(gauge.get().value());
+        metric.set_type(envoy::admin::v3::SimpleMetric::GAUGE);
+      }
+
+      envoy::admin::v3::HostHealthStatus& health_status = *host_status.mutable_health_status();
+
+// Invokes setHealthFlag for each health flag.
+#define SET_HEALTH_FLAG(name, notused)                                                             \
+  setHealthFlag(Upstream::Host::HealthFlag::name, *host, health_status);
+      HEALTH_FLAG_ENUM_VALUES(SET_HEALTH_FLAG)
+#undef SET_HEALTH_FLAG
+
+      double success_rate = host->outlierDetector().successRate(
+          Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::ExternalOrigin);
+      if (success_rate >= 0.0) {
+        host_status.mutable_success_rate()->set_value(success_rate);
+      }
+
+      host_status.set_weight(host->weight());
+
+      host_status.set_priority(host->priority());
+      success_rate = host->outlierDetector().successRate(
+          Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::LocalOrigin);
+      if (success_rate >= 0.0) {
+        host_status.mutable_local_origin_success_rate()->set_value(success_rate);
+      }
+    }
+  }
+
+  // Render a cluster's synthetic admin endpoints (not load-balanced hosts) as host statuses.
+  if (const auto* provider = cluster.adminEndpointProvider()) {
+    for (const auto& endpoint : provider->adminEndpoints()) {
+      if (endpoint.address == nullptr) {
+        continue;
+      }
+      envoy::admin::v3::HostStatus& host_status = *cluster_status.add_host_statuses();
+      Network::Utility::addressToProtobufAddress(*endpoint.address, *host_status.mutable_address());
+      host_status.set_hostname(endpoint.hostname);
+      host_status.set_weight(endpoint.weight);
+      for (const auto& [gauge_name, gauge_value] : endpoint.gauges) {
+        auto& metric = *host_status.add_stats();
+        metric.set_name(gauge_name);
+        metric.set_value(gauge_value);
+        metric.set_type(envoy::admin::v3::SimpleMetric::GAUGE);
+      }
+      host_status.mutable_health_status()->set_eds_health_status(endpoint.health);
+    }
+  }
+}
+
 // TODO(efimki): Add support of text readouts stats.
 void ClustersHandler::writeClustersAsJson(const std::optional<const re2::RE2>& filter,
                                           Buffer::Instance& response) {
@@ -127,111 +227,10 @@ void ClustersHandler::writeClustersAsJson(const std::optional<const re2::RE2>& f
   // TODO(mattklein123): Add ability to see warming clusters in admin output.
   auto all_clusters = server_.clusterManager().clusters();
   for (const auto& [name, cluster_ref] : all_clusters.active_clusters_) {
-    UNREFERENCED_PARAMETER(name);
-    const Upstream::Cluster& cluster = cluster_ref.get();
-    Upstream::ClusterInfoConstSharedPtr cluster_info = cluster.info();
-    if (!shouldIncludeCluster(cluster_info->name(), filter)) {
+    if (!shouldIncludeCluster(name, filter)) {
       continue;
     }
-
-    envoy::admin::v3::ClusterStatus& cluster_status = *clusters.add_cluster_statuses();
-    cluster_status.set_name(cluster_info->name());
-    cluster_status.set_observability_name(cluster_info->observabilityName());
-    if (const auto& name = cluster_info->edsServiceName(); !name.empty()) {
-      cluster_status.set_eds_service_name(name);
-    }
-    addCircuitBreakerSettingsAsJson(
-        envoy::config::core::v3::RoutingPriority::DEFAULT,
-        cluster.info()->resourceManager(Upstream::ResourcePriority::Default), cluster_status);
-    addCircuitBreakerSettingsAsJson(
-        envoy::config::core::v3::RoutingPriority::HIGH,
-        cluster.info()->resourceManager(Upstream::ResourcePriority::High), cluster_status);
-
-    const Upstream::Outlier::Detector* outlier_detector = cluster.outlierDetector();
-    if (outlier_detector != nullptr &&
-        outlier_detector->successRateEjectionThreshold(
-            Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::ExternalOrigin) > 0.0) {
-      cluster_status.mutable_success_rate_ejection_threshold()->set_value(
-          outlier_detector->successRateEjectionThreshold(
-              Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::ExternalOrigin));
-    }
-    if (outlier_detector != nullptr &&
-        outlier_detector->successRateEjectionThreshold(
-            Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::LocalOrigin) > 0.0) {
-      cluster_status.mutable_local_origin_success_rate_ejection_threshold()->set_value(
-          outlier_detector->successRateEjectionThreshold(
-              Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::LocalOrigin));
-    }
-
-    cluster_status.set_added_via_api(cluster_info->addedViaApi());
-
-    for (auto& host_set : cluster.prioritySet().hostSetsPerPriority()) {
-      for (auto& host : host_set->hosts()) {
-        envoy::admin::v3::HostStatus& host_status = *cluster_status.add_host_statuses();
-        Network::Utility::addressToProtobufAddress(*host->address(),
-                                                   *host_status.mutable_address());
-        host_status.set_hostname(host->hostname());
-        host_status.mutable_locality()->MergeFrom(host->locality());
-
-        for (const auto& [counter_name, counter] : host->counters()) {
-          auto& metric = *host_status.add_stats();
-          metric.set_name(std::string(counter_name));
-          metric.set_value(counter.get().value());
-          metric.set_type(envoy::admin::v3::SimpleMetric::COUNTER);
-        }
-
-        for (const auto& [gauge_name, gauge] : host->gauges()) {
-          auto& metric = *host_status.add_stats();
-          metric.set_name(std::string(gauge_name));
-          metric.set_value(gauge.get().value());
-          metric.set_type(envoy::admin::v3::SimpleMetric::GAUGE);
-        }
-
-        envoy::admin::v3::HostHealthStatus& health_status = *host_status.mutable_health_status();
-
-// Invokes setHealthFlag for each health flag.
-#define SET_HEALTH_FLAG(name, notused)                                                             \
-  setHealthFlag(Upstream::Host::HealthFlag::name, *host, health_status);
-        HEALTH_FLAG_ENUM_VALUES(SET_HEALTH_FLAG)
-#undef SET_HEALTH_FLAG
-
-        double success_rate = host->outlierDetector().successRate(
-            Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::ExternalOrigin);
-        if (success_rate >= 0.0) {
-          host_status.mutable_success_rate()->set_value(success_rate);
-        }
-
-        host_status.set_weight(host->weight());
-
-        host_status.set_priority(host->priority());
-        success_rate = host->outlierDetector().successRate(
-            Upstream::Outlier::DetectorHostMonitor::SuccessRateMonitorType::LocalOrigin);
-        if (success_rate >= 0.0) {
-          host_status.mutable_local_origin_success_rate()->set_value(success_rate);
-        }
-      }
-    }
-
-    // Render a cluster's synthetic admin endpoints (not load-balanced hosts) as host statuses.
-    if (const auto* provider = cluster.adminEndpointProvider()) {
-      for (const auto& endpoint : provider->adminEndpoints()) {
-        if (endpoint.address == nullptr) {
-          continue;
-        }
-        envoy::admin::v3::HostStatus& host_status = *cluster_status.add_host_statuses();
-        Network::Utility::addressToProtobufAddress(*endpoint.address,
-                                                   *host_status.mutable_address());
-        host_status.set_hostname(endpoint.hostname);
-        host_status.set_weight(endpoint.weight);
-        for (const auto& [gauge_name, gauge_value] : endpoint.gauges) {
-          auto& metric = *host_status.add_stats();
-          metric.set_name(gauge_name);
-          metric.set_value(gauge_value);
-          metric.set_type(envoy::admin::v3::SimpleMetric::GAUGE);
-        }
-        host_status.mutable_health_status()->set_eds_health_status(endpoint.health);
-      }
-    }
+    setClusterStatus(cluster_ref.get(), *clusters.add_cluster_statuses());
   }
   response.add(MessageUtil::getJsonStringFromMessageOrError(clusters, true)); // pretty-print
 }
