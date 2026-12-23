@@ -388,6 +388,7 @@ envoy_cc_benchmark_binary(
         "@benchmark",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/endpoint/v3:pkg_cc_proto",
+        "//source/server/admin:clusters_request_lib",
     ],
 )
 

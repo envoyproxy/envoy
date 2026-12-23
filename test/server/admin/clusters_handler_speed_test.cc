@@ -33,6 +33,7 @@
 #include "source/common/network/utility.h"
 #include "source/common/upstream/upstream_impl.h"
 #include "source/server/admin/clusters_handler.h"
+#include "source/server/admin/clusters_request.h"
 
 #include "test/benchmark/main.h"
 #include "test/mocks/server/admin_stream.h"
@@ -134,7 +135,7 @@ public:
 };
 
 // Runs a non-streaming handler as a Request, as AdminImpl does for /clusters.
-// TODO: once ClustersHandler can create a streaming Request, use that here instead.
+// TODO: remove this once the JSON output is streamed too.
 class BufferedClustersRequest : public Admin::Request {
 public:
   BufferedClustersRequest(ClustersHandler& handler, AdminStream& admin_stream)
@@ -238,7 +239,7 @@ public:
     }
 
     auto response_headers = Http::ResponseHeaderMapImpl::create();
-    Admin::RequestPtr request = makeRequest();
+    Admin::RequestPtr request = makeRequest(json);
     const Http::Code code = request->start(*response_headers);
     RELEASE_ASSERT(code == Http::Code::OK, "expected /clusters to succeed");
 
@@ -256,8 +257,11 @@ public:
   }
 
 private:
-  Admin::RequestPtr makeRequest() {
-    return std::make_unique<BufferedClustersRequest>(handler_, admin_stream_);
+  Admin::RequestPtr makeRequest(bool json) {
+    if (json) {
+      return std::make_unique<BufferedClustersRequest>(handler_, admin_stream_);
+    }
+    return std::make_unique<ClustersRequest>(cluster_manager_, std::nullopt);
   }
 
   Upstream::HostVectorConstSharedPtr makeHosts(uint64_t cluster_index, uint64_t count) {
