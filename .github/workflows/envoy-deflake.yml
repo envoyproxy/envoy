@@ -41,6 +41,10 @@ on:
         description: 'Repository (owner/name) to fetch ref from (default: this repository); ignored for pr'
         type: string
         default: ''
+      trace:
+        description: 'Run the test with trace logging (-l trace); turn off for tests with death tests, which it breaks'
+        type: boolean
+        default: true
       timeout-minutes:
         description: 'Job timeout in minutes'
         type: number
@@ -89,6 +93,7 @@ jobs:
             echo ENVOY_DEFLAKE_RUNS=${{ inputs.runs }} >> $GITHUB_ENV
             echo ENVOY_DEFLAKE_TARGET=${{ inputs.target }} >> $GITHUB_ENV
             echo ENVOY_DEFLAKE_TEST=${{ inputs.test }} >> $GITHUB_ENV
+            echo ENVOY_DEFLAKE_TRACE=${{ inputs.trace }} >> $GITHUB_ENV
 
   deflake-mobile:
     secrets:

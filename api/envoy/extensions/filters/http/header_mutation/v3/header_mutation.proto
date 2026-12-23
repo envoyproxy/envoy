@@ -5,6 +5,7 @@ package envoy.extensions.filters.http.header_mutation.v3;
 import "envoy/config/common/mutation_rules/v3/mutation_rules.proto";
 import "envoy/config/core/v3/base.proto";
 import "envoy/config/core/v3/extension.proto";
+import "envoy/type/matcher/v3/string.proto";
 
 import "udpa/annotations/status.proto";
 
@@ -18,7 +19,40 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // Mutate HTTP headers and trailers in requests and responses.
 // [#extension: envoy.filters.http.header_mutation]
 
-// [#next-free-field: 7]
+// Rules to remove cookies from the request ``cookie`` header.
+//
+// A cookie is removed if its name matches ``disallowed_cookies``, or if ``allowed_cookies`` is set
+// and its name does not match ``allowed_cookies``:
+//
+//   1. If neither is set, no cookie is removed.
+//   2. If only ``allowed_cookies`` is set, only the cookies that match it are kept.
+//   3. If only ``disallowed_cookies`` is set, the cookies that match it are removed.
+//   4. If both are set, only the cookies that match ``allowed_cookies`` and do not match
+//      ``disallowed_cookies`` are kept.
+//
+// The name of a cookie is the text before its first ``=``, without the whitespace around it. Every
+// cookie with a matching name is removed. An entry that has no ``=`` has no name, but some
+// parsers read its text as a name, so it is removed if its text, without the whitespace around it,
+// matches ``disallowed_cookies``. It never matches ``allowed_cookies``, so it is also removed
+// whenever ``allowed_cookies`` is set.
+//
+// The other cookies are kept unchanged, apart from the separators between them, which are
+// rewritten as ``"; "``, and the whitespace around each cookie, which is removed. If no cookie is
+// removed, the ``cookie`` header is not modified. If every cookie is removed, the ``cookie``
+// header is removed. To remove every cookie, remove the ``cookie`` header with
+// :ref:`request_mutations <envoy_v3_api_field_extensions.filters.http.header_mutation.v3.Mutations.request_mutations>`
+// instead.
+message RequestCookieRules {
+  // If set, only the cookies whose names match this list are kept. This can be overridden by
+  // ``disallowed_cookies``.
+  type.matcher.v3.ListStringMatcher allowed_cookies = 1;
+
+  // If set, the cookies whose names match this list are removed. This overrides
+  // ``allowed_cookies`` if a cookie matches both.
+  type.matcher.v3.ListStringMatcher disallowed_cookies = 2;
+}
+
+// [#next-free-field: 8]
 message Mutations {
   // The request mutations are applied before the request is forwarded to the upstream cluster.
   repeated config.common.mutation_rules.v3.HeaderMutation request_mutations = 1;
@@ -26,6 +60,20 @@ message Mutations {
   // The ``path`` header query parameter mutations are applied after ``request_mutations`` and before the request
   // is forwarded to the next filter in the filter chain.
   repeated config.core.v3.KeyValueMutation query_parameter_mutations = 3;
+
+  // Rules to remove cookies from the request ``cookie`` header. If not set, cookies are not
+  // mutated. Cookies are mutated after ``request_mutations`` and before
+  // ``query_parameter_mutations``, so a cookie added by ``request_mutations`` can be removed too.
+  // Filters after this one, including the router, see only the remaining cookies.
+  //
+  // The mutations of each configuration level are applied in turn: the filter configuration
+  // first, then the per-route configurations in the order set by
+  // :ref:`most_specific_header_mutations_wins <envoy_v3_api_field_extensions.filters.http.header_mutation.v3.HeaderMutation.most_specific_header_mutations_wins>`.
+  // A cookie that is present before the first level is applied is therefore kept only if every
+  // level keeps it. A cookie added by the ``request_mutations`` of a later level is checked only by
+  // the cookie rules of that level and the levels after it, so it is forwarded even if an earlier
+  // level would have removed it.
+  RequestCookieRules request_cookie_rules = 7;
 
   // The response mutations are applied before the response is sent to the downstream client.
   repeated config.common.mutation_rules.v3.HeaderMutation response_mutations = 2;

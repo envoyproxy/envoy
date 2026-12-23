@@ -1605,4 +1605,103 @@ TEST_P(MultiHealthCheckIntegrationTest, ImmediateHealthCheckFailCrossThread) {
   RELEASE_ASSERT(result, result.message());
 }
 
+// Verify that x-envoy-immediate-health-check-fail in the response to an HTTP health check excludes
+// the host when using multi health checkers, and that the host is included again once it passes.
+TEST_P(MultiHealthCheckIntegrationTest, ImmediateHealthCheckFailHttpHealthCheck) {
+  use_lds_ = false;
+  defer_listener_finalization_ = true;
+
+  auto up_config = upstreamConfig();
+  up_config.upstream_protocol_ = Http::CodecType::HTTP1;
+  host_upstream_ = std::make_unique<FakeUpstream>(0, version_, up_config);
+
+  config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* cluster = bootstrap.mutable_static_resources()->add_clusters();
+    cluster->set_name("cluster_1");
+    cluster->mutable_connect_timeout()->set_seconds(5);
+
+    auto* load_assignment = cluster->mutable_load_assignment();
+    load_assignment->set_cluster_name("cluster_1");
+    auto* ep = load_assignment->add_endpoints()->add_lb_endpoints()->mutable_endpoint();
+    ep->mutable_address()->mutable_socket_address()->set_address(
+        Network::Test::getLoopbackAddressString(GetParam()));
+    ep->mutable_address()->mutable_socket_address()->set_port_value(
+        host_upstream_->localAddress()->ip()->port());
+
+    // Each health check uses its own path, so the upstream can tell them apart.
+    for (const char* name : {"first", "second"}) {
+      auto* hc = cluster->add_health_checks();
+      hc->set_name(name);
+      hc->mutable_timeout()->set_seconds(30);
+      hc->mutable_interval()->set_seconds(1);
+      hc->mutable_no_traffic_interval()->set_seconds(1);
+      hc->mutable_unhealthy_threshold()->set_value(1);
+      hc->mutable_healthy_threshold()->set_value(1);
+      hc->mutable_http_health_check()->set_path(absl::StrCat("/", name));
+    }
+  });
+
+  HttpIntegrationTest::initialize();
+
+  std::vector<FakeHttpConnectionPtr> hc_connections(2);
+  for (auto& connection : hc_connections) {
+    ASSERT_TRUE(host_upstream_->waitForHttpConnection(*dispatcher_, connection));
+  }
+  // Keep streams alive until the connections are closed, as encodeHeaders() posts work that
+  // references the FakeStream on the upstream thread.
+  std::vector<FakeStreamPtr> hc_streams;
+
+  // Responds to the next check of each health check. The interval timer is armed after the previous
+  // result is reported, so time is advanced until the check is sent rather than once.
+  auto respond = [&](const Http::TestResponseHeaderMapImpl& first_response,
+                     const Http::TestResponseHeaderMapImpl& second_response) {
+    for (auto& connection : hc_connections) {
+      FakeStreamPtr stream;
+      for (int attempt = 0;
+           !connection->waitForNewStream(*dispatcher_, stream, std::chrono::milliseconds(200));
+           ++attempt) {
+        RELEASE_ASSERT(attempt < 20, "Timed out waiting for a health check.");
+        timeSystem().advanceTimeWait(std::chrono::seconds(1));
+      }
+      AssertionResult result = stream->waitForEndStream(*dispatcher_);
+      RELEASE_ASSERT(result, result.message());
+      stream->encodeHeaders(
+          stream->headers().getPathValue() == "/first" ? first_response : second_response, true);
+      hc_streams.push_back(std::move(stream));
+    }
+  };
+
+  const Http::TestResponseHeaderMapImpl pass{{":status", "200"}};
+  const Http::TestResponseHeaderMapImpl immediate_fail{
+      {":status", "503"}, {"x-envoy-immediate-health-check-fail", "true"}};
+
+  // Both health checks pass.
+  respond(pass, pass);
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.first.success", Eq(1));
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.second.success", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_1.membership_healthy", Eq(1));
+  EXPECT_EQ(0, test_server_->gauge("cluster.cluster_1.membership_excluded")->value());
+
+  // The second health check fails with the immediate health check fail header.
+  respond(pass, immediate_fail);
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.first.success", Eq(2));
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.second.failure", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_1.membership_excluded", Eq(1));
+  EXPECT_EQ(0, test_server_->gauge("cluster.cluster_1.membership_healthy")->value());
+
+  // Both health checks pass again, and the host is included again.
+  respond(pass, pass);
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.first.success", Eq(3));
+  test_server_->waitForCounter("cluster.cluster_1.health_check.name.second.success", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_1.membership_excluded", Eq(0));
+  test_server_->waitForGauge("cluster.cluster_1.membership_healthy", Eq(1));
+
+  for (auto& connection : hc_connections) {
+    AssertionResult result = connection->close();
+    RELEASE_ASSERT(result, result.message());
+    result = connection->waitForDisconnect();
+    RELEASE_ASSERT(result, result.message());
+  }
+}
+
 } // namespace Envoy

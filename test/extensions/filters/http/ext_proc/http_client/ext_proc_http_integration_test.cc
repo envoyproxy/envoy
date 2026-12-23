@@ -273,6 +273,21 @@ public:
     EXPECT_EQ(std::to_string(status_code), response.headers().getStatusValue());
   }
 
+  // Makes the route answer every request locally with a direct response. The local reply is then
+  // encoded on the call stack that resumes the request after the request headers message.
+  void addDirectResponseRoute() {
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          auto* direct_response = hcm.mutable_route_config()
+                                      ->mutable_virtual_hosts(0)
+                                      ->mutable_routes(0)
+                                      ->mutable_direct_response();
+          direct_response->set_status(200);
+          direct_response->mutable_body()->set_inline_string("local response");
+        });
+  }
+
   static std::vector<ExtProcHttpTestParams> getValuesForExtProcHttpTest() {
     std::vector<ExtProcHttpTestParams> ret;
     for (auto ip_version : TestEnvironment::getIpVersionsForTest()) {
@@ -598,6 +613,74 @@ TEST_P(ExtProcHttpClientIntegrationTest, RequestWithFormatterHeader) {
   handleUpstreamRequest();
   upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
   verifyDownstreamResponse(*response, 200);
+}
+
+// With the default processing mode and a route that answers locally, the local reply is encoded
+// while the filter handles the request headers response, so the response headers message is sent
+// from inside that callback. The side stream server's reply to it must be applied to the local
+// reply.
+TEST_P(ExtProcHttpClientIntegrationTest, LocalReplyAfterRequestHeadersAppliesResponseHeadersReply) {
+  addDirectResponseRoute();
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+  auto response = sendDownstreamRequest(std::nullopt);
+
+  processRequestHeadersMessage(http_side_upstreams_[0], true, std::nullopt);
+  processResponseHeadersMessage(
+      http_side_upstreams_[0], false, [](const HttpHeaders&, HeadersResponse& headers_resp) {
+        auto* mut = headers_resp.mutable_response()->mutable_header_mutation()->add_set_headers();
+        mut->mutable_append()->set_value(false);
+        mut->mutable_header()->set_key("x-ext-proc-response");
+        mut->mutable_header()->set_raw_value("applied");
+        return true;
+      });
+
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-ext-proc-response", "applied"));
+  EXPECT_EQ("local response", response->body());
+}
+
+// Same setup, but the downstream client goes away while the response headers message sent from
+// inside the request headers callback is outstanding. The ext_proc HTTP client is destroyed with
+// the downstream stream, so it must cancel that side stream request: otherwise the HTTP async
+// client keeps it running with callbacks that refer to the destroyed client.
+TEST_P(ExtProcHttpClientIntegrationTest, LocalReplyAfterRequestHeadersThenDownstreamDisconnect) {
+  addDirectResponseRoute();
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+  auto response = sendDownstreamRequest(std::nullopt);
+
+  processRequestHeadersMessage(http_side_upstreams_[0], true, std::nullopt);
+
+  // The response headers message for the local reply. Leave it unanswered.
+  getAndCheckHttpRequest(http_side_upstreams_[0], false);
+  ProcessingRequest request;
+  bool has_unknown_field;
+  ASSERT_TRUE(MessageUtil::loadFromJsonNoThrow(processor_stream_->body().toString(), request,
+                                               has_unknown_field)
+                  .ok());
+  EXPECT_TRUE(request.has_response_headers());
+
+  // Close the downstream connection and wait until Envoy has destroyed the downstream stream and
+  // connection, and with them the ext_proc filter and its HTTP client.
+  codec_client_->close();
+  test_server_->waitForGauge("http.config_test.downstream_rq_active", testing::Eq(0));
+  test_server_->waitForGauge("http.config_test.downstream_cx_active", testing::Eq(0));
+
+  // The outstanding side stream request must have been cancelled.
+  const testing::AssertionResult side_stream_reset =
+      processor_stream_->waitForReset(std::chrono::milliseconds(1000));
+  EXPECT_TRUE(side_stream_reset);
+  if (!side_stream_reset) {
+    // Answer the request so that the HTTP async client completes it. Then close the side stream
+    // connection and wait until Envoy has handled the close, which comes after the response.
+    ProcessingResponse processing_response;
+    processing_response.mutable_response_headers();
+    sendHttpResponse(processing_response);
+    ASSERT_TRUE(processor_connection_->close());
+    ASSERT_TRUE(processor_connection_->waitForDisconnect());
+    test_server_->waitForCounter("cluster.ext_proc_server_0.upstream_cx_destroy", testing::Ge(1));
+  }
 }
 
 } // namespace

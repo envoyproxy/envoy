@@ -1273,6 +1273,8 @@ TEST_F(EnvoyQuicServerSessionTest, GetRttAndCwnd) {
   envoy_quic_session_.configureInitialCongestionWindow(8000000, std::chrono::microseconds(1000000));
   EXPECT_GT(envoy_quic_session_.congestionWindowInBytes().value(),
             quic::kInitialCongestionWindow * quic::kDefaultTCPMSS);
+  // QUIC buffers writes per stream, so there is no connection write buffer to report.
+  EXPECT_FALSE(envoy_quic_session_.writeBufferLength().has_value());
 }
 
 TEST_F(EnvoyQuicServerSessionTest, SslConnectionInfoDumbImplmention) {
