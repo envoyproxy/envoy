@@ -5228,8 +5228,9 @@ size_t envoy_dynamic_module_callback_network_filter_get_read_buffer_size(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param result_buffer_vector is the pointer to the array of envoy_dynamic_module_type_envoy_buffer
  * where the chunks will be stored. The lifetime of the buffer is guaranteed until the end of the
- * current callback, or until a drain or
- * envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice removes those bytes.
+ * current callback, or until a call removes those bytes from the buffer, such as a drain,
+ * envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice or
+ * envoy_dynamic_module_callback_network_filter_continue_reading, which runs later filters.
  * @return true if the buffer is available, false otherwise.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
@@ -5320,8 +5321,10 @@ bool envoy_dynamic_module_callback_network_filter_drain_write_buffer(
  * module without a copy. A slice backed by a buffer fragment, whoever allocated it, is copied into
  * a new slice first, and Envoy releases the fragment before this returns. That covers an external
  * fragment added by another filter and a read the io_uring socket hands over as a fragment. Envoy
- * sets the slice boundaries, so the module does not choose how many bytes one holds. Handing the
- * bytes back to Envoy through a write, an inject or an append copies them.
+ * sets the slice boundaries, and the slice a take hands over is the first chunk that
+ * envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks reports, so a module knows
+ * its length before the take. Handing the bytes back to Envoy through a write, an inject or an
+ * append copies them.
  *
  * After a take only the data out parameter refers to the taken bytes. A chunk that
  * envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks returned over them must not

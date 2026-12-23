@@ -333,8 +333,9 @@ pub trait EnvoyNetworkFilter {
   /// A slice with its own storage, such as one the default socket or TLS reads into, moves
   /// without a copy. A slice backed by a buffer fragment, such as an external fragment or a read
   /// from the io_uring socket, is copied into a new slice first. Envoy chooses where one slice ends
-  /// and the next begins. Handing the bytes back to Envoy, such as with
-  /// [`EnvoyNetworkFilter::write`], copies them.
+  /// and the next begins, and the slice a take returns is the first chunk
+  /// [`EnvoyNetworkFilter::get_read_buffer_chunks`] reports. Handing the bytes back to Envoy, such
+  /// as with [`EnvoyNetworkFilter::write`], copies them.
   ///
   /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and neither the
   /// connection's buffer limit nor a stream's memory account counts what the filter keeps, so

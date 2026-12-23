@@ -8,7 +8,8 @@ type NetworkBuffer interface {
 	//
 	// For a read buffer, this works after the first OnRead callback for the lifetime of the
 	// connection. For a write buffer, it works only during OnWrite. The chunks stay valid until the
-	// current callback returns or a drain removes their bytes, so copy the data to retain it.
+	// current callback returns or a call removes their bytes, such as Drain or ContinueReading,
+	// which runs later filters, so copy the data to retain it.
 	GetChunks() []UnsafeEnvoyBuffer
 
 	// GetSize returns the total size of the current buffer in bytes.
