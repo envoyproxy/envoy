@@ -248,6 +248,29 @@ TEST(HttpUtility, testQueryParamModification) {
   EXPECT_EQ(params.toString(), "");
 }
 
+TEST(HttpUtility, replaceQueryStringWithDecodedParams) {
+  // Structural characters decoded from a parameter value must be re-encoded when the
+  // decoded query form is rebuilt, so they cannot re-enter it as delimiters.
+  auto params = Utility::QueryParamsMulti::parseAndDecodeQueryString(
+      "/?a=1&next=x%26admin%3Dtrue%23f");
+  EXPECT_EQ(params.getFirstValue("next").value(), "x&admin=true#f");
+  EXPECT_EQ(params.replaceQueryString(HeaderString("/data")),
+            "/data?a=1&next=x%26admin%3Dtrue%23f");
+
+  // Percent sequences decoded from a value are re-encoded so a rebuilt query decodes
+  // back to the same logical parameters.
+  params = Utility::QueryParamsMulti::parseAndDecodeQueryString("/?k=v%2Fw");
+  EXPECT_EQ(params.getFirstValue("k").value(), "v/w");
+  EXPECT_EQ(params.toString(), "?k=v%2Fw");
+}
+
+TEST(HttpUtility, replaceQueryStringWithUndecodedParamsIsBytePreserving) {
+  // Round trips of undecoded parameters keep their original encoding byte-for-byte
+  // (e.g. AWS SigV4 signing relies on this).
+  auto params = Utility::QueryParamsMulti::parseQueryString("/?a=1%2F&b=100%25");
+  EXPECT_EQ(params.replaceQueryString(HeaderString("/data")), "/data?a=1%2F&b=100%25");
+}
+
 TEST(HttpUtility, getResponseStatus) {
   EXPECT_ENVOY_BUG(Utility::getResponseStatus(TestResponseHeaderMapImpl{}),
                    "Details: No status in headers");

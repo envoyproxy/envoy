@@ -497,6 +497,7 @@ Utility::QueryParamsMulti Utility::QueryParamsMulti::parseParameters(absl::strin
                                                                      size_t start,
                                                                      bool decode_params) {
   QueryParamsMulti params;
+  params.decoded_ = decode_params;
 
   while (start < data.size()) {
     size_t end = data.find('&', start);
@@ -1153,7 +1154,16 @@ std::string Utility::QueryParamsMulti::toString() const {
   std::string delim = "?";
   for (const auto& p : this->data_) {
     for (const auto& v : p.second) {
-      absl::StrAppend(&out, delim, p.first, "=", v);
+      if (decoded_) {
+        // The keys and values were percent-decoded when this object was parsed, so
+        // re-encode them here. Otherwise decoded delimiters such as '&', '=' or '#'
+        // re-enter the serialized query string with their structural meaning, which
+        // allows request query parameter injection when the decoded form is rebuilt.
+        absl::StrAppend(&out, delim, PercentEncoding::urlEncode(p.first), "=",
+                        PercentEncoding::urlEncode(v));
+      } else {
+        absl::StrAppend(&out, delim, p.first, "=", v);
+      }
       delim = "&";
     }
   }
