@@ -119,6 +119,7 @@ public:
   void configureInitialCongestionWindow(uint64_t bandwidth_bits_per_sec,
                                         std::chrono::microseconds rtt) override;
   std::optional<uint64_t> congestionWindowInBytes() const override;
+  std::optional<uint64_t> writeBufferLength() const override;
 
   // Network::FilterManagerConnection
   void rawWrite(Buffer::Instance& data, bool end_stream) override;
@@ -223,6 +224,7 @@ protected:
   bool connecting_{false};
   ConnectionEvent immediate_error_event_{ConnectionEvent::Connected};
   bool bind_error_{false};
+  bool socket_creation_failure_close_pending_{false};
 
 private:
   friend class MultiConnectionBaseImpl;
@@ -358,6 +360,8 @@ private:
   void onConnected() override;
 
   StreamInfo::StreamInfoImpl stream_info_;
+  // Non-null only when socket creation fails and a deferred close callback is posted.
+  std::shared_ptr<bool> alive_guard_;
 };
 
 } // namespace Network

@@ -457,10 +457,43 @@ bool DefaultCertValidator::verifyCertificateHashList(
   return false;
 }
 
+namespace {
+
+// The type of a field of the certificate validation digest. The values are part of every session
+// context ID, so changing one stops the resumption of the sessions that were established before.
+enum class SessionIdField : uint8_t {
+  CaCertificateDigest = 1,
+  CaBundleCrlDigest = 2,
+  CertificateHash = 3,
+  CertificateSpkiHash = 4,
+  VerifyTrustedCa = 5,
+  SubjectAltNameMatcher = 6,
+  CertificateRevocationList = 7,
+  AllowExpiredCertificate = 8,
+  TrustChainVerification = 9,
+  OnlyVerifyLeafCertificateCrl = 10,
+  MaxVerifyDepth = 11,
+  AutoSniSanMatch = 12,
+  SuppressClientCaList = 13,
+};
+
+void updateDigestForSessionIdField(bssl::ScopedEVP_MD_CTX& md, bool prefix_type_and_length,
+                                   SessionIdField field, const void* data, size_t length) {
+  Utility::updateDigestForSessionIdField(md, prefix_type_and_length, static_cast<uint8_t>(field),
+                                         data, length);
+}
+
+} // namespace
+
 void DefaultCertValidator::updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md,
                                                     uint8_t hash_buffer[EVP_MAX_MD_SIZE],
                                                     unsigned hash_length) {
   int rc;
+  // With the runtime guard, every field is prefixed with its type and length, so that different
+  // settings, such as the same hash in `verify_certificate_hash` or `verify_certificate_spki`,
+  // don't hash the same bytes.
+  const bool covers_client_validation = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.tls_session_context_id_covers_client_validation");
 
   // Hash all the settings that affect whether the server will allow/accept
   // the client connection. This ensures that the client is always validated against
@@ -470,78 +503,103 @@ void DefaultCertValidator::updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md,
     // Hash every certificate in the trust bundle, not just the first one. Otherwise a
     // change to any CA after the first one, e.g. a rotation or removal through an xDS
     // update, would leave previously issued session IDs valid, letting a resumed
-    // session bypass validation against the current trust bundle. A bundle with a
-    // single certificate produces byte-identical input to the previous behavior.
+    // session bypass validation against the current trust bundle.
     for (const auto& cert : shared_ca_certs_->certs) {
       rc = X509_digest(cert.get(), EVP_sha256(), hash_buffer, &hash_length);
       RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
       RELEASE_ASSERT(hash_length == SHA256_DIGEST_LENGTH,
                      fmt::format("invalid SHA256 hash length {}", hash_length));
 
-      rc = EVP_DigestUpdate(md.get(), hash_buffer, hash_length);
-      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      updateDigestForSessionIdField(md, covers_client_validation,
+                                    SessionIdField::CaCertificateDigest, hash_buffer, hash_length);
+    }
+
+    // Also hash any CRLs carried in the trust bundle, since they are used for validation in the
+    // same way as the separately configured CRL.
+    if (covers_client_validation) {
+      for (const auto& crl : shared_ca_certs_->crls) {
+        rc = X509_CRL_digest(crl.get(), EVP_sha256(), hash_buffer, &hash_length);
+        RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+        RELEASE_ASSERT(hash_length == SHA256_DIGEST_LENGTH,
+                       fmt::format("invalid SHA256 hash length {}", hash_length));
+
+        updateDigestForSessionIdField(md, covers_client_validation,
+                                      SessionIdField::CaBundleCrlDigest, hash_buffer, hash_length);
+      }
     }
   }
 
   for (const auto& hash : verify_certificate_hash_list_) {
-    rc = EVP_DigestUpdate(md.get(), hash.data(),
-                          hash.size() *
-                              sizeof(std::remove_reference<decltype(hash)>::type::value_type));
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    updateDigestForSessionIdField(
+        md, covers_client_validation, SessionIdField::CertificateHash, hash.data(),
+        hash.size() * sizeof(std::remove_reference<decltype(hash)>::type::value_type));
   }
 
   for (const auto& hash : verify_certificate_spki_list_) {
-    rc = EVP_DigestUpdate(md.get(), hash.data(),
-                          hash.size() *
-                              sizeof(std::remove_reference<decltype(hash)>::type::value_type));
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    updateDigestForSessionIdField(
+        md, covers_client_validation, SessionIdField::CertificateSpkiHash, hash.data(),
+        hash.size() * sizeof(std::remove_reference<decltype(hash)>::type::value_type));
   }
 
-  rc = EVP_DigestUpdate(md.get(), &verify_trusted_ca_, sizeof(verify_trusted_ca_));
-  RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+  updateDigestForSessionIdField(md, covers_client_validation, SessionIdField::VerifyTrustedCa,
+                                &verify_trusted_ca_, sizeof(verify_trusted_ca_));
 
   if (config_ != nullptr) {
     for (const auto& matcher : config_->subjectAltNameMatchers()) {
-      size_t hash = MessageUtil::hash(matcher);
-      rc = EVP_DigestUpdate(md.get(), &hash, sizeof(hash));
-      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      if (covers_client_validation) {
+        // Hash the matcher itself, since a 64-bit hash of it could collide.
+        const std::string serialized = MessageUtil::serializeDeterministically(matcher);
+        updateDigestForSessionIdField(md, covers_client_validation,
+                                      SessionIdField::SubjectAltNameMatcher, serialized.data(),
+                                      serialized.size());
+      } else {
+        size_t hash = MessageUtil::hash(matcher);
+        updateDigestForSessionIdField(md, covers_client_validation,
+                                      SessionIdField::SubjectAltNameMatcher, &hash, sizeof(hash));
+      }
     }
 
     const std::string& crl = config_->certificateRevocationList();
     if (!crl.empty()) {
-      rc = EVP_DigestUpdate(md.get(), crl.data(), crl.length());
-      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      updateDigestForSessionIdField(md, covers_client_validation,
+                                    SessionIdField::CertificateRevocationList, crl.data(),
+                                    crl.length());
     }
 
     bool allow_expired = config_->allowExpiredCertificate();
-    rc = EVP_DigestUpdate(md.get(), &allow_expired, sizeof(allow_expired));
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    updateDigestForSessionIdField(md, covers_client_validation,
+                                  SessionIdField::AllowExpiredCertificate, &allow_expired,
+                                  sizeof(allow_expired));
 
     auto trust_chain_verification = config_->trustChainVerification();
-    rc = EVP_DigestUpdate(md.get(), &trust_chain_verification, sizeof(trust_chain_verification));
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    updateDigestForSessionIdField(md, covers_client_validation,
+                                  SessionIdField::TrustChainVerification, &trust_chain_verification,
+                                  sizeof(trust_chain_verification));
 
     auto only_leaf_crl = config_->onlyVerifyLeafCertificateCrl();
-    rc = EVP_DigestUpdate(md.get(), &only_leaf_crl, sizeof(only_leaf_crl));
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    updateDigestForSessionIdField(md, covers_client_validation,
+                                  SessionIdField::OnlyVerifyLeafCertificateCrl, &only_leaf_crl,
+                                  sizeof(only_leaf_crl));
 
     auto max_verify_depth_opt = config_->maxVerifyDepth();
     if (max_verify_depth_opt.has_value()) {
       auto max_verify_depth = *max_verify_depth_opt;
-      rc = EVP_DigestUpdate(md.get(), &max_verify_depth, sizeof(max_verify_depth));
-      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      updateDigestForSessionIdField(md, covers_client_validation, SessionIdField::MaxVerifyDepth,
+                                    &max_verify_depth, sizeof(max_verify_depth));
     }
 
     bool auto_sni_san_match = config_->autoSniSanMatch();
-    rc = EVP_DigestUpdate(md.get(), &auto_sni_san_match, sizeof(auto_sni_san_match));
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    updateDigestForSessionIdField(md, covers_client_validation, SessionIdField::AutoSniSanMatch,
+                                  &auto_sni_san_match, sizeof(auto_sni_san_match));
 
-    // Only hash when the flag is enabled, so session IDs for existing deployments
-    // (where the flag defaults to false) stay byte-identical to pre-feature behavior.
+    // Only hash when the flag is enabled. With the runtime guard above disabled, this keeps the
+    // session IDs of deployments that don't set the flag byte-identical to the behavior before
+    // the flag was added.
     if (config_->suppressClientCaList()) {
       bool suppress = true;
-      rc = EVP_DigestUpdate(md.get(), &suppress, sizeof(suppress));
-      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      updateDigestForSessionIdField(md, covers_client_validation,
+                                    SessionIdField::SuppressClientCaList, &suppress,
+                                    sizeof(suppress));
     }
   }
 }

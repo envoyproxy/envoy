@@ -643,6 +643,16 @@ pub trait EnvoyHttpFilterConfig {
   /// that thread as a bug. A module that calls this needs an Envoy that defines the callback.
   fn disable_hooks(&mut self, hooks: u64) -> bool;
 
+  /// Sets the rejection message of this configuration. If [`HttpFilterConfig`]'s constructor then
+  /// returns `None`, Envoy includes the message in the error with which it rejects the
+  /// configuration. An empty message is the same as none.
+  ///
+  /// This can only be called while the filter config is being created, i.e. from
+  /// [`HttpFilterConfig`]'s constructor, and only on that thread. Returns `false` and records
+  /// nothing when called at any other time, and `true` otherwise. Envoy also reports a call off
+  /// that thread as a bug. A module that calls this needs an Envoy that defines the callback.
+  fn set_rejection_message(&mut self, message: &str) -> bool;
+
   /// Get the current value of a previously subscribed generic secret from the config context.
   ///
   /// Unlike [`EnvoyHttpFilter::get_generic_secret`], this does not require a per-stream filter and
@@ -949,6 +959,15 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
     // than the bits this SDK defines.
     unsafe {
       abi::envoy_dynamic_module_callback_http_filter_config_disable_hooks(self.raw_ptr, hooks)
+    }
+  }
+
+  fn set_rejection_message(&mut self, message: &str) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+        self.raw_ptr,
+        str_to_module_buffer(message),
+      )
     }
   }
 
@@ -1735,6 +1754,19 @@ pub trait EnvoyHttpFilter {
   /// Returns None if the key does not exist, the object does not support serialization, or the
   /// filter state is not accessible.
   fn get_filter_state_typed<'a>(&'a self, key: &[u8]) -> Option<EnvoyBuffer<'a>>;
+
+  /// Read a string field without serializing the stream filter state object. Returns `None` if
+  /// the field is unavailable or not a string. Copy the value before modifying the object or
+  /// retaining it beyond the current hook.
+  fn get_filter_state_field_string<'a>(
+    &'a self,
+    key: &[u8],
+    field: &[u8],
+  ) -> Option<EnvoyBuffer<'a>>;
+
+  /// Read a signed integer field without serializing the stream filter state object. Returns
+  /// `None` if the field is unavailable or not an integer.
+  fn get_filter_state_field_int(&self, key: &[u8], field: &[u8]) -> Option<i64>;
 
   /// Check whether a filter state entry with the given key exists, regardless of its type. Unlike
   /// the getter methods, this does not read or serialize the stored object.
@@ -3790,6 +3822,38 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     } else {
       None
     }
+  }
+
+  fn get_filter_state_field_string(&self, key: &[u8], field: &[u8]) -> Option<EnvoyBuffer<'_>> {
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    if unsafe {
+      abi::envoy_dynamic_module_callback_http_get_filter_state_field_string(
+        self.raw_ptr,
+        bytes_to_module_buffer(key),
+        bytes_to_module_buffer(field),
+        &mut result,
+      )
+    } {
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) })
+    } else {
+      None
+    }
+  }
+
+  fn get_filter_state_field_int(&self, key: &[u8], field: &[u8]) -> Option<i64> {
+    let mut result = 0;
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_get_filter_state_field_int(
+        self.raw_ptr,
+        bytes_to_module_buffer(key),
+        bytes_to_module_buffer(field),
+        &mut result,
+      )
+    }
+    .then_some(result)
   }
 
   fn has_filter_state(&self, key: &[u8]) -> bool {

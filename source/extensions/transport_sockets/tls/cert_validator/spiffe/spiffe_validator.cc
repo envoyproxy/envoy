@@ -20,6 +20,7 @@
 #include "source/common/config/utility.h"
 #include "source/common/json/json_loader.h"
 #include "source/common/protobuf/message_validator_impl.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/common/tls/cert_validator/default_validator.h"
@@ -38,6 +39,35 @@ namespace Tls {
 using SPIFFEConfig = envoy::extensions::transport_sockets::tls::v3::SPIFFECertValidatorConfig;
 
 namespace {
+void digestInit(EVP_MD_CTX* md) {
+  const int rc = EVP_DigestInit(md, EVP_sha256());
+  RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+}
+
+void digestUpdate(EVP_MD_CTX* md, const void* data, size_t length) {
+  const int rc = EVP_DigestUpdate(md, data, length);
+  RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+}
+
+// Adds a length-prefixed value to the digest, so that adjacent values cannot be confused.
+void digestUpdateWithLength(EVP_MD_CTX* md, absl::string_view value) {
+  const uint64_t length = value.size();
+  digestUpdate(md, &length, sizeof(length));
+  digestUpdate(md, value.data(), value.size());
+}
+
+void digestFinal(EVP_MD_CTX* md, std::array<uint8_t, SHA256_DIGEST_LENGTH>& out) {
+  unsigned length = 0;
+  const int rc = EVP_DigestFinal(md, out.data(), &length);
+  RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+  RELEASE_ASSERT(length == SHA256_DIGEST_LENGTH,
+                 fmt::format("invalid SHA256 hash length {}", length));
+}
+
+// The trust bundle map is reloaded when its file is modified.
+constexpr Config::DataSource::ProviderOptions TrustBundlesProviderOptions{.modify_watch = true,
+                                                                          .hash_content = true};
+
 absl::StatusOr<std::shared_ptr<SpiffeData>>
 parseTrustBundles(absl::string_view trust_bundle_mapping_str) {
   ENVOY_LOG_TO_LOGGER(Logger::Registry::getLog(Logger::Id::secret), info, "Parsing trust_bundles");
@@ -51,6 +81,9 @@ parseTrustBundles(absl::string_view trust_bundle_mapping_str) {
   Json::ObjectSharedPtr parsed_json_bundle = json_parse_result.value();
 
   std::shared_ptr<SpiffeData> spiffe_data = std::make_shared<SpiffeData>();
+  // The raw bundle map contains the whole trust domain to bundle mapping.
+  SHA256(reinterpret_cast<const uint8_t*>(trust_bundle_mapping_str.data()),
+         trust_bundle_mapping_str.size(), spiffe_data->trust_bundles_digest_.data());
 
   const auto trust_domains = parsed_json_bundle->getObject("trust_domains");
 
@@ -152,6 +185,11 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
   allow_expired_certificate_ = config->allowExpiredCertificate();
   suppress_client_ca_list_ = config->suppressClientCaList();
 
+  // Hash the settings, other than the trust bundles, that affect whether a peer certificate is
+  // accepted, for the TLS session ID context.
+  bssl::ScopedEVP_MD_CTX config_md;
+  digestInit(config_md.get());
+  uint64_t matcher_count = 0;
   if (!config->subjectAltNameMatchers().empty()) {
     for (const auto& matcher : config->subjectAltNameMatchers()) {
       if (matcher.san_type() ==
@@ -164,9 +202,22 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
         SET_AND_RETURN_IF_NOT_OK(status_or_matcher.status(), creation_status);
 
         subject_alt_name_matchers_.emplace_back(std::move(*status_or_matcher));
+        digestUpdateWithLength(config_md.get(), MessageUtil::serializeDeterministically(matcher));
+        ++matcher_count;
       }
     }
   }
+  digestUpdate(config_md.get(), &matcher_count, sizeof(matcher_count));
+  digestUpdate(config_md.get(), &allow_expired_certificate_, sizeof(allow_expired_certificate_));
+  digestUpdate(config_md.get(), &suppress_client_ca_list_, sizeof(suppress_client_ca_list_));
+  digestUpdate(config_md.get(), &allow_optional_client_certificate_,
+               sizeof(allow_optional_client_certificate_));
+  digestFinal(config_md.get(), config_digest_);
+
+  // Sessions can't be resumed if the trust bundles can change without this validator being
+  // recreated, or are selected per connection, since the session ID context reflects neither.
+  const bool disable_resumption_for_dynamic_trust = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.spiffe_validator_disable_resumption_for_dynamic_trust");
 
   // If a trust bundle map is provided, use that...
   if (message.has_trust_bundles()) {
@@ -174,12 +225,15 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
         SINGLETON_MANAGER_REGISTERED_NAME(spiffe_trust_bundles), [&]() {
           return std::make_shared<SpiffeTrustBundles>(
               context.mainThreadDispatcher(), context.threadLocal(), context.api(),
-              parseTrustBundles,
-              Config::DataSource::ProviderOptions{.modify_watch = true, .hash_content = true});
+              parseTrustBundles, TrustBundlesProviderOptions);
         });
     auto provider_status = bundle_map_->getOrCreate(message.trust_bundles());
     SET_AND_RETURN_IF_NOT_OK(provider_status.status(), creation_status);
     bundle_provider_ = *std::move(provider_status);
+    // A watched trust bundle map file is updated in place.
+    supports_session_resumption_ =
+        !disable_resumption_for_dynamic_trust ||
+        !Config::DataSource::usesFileWatching(message.trust_bundles(), TrustBundlesProviderOptions);
     initializeCertExpirationStats(scope);
     return;
   }
@@ -195,6 +249,8 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
   std::shared_ptr<CaCertCache> ca_cert_cache = getCaCertCache(context.singletonManager());
   const bool reject_empty_trust_bundle = Runtime::runtimeFeatureEnabled(
       "envoy.reloadable_features.spiffe_validator_reject_empty_trust_bundle");
+  bssl::ScopedEVP_MD_CTX trust_bundles_md;
+  digestInit(trust_bundles_md.get());
   for (auto& domain : message.trust_domains()) {
     if (auto it = spiffe_data_->trust_bundle_stores_.find(domain.name());
         it != spiffe_data_->trust_bundle_stores_.end()) {
@@ -209,6 +265,15 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
 
     auto cert = Config::DataSource::read(domain.trust_bundle(), true, config->api());
     SET_AND_RETURN_IF_NOT_OK(cert.status(), creation_status);
+    // Hash which trust domain and workload the bundle applies to, and the raw bundle, which
+    // includes any CRLs.
+    digestUpdateWithLength(trust_bundles_md.get(), domain.name());
+    digestUpdateWithLength(trust_bundles_md.get(), domain.workload_trust_domain());
+    digestUpdateWithLength(trust_bundles_md.get(), *cert);
+    // The trust bundle for a workload trust domain is selected per connection.
+    if (disable_resumption_for_dynamic_trust && !domain.workload_trust_domain().empty()) {
+      supports_session_resumption_ = false;
+    }
 
     absl::StatusOr<CaCertListSharedPtr> ca_cert_list = ca_cert_cache->getOrCreate(
         *cert, [&]() { return parseCaCertList(*cert, domain.trust_bundle().filename()); });
@@ -286,6 +351,8 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
         std::move(store);
   }
 
+  digestFinal(trust_bundles_md.get(), spiffe_data_->trust_bundles_digest_);
+
   initializeCertExpirationStats(scope);
 }
 
@@ -329,8 +396,20 @@ absl::Status SPIFFEValidator::addClientValidationContext(SSL_CTX* ctx, bool requ
 void SPIFFEValidator::updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md,
                                                uint8_t hash_buffer[EVP_MAX_MD_SIZE],
                                                unsigned hash_length) {
-  int rc;
   auto spiffe_data = getSpiffeData();
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.tls_session_context_id_covers_client_validation")) {
+    digestUpdate(md.get(), spiffe_data->trust_bundles_digest_.data(),
+                 spiffe_data->trust_bundles_digest_.size());
+    digestUpdate(md.get(), config_digest_.data(), config_digest_.size());
+    // Hash the effective client certificate requirement, which `allow_optional_client_certificate`
+    // and `require_client_certificate` determine together.
+    digestUpdate(md.get(), &require_client_certificate_, sizeof(require_client_certificate_));
+    return;
+  }
+
+  // Legacy behavior, retained until the runtime guard above is removed.
+  int rc;
   for (auto& ca : spiffe_data->ca_certs_) {
     rc = X509_digest(ca.get(), EVP_sha256(), hash_buffer, &hash_length);
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));

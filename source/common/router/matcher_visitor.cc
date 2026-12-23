@@ -6,6 +6,8 @@
 #include "envoy/type/matcher/v3/http_inputs.pb.h"
 #include "envoy/type/matcher/v3/http_inputs.pb.validate.h"
 
+#include "fmt/format.h"
+
 namespace Envoy {
 namespace Router {
 
@@ -14,6 +16,16 @@ absl::Status RouteActionValidationVisitor::performDataInputValidation(
   static const std::string request_header_input_name = TypeUtil::descriptorFullNameToTypeUrl(
       createReflectableMessage(
           envoy::type::matcher::v3::HttpRequestHeaderMatchInput::default_instance())
+          ->GetDescriptor()
+          ->full_name());
+  static const std::string request_query_param_input_name = TypeUtil::descriptorFullNameToTypeUrl(
+      createReflectableMessage(
+          envoy::type::matcher::v3::HttpRequestQueryParamMatchInput::default_instance())
+          ->GetDescriptor()
+          ->full_name());
+  static const std::string request_path_input_name = TypeUtil::descriptorFullNameToTypeUrl(
+      createReflectableMessage(
+          envoy::type::matcher::v3::HttpRequestPathMatchInput::default_instance())
           ->GetDescriptor()
           ->full_name());
   static const std::string filter_state_input_name = TypeUtil::descriptorFullNameToTypeUrl(
@@ -31,13 +43,14 @@ absl::Status RouteActionValidationVisitor::performDataInputValidation(
                                    DynamicModuleDataInput::default_instance())
           ->GetDescriptor()
           ->full_name());
-  if (type_url == request_header_input_name || type_url == filter_state_input_name ||
+  if (type_url == request_header_input_name || type_url == request_query_param_input_name ||
+      type_url == request_path_input_name || type_url == filter_state_input_name ||
       type_url == dynamic_module_input_name || type_url == dynamic_module_data_input_name) {
     return absl::OkStatus();
   }
 
   return absl::InvalidArgumentError(
-      fmt::format("Route table can only match on request headers, saw {}", type_url));
+      fmt::format("Route table cannot match on unsupported data input, saw {}", type_url));
 }
 
 } // namespace Router

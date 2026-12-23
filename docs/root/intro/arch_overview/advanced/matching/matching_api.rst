@@ -99,6 +99,7 @@ HTTP requests
   :ref:`request trailers <extension_envoy.matching.inputs.request_trailers>`,
   :ref:`response headers <extension_envoy.matching.inputs.response_headers>` and
   :ref:`response trailers <extension_envoy.matching.inputs.response_trailers>`.
+* :ref:`Request path <extension_envoy.matching.inputs.request_path>`.
 * :ref:`Query parameters <extension_envoy.matching.inputs.query_params>`.
 * The :ref:`response status code <envoy_v3_api_msg_type.matcher.v3.HttpResponseStatusCodeMatchInput>`,
   or its :ref:`class <envoy_v3_api_msg_type.matcher.v3.HttpResponseStatusCodeClassMatchInput>`

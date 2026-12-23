@@ -73,6 +73,7 @@ public:
   void setIpVersionToRemove(std::optional<Network::Address::IpVersion> ip_version) override;
   std::optional<Network::Address::IpVersion> getIpVersionToRemove() override;
   void stop() override;
+  bool restart() override;
 
 private:
   DnsCacheImpl(Server::Configuration::ServerFactoryContext& server_context,
@@ -124,6 +125,7 @@ private:
     void touch() final;
     void updateStale(MonotonicTime resolution_time, std::chrono::seconds ttl);
     bool isStale();
+    MonotonicTime staleAtTime() const;
     void setAddresses(std::vector<Network::Address::InstanceConstSharedPtr>&& list,
                       absl::string_view details,
                       Network::DnsResolver::ResolutionStatus resolution_status);
@@ -212,7 +214,7 @@ private:
       const envoy::extensions::common::dynamic_forward_proxy::v3::DnsCacheConfig& config);
   PrimaryHostInfo* createHost(const std::string& host, uint16_t default_port);
   std::optional<Network::DnsResponse> parseValue(absl::string_view value,
-                                                 std::optional<MonotonicTime>& resolution_time);
+                                                 uint64_t& resolved_at_seconds);
 
   Event::Dispatcher& main_thread_dispatcher_;
   const envoy::extensions::common::dynamic_forward_proxy::v3::DnsCacheConfig config_;
@@ -239,6 +241,8 @@ private:
   std::optional<Network::Address::IpVersion>
       ip_version_to_remove_ ABSL_GUARDED_BY(ip_version_to_remove_lock_) = std::nullopt;
   bool enable_dfp_dns_trace_;
+  // Set by stop(), cleared by restart() and forceRefreshHosts(); main thread only.
+  bool dns_refresh_stopped_{false};
   const Envoy::Matcher::AddressMatcherPtr resolved_address_filter_;
 };
 

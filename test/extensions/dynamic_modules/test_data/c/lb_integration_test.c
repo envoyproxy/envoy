@@ -115,7 +115,7 @@ envoy_dynamic_module_type_lb_config_module_ptr envoy_dynamic_module_on_lb_config
     return NULL;
   }
   if (is_default_cluster) {
-    envoy_dynamic_module_callback_lb_config_enable_timer(lb_config_envoy_ptr, 10);
+    envoy_dynamic_module_callback_lb_config_timer_enable(lb_config_envoy_ptr, 10);
   }
   return cfg;
 }
@@ -194,13 +194,13 @@ void envoy_dynamic_module_on_lb_config_http_callout_done(
   envoy_dynamic_module_callback_log(envoy_dynamic_module_type_log_level_Info, msg);
 }
 
-void envoy_dynamic_module_on_lb_config_timer(
+void envoy_dynamic_module_on_lb_config_timer_fired(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr) {
   (void)lb_config_module_ptr;
   envoy_dynamic_module_callback_lb_config_increment_counter(
       lb_config_envoy_ptr, timer_fired_counter_id, NULL, 0, 1);
-  envoy_dynamic_module_callback_lb_config_disable_timer(lb_config_envoy_ptr);
+  envoy_dynamic_module_callback_lb_config_timer_disable(lb_config_envoy_ptr);
   envoy_dynamic_module_type_module_buffer msg = {"lb_integration_test: timer_fired", 32};
   envoy_dynamic_module_callback_log(envoy_dynamic_module_type_log_level_Info, msg);
 }

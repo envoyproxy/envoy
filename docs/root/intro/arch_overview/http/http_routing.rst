@@ -298,7 +298,16 @@ matching flexibility provided by the generic matching framework.
 
    Path matching done during the match tree traversal does not contribute to path rewrites.
 
-The only inputs supported are request headers (via :ref:`HttpRequestHeaderMatchInput <envoy_v3_api_msg_type.matcher.v3.HttpRequestHeaderMatchInput>`).
+The supported inputs are request headers (via
+:ref:`HttpRequestHeaderMatchInput <envoy_v3_api_msg_type.matcher.v3.HttpRequestHeaderMatchInput>`),
+request path (via
+:ref:`HttpRequestPathMatchInput <envoy_v3_api_msg_type.matcher.v3.HttpRequestPathMatchInput>`),
+query parameters (via
+:ref:`HttpRequestQueryParamMatchInput <envoy_v3_api_msg_type.matcher.v3.HttpRequestQueryParamMatchInput>`),
+filter state (via
+:ref:`FilterStateInput <envoy_v3_api_msg_extensions.matching.common_inputs.network.v3.FilterStateInput>`), and dynamic module inputs
+(via :ref:`HttpDynamicModuleMatchInput <envoy_v3_api_msg_extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput>`
+and :ref:`DynamicModuleDataInput <envoy_v3_api_msg_extensions.matching.http.dynamic_modules.v3.DynamicModuleDataInput>`).
 
 .. tip::
    See the docs for the :ref:`matching API <arch_overview_matching_api>` for more information about the API as a whole.

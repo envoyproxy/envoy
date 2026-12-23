@@ -1,6 +1,8 @@
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_impl.h"
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 
 #include "source/common/tracing/null_span_impl.h"
 
@@ -408,16 +410,18 @@ OtlpOptions::OtlpOptions(const SinkConfig& sink_config,
       max_data_points_per_request_(sink_config.max_data_points_per_request()) {}
 
 OpenTelemetryGrpcMetricsExporterImpl::OpenTelemetryGrpcMetricsExporterImpl(
-    const OtlpOptionsSharedPtr config, Grpc::RawAsyncClientSharedPtr raw_async_client)
+    const OtlpOptionsSharedPtr config, Grpc::RawAsyncClientSharedPtr raw_async_client,
+    std::optional<std::chrono::milliseconds> timeout)
     : config_(config), client_(raw_async_client),
       service_method_(*Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
           "opentelemetry.proto.collector.metrics.v1.MetricsService."
-          "Export")) {}
+          "Export")),
+      request_options_(Http::AsyncClient::RequestOptions().setTimeout(timeout)) {}
 
 void OpenTelemetryGrpcMetricsExporterImpl::send(MetricsExportRequestPtr&& export_request) {
   ENVOY_LOG(debug, "sending a OTLP metric request: {}", export_request->DebugString());
   client_->send(service_method_, *export_request, *this, Tracing::NullSpan::instance(),
-                Http::AsyncClient::RequestOptions());
+                request_options_);
 }
 
 void OpenTelemetryGrpcMetricsExporterImpl::onSuccess(

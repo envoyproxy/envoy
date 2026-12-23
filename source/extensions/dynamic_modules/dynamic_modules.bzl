@@ -84,7 +84,7 @@ def envoy_rust_static_module(name, module_name, deps = [], tags = [], visibility
         alwayslink = True,
         deps = [Label("//source/extensions/dynamic_modules/sdk/rust:envoy_proxy_dynamic_modules_rust_sdk")] + deps,
         tags = tags,
-        **kwargs
+        **kwargs,
     )
     rust_name = "_" + name + "_rust"
     _rust_static_module(
@@ -161,7 +161,7 @@ def _envoy_dynamic_module_windows_exports(name, module_name, archives, deps, tag
         # The generated source only carries linker directives, so it must always be linked.
         alwayslink = True,
         tags = tags,
-        **kwargs
+        **kwargs,
     )
 
 def envoy_dynamic_module_prefix_symbols(name, module_name, archive, tags = [], **kwargs):
@@ -258,5 +258,5 @@ def envoy_dynamic_module_prefix_symbols(name, module_name, archive, tags = [], *
         archives = ":" + renamed_name,
         deps = [":" + import_name],
         tags = tags,
-        **kwargs
+        **kwargs,
     )

@@ -39,6 +39,10 @@ int io_handle_read(BIO* b, char* out, int outl) {
       BIO_set_retry_read(b);
     } else {
       ERR_put_error(ERR_LIB_SYS, 0, result.err_->getSystemErrorCode(), __FILE__, __LINE__);
+      // Non-syscall implementations of IoHandle::readv() typically do not set
+      // errno on failure. OpenSSL's read path doesn't mirror errno today; set
+      // it so both BIO directions stay consistent with the reported IoError.
+      errno = result.err_->getSystemErrorCode();
     }
     return -1;
   }
@@ -72,6 +76,11 @@ int io_handle_write(BIO* b, const char* in, int inl) {
       BIO_set_retry_write(b);
     } else {
       ERR_put_error(ERR_LIB_SYS, 0, result.err_->getSystemErrorCode(), __FILE__, __LINE__);
+      // Non-syscall implementations of IoHandle::writev() typically do not set
+      // errno on failure. OpenSSL clears errno before the BIO call and mirrors
+      // it onto the error queue when the transport fails; set it here so the
+      // mirrored entry matches the reported error.
+      errno = result.err_->getSystemErrorCode();
     }
     return -1;
   }

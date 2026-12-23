@@ -22,6 +22,8 @@ public:
 void populateRetryAfterHeader(const Filters::Common::RateLimit::DescriptorStatusList& statuses,
                               Http::ResponseHeaderMap& headers, bool enabled);
 
+void removeRateLimitHeaders(Http::ResponseHeaderMap& headers);
+
 } // namespace RateLimitFilter
 } // namespace HttpFilters
 } // namespace Extensions
