@@ -8,6 +8,8 @@
 #include "source/common/http/header_utility.h"
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -95,11 +97,36 @@ void KeySources::Source::removeKey(Http::RequestHeaderMap& headers) const {
     if (headers.Path() == nullptr) {
       return;
     }
-    auto params =
-        Http::Utility::QueryParamsMulti::parseAndDecodeQueryString(headers.getPathValue());
-    absl::string_view key = absl::get<std::string>(source_);
-    params.remove(key);
-    headers.setPath(params.replaceQueryString(headers.Path()->value()));
+    // Remove the key parameter in place, preserving the rest of the query string exactly
+    // as sent: same order, same encoding, and no "=" added to valueless parameters. This
+    // mirrors the jwt_authn filter's in-place removal. Round tripping through the decoded
+    // form (parseAndDecodeQueryString -> remove -> replaceQueryString) re-serializes decoded
+    // delimiters and would allow request query parameter injection into the forwarded :path.
+    const absl::string_view path = headers.Path()->value().getStringView();
+    const size_t query_start = path.find('?');
+    if (query_start == absl::string_view::npos) {
+      return;
+    }
+
+    const absl::string_view param_name = absl::get<std::string>(source_);
+    std::string updated_path(path.substr(0, query_start + 1));
+    bool first = true;
+    for (absl::string_view param : absl::StrSplit(path.substr(query_start + 1), '&')) {
+      const absl::string_view name = param.substr(0, param.find('='));
+      if (Http::Utility::PercentEncoding::decode(name) == param_name) {
+        continue;
+      }
+      if (!first) {
+        updated_path.push_back('&');
+      }
+      absl::StrAppend(&updated_path, param);
+      first = false;
+    }
+    if (updated_path.size() == query_start + 1) {
+      // Nothing is left of the query, so drop the "?".
+      updated_path.pop_back();
+    }
+    headers.setPath(updated_path);
   } else {
     Http::Utility::removeCookieValue(headers, absl::get<std::string>(source_));
   }
