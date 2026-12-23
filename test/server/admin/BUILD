@@ -415,6 +415,7 @@ envoy_cc_test(
         "//test/mocks/event:event_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
+        "//source/common/protobuf:utility_lib",
     ],
 )
 
