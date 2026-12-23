@@ -222,6 +222,30 @@ TEST_F(EnvoyGoogleAsyncClientImplTest, RequestSpanNotSampled) {
   EXPECT_TRUE(grpc_request == nullptr);
 }
 
+// Validate that the sampling decision of the parent is not overridden with default options.
+TEST_F(EnvoyGoogleAsyncClientImplTest, RequestSpanDefaultSampling) {
+  initialize();
+
+  EXPECT_CALL(*stub_factory_.stub_, PrepareCall_(_, _, _)).WillOnce(Return(nullptr));
+  MockAsyncRequestCallbacks<helloworld::HelloReply> grpc_callbacks;
+  EXPECT_CALL(grpc_callbacks, onCreateInitialMetadata(_));
+  EXPECT_CALL(grpc_callbacks, onFailure(Status::WellKnownGrpcStatus::Unavailable, "", _));
+  helloworld::HelloRequest request_msg;
+
+  Tracing::MockSpan active_span;
+  Tracing::MockSpan* child_span{new Tracing::MockSpan()};
+  EXPECT_CALL(active_span, spawnChild_(_, "async helloworld.Greeter.SayHello egress", _))
+      .WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*child_span, finishSpan());
+  EXPECT_CALL(*child_span, injectContext(_, _));
+  EXPECT_CALL(*child_span, setSampled(_)).Times(0);
+
+  auto* grpc_request = grpc_client_->send(*method_descriptor_, request_msg, grpc_callbacks,
+                                          active_span, Http::AsyncClient::RequestOptions());
+  EXPECT_TRUE(grpc_request == nullptr);
+}
+
 class EnvoyGoogleLessMockedAsyncClientImplTest : public EnvoyGoogleAsyncClientImplTest {
 public:
   void initialize() override {

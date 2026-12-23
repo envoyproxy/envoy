@@ -211,9 +211,9 @@ message PluginConfig {
   // FilterHeadersStatus::StopIteration.
   google.protobuf.BoolValue allow_on_headers_stop_iteration = 9;
 
-  // Whether to emit a tracing span for each HTTP call, gRPC call and gRPC stream
-  // (``proxy_http_call``, ``proxy_grpc_call`` and ``proxy_grpc_stream``) made by an HTTP filter
-  // while processing a request. The span is a child of the active span of the request, and the
+  // Whether to emit a tracing span for each HTTP call and gRPC call (``proxy_http_call`` and
+  // ``proxy_grpc_call``) made by an HTTP filter while processing a request. gRPC streams
+  // (``proxy_grpc_stream``) are not traced. The span is a child of the active span of the request, and the
   // trace context is propagated to the upstream of the call. Calls made outside of a request, for
   // example from the root context, are never traced.
   //
@@ -226,15 +226,9 @@ message PluginConfig {
   //   changes the sampling decision of the rest of the trace. Do not set this field to ``false``
   //   with such tracers if the request trace must still be exported.
   //
-  // For traced HTTP calls, the trace context headers (for example ``traceparent`` or
-  // ``x-b3-traceid``) supplied by the plugin are dropped, as they could conflict with the ones
-  // injected by Envoy. For traced gRPC calls and streams, the trace context headers supplied by the
-  // plugin in the initial metadata are dropped when Envoy injects headers of the same propagation
-  // format. Any other headers or initial metadata supplied by the plugin are preserved.
-  //
-  // Calls are not traced if :ref:`no_context_propagation
-  // <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing.no_context_propagation>`
-  // is set for the request, as the trace context would be propagated otherwise.
+  // For traced gRPC calls, the trace context headers supplied by the plugin in the
+  // initial metadata are dropped when Envoy injects a header of the same name. Any other headers or
+  // initial metadata supplied by the plugin are preserved.
   google.protobuf.BoolValue emit_client_span = 10;
 }
 

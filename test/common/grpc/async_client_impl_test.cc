@@ -616,6 +616,26 @@ TEST_F(EnvoyAsyncClientImplTest, RequestSpanNotSampled) {
   EXPECT_EQ(grpc_request, nullptr);
 }
 
+// Validates that the sampling decision of the parent is not overridden with default options.
+TEST_F(EnvoyAsyncClientImplTest, RequestSpanDefaultSampling) {
+  MockAsyncRequestCallbacks<helloworld::HelloReply> grpc_callbacks;
+  ON_CALL(http_client_, start(_, _)).WillByDefault(Return(nullptr));
+  EXPECT_CALL(grpc_callbacks, onFailure(Status::WellKnownGrpcStatus::Unavailable, "", _));
+  helloworld::HelloRequest request_msg;
+
+  Tracing::MockSpan active_span;
+  Tracing::MockSpan* child_span{new Tracing::MockSpan()};
+  EXPECT_CALL(active_span, spawnChild_(_, "async helloworld.Greeter.SayHello egress", _))
+      .WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*child_span, finishSpan());
+  EXPECT_CALL(*child_span, setSampled(_)).Times(0);
+
+  auto* grpc_request = grpc_client_->send(*method_descriptor_, request_msg, grpc_callbacks,
+                                          active_span, Http::AsyncClient::RequestOptions());
+  EXPECT_EQ(grpc_request, nullptr);
+}
+
 // Validates that a failure to sendHeaders() in the HTTP client returns
 // immediately with status INTERNAL.
 TEST_F(EnvoyAsyncClientImplTest, StreamHttpSendHeadersFail) {

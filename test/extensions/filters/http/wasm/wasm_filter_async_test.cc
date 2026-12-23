@@ -12,28 +12,25 @@ INSTANTIATE_TEST_SUITE_P(RuntimesAndLanguages, WasmHttpFilterTest,
 namespace {
 
 // Simulates the gRPC client creating the initial metadata of a call or stream: it injects the trace
-// context before the plugin metadata is merged, and checks the result of the merge. The plugin
-// supplies ``traceparent``, while only ``tracestate`` is injected, to check that the trace context
-// headers of a propagation format are removed as a set and not only the ones with the same name.
+// context of a traced call before the plugin metadata is merged, and checks the result of the
+// merge. The plugin supplies ``traceparent``, which must not be duplicated when it is injected.
 template <class Callbacks>
 void createInitialMetadata(Callbacks& callbacks, Http::RequestHeaderMap& headers,
                            const std::string& id, bool traced) {
   headers.addCopy(Http::LowerCaseString{"source"}, "injected");
-  headers.addCopy(Http::LowerCaseString{"tracestate"}, "injected");
+  if (traced) {
+    headers.addCopy(Http::LowerCaseString{"traceparent"}, "injected");
+  }
   callbacks.onCreateInitialMetadata(headers);
   // Metadata of the plugin that is not related to tracing is always kept.
   const auto source = headers.get(Http::LowerCaseString{"source"});
   ASSERT_EQ(source.size(), 2);
   EXPECT_EQ(source[0]->value().getStringView(), "injected");
   EXPECT_EQ(source[1]->value().getStringView(), id);
+  // The trace context injected by Envoy takes precedence over the one supplied by the plugin.
   const auto traceparent = headers.get(Http::LowerCaseString{"traceparent"});
-  if (traced) {
-    // The trace context injected by Envoy takes precedence over the one supplied by the plugin.
-    EXPECT_TRUE(traceparent.empty());
-  } else {
-    ASSERT_EQ(traceparent.size(), 1);
-    EXPECT_EQ(traceparent[0]->value().getStringView(), "plugin");
-  }
+  ASSERT_EQ(traceparent.size(), 1);
+  EXPECT_EQ(traceparent[0]->value().getStringView(), traced ? "injected" : "plugin");
 }
 
 } // namespace
@@ -54,14 +51,16 @@ TEST_P(WasmHttpFilterTest, AsyncCall) {
             EXPECT_EQ((Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                                       {":path", "/"},
                                                       {":authority", "foo"},
+                                                      {"b3", "plugin"},
                                                       {"content-length", "11"}}),
                       message->headers());
             EXPECT_EQ((Http::TestRequestTrailerMapImpl{{"trail", "cow"}}), *message->trailers());
             EXPECT_EQ(options.send_xff, false);
             EXPECT_EQ(options.parent_span_, &decoder_callbacks_.active_span_);
-            // The trace context headers of the plugin (``b3``) are removed, as the client injects
-            // its own.
-            EXPECT_TRUE(message->headers().get(Http::LowerCaseString{"b3"}).empty());
+            // The headers of the plugin are not modified, the client replaces the ones it injects.
+            EXPECT_EQ(
+                message->headers().get(Http::LowerCaseString{"b3"})[0]->value().getStringView(),
+                "plugin");
             // The sampling decision of the parent span must be inherited.
             EXPECT_FALSE(options.sampled_.has_value());
             callbacks = &cb;
@@ -116,49 +115,6 @@ TEST_P(WasmHttpFilterTest, AsyncCallTracingDisabled) {
   EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")))
       .WillOnce([&](uint32_t, absl::string_view) -> proxy_wasm::WasmResult {
         // Complete the call, so that no request is pending when the filter is destroyed.
-        Http::ResponseMessagePtr response_message(new Http::ResponseMessageImpl(
-            Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
-        response_message->body().add("response");
-        NiceMock<Tracing::MockSpan> span;
-        Http::TestResponseHeaderMapImpl response_header{{":status", "200"}};
-        callbacks->onBeforeFinalizeUpstreamSpan(span, &response_header);
-        callbacks->onSuccess(request, std::move(response_message));
-        return proxy_wasm::WasmResult::Ok;
-      });
-  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
-            filter().decodeHeaders(request_headers, false));
-
-  EXPECT_NE(callbacks, nullptr);
-}
-
-TEST_P(WasmHttpFilterTest, AsyncCallNoContextPropagation) {
-  setupTest("async_call");
-  setupFilter();
-  // The async clients always inject the trace context, so the call must not be traced.
-  EXPECT_CALL(decoder_callbacks_.tracing_config_, noContextPropagation())
-      .WillRepeatedly(Return(true));
-
-  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
-  Http::MockAsyncClientRequest request(&cluster_manager_.thread_local_cluster_.async_client_);
-  Http::AsyncClient::Callbacks* callbacks = nullptr;
-  cluster_manager_.initializeThreadLocalClusters({"cluster"});
-  EXPECT_CALL(cluster_manager_.thread_local_cluster_, httpAsyncClient());
-  EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillOnce(
-          [&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-              const Http::AsyncClient::RequestOptions& options) -> Http::AsyncClient::Request* {
-            EXPECT_EQ(options.parent_span_, nullptr);
-            EXPECT_EQ(
-                message->headers().get(Http::LowerCaseString{"b3"})[0]->value().getStringView(),
-                "plugin");
-            callbacks = &cb;
-            return &request;
-          });
-
-  EXPECT_CALL(filter(), log_(spdlog::level::debug, Eq("response")));
-  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq(":status -> 200")));
-  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")))
-      .WillOnce([&](uint32_t, absl::string_view) -> proxy_wasm::WasmResult {
         Http::ResponseMessagePtr response_message(new Http::ResponseMessageImpl(
             Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
         response_message->body().add("response");
@@ -367,6 +323,7 @@ TEST_P(WasmHttpFilterTest, AsyncCallFailure) {
         EXPECT_EQ((Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                                   {":path", "/"},
                                                   {":authority", "foo"},
+                                                  {"b3", "plugin"},
                                                   {"content-length", "11"}}),
                   message->headers());
         EXPECT_EQ((Http::TestRequestTrailerMapImpl{{"trail", "cow"}}), *message->trailers());
@@ -406,6 +363,7 @@ TEST_P(WasmHttpFilterTest, AsyncCallAfterDestroyed) {
         EXPECT_EQ((Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                                   {":path", "/"},
                                                   {":authority", "foo"},
+                                                  {"b3", "plugin"},
                                                   {"content-length", "11"}}),
                   message->headers());
         EXPECT_EQ((Http::TestRequestTrailerMapImpl{{"trail", "cow"}}), *message->trailers());
@@ -874,36 +832,26 @@ void WasmHttpFilterTest::setupGrpcStreamTest(Grpc::RawAsyncStreamCallbacks*& cal
   setupFilter();
 
   EXPECT_CALL(async_client_manager_, getOrCreateRawAsyncClient(_, _, _))
-      .WillRepeatedly([&, mode](const GrpcService&, Stats::Scope&,
-                                bool) -> Grpc::RawAsyncClientSharedPtr {
-        auto async_client = std::make_unique<Grpc::MockAsyncClient>();
-        EXPECT_CALL(*async_client, startRaw(_, _, _, _))
-            .WillRepeatedly(
-                [&,
-                 mode](absl::string_view service_full_name, absl::string_view method_name,
-                       Grpc::RawAsyncStreamCallbacks& cb,
-                       const Http::AsyncClient::StreamOptions& options) -> Grpc::RawAsyncStream* {
-                  EXPECT_EQ(service_full_name, "service");
-                  EXPECT_EQ(options.send_xff, false);
-                  if (mode == SpanMode::Disabled) {
-                    EXPECT_EQ(options.parent_span_, nullptr);
-                  } else {
-                    EXPECT_EQ(options.parent_span_, &decoder_callbacks_.active_span_);
-                    if (mode == SpanMode::Emit) {
-                      // The sampling decision of the parent span must be inherited.
-                      EXPECT_FALSE(options.sampled_.has_value());
-                    } else {
-                      EXPECT_EQ(options.sampled_, std::make_optional(false));
-                    }
-                  }
-                  if (method_name != "method") {
-                    return nullptr;
-                  }
-                  callbacks = &cb;
-                  return &async_stream_;
-                });
-        return async_client;
-      });
+      .WillRepeatedly(
+          [&](const GrpcService&, Stats::Scope&, bool) -> Grpc::RawAsyncClientSharedPtr {
+            auto async_client = std::make_unique<Grpc::MockAsyncClient>();
+            EXPECT_CALL(*async_client, startRaw(_, _, _, _))
+                .WillRepeatedly(
+                    [&](absl::string_view service_full_name, absl::string_view method_name,
+                        Grpc::RawAsyncStreamCallbacks& cb,
+                        const Http::AsyncClient::StreamOptions& options) -> Grpc::RawAsyncStream* {
+                      EXPECT_EQ(service_full_name, "service");
+                      EXPECT_EQ(options.send_xff, false);
+                      // gRPC streams are not traced.
+                      EXPECT_EQ(options.parent_span_, nullptr);
+                      if (method_name != "method") {
+                        return nullptr;
+                      }
+                      callbacks = &cb;
+                      return &async_stream_;
+                    });
+            return async_client;
+          });
   EXPECT_CALL(cluster_manager_, grpcAsyncClientManager())
       .WillRepeatedly([&]() -> Grpc::AsyncClientManager& { return async_client_manager_; });
 }
@@ -957,7 +905,7 @@ TEST_P(WasmHttpFilterTest, GrpcStream) {
       auto response = std::make_unique<Buffer::OwnedImpl>(response_string);
       EXPECT_NE(callbacks, nullptr);
       if (callbacks) {
-        createInitialMetadata(*callbacks, request_headers, id, mode != SpanMode::Disabled);
+        createInitialMetadata(*callbacks, request_headers, id, false);
         callbacks->onReceiveInitialMetadata(std::make_unique<Http::TestResponseHeaderMapImpl>());
         callbacks->onReceiveMessageRaw(std::move(response));
         callbacks->onReceiveTrailingMetadata(std::make_unique<Http::TestResponseTrailerMapImpl>());

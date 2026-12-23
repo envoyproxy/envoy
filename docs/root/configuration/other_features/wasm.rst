@@ -53,20 +53,16 @@ Tracing of HTTP and gRPC calls
 ------------------------------
 
 When tracing is enabled for a request, the HTTP and gRPC calls that an HTTP Wasm filter makes while
-processing it (``proxy_http_call``, ``proxy_grpc_call`` and ``proxy_grpc_stream``) are traced. Each call
+processing it (``proxy_http_call`` and ``proxy_grpc_call``) are traced. gRPC streams (``proxy_grpc_stream``) are not
+traced. Each call
 creates an egress span, named ``async <cluster> egress`` for HTTP calls and
 ``async <service>.<method> egress`` for gRPC calls, as a child of the active span of the request. The trace
 context is also injected in the headers of the call, so that the upstream can continue the trace. Calls made
 outside of a request, for example from the root context, are not traced.
 
-For traced HTTP calls, the trace context headers (for example ``traceparent`` or ``x-b3-traceid``) supplied by the
-plugin are dropped, as they could conflict with the ones injected by Envoy. For traced gRPC calls and streams, the
-trace context headers supplied by the plugin in the initial metadata are dropped when Envoy injects headers of the
-same propagation format. Any other headers or initial metadata supplied by the plugin are preserved.
-
-Calls are not traced if
-:ref:`no_context_propagation <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing.no_context_propagation>`
-is set for the request, as the trace context would be propagated otherwise.
+For traced gRPC calls, the trace context headers supplied by the plugin in the initial metadata are
+dropped when Envoy injects a header of the same name. Any other headers or initial metadata supplied by the plugin
+are preserved.
 
 The span can be disabled with
 :ref:`emit_client_span <envoy_v3_api_field_extensions.wasm.v3.PluginConfig.emit_client_span>`, in which case
