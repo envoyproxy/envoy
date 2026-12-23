@@ -33,6 +33,7 @@ public:
   // Writes the text for a single cluster.
   static void writeClusterAsText(const Upstream::Cluster& cluster, Buffer::Instance& response);
 
+  // Writes the JSON output for all clusters. The text output is streamed by ClustersRequest.
   Http::Code handlerClusters(Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
                              AdminStream&);
 
@@ -43,7 +44,6 @@ private:
   bool shouldIncludeCluster(const std::string& cluster_name,
                             const std::optional<const re2::RE2>& filter);
   void writeClustersAsJson(const std::optional<const re2::RE2>& filter, Buffer::Instance& response);
-  void writeClustersAsText(const std::optional<const re2::RE2>& filter, Buffer::Instance& response);
 };
 
 } // namespace Server

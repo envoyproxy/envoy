@@ -23,14 +23,13 @@ void setClusters(Upstream::MockClusterManager& cluster_manager,
                  const Upstream::ClusterManager::ClusterInfoMaps& cluster_maps) {
   ON_CALL(cluster_manager, clusters()).WillByDefault(ReturnPointee(&cluster_maps));
   ON_CALL(cluster_manager, getActiveCluster(testing::_))
-      .WillByDefault(
-          [&cluster_maps](absl::string_view name) -> OptRef<const Upstream::Cluster> {
-            const auto it = cluster_maps.active_clusters_.find(name);
-            if (it == cluster_maps.active_clusters_.end()) {
-              return std::nullopt;
-            }
-            return it->second.get();
-          });
+      .WillByDefault([&cluster_maps](absl::string_view name) -> OptRef<const Upstream::Cluster> {
+        const auto it = cluster_maps.active_clusters_.find(name);
+        if (it == cluster_maps.active_clusters_.end()) {
+          return std::nullopt;
+        }
+        return it->second.get();
+      });
 }
 
 } // namespace
@@ -552,6 +551,15 @@ TEST_P(AdminInstanceTest, ClustersAdminEndpointsNullAddressSkipped) {
     EXPECT_EQ(Http::Code::OK, getCallback("/clusters", header_map, response));
     EXPECT_THAT(response.toString(),
                 testing::HasSubstr("envoy://none:cluster-a/node-a::hostname::node-a"));
+  }
+}
+
+TEST_P(AdminInstanceTest, ClustersInvalidFilter) {
+  for (const absl::string_view path : {"/clusters?filter=[", "/clusters?format=json&filter=["}) {
+    Buffer::OwnedImpl response;
+    Http::TestResponseHeaderMapImpl header_map;
+    EXPECT_EQ(Http::Code::BadRequest, getCallback(path, header_map, response));
+    EXPECT_EQ("Invalid re2 regex", response.toString());
   }
 }
 

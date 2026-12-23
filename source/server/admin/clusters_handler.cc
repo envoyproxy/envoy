@@ -47,7 +47,6 @@ ClustersHandler::ClustersHandler(Server::Instance& server) : HandlerContextBase(
 
 Http::Code ClustersHandler::handlerClusters(Http::ResponseHeaderMap& response_headers,
                                             Buffer::Instance& response, AdminStream& admin_stream) {
-  const auto format_value = Utility::formatParam(admin_stream.queryParams());
   const auto filter_value = admin_stream.queryParams().getFirstValue("filter");
 
   std::optional<const re2::RE2> re2_filter;
@@ -61,13 +60,8 @@ Http::Code ClustersHandler::handlerClusters(Http::ResponseHeaderMap& response_he
     }
   }
 
-  if (format_value.has_value() && format_value.value() == "json") {
-    writeClustersAsJson(re2_filter, response);
-    response_headers.setReferenceContentType(Http::Headers::get().ContentTypeValues.Json);
-  } else {
-    writeClustersAsText(re2_filter, response);
-  }
-
+  writeClustersAsJson(re2_filter, response);
+  response_headers.setReferenceContentType(Http::Headers::get().ContentTypeValues.Json);
   return Http::Code::OK;
 }
 
@@ -243,36 +237,22 @@ void ClustersHandler::writeClustersAsJson(const std::optional<const re2::RE2>& f
 }
 
 // TODO(efimki): Add support of text readouts stats.
-void ClustersHandler::writeClustersAsText(const std::optional<const re2::RE2>& filter,
-                                          Buffer::Instance& response) {
-  // TODO(mattklein123): Add ability to see warming clusters in admin output.
-  auto all_clusters = server_.clusterManager().clusters();
-  for (const auto& [name, cluster_ref] : all_clusters.active_clusters_) {
-    UNREFERENCED_PARAMETER(name);
-    const Upstream::Cluster& cluster = cluster_ref.get();
-    if (shouldIncludeCluster(cluster.info()->name(), filter)) {
-      writeClusterAsText(cluster, response);
-    }
-  }
-}
-
 void ClustersHandler::writeClusterAsText(const Upstream::Cluster& cluster,
                                          Buffer::Instance& response) {
   const std::string& cluster_name = cluster.info()->name();
 
   response.add(fmt::format("{}::observability_name::{}\n", cluster_name,
-                            cluster.info()->observabilityName()));
+                           cluster.info()->observabilityName()));
   addOutlierInfo(cluster_name, cluster.outlierDetector(), response);
 
   addCircuitBreakerSettingsAsText(
-      cluster_name, "default",
-      cluster.info()->resourceManager(Upstream::ResourcePriority::Default), response);
-  addCircuitBreakerSettingsAsText(
-      cluster_name, "high", cluster.info()->resourceManager(Upstream::ResourcePriority::High),
+      cluster_name, "default", cluster.info()->resourceManager(Upstream::ResourcePriority::Default),
       response);
+  addCircuitBreakerSettingsAsText(cluster_name, "high",
+                                  cluster.info()->resourceManager(Upstream::ResourcePriority::High),
+                                  response);
 
-  response.add(
-      fmt::format("{}::added_via_api::{}\n", cluster_name, cluster.info()->addedViaApi()));
+  response.add(fmt::format("{}::added_via_api::{}\n", cluster_name, cluster.info()->addedViaApi()));
   if (const auto& name = cluster.info()->edsServiceName(); !name.empty()) {
     response.add(fmt::format("{}::eds_service_name::{}\n", cluster_name, name));
   }
@@ -289,24 +269,21 @@ void ClustersHandler::writeClusterAsText(const Upstream::Cluster& cluster,
       }
 
       for (const auto& [stat_name, stat] : all_stats) {
-        response.add(
-            fmt::format("{}::{}::{}::{}\n", cluster_name, host_address, stat_name, stat));
+        response.add(fmt::format("{}::{}::{}::{}\n", cluster_name, host_address, stat_name, stat));
       }
 
       response.add(
           fmt::format("{}::{}::hostname::{}\n", cluster_name, host_address, host->hostname()));
       response.add(fmt::format("{}::{}::health_flags::{}\n", cluster_name, host_address,
-                                Upstream::HostUtility::healthFlagsToString(*host)));
-      response.add(
-          fmt::format("{}::{}::weight::{}\n", cluster_name, host_address, host->weight()));
+                               Upstream::HostUtility::healthFlagsToString(*host)));
+      response.add(fmt::format("{}::{}::weight::{}\n", cluster_name, host_address, host->weight()));
       response.add(fmt::format("{}::{}::region::{}\n", cluster_name, host_address,
-                                host->locality().region()));
+                               host->locality().region()));
       response.add(
           fmt::format("{}::{}::zone::{}\n", cluster_name, host_address, host->locality().zone()));
       response.add(fmt::format("{}::{}::sub_zone::{}\n", cluster_name, host_address,
-                                host->locality().sub_zone()));
-      response.add(
-          fmt::format("{}::{}::canary::{}\n", cluster_name, host_address, host->canary()));
+                               host->locality().sub_zone()));
+      response.add(fmt::format("{}::{}::canary::{}\n", cluster_name, host_address, host->canary()));
       response.add(
           fmt::format("{}::{}::priority::{}\n", cluster_name, host_address, host->priority()));
       response.add(fmt::format(
@@ -331,8 +308,7 @@ void ClustersHandler::writeClusterAsText(const Upstream::Cluster& cluster,
         response.add(
             fmt::format("{}::{}::{}::{}\n", cluster_name, address, gauge_name, gauge_value));
       }
-      response.add(
-          fmt::format("{}::{}::hostname::{}\n", cluster_name, address, endpoint.hostname));
+      response.add(fmt::format("{}::{}::hostname::{}\n", cluster_name, address, endpoint.hostname));
       response.add(fmt::format("{}::{}::weight::{}\n", cluster_name, address, endpoint.weight));
       // Lower-case to match the token a regular host emits.
       response.add(fmt::format(

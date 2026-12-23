@@ -1,8 +1,9 @@
 #include "source/server/admin/clusters_request.h"
 
-#include "source/server/admin/clusters_handler.h"
-
 #include <utility>
+
+#include "source/common/common/macros.h"
+#include "source/server/admin/clusters_handler.h"
 
 #include "re2/re2.h"
 
@@ -25,6 +26,7 @@ Http::Code ClustersRequest::start(Http::ResponseHeaderMap&) {
     }
   }
 
+  // TODO(mattklein123): Add ability to see warming clusters in admin output.
   const auto all_clusters = cluster_manager_.clusters();
   for (const auto& [name, cluster_ref] : all_clusters.active_clusters_) {
     UNREFERENCED_PARAMETER(cluster_ref);

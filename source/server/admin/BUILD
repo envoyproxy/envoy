@@ -366,9 +366,11 @@ envoy_cc_library(
         ":clusters_handler_lib",
         "//envoy/buffer:buffer_interface",
         "//envoy/http:codes_interface",
+        "//envoy/http:header_map_interface",
         "//envoy/server:admin_interface",
         "//envoy/upstream:cluster_manager_interface",
         "//source/common/buffer:buffer_lib",
+        "//source/common/common:macros",
     ],
 )
 
