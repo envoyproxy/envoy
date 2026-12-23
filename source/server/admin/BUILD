@@ -42,7 +42,6 @@ envoy_cc_library(
     deps = [
         ":admin_factory_context",
         ":admin_filter_lib",
-        ":clusters_handler_lib",
         ":clusters_request_lib",
         ":config_dump_handler_lib",
         ":config_tracker_lib",
@@ -343,12 +342,10 @@ envoy_cc_library(
     srcs = ["clusters_handler.cc"],
     hdrs = ["clusters_handler.h"],
     deps = [
-        ":handler_ctx_lib",
         ":utils_lib",
-        "//envoy/http:codes_interface",
-        "//envoy/server:admin_interface",
-        "//envoy/server:instance_interface",
+        "//envoy/buffer:buffer_interface",
         "//envoy/upstream:admin_endpoint_provider_interface",
+        "//envoy/upstream:upstream_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/http:codes_lib",
         "//source/common/http:header_map_lib",

@@ -3,7 +3,6 @@
 #include "envoy/admin/v3/clusters.pb.h"
 #include "envoy/upstream/admin_endpoint_provider.h"
 
-#include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/utility.h"
 #include "source/common/upstream/host_utility.h"
@@ -42,28 +41,6 @@ void addCircuitBreakerSettingsAsJson(const envoy::config::core::v3::RoutingPrior
 }
 
 } // namespace
-
-ClustersHandler::ClustersHandler(Server::Instance& server) : HandlerContextBase(server) {}
-
-Http::Code ClustersHandler::handlerClusters(Http::ResponseHeaderMap& response_headers,
-                                            Buffer::Instance& response, AdminStream& admin_stream) {
-  const auto filter_value = admin_stream.queryParams().getFirstValue("filter");
-
-  std::optional<const re2::RE2> re2_filter;
-  if (filter_value.has_value() && !filter_value.value().empty()) {
-    re2::RE2::Options options;
-    options.set_log_errors(false);
-    re2_filter.emplace(filter_value.value(), options);
-    if (!re2_filter->ok()) {
-      response.add("Invalid re2 regex");
-      return Http::Code::BadRequest;
-    }
-  }
-
-  writeClustersAsJson(re2_filter, response);
-  response_headers.setReferenceContentType(Http::Headers::get().ContentTypeValues.Json);
-  return Http::Code::OK;
-}
 
 // Helper method that ensures that we've setting flags based on all the health flag values on the
 // host.
@@ -221,21 +198,6 @@ void ClustersHandler::setClusterStatus(const Upstream::Cluster& cluster,
 }
 
 // TODO(efimki): Add support of text readouts stats.
-void ClustersHandler::writeClustersAsJson(const std::optional<const re2::RE2>& filter,
-                                          Buffer::Instance& response) {
-  envoy::admin::v3::Clusters clusters;
-  // TODO(mattklein123): Add ability to see warming clusters in admin output.
-  auto all_clusters = server_.clusterManager().clusters();
-  for (const auto& [name, cluster_ref] : all_clusters.active_clusters_) {
-    if (!shouldIncludeCluster(name, filter)) {
-      continue;
-    }
-    setClusterStatus(cluster_ref.get(), *clusters.add_cluster_statuses());
-  }
-  response.add(MessageUtil::getJsonStringFromMessageOrError(clusters, true)); // pretty-print
-}
-
-// TODO(efimki): Add support of text readouts stats.
 void ClustersHandler::writeClusterAsText(const Upstream::Cluster& cluster,
                                          Buffer::Instance& response) {
   const std::string& cluster_name = cluster.info()->name();
@@ -317,10 +279,6 @@ void ClustersHandler::writeClusterAsText(const Upstream::Cluster& cluster,
   }
 }
 
-bool ClustersHandler::shouldIncludeCluster(const std::string& cluster_name,
-                                           const std::optional<const re2::RE2>& filter) {
-  return !filter.has_value() || re2::RE2::PartialMatch(cluster_name, filter.value());
-}
 void ClustersHandler::addOutlierInfo(const std::string& cluster_name,
                                      const Upstream::Outlier::Detector* outlier_detector,
                                      Buffer::Instance& response) {

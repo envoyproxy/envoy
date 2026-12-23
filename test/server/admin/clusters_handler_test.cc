@@ -3,6 +3,7 @@
 
 #include "source/common/network/address_impl.h"
 #include "source/common/protobuf/utility.h"
+#include "source/server/admin/clusters_handler.h"
 #include "source/server/admin/clusters_request.h"
 
 #include "test/common/upstream/utility.h"

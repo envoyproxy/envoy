@@ -406,12 +406,13 @@ envoy_cc_test(
         ":admin_instance_lib",
         "//envoy/upstream:admin_endpoint_provider_interface",
         "//source/common/network:address_lib",
+        "//source/common/protobuf:utility_lib",
+        "//source/server/admin:clusters_handler_lib",
         "//source/server/admin:clusters_request_lib",
         "//test/common/upstream:utility_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
-        "//source/common/protobuf:utility_lib",
     ],
 )
 
