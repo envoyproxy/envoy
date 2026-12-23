@@ -87,7 +87,7 @@ void UpstreamCodecFilter::onAboveWriteBufferHighWatermark() {
 }
 
 void UpstreamCodecFilter::onDestroy() {
-  reportOutcomeWithoutResponseToLbPolicyData();
+  reportResultWithoutResponseToLbPolicyData();
   callbacks_->removeDownstreamWatermarkCallbacks(*this);
   // An upstream filter ended the response before the codec saw end of stream. Reset the codec
   // stream so it drops its callbacks into the soon-to-be-freed GenericUpstream.
@@ -217,19 +217,19 @@ Http::FilterMetadataStatus UpstreamCodecFilter::decodeMetadata(Http::MetadataMap
 }
 
 void UpstreamCodecFilter::onHostSelected(const Upstream::HostDescriptionConstSharedPtr& host) {
-  host_receives_upstream_request_outcome_ =
-      Upstream::HostUtility::receivesUpstreamRequestOutcome(*host);
+  host_receives_upstream_request_result_ =
+      Upstream::HostUtility::receivesUpstreamRequestResult(*host);
 }
 
-Upstream::HostDescriptionConstSharedPtr UpstreamCodecFilter::upstreamRequestOutcomeHost() {
-  if (!host_receives_upstream_request_outcome_) {
+Upstream::HostDescriptionConstSharedPtr UpstreamCodecFilter::upstreamRequestResultHost() {
+  if (!host_receives_upstream_request_result_) {
     return nullptr;
   }
   return callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo()->upstreamHost();
 }
 
 void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeaderMap& headers) {
-  const Upstream::HostDescriptionConstSharedPtr host = upstreamRequestOutcomeHost();
+  const Upstream::HostDescriptionConstSharedPtr host = upstreamRequestResultHost();
   if (host == nullptr) {
     return;
   }
@@ -249,17 +249,17 @@ void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeade
   // response that arrives before the whole request was sent is timed from the request headers.
   const MonotonicTime request_sent_time =
       timing.last_upstream_tx_byte_sent_.value_or(timing.first_upstream_tx_byte_sent_.value());
-  Upstream::HostUtility::reportUpstreamRequestOutcome(
+  Upstream::HostUtility::reportUpstreamRequestResult(
       *host,
       {response_code, std::chrono::duration_cast<std::chrono::nanoseconds>(
                           timing.first_upstream_rx_byte_received_.value() - request_sent_time)});
 }
 
-void UpstreamCodecFilter::reportOutcomeWithoutResponseToLbPolicyData() {
+void UpstreamCodecFilter::reportResultWithoutResponseToLbPolicyData() {
   // The codecs pass an informational status they do not handle, such as 105, as response headers,
   // which stamps the response timing. So only this flag says whether final response headers
   // arrived.
-  if (!host_receives_upstream_request_outcome_ || final_response_headers_received_) {
+  if (!host_receives_upstream_request_result_ || final_response_headers_received_) {
     return;
   }
   const OptRef<Http::UpstreamStreamFilterCallbacks> upstream_callbacks =
@@ -278,8 +278,8 @@ void UpstreamCodecFilter::reportOutcomeWithoutResponseToLbPolicyData() {
   if (!request_sent_time.has_value()) {
     return;
   }
-  Upstream::HostUtility::reportUpstreamRequestOutcome(
-      *upstreamRequestOutcomeHost(),
+  Upstream::HostUtility::reportUpstreamRequestResult(
+      *upstreamRequestResultHost(),
       {std::nullopt,
        std::chrono::duration_cast<std::chrono::nanoseconds>(
            callbacks_->dispatcher().timeSource().monotonicTime() - request_sent_time.value())});

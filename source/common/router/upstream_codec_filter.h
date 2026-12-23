@@ -26,7 +26,7 @@ namespace Router {
 // It takes request headers/body/data from the filter manager and encodes them to the upstream
 // codec. It also registers the CodecBridge with the upstream stream, and takes response
 // headers/body/data from the upstream stream and sends them to the filter manager. It reports each
-// attempt's outcome to the host's LB policy data here, since upstream HTTP filters can hold or
+// attempt's result to the host's LB policy data here, since upstream HTTP filters can hold or
 // replace the host's response headers before the router sees them.
 class UpstreamCodecFilter : public Http::StreamDecoderFilter,
                             public Logger::Loggable<Logger::Id::router>,
@@ -107,11 +107,11 @@ public:
   bool calling_encode_ = false;
   // True once the codec delivered end of stream or reset; the stream must not be touched after.
   bool codec_stream_complete_ = false;
-  // Whether LB policy data of the attempt's host receives upstream request outcomes. When it does
+  // Whether LB policy data of the attempt's host receives upstream request results. When it does
   // not, the attempt skips the host lookup that a report needs.
-  bool host_receives_upstream_request_outcome_ = false;
+  bool host_receives_upstream_request_result_ = false;
   // True once final response headers reached the codec bridge for an attempt whose host receives
-  // upstream request outcomes, reported or not.
+  // upstream request results, reported or not.
   bool final_response_headers_received_ = false;
 
 private:
@@ -124,15 +124,15 @@ private:
   StreamInfo::UpstreamTiming& upstreamTiming() {
     return callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo()->upstreamTiming();
   }
-  // Returns the attempt's host when its LB policy data receives upstream request outcomes, and null
+  // Returns the attempt's host when its LB policy data receives upstream request results, and null
   // otherwise.
-  Upstream::HostDescriptionConstSharedPtr upstreamRequestOutcomeHost();
+  Upstream::HostDescriptionConstSharedPtr upstreamRequestResultHost();
   // Reports the host's final response headers to the host's LB policy data before upstream HTTP
   // filters can hold or replace them.
   void reportResponseToLbPolicyData(const Http::ResponseHeaderMap& headers);
   // Reports an attempt that sent its whole request and ended without final response headers to
   // the host's LB policy data.
-  void reportOutcomeWithoutResponseToLbPolicyData();
+  void reportResultWithoutResponseToLbPolicyData();
   bool maybeHandleDeferredReset();
   std::string deferredResetDetails() const;
   // Number of readDisable(true) calls applied to the upstream stream by this filter.

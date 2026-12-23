@@ -128,7 +128,7 @@ public:
 /**
  * How one attempt of an upstream HTTP request to a host went, as Envoy observed it.
  */
-struct UpstreamRequestOutcome {
+struct UpstreamRequestResult {
   // The status of the response headers the host sent, as the codec decoded them, so the 200 of a
   // successful HTTP/2 or HTTP/3 upgrade arrives as 101. It is empty when the attempt ended before
   // final response headers arrived, such as on a timeout, a reset, a cancelled hedge or a
@@ -172,11 +172,11 @@ public:
   }
 
   /**
-   * @return true if this host data wants onUpstreamRequestOutcome() callbacks. The router reads it
+   * @return true if this host data wants onUpstreamRequestResult() callbacks. The router reads it
    *         when it selects the host for an attempt, so it should not change once the host data is
    *         attached.
    */
-  virtual bool receivesUpstreamRequestOutcome() const { return false; }
+  virtual bool receivesUpstreamRequestResult() const { return false; }
 
   /**
    * Invoked at most once for each attempt of an HTTP request that Envoy sent to this host through
@@ -196,9 +196,9 @@ public:
    * must not block. It may be called concurrently from multiple threads, including the main thread
    * when an async client request runs there. Please ensure that the implementation is thread-safe.
    *
-   * @param outcome supplies how the attempt ended.
+   * @param result supplies how the attempt ended.
    */
-  virtual void onUpstreamRequestOutcome(const UpstreamRequestOutcome& /*outcome*/) {}
+  virtual void onUpstreamRequestResult(const UpstreamRequestResult& /*result*/) {}
 };
 
 using HostLbPolicyDataPtr = std::unique_ptr<HostLbPolicyData>;

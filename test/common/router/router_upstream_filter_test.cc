@@ -916,15 +916,15 @@ TEST_F(RouterUpstreamFilterTest, UpstreamFilterLocalReplyNotChargedToHostOrUpstr
 
 // The host's response headers are reported to the host's LB policy data with the host's status
 // before an upstream encoder filter replaces them with a local reply, and only once.
-TEST_F(RouterUpstreamFilterTest, UpstreamRequestOutcomeReportsHostResponseBeforeUpstreamFilters) {
+TEST_F(RouterUpstreamFilterTest, UpstreamRequestResultReportsHostResponseBeforeUpstreamFilters) {
   auto encoder_filter = std::make_shared<ResponseModifyingEncoderFilter>();
   encoder_filter->send_local_reply_in_encode_headers_ = true;
 
   initWithCodecFilter();
-  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
-      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
-  auto* outcome_data_raw_ptr = outcome_data.get();
-  connPool().host_->addLbPolicyData(std::move(outcome_data));
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  connPool().host_->addLbPolicyData(std::move(result_data));
   EXPECT_CALL(*cluster_info_, createFilterChain(_)).WillOnce(addFilters(encoder_filter, nullptr));
   Http::ResponseDecoder* response_decoder = nullptr;
   NiceMock<Http::MockRequestEncoder> encoder;
@@ -933,9 +933,9 @@ TEST_F(RouterUpstreamFilterTest, UpstreamRequestOutcomeReportsHostResponseBefore
   sendDefaultRequest(true);
   ASSERT_NE(nullptr, response_decoder);
 
-  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_))
-      .WillOnce([](const Upstream::UpstreamRequestOutcome& outcome) {
-        EXPECT_EQ(std::optional<uint64_t>(200), outcome.response_code);
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::optional<uint64_t>(200), result.response_code);
       });
   response_decoder->decodeHeaders(
       Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, true);
@@ -943,20 +943,20 @@ TEST_F(RouterUpstreamFilterTest, UpstreamRequestOutcomeReportsHostResponseBefore
 
 // An upstream filter local reply sent during the upload, after the request headers went out, is not
 // reported to the host's LB policy data.
-TEST_F(RouterUpstreamFilterTest, UpstreamRequestOutcomeNotReportedForUpstreamFilterLocalReply) {
+TEST_F(RouterUpstreamFilterTest, UpstreamRequestResultNotReportedForUpstreamFilterLocalReply) {
   auto decoder_filter = std::make_shared<UpstreamLocalReplyDecoderFilter>(
       UpstreamLocalReplyDecoderFilter::TriggerPhase::DecodeData);
 
   initWithCodecFilter();
-  auto outcome_data = std::make_unique<Upstream::MockHostLbPolicyData>(
-      /*receives_orca_load_report=*/false, /*receives_upstream_request_outcome=*/true);
-  auto* outcome_data_raw_ptr = outcome_data.get();
-  connPool().host_->addLbPolicyData(std::move(outcome_data));
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  connPool().host_->addLbPolicyData(std::move(result_data));
   EXPECT_CALL(*cluster_info_, createFilterChain(_)).WillOnce(addFilters(nullptr, decoder_filter));
   NiceMock<Http::MockRequestEncoder> encoder;
   EXPECT_CALL(connPool(), newStream(_, _, _)).WillOnce(poolReadyWith(encoder));
   EXPECT_CALL(encoder, encodeHeaders(_, false));
-  EXPECT_CALL(*outcome_data_raw_ptr, onUpstreamRequestOutcome(_)).Times(0);
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_)).Times(0);
 
   sendDefaultRequest(false);
   Buffer::OwnedImpl request_body("request body");

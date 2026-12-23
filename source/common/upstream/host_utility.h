@@ -73,17 +73,17 @@ public:
                                              absl::FunctionRef<void(HostLbPolicyData&)> callback);
 
   /**
-   * Passes `outcome` to each load-balancing-policy data entry on `host` whose
-   * receivesUpstreamRequestOutcome() is true.
+   * Passes `result` to each load-balancing-policy data entry on `host` whose
+   * receivesUpstreamRequestResult() is true.
    */
-  static void reportUpstreamRequestOutcome(const HostDescription& host,
-                                           const UpstreamRequestOutcome& outcome);
+  static void reportUpstreamRequestResult(const HostDescription& host,
+                                          const UpstreamRequestResult& result);
 
   /**
    * @return true if a load-balancing-policy data entry on `host` has
-   * receivesUpstreamRequestOutcome() true.
+   * receivesUpstreamRequestResult() true.
    */
-  static bool receivesUpstreamRequestOutcome(const HostDescription& host);
+  static bool receivesUpstreamRequestResult(const HostDescription& host);
 
   /**
    * Charges a request issued to a host for EDS load reporting: increments HostStats::rq_total_
