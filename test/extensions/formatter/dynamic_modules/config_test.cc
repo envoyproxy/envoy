@@ -102,6 +102,26 @@ TEST_F(DynamicModuleFormatterFactoryTest, InvalidModule) {
                                "test_formatter"));
 }
 
+TEST_F(DynamicModuleFormatterFactoryTest, MemoryLimitAccepted) {
+  auto proto_config = protoConfig("formatter_no_op", "test_formatter");
+  proto_config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(1 << 20);
+  EXPECT_NE(nullptr, factory_.createCommandParserFromProto(proto_config, context_));
+  EXPECT_EQ(0U, failureCounter(context_.server_context_.serverScope(), "memory_limit_error",
+                               "test_formatter"));
+}
+
+// The memory limit is applied before the formatter symbols are resolved.
+TEST_F(DynamicModuleFormatterFactoryTest, MemoryLimitOfModuleWithoutTheHook) {
+  auto proto_config = protoConfig("formatter_missing_parse", "test_formatter");
+  proto_config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(1 << 20);
+  EXPECT_THROW_WITH_REGEX(factory_.createCommandParserFromProto(proto_config, context_),
+                          EnvoyException,
+                          "does not export envoy_dynamic_module_on_program_set_memory_limit");
+
+  EXPECT_EQ(1U, failureCounter(context_.server_context_.serverScope(), "memory_limit_error",
+                               "test_formatter"));
+}
+
 TEST_F(DynamicModuleFormatterFactoryTest, MissingConfigNew) {
   auto proto_config = protoConfig("formatter_missing_config_new", "test_formatter");
   EXPECT_THROW_WITH_REGEX(factory_.createCommandParserFromProto(proto_config, context_),

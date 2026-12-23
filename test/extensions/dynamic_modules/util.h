@@ -23,6 +23,20 @@ namespace DynamicModules {
 uint64_t failureCounter(Stats::Scope& scope, absl::string_view leaf, absl::string_view config_name);
 
 /**
+ * Reads the value of the ``dynamic_modules.memory.reserved_bytes`` gauge tagged with the given
+ * ``module_name``, the way failureCounter() reads a load failure counter. Returns 0 if the gauge
+ * has never been set.
+ */
+uint64_t memoryReservedBytes(Stats::Scope& scope, absl::string_view module_name);
+
+/**
+ * Reads the value of the ``dynamic_modules.memory.refused_allocations`` counter tagged with the
+ * given ``module_name``, the way failureCounter() reads a load failure counter. Returns 0 if the
+ * counter has never been incremented.
+ */
+uint64_t memoryRefusedAllocations(Stats::Scope& scope, absl::string_view module_name);
+
+/**
  * Class to test the identical behavior of the dynamic module among different languages.
  */
 class DynamicModuleTestLanguages : public ::testing::TestWithParam<std::string> {

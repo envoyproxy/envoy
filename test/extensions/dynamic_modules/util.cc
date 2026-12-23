@@ -15,6 +15,28 @@ uint64_t failureCounter(Stats::Scope& scope, absl::string_view leaf,
       .value();
 }
 
+uint64_t memoryReservedBytes(Stats::Scope& scope, absl::string_view module_name) {
+  Stats::StatNameDynamicPool pool(scope.symbolTable());
+  Stats::StatNameTagVector tags{{pool.add("module_name"), pool.add(module_name)}};
+  return Stats::Utility::gaugeFromElements(scope,
+                                           {Stats::DynamicName("dynamic_modules"),
+                                            Stats::DynamicName("memory"),
+                                            Stats::DynamicName("reserved_bytes")},
+                                           Stats::Gauge::ImportMode::NeverImport, tags)
+      .value();
+}
+
+uint64_t memoryRefusedAllocations(Stats::Scope& scope, absl::string_view module_name) {
+  Stats::StatNameDynamicPool pool(scope.symbolTable());
+  Stats::StatNameTagVector tags{{pool.add("module_name"), pool.add(module_name)}};
+  return Stats::Utility::counterFromElements(scope,
+                                             {Stats::DynamicName("dynamic_modules"),
+                                              Stats::DynamicName("memory"),
+                                              Stats::DynamicName("refused_allocations")},
+                                             tags)
+      .value();
+}
+
 std::string testSharedObjectPath(std::string name, std::string language) {
   return TestEnvironment::substitute(
              "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/") +

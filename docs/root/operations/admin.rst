@@ -1045,3 +1045,90 @@ modify different aspects of the server:
   ``text/plain``, with one ``<node>:<cluster>:<tenant>: <count>`` line per source identifier,
   where ``<count>`` is the number of active tunnels for that identifier.
 
+.. _operations_admin_interface_dynamic_modules:
+
+.. http:get:: /dynamic_modules
+
+  Lists every :ref:`dynamic module <arch_overview_dynamic_modules>` that Envoy holds loaded, as
+  JSON, for the modules of every extension. Envoy registers the endpoint the first time that a
+  configuration reaches the dynamic module loader on its main thread, whether or not the load
+  succeeds, so a 404 means that none has reached it there. A module that a worker loads without a
+  factory context, such as the Hickory DNS resolver of a UDP DNS filter, does not register the
+  endpoint by itself. Envoy registers the endpoint before the module of any bootstrap extension
+  runs, so a bootstrap extension module that registers an admin handler on the path gets no handler.
+  When an extension that is not a dynamic module took the path first, Envoy logs a warning, and the
+  path serves that extension's handler. A module that no extension holds anymore is not listed, even
+  when ``do_not_close`` keeps it mapped, and neither is a module whose
+  ``envoy_dynamic_module_on_program_init`` failed. Each entry of ``modules``, sorted by ``name`` and
+  then ``path``, has these fields:
+
+  * ``name``: the configured :ref:`name
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or
+    else its file name without the ``lib`` prefix and the extension, as the first load since Envoy
+    last held no reference to the module set it.
+  * ``path``: the path that Envoy passed to the dynamic linker on the first load since Envoy last
+    held no reference to the module, or empty for a module linked statically into Envoy. It is not
+    resolved, so a module that the dynamic linker found on its search path shows the bare
+    ``lib<name>.so``, and the file at the path can differ from the loaded module after the file was
+    replaced or its symbolic link retargeted while the module stayed loaded. A remote module is
+    loaded from a cached file named after its SHA-256.
+  * ``static``: whether the module is linked statically into Envoy.
+  * ``references``: the number of loads that still hold the module.
+  * ``abi_version``: the ABI version that the ``envoy_dynamic_module_on_program_init`` of the module
+    returned when it last succeeded.
+  * ``do_not_close`` and ``load_globally``: the :ref:`do_not_close
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` and
+    :ref:`load_globally
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>` of the load
+    that opened the module, since a later load of a module that is still loaded reuses it as it is.
+    ``load_globally`` has no effect on Windows. Both are false for a module linked statically into
+    Envoy, and are not reliable for a module that something other than Envoy's loader opened first.
+  * ``memory``: only for a module that reports its memory through the optional
+    ``envoy_dynamic_module_on_program_get_memory_usage`` event hook or that has a memory limit from
+    Envoy, like the ``dynamic_modules.memory.limit_bytes`` gauge. ``reserved_bytes`` and
+    ``refused_allocations`` are present only when the module reports its memory, and are what it
+    reports at the time of the request. ``refused_allocations`` is the module's own count of the
+    allocations that it refused since its copy was loaded into the process, which starts again when
+    the module is unloaded and loaded again, unlike the
+    ``dynamic_modules.memory.refused_allocations`` counter. ``limit_bytes`` is the memory limit that
+    the module last accepted from Envoy through
+    :ref:`memory_limit_bytes
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0
+    when Envoy applied none. It can stay stricter than every live request after the module refused
+    to raise or remove its limit, and a limit that a module refused to remove when its last holder
+    released it stays listed when a later load holds the module again while it stayed loaded, even
+    with no configuration requesting a limit. A limit that the module sets by itself is not
+    reflected.
+
+  Example response, formatted here for reading:
+
+  .. code-block:: json
+
+    {
+      "modules": [
+        {
+          "name": "my_filter",
+          "path": "/usr/lib/envoy/libmy_filter.so",
+          "static": false,
+          "references": 2,
+          "abi_version": "v0.2.0",
+          "do_not_close": false,
+          "load_globally": false,
+          "memory": {
+            "reserved_bytes": 1048576,
+            "refused_allocations": 0,
+            "limit_bytes": 67108864
+          }
+        },
+        {
+          "name": "my_static_module",
+          "path": "",
+          "static": true,
+          "references": 1,
+          "abi_version": "v0.2.0",
+          "do_not_close": false,
+          "load_globally": false
+        }
+      ]
+    }
+

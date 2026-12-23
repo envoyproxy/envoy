@@ -21,6 +21,7 @@ envoy_extension_cc_test(
     data = [
         "//test/extensions/dynamic_modules/test_data/c:no_http_config_new",
         "//test/extensions/dynamic_modules/test_data/c:no_op",
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_limit",
     ],
     extension_names = ["envoy.filters.http.dynamic_modules"],
     rbe_pool = {
@@ -266,8 +267,10 @@ envoy_extension_cc_dyn_module_test(
         "//envoy/tracing:trace_driver_interface",
         "//source/common/common:cleanup_lib",
         "//source/common/common:minimal_logger_lib",
+        "//source/common/json:json_loader_lib",
         "//source/common/protobuf",
         "//source/extensions/dynamic_modules:abi_impl",
+        "//source/extensions/dynamic_modules/abi",
         "//source/extensions/filters/http/dynamic_modules:abi_impl",
         "//source/extensions/filters/http/dynamic_modules:factory_registration",
         "//test/extensions/dynamic_modules:util",
