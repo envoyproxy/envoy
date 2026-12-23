@@ -423,6 +423,26 @@ TEST_F(DynamicModuleHandshakerFactoryTest, CreateHandshakerCbAcceptsHandshakerCo
   EXPECT_NE(nullptr, cb);
 }
 
+// A memory limit that the module does not support fails the load like any load failure, which the
+// handshaker defers to the connections it would serve.
+TEST_F(DynamicModuleHandshakerFactoryTest, CreateHandshakerCbDefersAnUnsupportedMemoryLimit) {
+  envoy::extensions::transport_sockets::tls::handshakers::dynamic_modules::v3::
+      DynamicModuleTlsHandshaker proto_config;
+  // The custom module configures the SSL_CTX, so a missing sslctxCb shows the load failed.
+  proto_config.mutable_dynamic_module_config()->set_name("tls_handshaker_custom");
+  proto_config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(1 << 20);
+  proto_config.set_handshaker_name("test");
+  Protobuf::Any config;
+  ASSERT_TRUE(config.PackFrom(proto_config));
+  Ssl::HandshakerFactoryCb cb;
+  EXPECT_LOG_CONTAINS("error", "does not export envoy_dynamic_module_on_program_set_memory_limit", {
+    cb = factory_.createHandshakerCb(config, handshaker_context_,
+                                     ProtobufMessage::getStrictValidationVisitor());
+  });
+  EXPECT_NE(nullptr, cb);
+  EXPECT_EQ(nullptr, factory_.sslctxCb(handshaker_context_));
+}
+
 TEST_F(DynamicModuleHandshakerFactoryTest, CreateHandshakerCbDefersMalformedConfig) {
   Protobuf::Any malformed;
   malformed.set_type_url("type.googleapis.com/bogus.Type");

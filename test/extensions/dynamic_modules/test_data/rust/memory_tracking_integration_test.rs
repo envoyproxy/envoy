@@ -1,5 +1,9 @@
 use abi::*;
-use envoy_proxy_dynamic_modules_rust_sdk::memory::{MemoryResourceMonitor, TrackingAllocator};
+use envoy_proxy_dynamic_modules_rust_sdk::memory::{
+  report_memory_usage,
+  MemoryResourceMonitor,
+  TrackingAllocator,
+};
 use envoy_proxy_dynamic_modules_rust_sdk::resource_monitor::{
   EnvoyResourceMonitorConfig,
   ResourceMonitor,
@@ -18,13 +22,13 @@ declare_all_init_functions!(
 );
 
 fn init() -> bool {
+  report_memory_usage(&ALLOCATOR);
   true
 }
 
 /// Creates a monitor that reports the memory of the module against the heap size in bytes that the
-/// configuration holds. A second number in the configuration sets a hard limit in bytes, which the
-/// allocator enforces. Without it, the monitor removes the limit that an earlier monitor set, since
-/// the module stays loaded between the tests of a test binary.
+/// configuration holds. Envoy sets the hard limit of the allocator from `memory_limit_bytes`, and
+/// removes it when it releases the last configuration that requests one.
 fn new_resource_monitor_fn(
   name: &str,
   config: &[u8],
@@ -33,16 +37,7 @@ fn new_resource_monitor_fn(
   if name != "memory" {
     return None;
   }
-  let mut sizes = std::str::from_utf8(config).ok()?.split_whitespace();
-  let max_heap_size_bytes: NonZeroU64 = sizes.next()?.parse().ok()?;
-  match sizes.next() {
-    Some(hard_limit_bytes) => {
-      if !ALLOCATOR.set_limit(hard_limit_bytes.parse().ok()?) {
-        return None;
-      }
-    },
-    None => ALLOCATOR.remove_limit(),
-  }
+  let max_heap_size_bytes: NonZeroU64 = std::str::from_utf8(config).ok()?.parse().ok()?;
   Some(Box::new(MemoryResourceMonitor::new(
     &ALLOCATOR,
     max_heap_size_bytes,
