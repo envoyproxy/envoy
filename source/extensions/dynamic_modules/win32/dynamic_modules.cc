@@ -405,6 +405,7 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
                          OptRef<Server::Configuration::CommonFactoryContext> context,
                          OptRef<Init::Manager> init_manager,
                          std::function<void(DynamicModulePtr)> on_loaded) {
+
   if (!config.has_module()) {
     // Name-based dynamic module loading: look up the module by name under the search path.
     if (config.name().empty()) {
