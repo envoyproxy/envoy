@@ -64,7 +64,7 @@ std::optional<absl::string_view> TraceContextHandler::get(const TraceContext& tr
   }
 
   if (handle_.has_value()) {
-    auto* entry = header_map->getInline(handle_.value());
+    const auto entry = header_map->getInline(handle_.value());
     if (entry == nullptr) {
       return std::nullopt;
     }
@@ -89,7 +89,7 @@ TraceContextHandler::getAll(const TraceContext& trace_context) const {
   }
 
   if (handle_.has_value()) {
-    auto* entry = header_map->getInline(handle_.value());
+    const auto entry = header_map->getInline(handle_.value());
     if (entry == nullptr) {
       return {};
     }

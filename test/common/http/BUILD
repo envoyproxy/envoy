@@ -550,12 +550,29 @@ envoy_cc_test(
     name = "header_map_impl_test",
     srcs = ["header_map_impl_test.cc"],
     deps = [
+        ":header_map_verify_lib",
         "//source/common/http:header_list_view_lib",
         "//source/common/http:header_map_lib",
         "//source/common/http:header_utility_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
     ],
+)
+
+envoy_cc_test_library(
+    name = "header_map_verify_lib",
+    srcs = ["header_map_verify.cc"],
+    # The warnings have to stay warnings, because after an error there is no object file.
+    copts = select({
+        "//bazel:clang_build": [
+            "-Wconsumed",
+            "-Wno-error=consumed",
+            "-Xclang",
+            "-verify",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = ["//envoy/http:header_map_interface"],
 )
 
 envoy_cc_benchmark_binary(
