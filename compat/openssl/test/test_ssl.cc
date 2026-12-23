@@ -276,6 +276,19 @@ TEST(SSLTest, SSL_set_options) {
   EXPECT_TRUE(SSL_set_options(ssl.get(), SSL_OP_CIPHER_SERVER_PREFERENCE) & SSL_OP_NO_TICKET);
 }
 
+TEST(SSLTest, SSL_CTX_set_max_send_fragment) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+
+  // BoringSSL clamps out-of-range values into [512, SSL3_RT_MAX_PLAIN_LENGTH]
+  // (16384) and always returns one. The compat layer must present the same
+  // behaviour rather than OpenSSL's reject-and-return-zero.
+  EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(ctx.get(), 4096));
+  EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(ctx.get(), 512));
+  EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(ctx.get(), 16384));
+  EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(ctx.get(), 100));    // clamped up to 512
+  EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(ctx.get(), 100000)); // clamped down to 16384
+}
+
 #ifdef BSSL_COMPAT
 // Handshake hints are for BoringSSL's split handshake, which OpenSSL has nothing like: nothing
 // is made, and none are taken. BoringSSL itself does, so this is only for the compat layer.
@@ -1312,6 +1325,80 @@ TEST(SSLTest, test_SSL_set_fd) {
   SSL_set_connect_state(client_ssl.get());
 
   ASSERT_TRUE(CompleteHandshakes(client_ssl.get(), server_ssl.get()));
+}
+
+// Neither BoringSSL nor OpenSSL has a getter for the maximum send fragment,
+// so the only public observable of SSL_CTX_set_max_send_fragment()'s clamping
+// is how the record layer splits writes. With the fragment clamped to 512
+// (from an out-of-range 100), a 513-byte write must become two records;
+// clamped to 16384 (from 100000), or set to 4096 directly, it stays one
+// record. This must hold on both BoringSSL proper and the compat layer.
+TEST(SSLTest, test_SSL_CTX_set_max_send_fragment_record_splitting) {
+  TempFile server_2_key_pem{server_2_key_pem_str};
+  TempFile server_2_cert_chain_pem{server_2_cert_chain_pem_str};
+
+  auto count_records_for = [&](size_t max_send_fragment) -> int {
+    int sockets[2];
+    EXPECT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets));
+    SocketCloser closer[]{sockets[0], sockets[1]};
+
+    bssl::UniquePtr<SSL_CTX> server_ctx(SSL_CTX_new(TLS_method()));
+    bssl::UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(TLS_method()));
+    EXPECT_EQ(1, SSL_CTX_set_max_send_fragment(server_ctx.get(), max_send_fragment));
+    EXPECT_TRUE(
+        SSL_CTX_use_certificate_chain_file(server_ctx.get(), server_2_cert_chain_pem.path()));
+    EXPECT_TRUE(SSL_CTX_use_PrivateKey_file(server_ctx.get(), server_2_key_pem.path(),
+                                            SSL_FILETYPE_PEM));
+
+    bssl::UniquePtr<SSL> server_ssl(SSL_new(server_ctx.get()));
+    EXPECT_TRUE(SSL_set_fd(server_ssl.get(), sockets[0]));
+    SSL_set_accept_state(server_ssl.get());
+
+    bssl::UniquePtr<SSL> client_ssl(SSL_new(client_ctx.get()));
+    EXPECT_TRUE(SSL_set_fd(client_ssl.get(), sockets[1]));
+    SSL_set_connect_state(client_ssl.get());
+
+    if (!CompleteHandshakes(client_ssl.get(), server_ssl.get())) {
+      return -1;
+    }
+
+    // Warm up with a one-byte write so that anything the libraries flush
+    // lazily after the handshake (e.g. NewSessionTicket records) is out of
+    // the way, then drain the wire so only the measured write is counted.
+    auto drain = [&]() {
+      char discard[65536];
+      while (recv(sockets[1], discard, sizeof(discard), 0) > 0) {
+      }
+    };
+    const uint8_t warmup[]{0};
+    EXPECT_EQ(1, SSL_write(server_ssl.get(), warmup, sizeof(warmup)));
+    drain();
+
+    const uint8_t data[513]{};
+    EXPECT_EQ((int)sizeof(data), SSL_write(server_ssl.get(), data, sizeof(data)));
+
+    uint8_t wire[65536];
+    size_t wire_len = 0;
+    ssize_t n;
+    while ((n = recv(sockets[1], wire + wire_len, sizeof(wire) - wire_len, 0)) > 0) {
+      wire_len += n;
+    }
+
+    // Walk the TLS record headers (5-byte header: type, version, length16).
+    int records = 0;
+    size_t off = 0;
+    while (off + 5 <= wire_len) {
+      size_t len = (wire[off + 3] << 8) + wire[off + 4];
+      off += 5 + len;
+      records++;
+    }
+    EXPECT_EQ(wire_len, off); // the wire must be exactly a whole number of records
+    return records;
+  };
+
+  EXPECT_EQ(2, count_records_for(100));    // clamped up to 512: two records
+  EXPECT_EQ(1, count_records_for(100000)); // clamped down to 16384: one record
+  EXPECT_EQ(1, count_records_for(4096));   // in range: one record
 }
 
 TEST(SSLTest, test_SSL_ex_data) {
