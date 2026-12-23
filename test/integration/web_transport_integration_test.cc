@@ -163,8 +163,8 @@ public:
 private:
   webtransport::Session* session_;
   std::string payload_;
-  webtransport::Stream* stream_{nullptr};
-  bool write_ok_{false};
+  webtransport::Stream* stream_ = nullptr;
+  bool write_ok_ = false;
 };
 
 // Session visitor installed on the downstream client's session: accepts a bidirectional stream
@@ -291,7 +291,7 @@ public:
     return ok;
   }
 
-  bool accept_server_initiated_streams_{false};
+  bool accept_server_initiated_streams_ = false;
 };
 
 INSTANTIATE_TEST_SUITE_P(Protocols, WebTransportIntegrationTest,

@@ -179,7 +179,7 @@ private:
   // Whether to accept streams initiated by the server which belong to a WebTransport session, from
   // QuicProtocolOptions.accept_server_initiated_streams. Only bidirectional streams are accepted
   // for now. Set in setHttp3Options(), which runs before Initialize(). See CreateIncomingStream().
-  bool accept_server_initiated_streams_{false};
+  bool accept_server_initiated_streams_ = false;
 #endif
 
   // These callbacks are owned by network filters and quic session should outlive

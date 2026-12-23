@@ -223,7 +223,7 @@ public:
     settings.values[quic::SETTINGS_H3_DATAGRAM] = 1;
     settings.values[quic::SETTINGS_WEBTRANS_DRAFT00] = 1;
     settings.values[quic::SETTINGS_ENABLE_CONNECT_PROTOCOL] = 1;
-    EXPECT_TRUE(envoy_quic_session_.OnSettingsFrame(settings));
+    EXPECT_TRUE(envoy_quic_session_.OnSettingsFrame(settings, /*wire_order=*/{}));
   }
 #endif
 

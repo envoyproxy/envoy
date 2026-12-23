@@ -40,6 +40,9 @@ void QuicHttpServerConnectionImpl::onUnderlyingConnectionAboveWriteBufferHighWat
   quic_server_session_.PerformActionOnActiveStreams([](quic::QuicStream* quic_stream) {
     // Not every active stream is an Envoy codec stream: a WebTransport session activates
     // QUICHE-owned data streams which have no watermark callbacks.
+    // TODO(wbpcode): WebTransport data streams rely only on WebTransportStreamBridge and QUICHE
+    // flow control, whose CanWrite() is gated by the 512 MiB quic_buffered_data_threshold. Give
+    // the bridge a dedicated buffer bound.
     auto* stream = quicStreamToEnvoyStream(quic_stream);
     if (stream == nullptr) {
       return true;
