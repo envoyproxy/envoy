@@ -356,8 +356,8 @@ std::unique_ptr<ChildSpan> SpanImpl::spawnChild(std::string_view operation) {
 // What the SDK does to the stream the first time a hook of an HTTP filter throws, on top of
 // returning the hook's fail-closed status, as the Rust SDK does.
 enum class HttpHookFailure {
-  // Sends a 500 local reply, unless the filter sent its own local reply. For the request path,
-  // where nothing has been sent downstream yet.
+  // Sends a 500 local reply, unless the filter sent its own local reply. Envoy resets the stream
+  // instead if the response headers have already gone out. For the request path.
   LocalReply,
   // Resets the stream. For the response path and the asynchronous hooks, where a response may
   // already be on its way downstream.
@@ -390,9 +390,9 @@ public:
 
   // Marks the filter failed after a hook threw and ends the stream once, unless the failure is
   // LogOnly. A nested hook of the same filter can throw first and end the stream, so a later
-  // failure does nothing. Inside a watermark hook of a filter of the module, Envoy walks the
-  // stream's watermark callbacks, which ending the stream from there would free, so the stream ends
-  // from a scheduled event instead. The event comes from a scheduler of its own with the id 0,
+  // failure does nothing. A watermark hook of a filter of the module can run while Envoy's codec is
+  // writing to the connection, and ending the stream there would re-enter that write, so the stream
+  // ends from a scheduled event instead. The event comes from a scheduler of its own with the id 0,
   // which the filter's scheduler never hands out.
   void fail(HttpHookFailure failure) noexcept {
     if (failure == HttpHookFailure::LogOnly || failed_) {
@@ -422,8 +422,8 @@ public:
       resetStream(HttpFilterStreamResetReason::LocalReset, "filter exception");
     } else if (!local_reply_sent_) {
       const HeaderView headers[] = {{"content-type", "text/plain"}};
-      sendLocalResponse(500, headers, "Internal Server Error: filter exception",
-                        "dynamic_module_filter_exception");
+      sendLocalResponseUnchecked(500, headers, "Internal Server Error: filter exception",
+                                 "dynamic_module_filter_exception");
     }
   }
 
@@ -747,6 +747,16 @@ public:
 
   void sendLocalResponse(uint32_t status, std::span<const HeaderView> headers,
                          std::string_view body, std::string_view detail) override {
+    if (failed_) {
+      return;
+    }
+    sendLocalResponseUnchecked(status, headers, body, detail);
+  }
+
+  // sendLocalResponse without the check for a failed filter, for the reply that the SDK itself
+  // sends for one.
+  void sendLocalResponseUnchecked(uint32_t status, std::span<const HeaderView> headers,
+                                  std::string_view body, std::string_view detail) {
     local_reply_sent_ = true;
     envoy_dynamic_module_callback_http_send_response(
         host_plugin_ptr_, status,
@@ -757,6 +767,9 @@ public:
   }
 
   void sendResponseHeaders(std::span<const HeaderView> headers, bool end_stream) override {
+    if (failed_) {
+      return;
+    }
     envoy_dynamic_module_callback_http_send_response_headers(
         host_plugin_ptr_,
         const_cast<envoy_dynamic_module_type_module_http_header*>(
@@ -765,12 +778,18 @@ public:
   }
 
   void sendResponseData(std::string_view body, bool end_stream) override {
+    if (failed_) {
+      return;
+    }
     envoy_dynamic_module_callback_http_send_response_data(
         host_plugin_ptr_, envoy_dynamic_module_type_module_buffer{body.data(), body.size()},
         end_stream);
   }
 
   void sendResponseTrailers(std::span<const HeaderView> trailers) override {
+    if (failed_) {
+      return;
+    }
     envoy_dynamic_module_callback_http_send_response_trailers(
         host_plugin_ptr_,
         const_cast<envoy_dynamic_module_type_module_http_header*>(
@@ -784,10 +803,16 @@ public:
   }
 
   void continueRequest() override {
+    if (failed_) {
+      return;
+    }
     envoy_dynamic_module_callback_http_filter_continue_decoding(host_plugin_ptr_);
   }
 
   void continueResponse() override {
+    if (failed_) {
+      return;
+    }
     envoy_dynamic_module_callback_http_filter_continue_encoding(host_plugin_ptr_);
   }
 
@@ -951,6 +976,10 @@ public:
   }
 
   bool recreateStream(std::span<const HeaderView> headers) override {
+    // A recreated stream would drop the failure that waits for a scheduled event.
+    if (failed_) {
+      return false;
+    }
     return envoy_dynamic_module_callback_http_filter_recreate_stream(
         host_plugin_ptr_,
         const_cast<envoy_dynamic_module_type_module_http_header*>(
@@ -1156,10 +1185,10 @@ public:
   std::unique_ptr<HttpFilter> plugin_;
   bool stream_complete_ = false;
   bool local_reply_sent_ = false;
-  // Set once a hook of the filter threw. The filter may be inconsistent after that, so no later
-  // hook calls it, and each hook that returns a status returns its fail-closed one. Otherwise a
-  // later body hook that returns Continue would release the headers that the hook that threw had
-  // stopped.
+  // Set once a request, response or asynchronous hook of the filter threw. The filter may be
+  // inconsistent after that, so only onDestroy still calls it, and each hook that returns a status
+  // returns its fail-closed one. Otherwise a later body hook that returns Continue would release
+  // the headers that the hook that threw had stopped.
   bool failed_ = false;
   // The failure that the event of failure_scheduler_ carries out, after a hook threw inside a
   // watermark hook.
@@ -1906,7 +1935,7 @@ envoy_dynamic_module_on_http_filter_local_reply(
   // filter's response hooks would then hold a reply that another filter sent, so the stream is
   // reset instead. The filter's own reply, sent before this hook, skips those hooks and goes out,
   // unless the module asked for the reset. Inside a watermark hook the failure already waits for a
-  // scheduled event, which ends the stream outside Envoy's walk over the watermark callbacks.
+  // scheduled event, which ends the stream outside the codec's write.
   if (!failed_before && plugin_handle->failed_ && http_watermark_hook_depth == 0) {
     return own_reply &&
                    module_status !=

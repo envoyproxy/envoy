@@ -600,6 +600,12 @@ type dymHttpFilterHandle struct {
 	streamCompleted   bool
 	streamDestoried   bool
 	localResponseSent bool
+	// failed is set once a request, response or asynchronous hook of the filter panicked. The filter
+	// may be inconsistent after that, so only OnDestroy still calls it. Otherwise a later body hook
+	// that returns Continue would release the headers that the hook that panicked had stopped.
+	failed bool
+	// deferredFailure is the failure that the event httpFailureEventID carries out.
+	deferredFailure httpHookFailure
 	// nextCalloutID was removed because callout ID is now returned by the host.
 
 	calloutCallbacks map[uint64]shared.HttpCalloutCallback
@@ -1232,6 +1238,20 @@ func (h *dymHttpFilterHandle) SendLocalResponse(
 	body []byte,
 	detail string,
 ) {
+	if h.failed {
+		return
+	}
+	h.sendLocalResponse(statusCode, headers, body, detail)
+}
+
+// sendLocalResponse is SendLocalResponse without the check for a failed filter, for the reply that
+// the SDK itself sends for one.
+func (h *dymHttpFilterHandle) sendLocalResponse(
+	statusCode uint32,
+	headers [][2]string,
+	body []byte,
+	detail string,
+) {
 	h.localResponseSent = true
 
 	// Prepare headers.
@@ -1253,6 +1273,9 @@ func (h *dymHttpFilterHandle) SendLocalResponse(
 func (h *dymHttpFilterHandle) SendResponseHeaders(
 	headers [][2]string, endOfStream bool,
 ) {
+	if h.failed {
+		return
+	}
 	// Prepare headers.
 	headerViews := headersToModuleHttpHeaderSlice(headers)
 	C.envoy_dynamic_module_callback_http_send_response_headers(
@@ -1268,6 +1291,9 @@ func (h *dymHttpFilterHandle) SendResponseHeaders(
 func (h *dymHttpFilterHandle) SendResponseData(
 	data []byte, endOfStream bool,
 ) {
+	if h.failed {
+		return
+	}
 	C.envoy_dynamic_module_callback_http_send_response_data(
 		h.hostPluginPtr,
 		bytesToModuleBuffer(data),
@@ -1279,6 +1305,9 @@ func (h *dymHttpFilterHandle) SendResponseData(
 func (h *dymHttpFilterHandle) SendResponseTrailers(
 	trailers [][2]string,
 ) {
+	if h.failed {
+		return
+	}
 	// Prepare trailers.
 	trailerViews := headersToModuleHttpHeaderSlice(trailers)
 	C.envoy_dynamic_module_callback_http_send_response_trailers(
@@ -1298,12 +1327,18 @@ func (h *dymHttpFilterHandle) AddCustomFlag(flag string) {
 }
 
 func (h *dymHttpFilterHandle) ContinueRequest() {
+	if h.failed {
+		return
+	}
 	C.envoy_dynamic_module_callback_http_filter_continue_decoding(
 		(C.envoy_dynamic_module_type_http_filter_envoy_ptr)(h.hostPluginPtr),
 	)
 }
 
 func (h *dymHttpFilterHandle) ContinueResponse() {
+	if h.failed {
+		return
+	}
 	C.envoy_dynamic_module_callback_http_filter_continue_encoding(
 		(C.envoy_dynamic_module_type_http_filter_envoy_ptr)(h.hostPluginPtr),
 	)
@@ -1549,6 +1584,10 @@ func (h *dymHttpFilterHandle) DrainConnectionUponCompletion() {
 }
 
 func (h *dymHttpFilterHandle) RecreateStream(headers [][2]string) bool {
+	// A recreated stream would drop the failure that waits for a scheduled event.
+	if h.failed {
+		return false
+	}
 	headerViews := headersToModuleHttpHeaderSlice(headers)
 	ret := C.envoy_dynamic_module_callback_http_filter_recreate_stream(
 		h.hostPluginPtr,
@@ -2412,10 +2451,11 @@ func envoy_dynamic_module_on_http_filter_destroy(
 		return
 	}
 	pluginWrapper.streamDestoried = true
+	// Deferred so that a panic in OnDestroy does not leak the filter.
+	defer pluginManager.remove(unsafe.Pointer(pluginPtr))
 	if pluginWrapper.plugin != nil {
 		pluginWrapper.plugin.OnDestroy()
 	}
-	pluginManager.remove(unsafe.Pointer(pluginPtr))
 }
 
 //export envoy_dynamic_module_on_http_filter_request_headers
@@ -2424,13 +2464,17 @@ func envoy_dynamic_module_on_http_filter_request_headers(
 	pluginPtr C.envoy_dynamic_module_type_http_filter_module_ptr,
 	endOfStream C.bool,
 ) (status C.envoy_dynamic_module_type_on_http_filter_request_headers_status) {
-	defer recovery.Export("envoy_dynamic_module_on_http_filter_request_headers",
-		C.envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration, &status)
 	// Get the plugin wrapper.
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
 	if pluginWrapper == nil || pluginWrapper.plugin == nil {
 		return 0
 	}
+	if pluginWrapper.failed {
+		return C.envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration
+	}
+	defer guardHttpFilterHook("envoy_dynamic_module_on_http_filter_request_headers", pluginWrapper,
+		httpHookFailureLocalReply,
+		C.envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration, &status)
 
 	return C.envoy_dynamic_module_type_on_http_filter_request_headers_status(
 		pluginWrapper.plugin.OnRequestHeaders(&pluginWrapper.requestHeaderMap, bool(endOfStream)))
@@ -2442,12 +2486,16 @@ func envoy_dynamic_module_on_http_filter_request_body(
 	pluginPtr C.envoy_dynamic_module_type_http_filter_module_ptr,
 	endOfStream C.bool,
 ) (status C.envoy_dynamic_module_type_on_http_filter_request_body_status) {
-	defer recovery.Export("envoy_dynamic_module_on_http_filter_request_body",
-		C.envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer, &status)
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
 	if pluginWrapper == nil || pluginWrapper.plugin == nil {
 		return 0
 	}
+	if pluginWrapper.failed {
+		return C.envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer
+	}
+	defer guardHttpFilterHook("envoy_dynamic_module_on_http_filter_request_body", pluginWrapper,
+		httpHookFailureLocalReply,
+		C.envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer, &status)
 	return C.envoy_dynamic_module_type_on_http_filter_request_body_status(
 		pluginWrapper.plugin.OnRequestBody(&pluginWrapper.receivedRequestBody, bool(endOfStream)))
 }
@@ -2457,12 +2505,16 @@ func envoy_dynamic_module_on_http_filter_request_trailers(
 	_ C.envoy_dynamic_module_type_http_filter_envoy_ptr,
 	pluginPtr C.envoy_dynamic_module_type_http_filter_module_ptr,
 ) (status C.envoy_dynamic_module_type_on_http_filter_request_trailers_status) {
-	defer recovery.Export("envoy_dynamic_module_on_http_filter_request_trailers",
-		C.envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration, &status)
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
 	if pluginWrapper == nil || pluginWrapper.plugin == nil {
 		return 0
 	}
+	if pluginWrapper.failed {
+		return C.envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration
+	}
+	defer guardHttpFilterHook("envoy_dynamic_module_on_http_filter_request_trailers", pluginWrapper,
+		httpHookFailureLocalReply,
+		C.envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration, &status)
 	return C.envoy_dynamic_module_type_on_http_filter_request_trailers_status(
 		pluginWrapper.plugin.OnRequestTrailers(&pluginWrapper.requestTrailerMap))
 }
@@ -2473,12 +2525,16 @@ func envoy_dynamic_module_on_http_filter_response_headers(
 	pluginPtr C.envoy_dynamic_module_type_http_filter_module_ptr,
 	endOfStream C.bool,
 ) (status C.envoy_dynamic_module_type_on_http_filter_response_headers_status) {
-	defer recovery.Export("envoy_dynamic_module_on_http_filter_response_headers",
-		C.envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration, &status)
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
 	if pluginWrapper == nil || pluginWrapper.plugin == nil || pluginWrapper.localResponseSent {
 		return 0
 	}
+	if pluginWrapper.failed {
+		return C.envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration
+	}
+	defer guardHttpFilterHook("envoy_dynamic_module_on_http_filter_response_headers", pluginWrapper,
+		httpHookFailureResetStream,
+		C.envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration, &status)
 	return C.envoy_dynamic_module_type_on_http_filter_response_headers_status(
 		pluginWrapper.plugin.OnResponseHeaders(&pluginWrapper.responseHeaderMap, bool(endOfStream)))
 }
@@ -2489,12 +2545,16 @@ func envoy_dynamic_module_on_http_filter_response_body(
 	pluginPtr C.envoy_dynamic_module_type_http_filter_module_ptr,
 	endOfStream C.bool,
 ) (status C.envoy_dynamic_module_type_on_http_filter_response_body_status) {
-	defer recovery.Export("envoy_dynamic_module_on_http_filter_response_body",
-		C.envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer, &status)
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
 	if pluginWrapper == nil || pluginWrapper.plugin == nil || pluginWrapper.localResponseSent {
 		return 0
 	}
+	if pluginWrapper.failed {
+		return C.envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer
+	}
+	defer guardHttpFilterHook("envoy_dynamic_module_on_http_filter_response_body", pluginWrapper,
+		httpHookFailureResetStream,
+		C.envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer, &status)
 	return C.envoy_dynamic_module_type_on_http_filter_response_body_status(
 		pluginWrapper.plugin.OnResponseBody(&pluginWrapper.receivedResponseBody, bool(endOfStream)))
 }
@@ -2504,12 +2564,16 @@ func envoy_dynamic_module_on_http_filter_response_trailers(
 	_ C.envoy_dynamic_module_type_http_filter_envoy_ptr,
 	pluginPtr C.envoy_dynamic_module_type_http_filter_module_ptr,
 ) (status C.envoy_dynamic_module_type_on_http_filter_response_trailers_status) {
-	defer recovery.Export("envoy_dynamic_module_on_http_filter_response_trailers",
-		C.envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration, &status)
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
 	if pluginWrapper == nil || pluginWrapper.plugin == nil || pluginWrapper.localResponseSent {
 		return 0
 	}
+	if pluginWrapper.failed {
+		return C.envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration
+	}
+	defer guardHttpFilterHook("envoy_dynamic_module_on_http_filter_response_trailers", pluginWrapper,
+		httpHookFailureResetStream,
+		C.envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration, &status)
 	return C.envoy_dynamic_module_type_on_http_filter_response_trailers_status(
 		pluginWrapper.plugin.OnResponseTrailers(&pluginWrapper.responseTrailerMap))
 }
@@ -2527,7 +2591,9 @@ func envoy_dynamic_module_on_http_filter_stream_complete(
 	pluginWrapper.streamCompleted = true
 	pluginWrapper.clearData()
 	pluginWrapper.scheduler = nil
-	pluginWrapper.plugin.OnStreamComplete()
+	if !pluginWrapper.failed {
+		pluginWrapper.plugin.OnStreamComplete()
+	}
 }
 
 //export envoy_dynamic_module_on_http_filter_scheduled
@@ -2536,11 +2602,18 @@ func envoy_dynamic_module_on_http_filter_scheduled(
 	pluginPtr C.envoy_dynamic_module_type_http_filter_module_ptr,
 	taskID C.uint64_t,
 ) {
-	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_scheduled")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.scheduler == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted {
 		return
 	}
+	if taskID == httpFailureEventID {
+		pluginWrapper.endFailedStream(pluginWrapper.deferredFailure)
+		return
+	}
+	if pluginWrapper.failed || pluginWrapper.scheduler == nil {
+		return
+	}
+	defer guardHttpFilterVoidHook("envoy_dynamic_module_on_http_filter_scheduled", pluginWrapper)
 	pluginWrapper.scheduler.onScheduled(uint64(taskID))
 }
 
@@ -2555,11 +2628,11 @@ func envoy_dynamic_module_on_http_filter_http_callout_done(
 	chunks *C.envoy_dynamic_module_type_envoy_buffer,
 	chunksSize C.size_t,
 ) {
-	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_http_callout_done")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted || pluginWrapper.failed {
 		return
 	}
+	defer guardHttpFilterVoidHook("envoy_dynamic_module_on_http_filter_http_callout_done", pluginWrapper)
 
 	// Prepare headers and body chunks.
 	resultHeaders := envoyHttpHeaderSliceToUnsafeHeaderSlice(unsafe.Slice(headers, int(headersSize)))
@@ -2585,11 +2658,11 @@ func envoy_dynamic_module_on_http_filter_http_stream_headers(
 	headersSize C.size_t,
 	endOfStream C.bool,
 ) {
-	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_http_stream_headers")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted || pluginWrapper.failed {
 		return
 	}
+	defer guardHttpFilterVoidHook("envoy_dynamic_module_on_http_filter_http_stream_headers", pluginWrapper)
 
 	// Prepare headers.
 	resultHeaders := envoyHttpHeaderSliceToUnsafeHeaderSlice(unsafe.Slice(headers, int(headersSize)))
@@ -2609,11 +2682,11 @@ func envoy_dynamic_module_on_http_filter_http_stream_data(
 	chunksSize C.size_t,
 	endOfStream C.bool,
 ) {
-	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_http_stream_data")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted || pluginWrapper.failed {
 		return
 	}
+	defer guardHttpFilterVoidHook("envoy_dynamic_module_on_http_filter_http_stream_data", pluginWrapper)
 
 	// Prepare data.
 	resultData := envoyBufferSliceToUnsafeEnvoyBufferSlice(unsafe.Slice(chunks, int(chunksSize)))
@@ -2632,11 +2705,11 @@ func envoy_dynamic_module_on_http_filter_http_stream_trailers(
 	trailers *C.envoy_dynamic_module_type_envoy_http_header,
 	trailersSize C.size_t,
 ) {
-	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_http_stream_trailers")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted || pluginWrapper.failed {
 		return
 	}
+	defer guardHttpFilterVoidHook("envoy_dynamic_module_on_http_filter_http_stream_trailers", pluginWrapper)
 
 	// Prepare trailers.
 	resultTrailers := envoyHttpHeaderSliceToUnsafeHeaderSlice(unsafe.Slice(trailers, int(trailersSize)))
@@ -2653,11 +2726,11 @@ func envoy_dynamic_module_on_http_filter_http_stream_complete(
 	pluginPtr C.envoy_dynamic_module_type_http_filter_module_ptr,
 	streamID C.uint64_t,
 ) {
-	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_http_stream_complete")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted || pluginWrapper.failed {
 		return
 	}
+	defer guardHttpFilterVoidHook("envoy_dynamic_module_on_http_filter_http_stream_complete", pluginWrapper)
 
 	cb := pluginWrapper.streamCallbacks[uint64(streamID)]
 	if cb != nil {
@@ -2673,11 +2746,11 @@ func envoy_dynamic_module_on_http_filter_http_stream_reset(
 	streamID C.uint64_t,
 	reason C.envoy_dynamic_module_type_http_stream_reset_reason,
 ) {
-	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_http_stream_reset")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted || pluginWrapper.failed {
 		return
 	}
+	defer guardHttpFilterVoidHook("envoy_dynamic_module_on_http_filter_http_stream_reset", pluginWrapper)
 
 	cb := pluginWrapper.streamCallbacks[uint64(streamID)]
 	if cb != nil {
@@ -2693,11 +2766,13 @@ func envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_wate
 ) {
 	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted || pluginWrapper.failed {
 		return
 	}
 
 	if pluginWrapper.downstreamWatermarkCallbacks != nil {
+		enterHttpWatermarkHook()
+		defer leaveHttpWatermarkHook()
 		pluginWrapper.downstreamWatermarkCallbacks.OnAboveWriteBufferHighWatermark()
 	}
 }
@@ -2709,11 +2784,13 @@ func envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_water
 ) {
 	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark")
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(pluginPtr))
-	if pluginWrapper == nil || pluginWrapper.streamCompleted {
+	if pluginWrapper == nil || pluginWrapper.streamCompleted || pluginWrapper.failed {
 		return
 	}
 
 	if pluginWrapper.downstreamWatermarkCallbacks != nil {
+		enterHttpWatermarkHook()
+		defer leaveHttpWatermarkHook()
 		pluginWrapper.downstreamWatermarkCallbacks.OnBelowWriteBufferLowWatermark()
 	}
 }
@@ -2725,24 +2802,29 @@ func envoy_dynamic_module_on_http_filter_local_reply(
 	response_code C.uint32_t,
 	details C.envoy_dynamic_module_type_envoy_buffer,
 	reset_imminent C.bool,
-) (status C.envoy_dynamic_module_type_on_http_filter_local_reply_status) {
-	defer recovery.Export("envoy_dynamic_module_on_http_filter_local_reply",
-		C.envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue, &status)
+) C.envoy_dynamic_module_type_on_http_filter_local_reply_status {
 	_ = filter_envoy_ptr
 	pluginWrapper := pluginManager.unwrap(unsafe.Pointer(filter_module_ptr))
-	if pluginWrapper == nil || pluginWrapper.plugin == nil {
+	if pluginWrapper == nil || pluginWrapper.plugin == nil || pluginWrapper.failed {
 		return C.envoy_dynamic_module_type_on_http_filter_local_reply_status(
 			shared.LocalReplyStatusContinue,
 		)
 	}
 
-	return C.envoy_dynamic_module_type_on_http_filter_local_reply_status(
-		pluginWrapper.plugin.OnLocalReply(
+	ownReply := pluginWrapper.localResponseSent
+	status := func() (status shared.LocalReplyStatus) {
+		defer recovery.Export("envoy_dynamic_module_on_http_filter_local_reply",
+			shared.LocalReplyStatusContinue, &status)
+		return pluginWrapper.plugin.OnLocalReply(
 			uint32(response_code),
 			envoyBufferToUnsafeEnvoyBuffer(details),
 			bool(reset_imminent),
-		),
-	)
+		)
+	}()
+	if pluginWrapper.failed {
+		status = failedLocalReplyStatus(status, ownReply)
+	}
+	return C.envoy_dynamic_module_type_on_http_filter_local_reply_status(status)
 }
 
 //export envoy_dynamic_module_on_http_filter_config_http_callout_done

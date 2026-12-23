@@ -213,6 +213,7 @@ go_library(
         "sdk/go/abi/early_header_mutation.go",
         "sdk/go/abi/handle.go",
         "sdk/go/abi/header_formatter.go",
+        "sdk/go/abi/http_failure.go",
         "sdk/go/abi/internal.go",
         "sdk/go/abi/listener.go",
         "sdk/go/abi/network.go",

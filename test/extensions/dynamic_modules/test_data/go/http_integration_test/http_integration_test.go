@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"weak"
 )
 
 func init() {
@@ -52,6 +53,8 @@ func init() {
 		"generic_secret_callbacks":     &GenericSecretCallbacksConfigFactory{},
 		"filter_state_object_recreate": &FilterStateObjectRecreateConfigFactory{},
 		"load_shed_point":              &LoadShedPointConfigFactory{},
+		"throw_in_hook":                &PanicInHookConfigFactory{},
+		"panic_in_destroy":             &PanicInDestroyConfigFactory{},
 	})
 }
 
@@ -306,6 +309,279 @@ func (f *FailedCreateDataReaderFilter) OnResponseHeaders(headers shared.HeaderMa
 	headers.Set("create-data-key", key)
 	headers.Set("create-data", data)
 	return shared.HeadersStatusContinue
+}
+
+// -----------------------------------------------------------------------------
+// PanicInHook
+// -----------------------------------------------------------------------------
+
+// PanicInHookConfigFactory is the Go counterpart of the C++ module's throw_in_hook filter, and is
+// registered under the same name so that both run the same tests. Its filter panics in the hook
+// that the configuration names. The comment on the C++ ThrowInHookFilter describes the
+// configurations and the counters.
+type PanicInHookConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *PanicInHookConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	config []byte) (shared.HttpFilterFactory, error) {
+	afterPanic, result := handle.DefineCounter("throw_in_hook_after_throw_total")
+	assertEq(result, shared.MetricsSuccess, "after_throw")
+	destroyed, result := handle.DefineCounter("throw_in_hook_destroyed_total")
+	assertEq(result, shared.MetricsSuccess, "destroyed")
+	held, result := handle.DefineCounter("throw_in_hook_held_total")
+	assertEq(result, shared.MetricsSuccess, "held")
+	return &PanicInHookFilterFactory{
+		hook: string(config), afterPanic: afterPanic, destroyed: destroyed, held: held}, nil
+}
+
+type PanicInHookFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+	hook       string
+	afterPanic shared.MetricID
+	destroyed  shared.MetricID
+	held       shared.MetricID
+}
+
+func (f *PanicInHookFilterFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
+	return &PanicInHookFilter{handle: handle, config: f}
+}
+
+type PanicInHookFilter struct {
+	handle   shared.HttpFilterHandle
+	config   *PanicInHookFilterFactory
+	panicked bool
+	off      bool
+	streamID uint64
+}
+
+func (p *PanicInHookFilter) reached(hook string) {
+	if p.off {
+		return
+	}
+	if p.panicked {
+		p.handle.IncrementCounterValue(p.config.afterPanic, 1)
+	}
+	if hook == p.config.hook {
+		p.panicked = true
+		panic("throw_in_hook: panicked on purpose")
+	}
+}
+
+func (p *PanicInHookFilter) resetCalloutStream() {
+	if p.streamID != 0 {
+		p.handle.ResetHttpStream(p.streamID)
+	}
+}
+
+// holds says whether the filter stops the hook that calls it, for the configurations that hold a
+// part of the stream until the high watermark hook.
+func (p *PanicInHookFilter) holds(hooks ...string) bool {
+	for _, hook := range hooks {
+		if hook == p.config.hook && !p.off {
+			p.handle.IncrementCounterValue(p.config.held, 1)
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PanicInHookFilter) OnRequestHeaders(headers shared.HeaderMap,
+	_ bool) shared.HeadersStatus {
+	if headers.GetOne("throw-in-hook").ToUnsafeString() == "off" {
+		p.off = true
+		return shared.HeadersStatusContinue
+	}
+	p.reached("request_headers")
+	hook := p.config.hook
+	resetsStream := strings.HasPrefix(hook, "http_stream_reset_in_")
+	switch {
+	case hook == "scheduled":
+		p.handle.GetScheduler().Schedule(func() { p.reached("scheduled") })
+		return shared.HeadersStatusStop
+	case hook == "http_callout_done":
+		p.handle.HttpCallout("cluster_0", [][2]string{
+			{":method", "GET"}, {":path", "/callout"}, {":authority", "callout"}}, nil, 5000, p)
+		return shared.HeadersStatusStop
+	case strings.HasPrefix(hook, "http_stream_"):
+		cluster := "cluster_0"
+		if strings.HasPrefix(hook, "http_stream_reset_in_watermark") {
+			cluster = "cluster_1"
+		}
+		_, p.streamID = p.handle.StartHttpStream(cluster, [][2]string{
+			{":method", "POST"}, {":path", "/stream"}, {":authority", "callout"}},
+			nil, !resetsStream, 5000, p)
+		if !resetsStream {
+			return shared.HeadersStatusStop
+		}
+	}
+	switch hook {
+	case "http_stream_reset_in_request_headers":
+		p.resetCalloutStream()
+	case "downstream_watermark", "http_stream_reset_in_watermark",
+		"http_stream_reset_in_watermark_then_continue", "continue_response_in_watermark":
+		p.handle.SetDownstreamWatermarkCallbacks(p)
+	case "request_headers_after_local_reply", "local_reply",
+		"http_stream_reset_in_own_local_reply", "http_stream_reset_in_own_local_reply_and_reset":
+		p.handle.SendLocalResponse(403, nil, []byte("denied"), "throw_in_hook_denied")
+		p.reached("request_headers_after_local_reply")
+	}
+	return shared.HeadersStatusContinue
+}
+
+func (p *PanicInHookFilter) OnRequestBody(shared.BodyBuffer, bool) shared.BodyStatus {
+	p.reached("request_body")
+	if p.holds("http_stream_reset_in_watermark_then_continue") {
+		return shared.BodyStatusStopAndBuffer
+	}
+	return shared.BodyStatusContinue
+}
+
+func (p *PanicInHookFilter) OnRequestTrailers(shared.HeaderMap) shared.TrailersStatus {
+	p.reached("request_trailers")
+	return shared.TrailersStatusContinue
+}
+
+func (p *PanicInHookFilter) OnResponseHeaders(shared.HeaderMap, bool) shared.HeadersStatus {
+	p.reached("response_headers")
+	if p.holds("http_stream_reset_in_watermark_then_continue", "continue_response_in_watermark") {
+		return shared.HeadersStatusStop
+	}
+	return shared.HeadersStatusContinue
+}
+
+func (p *PanicInHookFilter) OnResponseBody(shared.BodyBuffer, bool) shared.BodyStatus {
+	p.reached("response_body")
+	return shared.BodyStatusContinue
+}
+
+func (p *PanicInHookFilter) OnResponseTrailers(shared.HeaderMap) shared.TrailersStatus {
+	p.reached("response_trailers")
+	return shared.TrailersStatusContinue
+}
+
+func (p *PanicInHookFilter) OnLocalReply(uint32, shared.UnsafeEnvoyBuffer,
+	bool) shared.LocalReplyStatus {
+	p.reached("local_reply")
+	switch p.config.hook {
+	case "http_stream_reset_in_local_reply", "http_stream_reset_in_own_local_reply":
+		p.resetCalloutStream()
+	case "http_stream_reset_in_own_local_reply_and_reset":
+		p.resetCalloutStream()
+		return shared.LocalReplyStatusContinueAndResetStream
+	}
+	return shared.LocalReplyStatusContinue
+}
+
+func (p *PanicInHookFilter) OnAboveWriteBufferHighWatermark() {
+	p.reached("downstream_watermark")
+	switch p.config.hook {
+	case "http_stream_reset_in_watermark":
+		p.resetCalloutStream()
+	case "http_stream_reset_in_watermark_then_continue":
+		p.resetCalloutStream()
+		p.handle.ContinueRequest()
+		p.handle.ContinueResponse()
+		p.handle.SendResponseHeaders([][2]string{{":status", "200"}}, false)
+		p.handle.SendResponseData([]byte("late"), false)
+		p.handle.SendResponseTrailers([][2]string{{"late", "true"}})
+		p.handle.SendLocalResponse(200, nil, []byte("late"), "late")
+		p.handle.RecreateStream(nil)
+	case "continue_response_in_watermark":
+		p.handle.ContinueResponse()
+	}
+}
+
+func (p *PanicInHookFilter) OnBelowWriteBufferLowWatermark() {}
+
+func (p *PanicInHookFilter) OnHttpCalloutDone(uint64, shared.HttpCalloutResult,
+	[][2]shared.UnsafeEnvoyBuffer, []shared.UnsafeEnvoyBuffer) {
+	p.reached("http_callout_done")
+}
+
+func (p *PanicInHookFilter) OnHttpStreamHeaders(uint64, [][2]shared.UnsafeEnvoyBuffer, bool) {
+	p.reached("http_stream_headers")
+}
+
+func (p *PanicInHookFilter) OnHttpStreamData(uint64, []shared.UnsafeEnvoyBuffer, bool) {
+	p.reached("http_stream_data")
+}
+
+func (p *PanicInHookFilter) OnHttpStreamTrailers(uint64, [][2]shared.UnsafeEnvoyBuffer) {
+	p.reached("http_stream_trailers")
+}
+
+func (p *PanicInHookFilter) OnHttpStreamComplete(uint64) {
+	p.reached("http_stream_complete")
+}
+
+func (p *PanicInHookFilter) OnHttpStreamReset(uint64, shared.HttpStreamResetReason) {
+	p.streamID = 0
+	// The hooks that reset the stream name where they do it, and the reset hook panics for each.
+	if strings.HasPrefix(p.config.hook, "http_stream_reset_in_") {
+		p.reached(p.config.hook)
+	}
+}
+
+func (p *PanicInHookFilter) OnStreamComplete() {
+	p.reached("stream_complete")
+}
+
+func (p *PanicInHookFilter) OnDestroy() {
+	p.handle.IncrementCounterValue(p.config.destroyed, 1)
+	// Force the GC to release the scheduler and related C resources.
+	runtime.GC()
+}
+
+// PanicInDestroyConfigFactory builds a filter whose OnDestroy panics, and whose response says
+// whether the filter of the previous stream has been released since.
+type PanicInDestroyConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *PanicInDestroyConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	_ []byte) (shared.HttpFilterFactory, error) {
+	destroyed, result := handle.DefineCounter("panic_in_destroy_total")
+	assertEq(result, shared.MetricsSuccess, "destroyed")
+	return &PanicInDestroyFilterFactory{destroyed: destroyed}, nil
+}
+
+type PanicInDestroyFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+	destroyed shared.MetricID
+	// The test sends its streams one at a time on one worker, so this needs no lock.
+	previous *weak.Pointer[PanicInDestroyFilter]
+}
+
+func (f *PanicInDestroyFilterFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
+	filter := &PanicInDestroyFilter{handle: handle, destroyed: f.destroyed, previous: "none"}
+	if f.previous != nil {
+		runtime.GC()
+		filter.previous = "released"
+		if f.previous.Value() != nil {
+			filter.previous = "leaked"
+		}
+	}
+	pointer := weak.Make(filter)
+	f.previous = &pointer
+	return filter
+}
+
+type PanicInDestroyFilter struct {
+	shared.EmptyHttpFilter
+	handle    shared.HttpFilterHandle
+	destroyed shared.MetricID
+	previous  string
+}
+
+func (p *PanicInDestroyFilter) OnRequestHeaders(shared.HeaderMap, bool) shared.HeadersStatus {
+	p.handle.SendLocalResponse(200, [][2]string{{"previous-filter", p.previous}}, nil, "")
+	return shared.HeadersStatusStop
+}
+
+func (p *PanicInDestroyFilter) OnDestroy() {
+	p.handle.IncrementCounterValue(p.destroyed, 1)
+	panic("panic_in_destroy: panicked on purpose")
 }
 
 // -----------------------------------------------------------------------------

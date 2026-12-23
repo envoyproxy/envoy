@@ -171,10 +171,27 @@ filter_config:
     initialize();
   }
 
-  void expectCppRequestHookExceptionSendsA500(const std::string& hook);
-  void expectCppHookExceptionResetsTheStream(const std::string& hook);
-  void expectNoCppHookAfterThrow(uint64_t after_throw);
+  // Why the tests of the throw_in_hook filter, which panics rather than throws in Go, cannot run
+  // with this module, or empty if they can.
+  std::string throwInHookSkipReason() {
+#ifdef __APPLE__
+    if (GetParam() == "go") {
+      return "Go module deadlocks server teardown on macOS, see #46905";
+    }
+#endif
+    return GetParam() == "cpp" || GetParam() == "go"
+               ? ""
+               : "the throw_in_hook filter is only in the cpp and go test modules";
+  }
+  std::string hookFailureLog() {
+    return GetParam() == "go" ? "recovered panic at the ABI boundary"
+                              : "caught exception at the ABI boundary";
+  }
+  void expectRequestHookExceptionSendsA500(const std::string& hook);
+  void expectHookExceptionResetsTheStream(const std::string& hook);
+  void expectNoHookAfterThrow(uint64_t after_throw);
   IntegrationStreamDecoderPtr sendRequestAboveTheWatermark(const std::string& hook);
+  IntegrationStreamDecoderPtr holdAStreamUntilTheWatermark(const std::string& hook, uint64_t held);
 
   // Whether initializeFilter adds cluster_1, a copy of cluster_0 on a second upstream.
   bool add_cluster_1_ = false;
@@ -429,18 +446,18 @@ TEST_P(DynamicModulesIntegrationTest, HttpFilterConstructorExceptionFailsClosed)
   EXPECT_EQ("500", response->headers().Status()->value().getStringView());
 }
 
-// A C++ filter that throws from a request hook gets a 500, which carries the response code details
-// dynamic_module_filter_exception.
-void DynamicModulesIntegrationTest::expectCppRequestHookExceptionSendsA500(
-    const std::string& hook) {
+// A filter that throws, or panics in Go, from a request hook gets a 500, which carries the response
+// code details dynamic_module_filter_exception or dynamic_module_filter_panic.
+void DynamicModulesIntegrationTest::expectRequestHookExceptionSendsA500(const std::string& hook) {
   initializeFilter("throw_in_hook", hook);
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   const Http::TestRequestHeaderMapImpl request_headers{
       {":method", "POST"}, {":path", "/"}, {":scheme", "http"}, {":authority", "host"}};
+  const std::string failure = GetParam() == "go" ? "panic" : "exception";
   IntegrationStreamDecoderPtr response;
   EXPECT_LOG_CONTAINS_ALL_OF(
-      Envoy::ExpectedLogMessages({{"error", "caught exception at the ABI boundary"},
-                                  {"debug", "dynamic_module_filter_exception"}}),
+      Envoy::ExpectedLogMessages(
+          {{"error", hookFailureLog()}, {"debug", "dynamic_module_filter_" + failure}}),
       {
         if (hook == "request_trailers") {
           auto encoder_decoder = codec_client_->startRequest(request_headers);
@@ -458,40 +475,38 @@ void DynamicModulesIntegrationTest::expectCppRequestHookExceptionSendsA500(
 
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("500", response->headers().Status()->value().getStringView());
-  EXPECT_EQ("Internal Server Error: filter exception", response->body());
-  expectNoCppHookAfterThrow(0);
+  EXPECT_EQ("Internal Server Error: filter " + failure, response->body());
+  expectNoHookAfterThrow(0);
 }
 
-// A C++ filter that throws from a response hook or an asynchronous hook resets the stream, since a
+// A filter that throws from a response hook or an asynchronous hook resets the stream, since a
 // response may already be on its way downstream.
-void DynamicModulesIntegrationTest::expectCppHookExceptionResetsTheStream(const std::string& hook) {
+void DynamicModulesIntegrationTest::expectHookExceptionResetsTheStream(const std::string& hook) {
   initializeFilter("throw_in_hook", hook);
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   IntegrationStreamDecoderPtr response;
-  EXPECT_LOG_CONTAINS_ALL_OF(
-      Envoy::ExpectedLogMessages({{"error", "caught exception at the ABI boundary"}}), {
-        response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
-        if (hook != "scheduled") {
-          // The callout or the request reaches the upstream, which answers it.
-          waitForNextUpstreamRequest();
-          upstream_request_->encodeHeaders(default_response_headers_, false);
-          if (hook == "response_trailers") {
-            upstream_request_->encodeData(10, false);
-            upstream_request_->encodeTrailers(
-                Http::TestResponseTrailerMapImpl{{"trailer", "value"}});
-          } else {
-            upstream_request_->encodeData(10, true);
-          }
-        }
-        ASSERT_TRUE(response->waitForReset());
-      });
+  EXPECT_LOG_CONTAINS_ALL_OF(Envoy::ExpectedLogMessages({{"error", hookFailureLog()}}), {
+    response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    if (hook != "scheduled") {
+      // The callout or the request reaches the upstream, which answers it.
+      waitForNextUpstreamRequest();
+      upstream_request_->encodeHeaders(default_response_headers_, false);
+      if (hook == "response_trailers" || hook == "http_stream_trailers") {
+        upstream_request_->encodeData(10, false);
+        upstream_request_->encodeTrailers(Http::TestResponseTrailerMapImpl{{"trailer", "value"}});
+      } else {
+        upstream_request_->encodeData(10, true);
+      }
+    }
+    ASSERT_TRUE(response->waitForReset());
+  });
   EXPECT_FALSE(response->complete());
-  expectNoCppHookAfterThrow(0);
+  expectNoHookAfterThrow(0);
 }
 
 // Waits until Envoy destroyed the filter, which is after every hook of the stream ran, and checks
 // how many hooks ran after the filter threw.
-void DynamicModulesIntegrationTest::expectNoCppHookAfterThrow(uint64_t after_throw) {
+void DynamicModulesIntegrationTest::expectNoHookAfterThrow(uint64_t after_throw) {
   test_server_->waitForCounter("dynamicmodulescustom.throw_in_hook_destroyed_total",
                                testing::Eq(1));
   EXPECT_EQ(after_throw,
@@ -500,33 +515,34 @@ void DynamicModulesIntegrationTest::expectNoCppHookAfterThrow(uint64_t after_thr
 
 // The SDK stops the request headers when the hook throws, so a later hook cannot continue
 // them and they never reach the upstream.
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterRequestHeadersExceptionSendsA500) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterRequestHeadersExceptionSendsA500) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppRequestHookExceptionSendsA500("request_headers");
+  expectRequestHookExceptionSendsA500("request_headers");
   EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
 }
 
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterRequestBodyExceptionSendsA500) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterRequestBodyExceptionSendsA500) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppRequestHookExceptionSendsA500("request_body");
+  expectRequestHookExceptionSendsA500("request_body");
 }
 
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterRequestTrailersExceptionSendsA500) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterRequestTrailersExceptionSendsA500) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppRequestHookExceptionSendsA500("request_trailers");
+  expectRequestHookExceptionSendsA500("request_trailers");
 }
 
 // A request hook that throws after the filter sent its own local reply keeps that reply, and the
-// filter is not called again.
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionAfterLocalReplyKeepsTheReply) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+// filter is not called again. Envoy ignores a second local reply here, so this does not show that
+// the SDK sends none.
+TEST_P(DynamicModulesIntegrationTest, HttpFilterExceptionAfterLocalReplyKeepsTheReply) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
   initializeFilter("throw_in_hook", "request_headers_after_local_reply");
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
@@ -536,14 +552,14 @@ TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionAfterLocalReplyKeeps
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("403", response->headers().Status()->value().getStringView());
   EXPECT_EQ("denied", response->body());
-  expectNoCppHookAfterThrow(0);
+  expectNoHookAfterThrow(0);
 }
 
 // A throw in the local reply hook is only logged, and the filter keeps running: the request headers
 // hook that sent the reply goes on, and the stream complete hook still runs.
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterLocalReplyExceptionKeepsTheFilterRunning) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterLocalReplyExceptionKeepsTheFilterRunning) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
   initializeFilter("throw_in_hook", "local_reply");
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
@@ -552,52 +568,51 @@ TEST_P(DynamicModulesIntegrationTest, CppHttpFilterLocalReplyExceptionKeepsTheFi
 
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("403", response->headers().Status()->value().getStringView());
-  expectNoCppHookAfterThrow(2);
+  expectNoHookAfterThrow(2);
 }
 
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterResponseHeadersExceptionResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterResponseHeadersExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppHookExceptionResetsTheStream("response_headers");
+  expectHookExceptionResetsTheStream("response_headers");
 }
 
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterResponseBodyExceptionResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterResponseBodyExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppHookExceptionResetsTheStream("response_body");
+  expectHookExceptionResetsTheStream("response_body");
 }
 
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterResponseTrailersExceptionResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterResponseTrailersExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppHookExceptionResetsTheStream("response_trailers");
+  expectHookExceptionResetsTheStream("response_trailers");
 }
 
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterScheduledExceptionResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterScheduledExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppHookExceptionResetsTheStream("scheduled");
+  expectHookExceptionResetsTheStream("scheduled");
 }
 
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterCalloutDoneExceptionResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterCalloutDoneExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppHookExceptionResetsTheStream("http_callout_done");
+  expectHookExceptionResetsTheStream("http_callout_done");
 }
 
 // A callout stream hook that throws while the filter handles the local reply of another filter
 // cannot reset the stream from there, so the local reply hook resets it, rather than leaving the
 // failed filter to hold that reply. Here the route's direct response is that reply, and the filter
 // resets its callout stream from the local reply hook, whose reset hook throws.
-TEST_P(DynamicModulesIntegrationTest,
-       CppHttpFilterExceptionInsideAnotherLocalReplyResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterExceptionInsideAnotherLocalReplyResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
   config_helper_.addConfigModifier(
       [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -614,15 +629,15 @@ TEST_P(DynamicModulesIntegrationTest,
   ASSERT_TRUE(response->waitForReset());
 
   EXPECT_FALSE(response->complete());
-  expectNoCppHookAfterThrow(0);
+  expectNoHookAfterThrow(0);
 }
 
 // A callout stream hook that throws inside the local reply hook of the filter's own reply leaves
 // that reply to go out. The request headers hook that sent it goes on after the throw, which the
 // counter sees once.
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionInsideItsOwnLocalReplyKeepsTheReply) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterExceptionInsideItsOwnLocalReplyKeepsTheReply) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
   initializeFilter("throw_in_hook", "http_stream_reset_in_own_local_reply");
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
@@ -632,14 +647,14 @@ TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionInsideItsOwnLocalRep
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("403", response->headers().Status()->value().getStringView());
   EXPECT_EQ("denied", response->body());
-  expectNoCppHookAfterThrow(1);
+  expectNoHookAfterThrow(1);
 }
 
 // The same, when the module's local reply hook also asks for a reset, which the SDK keeps.
 TEST_P(DynamicModulesIntegrationTest,
-       CppHttpFilterExceptionInsideItsOwnLocalReplyKeepsTheModuleReset) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+       HttpFilterExceptionInsideItsOwnLocalReplyKeepsTheModuleReset) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
   initializeFilter("throw_in_hook", "http_stream_reset_in_own_local_reply_and_reset");
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
@@ -647,14 +662,14 @@ TEST_P(DynamicModulesIntegrationTest,
   ASSERT_TRUE(response->waitForReset());
 
   EXPECT_FALSE(response->complete());
-  expectNoCppHookAfterThrow(1);
+  expectNoHookAfterThrow(1);
 }
 
 // A callout stream hook that throws while the request headers hook resets that stream resets the
 // downstream stream.
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterNestedExceptionInRequestHeadersResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterNestedExceptionInRequestHeadersResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
   initializeFilter("throw_in_hook", "http_stream_reset_in_request_headers");
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
@@ -662,14 +677,35 @@ TEST_P(DynamicModulesIntegrationTest, CppHttpFilterNestedExceptionInRequestHeade
   ASSERT_TRUE(response->waitForReset());
 
   EXPECT_FALSE(response->complete());
-  expectNoCppHookAfterThrow(0);
+  expectNoHookAfterThrow(0);
 }
 
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterCalloutStreamHeadersExceptionResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterCalloutStreamHeadersExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
-  expectCppHookExceptionResetsTheStream("http_stream_headers");
+  expectHookExceptionResetsTheStream("http_stream_headers");
+}
+
+TEST_P(DynamicModulesIntegrationTest, HttpFilterCalloutStreamDataExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
+  }
+  expectHookExceptionResetsTheStream("http_stream_data");
+}
+
+TEST_P(DynamicModulesIntegrationTest, HttpFilterCalloutStreamTrailersExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
+  }
+  expectHookExceptionResetsTheStream("http_stream_trailers");
+}
+
+TEST_P(DynamicModulesIntegrationTest, HttpFilterCalloutStreamCompleteExceptionResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
+  }
+  expectHookExceptionResetsTheStream("http_stream_complete");
 }
 
 // Sets a small buffer limit and adds cluster_1 on a second upstream for the callout streams, then
@@ -690,9 +726,9 @@ DynamicModulesIntegrationTest::sendRequestAboveTheWatermark(const std::string& h
 }
 
 // A throw in the high watermark hook is only logged, and the response completes.
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterWatermarkExceptionKeepsTheFilterRunning) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterWatermarkExceptionKeepsTheFilterRunning) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
   auto response = sendRequestAboveTheWatermark("downstream_watermark");
   ASSERT_TRUE(response->waitForEndStream());
@@ -708,15 +744,128 @@ TEST_P(DynamicModulesIntegrationTest, CppHttpFilterWatermarkExceptionKeepsTheFil
 
 // A callout stream hook that throws inside the high watermark hook cannot end the stream there, so
 // the SDK resets it from a scheduled event.
-TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionInsideAWatermarkHookResetsTheStream) {
-  if (GetParam() != "cpp") {
-    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+TEST_P(DynamicModulesIntegrationTest, HttpFilterExceptionInsideAWatermarkHookResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
   }
   auto response = sendRequestAboveTheWatermark("http_stream_reset_in_watermark");
   ASSERT_TRUE(response->waitForReset());
 
   EXPECT_FALSE(response->complete());
-  expectNoCppHookAfterThrow(0);
+  expectNoHookAfterThrow(0);
+}
+
+// Sends a request that the throw_in_hook filter configured with hook holds in as many hooks as held
+// says, then takes the connection above its high watermark with the response of a second stream
+// that the filter ignores. Envoy runs the watermark hooks of every stream of the connection from
+// that write, so the hook of the held stream runs in it. Returns the held stream's response once
+// Envoy reset the stream.
+IntegrationStreamDecoderPtr
+DynamicModulesIntegrationTest::holdAStreamUntilTheWatermark(const std::string& hook,
+                                                            uint64_t held) {
+  setUpstreamCount(2);
+  add_cluster_1_ = true;
+  config_helper_.setBufferLimits(1024, 1024);
+  initializeFilter("throw_in_hook", hook);
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto held_response = codec_client_->makeRequestWithBody(default_request_headers_, 10);
+  EXPECT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  EXPECT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  EXPECT_TRUE(upstream_request_->waitForHeadersComplete());
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  test_server_->waitForCounter("dynamicmodulescustom.throw_in_hook_held_total", testing::Eq(held));
+
+  Http::TestRequestHeaderMapImpl large_request_headers = default_request_headers_;
+  large_request_headers.addCopy("throw-in-hook", "off");
+  auto large_response = codec_client_->makeHeaderOnlyRequest(large_request_headers);
+  FakeStreamPtr large_upstream_request;
+  EXPECT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, large_upstream_request));
+  EXPECT_TRUE(large_upstream_request->waitForEndStream(*dispatcher_));
+  large_upstream_request->encodeHeaders(default_response_headers_, false);
+  large_upstream_request->encodeData(64 * 1024, true);
+
+  EXPECT_TRUE(held_response->waitForReset());
+  EXPECT_TRUE(large_response->waitForEndStream());
+  EXPECT_EQ(64 * 1024, large_response->body().size());
+  EXPECT_TRUE(upstream_request_->waitForReset());
+  return held_response;
+}
+
+// The high watermark hook of one filter continues the response, and the response headers hook of
+// the next filter throws inside it. The stream is reset from a scheduled event, although the filter
+// that failed is not the one whose watermark hook is running.
+TEST_P(DynamicModulesIntegrationTest,
+       HttpFilterExceptionInsideTheWatermarkHookOfAnotherFilterResetsTheStream) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
+  }
+  // Prepended first, so that it is the first of the two on the response path.
+  config_helper_.prependFilter(R"EOF(
+name: envoy.extensions.filters.http.dynamic_modules.continue_response
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+  dynamic_module_config:
+    name: http_integration_test
+  filter_name: throw_in_hook
+  filter_config:
+    "@type": type.googleapis.com/google.protobuf.StringValue
+    value: continue_response_in_watermark
+)EOF");
+  IntegrationStreamDecoderPtr response;
+  EXPECT_LOG_CONTAINS("error", hookFailureLog(),
+                      response = holdAStreamUntilTheWatermark("response_headers", 1););
+
+  EXPECT_FALSE(response->complete());
+  // Only the second stream's response headers went downstream.
+  EXPECT_EQ(1, test_server_->counter("http.config_test.downstream_rq_2xx")->value());
+  // Two filters on each of the two streams.
+  test_server_->waitForCounter("dynamicmodulescustom.throw_in_hook_destroyed_total",
+                               testing::Eq(4));
+  EXPECT_EQ(0,
+            test_server_->counter("dynamicmodulescustom.throw_in_hook_after_throw_total")->value());
+}
+
+// A filter that failed inside its own high watermark hook cannot release the request body and the
+// response headers that it holds, send a response or recreate the stream from the rest of that
+// hook.
+TEST_P(DynamicModulesIntegrationTest, HttpFilterFailedInAWatermarkHookReleasesNothing) {
+  if (!throwInHookSkipReason().empty()) {
+    GTEST_SKIP() << throwInHookSkipReason();
+  }
+  auto response = holdAStreamUntilTheWatermark("http_stream_reset_in_watermark_then_continue", 2);
+
+  EXPECT_FALSE(response->complete());
+  // Only the second stream's response headers went downstream.
+  EXPECT_EQ(1, test_server_->counter("http.config_test.downstream_rq_2xx")->value());
+  EXPECT_EQ(0, upstream_request_->bodyLength());
+  test_server_->waitForCounter("dynamicmodulescustom.throw_in_hook_destroyed_total",
+                               testing::Eq(2));
+  EXPECT_EQ(0,
+            test_server_->counter("dynamicmodulescustom.throw_in_hook_after_throw_total")->value());
+}
+
+// A Go filter whose OnDestroy panics is released all the same.
+TEST_P(DynamicModulesIntegrationTest, GoHttpFilterDestroyPanicReleasesTheFilter) {
+#ifdef __APPLE__
+  if (GetParam() == "go") {
+    GTEST_SKIP() << "Go module deadlocks server teardown on macOS, see #46905";
+  }
+#endif
+  if (GetParam() != "go") {
+    GTEST_SKIP() << "the panic_in_destroy filter is only in the go test module";
+  }
+  initializeFilter("panic_in_destroy");
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  for (const auto& [streams, previous] :
+       std::vector<std::pair<uint64_t, std::string>>{{1, "none"}, {2, "released"}}) {
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(response->waitForEndStream());
+    const auto header = response->headers().get(Http::LowerCaseString("previous-filter"));
+    ASSERT_EQ(1, header.size());
+    EXPECT_EQ(previous, header[0]->value().getStringView());
+    test_server_->waitForCounter("dynamicmodulescustom.panic_in_destroy_total",
+                                 testing::Eq(streams));
+  }
 }
 
 TEST_P(DynamicModulesIntegrationTest, GenericSecretCallbacks) {
