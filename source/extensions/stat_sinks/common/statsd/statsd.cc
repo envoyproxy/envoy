@@ -43,43 +43,66 @@ void UdpStatsdSink::WriterImpl::writeBuffer(Buffer::Instance& data) {
   Network::Utility::writeToSocket(*io_handle_, data, nullptr, *parent_.server_address_);
 }
 
+std::optional<double> scaledTimerMilliseconds(const Stats::Histogram& histogram, uint64_t value,
+                                              bool scale_by_unit) {
+  if (!scale_by_unit) {
+    return std::nullopt;
+  }
+  switch (histogram.unit()) {
+  case Stats::Histogram::Unit::Nanoseconds:
+    return static_cast<double>(value) / 1000000.0;
+  case Stats::Histogram::Unit::Microseconds:
+    return static_cast<double>(value) / 1000.0;
+  case Stats::Histogram::Unit::Milliseconds:
+  case Stats::Histogram::Unit::Unspecified:
+  case Stats::Histogram::Unit::Bytes:
+  case Stats::Histogram::Unit::Percent:
+  case Stats::Histogram::Unit::Null:
+    return std::nullopt;
+  }
+  PANIC_DUE_TO_CORRUPT_ENUM;
+}
+
 UdpStatsdSink::UdpStatsdSink(ThreadLocal::SlotAllocator& tls,
                              Network::Address::InstanceConstSharedPtr address, const bool use_tag,
                              const std::string& prefix, std::optional<uint64_t> buffer_size,
-                             const Statsd::TagFormat& tag_format)
+                             const Statsd::TagFormat& tag_format, const bool scale_histogram_units)
     : tls_(tls.allocateSlot()), server_address_(std::move(address)), use_tag_(use_tag),
       prefix_(prefix.empty() ? Statsd::getDefaultPrefix() : prefix),
-      buffer_size_(buffer_size.value_or(0)), tag_format_(tag_format) {
+      buffer_size_(buffer_size.value_or(0)), tag_format_(tag_format),
+      scale_histogram_units_(scale_histogram_units) {
   tls_->set([this](Event::Dispatcher&) -> ThreadLocal::ThreadLocalObjectSharedPtr {
     return std::make_shared<WriterImpl>(*this);
   });
 }
 
-void UdpStatsdSink::flush(Stats::MetricSnapshot& snapshot) {
+void UdpStatsdSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) {
   Writer& writer = tls_->getTyped<Writer>();
   Buffer::OwnedImpl buffer;
 
   for (const auto& counter : snapshot.counters()) {
     if (counter.counter_.get().used()) {
-      const std::string counter_str = buildMessage(counter.counter_.get(), counter.delta_, "|c");
+      const std::string counter_str =
+          buildMessage(counter.counter_.get(), counter.delta_, "|c", fixed_tags);
       writeBuffer(buffer, writer, counter_str);
     }
   }
 
   for (const auto& counter : snapshot.hostCounters()) {
-    const std::string counter_str = buildMessage(counter, counter.delta(), "|c");
+    const std::string counter_str = buildMessage(counter, counter.delta(), "|c", fixed_tags);
     writeBuffer(buffer, writer, counter_str);
   }
 
   for (const auto& gauge : snapshot.gauges()) {
     if (gauge.get().used()) {
-      const std::string gauge_str = buildMessage(gauge.get(), gauge.get().value(), "|g");
+      const std::string gauge_str =
+          buildMessage(gauge.get(), gauge.get().value(), "|g", fixed_tags);
       writeBuffer(buffer, writer, gauge_str);
     }
   }
 
   for (const auto& gauge : snapshot.hostGauges()) {
-    const std::string gauge_str = buildMessage(gauge, gauge.value(), "|g");
+    const std::string gauge_str = buildMessage(gauge, gauge.value(), "|g", fixed_tags);
     writeBuffer(buffer, writer, gauge_str);
   }
 
@@ -114,13 +137,11 @@ void UdpStatsdSink::flushBuffer(Buffer::OwnedImpl& buffer, Writer& writer) const
   buffer.drain(buffer.length());
 }
 
-void UdpStatsdSink::onHistogramComplete(const Stats::Histogram& histogram, uint64_t value) {
-  // For statsd histograms are all timers in milliseconds, Envoy histograms are however
-  // not necessarily timers in milliseconds, for Envoy histograms suffixed with their corresponding
-  // SI unit symbol this is acceptable, but for histograms without a suffix, especially those which
-  // are timers but record in units other than milliseconds, it may make sense to scale the value to
-  // milliseconds here and potentially suffix the names accordingly (minus the pre-existing ones for
-  // backwards compatibility).
+void UdpStatsdSink::onHistogramComplete(const Stats::Histogram& histogram, uint64_t value,
+                                        Stats::TagSpan fixed_tags) {
+  // For statsd histograms are all timers in milliseconds except percents. Envoy histograms are not
+  // necessarily timers in milliseconds, so samples are scaled according to the histogram's unit
+  // where one is declared; see scaledTimerMilliseconds().
   std::string message;
   if (histogram.unit() == Stats::Histogram::Unit::Percent) {
     // 32-bit floating point values should have plenty of range for these values, and are faster to
@@ -128,16 +149,26 @@ void UdpStatsdSink::onHistogramComplete(const Stats::Histogram& histogram, uint6
     constexpr float divisor = Stats::Histogram::PercentScale;
     const float float_value = value;
     const float scaled = float_value / divisor;
-    message = buildMessage(histogram, scaled, "|h");
+    message = buildMessage(histogram, scaled, "|h", fixed_tags);
   } else {
-    message = buildMessage(histogram, std::chrono::milliseconds(value).count(), "|ms");
+    const std::optional<double> scaled =
+        Statsd::scaledTimerMilliseconds(histogram, value, scale_histogram_units_);
+    if (scaled.has_value()) {
+      // Format with the shortest round-trip representation: absl::StrCat would render a double
+      // with six significant digits and scientific notation for large values.
+      message = buildMessage(histogram, fmt::format("{}", *scaled), "|ms", fixed_tags);
+    } else {
+      // Unscaled samples keep their integer representation.
+      message = buildMessage(histogram, value, "|ms", fixed_tags);
+    }
   }
   tls_->getTyped<Writer>().write(message);
 }
 
 template <class StatType, typename ValueType>
 const std::string UdpStatsdSink::buildMessage(const StatType& metric, ValueType value,
-                                              const std::string& type) const {
+                                              const std::string& type,
+                                              Stats::TagSpan fixed_tags) const {
   switch (tag_format_.tag_position) {
   case Statsd::TagPosition::TagAfterValue: {
     const std::string message = absl::StrCat(
@@ -146,7 +177,7 @@ const std::string UdpStatsdSink::buildMessage(const StatType& metric, ValueType 
         // value and type
         ":", value, type,
         // tags
-        buildTagStr(metric.tags()));
+        buildTagStr(metric.tags(), fixed_tags));
     return message;
   }
 
@@ -155,7 +186,7 @@ const std::string UdpStatsdSink::buildMessage(const StatType& metric, ValueType 
         // metric name
         prefix_, ".", getName(metric),
         // tags
-        buildTagStr(metric.tags()),
+        buildTagStr(metric.tags(), fixed_tags),
         // value and type
         ":", value, type);
     return message;
@@ -172,14 +203,21 @@ template <class StatType> const std::string UdpStatsdSink::getName(const StatTyp
   }
 }
 
-const std::string UdpStatsdSink::buildTagStr(const std::vector<Stats::Tag>& tags) const {
-  if (!use_tag_ || tags.empty()) {
+const std::string UdpStatsdSink::buildTagStr(Stats::TagSpan metric_tags,
+                                             Stats::TagSpan fixed_tags) const {
+  if (!use_tag_ || (metric_tags.empty() && fixed_tags.empty())) {
     return "";
   }
 
   std::vector<std::string> tag_strings;
-  tag_strings.reserve(tags.size());
-  for (const Stats::Tag& tag : tags) {
+  tag_strings.reserve(fixed_tags.size() + metric_tags.size());
+  // The fixed tags come first, skipping those the metric overrides with its own tag.
+  for (const Stats::Tag& fixed_tag : fixed_tags) {
+    if (!Stats::hasTag(metric_tags, fixed_tag.name_)) {
+      tag_strings.emplace_back(fixed_tag.name_ + tag_format_.assign + fixed_tag.value_);
+    }
+  }
+  for (const Stats::Tag& tag : metric_tags) {
     tag_strings.emplace_back(tag.name_ + tag_format_.assign + tag.value_);
   }
   return tag_format_.start + absl::StrJoin(tag_strings, tag_format_.separator);
@@ -188,8 +226,10 @@ const std::string UdpStatsdSink::buildTagStr(const std::vector<Stats::Tag>& tags
 TcpStatsdSink::TcpStatsdSink(const LocalInfo::LocalInfo& local_info,
                              const std::string& cluster_name, ThreadLocal::SlotAllocator& tls,
                              Upstream::ClusterManager& cluster_manager, Stats::Scope& scope,
-                             absl::Status& creation_status, const std::string& prefix)
-    : prefix_(prefix.empty() ? Statsd::getDefaultPrefix() : prefix), tls_(tls.allocateSlot()),
+                             absl::Status& creation_status, const std::string& prefix,
+                             const bool scale_histogram_units)
+    : prefix_(prefix.empty() ? Statsd::getDefaultPrefix() : prefix),
+      scale_histogram_units_(scale_histogram_units), tls_(tls.allocateSlot()),
       cluster_manager_(cluster_manager),
       cx_overflow_stat_(scope.counterFromStatName(
           Stats::StatNameManagedStorage("statsd.cx_overflow", scope.symbolTable()).statName())) {
@@ -199,7 +239,7 @@ TcpStatsdSink::TcpStatsdSink(const LocalInfo::LocalInfo& local_info,
       Config::Utility::checkCluster("tcp statsd", cluster_name, cluster_manager);
   SET_AND_RETURN_IF_NOT_OK(cluster_or_error.status(), creation_status);
   const auto cluster = cluster_or_error.value();
-  cluster_info_ = cluster->get().info();
+  cluster_info_ = cluster->info();
   tls_->set([this](Event::Dispatcher& dispatcher) -> ThreadLocal::ThreadLocalObjectSharedPtr {
     return std::make_shared<TlsSink>(*this, dispatcher);
   });
@@ -208,15 +248,18 @@ TcpStatsdSink::TcpStatsdSink(const LocalInfo::LocalInfo& local_info,
 absl::StatusOr<std::unique_ptr<TcpStatsdSink>>
 TcpStatsdSink::create(const LocalInfo::LocalInfo& local_info, const std::string& cluster_name,
                       ThreadLocal::SlotAllocator& tls, Upstream::ClusterManager& cluster_manager,
-                      Stats::Scope& scope, const std::string& prefix) {
+                      Stats::Scope& scope, const std::string& prefix,
+                      const bool scale_histogram_units) {
   absl::Status creation_status;
-  auto sink = std::unique_ptr<TcpStatsdSink>(new TcpStatsdSink(
-      local_info, cluster_name, tls, cluster_manager, scope, creation_status, prefix));
+  auto sink = std::unique_ptr<TcpStatsdSink>(
+      new TcpStatsdSink(local_info, cluster_name, tls, cluster_manager, scope, creation_status,
+                        prefix, scale_histogram_units));
   RETURN_IF_NOT_OK_REF(creation_status);
   return sink;
 }
 
-void TcpStatsdSink::flush(Stats::MetricSnapshot& snapshot) {
+// The TCP sink emits flat stat names without tags, so the fixed tags are not used.
+void TcpStatsdSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
   TlsSink& tls_sink = tls_->getTyped<TlsSink>();
   tls_sink.beginFlush(true);
   for (const auto& counter : snapshot.counters()) {
@@ -242,7 +285,8 @@ void TcpStatsdSink::flush(Stats::MetricSnapshot& snapshot) {
   tls_sink.endFlush(true);
 }
 
-void TcpStatsdSink::onHistogramComplete(const Stats::Histogram& histogram, uint64_t value) {
+void TcpStatsdSink::onHistogramComplete(const Stats::Histogram& histogram, uint64_t value,
+                                        Stats::TagSpan) {
   // For statsd histograms are all timers except percents.
   if (histogram.unit() == Stats::Histogram::Unit::Percent) {
     // 32-bit floating point values should have plenty of range for these values, and are faster to
@@ -252,8 +296,14 @@ void TcpStatsdSink::onHistogramComplete(const Stats::Histogram& histogram, uint6
     const float scaled = float_value / divisor;
     tls_->getTyped<TlsSink>().onPercentHistogramComplete(histogram.name(), scaled);
   } else {
-    tls_->getTyped<TlsSink>().onTimespanComplete(histogram.name(),
-                                                 std::chrono::milliseconds(value));
+    const std::optional<double> scaled =
+        Statsd::scaledTimerMilliseconds(histogram, value, scale_histogram_units_);
+    if (scaled.has_value()) {
+      tls_->getTyped<TlsSink>().onScaledTimespanComplete(histogram.name(), *scaled);
+    } else {
+      tls_->getTyped<TlsSink>().onTimespanComplete(histogram.name(),
+                                                   std::chrono::milliseconds(value));
+    }
   }
 }
 
@@ -338,10 +388,17 @@ void TcpStatsdSink::TlsSink::onTimespanComplete(const std::string& name,
                                                 std::chrono::milliseconds ms) {
   // Ultimately it would be nice to perf optimize this path also, but it's not very frequent. It's
   // also currently not possible that this interleaves with any counter/gauge flushing.
-  // See the comment at UdpStatsdSink::onHistogramComplete with respect to unit suffixes.
   ASSERT(current_slice_mem_ == nullptr);
   Buffer::OwnedImpl buffer(
       fmt::format("{}.{}:{}|ms\n", parent_.getPrefix().c_str(), name, ms.count()));
+  write(buffer);
+}
+
+void TcpStatsdSink::TlsSink::onScaledTimespanComplete(const std::string& name,
+                                                      double milliseconds) {
+  ASSERT(current_slice_mem_ == nullptr);
+  Buffer::OwnedImpl buffer(
+      fmt::format("{}.{}:{}|ms\n", parent_.getPrefix().c_str(), name, milliseconds));
   write(buffer);
 }
 

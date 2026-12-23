@@ -2,17 +2,16 @@
 
 #include <atomic>
 #include <memory>
-#include <vector>
 
 #include "envoy/event/dispatcher.h"
 #include "envoy/extensions/stat_sinks/dynamic_modules/v3/dynamic_modules.pb.h"
 #include "envoy/server/factory_context.h"
 #include "envoy/stats/scope.h"
 
-#include "source/common/stats/symbol_table.h"
-#include "source/common/stats/utility.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/metric_registry.h"
+#include "source/extensions/dynamic_modules/scheduler.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -63,16 +62,11 @@ public:
   // The main thread dispatcher used by the scheduler to post events back to the main thread.
   Event::Dispatcher& main_thread_dispatcher_;
 
-  // Wraps a Stats::Gauge resolved during configuration creation so the module can publish values to
-  // it later from the main thread.
-  class ModuleGaugeHandle {
-  public:
-    explicit ModuleGaugeHandle(Stats::Gauge& gauge) : gauge_(gauge) {}
-    void set(uint64_t value) const { gauge_.set(value); }
-
-  private:
-    Stats::Gauge& gauge_;
-  };
+  // Shared with the schedulers of this config. Initialized once the config is held by a shared
+  // pointer, before the module can create a scheduler, and cleared at the start of the destructor.
+  using SchedulerTarget =
+      Extensions::DynamicModules::DynamicModuleSchedulerTarget<DynamicModuleStatsSinkConfig>;
+  const std::shared_ptr<SchedulerTarget> scheduler_target_{std::make_shared<SchedulerTarget>()};
 
   /**
    * Defines a gauge with the given name and returns its 1-based id via gauge_id_out. Valid only
@@ -104,13 +98,13 @@ private:
   // The config owns its scope so the gauges created from it stay valid for the config's lifetime,
   // regardless of server teardown order, and so do the gauge references cached from it.
   const Stats::ScopeSharedPtr stats_scope_;
-  Stats::StatNamePool stat_name_pool_;
+  // Shared metrics registry composed from stats_scope_.
+  Extensions::DynamicModules::MetricRegistry metrics_;
   // Gauges are defined only during on_stat_sink_config_new and read afterwards, so the storage
   // needs no lock. The flag is stored with release ordering once creation finishes and loaded with
   // acquire ordering in defineGauge() so a module that defines gauges after the freeze is rejected.
   // This mirrors the HTTP filter config contract.
   std::atomic<bool> stat_creation_frozen_{false};
-  std::vector<ModuleGaugeHandle> gauges_;
 };
 
 using DynamicModuleStatsSinkConfigSharedPtr = std::shared_ptr<DynamicModuleStatsSinkConfig>;
@@ -119,27 +113,8 @@ using DynamicModuleStatsSinkConfigSharedPtr = std::shared_ptr<DynamicModuleStats
  * Scheduler that dispatches events to a stats sink configuration on the main thread. The module can
  * hold it on any thread and call commit() to run the scheduled hook on the main thread.
  */
-class DynamicModuleStatsSinkConfigScheduler {
-public:
-  explicit DynamicModuleStatsSinkConfigScheduler(std::weak_ptr<DynamicModuleStatsSinkConfig> config)
-      : config_(std::move(config)) {}
-
-  void commit(uint64_t event_id) {
-    // Lock the config so its dispatcher member stays valid across post().
-    auto config_shared = config_.lock();
-    if (!config_shared) {
-      return;
-    }
-    config_shared->main_thread_dispatcher_.post([config = config_, event_id]() {
-      if (std::shared_ptr<DynamicModuleStatsSinkConfig> cs = config.lock()) {
-        cs->onScheduled(event_id);
-      }
-    });
-  }
-
-private:
-  std::weak_ptr<DynamicModuleStatsSinkConfig> config_;
-};
+using DynamicModuleStatsSinkConfigScheduler =
+    Extensions::DynamicModules::DynamicModuleScheduler<DynamicModuleStatsSinkConfig>;
 
 /**
  * Creates a new DynamicModuleStatsSinkConfig.

@@ -21,6 +21,7 @@
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stream_info/stream_id_provider_impl.h"
 #include "source/common/stream_info/stream_info_impl.h"
+#include "source/common/version/version.h"
 
 #include "test/common/formatter/command_extension.h"
 #include "test/common/formatter/formatter_test_utility.h"
@@ -55,7 +56,6 @@ using testing::AnyOf;
 using testing::Const;
 using testing::ContainsRegex;
 using testing::HasSubstr;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Not;
 using testing::Return;
@@ -305,19 +305,50 @@ TEST(SubstitutionFormatterTest, inFlightDuration) {
                                          StreamInfo::FilterState::LifeSpan::FilterChain};
 
   {
-    time_system.setMonotonicTime(MonotonicTime(std::chrono::milliseconds(100)));
+    time_system.advanceTimeWait(std::chrono::milliseconds(100));
     StreamInfoFormatter duration_format("DURATION");
     EXPECT_EQ("100", formatForTest(duration_format, {}, stream_info));
   }
 
   {
-    time_system.setMonotonicTime(MonotonicTime(std::chrono::milliseconds(200)));
+    time_system.advanceTimeWait(std::chrono::milliseconds(100));
     StreamInfoFormatter duration_format("DURATION");
     EXPECT_EQ("200", formatForTest(duration_format, {}, stream_info));
 
-    time_system.setMonotonicTime(MonotonicTime(std::chrono::milliseconds(300)));
+    time_system.advanceTimeWait(std::chrono::milliseconds(100));
     EXPECT_THAT(formatValueForTest(duration_format, {}, stream_info),
                 ProtoEq(ValueUtil::numberValue(300.0)));
+  }
+}
+
+TEST(SubstitutionFormatterTest, routeResolutionFormatters) {
+  Event::SimulatedTimeSystem time_system;
+  StreamInfo::StreamInfoImpl stream_info{Http::Protocol::Http2, time_system, nullptr,
+                                         StreamInfo::FilterState::LifeSpan::FilterChain};
+
+  // A stream that never resolved a route reports no time and a zero count.
+  {
+    StreamInfoFormatter time_format("ROUTE_RESOLUTION_TIME_US");
+    StreamInfoFormatter count_format("ROUTE_RESOLUTION_COUNT");
+    EXPECT_EQ(std::nullopt, formatForTest(time_format, {}, stream_info));
+    EXPECT_THAT(formatValueForTest(time_format, {}, stream_info), ProtoEq(ValueUtil::nullValue()));
+    EXPECT_EQ("0", formatForTest(count_format, {}, stream_info));
+    EXPECT_THAT(formatValueForTest(count_format, {}, stream_info),
+                ProtoEq(ValueUtil::numberValue(0.0)));
+  }
+
+  // Two resolutions accumulate the total time in microseconds and the count.
+  {
+    stream_info.addRouteResolutionTime(std::chrono::microseconds(30));
+    stream_info.addRouteResolutionTime(std::chrono::microseconds(70));
+    StreamInfoFormatter time_format("ROUTE_RESOLUTION_TIME_US");
+    StreamInfoFormatter count_format("ROUTE_RESOLUTION_COUNT");
+    EXPECT_EQ("100", formatForTest(time_format, {}, stream_info));
+    EXPECT_THAT(formatValueForTest(time_format, {}, stream_info),
+                ProtoEq(ValueUtil::numberValue(100.0)));
+    EXPECT_EQ("2", formatForTest(count_format, {}, stream_info));
+    EXPECT_THAT(formatValueForTest(count_format, {}, stream_info),
+                ProtoEq(ValueUtil::numberValue(2.0)));
   }
 }
 
@@ -1242,8 +1273,7 @@ TEST(SubstitutionFormatterTest, streamInfoFormatter) {
     NiceMock<Api::MockOsSysCalls> os_sys_calls;
     TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
     EXPECT_CALL(os_sys_calls, gethostname(_, _))
-        .WillOnce(
-            Invoke([](char*, size_t) -> Api::SysCallIntResult { return {-1, ENAMETOOLONG}; }));
+        .WillOnce([](char*, size_t) -> Api::SysCallIntResult { return {-1, ENAMETOOLONG}; });
 
     StreamInfoFormatter upstream_format("HOSTNAME");
     EXPECT_EQ(std::nullopt, formatForTest(upstream_format, {}, stream_info));
@@ -1255,10 +1285,10 @@ TEST(SubstitutionFormatterTest, streamInfoFormatter) {
     NiceMock<Api::MockOsSysCalls> os_sys_calls;
     TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
     EXPECT_CALL(os_sys_calls, gethostname(_, _))
-        .WillOnce(Invoke([](char* name, size_t) -> Api::SysCallIntResult {
+        .WillOnce([](char* name, size_t) -> Api::SysCallIntResult {
           StringUtil::strlcpy(name, "myhostname", 11);
           return {0, 0};
-        }));
+        });
 
     StreamInfoFormatter upstream_format("HOSTNAME");
     EXPECT_EQ("myhostname", formatForTest(upstream_format, {}, stream_info));
@@ -2943,6 +2973,41 @@ TEST(SubstitutionFormatterTest, streamInfoFormatterWithSsl) {
   }
   {
     NiceMock<StreamInfo::MockStreamInfo> stream_info;
+    StreamInfoFormatter upstream_format("DOWNSTREAM_PEER_CERT_CHAIN");
+    auto connection_info = std::make_shared<Ssl::MockConnectionInfo>();
+    std::string expected_cert_chain = "<some cert chain>";
+    EXPECT_CALL(*connection_info, urlEncodedPemEncodedPeerCertificateChain())
+        .WillRepeatedly(ReturnRef(expected_cert_chain));
+    stream_info.downstream_connection_info_provider_->setSslConnection(connection_info);
+    EXPECT_EQ(expected_cert_chain, formatForTest(upstream_format, {}, stream_info));
+    EXPECT_THAT(formatValueForTest(upstream_format, {}, stream_info),
+                ProtoEq(ValueUtil::stringValue(expected_cert_chain)));
+  }
+  {
+    NiceMock<StreamInfo::MockStreamInfo> stream_info;
+    StreamInfoFormatter upstream_format("DOWNSTREAM_PEER_CERT_CHAIN");
+    auto connection_info = std::make_shared<Ssl::MockConnectionInfo>();
+    std::string expected_cert_chain = "";
+    EXPECT_CALL(*connection_info, urlEncodedPemEncodedPeerCertificateChain())
+        .WillRepeatedly(ReturnRef(expected_cert_chain));
+    stream_info.downstream_connection_info_provider_->setSslConnection(connection_info);
+    EXPECT_EQ(std::nullopt, formatForTest(upstream_format, {}, stream_info));
+    EXPECT_THAT(formatValueForTest(upstream_format, {}, stream_info),
+                ProtoEq(ValueUtil::nullValue()));
+  }
+  {
+    NiceMock<StreamInfo::MockStreamInfo> stream_info;
+    stream_info.downstream_connection_info_provider_->setSslConnection(nullptr);
+    StreamInfoFormatter upstream_format("DOWNSTREAM_PEER_CERT_CHAIN");
+    EXPECT_EQ(std::nullopt, formatForTest(upstream_format, {}, stream_info));
+    EXPECT_THAT(formatValueForTest(upstream_format, {}, stream_info),
+                ProtoEq(ValueUtil::nullValue()));
+  }
+}
+
+TEST(SubstitutionFormatterTest, streamInfoFormatterWithUpstreamSsl) {
+  {
+    NiceMock<StreamInfo::MockStreamInfo> stream_info;
     StreamInfoFormatter upstream_format("UPSTREAM_TLS_SESSION_ID");
     EXPECT_CALL(stream_info, upstreamInfo()).WillRepeatedly(Return(nullptr));
 
@@ -3635,35 +3700,35 @@ TEST(SubstitutionFormatterTest, requestHeaderFormatter) {
       .setResponseTrailers(response_trailer);
 
   {
-    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>());
+    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>(), false);
     EXPECT_EQ("GET", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("GET")));
   }
 
   {
-    RequestHeaderFormatter formatter(":path", ":method", std::optional<size_t>());
+    RequestHeaderFormatter formatter(":path", ":method", std::optional<size_t>(), false);
     EXPECT_EQ("/", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("/")));
   }
 
   {
-    RequestHeaderFormatter formatter(":TEST", ":METHOD", std::optional<size_t>());
+    RequestHeaderFormatter formatter(":TEST", ":METHOD", std::optional<size_t>(), false);
     EXPECT_EQ("GET", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("GET")));
   }
 
   {
-    RequestHeaderFormatter formatter("does_not_exist", "", std::optional<size_t>());
+    RequestHeaderFormatter formatter("does_not_exist", "", std::optional<size_t>(), false);
     EXPECT_EQ(std::nullopt, formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::nullValue()));
   }
 
   {
-    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>(2));
+    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>(2), false);
     EXPECT_EQ("GE", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("GE")));
@@ -3848,35 +3913,35 @@ TEST(SubstitutionFormatterTest, responseHeaderFormatter) {
       .setResponseTrailers(response_trailer);
 
   {
-    ResponseHeaderFormatter formatter(":method", "", std::optional<size_t>());
+    ResponseHeaderFormatter formatter(":method", "", std::optional<size_t>(), false);
     EXPECT_EQ("PUT", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("PUT")));
   }
 
   {
-    ResponseHeaderFormatter formatter("test", ":method", std::optional<size_t>());
+    ResponseHeaderFormatter formatter("test", ":method", std::optional<size_t>(), false);
     EXPECT_EQ("test", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("test")));
   }
 
   {
-    ResponseHeaderFormatter formatter(":path", ":method", std::optional<size_t>());
+    ResponseHeaderFormatter formatter(":path", ":method", std::optional<size_t>(), false);
     EXPECT_EQ("PUT", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("PUT")));
   }
 
   {
-    ResponseHeaderFormatter formatter("does_not_exist", "", std::optional<size_t>());
+    ResponseHeaderFormatter formatter("does_not_exist", "", std::optional<size_t>(), false);
     EXPECT_EQ(std::nullopt, formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::nullValue()));
   }
 
   {
-    ResponseHeaderFormatter formatter(":method", "", std::optional<size_t>(2));
+    ResponseHeaderFormatter formatter(":method", "", std::optional<size_t>(2), false);
     EXPECT_EQ("PU", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("PU")));
@@ -3895,35 +3960,35 @@ TEST(SubstitutionFormatterTest, responseTrailerFormatter) {
       .setResponseTrailers(response_trailer);
 
   {
-    ResponseTrailerFormatter formatter(":method", "", std::optional<size_t>());
+    ResponseTrailerFormatter formatter(":method", "", std::optional<size_t>(), false);
     EXPECT_EQ("POST", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("POST")));
   }
 
   {
-    ResponseTrailerFormatter formatter("test-2", ":method", std::optional<size_t>());
+    ResponseTrailerFormatter formatter("test-2", ":method", std::optional<size_t>(), false);
     EXPECT_EQ("test-2", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("test-2")));
   }
 
   {
-    ResponseTrailerFormatter formatter(":path", ":method", std::optional<size_t>());
+    ResponseTrailerFormatter formatter(":path", ":method", std::optional<size_t>(), false);
     EXPECT_EQ("POST", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("POST")));
   }
 
   {
-    ResponseTrailerFormatter formatter("does_not_exist", "", std::optional<size_t>());
+    ResponseTrailerFormatter formatter("does_not_exist", "", std::optional<size_t>(), false);
     EXPECT_EQ(std::nullopt, formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::nullValue()));
   }
 
   {
-    ResponseTrailerFormatter formatter(":method", "", std::optional<size_t>(2));
+    ResponseTrailerFormatter formatter(":method", "", std::optional<size_t>(2), false);
     EXPECT_EQ("PO", formatForTest(formatter, formatter_context, stream_info));
     EXPECT_THAT(formatValueForTest(formatter, formatter_context, stream_info),
                 ProtoEq(ValueUtil::stringValue("PO")));
@@ -4055,7 +4120,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
 
   // The main header is found.
   {
-    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>());
+    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>(), false);
 
     std::string sink;
     EXPECT_TRUE(formatter.formatTo(sink, formatter_context, stream_info));
@@ -4069,7 +4134,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
 
   // The main header is found and the alternative header is not used.
   {
-    RequestHeaderFormatter formatter(":path", ":method", std::optional<size_t>());
+    RequestHeaderFormatter formatter(":path", ":method", std::optional<size_t>(), false);
 
     std::string sink;
     EXPECT_TRUE(formatter.formatTo(sink, formatter_context, stream_info));
@@ -4083,7 +4148,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
 
   // The main header is missing and the alternative header is used.
   {
-    RequestHeaderFormatter formatter(":TEST", ":METHOD", std::optional<size_t>());
+    RequestHeaderFormatter formatter(":TEST", ":METHOD", std::optional<size_t>(), false);
 
     std::string sink;
     EXPECT_TRUE(formatter.formatTo(sink, formatter_context, stream_info));
@@ -4098,7 +4163,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
   // Neither header is found. formatTo() reports the failure and leaves the sink untouched and
   // formatValueTo() leaves the value sink unconsumed.
   {
-    RequestHeaderFormatter formatter("does_not_exist", "", std::optional<size_t>());
+    RequestHeaderFormatter formatter("does_not_exist", "", std::optional<size_t>(), false);
 
     std::string sink = "existing";
     EXPECT_FALSE(formatter.formatTo(sink, formatter_context, stream_info));
@@ -4112,7 +4177,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
 
   // The value is truncated to the max length.
   {
-    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>(2));
+    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>(2), false);
 
     std::string sink;
     EXPECT_TRUE(formatter.formatTo(sink, formatter_context, stream_info));
@@ -4126,7 +4191,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
 
   // formatTo() appends to the sink rather than overwriting it.
   {
-    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>());
+    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>(), false);
 
     std::string sink = "method: ";
     EXPECT_TRUE(formatter.formatTo(sink, formatter_context, stream_info));
@@ -4141,7 +4206,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
     Context special_context;
     special_context.setRequestHeaders(special_header);
 
-    RequestHeaderFormatter formatter("x-header", "", std::optional<size_t>());
+    RequestHeaderFormatter formatter("x-header", "", std::optional<size_t>(), false);
 
     std::string sink;
     EXPECT_TRUE(formatter.formatTo(sink, special_context, stream_info));
@@ -4159,7 +4224,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
     Context empty_value_context;
     empty_value_context.setRequestHeaders(empty_value_header);
 
-    RequestHeaderFormatter formatter("x-header", "", std::optional<size_t>());
+    RequestHeaderFormatter formatter("x-header", "", std::optional<size_t>(), false);
 
     std::string sink = "value: ";
     EXPECT_TRUE(formatter.formatTo(sink, empty_value_context, stream_info));
@@ -4173,7 +4238,7 @@ TEST(SubstitutionFormatterTest, HeaderFormatterFormatToAndFormatValueTo) {
 
   // There are no request headers in the context at all.
   {
-    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>());
+    RequestHeaderFormatter formatter(":Method", "", std::optional<size_t>(), false);
     Context empty_context;
 
     std::string sink;
@@ -4209,9 +4274,9 @@ TEST(SubstitutionFormatterTest, HeaderFormattersReadTheirOwnHeaderMap) {
     EXPECT_EQ("\"" + expected + "\"", helper.output());
   };
 
-  expect_value(RequestHeaderFormatter("x-header", "", std::optional<size_t>()), "request");
-  expect_value(ResponseHeaderFormatter("x-header", "", std::optional<size_t>()), "response");
-  expect_value(ResponseTrailerFormatter("x-header", "", std::optional<size_t>()), "trailer");
+  expect_value(RequestHeaderFormatter("x-header", "", std::optional<size_t>(), false), "request");
+  expect_value(ResponseHeaderFormatter("x-header", "", std::optional<size_t>(), false), "response");
+  expect_value(ResponseTrailerFormatter("x-header", "", std::optional<size_t>(), false), "trailer");
 }
 
 TEST(SubstitutionFormatterTest, LocalReplyBodyFormatter) {
@@ -4329,7 +4394,7 @@ TEST(SubstitutionFormatterTest, SpanIDFormatter) {
   }
 
   {
-    // Span present but getSpanId() returns empty (e.g., Zipkin, Datadog, SkyWalking).
+    // Span present but getSpanId() returns empty (e.g., Zipkin, SkyWalking).
     Tracing::MockSpan active_span;
     EXPECT_CALL(active_span, getSpanId()).WillRepeatedly(Return(""));
 
@@ -4466,7 +4531,8 @@ TEST(SubstitutionFormatterTest, DynamicMetadataFieldExtractor) {
     EXPECT_THAT(formatValueForTest(formatter, stream_info), ProtoEq(expected_val));
   }
 
-  // A non-string scalar is rendered as JSON and, once truncated, becomes a string.
+  // A non-string scalar keeps its type regardless of the length limit; only its rendered form is
+  // truncated.
   {
     Protobuf::Struct& struct_obj = (*metadata.mutable_filter_metadata())["com.test"];
     (*struct_obj.mutable_fields())["test_num"] = ValueUtil::numberValue(1234);
@@ -4487,11 +4553,12 @@ TEST(SubstitutionFormatterTest, DynamicMetadataFieldExtractor) {
                   ProtoEq(ValueUtil::numberValue(1234)));
     }
     {
-      // A limit that bites turns the value into a truncated string.
+      // A limit that bites leaves the value typed too...
       DynamicMetadataFormatter formatter("com.test", {"test_num"}, std::optional<size_t>(2));
-      EXPECT_EQ("12", formatForTest(formatter, stream_info));
       EXPECT_THAT(formatValueForTest(formatter, stream_info),
-                  ProtoEq(ValueUtil::stringValue("12")));
+                  ProtoEq(ValueUtil::numberValue(1234)));
+      // ...but its rendered form is truncated.
+      EXPECT_EQ("12", formatForTest(formatter, stream_info));
     }
     {
       DynamicMetadataFormatter formatter("com.test", {"test_bool"}, std::optional<size_t>());
@@ -4500,9 +4567,30 @@ TEST(SubstitutionFormatterTest, DynamicMetadataFieldExtractor) {
     }
     {
       DynamicMetadataFormatter formatter("com.test", {"test_bool"}, std::optional<size_t>(2));
+      EXPECT_THAT(formatValueForTest(formatter, stream_info), ProtoEq(ValueUtil::boolValue(true)));
       EXPECT_EQ("tr", formatForTest(formatter, stream_info));
-      EXPECT_THAT(formatValueForTest(formatter, stream_info),
+    }
+
+    // With the runtime guard disabled, a non-string scalar whose rendered form is truncated
+    // becomes a string.
+    {
+      TestScopedRuntime scoped_runtime;
+      scoped_runtime.mergeValues(
+          {{"envoy.reloadable_features.metadata_formatter_only_truncate_string", "false"}});
+
+      DynamicMetadataFormatter num_formatter("com.test", {"test_num"}, std::optional<size_t>(2));
+      EXPECT_THAT(formatValueForTest(num_formatter, stream_info),
+                  ProtoEq(ValueUtil::stringValue("12")));
+      DynamicMetadataFormatter bool_formatter("com.test", {"test_bool"}, std::optional<size_t>(2));
+      EXPECT_THAT(formatValueForTest(bool_formatter, stream_info),
                   ProtoEq(ValueUtil::stringValue("tr")));
+
+      // A scalar that fits within max_length keeps its type.
+      DynamicMetadataFormatter wide_num_formatter("com.test", {"test_num"},
+                                                  std::optional<size_t>(10));
+      EXPECT_THAT(formatValueForTest(wide_num_formatter, stream_info),
+                  ProtoEq(ValueUtil::numberValue(1234)));
+      EXPECT_EQ("1234", formatForTest(wide_num_formatter, stream_info));
     }
 
     struct_obj.mutable_fields()->erase("test_num");
@@ -4532,6 +4620,57 @@ TEST(SubstitutionFormatterTest, DynamicMetadataFieldExtractor) {
     std::optional<std::string> value = formatForTest(formatter, stream_info);
     EXPECT_EQ("inf", value.value());
   }
+}
+
+// formatValueTo() serializes the metadata in place instead of going through formatValue(), so its
+// JSON is pinned literally, including escaping, truncation and the explicit null that leaves the
+// sink unconsumed.
+TEST(SubstitutionFormatterTest, DynamicMetadataFormatValueTo) {
+  envoy::config::core::v3::Metadata metadata;
+  populateMetadataTestData(metadata);
+  auto& fields = *(*metadata.mutable_filter_metadata())["com.test"].mutable_fields();
+  fields["null_key"] = ValueUtil::nullValue();
+  fields["quoted_key"] = ValueUtil::stringValue(R"(a"b\c)");
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(stream_info, dynamicMetadata()).WillRepeatedly(ReturnRef(metadata));
+  EXPECT_CALL(Const(stream_info), dynamicMetadata()).WillRepeatedly(ReturnRef(metadata));
+
+  const auto format_value_to = [&stream_info](absl::string_view filter_namespace,
+                                              const std::vector<absl::string_view>& path,
+                                              std::optional<size_t> max_length) {
+    DynamicMetadataFormatter formatter(filter_namespace, path, max_length);
+    ValueSinkHelper helper;
+    formatter.formatValueTo(helper.sink(), {}, stream_info);
+    return std::make_pair(helper.consumed(), helper.output());
+  };
+
+  EXPECT_EQ(std::make_pair(true, std::string(R"("test_value")")),
+            format_value_to("com.test", {"test_key"}, std::nullopt));
+  EXPECT_EQ(std::make_pair(true, std::string(R"("test_")")),
+            format_value_to("com.test", {"test_key"}, 5));
+  EXPECT_EQ(std::make_pair(true, std::string(R"("a\"b\\c")")),
+            format_value_to("com.test", {"quoted_key"}, std::nullopt));
+  EXPECT_EQ(std::make_pair(true, std::string(R"({"inner_key":"inner_value"})")),
+            format_value_to("com.test", {"test_obj"}, 5));
+  EXPECT_EQ(std::make_pair(true, std::string(R"(["item0",4.2])")),
+            format_value_to("com.test", {"test_list"}, 5));
+  EXPECT_EQ(std::make_pair(true, std::string(R"({"null_key":null,"quoted_key":"a\"b\\c",)"
+                                             R"("test_key":"test_value",)"
+                                             R"("test_list":["item0",4.2],)"
+                                             R"("test_obj":{"inner_key":"inner_value"}})")),
+            format_value_to("com.test", {}, 5));
+
+  EXPECT_EQ(std::make_pair(false, std::string()),
+            format_value_to("com.test", {"null_key"}, std::nullopt));
+  EXPECT_EQ(std::make_pair(false, std::string()),
+            format_value_to("com.test", {"notfound"}, std::nullopt));
+  EXPECT_EQ(std::make_pair(false, std::string()),
+            format_value_to("com.notfound", {}, std::nullopt));
+
+  // format() reports an explicit null as a missing value, and formatValue() as a null Value.
+  DynamicMetadataFormatter null_formatter("com.test", {"null_key"}, std::nullopt);
+  EXPECT_EQ(std::nullopt, formatForTest(null_formatter, stream_info));
+  EXPECT_THAT(formatValueForTest(null_formatter, stream_info), ProtoEq(ValueUtil::nullValue()));
 }
 
 // A metadata source that isn't available at all (no cluster info, no upstream host) is reported
@@ -5934,6 +6073,60 @@ TEST(SubstitutionFormatterTest, JsonFormatterWithOrderedPropertiesTest) {
   EXPECT_EQ(out_json, expected);
 }
 
+TEST(SubstitutionFormatterTest, JsonFormatterKeysNeedingEscapingTest) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  Http::TestRequestHeaderMapImpl request_header{{"key_1", "value_1"}};
+  Context formatter_context;
+  formatter_context.setRequestHeaders(request_header);
+
+  Protobuf::Struct present_fields;
+  auto& fields = *present_fields.mutable_fields();
+  fields[R"(quote"key)"].set_string_value("%REQ(key_1)%");
+  fields[R"(back\slash)"].set_string_value("%REQ(key_1)%");
+  fields["ctrl\x01\n\t"].set_string_value("%REQ(key_1)%");
+  fields["caf\xc3\xa9"].set_string_value("%REQ(key_1)%");
+  (*fields[R"(nested"map)"].mutable_struct_value()->mutable_fields())[R"(inner\key)"]
+      .set_string_value("%REQ(key_1)%");
+
+  const std::string expected = "{"
+                               R"("back\\slash":"value_1",)"
+                               "\"caf\xc3\xa9\":\"value_1\","
+                               R"("ctrl\u0001\n\t":"value_1",)"
+                               R"("nested\"map":{"inner\\key":"value_1"},)"
+                               R"("quote\"key":"value_1")"
+                               "}\n";
+
+  EXPECT_EQ(expected, JsonFormatterImpl::create(present_fields, false)
+                          .value()
+                          ->format(formatter_context, stream_info));
+  EXPECT_EQ(expected, OmitEmptyJsonFormatterImpl::create(present_fields)
+                          .value()
+                          ->format(formatter_context, stream_info));
+
+  // Omitted fields with escaped keys are rolled back without leaving any key bytes behind, at the
+  // start of the root object, inside a nested object and as a whole nested object.
+  Protobuf::Struct with_omitted_fields = present_fields;
+  auto& omitted = *with_omitted_fields.mutable_fields();
+  omitted[R"(absent"key)"].set_string_value("%REQ(missing)%");
+  (*omitted[R"(all\gone)"].mutable_struct_value()->mutable_fields())[R"(x"y)"].set_string_value(
+      "%REQ(missing)%");
+  (*omitted[R"(nested"map)"].mutable_struct_value()->mutable_fields())["\"first\x02"]
+      .set_string_value("%REQ(missing)%");
+  EXPECT_EQ(expected, OmitEmptyJsonFormatterImpl::create(with_omitted_fields)
+                          .value()
+                          ->format(formatter_context, stream_info));
+
+  // Keys that are not valid UTF-8 take the sanitizer's hex-escape path.
+  Protobuf::Struct invalid_utf8_key;
+  (*invalid_utf8_key.mutable_fields())["bad\xff"].set_string_value("%REQ(key_1)%");
+  EXPECT_EQ(JsonFormatterImpl::create(invalid_utf8_key, false)
+                .value()
+                ->format(formatter_context, stream_info),
+            OmitEmptyJsonFormatterImpl::create(invalid_utf8_key)
+                .value()
+                ->format(formatter_context, stream_info));
+}
+
 TEST(SubstitutionFormatterTest, CompositeFormatterSuccess) {
   Http::TestRequestHeaderMapImpl request_header{{"first", "GET"}, {":path", "/"}};
   Http::TestResponseHeaderMapImpl response_header{{"second", "PUT"}, {"test", "test"}};
@@ -6302,10 +6495,10 @@ TEST(SubstitutionFormatterTest, PercentEscapingEdgeCase) {
   NiceMock<Api::MockOsSysCalls> os_sys_calls;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
   EXPECT_CALL(os_sys_calls, gethostname(_, _))
-      .WillOnce(Invoke([](char* name, size_t) -> Api::SysCallIntResult {
+      .WillOnce([](char* name, size_t) -> Api::SysCallIntResult {
         StringUtil::strlcpy(name, "myhostname", 11);
         return {0, 0};
-      }));
+      });
   std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
@@ -6952,6 +7145,14 @@ TEST(SubstitutionFormatterTest, CoalesceFormatterWithOtherCommands) {
 
   std::string result = formatter.format({&request_headers}, stream_info);
   EXPECT_EQ("protocol=HTTP/1.1 host=sni.example.com", result);
+}
+
+TEST(SubstitutionFormatterTest, EnvoyVersionFormatter) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  StreamInfoFormatter version_format("ENVOY_VERSION");
+  EXPECT_EQ(VersionInfo::version(), formatForTest(version_format, {}, stream_info));
+  EXPECT_THAT(formatValueForTest(version_format, {}, stream_info),
+              ProtoEq(ValueUtil::stringValue(VersionInfo::version())));
 }
 } // namespace
 } // namespace Formatter

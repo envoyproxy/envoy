@@ -205,7 +205,8 @@ type FilterProcessCallbacks interface {
 	// Continue or SendLocalReply should be last API invoked, no more code after them.
 	Continue(StatusType)
 	SendLocalReply(responseCode int, bodyText string, headers map[string][]string, grpcStatus int64, details string)
-	// RecoverPanic recover panic in defer and terminate the request by SendLocalReply with 500 status code.
+	// RecoverPanic recover panic in defer and terminate the request by SendLocalReply with 500 status code,
+	// or continue the request when the filter's panic_policy is CONTINUE.
 	RecoverPanic()
 	// AddData add extra data when processing headers/trailers.
 	// For example, turn a headers only request into a request with a body, add more body when processing trailers, and so on.

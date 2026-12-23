@@ -33,6 +33,7 @@ public:
   MOCK_METHOD(std::optional<uint64_t>, secondsUntilFirstOcspResponseExpires, (), (const));
   MOCK_METHOD(void, iterateContexts, (std::function<void(const Context&)> callback));
   MOCK_METHOD(Ssl::PrivateKeyMethodManager&, privateKeyMethodManager, ());
+  MOCK_METHOD(void, addContext, (const Envoy::Ssl::ContextSharedPtr& context));
   MOCK_METHOD(void, removeContext, (const Envoy::Ssl::ContextSharedPtr& old_context));
 };
 
@@ -92,7 +93,7 @@ public:
 
   MOCK_METHOD(std::optional<uint32_t>, daysUntilFirstCertExpires, (), (const));
   MOCK_METHOD(std::optional<uint64_t>, secondsUntilFirstOcspResponseExpires, (), (const));
-  MOCK_METHOD(CertificateDetailsPtr, getCaCertInformation, (), (const));
+  MOCK_METHOD(std::vector<CertificateDetailsPtr>, getCaCertInformation, (), (const));
   MOCK_METHOD(std::vector<CertificateDetailsPtr>, getCertChainInformation, (), (const));
   MOCK_METHOD(const TlsContext&, getTlsContext, (), (const));
 
@@ -113,8 +114,10 @@ public:
   MOCK_METHOD(std::vector<std::reference_wrapper<const TlsCertificateConfig>>, tlsCertificates, (),
               (const));
   MOCK_METHOD(const CertificateValidationContextConfig*, certificateValidationContext, (), (const));
+  MOCK_METHOD(bool, validationContextConfigured, (), (const));
   MOCK_METHOD(unsigned, minProtocolVersion, (), (const));
   MOCK_METHOD(unsigned, maxProtocolVersion, (), (const));
+  MOCK_METHOD(std::optional<uint32_t>, maxSendFragment, (), (const));
   MOCK_METHOD(bool, isReady, (), (const));
   MOCK_METHOD(void, setSecretUpdateCallback, (std::function<absl::Status()> callback));
 
@@ -135,15 +138,19 @@ public:
   MOCK_METHOD(
       std::optional<envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy>,
       compliancePolicy, (), (const));
+  MOCK_METHOD(const envoy::extensions::transport_sockets::tls::v3::CertificateCompression&,
+              certificateCompression, (), (const));
   MOCK_METHOD(OptRef<Ssl::UpstreamTlsCertificateSelectorFactory>, tlsCertificateSelectorFactory, (),
               (const, override));
   Ssl::HandshakerCapabilities capabilities_;
   std::string sni_{"default_sni.example.com"};
   std::string ciphers_{"RSA"};
+  std::string curves_{""};
   std::string alpn_{""};
   std::string sigalgs_{""};
   Network::Address::IpList iplist_;
   std::string path_;
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression certificate_compression_;
 };
 
 class MockServerContextConfig : public ServerContextConfig {
@@ -159,8 +166,10 @@ public:
   MOCK_METHOD(std::vector<std::reference_wrapper<const TlsCertificateConfig>>, tlsCertificates, (),
               (const));
   MOCK_METHOD(const CertificateValidationContextConfig*, certificateValidationContext, (), (const));
+  MOCK_METHOD(bool, validationContextConfigured, (), (const));
   MOCK_METHOD(unsigned, minProtocolVersion, (), (const));
   MOCK_METHOD(unsigned, maxProtocolVersion, (), (const));
+  MOCK_METHOD(std::optional<uint32_t>, maxSendFragment, (), (const));
   MOCK_METHOD(bool, isReady, (), (const));
   MOCK_METHOD(std::optional<std::chrono::seconds>, sessionTimeout, (), (const));
   MOCK_METHOD(void, setSecretUpdateCallback, (std::function<absl::Status()> callback));
@@ -184,16 +193,20 @@ public:
   MOCK_METHOD(
       std::optional<envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy>,
       compliancePolicy, (), (const));
+  MOCK_METHOD(const envoy::extensions::transport_sockets::tls::v3::CertificateCompression&,
+              certificateCompression, (), (const));
   MOCK_METHOD(const std::vector<std::string>&, serverNames, (), (const));
 
   Ssl::HandshakerCapabilities capabilities_;
   std::string ciphers_{"RSA"};
+  std::string curves_{""};
   std::string alpn_{""};
   std::string sigalgs_{""};
   Network::Address::IpList iplist_;
   std::string path_;
   std::vector<SessionTicketKey> ticket_keys_;
   std::vector<std::string> server_names_;
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression certificate_compression_;
 };
 
 class MockTlsCertificateConfig : public TlsCertificateConfig {
@@ -213,6 +226,7 @@ public:
   MOCK_METHOD(const std::string&, password, (), (const));
   MOCK_METHOD(const std::string&, passwordPath, (), (const));
   MOCK_METHOD(Envoy::Ssl::PrivateKeyMethodProviderSharedPtr, privateKeyMethod, (), (const));
+  MOCK_METHOD(const Envoy::Ssl::TlsParams*, tlsParams, (), (const));
 };
 
 class MockCertificateValidationContextConfig : public CertificateValidationContextConfig {

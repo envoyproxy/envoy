@@ -87,6 +87,7 @@ protected:
   // Avoid hiding the other form of beginSession.
   using Http2RawFrameIntegrationTest::beginSession;
   void beginSession() override;
+  void sendPrefillRequest(uint32_t data_frame_count, uint32_t data_frame_size = 10);
   void prefillOutboundDownstreamQueue(uint32_t data_frame_count, uint32_t data_frame_size = 10);
   IntegrationStreamDecoderPtr prefillOutboundUpstreamQueue(uint32_t frame_count);
   void triggerListenerDrain();
@@ -217,8 +218,10 @@ void Http2FloodMitigationTest::floodServer(absl::string_view host, absl::string_
             test_server_->counter("http.config_test.downstream_cx_delayed_close_timeout")->value());
 }
 
-void Http2FloodMitigationTest::prefillOutboundDownstreamQueue(uint32_t data_frame_count,
-                                                              uint32_t data_frame_size) {
+// Starts a session and sends the request that pre-fills the downstream outbound frame queue,
+// without waiting for the queue to fill.
+void Http2FloodMitigationTest::sendPrefillRequest(uint32_t data_frame_count,
+                                                  uint32_t data_frame_size) {
   // Set large buffer limits so the test is not affected by the flow control.
   config_helper_.setBufferLimits(1024 * 1024 * 1024, 1024 * 1024 * 1024);
   autonomous_upstream_ = true;
@@ -238,6 +241,11 @@ void Http2FloodMitigationTest::prefillOutboundDownstreamQueue(uint32_t data_fram
        Http2Frame::Header("response_size_bytes", absl::StrCat(data_frame_size)),
        Http2Frame::Header("no_trailers", "0")});
   sendFrame(request);
+}
+
+void Http2FloodMitigationTest::prefillOutboundDownstreamQueue(uint32_t data_frame_count,
+                                                              uint32_t data_frame_size) {
+  sendPrefillRequest(data_frame_count, data_frame_size);
 
   // Wait for some data to arrive and then wait for the upstream_rq_active to flip to 0 to indicate
   // that the first request has completed.
@@ -287,7 +295,8 @@ Http2FloodMitigationTest::prefillOutboundUpstreamQueue(uint32_t frame_count) {
   auto* upstream = fake_upstreams_.front().get();
   EXPECT_TRUE(upstream->rawWriteConnection(0, std::string(buf.begin(), buf.end())));
   // Wait for pre-fill data to arrive to Envoy
-  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_rx_bytes_total", Ge(500));
+  test_server_->waitForGauge("cluster.cluster_0.http2.outbound_control_frames_active",
+                             Eq(frame_count));
   // Verify that pre-fill did not kill upstream connection.
   EXPECT_TRUE(fake_upstream_connection_->connected());
   return response;
@@ -650,12 +659,13 @@ TEST_P(Http2FloodMitigationTest, RST_STREAM) {
 
 // Verify detection of flood by the RST_STREAM frame sent on pending flush timeout
 TEST_P(Http2FloodMitigationTest, RstStreamOverflowOnPendingFlushTimeout) {
+  // Shorten only the pending flush timer. A short stream_idle_timeout would also apply to the
+  // pre-fill stream and fire if its upstream response is slow to start.
   config_helper_.addConfigModifier(
       [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
              hcm) {
-        hcm.mutable_stream_idle_timeout()->set_seconds(0);
-        constexpr uint64_t IdleTimeoutMs = 400;
-        hcm.mutable_stream_idle_timeout()->set_nanos(IdleTimeoutMs * 1000 * 1000);
+        constexpr uint64_t FlushTimeoutMs = 400;
+        hcm.mutable_stream_flush_timeout()->set_nanos(FlushTimeoutMs * 1000 * 1000);
       });
 
   // Pending flush timer is started when upstream response has completed but there is no window to
@@ -746,7 +756,11 @@ TEST_P(Http2FloodMitigationTest, DownstreamConnectionDurationTimeoutTriggersFloo
         auto seconds = std::chrono::duration_cast<std::chrono::seconds>(timeout);
         max_connection_duration->set_seconds(seconds.count());
       });
-  prefillOutboundDownstreamQueue(AllFrameFloodLimit - 1);
+  // The duration timer runs from when the connection is made, so it also covers the pre-fill.
+  // Do not wait to see the queue full: if the timer fires before the test thread has seen it, the
+  // connection is already closed and the queue is empty again. The response and the GOAWAY are
+  // one frame over the limit together, whichever is queued first.
+  sendPrefillRequest(AllFrameFloodLimit - 1);
   tcp_client_->waitForDisconnect();
 
   EXPECT_EQ(1, test_server_->counter("http2.outbound_flood")->value());
@@ -1184,6 +1198,127 @@ TEST_P(Http2FloodMitigationTest, WindowUpdateFloodRollbackVerified) {
   EXPECT_EQ(0, test_server_->counter("http2.inbound_window_update_frames_flood")->value());
 }
 
+// Models a well-behaved client downloading a large response:
+//   1. The client advertises SETTINGS_MAX_FRAME_SIZE = 1 MiB and an initial stream window of 0
+//      (it is not ready to read yet), so Envoy buffers the whole 1 MiB response.
+//   2. The client opens its receive window (stream and connection) to 1 MiB and Envoy flushes the
+//      buffered body. How it is framed depends on the codec:
+//        - nghttp2 caps DATA frames at 16 KiB (NGHTTP2_DATA_PAYLOADLEN) => 64 DATA frames.
+//        - oghttp2 honors the peer's SETTINGS_MAX_FRAME_SIZE          =>  1 DATA frame.
+//   3. The application consumes the body in 4 KiB reads and the client replenishes Envoy's send
+//      window with a WINDOW_UPDATE after every read (256 WINDOW_UPDATE frames).
+//
+// ProtocolConstraints allows 5 + 2 * (streams + 10 * outbound_data_frames) inbound WINDOW_UPDATE
+// frames, i.e. ~1285 for nghttp2 but only ~25 for oghttp2, so with oghttp2 legitimate flow-control
+// replenishment is misclassified as a WINDOW_UPDATE flood and the connection is terminated.
+TEST_P(Http2FloodMitigationTest, WindowUpdateAfterLargeResponseRealisticClient) {
+  constexpr uint32_t kResponseSize = 1024 * 1024; // 1 MiB response body.
+
+  // Let Envoy buffer the entire response without hitting watermarks, so that DATA frame sizing is
+  // determined only by the codec and the client's advertised flow-control windows.
+  config_helper_.setBufferLimits(/*upstream_buffer_limit=*/kResponseSize,
+                                 /*downstream_buffer_limit=*/kResponseSize);
+  autonomous_upstream_ = true;
+
+  // Client advertises SETTINGS_MAX_FRAME_SIZE = 1 MiB.
+  beginSession(Http2Frame::makeSettingsFrame(
+      Http2Frame::SettingsFlags::None,
+      {{static_cast<uint16_t>(Http2Frame::Setting::MaxFrameSize), kResponseSize},
+       {static_cast<uint16_t>(Http2Frame::Setting::InitialWindowSize), 0}}));
+
+  // Envoy proxies the client's request (headers included) to the upstream.
+  // The extra headers are test-only instructions for the autonomous (fake) upstream.
+  const uint32_t stream_id = Http2Frame::makeClientStreamId(0);
+  sendFrame(Http2Frame::makeRequest(
+      stream_id, "host", "/",
+      {Http2Frame::Header(AutonomousStream::RESPONSE_SIZE_BYTES, absl::StrCat(kResponseSize)),
+       Http2Frame::Header(AutonomousStream::NO_TRAILERS, "1")}));
+
+  // Response HEADERS are not subject to flow control.
+  Http2Frame headers = readFrame();
+  ASSERT_EQ(Http2Frame::Type::Headers, headers.type());
+  EXPECT_EQ(Http2Frame::ResponseStatus::Ok, headers.responseStatus());
+  EXPECT_FALSE(headers.endStream());
+
+  // Wait until the full 1 MiB body is sitting in the downstream codec's send buffer waiting for the
+  // client's window to open. upstream_rq_completed is charged when the response headers arrive, so
+  // it says nothing about how much of the body has been proxied.
+  test_server_->waitForGauge("http2.pending_send_bytes", Eq(kResponseSize));
+
+  // The client is ready to read: grow the connection window (65,535 bytes initially per RFC 9113)
+  // and open the stream window to 1 MiB.
+  sendFrame(Http2Frame::makeWindowUpdateFrame(0, kResponseSize));
+  sendFrame(Http2Frame::makeWindowUpdateFrame(stream_id, kResponseSize));
+
+  // Receive the response body as framed by Envoy's codec.
+  uint32_t data_frames = 0;
+  uint64_t body_bytes = 0;
+  bool end_stream = false;
+
+  // Client's HTTP/2 layer receives DATA frames until END_STREAM, recording how Envoy framed the
+  // body. The application hasn't consumed anything yet, so no WINDOW_UPDATE frames are sent here.
+  while (!end_stream) {
+    ASSERT_TRUE(tcp_client_->waitForData(Http2Frame::HeaderSize));
+    Http2Frame frame = readFrame();
+    ASSERT_EQ(Http2Frame::Type::Data, frame.type());
+    ++data_frames;
+    body_bytes += frame.payloadSize();
+    end_stream = frame.endStream();
+    ASSERT_LE(body_bytes, kResponseSize);
+  }
+  // Client asked for max 1 MiB, Envoy sent 1 MiB.
+  EXPECT_EQ(kResponseSize, body_bytes);
+
+  const bool is_oghttp2 = std::get<1>(GetParam()) == Http2Impl::Oghttp2;
+  const bool cap_data_frames = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.http2_oghttp2_cap_data_frame_payload");
+  if (is_oghttp2 && !cap_data_frames) {
+    // Frame size = min(connection window, stream window, peer SETTINGS_MAX_FRAME_SIZE) = 1 MiB.
+    EXPECT_EQ(1, data_frames);
+  } else {
+    // The peer's SETTINGS_MAX_FRAME_SIZE is ignored; DATA frames are capped at 16 KiB.
+    EXPECT_EQ(kResponseSize / (16 * 1024), data_frames);
+  }
+
+  // Verify the connection is still open, as seen by both the client and Envoy.
+  EXPECT_TRUE(tcp_client_->connected());
+  EXPECT_EQ(1, test_server_->gauge("http.config_test.downstream_cx_active")->value());
+  // Verify the stream is closed.
+  test_server_->waitForGauge("http2.streams_active", Eq(0));
+
+  constexpr uint32_t kClientReadSize = 4 * 1024; // Application consumes 4 KiB per read.
+
+  // The application consumes the body 4 KiB at a time. After each read the client returns the
+  // consumed bytes to Envoy with a connection-level WINDOW_UPDATE (the stream is already closed so
+  // there is no stream-level window left to replenish).
+  const std::string window_update(Http2Frame::makeWindowUpdateFrame(0, kClientReadSize));
+  for (uint32_t i = 0; i < (kResponseSize / kClientReadSize) && tcp_client_->connected(); ++i) {
+    if (!tcp_client_->write(window_update, false, false)) {
+      break;
+    }
+  }
+
+  if (is_oghttp2 && !cap_data_frames) {
+    // Legitimate flow-control replenishment is misclassified as a WINDOW_UPDATE flood and Envoy
+    // terminates the connection.
+    tcp_client_->waitForDisconnect();
+    EXPECT_EQ(1, test_server_->counter("http2.inbound_window_update_frames_flood")->value());
+    test_server_->waitForCounter("http.config_test.downstream_cx_delayed_close_timeout", Eq(1));
+  } else {
+    // The connection stays healthy: another request on the same connection succeeds.
+    sendFrame(
+        Http2Frame::makeRequest(Http2Frame::makeClientStreamId(1), "host", "/",
+                                {Http2Frame::Header(AutonomousStream::RESPONSE_DATA_BLOCKS, "0"),
+                                 Http2Frame::Header(AutonomousStream::NO_TRAILERS, "1")}));
+    auto response = readFrame();
+    EXPECT_EQ(Http2Frame::Type::Headers, response.type());
+    EXPECT_TRUE(response.endStream());
+    EXPECT_TRUE(tcp_client_->connected());
+    EXPECT_EQ(0, test_server_->counter("http2.inbound_window_update_frames_flood")->value());
+    tcp_client_->close();
+  }
+}
+
 TEST_P(Http2FloodMitigationTest, WindowUpdate) {
   beginSession();
 
@@ -1524,6 +1659,8 @@ TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnStreamIdleTimeout) {
         auto seconds = std::chrono::duration_cast<std::chrono::seconds>(timeout);
         stream_idle_timeout->set_seconds(seconds.count());
       });
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_exclude_upstream_local_resets_from_control_flood", "false");
   initializeUpstreamFloodTest();
   // pre-fill upstream connection 1 away from overflow
   auto response = prefillOutboundUpstreamQueue(ControlFrameFloodLimit);
@@ -1541,6 +1678,8 @@ TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnStreamIdleTimeout) {
 // Verify that the server can detect flooding by the RST_STREAM sent to upstream when downstream
 // disconnects.
 TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnDownstreamRemoteClose) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_exclude_upstream_local_resets_from_control_flood", "false");
   initializeUpstreamFloodTest();
   // pre-fill 1 away from overflow
   auto response = prefillOutboundUpstreamQueue(ControlFrameFloodLimit);
@@ -1551,6 +1690,55 @@ TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnDownstreamRemoteClose) {
 
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
   EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.http2.outbound_control_flood")->value());
+}
+
+// verify that a downstream disconnect leaves the control queue full and the next PING ACK trips
+// the limit
+TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnDownstreamRemoteCloseIsNotControlFrame) {
+  initializeUpstreamFloodTest();
+  auto response = prefillOutboundUpstreamQueue(ControlFrameFloodLimit);
+
+  codec_client_->close();
+  test_server_->waitForCounter("cluster.cluster_0.http2.tx_reset", Eq(1));
+  EXPECT_EQ(ControlFrameFloodLimit,
+            test_server_->gauge("cluster.cluster_0.http2.outbound_control_frames_active")->value());
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.http2.outbound_control_flood")->value());
+  EXPECT_TRUE(fake_upstream_connection_->connected());
+
+  // one more PING ACK exceeds the control frame limit
+  auto* upstream = fake_upstreams_.front().get();
+  ASSERT_TRUE(upstream->rawWriteConnection(0, std::string(Http2Frame::makePingFrame())));
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.http2.outbound_control_flood")->value());
+}
+
+// verify that downstream cancellations leave an unrelated request on the shared upstream intact
+TEST_P(Http2FloodMitigationTest, DownstreamCancellationsPreserveSharedUpstream) {
+  initializeUpstreamFloodTest();
+  auto response = prefillOutboundUpstreamQueue(ControlFrameFloodLimit - 1);
+
+  auto first_client = makeHttpConnection(lookupPort("http"));
+  auto first_request = first_client->startRequest(default_request_headers_);
+  auto second_client = makeHttpConnection(lookupPort("http"));
+  auto second_request = second_client->startRequest(default_request_headers_);
+  // wait for both request HEADERS to queue behind the PING ACKs
+  test_server_->waitForGauge("cluster.cluster_0.http2.outbound_frames_active",
+                             Eq(ControlFrameFloodLimit + 1));
+
+  first_client->sendReset(first_request.first);
+  second_client->sendReset(second_request.first);
+  test_server_->waitForCounter("cluster.cluster_0.http2.tx_reset", Eq(2));
+  first_client->close();
+  second_client->close();
+  ASSERT_EQ(0, test_server_->counter("cluster.cluster_0.http2.outbound_control_flood")->value());
+
+  write_matcher_->setWriteOverride(Api::IoError::none());
+  codec_client_->sendData(*request_encoder_, 1, true);
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  upstream_request_->encodeData(1, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(1, response->body().size());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
 }
 
 // Verify that the server can detect flood of request METADATA frames

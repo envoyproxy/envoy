@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include "envoy/common/optref.h"
 #include "envoy/common/pure.h"
 #include "envoy/stats/histogram.h"
 #include "envoy/stats/refcount_ptr.h"
@@ -25,10 +26,10 @@ class Scope;
 class Store;
 class TextReadout;
 
-using CounterOptConstRef = std::optional<std::reference_wrapper<const Counter>>;
-using GaugeOptConstRef = std::optional<std::reference_wrapper<const Gauge>>;
-using HistogramOptConstRef = std::optional<std::reference_wrapper<const Histogram>>;
-using TextReadoutOptConstRef = std::optional<std::reference_wrapper<const TextReadout>>;
+using CounterOptConstRef = OptRef<const Counter>;
+using GaugeOptConstRef = OptRef<const Gauge>;
+using HistogramOptConstRef = OptRef<const Histogram>;
+using TextReadoutOptConstRef = OptRef<const TextReadout>;
 using ConstScopeSharedPtr = std::shared_ptr<const Scope>;
 using ScopeSharedPtr = std::shared_ptr<Scope>;
 
@@ -80,6 +81,13 @@ public:
 
   /**
    * Set a callback to be run when the scope is destroyed.
+   *
+   * The callback runs inline from the scope destructor, on whichever thread drops the last
+   * reference to the scope. That may be a worker thread, and it may happen after the main thread
+   * dispatcher (or the server that created the scope) has already been destroyed, for example when
+   * the store retains the scope until it is itself destroyed. The callback must therefore be
+   * thread-safe and must only capture state that is guaranteed to outlive the scope, and it must
+   * not post to or otherwise depend on a dispatcher.
    * @param callback the callback to run.
    */
   virtual void setCleanupCallback(std::function<void()> callback) = 0;
@@ -471,7 +479,7 @@ public:
   // be used for the duration of the (synchronous) call.
   static std::optional<StatNameTagSpan> toTagSpan(StatNameTagVectorOptConstRef tags) {
     if (tags.has_value()) {
-      return StatNameTagSpan(tags->get());
+      return StatNameTagSpan(tags.ref());
     }
     return std::nullopt;
   }

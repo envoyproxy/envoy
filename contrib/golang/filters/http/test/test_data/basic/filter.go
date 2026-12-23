@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/envoyproxy/envoy/contrib/golang/common/go/api"
@@ -28,6 +29,7 @@ type filter struct {
 
 	// test mode, from query parameters
 	async       bool
+	async_data  bool   // only DecodeData runs in a goroutine
 	sleep       bool   // all sleep
 	data_sleep  bool   // only sleep in data phase
 	localreplay string // send local reply
@@ -53,6 +55,15 @@ func parseQuery(path string) url.Values {
 	return make(url.Values)
 }
 
+// notInGo lets the test order the not-in-go panic: the request with panic=not-in-go-release
+// releases the goroutine only after the test saw DecodeHeaders continue, and returns only after
+// the goroutine recovered its panic.
+var notInGo struct {
+	sync.Mutex
+	release   chan struct{}
+	recovered chan struct{}
+}
+
 func badcode() {
 	// panic index out of range
 	s := []int{1}
@@ -72,6 +83,9 @@ func (f *filter) initRequest(header api.RequestHeaderMap) {
 	f.query_params = parseQuery(f.path)
 	if f.query_params.Get("async") != "" {
 		f.async = true
+	}
+	if f.query_params.Get("async_data") != "" {
+		f.async_data = true
 	}
 	if f.query_params.Get("sleep") != "" {
 		f.sleep = true
@@ -273,6 +287,39 @@ func (f *filter) decodeHeaders(header api.RequestHeaderMap, endStream bool) api.
 
 	if f.panic == "decode-header" {
 		badcode()
+	}
+	if f.panic == "decode-header-then-continue" {
+		// Report a panic, then continue the same callback: two completions are queued for it,
+		// the panic's first.
+		func() {
+			defer f.callbacks.DecoderFilterCallbacks().RecoverPanic()
+			badcode()
+		}()
+		f.callbacks.DecoderFilterCallbacks().Continue(api.Continue)
+		return api.Running
+	}
+	if f.panic == "not-in-go" {
+		// Set a header after DecodeHeaders returned: Envoy answers CAPINotInGo, so the shim
+		// records the panic and reports it on the next call into Go.
+		release, recovered := make(chan struct{}), make(chan struct{})
+		notInGo.Lock()
+		notInGo.release, notInGo.recovered = release, recovered
+		notInGo.Unlock()
+		go func() {
+			defer close(recovered)
+			defer f.callbacks.DecoderFilterCallbacks().RecoverPanic()
+			<-release
+			header.Set("x-not-in-go", "1")
+		}()
+	}
+	if f.panic == "not-in-go-release" {
+		notInGo.Lock()
+		release, recovered := notInGo.release, notInGo.recovered
+		notInGo.Unlock()
+		close(release)
+		<-recovered
+		f.callbacks.DecoderFilterCallbacks().SendLocalReply(200, "released", nil, 0, "")
+		return api.LocalReply
 	}
 
 	if f.newPath != "" {
@@ -487,7 +534,7 @@ func (f *filter) DecodeHeaders(header api.RequestHeaderMap, endStream bool) api.
 }
 
 func (f *filter) DecodeData(buffer api.BufferInstance, endStream bool) api.StatusType {
-	if f.async {
+	if f.async || f.async_data {
 		go func() {
 			defer f.callbacks.DecoderFilterCallbacks().RecoverPanic()
 

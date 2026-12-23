@@ -5,16 +5,42 @@
 #include "source/common/quic/envoy_quic_proof_verifier.h"
 #include "source/common/quic/envoy_quic_server_session.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/ja3_fingerprint.h"
+#include "source/common/tls/ja4_fingerprint.h"
+
+#include "absl/types/span.h"
 
 namespace Envoy {
 namespace Quic {
 
 EnvoyTlsServerHandshaker::EnvoyTlsServerHandshaker(
     quic::QuicSession* session, const quic::QuicCryptoServerConfig* crypto_config,
-    Ssl::ServerContextSharedPtr pinned_ssl_ctx, bool disable_resumption)
-    : TlsServerHandshaker(session, crypto_config), pinned_ssl_ctx_(std::move(pinned_ssl_ctx)) {
+    Ssl::ServerContextSharedPtr pinned_ssl_ctx, bool disable_resumption, bool scope_resumption,
+    bool enable_ja3_fingerprinting, bool enable_ja4_fingerprinting)
+    : TlsServerHandshaker(session, crypto_config), pinned_ssl_ctx_(std::move(pinned_ssl_ctx)),
+      enable_ja3_fingerprinting_(enable_ja3_fingerprinting),
+      enable_ja4_fingerprinting_(enable_ja4_fingerprinting) {
   SSL_set_ex_data(ssl(), handshakerExDataIndex(), this);
-  if (disable_resumption) {
+  bool refuse_resumption = disable_resumption;
+  if (scope_resumption) {
+    // The pinned server context is null until the downstream secrets are loaded, and its session
+    // context id is empty for a dynamic certificate selector. Resumption cannot be scoped in either
+    // case, so refuse it and force a full handshake that re-validates the client certificate.
+    auto* context = pinnedServerContext();
+    const absl::Span<const uint8_t> session_context_id =
+        context != nullptr ? context->sessionContextId() : absl::Span<const uint8_t>();
+    if (session_context_id.empty()) {
+      refuse_resumption = true;
+    } else {
+      // Bind resumption to the matched configuration so a resumed session cannot reuse the client
+      // certificate verdict from a different configuration. This mirrors the TCP TLS session id
+      // context, set per connection because QUIC shares one `SSL_CTX` per listener.
+      const int rc =
+          SSL_set_session_id_context(ssl(), session_context_id.data(), session_context_id.size());
+      RELEASE_ASSERT(rc == 1, "Failed to set the QUIC session id context.");
+    }
+  }
+  if (refuse_resumption) {
     DisableResumption();
   }
 }
@@ -57,6 +83,25 @@ void EnvoyTlsServerHandshaker::keylogCallback(const SSL* ssl, const char* line) 
                                                       info.remoteAddress().get());
 }
 
+ssl_select_cert_result_t
+EnvoyTlsServerHandshaker::EarlySelectCertCallback(const SSL_CLIENT_HELLO* client_hello) {
+  if (!client_hello_fingerprinted_ && (enable_ja3_fingerprinting_ || enable_ja4_fingerprinting_)) {
+    client_hello_fingerprinted_ = true;
+    ASSERT(dynamic_cast<EnvoyQuicServerSession*>(session()) != nullptr);
+    Network::ConnectionInfoSetter& info =
+        static_cast<EnvoyQuicServerSession*>(session())->connectionInfoSetter();
+    if (enable_ja3_fingerprinting_) {
+      using Extensions::TransportSockets::Tls::JA3Fingerprinter;
+      info.setJA3Hash(JA3Fingerprinter::hash(JA3Fingerprinter::create(client_hello)));
+    }
+    if (enable_ja4_fingerprinting_) {
+      using Extensions::TransportSockets::Tls::JA4Fingerprinter;
+      info.setJA4Hash(JA4Fingerprinter::create(client_hello, JA4Fingerprinter::Protocol::QUIC));
+    }
+  }
+  return TlsServerHandshaker::EarlySelectCertCallback(client_hello);
+}
+
 quic::QuicAsyncStatus EnvoyTlsServerHandshaker::VerifyCertChain(
     const std::vector<absl::string_view>& certs, std::string* error_details,
     std::unique_ptr<quic::ProofVerifyDetails>* details, uint8_t* out_alert,
@@ -73,7 +118,16 @@ quic::QuicAsyncStatus EnvoyTlsServerHandshaker::VerifyCertChain(
     *details = std::make_unique<CertVerifyResult>(false);
     return quic::QUIC_FAILURE;
   }
-  return verifyQuicClientCertChain(certs, *context, error_details, details, out_alert);
+  bool cert_validated = false;
+  const quic::QuicAsyncStatus status = verifyQuicClientCertChain(
+      certs, *context, error_details, details, out_alert, &cert_validated);
+  if (cert_validated) {
+    ASSERT(dynamic_cast<EnvoyQuicServerSession*>(session()) != nullptr);
+    ASSERT(dynamic_cast<const CertVerifyResult*>(details->get()) != nullptr);
+    static_cast<EnvoyQuicServerSession*>(session())->setClientCertificateValidated(
+        static_cast<const CertVerifyResult&>(**details).validatedChain());
+  }
+  return status;
 }
 
 } // namespace Quic

@@ -62,7 +62,9 @@ constexpr absl::string_view ReceiveBeforeConnectKey = "envoy.tcp_proxy.receive_b
  */
 #define ALL_TCP_PROXY_STATS(COUNTER, GAUGE)                                                        \
   COUNTER(downstream_cx_drain_close)                                                               \
+  COUNTER(downstream_cx_closed_without_data)                                                       \
   COUNTER(downstream_cx_no_route)                                                                  \
+  COUNTER(downstream_cx_overload_close)                                                            \
   COUNTER(downstream_cx_rx_bytes_total)                                                            \
   COUNTER(downstream_cx_total)                                                                     \
   COUNTER(downstream_cx_tx_bytes_total)                                                            \
@@ -180,9 +182,9 @@ public:
   }
 
   const Envoy::Router::FilterConfig& routerFilterConfig() const override { return router_config_; }
-  void
-  propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
-                           const StreamInfo::FilterStateSharedPtr& filter_state) const override;
+  void propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
+                                const StreamInfo::FilterStateSharedPtr& filter_state,
+                                bool tunnel_established) const override;
   void
   propagateResponseTrailers(Http::ResponseTrailerMapPtr&& trailers,
                             const StreamInfo::FilterStateSharedPtr& filter_state) const override;
@@ -272,6 +274,12 @@ public:
     proxyProtocolTlvMergePolicy() const {
       return proxy_protocol_tlv_merge_policy_;
     }
+    Server::LoadShedPoint* tcpProxyOnDataLoadShedPoint() const {
+      return tcp_proxy_on_data_loadshed_point_;
+    }
+    Server::LoadShedPoint* tcpProxyUpstreamConnectLoadShedPoint() const {
+      return tcp_proxy_upstream_connect_loadshed_point_;
+    }
 
     // Evaluate dynamic TLV formatters and combine with static TLVs.
     Network::ProxyProtocolTLVVector
@@ -310,6 +318,8 @@ public:
     envoy::extensions::filters::network::tcp_proxy::v3::ProxyProtocolTlvMergePolicy
         proxy_protocol_tlv_merge_policy_{
             envoy::extensions::filters::network::tcp_proxy::v3::ADD_IF_ABSENT};
+    Server::LoadShedPoint* tcp_proxy_on_data_loadshed_point_{nullptr};
+    Server::LoadShedPoint* tcp_proxy_upstream_connect_loadshed_point_{nullptr};
   };
 
   using SharedConfigSharedPtr = std::shared_ptr<SharedConfig>;
@@ -386,6 +396,12 @@ public:
   Network::DrainDirection drainCloseScope() const { return drain_close_scope_; }
   Server::Configuration::ServerFactoryContext& serverFactoryContext() const {
     return server_factory_context_;
+  }
+  Server::LoadShedPoint* tcpProxyOnDataLoadShedPoint() const {
+    return shared_config_->tcpProxyOnDataLoadShedPoint();
+  }
+  Server::LoadShedPoint* tcpProxyUpstreamConnectLoadShedPoint() const {
+    return shared_config_->tcpProxyUpstreamConnectLoadShedPoint();
   }
 
 private:
@@ -592,6 +608,7 @@ public:
     void continueDecoding() override {}
     void addDecodedData(Buffer::Instance&, bool) override {}
     void injectDecodedDataToFilterChain(Buffer::Instance&, bool) override {}
+    void injectDecodedHeadersToFilterChain(bool) override {}
     Http::RequestTrailerMap& addDecodedTrailers() override { return *request_trailer_map_; }
     Http::MetadataMapVector& addDecodedMetadata() override {
       static Http::MetadataMapVector metadata_map_vector;
@@ -622,6 +639,9 @@ public:
     }
     void addDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
     void removeDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    void addSidestreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    void removeSidestreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    bool downstreamAboveHighWatermark() const override { return false; }
     void addUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks&) override {}
     void removeUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks&) override {}
     void setBufferLimit(uint64_t) override {}
@@ -762,6 +782,8 @@ protected:
   // The upstream handle (either TCP or HTTP). This is set in onGenericPoolReady and should persist
   // until either the upstream or downstream connection is terminated.
   std::unique_ptr<GenericUpstream> upstream_;
+  // HTTP upstreams account for bytes through their codec; raw TCP upstreams rely on this filter.
+  bool upstream_accounts_for_bytes_{false};
   // The connection pool used to set up |upstream_|.
   // This will be non-null from when an upstream connection is attempted until
   // it either succeeds or fails.

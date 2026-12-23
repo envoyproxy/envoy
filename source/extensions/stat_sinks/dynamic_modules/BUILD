@@ -25,6 +25,7 @@ envoy_cc_library(
         "//source/common/stats:symbol_table_lib",
         "//source/extensions/dynamic_modules:abi_impl",
         "//source/extensions/dynamic_modules/abi",
+        "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/strings:string_view",
     ],
     alwayslink = True,
@@ -44,6 +45,8 @@ envoy_cc_library(
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//source/extensions/dynamic_modules:metric_registry",
+        "//source/extensions/dynamic_modules:scheduler_lib",
         "@envoy_api//envoy/extensions/stat_sinks/dynamic_modules/v3:pkg_cc_proto",
     ],
 )
@@ -58,6 +61,7 @@ envoy_cc_library(
         "//envoy/stats:sink_interface",
         "//source/common/common:assert_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "@abseil-cpp//absl/cleanup",
     ],
 )
 
@@ -72,6 +76,7 @@ envoy_cc_extension(
         "//source/common/protobuf:utility_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/server:configuration_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/stat_sinks/dynamic_modules/v3:pkg_cc_proto",
     ],
 )

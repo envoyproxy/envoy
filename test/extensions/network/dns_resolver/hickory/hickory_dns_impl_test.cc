@@ -1,6 +1,7 @@
 #include "envoy/extensions/network/dns_resolver/hickory/v3/hickory_dns_resolver.pb.h"
 
 #include "source/common/network/dns_resolver/dns_factory_util.h"
+#include "source/common/network/utility.h"
 #include "source/extensions/network/dns_resolver/hickory/hickory_dns_impl.h"
 
 #include "test/common/stats/stat_test_utility.h"
@@ -8,6 +9,7 @@
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -27,12 +29,12 @@ public:
   }
 };
 
-// Test peer that toggles the resolver's private ``shutting_down_`` flag so the ABI callback's
-// shutdown fast path can be exercised without racing against destructor teardown.
+// Test peer that exposes the resolver token so tests can drive the completion callback the way the
+// module would.
 class HickoryDnsResolverTestPeer {
 public:
-  static void setShuttingDown(HickoryDnsResolver& resolver, bool value) {
-    resolver.shutting_down_.store(value, std::memory_order_release);
+  static const void* completionToken(HickoryDnsResolver& resolver) {
+    return reinterpret_cast<const void*>(static_cast<uintptr_t>(resolver.token_));
   }
 };
 
@@ -73,6 +75,32 @@ public:
     EXPECT_EQ(not_found, stats_store_.counter("dns.hickory.not_found").value());
     EXPECT_EQ(get_addr_failure, stats_store_.counter("dns.hickory.get_addr_failure").value());
     EXPECT_EQ(timeouts, stats_store_.counter("dns.hickory.timeouts").value());
+  }
+
+  // Resolves localhost for the family and counts the IPv4 and IPv6 addresses returned.
+  std::pair<size_t, size_t> resolveLocalhostFamilies(DnsLookupFamily family) {
+    size_t v4 = 0;
+    size_t v6 = 0;
+    bool callback_called = false;
+    auto* query = resolver_->resolve(
+        "localhost", family,
+        [this, &v4, &v6, &callback_called](DnsResolver::ResolutionStatus status, absl::string_view,
+                                           std::list<DnsResponse>&& response) {
+          callback_called = true;
+          EXPECT_EQ(status, DnsResolver::ResolutionStatus::Completed);
+          for (const auto& resp : response) {
+            if (resp.addrInfo().address_->ip()->ipv6() != nullptr) {
+              v6++;
+            } else {
+              v4++;
+            }
+          }
+          dispatcher_->exit();
+        });
+    EXPECT_NE(query, nullptr);
+    dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit);
+    EXPECT_TRUE(callback_called);
+    return {v4, v6};
   }
 
   // The resolver assigns query IDs starting at 1 and increments monotonically.
@@ -156,6 +184,7 @@ TEST_F(HickoryDnsImplTest, ResolveLocalhostV4Only) {
                                                             std::list<DnsResponse>&& response) {
                                      callback_called = true;
                                      EXPECT_EQ(status, DnsResolver::ResolutionStatus::Completed);
+                                     EXPECT_FALSE(response.empty());
                                      for (const auto& resp : response) {
                                        EXPECT_NE(resp.addrInfo().address_->ip()->ipv4(), nullptr);
                                      }
@@ -177,6 +206,7 @@ TEST_F(HickoryDnsImplTest, ResolveLocalhostV6Only) {
                                                             std::list<DnsResponse>&& response) {
                                      callback_called = true;
                                      EXPECT_EQ(status, DnsResolver::ResolutionStatus::Completed);
+                                     EXPECT_FALSE(response.empty());
                                      for (const auto& resp : response) {
                                        EXPECT_NE(resp.addrInfo().address_->ip()->ipv6(), nullptr);
                                      }
@@ -188,40 +218,30 @@ TEST_F(HickoryDnsImplTest, ResolveLocalhostV6Only) {
   EXPECT_TRUE(callback_called);
 }
 
+// Hickory answers localhost with an address of each family, from the hosts file or per RFC 6761,
+// so ALL returns both families. AUTO must then return only the IPv6 one.
 TEST_F(HickoryDnsImplTest, ResolveLocalhostAuto) {
   initialize();
 
-  bool callback_called = false;
-  auto* query =
-      resolver_->resolve("localhost", DnsLookupFamily::Auto,
-                         [this, &callback_called](DnsResolver::ResolutionStatus status,
-                                                  absl::string_view, std::list<DnsResponse>&&) {
-                           callback_called = true;
-                           EXPECT_EQ(status, DnsResolver::ResolutionStatus::Completed);
-                           dispatcher_->exit();
-                         });
-
-  EXPECT_NE(query, nullptr);
-  dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit);
-  EXPECT_TRUE(callback_called);
+  const auto [all_v4, all_v6] = resolveLocalhostFamilies(DnsLookupFamily::All);
+  ASSERT_GT(all_v4, 0u);
+  ASSERT_GT(all_v6, 0u);
+  const auto [v4, v6] = resolveLocalhostFamilies(DnsLookupFamily::Auto);
+  EXPECT_EQ(v6, all_v6);
+  EXPECT_EQ(v4, 0u);
 }
 
+// As above, ALL returns both loopback families for localhost, and V4_PREFERRED must return only
+// the IPv4 one.
 TEST_F(HickoryDnsImplTest, ResolveLocalhostV4Preferred) {
   initialize();
 
-  bool callback_called = false;
-  auto* query =
-      resolver_->resolve("localhost", DnsLookupFamily::V4Preferred,
-                         [this, &callback_called](DnsResolver::ResolutionStatus status,
-                                                  absl::string_view, std::list<DnsResponse>&&) {
-                           callback_called = true;
-                           EXPECT_EQ(status, DnsResolver::ResolutionStatus::Completed);
-                           dispatcher_->exit();
-                         });
-
-  EXPECT_NE(query, nullptr);
-  dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit);
-  EXPECT_TRUE(callback_called);
+  const auto [all_v4, all_v6] = resolveLocalhostFamilies(DnsLookupFamily::All);
+  ASSERT_GT(all_v4, 0u);
+  ASSERT_GT(all_v6, 0u);
+  const auto [v4, v6] = resolveLocalhostFamilies(DnsLookupFamily::V4Preferred);
+  EXPECT_EQ(v4, all_v4);
+  EXPECT_EQ(v6, 0u);
 }
 
 TEST_F(HickoryDnsImplTest, ResolveNonExistentDomain) {
@@ -393,10 +413,39 @@ TEST_F(HickoryDnsImplTest, AbiCallbackWithNullAddress) {
   // Call the ABI callback directly with a null address entry. The query ID does not match
   // any pending query, so onResolveComplete will early-return after the post.
   envoy_dynamic_module_callback_dns_resolve_complete(
-      static_cast<const void*>(hickory_resolver), 0,
+      HickoryDnsResolverTestPeer::completionToken(*hickory_resolver), 0,
       envoy_dynamic_module_type_dns_resolution_status_Completed, details_buf, &null_addr, 1);
 
   // Run the dispatcher to process the posted lambda.
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+}
+
+// A completion that arrives after the resolver is destroyed resolves to no target and is dropped
+// without touching freed memory. A new resolver receives a distinct token, so the stale token
+// stays unresolved.
+TEST_F(HickoryDnsImplTest, LateCompletionAfterDestroyIsDropped) {
+  initialize();
+  auto* hickory_resolver = dynamic_cast<HickoryDnsResolver*>(resolver_.get());
+  ASSERT_NE(hickory_resolver, nullptr);
+  const void* stale_token = HickoryDnsResolverTestPeer::completionToken(*hickory_resolver);
+
+  // Destroy the resolver, which unregisters its token.
+  resolver_.reset();
+
+  envoy_dynamic_module_type_module_buffer details_buf;
+  details_buf.ptr = nullptr;
+  details_buf.length = 0;
+
+  // The stale token no longer resolves, so the completion is dropped.
+  envoy_dynamic_module_callback_dns_resolve_complete(
+      stale_token, 0, envoy_dynamic_module_type_dns_resolution_status_Completed, details_buf,
+      nullptr, 0);
+
+  // A new resolver gets a distinct token, so the stale token still resolves to nothing.
+  initialize();
+  envoy_dynamic_module_callback_dns_resolve_complete(
+      stale_token, 0, envoy_dynamic_module_type_dns_resolution_status_Completed, details_buf,
+      nullptr, 0);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 }
 
@@ -417,7 +466,7 @@ TEST_F(HickoryDnsImplTest, AbiCallbackWithEmptyAddress) {
   details_buf.length = 0;
 
   envoy_dynamic_module_callback_dns_resolve_complete(
-      static_cast<const void*>(hickory_resolver), 0,
+      HickoryDnsResolverTestPeer::completionToken(*hickory_resolver), 0,
       envoy_dynamic_module_type_dns_resolution_status_Completed, details_buf, &empty_addr, 1);
 
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
@@ -440,7 +489,7 @@ TEST_F(HickoryDnsImplTest, AbiCallbackWithInvalidAddress) {
   details_buf.length = 0;
 
   envoy_dynamic_module_callback_dns_resolve_complete(
-      static_cast<const void*>(hickory_resolver), 0,
+      HickoryDnsResolverTestPeer::completionToken(*hickory_resolver), 0,
       envoy_dynamic_module_type_dns_resolution_status_Completed, details_buf, &invalid_addr, 1);
 
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
@@ -569,7 +618,10 @@ TEST_F(HickoryDnsImplTest, ResolveFailsSynchronouslyWhenFfiReturnsNull) {
 
   config->on_dns_resolve_ = stubOnDnsResolveReturningNull;
 
-  auto resolver = std::make_shared<HickoryDnsResolver>(config, *dispatcher_, api_->rootScope());
+  absl::Status creation_status = absl::OkStatus();
+  auto resolver = std::make_shared<HickoryDnsResolver>(config, *dispatcher_, api_->rootScope(),
+                                                       creation_status);
+  ASSERT_OK(creation_status);
 
   bool callback_called = false;
   auto* query = resolver->resolve("example.com", DnsLookupFamily::All,
@@ -619,7 +671,7 @@ TEST_F(HickoryDnsImplTest, ResolverDestroyedBeforePostedCallbackRuns) {
   details_buf.length = 0;
 
   envoy_dynamic_module_callback_dns_resolve_complete(
-      static_cast<const void*>(hickory_resolver), kFirstQueryId,
+      HickoryDnsResolverTestPeer::completionToken(*hickory_resolver), kFirstQueryId,
       envoy_dynamic_module_type_dns_resolution_status_Completed, details_buf, &addr, 1);
 
   // Destroy the resolver before the dispatcher processes the queued lambda. Without
@@ -631,6 +683,49 @@ TEST_F(HickoryDnsImplTest, ResolverDestroyedBeforePostedCallbackRuns) {
   // exits without touching the freed resolver and the user callback is not invoked.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_FALSE(callback_called);
+}
+
+// A direct completion stands in for the module with two addresses of each family, interleaved. The
+// choice keeps every address of the preferred family in the order it arrived and drops the other
+// family wherever it sits.
+TEST_F(HickoryDnsImplTest, LookupFamilyKeepsPreferredAddressesInOrder) {
+  initialize();
+  auto* hickory_resolver = dynamic_cast<HickoryDnsResolver*>(resolver_.get());
+  ASSERT_NE(hickory_resolver, nullptr);
+
+  std::vector<Address::InstanceConstSharedPtr> parsed;
+  for (const char* address : {"192.0.2.1", "2001:db8::1", "192.0.2.2", "2001:db8::2"}) {
+    parsed.push_back(Utility::parseInternetAddressNoThrow(address));
+    ASSERT_NE(parsed.back(), nullptr) << address;
+  }
+
+  uint64_t query_id = kFirstQueryId;
+  const auto resolve = [&](DnsLookupFamily family) {
+    std::vector<std::string> addresses;
+    bool callback_called = false;
+    resolver_->resolve("example.invalid", family,
+                       [&](DnsResolver::ResolutionStatus status, absl::string_view,
+                           std::list<DnsResponse>&& response) {
+                         callback_called = true;
+                         EXPECT_EQ(status, DnsResolver::ResolutionStatus::Completed);
+                         for (const auto& resp : response) {
+                           addresses.push_back(resp.addrInfo().address_->ip()->addressAsString());
+                         }
+                       });
+    std::list<DnsResponse> response;
+    for (const auto& address : parsed) {
+      response.emplace_back(address, std::chrono::seconds(30));
+    }
+    hickory_resolver->onResolveComplete(query_id++,
+                                        envoy_dynamic_module_type_dns_resolution_status_Completed,
+                                        "", std::move(response));
+    EXPECT_TRUE(callback_called);
+    return addresses;
+  };
+
+  EXPECT_THAT(resolve(DnsLookupFamily::Auto), testing::ElementsAre("2001:db8::1", "2001:db8::2"));
+  EXPECT_THAT(resolve(DnsLookupFamily::V4Preferred),
+              testing::ElementsAre("192.0.2.1", "192.0.2.2"));
 }
 
 TEST_F(HickoryDnsImplTest, StatsNotFoundOnDirectCallback) {
@@ -883,6 +978,26 @@ TEST_F(HickoryDnsConfigFailureTest, ConfigCreateFailsWhenModuleRejectsConfig) {
                         testing::HasSubstr("Hickory DNS module rejected the configuration")));
 }
 
+// Verifies that a module whose configuration loads but which returns null from
+// ``on_dns_resolver_new`` surfaces ``InvalidArgumentError`` so operators see a configuration
+// failure rather than a process abort, for example under resource exhaustion.
+TEST_F(HickoryDnsConfigFailureTest, ResolverCreateFailsWhenModuleReturnsNull) {
+  envoy::extensions::network::dns_resolver::hickory::v3::HickoryDnsResolverConfig proto_config;
+  auto config_or =
+      HickoryDnsResolverConfigTestPeer::createForModule(proto_config, "dns_resolver_new_fail");
+  ASSERT_OK(config_or);
+
+  Stats::TestUtil::TestStore stats_store;
+  Api::ApiPtr api = Api::createApiForTest(stats_store);
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_thread");
+
+  absl::Status creation_status = absl::OkStatus();
+  auto resolver = std::make_shared<HickoryDnsResolver>(std::move(*config_or), *dispatcher,
+                                                       api->rootScope(), creation_status);
+  EXPECT_THAT(creation_status, HasStatus(absl::StatusCode::kInvalidArgument,
+                                         testing::HasSubstr("could not create the resolver")));
+}
+
 // Verifies that the factory propagates an ``unpackTo`` failure when ``typed_config`` contains
 // an ``Any`` whose ``type_url`` does not match ``HickoryDnsResolverConfig``. The factory is
 // looked up by name directly to bypass ``createDnsResolverFactoryFromTypedConfig``'s type-URL
@@ -935,54 +1050,6 @@ TEST_F(HickoryDnsConfigFailureTest, FactoryReturnsErrorWhenConfigCreateFails) {
   ASSERT_THAT(result, HasStatus(absl::StatusCode::kInternal,
                                 testing::HasSubstr(
                                     "Failed to serialize HickoryDnsResolverConfig to JSON")));
-}
-
-// -- ABI callback shutdown fast-path test --------------------------------------------------------
-
-// Verifies that the ABI callback returns early when the resolver's ``shutting_down_`` flag is
-// set, without posting to the dispatcher. Regression coverage for the synchronous shutdown
-// guard at the top of ``envoy_dynamic_module_callback_dns_resolve_complete``.
-//
-// No real resolution is initiated so the synthetic ABI callback below cannot race with a Tokio
-// task; this isolates the shutdown fast-path from any background work.
-TEST_F(HickoryDnsImplTest, AbiCallbackIgnoredWhenResolverShuttingDown) {
-  initialize();
-  auto* hickory_resolver = dynamic_cast<HickoryDnsResolver*>(resolver_.get());
-  ASSERT_NE(hickory_resolver, nullptr);
-
-  HickoryDnsResolverTestPeer::setShuttingDown(*hickory_resolver, true);
-
-  const std::string addr_str = "127.0.0.1:0";
-  envoy_dynamic_module_type_dns_address addr;
-  addr.address_ptr = addr_str.c_str();
-  addr.address_length = addr_str.size();
-  addr.ttl_seconds = 60;
-
-  envoy_dynamic_module_type_module_buffer details_buf;
-  details_buf.ptr = nullptr;
-  details_buf.length = 0;
-
-  // The callback must take its fast-path return; without the guard it would copy the address
-  // buffer and post a lambda to the dispatcher.
-  envoy_dynamic_module_callback_dns_resolve_complete(
-      static_cast<const void*>(hickory_resolver), kFirstQueryId,
-      envoy_dynamic_module_type_dns_resolution_status_Completed, details_buf, &addr, 1);
-
-  // Drain the dispatcher; if the fast-path was skipped a lambda would have been posted and run
-  // here, incrementing ``resolve_total`` once ``onResolveComplete`` matched the pending query.
-  // No query was actually registered, so the only behaviour that distinguishes "fast-path took
-  // effect" from "lambda ran but found no match" is the absence of any side effects: details
-  // buffer copy, address parse, weak_ptr capture. Stats remain zero in both cases, but the
-  // important invariant is that the fast-path return path was exercised at all.
-  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-  EXPECT_EQ(0, stats_store_.counter("dns.hickory.resolve_total").value());
-  EXPECT_EQ(0, stats_store_
-                   .gauge("dns.hickory.pending_resolutions", Stats::Gauge::ImportMode::NeverImport)
-                   .value());
-
-  // Restore the flag so the resolver's destructor can run its normal Tokio-runtime shutdown
-  // path without observing a spurious early-set flag.
-  HickoryDnsResolverTestPeer::setShuttingDown(*hickory_resolver, false);
 }
 
 } // namespace

@@ -48,9 +48,6 @@ public:
 };
 
 bool isProxying(StreamInfo::StreamInfo* stream_info) {
-  // Should not hit this call unless the flag is enabled.
-  ASSERT(Runtime::runtimeFeatureEnabled(
-      "envoy.reloadable_features.skip_dns_lookup_for_proxied_requests"));
   return stream_info && stream_info->filterState() &&
          stream_info->filterState()->hasData<Network::Http11ProxyInfoFilterState>(
              Network::Http11ProxyInfoFilterState::key());
@@ -75,6 +72,8 @@ Cluster::Cluster(
       main_thread_dispatcher_(context.serverFactoryContext().mainThreadDispatcher()),
       orig_cluster_config_(cluster),
       allow_coalesced_connections_(config.allow_coalesced_connections()),
+      skip_draining_on_resolution_(
+          PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, skip_draining_on_resolution, true)),
       time_source_(context.serverFactoryContext().timeSource()),
       cm_(context.serverFactoryContext().clusterManager()),
       max_sub_clusters_(
@@ -115,16 +114,20 @@ Cluster::~Cluster() {
 
 void Cluster::startPreInit() {
   // If we are attaching to a pre-populated cache we need to initialize our hosts.
-  std::unique_ptr<Upstream::HostVector> hosts_added;
+  Upstream::HostVector hosts_added;
+  Upstream::HostVector hosts_removed;
   dns_cache_->iterateHostMap(
       [&](absl::string_view host, const Common::DynamicForwardProxy::DnsHostInfoSharedPtr& info) {
-        absl::Status status = addOrUpdateHost(host, info, hosts_added);
+        absl::Status status = addOrUpdateHost(host, info, hosts_added, hosts_removed);
         if (!status.ok()) {
           ENVOY_LOG(warn, "Failed to add host from cache: {}", status.message());
         }
       });
-  if (hosts_added) {
-    updatePriorityState(*hosts_added, {});
+  // The host map starts empty and the cache iteration keys are unique, so no host can be
+  // replaced here.
+  ASSERT(hosts_removed.empty());
+  if (!hosts_added.empty()) {
+    updatePriorityState(hosts_added, hosts_removed);
   }
   onPreInitComplete();
 }
@@ -269,7 +272,7 @@ bool Cluster::ClusterInfo::checkIdle() {
 absl::Status Cluster::addOrUpdateHost(
     absl::string_view host,
     const Extensions::Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info,
-    std::unique_ptr<Upstream::HostVector>& hosts_added) {
+    Upstream::HostVector& hosts_added, Upstream::HostVector& hosts_removed) {
   Upstream::LogicalHostSharedPtr emplaced_host;
   {
     absl::WriterMutexLock lock{host_map_lock_};
@@ -282,35 +285,46 @@ absl::Status Cluster::addOrUpdateHost(
     // future.
     const auto host_map_it = host_map_.find(host);
     if (host_map_it != host_map_.end()) {
-      // If we only have an address change, we can do that swap inline without any other updates.
-      // The appropriate R/W locking is in place to allow this. The details of this locking are:
-      //  - Hosts are not thread local, they are global.
-      //  - We take a read lock when reading the address and a write lock when changing it.
-      //  - Address updates are very rare.
-      //  - Address reads are only done when a connection is being made and a "real" host
-      //    description is created or the host is queried via the admin endpoint. Both of
-      //    these operations are relatively rare and the read lock is held for a short period
-      //    of time.
-      //
-      // TODO(mattklein123): Right now the dynamic forward proxy / DNS cache works similar to how
-      //                     logical DNS works, meaning that we only store a single address per
-      //                     resolution. It would not be difficult to also expose strict DNS
-      //                     semantics, meaning the cache would expose multiple addresses and the
-      //                     cluster would create multiple logical hosts based on those addresses.
-      //                     We will leave this is a follow up depending on need.
       ASSERT(host_info == host_map_it->second.shared_host_info_);
-      ENVOY_LOG(debug, "updating dfproxy cluster host address '{}'", host);
-      host_map_it->second.logical_host_->setNewAddresses(
-          host_info->address(), host_info->addressList(), dummy_lb_endpoint_);
-      return absl::OkStatus();
+      if (skip_draining_on_resolution_) {
+        // If we only have an address change, we can do that swap inline without any other updates.
+        // The appropriate R/W locking is in place to allow this. The details of this locking are:
+        //  - Hosts are not thread local, they are global.
+        //  - We take a read lock when reading the address and a write lock when changing it.
+        //  - Address updates are very rare.
+        //  - Address reads are only done when a connection is being made and a "real" host
+        //    description is created or the host is queried via the admin endpoint. Both of
+        //    these operations are relatively rare and the read lock is held for a short period
+        //    of time.
+        //
+        // TODO(mattklein123): Right now the dynamic forward proxy / DNS cache works similar to how
+        //                     logical DNS works, meaning that we only store a single address per
+        //                     resolution. It would not be difficult to also expose strict DNS
+        //                     semantics, meaning the cache would expose multiple addresses and the
+        //                     cluster would create multiple logical hosts based on those addresses.
+        //                     We will leave this is a follow up depending on need.
+        ENVOY_LOG(debug, "updating dfproxy cluster host address '{}'", host);
+        host_map_it->second.logical_host_->setNewAddresses(
+            host_info->address(), host_info->addressList(), dummy_lb_endpoint_);
+        return absl::OkStatus();
+      }
+      ENVOY_LOG(debug, "replacing dfproxy cluster host '{}' on address change", host);
+    } else {
+      ENVOY_LOG(debug, "adding new dfproxy cluster host '{}'", host);
     }
 
-    ENVOY_LOG(debug, "adding new dfproxy cluster host '{}'", host);
     auto host_or_error = Upstream::LogicalHost::create(
         info(), std::string{host}, host_info->address(), host_info->addressList(),
         dummy_locality_lb_endpoint_, dummy_lb_endpoint_, nullptr);
     RETURN_IF_NOT_OK_REF(host_or_error.status());
 
+    if (host_map_it != host_map_.end()) {
+      // Publish the replaced host as removed so that workers drain its connection pools. The
+      // replacement is only done after the new host is successfully created, so a creation
+      // failure leaves the existing host in place.
+      hosts_removed.emplace_back(host_map_it->second.logical_host_);
+      host_map_.erase(host_map_it);
+    }
     emplaced_host =
         host_map_
             .try_emplace(host, host_info,
@@ -319,10 +333,7 @@ absl::Status Cluster::addOrUpdateHost(
   }
 
   ASSERT(emplaced_host);
-  if (hosts_added == nullptr) {
-    hosts_added = std::make_unique<Upstream::HostVector>();
-  }
-  hosts_added->emplace_back(emplaced_host);
+  hosts_added.emplace_back(emplaced_host);
   return absl::OkStatus();
 }
 
@@ -331,13 +342,67 @@ absl::Status Cluster::onDnsHostAddOrUpdate(
     const Extensions::Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info) {
   ENVOY_LOG(debug, "Adding host info for {}", host);
 
-  std::unique_ptr<Upstream::HostVector> hosts_added;
-  RETURN_IF_NOT_OK(addOrUpdateHost(host, host_info, hosts_added));
-  if (hosts_added != nullptr) {
-    ASSERT(!hosts_added->empty());
-    updatePriorityState(*hosts_added, {});
+  Upstream::HostVector hosts_added;
+  Upstream::HostVector hosts_removed;
+  RETURN_IF_NOT_OK(addOrUpdateHost(host, host_info, hosts_added, hosts_removed));
+  if (!hosts_added.empty() || !hosts_removed.empty()) {
+    if (coalesceHostUpdates()) {
+      queueHostUpdate(hosts_added, hosts_removed);
+    } else {
+      updatePriorityState(hosts_added, hosts_removed);
+    }
   }
   return absl::OkStatus();
+}
+
+bool Cluster::coalesceHostUpdates() {
+  // Outlier detection and health checking attach per-host state from the member update callback,
+  // which has to run before the DNS cache wakes the requests waiting on the host. Publishing
+  // immediately also keeps them from seeing a host removed that was never published to them, and
+  // the health checker does not check the session it looks up for a removed host.
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.dfp_cluster_coalesce_host_updates") &&
+      outlierDetector() == nullptr && healthChecker() == nullptr) {
+    if (host_update_flush_ == nullptr) {
+      host_update_flush_ =
+          main_thread_dispatcher_.createSchedulableCallback([this]() { flushHostUpdates(); });
+    }
+    return true;
+  }
+  // Keep queueing until the scheduled flush runs, so every publish carries its exact delta.
+  return host_update_flush_ != nullptr && host_update_flush_->enabled();
+}
+
+void Cluster::queueHostUpdate(const Upstream::HostVector& hosts_added,
+                              const Upstream::HostVector& hosts_removed) {
+  ASSERT(main_thread_dispatcher_.isThreadSafe());
+  pending_hosts_added_.insert(hosts_added.begin(), hosts_added.end());
+  for (const auto& host : hosts_removed) {
+    // A host added and removed before the next publish is not added, but is still published as
+    // removed: workers may have opened connection pools to it through the host map.
+    pending_hosts_added_.erase(host);
+    pending_hosts_removed_.push_back(host);
+  }
+  if (!host_update_flush_->enabled()) {
+    // Publish at the end of this event loop pass, after the events the pass already holds, so the
+    // DNS results among them share one publish. Publishing before the loop polls for new events
+    // keeps an event that becomes ready later, such as a cluster update, from destroying the
+    // cluster with the publish pending, which would leave the pools that requests opened to these
+    // hosts through the host map undrained.
+    host_update_flush_->scheduleCallbackCurrentIteration();
+  }
+}
+
+void Cluster::flushHostUpdates() {
+  Upstream::HostVector added(pending_hosts_added_.begin(), pending_hosts_added_.end());
+  Upstream::HostVector removed = std::move(pending_hosts_removed_);
+  pending_hosts_added_.clear();
+  pending_hosts_removed_.clear();
+  if (!added.empty() || !removed.empty()) {
+    // updatePriorityState rebuilds the full host set from host_map_, so one call publishes every
+    // change queued since the last publish, as one update per worker.
+    updatePriorityState(added, removed);
+  }
 }
 
 void Cluster::updatePriorityState(const Upstream::HostVector& hosts_added,
@@ -366,7 +431,11 @@ void Cluster::onDnsHostRemove(const std::string& host) {
     host_map_.erase(host);
     ENVOY_LOG(debug, "removing dfproxy cluster host '{}'", host);
   }
-  updatePriorityState({}, hosts_removed);
+  if (coalesceHostUpdates()) {
+    queueHostUpdate({}, hosts_removed);
+  } else {
+    updatePriorityState({}, hosts_removed);
+  }
 }
 
 Upstream::HostSelectionResponse
@@ -450,10 +519,8 @@ Cluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
   Upstream::HostConstSharedPtr host = findHostByName(hostname);
   bool force_refresh =
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.reresolve_if_no_connections") &&
-      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.dfp_cluster_resolves_hosts") &&
       host && !host->used();
-  if ((host && !force_refresh) ||
-      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.dfp_cluster_resolves_hosts")) {
+  if (host && !force_refresh) {
     return {host};
   }
 
@@ -474,7 +541,7 @@ Cluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
                                                                        force_refresh, *cancelable);
   switch (result.status_) {
   case Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::InCache:
-    return {nullptr, result.host_info_.has_value() ? result.host_info_.value()->details() : ""};
+    return cluster->selectHostFromResolvedEntry(hostname, result.host_info_.value_or(nullptr));
   case Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Loading:
     // Here the DFP kicks off an async lookup. The DFPHostSelectionHandle will
     // call onLoadDnsCacheComplete and onAsyncHostSelection unless the
@@ -496,6 +563,17 @@ Upstream::HostConstSharedPtr Cluster::LoadBalancer::findHostByName(const std::st
     return cluster->findHostByName(host);
   }
   return nullptr;
+}
+
+Upstream::HostSelectionResponse Cluster::selectHostFromResolvedEntry(
+    const std::string& host,
+    const Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info) const {
+  if (!host_info) {
+    return {nullptr, "no_host"};
+  }
+  // Proxied hosts are published with a null address; failed resolutions are never published.
+  // Use the cluster host map as the sole source of truth rather than checking the address.
+  return {findHostByName(host), host_info->details()};
 }
 
 Upstream::HostConstSharedPtr Cluster::findHostByName(const std::string& host) const {

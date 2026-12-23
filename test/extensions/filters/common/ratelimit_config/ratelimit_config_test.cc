@@ -17,6 +17,7 @@
 #include "test/mocks/ratelimit/mocks.h"
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
@@ -94,6 +95,7 @@ public:
   absl::Status creation_status_;
   std::unique_ptr<Envoy::Extensions::Filters::Common::RateLimit::RateLimitConfig> config_;
   Http::TestRequestHeaderMapImpl headers_;
+  Http::TestResponseHeaderMapImpl response_headers_;
   std::shared_ptr<Router::MockRoute> route_{new NiceMock<Router::MockRoute>()};
   Network::Address::InstanceConstSharedPtr default_remote_address_{
       new Network::Address::Ipv4Instance("10.0.0.1")};
@@ -198,7 +200,7 @@ TEST_F(RateLimitConfigTest, SinglePolicy) {
   EXPECT_EQ(1U, config_->size());
 
   std::vector<Envoy::RateLimit::Descriptor> descriptors;
-  config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+  config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"remote_address", "10.0.0.1"}}}}),
               testing::ContainerEq(descriptors));
 }
@@ -219,7 +221,7 @@ TEST_F(RateLimitConfigTest, MultiplePoliciesAndMultipleActions) {
 
   std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
-  config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+  config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
                   {Envoy::RateLimit::Descriptor{
@@ -248,7 +250,7 @@ TEST_F(RateLimitConfigTest, MultiplePoliciesAndMultipleActionsAndOneForStreamDon
   {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
-    config_->populateDescriptors(headers_, stream_info_, "", descriptors, false);
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors, false);
 
     EXPECT_EQ(1, descriptors.size());
 
@@ -260,7 +262,7 @@ TEST_F(RateLimitConfigTest, MultiplePoliciesAndMultipleActionsAndOneForStreamDon
   {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
-    config_->populateDescriptors(headers_, stream_info_, "", descriptors, true);
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors, true);
 
     EXPECT_EQ(1, descriptors.size());
 
@@ -287,7 +289,7 @@ TEST_F(RateLimitConfigTest, MultiplePoliciesAndMultipleActionsAndBothForStreamDo
   {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
-    config_->populateDescriptors(headers_, stream_info_, "", descriptors, false);
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors, false);
 
     EXPECT_EQ(0, descriptors.size());
   }
@@ -295,7 +297,7 @@ TEST_F(RateLimitConfigTest, MultiplePoliciesAndMultipleActionsAndBothForStreamDo
   {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
-    config_->populateDescriptors(headers_, stream_info_, "", descriptors, true);
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors, true);
 
     EXPECT_EQ(2, descriptors.size());
 
@@ -383,7 +385,7 @@ TEST_F(RateLimitConfigTest, MultiplePoliciesAndMultipleActionsAndHitsAddend) {
   std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
   stream_info_.bytes_received_ = 321;
-  config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+  config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
   std::vector<Envoy::RateLimit::Descriptor> expected_descriptors = {
       {{{"remote_address", "10.0.0.1"}, {"destination_cluster", "fake_cluster"}}},
@@ -410,7 +412,7 @@ TEST_F(RateLimitConfigTest, MultipleActionsAndStringHitsAddend) {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
     headers_.setCopy(Http::LowerCaseString("x-test-hits-addend"), "321");
-    config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
     std::vector<Envoy::RateLimit::Descriptor> expected_descriptors = {
         {{{"remote_address", "10.0.0.1"}, {"destination_cluster", "fake_cluster"}}}};
 
@@ -419,10 +421,20 @@ TEST_F(RateLimitConfigTest, MultipleActionsAndStringHitsAddend) {
   }
 
   {
+    // A formatted cost below one truncates to zero.
+    std::vector<Envoy::RateLimit::Descriptor> descriptors;
+
+    headers_.setCopy(Http::LowerCaseString("x-test-hits-addend"), "0.5");
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
+    ASSERT_EQ(1, descriptors.size());
+    EXPECT_EQ(0, descriptors[0].hits_addend_.value());
+  }
+
+  {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
     headers_.setCopy(Http::LowerCaseString("x-test-hits-addend"), "-1");
-    config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
     EXPECT_TRUE(descriptors.empty());
   }
@@ -431,7 +443,7 @@ TEST_F(RateLimitConfigTest, MultipleActionsAndStringHitsAddend) {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
     headers_.setCopy(Http::LowerCaseString("x-test-hits-addend"), "11000000000");
-    config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
     EXPECT_TRUE(descriptors.empty());
   }
@@ -458,7 +470,7 @@ TEST_F(RateLimitConfigTest, MultiplePoliciesAndMultipleActionsAndIsNegative) {
   std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
   stream_info_.bytes_received_ = 321;
-  config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+  config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
   std::vector<Envoy::RateLimit::Descriptor> expected_descriptors = {
       {{{"remote_address", "10.0.0.1"}, {"destination_cluster", "fake_cluster"}}},
@@ -500,7 +512,7 @@ filter_metadata:
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
 
   std::vector<Envoy::RateLimit::Descriptor> descriptors;
-  config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+  config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
   std::vector<Envoy::RateLimit::Descriptor> expected_descriptors = {
       {{{"generic_key", "limited_fake_key"}}}};
@@ -524,7 +536,7 @@ TEST_F(RateLimitConfigTest, StaticLimitOverrideApplied) {
   ASSERT_OK(creation_status_);
 
   std::vector<Envoy::RateLimit::Descriptor> descriptors;
-  config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+  config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
   std::vector<Envoy::RateLimit::Descriptor> expected_descriptors = {
       {{{"generic_key", "limited_fake_key"}}}};
@@ -564,7 +576,7 @@ filter_metadata:
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
 
   std::vector<Envoy::RateLimit::Descriptor> descriptors;
-  config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+  config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
   ASSERT_EQ(1, descriptors.size());
   // Both the cost (hits_addend) and the per-descriptor limit override are present.
@@ -572,6 +584,58 @@ filter_metadata:
   ASSERT_TRUE(descriptors[0].limit_.has_value());
   EXPECT_EQ(42, descriptors[0].limit_->requests_per_unit_);
   EXPECT_EQ(envoy::type::v3::RateLimitUnit::HOUR, descriptors[0].limit_->unit_);
+}
+
+// When response headers are wired into the formatter context (as they are on the
+// apply_on_stream_done path), %RESP(<header>)% in hits_addend.format resolves to the
+// response header value on the per-descriptor field.
+TEST_F(RateLimitConfigTest, HitsAddendFromResponseHeader) {
+  const std::string yaml = R"EOF(
+  rate_limits:
+  - actions:
+    - generic_key:
+        descriptor_value: fake_key
+    hits_addend:
+      format: "%RESP(x-actual-cost)%"
+    apply_on_stream_done: true
+  )EOF";
+
+  setupTest(yaml);
+  ASSERT_OK(creation_status_);
+
+  response_headers_.addCopy("x-actual-cost", "7");
+
+  std::vector<Envoy::RateLimit::Descriptor> descriptors;
+  config_->populateDescriptors(headers_, &response_headers_, stream_info_, "", descriptors,
+                               /*on_stream_done=*/true);
+
+  ASSERT_EQ(1, descriptors.size());
+  ASSERT_TRUE(descriptors[0].hits_addend_.has_value());
+  EXPECT_EQ(7, descriptors[0].hits_addend_.value());
+}
+
+// Backward compatibility: with no response headers in the context (e.g. the request-time
+// path, where response_headers is nullptr), %RESP(<header>)% resolves to a non-numeric value
+// and the whole descriptor is dropped -- exactly the pre-change behavior.
+TEST_F(RateLimitConfigTest, HitsAddendResponseHeaderMissingDropsDescriptor) {
+  const std::string yaml = R"EOF(
+  rate_limits:
+  - actions:
+    - generic_key:
+        descriptor_value: fake_key
+    hits_addend:
+      format: "%RESP(x-actual-cost)%"
+    apply_on_stream_done: true
+  )EOF";
+
+  setupTest(yaml);
+  ASSERT_OK(creation_status_);
+
+  std::vector<Envoy::RateLimit::Descriptor> descriptors;
+  config_->populateDescriptors(headers_, /*response_headers=*/nullptr, stream_info_, "",
+                               descriptors, /*on_stream_done=*/true);
+
+  EXPECT_EQ(0, descriptors.size());
 }
 
 // When the override metadata is missing, the descriptor is still produced without a limit.
@@ -602,7 +666,7 @@ filter_metadata:
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
 
   std::vector<Envoy::RateLimit::Descriptor> descriptors;
-  config_->populateDescriptors(headers_, stream_info_, "", descriptors);
+  config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
   ASSERT_EQ(1, descriptors.size());
   EXPECT_FALSE(descriptors[0].limit_.has_value());
@@ -662,7 +726,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"remote_address", "10.0.0.1"}}}}),
               testing::ContainerEq(descriptors_));
@@ -676,7 +740,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(
       std::vector<Envoy::RateLimit::Descriptor>({{{{"masked_remote_address", "10.0.0.1/32"}}}}),
@@ -692,7 +756,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(
       std::vector<Envoy::RateLimit::Descriptor>({{{{"masked_remote_address", "10.0.0.0/16"}}}}),
@@ -707,7 +771,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
                   {{{{"masked_remote_address", "2001:abcd:ef01:2345:6789:abcd:ef01:234/128"}}}}),
@@ -723,7 +787,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
                   {{{{"masked_remote_address", "2001:abcd:ef01:2345::/64"}}}}),
@@ -741,7 +805,7 @@ actions:
 
   stream_info_.downstream_connection_info_provider_->setRemoteAddress(
       *Network::Address::PipeInstance::create("/hello"));
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -754,7 +818,8 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_THAT(
       std::vector<Envoy::RateLimit::Descriptor>({{{{"source_cluster", "service_cluster"}}}}),
@@ -769,7 +834,8 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_THAT(
       std::vector<Envoy::RateLimit::Descriptor>({{{{"destination_cluster", "fake_cluster"}}}}),
@@ -787,7 +853,8 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"my_header_name", "test_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -811,7 +878,8 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"my_header_name", "test_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -835,7 +903,8 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{"x-header-test", "test_value"}};
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -851,7 +920,8 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -865,7 +935,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"generic_key", "fake_key"}}}}),
               testing::ContainerEq(descriptors_));
@@ -881,7 +951,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"fake_key", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -897,7 +967,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"generic_key", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -926,7 +996,7 @@ filter_metadata:
   )EOF";
 
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"fake_key", "foo"}}}}),
               testing::ContainerEq(descriptors_));
@@ -956,7 +1026,7 @@ filter_metadata:
   )EOF";
 
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"fake_key", "foo"}}}}),
               testing::ContainerEq(descriptors_));
@@ -987,7 +1057,7 @@ filter_metadata:
 
   TestUtility::loadFromYaml(metadata_yaml, route_->metadata_);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"fake_key", "foo"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1017,7 +1087,7 @@ filter_metadata:
   )EOF";
 
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"fake_key", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1045,7 +1115,7 @@ filter_metadata:
   )EOF";
 
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1072,7 +1142,7 @@ filter_metadata:
   )EOF";
 
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1104,7 +1174,7 @@ filter_metadata:
   )EOF";
 
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1138,7 +1208,7 @@ filter_metadata:
   )EOF";
 
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"fake_key", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1167,7 +1237,7 @@ filter_metadata:
   )EOF";
 
   TestUtility::loadFromYaml(metadata_yaml, stream_info_.dynamicMetadata());
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1186,7 +1256,7 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"header_match", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1207,7 +1277,7 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"fake_key", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1227,7 +1297,7 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "not_same_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1247,7 +1317,7 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "not_same_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"header_match", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1268,7 +1338,7 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1287,7 +1357,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=test_value"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"query_match", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1308,7 +1378,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=test_value"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"fake_key", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1328,7 +1398,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=not_same_value"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1348,7 +1418,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=not_same_value"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"query_match", "fake_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1369,7 +1439,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=test_value"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1383,7 +1453,8 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_THAT(
       std::vector<Envoy::RateLimit::Descriptor>(
@@ -1405,7 +1476,8 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1423,7 +1495,8 @@ TEST_F(RateLimitPolicyTest, RequestMatchInput) {
   setupTest(RequestHeaderMatchInputDescriptor);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"my_header_name", "test_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1433,7 +1506,8 @@ TEST_F(RateLimitPolicyTest, RequestMatchInputEmpty) {
   setupTest(RequestHeaderMatchInputDescriptor);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_FALSE(descriptors_.empty());
 }
@@ -1441,7 +1515,8 @@ TEST_F(RateLimitPolicyTest, RequestMatchInputEmpty) {
 TEST_F(RateLimitPolicyTest, RequestMatchInputSkip) {
   setupTest(RequestHeaderMatchInputDescriptor);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                         descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1481,7 +1556,8 @@ actions:
 
     setupTest(ExtensionDescriptor);
 
-    rate_limit_entry_->populateDescriptors(headers_, stream_info_, "service_cluster", descriptors_);
+    rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "service_cluster",
+                                           descriptors_);
     EXPECT_THAT(
         std::vector<Envoy::RateLimit::Descriptor>({{{{"source_cluster", "service_cluster"}}}}),
         testing::ContainerEq(descriptors_));
@@ -1510,7 +1586,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=test_value"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"my_param", "test_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1528,7 +1604,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/no-match"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_TRUE(descriptors_.empty());
 }
@@ -1545,7 +1621,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/no-match"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_FALSE(descriptors_.empty());
 }
@@ -1562,7 +1638,7 @@ actions:
   Http::TestRequestHeaderMapImpl header{
       {":path", "/?x-parameter-name=value1&x-parameter-name=value2"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"my_param", "value1"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1579,7 +1655,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?test-parameter=hello%20world"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"my_param", "hello world"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1655,7 +1731,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("header1"), "value1");
   headers_.setCopy(Http::LowerCaseString("header2"), "value2");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // Multiple formatters should concatenate their results
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"generic_key", "value1value2"}}}}),
@@ -1681,7 +1757,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("header1"), "value1");
   headers_.setCopy(Http::LowerCaseString("header2"), "value2");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // Multiple formatters should concatenate their results
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"header_match", "value1value2"}}}}),
@@ -1707,7 +1783,7 @@ actions:
   header.setCopy(Http::LowerCaseString("header1"), "value1");
   header.setCopy(Http::LowerCaseString("header2"), "value2");
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   // Multiple formatters should concatenate their results
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"query_match", "value1value2"}}}}),
@@ -1728,7 +1804,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // When descriptor_value is a plain string, it should always be used
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"user_key", "static_value"}}}}),
@@ -1755,7 +1831,7 @@ hits_addend:
 
   // Test with invalid string value (non-numeric)
   headers_.setCopy(Http::LowerCaseString("x-invalid-hits"), "not_a_number");
-  policy.populateDescriptors(headers_, stream_info_, "", descriptors);
+  policy.populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
 
   // Should not add descriptor when hits_addend is invalid
   EXPECT_TRUE(descriptors.empty());
@@ -1775,7 +1851,7 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-custom-header"), "my_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"user_key", "my_value"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1799,7 +1875,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
   headers_.setCopy(Http::LowerCaseString("x-user-id"), "user123");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"header_match", "user123"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1823,7 +1899,7 @@ actions:
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=test_value"}};
   header.setCopy(Http::LowerCaseString("x-session-id"), "session456");
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"query_match", "session456"}}}}),
               testing::ContainerEq(descriptors_));
@@ -1842,7 +1918,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // Plain string value should work without substitution
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"my_key", "plain_static_value"}}}}),
@@ -1866,7 +1942,7 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // Plain string value should work without substitution
   EXPECT_THAT(
@@ -1891,7 +1967,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=test_value"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   // Plain string value should work without substitution
   EXPECT_THAT(
@@ -1914,7 +1990,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("header1"), "value1");
   headers_.setCopy(Http::LowerCaseString("header2"), "value2");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // Even though one formatter returns empty, the final concatenated result is not empty
   // so the actual concatenated value should be used instead of default
@@ -1935,7 +2011,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // All formatters return empty, so default_value should be used
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"generic_key", "default_val"}}}}),
@@ -1954,7 +2030,7 @@ actions:
 
   setupTest(yaml);
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // All formatters return empty and no default_value, so descriptor should be skipped
   EXPECT_TRUE(descriptors_.empty());
@@ -1974,7 +2050,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("header1"), "dynamic1");
   headers_.setCopy(Http::LowerCaseString("header2"), "dynamic2");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // Multiple formatters with static text should concatenate properly
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
@@ -1993,7 +2069,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("header1"), "dynamic1");
   headers_.setCopy(Http::LowerCaseString("header2"), "dynamic2");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // With formatter disabled (default), descriptor_value should be used as literal string
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
@@ -2021,7 +2097,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("header1"), "value1");
   headers_.setCopy(Http::LowerCaseString("header2"), "value2");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // Even though one formatter returns empty, the final concatenated result is not empty
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"header_match", "value1value2"}}}}),
@@ -2046,7 +2122,7 @@ actions:
   setupTest(yaml);
   headers_.setCopy(Http::LowerCaseString("x-header-name"), "test_value");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // All formatters return empty, so default_value should be used
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"header_match", "default_val"}}}}),
@@ -2072,7 +2148,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("header1"), "dynamic1");
   headers_.setCopy(Http::LowerCaseString("header2"), "dynamic2");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // Multiple formatters with static text should concatenate properly
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
@@ -2096,7 +2172,7 @@ actions:
   headers_.setCopy(Http::LowerCaseString("header1"), "dynamic1");
   headers_.setCopy(Http::LowerCaseString("header2"), "dynamic2");
 
-  rate_limit_entry_->populateDescriptors(headers_, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
 
   // With formatter disabled (default), descriptor_value should be used as literal string
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
@@ -2124,7 +2200,7 @@ actions:
   header.setCopy(Http::LowerCaseString("header1"), "value1");
   header.setCopy(Http::LowerCaseString("header2"), "value2");
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   // Even though one formatter returns empty, the final concatenated result is not empty
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"query_match", "value1value2"}}}}),
@@ -2149,7 +2225,7 @@ actions:
   setupTest(yaml);
   Http::TestRequestHeaderMapImpl header{{":path", "/?x-parameter-name=test_value"}};
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   // All formatters return empty, so default_value should be used
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"query_match", "default_val"}}}}),
@@ -2175,7 +2251,7 @@ actions:
   header.setCopy(Http::LowerCaseString("header1"), "dynamic1");
   header.setCopy(Http::LowerCaseString("header2"), "dynamic2");
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   // Multiple formatters with static text should concatenate properly
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
@@ -2199,7 +2275,7 @@ actions:
   header.setCopy(Http::LowerCaseString("header1"), "dynamic1");
   header.setCopy(Http::LowerCaseString("header2"), "dynamic2");
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
 
   // With formatter disabled (default), descriptor_value should be used as literal string
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>(
@@ -2223,7 +2299,7 @@ actions:
   stream_info_.downstream_connection_info_provider_->setRemoteAddress(
       std::make_shared<Network::Address::Ipv4Instance>("10.0.0.1"));
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
   EXPECT_THAT(std::vector<Envoy::RateLimit::Descriptor>({{{{"remote_address_match", "10.0.0.1"}}}}),
               testing::ContainerEq(descriptors_));
 }
@@ -2244,8 +2320,337 @@ actions:
   stream_info_.downstream_connection_info_provider_->setRemoteAddress(
       std::make_shared<Network::Address::Ipv4Instance>("192.168.1.1"));
 
-  rate_limit_entry_->populateDescriptors(header, stream_info_, "", descriptors_);
+  rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
   EXPECT_TRUE(descriptors_.empty());
+}
+
+class MultiTupleDescriptorProducer : public Envoy::RateLimit::DescriptorProducer {
+public:
+  MultiTupleDescriptorProducer(std::vector<Envoy::RateLimit::DescriptorEntries> tuples,
+                               bool succeed = true)
+      : tuples_(std::move(tuples)), succeed_(succeed) {}
+
+  bool populateDescriptor(Envoy::RateLimit::DescriptorEntry&, const std::string&,
+                          const Http::RequestHeaderMap&,
+                          const StreamInfo::StreamInfo&) const override {
+    return false;
+  }
+
+  bool populateDescriptors(std::vector<Envoy::RateLimit::DescriptorEntries>& entry_tuples,
+                           const std::string&, const Http::RequestHeaderMap&,
+                           const StreamInfo::StreamInfo&) const override {
+    if (!succeed_) {
+      return false;
+    }
+    entry_tuples.insert(entry_tuples.end(), tuples_.begin(), tuples_.end());
+    return true;
+  }
+
+private:
+  std::vector<Envoy::RateLimit::DescriptorEntries> tuples_;
+  bool succeed_;
+};
+
+class MultiTupleDescriptorFactory : public Envoy::RateLimit::DescriptorProducerFactory {
+public:
+  MultiTupleDescriptorFactory(std::string name,
+                              std::vector<Envoy::RateLimit::DescriptorEntries> tuples,
+                              bool succeed = true)
+      : name_(std::move(name)), tuples_(std::move(tuples)), succeed_(succeed) {}
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  std::string name() const override { return name_; }
+
+  absl::StatusOr<Envoy::RateLimit::DescriptorProducerPtr>
+  createDescriptorProducerFromProto(const Protobuf::Message& message,
+                                    Server::Configuration::CommonFactoryContext&) override {
+    const auto& config = dynamic_cast<const Protobuf::Struct&>(message);
+    auto it = config.fields().find("key");
+    if (it != config.fields().end() && config.fields().contains("values")) {
+      std::vector<Envoy::RateLimit::DescriptorEntries> parsed_tuples;
+      const std::string& key = it->second.string_value();
+      for (const auto& val : config.fields().at("values").list_value().values()) {
+        parsed_tuples.push_back({{key, val.string_value()}});
+      }
+      return std::make_unique<MultiTupleDescriptorProducer>(std::move(parsed_tuples), succeed_);
+    }
+    return std::make_unique<MultiTupleDescriptorProducer>(tuples_, succeed_);
+  }
+
+private:
+  std::string name_;
+  std::vector<Envoy::RateLimit::DescriptorEntries> tuples_;
+  bool succeed_;
+};
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutWithSharedFields) {
+  const std::string yaml = R"EOF(
+hits_addend:
+  number: 42
+  is_negative_hits: true
+limit:
+  rate_limit:
+    requests_per_unit: 100
+    unit: MINUTE
+x_ratelimit_option: "OFF"
+actions:
+- request_headers:
+    header_name: x-tenant
+    descriptor_key: tenant
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+- generic_key:
+    descriptor_key: metric
+    descriptor_value: tokens
+  )EOF";
+
+  MultiTupleDescriptorFactory factory(
+      "test.multi_tuple_producer",
+      {
+          {{"provider", "anthropic"}, {"model", "claude-haiku"}, {"", "ignored"}},
+          {{"provider", "openai"}, {"model", "gpt-4o"}},
+      });
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+
+  absl::Status status;
+  RateLimitPolicy policy(parseRateLimitFromV3Yaml(yaml), factory_context_, status,
+                         /*no_limit=*/false);
+  ASSERT_TRUE(status.ok());
+
+  headers_.setCopy(Http::LowerCaseString("x-tenant"), "acme");
+  policy.populateDescriptors(headers_, nullptr, stream_info_, "service_cluster", descriptors_);
+
+  ASSERT_EQ(2, descriptors_.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"},
+                                                 {"provider", "anthropic"},
+                                                 {"model", "claude-haiku"},
+                                                 {"metric", "tokens"}}),
+            descriptors_[0].entries_);
+  EXPECT_EQ(
+      (Envoy::RateLimit::DescriptorEntries{
+          {"tenant", "acme"}, {"provider", "openai"}, {"model", "gpt-4o"}, {"metric", "tokens"}}),
+      descriptors_[1].entries_);
+  for (const auto& descriptor : descriptors_) {
+    ASSERT_TRUE(descriptor.hits_addend_.has_value());
+    EXPECT_EQ(42, descriptor.hits_addend_.value());
+    EXPECT_TRUE(descriptor.is_negative_hits_);
+    ASSERT_TRUE(descriptor.limit_.has_value());
+    EXPECT_EQ(100, descriptor.limit_->requests_per_unit_);
+    EXPECT_EQ(envoy::type::v3::RateLimitUnit::MINUTE, descriptor.limit_->unit_);
+    EXPECT_EQ(envoy::config::route::v3::RateLimit::OFF, descriptor.x_ratelimit_option_);
+  }
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutCartesianProduct) {
+  const std::string yaml = R"EOF(
+actions:
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+      value:
+        key: a
+        values: ["1", "2"]
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+      value:
+        key: b
+        values: ["x", "y"]
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer", {});
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+
+  ASSERT_EQ(4, descriptors_.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"a", "1"}, {"b", "x"}}),
+            descriptors_[0].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"a", "1"}, {"b", "y"}}),
+            descriptors_[1].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"a", "2"}, {"b", "x"}}),
+            descriptors_[2].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"a", "2"}, {"b", "y"}}),
+            descriptors_[3].entries_);
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutReturnsTrueWithEmptyVectorAbortsPolicy) {
+  const std::string yaml = R"EOF(
+actions:
+- generic_key:
+    descriptor_key: prefix
+    descriptor_value: val
+- extension:
+    name: test.multi_tuple_empty
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_empty", {}, /*succeed=*/true);
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+  EXPECT_TRUE(descriptors_.empty());
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutReturnsFalseAbortsPolicy) {
+  const std::string yaml = R"EOF(
+actions:
+- generic_key:
+    descriptor_key: prefix
+    descriptor_value: val
+- extension:
+    name: test.multi_tuple_fail
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_fail", {{{"k", "v"}}}, /*succeed=*/false);
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+  EXPECT_TRUE(descriptors_.empty());
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutFollowedByFailingActionAbortsWithNoPartialOutput) {
+  const std::string yaml = R"EOF(
+actions:
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+- request_headers:
+    header_name: x-required-header
+    descriptor_key: req
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer",
+                                      {{{"model", "m1"}}, {{"model", "m2"}}});
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+  EXPECT_TRUE(descriptors_.empty());
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutFollowedBySkipIfAbsentMissingHeader) {
+  const std::string yaml = R"EOF(
+actions:
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+- request_headers:
+    header_name: x-optional-header
+    descriptor_key: opt
+    skip_if_absent: true
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer",
+                                      {{{"model", "m1"}}, {{"model", "m2"}}});
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+
+  ASSERT_EQ(2, descriptors_.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"model", "m1"}}), descriptors_[0].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"model", "m2"}}), descriptors_[1].entries_);
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutExceedingCapLogsWarningAndAborts) {
+  const std::string yaml = R"EOF(
+actions:
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+      value:
+        key: a
+        values: ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+      value:
+        key: b
+        values: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  )EOF";
+
+  // 9 * 8 = 72 > Router::MaxDescriptorsPerPolicy (64).
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer", {});
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+
+  EXPECT_LOG_CONTAINS("warn", "exceeded maximum", {
+    rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+  });
+  EXPECT_TRUE(descriptors_.empty());
+}
+
+class TestResponseConsumer : public Envoy::RateLimit::ResponseConsumer {
+public:
+  Envoy::RateLimit::ResponseConsumerResult
+  consume(Envoy::RateLimit::OverallStatus overall_status,
+          absl::Span<const Envoy::RateLimit::Descriptor> descriptors,
+          absl::Span<const Envoy::RateLimit::DescriptorStatus> statuses, Http::RequestHeaderMap&,
+          StreamInfo::StreamInfo&) const override {
+    EXPECT_TRUE(statuses.empty() || statuses.size() == descriptors.size());
+    if (overall_status == Envoy::RateLimit::OverallStatus::OverLimit) {
+      return {Envoy::RateLimit::ResponseDecision::Allow, /*clear_route_cache=*/true};
+    }
+    return {};
+  }
+};
+
+class TestResponseConsumerFactory : public Envoy::RateLimit::ResponseConsumerFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  std::string name() const override { return "test.response_consumer"; }
+  absl::StatusOr<Envoy::RateLimit::ResponseConsumerPtr>
+  createResponseConsumerFromProto(const Protobuf::Message&,
+                                  Server::Configuration::CommonFactoryContext&) override {
+    return std::make_unique<TestResponseConsumer>();
+  }
+};
+
+TEST_F(RateLimitPolicyTest, ResponseConsumerFactoryInterface) {
+  TestResponseConsumerFactory factory;
+  EXPECT_EQ("envoy.rate_limit_response_consumers", factory.category());
+  auto consumer_or =
+      factory.createResponseConsumerFromProto(*factory.createEmptyConfigProto(), factory_context_);
+  ASSERT_TRUE(consumer_or.ok());
+
+  Envoy::RateLimit::DescriptorStatus status;
+  EXPECT_EQ(Envoy::RateLimit::DescriptorStatus::Code::Unknown, status.code);
+  EXPECT_FALSE(status.shadow_over_limit);
+  EXPECT_FALSE(status.current_limit.has_value());
+  EXPECT_FALSE(status.limit_remaining.has_value());
+  EXPECT_FALSE(status.duration_until_reset.has_value());
+
+  status.code = Envoy::RateLimit::DescriptorStatus::Code::OverLimit;
+  status.limit_remaining = 0;
+  status.duration_until_reset = std::chrono::milliseconds(500);
+
+  descriptors_.push_back({{{"ai_target", "haiku"}}});
+  const auto result = (*consumer_or)
+                          ->consume(Envoy::RateLimit::OverallStatus::OverLimit, descriptors_,
+                                    absl::MakeConstSpan(&status, 1), headers_, stream_info_);
+  EXPECT_EQ(Envoy::RateLimit::ResponseDecision::Allow, result.decision);
+  EXPECT_TRUE(result.clear_route_cache);
+
+  const auto error_result = (*consumer_or)
+                                ->consume(Envoy::RateLimit::OverallStatus::Error, descriptors_, {},
+                                          headers_, stream_info_);
+  EXPECT_EQ(Envoy::RateLimit::ResponseDecision::Default, error_result.decision);
+  EXPECT_FALSE(error_result.clear_route_cache);
 }
 
 } // namespace

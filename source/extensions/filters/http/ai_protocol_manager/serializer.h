@@ -5,8 +5,9 @@
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/coroutine/task.h"
-#include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
+#include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
+#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -44,11 +45,12 @@ public:
   static Coroutine::Task<absl::StatusOr<SerializedOffsets>>
   calculateSerializedOffsets(const JsonWithExtBuf& doc);
 
-  // Streaming serialization: replays JSON tokens and offloaded buffer slices directly through
-  // the BufferManager into the filter chain with watermark flow control, and returns a new
-  // JsonWithExtBuf with updated byte offsets reflecting the emitted serialization.
-  static Coroutine::Task<absl::StatusOr<JsonWithExtBuf>> serialize(const JsonWithExtBuf& doc,
-                                                                   BufferManager* buffer_manager);
+  // Streaming serialization: replays JSON tokens and offloaded payload slices directly through
+  // `out` into the HTTP filter chain with watermark flow control, reading any `ExternalRef` slices
+  // from `ref_source`, and returns a new JsonWithExtBuf with updated byte offsets reflecting the
+  // emitted serialization.
+  static Coroutine::Task<absl::StatusOr<JsonWithExtBuf>>
+  serialize(const JsonWithExtBuf& doc, ChainWriter* out, PayloadReader* ref_source);
 };
 
 } // namespace AiProtocolManager

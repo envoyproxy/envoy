@@ -18,6 +18,7 @@
 #include "source/common/quic/quic_filter_manager_connection_impl.h"
 #include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/server_context_impl.h"
 
 #include "quiche/quic/core/http/quic_server_initiated_spdy_stream.h"
 #include "quiche/quic/core/quic_config.h"
@@ -125,6 +126,19 @@ quic::QuicSpdyStream* EnvoyQuicServerSession::CreateIncomingStream(quic::QuicStr
                   this->id(), id));
     return nullptr;
   }
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http3_fix_goaway_loadshed_point")) {
+    if (should_send_go_away_and_close_on_dispatch_ != nullptr &&
+        should_send_go_away_and_close_on_dispatch_->shouldShedLoad()) {
+      connection()->CloseConnection(quic::QUIC_PEER_GOING_AWAY, "Server overloaded",
+                                    quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+      return nullptr;
+    } else if (should_send_go_away_on_dispatch_ != nullptr && !h3_go_away_sent_ &&
+               should_send_go_away_on_dispatch_->shouldShedLoad()) {
+      SendHttp3GoAway(quic::QUIC_PEER_GOING_AWAY, "Server overloaded");
+      h3_go_away_sent_ = true;
+      codec_stats_->goaway_sent_.inc();
+    }
+  }
   auto stream = new EnvoyQuicServerStream(id, this, quic::BIDIRECTIONAL, codec_stats_.value(),
                                           http3_options_.value(), headers_with_underscores_action_);
   ActivateStream(absl::WrapUnique(stream));
@@ -199,6 +213,7 @@ void EnvoyQuicServerSession::Initialize() {
   if (Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.quic_enable_reset_ssl_after_handshake")) {
     enable_reset_ssl_after_handshake();
+    reset_ssl_after_handshake_enabled_ = true;
   }
   quic::QuicServerSessionBase::Initialize();
 
@@ -228,19 +243,39 @@ quic::QuicConnection* EnvoyQuicServerSession::quicConnection() {
 
 void EnvoyQuicServerSession::OnTlsHandshakeComplete() {
   quic::QuicServerSessionBase::OnTlsHandshakeComplete();
-  // The client certificate is already validated by `EnvoyTlsServerHandshaker` before this hook
-  // runs. Surface the validated state to downstream consumers, but only when the matched chain
-  // sets `requiresClientCertificate()`, so a certificate presented to a chain that does not
-  // require one is not marked as validated.
-  if (position_.has_value() && quic_ssl_info_->peerCertificatePresented()) {
-    const auto& transport_socket_factory = dynamic_cast<const QuicServerTransportSocketFactory&>(
-        position_->filter_chain_.transportSocketFactory());
-    if (transport_socket_factory.requiresClientCertificate()) {
-      quic_ssl_info_->onCertValidated();
-    }
+  if (reset_ssl_after_handshake_enabled_) {
+    // The SSL object is released once the peer acknowledges handshake completion; cache the
+    // presented peer certificate chain (if any) while it is still available.
+    quic_ssl_info_->cachePeerCertificateChain();
   }
+  logTlsHandshake();
   streamInfo().downstreamTiming().onDownstreamHandshakeComplete(dispatcher_.timeSource());
   raiseConnectionEvent(Network::ConnectionEvent::Connected);
+}
+
+void EnvoyQuicServerSession::logTlsHandshake() {
+  if (!position_.has_value() ||
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_tls_handshake_stats")) {
+    return;
+  }
+  // The SSL object is only released after the peer acknowledges handshake completion.
+  SSL* ssl = GetCryptoStream()->GetSsl();
+  ASSERT(ssl != nullptr);
+  // The transport socket factory of a QUIC filter chain is always a
+  // QuicServerTransportSocketFactory. Its server context is created on the listener's stats scope,
+  // like the one of a TCP TLS filter chain, so the handshake stats land in the same place. The
+  // context may have been replaced by an SDS update since the handshake started; both contexts
+  // share that scope.
+  const Ssl::ServerContextSharedPtr context = static_cast<const QuicServerTransportSocketFactory&>(
+                                                  position_->filter_chain_.transportSocketFactory())
+                                                  .sslCtx();
+  // The replacement is null if the update found the TLS config not ready, e.g. a validation
+  // context update that follows a rejected certificate update.
+  if (context == nullptr) {
+    return;
+  }
+  static_cast<const Extensions::TransportSockets::Tls::ServerContextImpl&>(*context).logHandshake(
+      ssl);
 }
 
 void EnvoyQuicServerSession::OnRstStream(const quic::QuicRstStreamFrame& frame) {
@@ -258,7 +293,7 @@ void EnvoyQuicServerSession::setHttp3Options(
         http3_options_->quic_protocol_options().connection_keepalive(), initial_interval, 0);
     const uint64_t max_interval =
         PROTOBUF_GET_MS_OR_DEFAULT(http3_options_->quic_protocol_options().connection_keepalive(),
-                                   max_interval, quic::kPingTimeoutSecs);
+                                   max_interval, quic::kPingTimeoutSecs * 1000);
     if (max_interval != 0) {
       if (initial_interval > 0) {
         connection()->set_keep_alive_ping_timeout(
@@ -290,18 +325,29 @@ void EnvoyQuicServerSession::storeConnectionMapPosition(FilterChainToConnectionM
   position_.emplace(connection_map, filter_chain, position);
 }
 
+void EnvoyQuicServerSession::setClientCertificateValidated(
+    const std::vector<bssl::UniquePtr<X509>>& validated_chain) {
+  quic_ssl_info_->onCertValidated(validated_chain);
+}
+
 quic::QuicSSLConfig EnvoyQuicServerSession::GetSSLConfig() const {
   quic::QuicSSLConfig config = quic::QuicServerSessionBase::GetSSLConfig();
   if (position_.has_value()) {
     const auto& transport_socket_factory = dynamic_cast<const QuicServerTransportSocketFactory&>(
         position_->filter_chain_.transportSocketFactory());
-    config.client_cert_mode = transport_socket_factory.requiresClientCertificate()
-                                  ? quic::ClientCertMode::kRequire
-                                  : quic::ClientCertMode::kNone;
-    // 0-RTT is disabled when a client certificate is required because early data is replayable and
-    // would bypass client certificate validation.
-    config.early_data_enabled = transport_socket_factory.earlyDataEnabled() &&
-                                config.client_cert_mode == quic::ClientCertMode::kNone;
+    if (transport_socket_factory.requiresClientCertificate()) {
+      config.client_cert_mode = quic::ClientCertMode::kRequire;
+    } else if (transport_socket_factory.clientCertificateValidationConfigured() &&
+               Runtime::runtimeFeatureEnabled(
+                   "envoy.reloadable_features.quic_mtls_server_enabled")) {
+      // Request but do not require a client certificate when a validation context is configured
+      // without `require_client_certificate`, matching the TCP TLS behavior. The required path is
+      // gated at config time, so this optional path is gated by the runtime guard here.
+      config.client_cert_mode = quic::ClientCertMode::kRequest;
+    } else {
+      config.client_cert_mode = quic::ClientCertMode::kNone;
+    }
+    config.early_data_enabled = transport_socket_factory.earlyDataEnabled();
     config.disable_ticket_support = !transport_socket_factory.resumptionEnabled();
   } else {
     config.early_data_enabled = true;
@@ -323,18 +369,21 @@ void EnvoyQuicServerSession::ProcessUdpPacket(const quic::QuicSocketAddress& sel
   // is the time to actually close the connection.
   maybeHandleCloseDuringInitialize();
 
-  if (should_send_go_away_and_close_on_dispatch_ != nullptr &&
-      should_send_go_away_and_close_on_dispatch_->shouldShedLoad()) {
-    ENVOY_LOG_EVERY_POW_2(info, "EnvoyQuicServerSession::ProcessUdpPacket: "
-                                "sending GOAWAY and close on dispatch");
-    SendHttp3GoAway(quic::QUIC_PEER_GOING_AWAY, "Server overloaded");
-    closeConnectionImmediately();
-  } else if (should_send_go_away_on_dispatch_ != nullptr &&
-             should_send_go_away_on_dispatch_->shouldShedLoad() && !h3_go_away_sent_) {
-    ENVOY_LOG_EVERY_POW_2(info, "EnvoyQuicServerSession::ProcessUdpPacket: "
-                                "sending GOAWAY on dispatch");
-    SendHttp3GoAway(quic::QUIC_PEER_GOING_AWAY, "Server overloaded");
-    h3_go_away_sent_ = true;
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http3_fix_goaway_loadshed_point")) {
+    if (should_send_go_away_and_close_on_dispatch_ != nullptr &&
+        should_send_go_away_and_close_on_dispatch_->shouldShedLoad()) {
+      ENVOY_LOG_EVERY_POW_2(info, "EnvoyQuicServerSession::ProcessUdpPacket: "
+                                  "sending GOAWAY and close on dispatch");
+      SendHttp3GoAway(quic::QUIC_PEER_GOING_AWAY, "Server overloaded");
+      closeConnectionImmediately();
+    } else if (should_send_go_away_on_dispatch_ != nullptr &&
+               should_send_go_away_on_dispatch_->shouldShedLoad() && !h3_go_away_sent_) {
+      ENVOY_LOG_EVERY_POW_2(info, "EnvoyQuicServerSession::ProcessUdpPacket: "
+                                  "sending GOAWAY on dispatch");
+      SendHttp3GoAway(quic::QUIC_PEER_GOING_AWAY, "Server overloaded");
+      h3_go_away_sent_ = true;
+    }
   }
 
   quic::QuicServerSessionBase::ProcessUdpPacket(self_address, peer_address, packet);

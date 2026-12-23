@@ -28,6 +28,28 @@ upstreams and control plane xDS clusters.
   active_clusters, Gauge, Number of currently active (warmed) clusters
   warming_clusters, Gauge, Number of currently warming (not active) clusters
 
+.. _config_cluster_manager_odcds_stats:
+
+On-demand CDS
+-------------
+
+When :ref:`on-demand cluster discovery <config_http_filters_on_demand>` is configured, its config
+sources emit, next to the usual :ref:`subscription statistics <subscription_statistics>`, the
+following statistics rooted at *cluster_manager.odcds.*.
+
+The discovery counters increment once per discovery, even when multiple requests wait for its
+result. The subscription statistics on this prefix count xDS stream updates instead.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  discovery_attempt, Counter, On-demand cluster discoveries started
+  discovery_missing, Counter, On-demand cluster discoveries completed because the requested cluster was missing
+  discovery_success, Counter, On-demand cluster discoveries completed when the requested cluster became available
+  discovery_timeout, Counter, On-demand cluster discoveries that timed out
+  known_missing_answers, Counter, Total on-demand cluster discovery requests answered immediately from a remembered "cluster doesn't exist" answer
+
 
 In addition to the cluster manager stats, there are per worker thread local
 cluster manager statistics tree rooted at
@@ -77,12 +99,14 @@ Every cluster has a statistics tree rooted at *cluster.<name>.* with the followi
   upstream_cx_protocol_error, Counter, Total connection protocol errors
   upstream_cx_max_requests, Counter, Total connections closed due to maximum requests
   upstream_cx_none_healthy, Counter, Total times connection not established due to no healthy hosts
+  upstream_queue_overloaded, Gauge, Number of connection pool pending request queues currently reporting an overloaded state
   upstream_rq_total, Counter, Total requests
   upstream_rq_active, Gauge, Total active requests
   upstream_rq_pending_total, Counter, Total requests pending a connection pool connection
   upstream_rq_active_overflow, Counter, Total requests rejected because the ``max_requests`` circuit breaker was exhausted while attaching to a ready upstream connection (see ``envoy.reloadable_features.skip_pending_overflow_count_on_active_rq``)
   upstream_rq_pending_overflow, Counter, Total requests that overflowed connection pool or requests (mainly for HTTP/2 and above) circuit breaking and were failed
   upstream_rq_pending_failure_eject, Counter, Total requests that were failed due to a connection pool connection failure or remote connection termination
+  upstream_rq_pending_timeout, Counter, Total waits in a connection pool's queue that were failed because they lasted longer than the :ref:`pending request timeout <envoy_v3_api_field_config.cluster.v3.Cluster.QueuingPolicies.pending_rq_timeout>`
   upstream_rq_pending_active, Gauge, Total active requests pending a connection pool connection
   upstream_rq_per_cx, Histogram, Number of requests handled per upstream connection for all HTTP protocols
   upstream_rq_cancelled, Counter, Total requests cancelled before obtaining a connection pool connection
@@ -311,6 +335,29 @@ TLS and CA certificates
 TLS and CA certificate statistics are rooted in the ``cluster.<name>.ssl.certificate.<cert_name>.``:
 
 .. include:: ../../../_include/cert_stats.rst
+
+.. _config_cluster_manager_cluster_stats_transport_socket_match:
+
+Transport socket match statistics
+---------------------------------
+
+Transport socket match statistics are rooted at *cluster.<name>.*. Every cluster has a
+``transport_socket.<match_name>.match_total`` counter for each of its
+:ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`,
+plus one named ``default`` for the cluster's default transport socket. For
+``transport_socket.<match_name>.match_total``, the match name is extracted as the
+``envoy.transport_socket_match`` tag (when
+:ref:`use_all_default_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.use_all_default_tags>`
+is ``false``, the tag is only extracted once
+:ref:`stats_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.stats_tags>` lists
+``envoy.transport_socket_match``):
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  transport_socket.<match_name>.match_total, Counter, "Number of times this transport socket match was selected. The transport socket is resolved when a host is created and again when its metadata is updated. It is also resolved for each new connection when the matcher reads filter state that the downstream connection shares with the upstream, and for each health check or ORCA reporting connection that carries its own transport socket match metadata"
+  transport_socket_match_reused, Counter, "Only available for clusters with :ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`. Total matches whose transport socket factory a cluster update reused instead of building a new one"
 
 .. _config_cluster_manager_cluster_stats_tcp:
 

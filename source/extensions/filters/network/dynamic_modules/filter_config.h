@@ -1,15 +1,21 @@
 #pragma once
 
-#include "envoy/common/optref.h"
+#include <atomic>
+#include <chrono>
+#include <optional>
+
+#include "envoy/access_log/access_log.h"
+#include "envoy/common/random_generator.h"
 #include "envoy/event/dispatcher.h"
+#include "envoy/server/overload/load_shed_point.h"
 #include "envoy/stats/scope.h"
-#include "envoy/stats/stats.h"
 #include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/common/statusor.h"
-#include "source/common/stats/utility.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/metric_registry.h"
+#include "source/extensions/dynamic_modules/scheduler.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -29,10 +35,15 @@ using OnNetworkFilterHttpCalloutDoneType =
 using OnNetworkFilterScheduledType = decltype(&envoy_dynamic_module_on_network_filter_scheduled);
 using OnNetworkFilterConfigScheduledType =
     decltype(&envoy_dynamic_module_on_network_filter_config_scheduled);
+using OnNetworkFilterConfigTimerFiredType =
+    decltype(&envoy_dynamic_module_on_network_filter_config_timer_fired);
 using OnNetworkFilterAboveWriteBufferHighWatermarkType =
     decltype(&envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark);
 using OnNetworkFilterBelowWriteBufferLowWatermarkType =
     decltype(&envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark);
+using OnNetworkFilterWriteBufferDrainedType =
+    decltype(&envoy_dynamic_module_on_network_filter_write_buffer_drained);
+using OnNetworkFilterTimerFiredType = decltype(&envoy_dynamic_module_on_network_filter_timer_fired);
 
 // The default custom stat namespace which prepends all user-defined metrics.
 // Note that the prefix is removed from the final output of ``/stats`` endpoints.
@@ -63,6 +74,8 @@ public:
    * @param cluster_manager the cluster manager for async HTTP callouts.
    * @param stats_scope the stats scope for metrics.
    * @param main_thread_dispatcher the main thread dispatcher for scheduling events.
+   * @param load_shed_point_provider the provider of the load shed points the module can check, if
+   * any.
    */
   DynamicModuleNetworkFilterConfig(const absl::string_view filter_name,
                                    const absl::string_view filter_config,
@@ -70,7 +83,8 @@ public:
                                    DynamicModulePtr dynamic_module,
                                    Envoy::Upstream::ClusterManager& cluster_manager,
                                    Stats::Scope& stats_scope,
-                                   Event::Dispatcher& main_thread_dispatcher);
+                                   Event::Dispatcher& main_thread_dispatcher,
+                                   OptRef<Server::LoadShedPointProvider> load_shed_point_provider);
 
   ~DynamicModuleNetworkFilterConfig();
 
@@ -96,110 +110,64 @@ public:
   // Optional: modules that don't need scheduling don't need to implement this.
   OnNetworkFilterScheduledType on_network_filter_scheduled_ = nullptr;
   OnNetworkFilterConfigScheduledType on_network_filter_config_scheduled_ = nullptr;
+  // Optional: only modules that create config timers need it.
+  OnNetworkFilterConfigTimerFiredType on_network_filter_config_timer_fired_ = nullptr;
   // Optional: modules that don't need watermark notifications don't need to implement these.
   OnNetworkFilterAboveWriteBufferHighWatermarkType
       on_network_filter_above_write_buffer_high_watermark_ = nullptr;
   OnNetworkFilterBelowWriteBufferLowWatermarkType
       on_network_filter_below_write_buffer_low_watermark_ = nullptr;
+  // Optional: only modules that enable write buffer drained events need it.
+  OnNetworkFilterWriteBufferDrainedType on_network_filter_write_buffer_drained_ = nullptr;
+  // Optional: only modules that create timers need it.
+  OnNetworkFilterTimerFiredType on_network_filter_timer_fired_ = nullptr;
 
   Envoy::Upstream::ClusterManager& cluster_manager_;
 
   // The main thread dispatcher for scheduling config-level events.
   Event::Dispatcher& main_thread_dispatcher_;
 
+  // Shared with the schedulers of this config. Initialized once the config is held by a shared
+  // pointer, before the module can create a scheduler, and cleared at the start of the destructor.
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleNetworkFilterConfig> scheduler_target_{
+      std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleNetworkFilterConfig>>()};
+
+  // The provider of the load shed points that the module can check. It is empty when the factory
+  // context of the filter bypasses the overload manager.
+  const OptRef<Server::LoadShedPointProvider> load_shed_point_provider_;
+
+  // The access logs that the filters flush against the connection's stream info. The factory sets
+  // them before the configuration is shared with the workers.
+  AccessLog::InstanceSharedPtrVector access_logs_;
+  // When set, the filters also flush a ``TcpPeriodic`` access log at this interval.
+  std::optional<std::chrono::milliseconds> access_log_flush_interval_;
+  // Whether the filters flush a ``TcpConnectionStart`` access log on a new connection.
+  bool flush_access_log_on_start_ = false;
+  // Generates the stream ID that the filters give a connection. The factory always sets it.
+  OptRef<Random::RandomGenerator> random_generator_;
+
   // ----------------------------- Metrics Support -----------------------------
-  // Handle classes for storing defined metrics.
+  // The shared registry holding all module-defined metrics.
+  Extensions::DynamicModules::MetricRegistry& metrics() { return metrics_; }
+  const Extensions::DynamicModules::MetricRegistry& metrics() const { return metrics_; }
 
-  class ModuleCounterHandle {
-  public:
-    ModuleCounterHandle(Stats::Counter& counter) : counter_(counter) {}
-    void add(uint64_t value) const { counter_.add(value); }
-
-  private:
-    Stats::Counter& counter_;
-  };
-
-  class ModuleGaugeHandle {
-  public:
-    ModuleGaugeHandle(Stats::Gauge& gauge) : gauge_(gauge) {}
-    void add(uint64_t value) const { gauge_.add(value); }
-    void sub(uint64_t value) const { gauge_.sub(value); }
-    void set(uint64_t value) const { gauge_.set(value); }
-
-  private:
-    Stats::Gauge& gauge_;
-  };
-
-  class ModuleHistogramHandle {
-  public:
-    ModuleHistogramHandle(Stats::Histogram& histogram) : histogram_(histogram) {}
-    void recordValue(uint64_t value) const { histogram_.recordValue(value); }
-
-  private:
-    Stats::Histogram& histogram_;
-  };
-
-// We use 1-based IDs for the metrics in the ABI, so we need to convert them to 0-based indices
-// for our internal storage. These helper functions do that conversion.
-#define ID_TO_INDEX(id) ((id) - 1)
-
-  // Methods for adding metrics during configuration.
-  size_t addCounter(ModuleCounterHandle&& counter) {
-    counters_.push_back(std::move(counter));
-    return counters_.size();
-  }
-
-  size_t addGauge(ModuleGaugeHandle&& gauge) {
-    gauges_.push_back(std::move(gauge));
-    return gauges_.size();
-  }
-
-  size_t addHistogram(ModuleHistogramHandle&& histogram) {
-    histograms_.push_back(std::move(histogram));
-    return histograms_.size();
-  }
-
-  // Methods for getting metrics by ID.
-  OptRef<const ModuleCounterHandle> getCounterById(size_t id) const {
-    if (id == 0 || id > counters_.size()) {
-      return {};
-    }
-    return counters_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleGaugeHandle> getGaugeById(size_t id) const {
-    if (id == 0 || id > gauges_.size()) {
-      return {};
-    }
-    return gauges_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleHistogramHandle> getHistogramById(size_t id) const {
-    if (id == 0 || id > histograms_.size()) {
-      return {};
-    }
-    return histograms_[ID_TO_INDEX(id)];
-  }
-
-#undef ID_TO_INDEX
-
-  // Stats scope for metric creation.
+  // Owns the scope the registry references. Must precede metrics_ so it initializes first.
   const Stats::ScopeSharedPtr stats_scope_;
-  Stats::StatNamePool stat_name_pool_;
+  // Shared metrics registry composed from stats_scope_.
+  Extensions::DynamicModules::MetricRegistry metrics_;
   // We only allow the module to create stats during the in-module config_new, and not later from
-  // worker threads, so that we don't have to wrap stat_name_pool_ in a lock.
+  // worker threads, so that we don't have to wrap the metrics registry pool in a lock.
   bool stat_creation_frozen_ = false;
 
 private:
   // Allow the factory function to access private members for initialization.
   friend absl::StatusOr<std::shared_ptr<DynamicModuleNetworkFilterConfig>>
-  newDynamicModuleNetworkFilterConfig(const absl::string_view filter_name,
-                                      const absl::string_view filter_config,
-                                      const absl::string_view metrics_namespace,
-                                      DynamicModulePtr dynamic_module,
-                                      Envoy::Upstream::ClusterManager& cluster_manager,
-                                      Stats::Scope& stats_scope,
-                                      Event::Dispatcher& main_thread_dispatcher);
+  newDynamicModuleNetworkFilterConfig(
+      const absl::string_view filter_name, const absl::string_view filter_config,
+      const absl::string_view metrics_namespace, DynamicModulePtr dynamic_module,
+      Envoy::Upstream::ClusterManager& cluster_manager, Stats::Scope& stats_scope,
+      Event::Dispatcher& main_thread_dispatcher,
+      OptRef<Server::LoadShedPointProvider> load_shed_point_provider);
 
   // The name of the filter passed in the constructor.
   const std::string filter_name_;
@@ -209,11 +177,6 @@ private:
 
   // The handle for the module.
   Extensions::DynamicModules::DynamicModulePtr dynamic_module_;
-
-  // Metric storage.
-  std::vector<ModuleCounterHandle> counters_;
-  std::vector<ModuleGaugeHandle> gauges_;
-  std::vector<ModuleHistogramHandle> histograms_;
 };
 
 /**
@@ -222,27 +185,64 @@ private:
  * envoy_dynamic_module_callback_network_filter_config_scheduler_new and deleted via
  * envoy_dynamic_module_callback_network_filter_config_scheduler_delete.
  */
-class DynamicModuleNetworkFilterConfigScheduler {
-public:
-  explicit DynamicModuleNetworkFilterConfigScheduler(
-      std::weak_ptr<DynamicModuleNetworkFilterConfig> config)
-      : config_(std::move(config)) {}
+using DynamicModuleNetworkFilterConfigScheduler =
+    DynamicModuleScheduler<DynamicModuleNetworkFilterConfig>;
 
-  void commit(uint64_t event_id) {
-    // Lock the config so its dispatcher member stays valid across `post`.
-    auto config_shared = config_.lock();
-    if (!config_shared) {
-      return;
+/**
+ * Wraps an Envoy timer created by a module through
+ * envoy_dynamic_module_callback_network_filter_config_timer_new and deleted through
+ * envoy_dynamic_module_callback_network_filter_config_timer_delete.
+ *
+ * The timer runs on the main thread. It only holds a weak reference to the config, so it never
+ * extends the config's lifetime, and its fired callback does nothing once the config is gone.
+ */
+class DynamicModuleNetworkFilterConfigTimer {
+public:
+  DynamicModuleNetworkFilterConfigTimer(std::weak_ptr<DynamicModuleNetworkFilterConfig> config,
+                                        Event::Dispatcher& main_thread_dispatcher)
+      : config_(std::move(config)), main_thread_dispatcher_(main_thread_dispatcher) {}
+
+  // Separated from construction so the timer callback can capture a stable pointer to this object.
+  void setTimer(Event::TimerPtr timer) { timer_ = std::move(timer); }
+
+  // The underlying Envoy timer. Empty when the timer was requested off the main thread.
+  OptRef<Event::Timer> timer() { return makeOptRefFromPtr(timer_.get()); }
+
+  bool configExpired() const { return config_.expired(); }
+  Event::Dispatcher& mainThreadDispatcher() { return main_thread_dispatcher_; }
+
+  // Set by a worker thread that deletes the timer, before it hands the deletion to the main thread.
+  // From then on the timer neither fires nor arms, though it is destroyed only later.
+  void markDeletedOffMainThread() { deleted_off_main_thread_.store(true); }
+  // True once the timer stops firing and arming: its config is gone or a worker deleted it.
+  bool inactive() const { return configExpired() || deleted_off_main_thread_.load(); }
+
+  // Marks the timer as running the module's fired hook, so a delete the hook requests is deferred.
+  void beginFiring() { firing_ = true; }
+  // Ends the fired hook. Returns true if the module deleted the timer meanwhile, in which case the
+  // caller must free it.
+  bool endFiring() {
+    firing_ = false;
+    return delete_pending_;
+  }
+  // Called when the module deletes the timer. Returns true if the caller must free it now, or false
+  // if the deletion is deferred until the fired hook returns, since the module may keep using the
+  // timer reference it was given there. Main thread only.
+  bool requestDelete() {
+    if (firing_) {
+      delete_pending_ = true;
+      return false;
     }
-    config_shared->main_thread_dispatcher_.post([config = config_, event_id]() {
-      if (std::shared_ptr<DynamicModuleNetworkFilterConfig> cs = config.lock()) {
-        cs->onScheduled(event_id);
-      }
-    });
+    return true;
   }
 
 private:
   std::weak_ptr<DynamicModuleNetworkFilterConfig> config_;
+  Event::Dispatcher& main_thread_dispatcher_;
+  Event::TimerPtr timer_;
+  bool firing_ = false;
+  bool delete_pending_ = false;
+  std::atomic<bool> deleted_off_main_thread_{false};
 };
 
 /**
@@ -254,6 +254,8 @@ private:
  * @param cluster_manager the cluster manager for async HTTP callouts.
  * @param stats_scope the stats scope for metrics.
  * @param main_thread_dispatcher the main thread dispatcher for scheduling events.
+ * @param load_shed_point_provider the provider of the load shed points the module can check, if
+ * any.
  * @return a shared pointer to the new config object or an error if the module could not be loaded.
  */
 absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetworkFilterConfig(
@@ -261,7 +263,8 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
     const absl::string_view metrics_namespace,
     Extensions::DynamicModules::DynamicModulePtr dynamic_module,
     Envoy::Upstream::ClusterManager& cluster_manager, Stats::Scope& stats_scope,
-    Event::Dispatcher& main_thread_dispatcher);
+    Event::Dispatcher& main_thread_dispatcher,
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider = {});
 
 } // namespace NetworkFilters
 } // namespace DynamicModules

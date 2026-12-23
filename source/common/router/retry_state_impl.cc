@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "envoy/config/route/v3/route_components.pb.h"
+#include "envoy/stream_info/stream_info.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/common/utility.h"
@@ -148,7 +149,7 @@ RetryStateImpl::RetryStateImpl(const RetryPolicy& route_policy,
     for (const auto& header_name : StringUtil::splitToken(
              request_headers.EnvoyRetriableHeaderNames()->value().getStringView(), ",")) {
       envoy::config::route::v3::HeaderMatcher header_matcher;
-      header_matcher.set_name(std::string(absl::StripAsciiWhitespace(header_name)));
+      header_matcher.set_name(absl::StripAsciiWhitespace(header_name));
       retriable_headers_.emplace_back(
           Http::HeaderUtility::createHeaderData(header_matcher, context));
     }
@@ -260,12 +261,21 @@ void RetryStateImpl::resetRetry() {
   if (backoff_callback_ != nullptr) {
     cluster_.resourceManager(priority_).retries().dec();
     backoff_callback_ = nullptr;
+    if (retry_timer_) {
+      retry_timer_->disableTimer();
+    }
   }
   if (next_loop_callback_ != nullptr) {
     cluster_.resourceManager(priority_).retries().dec();
     next_loop_callback_ = nullptr;
   }
   do_retry_type_ = DoRetryType::Immediately;
+}
+
+void RetryStateImpl::onRetryComplete(StreamInfo::StreamInfo&) {
+  resetRetry();
+  retry_timer_.reset();
+  retry_on_ = 0;
 }
 
 RetryStatus RetryStateImpl::shouldRetry(RetryDecision would_retry, DoRetryCallback callback) {
@@ -339,6 +349,9 @@ RetryStatus RetryStateImpl::shouldRetryReset(Http::StreamResetReason reset_reaso
 }
 
 RetryStatus RetryStateImpl::shouldHedgeRetryPerTryTimeout(DoRetryCallback callback) {
+  if (!enabled()) {
+    return RetryStatus::No;
+  }
   // A hedged retry on per try timeout is always retried if there are retries
   // left. NOTE: this is a bit different than non-hedged per try timeouts which
   // are only retried if the applicable retry policy specifies either

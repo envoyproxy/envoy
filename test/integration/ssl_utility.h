@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "envoy/api/api.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 #include "envoy/network/address.h"
@@ -13,6 +15,12 @@ namespace Envoy {
 namespace Ssl {
 
 struct ClientSslTransportOptions {
+  ClientSslTransportOptions& setCertificateCompression(
+      const envoy::extensions::transport_sockets::tls::v3::CertificateCompression& compression) {
+    certificate_compression_ = compression;
+    return *this;
+  }
+
   ClientSslTransportOptions& setAlpn(bool alpn) {
     alpn_ = alpn;
     return *this;
@@ -64,6 +72,13 @@ struct ClientSslTransportOptions {
     return *this;
   }
 
+  // Presents the leaf certificate issued by the intermediate CA without any intermediates, so
+  // the server can only build a chain from its own trust store.
+  ClientSslTransportOptions& setClientCertWithoutIntermediates(bool without_intermediates) {
+    client_cert_without_intermediates_ = without_intermediates;
+    return *this;
+  }
+
   ClientSslTransportOptions& setCustomCertValidatorConfig(
       envoy::config::core::v3::TypedExtensionConfig* custom_validator_config) {
     custom_validator_config_ = custom_validator_config;
@@ -77,10 +92,13 @@ struct ClientSslTransportOptions {
   std::vector<std::string> sigalgs_;
   std::vector<std::string> curves_;
   std::string sni_;
+  std::optional<envoy::extensions::transport_sockets::tls::v3::CertificateCompression>
+      certificate_compression_;
   envoy::extensions::transport_sockets::tls::v3::TlsParameters::TlsProtocol tls_version_{
       envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLS_AUTO};
   bool use_expired_spiffe_cert_{false};
   bool client_with_intermediate_cert_{false};
+  bool client_cert_without_intermediates_{false};
   bool no_cert_{false};
   // It is owned by the caller that invokes `setCustomCertValidatorConfig()`.
   envoy::config::core::v3::TypedExtensionConfig* custom_validator_config_{nullptr};
@@ -103,7 +121,8 @@ createUpstreamSslContext(ContextManager& context_manager, Api::Api& api, bool us
 
 Network::DownstreamTransportSocketFactoryPtr
 createFakeUpstreamSslContext(const std::string& upstream_cert_name, ContextManager& context_manager,
-                             Server::Configuration::TransportSocketFactoryContext& factory_context);
+                             Server::Configuration::TransportSocketFactoryContext& factory_context,
+                             Stats::Scope& stats_scope);
 
 Network::Address::InstanceConstSharedPtr getSslAddress(const Network::Address::IpVersion& version,
                                                        int port);

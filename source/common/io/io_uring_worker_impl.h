@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "envoy/common/io/io_uring.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -130,6 +132,8 @@ public:
     status_ = Closed;
     on_closed_cb_ = cb;
   }
+  // Cancel pending writes without relying on dispatcher timers during worker destruction.
+  virtual void cancelWriteOnWorkerShutdown() {}
   void enableRead() override { status_ = ReadEnabled; }
   void disableRead() override { status_ = ReadDisabled; }
   void enableCloseEvent(bool enable) override { enable_close_event_ = enable; }
@@ -221,8 +225,11 @@ public:
 
   // IoUringSocket
   void close(bool keep_fd_open, IoUringSocketOnClosedCb cb = nullptr) override;
+  void cancelWriteOnWorkerShutdown() override;
   void enableRead() override;
   void disableRead() override;
+  void enableCloseEvent(bool enable) override;
+  void injectCompletion(Request::RequestType type) override;
   void write(Buffer::Instance& data) override;
   uint64_t write(const Buffer::RawSlice* slices, uint64_t num_slice) override;
   void shutdown(int how) override;
@@ -251,6 +258,9 @@ protected:
   uint32_t next_read_size_{0};
   // Whether the in-flight read request is a `multishot` read drawing from the provided buffer pool.
   bool read_is_multishot_{false};
+  // The cancellation acknowledgment can arrive before the receive terminates. Keep this state
+  // until a new read is armed to avoid duplicate cancellation of the current receive.
+  bool read_cancellation_requested_{false};
   // Set when a `multishot` read ends with an exhausted buffer pool. The next read uses a readv that
   // re-arms `multishot` once buffers are recycled.
   bool multishot_fallback_{false};
@@ -282,11 +292,15 @@ protected:
   Request* read_cancel_req_{nullptr};
   // This is used for tracking the write or shutdown's cancel request.
   Request* write_or_shutdown_cancel_req_{nullptr};
+  // A successful partial completion can race with cancellation. Do not submit the remaining data
+  // after cancellation was requested, even if the cancel completion has already been processed.
+  bool write_cancellation_requested_{false};
   // This is used for tracking the close request.
   Request* close_req_{nullptr};
   // Whether the write buffer is above the high watermark and backpressure is being applied.
   bool above_write_high_watermark_{false};
 
+  void maybeCloseIfReady();
   void closeInternal();
   void submitReadRequest();
   void submitWriteOrShutdownRequest();
@@ -294,6 +308,19 @@ protected:
   void onReadCompleted(int32_t result);
   void onWriteCompleted(int32_t result);
   void checkWriteWatermarks();
+
+private:
+  void armPausedCloseWatch();
+  void disarmPausedCloseWatch();
+  void cancelReadRequest();
+  void injectReadNotification();
+
+  Event::FileEventPtr paused_close_event_;
+  bool paused_close_watch_enabled_{false};
+  bool early_close_pending_{false};
+  bool explicit_read_pending_{false};
+  // Keep the notification mask separate from the terminal receive state.
+  bool read_notifications_enabled_{false};
 };
 
 class IoUringClientSocket : public IoUringServerSocket {

@@ -12,7 +12,7 @@ envoy_cc_test(
         ],
         "//conditions:default": [],
     }),
-    repository = "@envoy",
+    coverage = False,
     deps = select({
         "@envoy//bazel:apple": [
             "//library/common/apple:utility_lib",

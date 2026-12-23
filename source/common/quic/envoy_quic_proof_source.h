@@ -43,11 +43,13 @@ private:
   struct CertWithFilterChain {
     quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> cert_;
     std::shared_ptr<quic::CertificatePrivateKey> private_key_;
-    std::optional<std::reference_wrapper<const Network::FilterChain>> filter_chain_;
+    OptRef<const Network::FilterChain> filter_chain_;
   };
 
+  // If `count_selection`, the certificate is counted as selected for a connection.
   CertWithFilterChain getTlsCertAndFilterChain(const TransportSocketFactoryWithFilterChain& data,
-                                               const std::string& hostname, bool* cert_matched_sni);
+                                               const std::string& hostname, bool* cert_matched_sni,
+                                               bool count_selection);
 
   std::optional<TransportSocketFactoryWithFilterChain>
   getTransportSocketAndFilterChain(const quic::QuicSocketAddress& server_address,

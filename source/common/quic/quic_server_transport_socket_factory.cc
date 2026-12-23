@@ -3,11 +3,13 @@
 #include <memory>
 
 #include "envoy/extensions/transport_sockets/quic/v3/quic_transport.pb.validate.h"
+#include "envoy/extensions/transport_sockets/tls/v3/common.pb.h"
 
 #include "source/common/quic/envoy_quic_utils.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/tls/server_context_config_impl.h"
 #include "source/common/tls/server_context_impl.h"
+#include "source/common/tls/utility.h"
 
 namespace Envoy {
 namespace Quic {
@@ -25,34 +27,35 @@ QuicServerTransportSocketConfigFactory::createTransportSocketFactory(
           quic_transport.downstream_tls_context(), context, server_names, true);
   RETURN_IF_NOT_OK(server_config_or_error.status());
   auto server_config = std::move(server_config_or_error.value());
-  // QUIC client certificate authentication is gated by a runtime guard so it can be disabled to
-  // restore the prior "not supported" startup error. A client certificate requirement also needs a
-  // trust anchor and must not use `ACCEPT_UNTRUSTED`, since either would let the server accept any
-  // client certificate.
+  // Requiring a client certificate is gated by a runtime guard, and needs a validation context to
+  // validate the presented chain against.
   if (server_config->requireClientCertificate()) {
     if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_mtls_server_enabled")) {
       return absl::InvalidArgumentError("TLS Client Authentication is not supported over QUIC");
     }
-    const auto* validation_ctx = server_config->certificateValidationContext();
-    if (validation_ctx == nullptr || validation_ctx->caCert().empty()) {
+
+    // Only the presence of a validation context can be checked here, because its contents may come
+    // from SDS and are not resolved yet. createSslServerContext() checks the trusted_ca once they
+    // are.
+    if (!server_config->validationContextConfigured()) {
       return absl::InvalidArgumentError(
-          "QUIC downstream TLS context requires a client certificate but no "
-          "validation_context.trusted_ca is configured");
-    }
-    if (validation_ctx->trustChainVerification() ==
-        envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext::
-            ACCEPT_UNTRUSTED) {
-      return absl::InvalidArgumentError(
-          "QUIC downstream TLS context requires a client certificate but "
-          "validation_context.trust_chain_verification is ACCEPT_UNTRUSTED, which would "
-          "silently accept any client certificate");
+          "QUIC downstream TLS context sets require_client_certificate but configures no "
+          "validation context.");
     }
   }
 
+  // QUIC does not re-validate the client certificate on session resumption. A resumed connection
+  // reuses the verdict of the original handshake until the ticket expires. Resumption and early
+  // data therefore default to off on filter chains that validate a client certificate. Operators
+  // can still opt into resumption explicitly.
+  const bool default_resumption =
+      !(server_config->validationContextConfigured() &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.quic_mtls_resumption_disabled_by_default"));
   const bool enable_early_data =
-      PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_transport, enable_early_data, true);
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_transport, enable_early_data, default_resumption);
   const bool enable_resumption =
-      PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_transport, enable_resumption, true);
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_transport, enable_resumption, default_resumption);
 
   if (!enable_resumption && enable_early_data) {
     return absl::InvalidArgumentError(
@@ -61,13 +64,34 @@ QuicServerTransportSocketConfigFactory::createTransportSocketFactory(
 
   auto factory_or_error = QuicServerTransportSocketFactory::create(
       enable_early_data, enable_resumption, context.statsScope(), std::move(server_config),
-      context.serverFactoryContext().sslContextManager());
+      context.serverFactoryContext().sslContextManager(),
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_transport, enable_ja3_fingerprinting, false),
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_transport, enable_ja4_fingerprinting, false));
   RETURN_IF_NOT_OK(factory_or_error.status());
   (*factory_or_error)->initialize();
   return std::move(*factory_or_error);
 }
 
 namespace {
+
+bool canValidateClientCertificate(const Envoy::Ssl::ServerContextConfig& config) {
+  if (!config.validationContextConfigured()) {
+    return false;
+  }
+
+  const auto* validation_ctx = config.certificateValidationContext();
+  if (validation_ctx == nullptr) {
+    // The validation context is configured but not yet ready (pending SDS). Ignore this special
+    // case and assume that it will eventually be ready.
+    return true;
+  }
+
+  return !validation_ctx->caCert().empty() || validation_ctx->customValidatorConfig().has_value() ||
+         validation_ctx->trustChainVerification() ==
+             envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext::
+                 ACCEPT_UNTRUSTED;
+}
+
 absl::Status initializeQuicCertAndKey(Ssl::TlsContext& context,
                                       const Ssl::TlsCertificateConfig& /*cert_config*/) {
   // Convert the certificate chain loaded into the context into PEM, as that is what the QUICHE
@@ -130,10 +154,13 @@ absl::Status initializeQuicCertAndKey(Ssl::TlsContext& context,
 absl::StatusOr<std::unique_ptr<QuicServerTransportSocketFactory>>
 QuicServerTransportSocketFactory::create(bool enable_early_data, bool enable_resumption,
                                          Stats::Scope& store, Ssl::ServerContextConfigPtr config,
-                                         Envoy::Ssl::ContextManager& manager) {
+                                         Envoy::Ssl::ContextManager& manager,
+                                         bool enable_ja3_fingerprinting,
+                                         bool enable_ja4_fingerprinting) {
   absl::Status creation_status = absl::OkStatus();
   auto ret = std::unique_ptr<QuicServerTransportSocketFactory>(new QuicServerTransportSocketFactory(
-      enable_early_data, enable_resumption, store, std::move(config), manager, creation_status));
+      enable_early_data, enable_resumption, store, std::move(config), manager,
+      enable_ja3_fingerprinting, enable_ja4_fingerprinting, creation_status));
   RETURN_IF_NOT_OK(creation_status);
   return ret;
 }
@@ -141,10 +168,13 @@ QuicServerTransportSocketFactory::create(bool enable_early_data, bool enable_res
 QuicServerTransportSocketFactory::QuicServerTransportSocketFactory(
     bool enable_early_data, bool enable_resumption, Stats::Scope& scope,
     Ssl::ServerContextConfigPtr config, Envoy::Ssl::ContextManager& manager,
-    absl::Status& creation_status)
+    bool enable_ja3_fingerprinting, bool enable_ja4_fingerprinting, absl::Status& creation_status)
     : QuicTransportSocketFactoryBase(scope, "server"), manager_(manager), stats_scope_(scope),
-      config_(std::move(config)), enable_early_data_(enable_early_data),
-      enable_resumption_(enable_resumption) {
+      config_(std::move(config)), tls_params_{.ecdh_curves = config_->ecdhCurves(),
+                                              .compliance_policy = config_->compliancePolicy()},
+      enable_early_data_(enable_early_data), enable_resumption_(enable_resumption),
+      enable_ja3_fingerprinting_(enable_ja3_fingerprinting),
+      enable_ja4_fingerprinting_(enable_ja4_fingerprinting) {
   auto ctx_or_error = createSslServerContext();
   SET_AND_RETURN_IF_NOT_OK(ctx_or_error.status(), creation_status);
   ssl_ctx_ = *ctx_or_error;
@@ -154,8 +184,23 @@ QuicServerTransportSocketFactory::~QuicServerTransportSocketFactory() {
   manager_.removeContext(ssl_ctx_);
 }
 
+absl::Status QuicServerTransportSocketFactory::applyTlsParams(SSL* ssl) const {
+  return Extensions::TransportSockets::Tls::Utility::applyTlsParamsToSslOrFailHandshake(
+      tls_params_, config_->capabilities().provides_ciphers_and_curves,
+      config_->capabilities().provides_sigalgs, ssl);
+}
+
 absl::StatusOr<Envoy::Ssl::ServerContextSharedPtr>
 QuicServerTransportSocketFactory::createSslServerContext() const {
+  if (config_->requireClientCertificate()) {
+    if (!canValidateClientCertificate(*config_)) {
+      return absl::InvalidArgumentError(
+          "QUIC downstream TLS context sets require_client_certificate but its validation context "
+          "has no trusted_ca and no custom_validator_config, so no client certificate could be "
+          "validated.");
+    }
+  }
+
   auto context_or_error =
       manager_.createSslServerContext(stats_scope_, *config_, initializeQuicCertAndKey);
   RETURN_IF_NOT_OK(context_or_error.status());
@@ -177,10 +222,10 @@ void QuicServerTransportSocketFactory::initialize() {
   }
 }
 
-std::pair<quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain>,
-          std::shared_ptr<quic::CertificatePrivateKey>>
+QuicServerTransportSocketFactory::CertificateAndKey
 QuicServerTransportSocketFactory::getTlsCertificateAndKey(absl::string_view sni,
-                                                          bool* cert_matched_sni) const {
+                                                          bool* cert_matched_sni,
+                                                          bool count_selection) const {
   // onSecretUpdated() could be invoked in the middle of checking the existence of , and using,
   // ssl_ctx. Capture ssl_ctx_ into a local variable so that we check and use the same ssl_ctx.
   Envoy::Ssl::ServerContextSharedPtr ssl_ctx;
@@ -203,6 +248,10 @@ QuicServerTransportSocketFactory::getTlsCertificateAndKey(absl::string_view sni,
           : Ssl::CurveNIDVector{NID_X9_62_prime256v1};
   auto [tls_context, ocsp_staple_action] =
       ctx->findTlsContext(sni, supported_curves, false /* TODO: ocsp_capable */, cert_matched_sni);
+  // The counter is in the certificate stats scope of the context, which ``ssl_ctx`` keeps alive.
+  if (count_selection && tls_context.selected_counter_ != nullptr) {
+    tls_context.selected_counter_->inc();
+  }
 
   // Thread safety note: accessing the tls_context requires holding a shared_ptr to the ``ssl_ctx``.
   // Both of these members are themselves reference counted, so it is safe to use them after

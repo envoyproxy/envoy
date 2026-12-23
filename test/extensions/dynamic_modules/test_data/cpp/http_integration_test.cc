@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <format>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -169,6 +171,209 @@ public:
 };
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(PassthroughConfigFactory, "passthrough");
+
+// A filter factory whose create throws so the exception barrier around the filter constructor
+// export can be exercised. Without the barrier the exception would cross the ABI boundary and abort
+// the worker. The caught exception leaves a null filter, so the host fails the request closed with
+// a 500.
+class ThrowOnNewFactory : public HttpFilterFactory {
+public:
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle&) override {
+    throw std::runtime_error("filter constructor failed on purpose");
+  }
+};
+
+class ThrowOnNewConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle&, std::string_view) override {
+    return std::make_unique<ThrowOnNewFactory>();
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowOnNewConfigFactory, "throw_on_filter_new");
+
+struct ThrowInHookMetrics {
+  MetricID after_throw = 0;
+  MetricID destroyed = 0;
+};
+
+// Throws from the hook that the configuration names, so the tests can check how the SDK ends the
+// stream. Each hook that runs after the throw increments throw_in_hook_after_throw_total, and each
+// onDestroy increments throw_in_hook_destroyed_total, which the tests read once the stream is gone.
+// A few configurations set up the hook that throws first:
+// - scheduled and http_callout_done stop the request headers and throw from the event.
+// - request_headers_after_local_reply sends a 403 from the request headers hook and then throws.
+// - local_reply sends a 403 from the request headers hook, whose local reply hook throws.
+// - http_stream_reset_in_local_reply starts a callout stream that the local reply hook of the
+//   route's direct response resets, and the stream's reset hook throws.
+// - http_stream_reset_in_own_local_reply does the same from the local reply hook of the 403 that
+//   the request headers hook sends, and http_stream_reset_in_own_local_reply_and_reset also asks
+//   for a reset from that hook.
+// - http_stream_reset_in_request_headers starts a callout stream and resets it from the request
+//   headers hook, and the stream's reset hook throws.
+// - http_stream_headers starts a callout stream, stops the request headers and throws when the
+//   callout's response headers arrive.
+// - downstream_watermark throws from the high watermark hook.
+// - http_stream_reset_in_watermark starts a callout stream that the high watermark hook resets,
+//   and the stream's reset hook throws.
+class ThrowInHookFilter : public HttpFilter,
+                          public HttpCalloutCallback,
+                          public HttpStreamCallback,
+                          public DownstreamWatermarkCallbacks {
+public:
+  ThrowInHookFilter(HttpFilterHandle& handle, std::string hook, ThrowInHookMetrics metrics)
+      : handle_(handle), hook_(std::move(hook)), metrics_(metrics) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override {
+    reached("request_headers");
+    if (hook_ == "scheduled") {
+      handle_.getScheduler()->schedule([this]() { reached("scheduled"); });
+      return HeadersStatus::Stop;
+    }
+    if (hook_ == "http_callout_done") {
+      const HeaderView headers[] = {
+          {":method", "GET"}, {":path", "/callout"}, {":authority", "callout"}};
+      handle_.httpCallout("cluster_0", headers, "", 5000, *this);
+      return HeadersStatus::Stop;
+    }
+    if (hook_.starts_with("http_stream_")) {
+      const HeaderView headers[] = {
+          {":method", "POST"}, {":path", "/stream"}, {":authority", "callout"}};
+      stream_id_ = handle_
+                       .startHttpStream(hook_ == "http_stream_reset_in_watermark" ? "cluster_1"
+                                                                                  : "cluster_0",
+                                        headers, "", hook_ == "http_stream_headers", 5000, *this)
+                       .second;
+    }
+    if (hook_ == "http_stream_reset_in_request_headers") {
+      resetCalloutStream();
+    }
+    if (hook_ == "http_stream_headers") {
+      return HeadersStatus::Stop;
+    }
+    if (hook_ == "downstream_watermark" || hook_ == "http_stream_reset_in_watermark") {
+      handle_.setDownstreamWatermarkCallbacks(*this);
+    }
+    if (hook_ == "request_headers_after_local_reply" || hook_ == "local_reply" ||
+        hook_.starts_with("http_stream_reset_in_own_local_reply")) {
+      handle_.sendLocalResponse(403, {}, "denied", "throw_in_hook_denied");
+      reached("request_headers_after_local_reply");
+    }
+    return HeadersStatus::Continue;
+  }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override {
+    reached("request_body");
+    return BodyStatus::Continue;
+  }
+  TrailersStatus onRequestTrailers(HeaderMap&) override {
+    reached("request_trailers");
+    return TrailersStatus::Continue;
+  }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override {
+    reached("response_headers");
+    return HeadersStatus::Continue;
+  }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override {
+    reached("response_body");
+    return BodyStatus::Continue;
+  }
+  TrailersStatus onResponseTrailers(HeaderMap&) override {
+    reached("response_trailers");
+    return TrailersStatus::Continue;
+  }
+  LocalReplyStatus onLocalReply(uint32_t, std::string_view, bool) override {
+    reached("local_reply");
+    if (hook_ == "http_stream_reset_in_local_reply" ||
+        hook_.starts_with("http_stream_reset_in_own_local_reply")) {
+      resetCalloutStream();
+    }
+    if (hook_ == "http_stream_reset_in_own_local_reply_and_reset") {
+      return LocalReplyStatus::ContinueAndResetStream;
+    }
+    return LocalReplyStatus::Continue;
+  }
+  void onAboveWriteBufferHighWatermark() override {
+    reached("downstream_watermark");
+    if (hook_ == "http_stream_reset_in_watermark") {
+      resetCalloutStream();
+    }
+  }
+  void onBelowWriteBufferLowWatermark() override {}
+  void onHttpCalloutDone(HttpCalloutResult, std::span<const HeaderView>,
+                         std::span<const BufferView>) override {
+    reached("http_callout_done");
+  }
+  void onHttpStreamHeaders(uint64_t, std::span<const HeaderView>, bool) override {
+    reached("http_stream_headers");
+  }
+  void onHttpStreamData(uint64_t, std::span<const BufferView>, bool) override {
+    reached("http_stream_data");
+  }
+  void onHttpStreamTrailers(uint64_t, std::span<const HeaderView>) override {
+    reached("http_stream_trailers");
+  }
+  void onHttpStreamComplete(uint64_t) override { reached("http_stream_complete"); }
+  void onHttpStreamReset(uint64_t, HttpStreamResetReason) override {
+    stream_id_ = 0;
+    // The hooks that reset the stream name where they do it, and the reset hook throws for both.
+    reached(hook_.starts_with("http_stream_reset_in_") ? hook_ : "http_stream_reset");
+  }
+  void onStreamComplete() override { reached("stream_complete"); }
+  void onDestroy() override { handle_.incrementCounterValue(metrics_.destroyed, 1); }
+
+private:
+  void resetCalloutStream() {
+    if (stream_id_ != 0) {
+      handle_.resetHttpStream(stream_id_);
+    }
+  }
+
+  void reached(std::string_view hook) {
+    if (threw_) {
+      handle_.incrementCounterValue(metrics_.after_throw, 1);
+    }
+    if (hook == hook_) {
+      threw_ = true;
+      throw std::runtime_error("throw_in_hook: thrown on purpose");
+    }
+  }
+
+  HttpFilterHandle& handle_;
+  const std::string hook_;
+  const ThrowInHookMetrics metrics_;
+  bool threw_ = false;
+  uint64_t stream_id_ = 0;
+};
+
+class ThrowInHookFilterFactory : public HttpFilterFactory {
+public:
+  ThrowInHookFilterFactory(std::string hook, ThrowInHookMetrics metrics)
+      : hook_(std::move(hook)), metrics_(metrics) {}
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
+    return std::make_unique<ThrowInHookFilter>(handle, hook_, metrics_);
+  }
+
+private:
+  const std::string hook_;
+  const ThrowInHookMetrics metrics_;
+};
+
+class ThrowInHookConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle& handle,
+                                            std::string_view config) override {
+    ThrowInHookMetrics metrics;
+    auto res = handle.defineCounter("throw_in_hook_after_throw_total");
+    assertEq((uint32_t)res.second, (uint32_t)MetricsResult::Success, "after_throw");
+    metrics.after_throw = res.first;
+    res = handle.defineCounter("throw_in_hook_destroyed_total");
+    assertEq((uint32_t)res.second, (uint32_t)MetricsResult::Success, "destroyed");
+    metrics.destroyed = res.first;
+    return std::make_unique<ThrowInHookFilterFactory>(std::string(config), metrics);
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowInHookConfigFactory, "throw_in_hook");
 
 // Only records that its response-headers callback ran. Used to check that the callback still fires
 // when the response is a local reply the module did not send, such as a `direct_response` route.
@@ -887,6 +1092,62 @@ public:
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(HttpFilterSchedulerConfigFactory, "http_filter_scheduler");
 
 // -----------------------------------------------------------------------------
+// SpanAcrossCallbacks
+// -----------------------------------------------------------------------------
+
+// Spawns a child span in onRequestHeaders, starts off-thread work, and finishes the span from the
+// scheduled callback to show that a span can cover work that runs between event hooks.
+class SpanAcrossCallbacksFilter : public HttpFilter {
+public:
+  SpanAcrossCallbacksFilter(HttpFilterHandle& handle) : handle_(handle) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override {
+    auto span = handle_.getActiveSpan();
+    if (span != nullptr) {
+      child_span_ = span->spawnChild("off_thread_work");
+    }
+    auto sched = handle_.getScheduler();
+    sched->schedule([this]() {
+      if (child_span_ != nullptr) {
+        child_span_->setTag("completed", "true");
+        child_span_->finish();
+        child_span_.reset();
+      }
+      handle_.continueRequest();
+    });
+    return HeadersStatus::StopAllAndBuffer;
+  }
+
+  void onStreamComplete() override {}
+  void onDestroy() override {}
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+
+private:
+  HttpFilterHandle& handle_;
+  std::unique_ptr<ChildSpan> child_span_;
+};
+
+class SpanAcrossCallbacksFilterFactory : public HttpFilterFactory {
+public:
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
+    return std::make_unique<SpanAcrossCallbacksFilter>(handle);
+  }
+};
+
+class SpanAcrossCallbacksConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle&, std::string_view) override {
+    return std::make_unique<SpanAcrossCallbacksFilterFactory>();
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(SpanAcrossCallbacksConfigFactory, "span_across_callbacks");
+
+// -----------------------------------------------------------------------------
 // FakeExternalCache
 // -----------------------------------------------------------------------------
 
@@ -1131,6 +1392,155 @@ public:
 };
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(StatsCallbacksConfigFactory, "stats_callbacks");
+
+// -----------------------------------------------------------------------------
+// StreamTiming
+// -----------------------------------------------------------------------------
+
+class StreamTimingFilter : public HttpFilter {
+public:
+  StreamTimingFilter(HttpFilterHandle& handle, MetricID timing_observed_total)
+      : handle_(handle), timing_observed_total_(timing_observed_total) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+
+  void onStreamComplete() override {
+    const TimingInfo timing = handle_.getTimingInfo();
+    assertTrue(timing.start_time_unix_ns.value() > 0, "start time");
+    assertTrue(timing.downstream_connection_begin_ns.has_value(), "downstream connection accepted");
+    assertTrue(!timing.downstream_handshake_start_ns.has_value(),
+               "no downstream TLS handshake start");
+    assertTrue(!timing.downstream_handshake_complete_ns.has_value(),
+               "no downstream TLS handshake completion");
+    assertTrue(timing.last_downstream_header_rx_byte_received_ns.value() >= 0,
+               "request headers received");
+    assertTrue(timing.last_downstream_rx_byte_received_ns.value() >=
+                   timing.last_downstream_header_rx_byte_received_ns.value(),
+               "request received");
+    assertTrue(timing.upstream_connect_start_ns.value() >= 0, "upstream connect start");
+    assertTrue(timing.upstream_connect_complete_ns.value() >=
+                   timing.upstream_connect_start_ns.value(),
+               "upstream connect complete");
+    assertTrue(!timing.upstream_handshake_complete_ns.has_value(), "no upstream TLS handshake");
+    assertTrue(timing.first_upstream_tx_byte_sent_ns.value() >= 0, "upstream request start");
+    assertTrue(timing.last_upstream_tx_byte_sent_ns.value() >=
+                   timing.first_upstream_tx_byte_sent_ns.value(),
+               "upstream request complete");
+    assertTrue(timing.first_upstream_rx_byte_received_ns.value() >= 0, "upstream response start");
+    assertTrue(timing.first_upstream_rx_body_byte_received_ns.value() >=
+                   timing.first_upstream_rx_byte_received_ns.value(),
+               "upstream response body start");
+    assertTrue(timing.last_upstream_rx_byte_received_ns.value() >=
+                   timing.first_upstream_rx_body_byte_received_ns.value(),
+               "upstream response complete");
+    assertTrue(timing.first_downstream_tx_byte_sent_ns.value() >= 0, "downstream response start");
+    assertTrue(timing.last_downstream_tx_byte_sent_ns.value() >=
+                   timing.first_downstream_tx_byte_sent_ns.value(),
+               "downstream response complete");
+    assertTrue(!timing.last_downstream_ack_received_ns.has_value(), "no TCP final ACK marker");
+    assertTrue(timing.request_complete_duration_ns.value() >= 0, "request complete duration");
+    assertTrue(!timing.downstream_connection_end_ns.has_value(), "connection remains open");
+    assertEq(static_cast<size_t>(handle_.incrementCounterValue(timing_observed_total_, 1)),
+             static_cast<size_t>(MetricsResult::Success), "timing counter");
+  }
+
+  void onDestroy() override {}
+
+private:
+  HttpFilterHandle& handle_;
+  MetricID timing_observed_total_;
+};
+
+class StreamTimingFilterFactory : public HttpFilterFactory {
+public:
+  StreamTimingFilterFactory(MetricID timing_observed_total)
+      : timing_observed_total_(timing_observed_total) {}
+
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
+    return std::make_unique<StreamTimingFilter>(handle, timing_observed_total_);
+  }
+
+private:
+  MetricID timing_observed_total_;
+};
+
+class StreamTimingConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle& handle,
+                                            std::string_view) override {
+    const auto result = handle.defineCounter("stream_timing_observed_total");
+    assertEq(static_cast<size_t>(result.second), static_cast<size_t>(MetricsResult::Success),
+             "timing counter definition");
+    return std::make_unique<StreamTimingFilterFactory>(result.first);
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(StreamTimingConfigFactory, "stream_timing");
+
+// -----------------------------------------------------------------------------
+// UpstreamConnectionAttempts
+// -----------------------------------------------------------------------------
+
+class UpstreamConnectionAttemptsFilter : public HttpFilter {
+public:
+  UpstreamConnectionAttemptsFilter(HttpFilterHandle& handle, MetricID observed_total)
+      : handle_(handle), observed_total_(observed_total) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+
+  void onStreamComplete() override {
+    const auto remote_address = handle_.getUpstreamRemoteAddress();
+    assertTrue(remote_address.has_value() && !remote_address->empty(), "upstream remote address");
+    assertEq(handle_.getUpstreamHostsAttempted().size(), 1, "upstream hosts attempted");
+    assertEq(handle_.getUpstreamConnectionIdsAttempted().size(), 1,
+             "upstream connection IDs attempted");
+    assertEq(static_cast<size_t>(handle_.incrementCounterValue(observed_total_, 1)),
+             static_cast<size_t>(MetricsResult::Success), "upstream attempts counter");
+  }
+
+  void onDestroy() override {}
+
+private:
+  HttpFilterHandle& handle_;
+  MetricID observed_total_;
+};
+
+class UpstreamConnectionAttemptsFilterFactory : public HttpFilterFactory {
+public:
+  UpstreamConnectionAttemptsFilterFactory(MetricID observed_total)
+      : observed_total_(observed_total) {}
+
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
+    return std::make_unique<UpstreamConnectionAttemptsFilter>(handle, observed_total_);
+  }
+
+private:
+  MetricID observed_total_;
+};
+
+class UpstreamConnectionAttemptsConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle& handle,
+                                            std::string_view) override {
+    const auto result = handle.defineCounter("upstream_connection_attempts_observed_total");
+    assertEq(static_cast<size_t>(result.second), static_cast<size_t>(MetricsResult::Success),
+             "upstream attempts counter definition");
+    return std::make_unique<UpstreamConnectionAttemptsFilterFactory>(result.first);
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(UpstreamConnectionAttemptsConfigFactory,
+                                    "upstream_connection_attempts");
 
 // -----------------------------------------------------------------------------
 // StreamingTerminal
@@ -1943,6 +2353,134 @@ public:
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(GenericSecretCallbacksConfigFactory,
                                     "generic_secret_callbacks");
+
+// -----------------------------------------------------------------------------
+// RuntimeValues
+// -----------------------------------------------------------------------------
+
+// Reads every runtime type at config creation, which is where the runtime is reachable, and
+// echoes the cached values back as response headers so the integration test can confirm both the
+// configured-value and the fall-back-to-default paths.
+struct RuntimeValues {
+  bool bool_value;
+  uint64_t int_value;
+  double number_value;
+  bool missing_bool;
+  uint64_t missing_int;
+  double missing_number;
+};
+
+class RuntimeValuesFilter : public HttpFilter {
+public:
+  explicit RuntimeValuesFilter(const RuntimeValues& values) : values_(values) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap& headers, bool) override {
+    headers.set("x-runtime-bool", values_.bool_value ? "true" : "false");
+    headers.set("x-runtime-int", std::format("{}", values_.int_value));
+    headers.set("x-runtime-number", std::format("{}", values_.number_value));
+    headers.set("x-runtime-missing-bool", values_.missing_bool ? "true" : "false");
+    headers.set("x-runtime-missing-int", std::format("{}", values_.missing_int));
+    headers.set("x-runtime-missing-number", std::format("{}", values_.missing_number));
+    return HeadersStatus::Continue;
+  }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  void onStreamComplete() override {}
+  void onDestroy() override {}
+
+private:
+  const RuntimeValues values_;
+};
+
+class RuntimeValuesFilterFactory : public HttpFilterFactory {
+public:
+  explicit RuntimeValuesFilterFactory(const RuntimeValues& values) : values_(values) {}
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle&) override {
+    return std::make_unique<RuntimeValuesFilter>(values_);
+  }
+
+private:
+  const RuntimeValues values_;
+};
+
+class RuntimeValuesConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle& handle,
+                                            std::string_view) override {
+    const RuntimeValues values{
+        handle.getRuntimeBool("test.runtime_bool", false),
+        handle.getRuntimeInt("test.runtime_int", 7),
+        handle.getRuntimeNumber("test.runtime_number", 0.5),
+        handle.getRuntimeBool("test.runtime_missing_bool", true),
+        handle.getRuntimeInt("test.runtime_missing_int", 1234),
+        handle.getRuntimeNumber("test.runtime_missing_number", 2.5),
+    };
+    return std::make_unique<RuntimeValuesFilterFactory>(values);
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(RuntimeValuesConfigFactory, "runtime_values");
+
+// -----------------------------------------------------------------------------
+// LoadShedPoint
+// -----------------------------------------------------------------------------
+
+// Sends a local reply when the load shed point named in the filter config sheds the request.
+// Otherwise it tells the upstream in a request header whether it got the load shed point.
+class LoadShedPointFilter : public HttpFilter {
+public:
+  LoadShedPointFilter(HttpFilterHandle& handle, bool has_load_shed_point, bool shed_load)
+      : handle_(handle), has_load_shed_point_(has_load_shed_point), shed_load_(shed_load) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap& headers, bool) override {
+    if (!shed_load_) {
+      headers.set("x-load-shed-point", has_load_shed_point_ ? "present" : "absent");
+      return HeadersStatus::Continue;
+    }
+    handle_.sendLocalResponse(503, {}, "shed", "");
+    return HeadersStatus::StopAllAndBuffer;
+  }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  void onStreamComplete() override {}
+  void onDestroy() override {}
+
+private:
+  HttpFilterHandle& handle_;
+  const bool has_load_shed_point_;
+  const bool shed_load_;
+};
+
+class LoadShedPointFilterFactory : public HttpFilterFactory {
+public:
+  explicit LoadShedPointFilterFactory(std::unique_ptr<LoadShedPoint> load_shed_point)
+      : load_shed_point_(std::move(load_shed_point)) {}
+
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
+    return std::make_unique<LoadShedPointFilter>(handle, load_shed_point_ != nullptr,
+                                                 load_shed_point_ != nullptr &&
+                                                     load_shed_point_->shouldShedLoad());
+  }
+
+private:
+  const std::unique_ptr<LoadShedPoint> load_shed_point_;
+};
+
+class LoadShedPointConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle& handle,
+                                            std::string_view config_view) override {
+    return std::make_unique<LoadShedPointFilterFactory>(handle.getLoadShedPoint(config_view));
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(LoadShedPointConfigFactory, "load_shed_point");
 
 } // namespace DynamicModules
 } // namespace Envoy

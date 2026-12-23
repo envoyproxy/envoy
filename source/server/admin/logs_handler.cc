@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "envoy/common/logger.h"
+
 #include "source/common/common/fine_grain_logger.h"
 #include "source/common/common/logger.h"
 #include "source/server/admin/utils.h"
@@ -22,6 +24,9 @@ absl::flat_hash_map<absl::string_view, spdlog::level::level_enum> buildLevelMap(
   for (absl::string_view level_string : LogsHandler::levelStrings()) {
     levels[level_string] = static_cast<spdlog::level::level_enum>(i++);
   }
+  // Accept "warn" as an alias for "warning", like the --log-level and --component-log-level
+  // command line options do.
+  levels["warn"] = spdlog::level::warn;
 
   return levels;
 }
@@ -117,7 +122,7 @@ absl::Status LogsHandler::changeLogLevel(Http::Utility::QueryParamsMulti& params
       return level_to_use.status();
     }
 
-    Logger::Context::changeAllLogLevels(*level_to_use);
+    Logger::Context::changeAllLogLevels(static_cast<Logger::Levels>(*level_to_use));
     return absl::OkStatus();
   }
 

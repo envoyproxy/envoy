@@ -270,7 +270,10 @@ struct StreamInfoImpl : public StreamInfo {
     // formatter processing this value.
     ASSERT(!StringUtil::hasNewLine(rc_details));
 
-    response_code_details_.emplace(rc_details);
+    // rc_details may be a view into response_code_details_ itself, for example when a caller
+    // passes back the details it read from this stream. Build the new string before the old
+    // one is released.
+    response_code_details_ = std::string(rc_details);
   }
 
   const std::optional<std::string>& connectionTerminationDetails() const override {
@@ -278,7 +281,9 @@ struct StreamInfoImpl : public StreamInfo {
   }
 
   void setConnectionTerminationDetails(absl::string_view connection_termination_details) override {
-    connection_termination_details_.emplace(connection_termination_details);
+    // The argument may be a view into connection_termination_details_ itself. Build the new
+    // string before the old one is released.
+    connection_termination_details_ = std::string(connection_termination_details);
   }
 
   void addBytesSent(uint64_t bytes_sent) override { bytes_sent_ += bytes_sent; }
@@ -335,6 +340,13 @@ struct StreamInfoImpl : public StreamInfo {
     return makeOptRefFromPtr<const Router::VirtualHost>(vhost_.get());
   }
   Router::VirtualHostConstSharedPtr virtualHostSharedPtr() const override { return vhost_; }
+
+  void addRouteResolutionTime(std::chrono::nanoseconds duration) override {
+    route_resolution_time_ += duration;
+    ++route_resolution_count_;
+  }
+  std::chrono::nanoseconds routeResolutionTime() const override { return route_resolution_time_; }
+  uint32_t routeResolutionCount() const override { return route_resolution_count_; }
 
   OptRef<const Router::Route> route() const override {
     return makeOptRefFromPtr<const Router::Route>(route_.get());
@@ -549,6 +561,8 @@ public:
   std::string custom_flags_;
   Router::RouteConstSharedPtr route_;
   Router::VirtualHostConstSharedPtr vhost_;
+  std::chrono::nanoseconds route_resolution_time_{0};
+  uint32_t route_resolution_count_{0};
   envoy::config::core::v3::Metadata metadata_;
   FilterStateSharedPtr filter_state_;
 

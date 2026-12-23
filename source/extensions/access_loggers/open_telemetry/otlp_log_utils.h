@@ -1,6 +1,8 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -8,12 +10,15 @@
 #include "envoy/formatter/http_formatter_context.h"
 #include "envoy/formatter/substitution_formatter.h"
 #include "envoy/local_info/local_info.h"
+#include "envoy/server/factory_context.h"
 #include "envoy/stats/stats_macros.h"
 #include "envoy/stream_info/filter_state.h"
 #include "envoy/stream_info/stream_info.h"
 
 #include "source/common/common/hex.h"
 #include "source/common/tracing/custom_tag_impl.h"
+#include "source/extensions/tracers/opentelemetry/resource_detectors/resource_detector.h"
+#include "source/extensions/tracers/opentelemetry/resource_detectors/resource_provider.h"
 
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
@@ -75,15 +80,25 @@ const std::string& getLogName(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config);
 
-// Returns grpc_service, with fallback to common_config.grpc_service.
+// Returns grpc_service, with fallback to common_config.grpc_service (deprecated).
 const envoy::config::core::v3::GrpcService& getGrpcService(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config);
 
+// Returns grpc_service.timeout, or std::nullopt when unset or explicitly zero (no timeout).
+// Positive sub-millisecond timeouts round up to 1ms.
+std::optional<std::chrono::milliseconds> getGrpcRequestTimeout(
+    const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
+        config);
+
+// Returns buffer_flush_interval, with fallback to common_config.buffer_flush_interval (for gRPC
+// configs) and default.
 std::chrono::milliseconds getBufferFlushInterval(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config);
 
+// Returns buffer_size_bytes, with fallback to common_config.buffer_size_bytes (for gRPC configs)
+// and default.
 uint64_t getBufferSizeBytes(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config);
@@ -112,7 +127,8 @@ opentelemetry::proto::logs::v1::ScopeLogs* initOtlpMessageRoot(
     opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest& message,
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config,
-    const LocalInfo::LocalInfo& local_info);
+    Server::Configuration::ServerFactoryContext& context,
+    const Extensions::Tracers::OpenTelemetry::ResourceProvider& resource_provider);
 
 } // namespace OpenTelemetry
 } // namespace AccessLoggers

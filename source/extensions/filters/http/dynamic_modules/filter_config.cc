@@ -1,6 +1,8 @@
 #include "source/extensions/filters/http/dynamic_modules/filter_config.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #include "envoy/common/exception.h"
 #include "envoy/config/core/v3/config_source.pb.h"
@@ -17,16 +19,53 @@ namespace Extensions {
 namespace DynamicModules {
 namespace HttpFilters {
 
+absl::string_view
+ThreadLocalMetricVecCache::makeKey(size_t id,
+                                   const envoy_dynamic_module_type_module_buffer* label_values,
+                                   size_t label_values_length, char (&buffer)[MaxKeyLength]) {
+  // MetricRegistry::byId bounds an ID by the number of metrics the config defined, so this guard
+  // only keeps two IDs from sharing a key for a caller that passes an unchecked ID.
+  if (id > std::numeric_limits<uint32_t>::max()) {
+    return {};
+  }
+  const uint32_t key_id = static_cast<uint32_t>(id);
+  std::copy_n(reinterpret_cast<const char*>(&key_id), sizeof(key_id), buffer);
+  size_t offset = sizeof(key_id);
+  for (size_t i = 0; i < label_values_length; i++) {
+    // The module owns the buffers, so each length is read once and checked against the room left
+    // before the copy. Comparing it with the room, rather than adding it to the offset, keeps a
+    // length near SIZE_MAX from wrapping past the check. A key that fits holds no label value
+    // longer than MaxLabelValueLength. The single read only bounds the copy. The tags come from a
+    // second read, so a module that rewrites a buffer during the call can bind this tuple's key to
+    // another of its own tuples, and this thread then counts the tuple there for the config's life.
+    const size_t length = label_values[i].length;
+    if (length >= MaxKeyLength - offset) {
+      return {};
+    }
+    buffer[offset++] = static_cast<char>(static_cast<uint8_t>(length));
+    if (length > 0) {
+      std::copy_n(label_values[i].ptr, length, buffer + offset);
+      offset += length;
+    }
+  }
+  return {buffer, offset};
+}
+
 DynamicModuleHttpFilterConfig::DynamicModuleHttpFilterConfig(
     const absl::string_view filter_name, const absl::string_view filter_config,
     const absl::string_view metrics_namespace,
     Extensions::DynamicModules::DynamicModulePtr dynamic_module, Stats::Scope& stats_scope,
-    Server::Configuration::ServerFactoryContext& context, OptRef<Init::Manager> init_manager)
+    Server::Configuration::ServerFactoryContext& context, OptRef<Init::Manager> init_manager,
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider)
     : cluster_manager_(context.clusterManager()),
       main_thread_dispatcher_(context.mainThreadDispatcher()),
-      stats_scope_(stats_scope.createScope(absl::StrCat(metrics_namespace, "."))),
-      stat_name_pool_(stats_scope_->symbolTable()), init_manager_(init_manager),
-      server_context_(context), filter_name_(filter_name), filter_config_(filter_config),
+      // ThreadLocalMetricVecCache keeps raw pointers to this scope's children, so the scope must
+      // never evict a stat.
+      stats_scope_(
+          stats_scope.createScope(absl::StrCat(metrics_namespace, "."), /*evictable=*/false)),
+      metrics_(*stats_scope_), init_manager_(init_manager),
+      load_shed_point_provider_(load_shed_point_provider), server_context_(context),
+      filter_name_(filter_name), filter_config_(filter_config),
       metrics_namespace_(metrics_namespace), dynamic_module_(std::move(dynamic_module)) {}
 
 size_t DynamicModuleHttpFilterConfig::subscribeGenericSecret(absl::string_view name,
@@ -78,7 +117,7 @@ size_t DynamicModuleHttpFilterConfig::subscribeGenericSecret(absl::string_view n
     // and make it return a StatusOr instead, so that the exception handling can be removed here.
     TRY_ASSERT_MAIN_THREAD {
       provider = server_context_.secretManager().findOrCreateGenericSecretProvider(
-          sds_config, std::string(name), server_context_, init_manager_);
+          sds_config, std::string(name), server_context_, init_manager_, true);
     }
     END_TRY
     CATCH(const EnvoyException& e, {
@@ -99,7 +138,8 @@ size_t DynamicModuleHttpFilterConfig::subscribeGenericSecret(absl::string_view n
   }
 
   auto thread_local_provider = Secret::ThreadLocalGenericSecretProvider::create(
-      std::move(provider), server_context_.threadLocal(), server_context_.api());
+      std::move(provider), server_context_.threadLocal(), server_context_.api(),
+      server_context_.mainThreadDispatcher());
   if (!thread_local_provider.ok()) {
     ENVOY_LOG(error, "{} '{}': {}", failure_prefix, name, thread_local_provider.status().message());
     return 0;
@@ -109,7 +149,82 @@ size_t DynamicModuleHttpFilterConfig::subscribeGenericSecret(absl::string_view n
   return generic_secrets_.size();
 }
 
+bool DynamicModuleHttpFilterConfig::disableHooks(uint64_t hooks) {
+  // The factory reads the hooks once on the main thread, so a call from another thread would race
+  // it.
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_http_filter_config_disable_hooks must be called on "
+                 "the main thread");
+    return false;
+  }
+  // Acquire-load pairs with the release-store in ``newDynamicModuleHttpFilterConfig``. See
+  // filter_config.h for the memory-order contract.
+  if (hook_disabling_frozen_.load(std::memory_order_acquire)) {
+    ENVOY_LOG(error,
+              "dynamic module http filter config '{}' can only disable hooks while it is "
+              "created",
+              filter_name_);
+    return false;
+  }
+  constexpr uint64_t skippable_hooks =
+      envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody |
+      envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers |
+      envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete;
+  if ((hooks & ~skippable_hooks) != 0) {
+    // A bit this Envoy does not define may name a hook it would otherwise call, so a set that holds
+    // one disables nothing.
+    ENVOY_LOG(
+        warn,
+        "dynamic module http filter config '{}' asks to disable the hooks {:#x}, which hold a "
+        "bit this Envoy does not define, so it disables none",
+        filter_name_, hooks);
+    return false;
+  }
+  disabled_hooks_ |= hooks;
+  return true;
+}
+
+bool DynamicModuleHttpFilterConfig::setRejectionMessage(absl::string_view message) {
+  // The factory reads the message once on the main thread, so a call from another thread would
+  // race it.
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_http_filter_config_set_rejection_message must be "
+                 "called on the main thread");
+    return false;
+  }
+  // Acquire-load pairs with the release-store in ``newDynamicModuleHttpFilterConfig``. See
+  // filter_config.h for the memory-order contract.
+  if (rejection_message_frozen_.load(std::memory_order_acquire)) {
+    ENVOY_LOG(error,
+              "dynamic module http filter config '{}' can only set a rejection message while it is "
+              "created",
+              filter_name_);
+    return false;
+  }
+  rejection_message_ = std::string(message);
+  return true;
+}
+
+void DynamicModuleHttpFilterConfig::createMetricVecCache() {
+  // Allocating a thread local slot is main-thread-only. A module that defines a labeled metric from
+  // a thread of its own inside ``config_new`` gets no cache, so every labeled record resolves its
+  // child through the stats store, as it does without the cache.
+  if (!Thread::MainThread::isMainOrTestThread() || metric_vec_cache_ != nullptr) {
+    return;
+  }
+  metric_vec_cache_ =
+      ThreadLocal::TypedSlot<ThreadLocalMetricVecCache>::makeUnique(server_context_.threadLocal());
+  metric_vec_cache_->set(
+      [](Event::Dispatcher&) { return std::make_shared<ThreadLocalMetricVecCache>(); });
+}
+
 DynamicModuleHttpFilterConfig::~DynamicModuleHttpFilterConfig() {
+  // Stop the schedulers before the destroy hook, which may join a module thread that is committing
+  // an event.
+  scheduler_target_->clear();
   // When the initialization of the dynamic module fails, the in_module_config_ is nullptr,
   // and there's nothing to destroy from the module's point of view.
   if (on_http_filter_config_destroy_) {
@@ -145,13 +260,31 @@ DynamicModuleHttpFilterConfig::~DynamicModuleHttpFilterConfig() {
 }
 
 DynamicModuleHttpPerRouteFilterConfig::~DynamicModuleHttpPerRouteFilterConfig() {
-  (*destroy_)(config_);
+  if (main_dispatcher_.isThreadSafe()) {
+    (*destroy_)(config_);
+    return;
+  }
+  // The module builds its per-route configuration on the main thread, and the destroy hook is
+  // documented to run there as well: a module is free to use configuration callbacks from it, and
+  // those require the main thread. A route configuration can be released on a worker thread when
+  // an RDS update replaces it, so hand the in-module configuration to the main dispatcher, along
+  // with the module handle that has to outlive the call.
+  //
+  // If the main dispatcher has already exited then the posted callback is destroyed together with
+  // the dispatcher and the hook runs at that point instead, still on the main thread.
+  main_dispatcher_.post(
+      [config = config_, destroy = destroy_, module = std::move(dynamic_module_)]() mutable {
+        (*destroy)(config);
+        // The module is unloaded only after its destroy hook has returned.
+        module.reset();
+      });
 }
 
 absl::StatusOr<DynamicModuleHttpPerRouteFilterConfigConstSharedPtr>
 newDynamicModuleHttpPerRouteConfig(const absl::string_view filter_name,
                                    const absl::string_view filter_config,
-                                   Extensions::DynamicModules::DynamicModulePtr dynamic_module) {
+                                   Extensions::DynamicModules::DynamicModulePtr dynamic_module,
+                                   Event::Dispatcher& main_dispatcher) {
   auto constructor =
       dynamic_module
           ->getFunctionPointer<decltype(&envoy_dynamic_module_on_http_filter_per_route_config_new)>(
@@ -169,14 +302,15 @@ newDynamicModuleHttpPerRouteConfig(const absl::string_view filter_name,
   }
 
   return std::make_shared<const DynamicModuleHttpPerRouteFilterConfig>(
-      filter_config_envoy_ptr, destroy.value(), std::move(dynamic_module));
+      filter_config_envoy_ptr, destroy.value(), std::move(dynamic_module), main_dispatcher);
 }
 
 absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilterConfig(
     const absl::string_view filter_name, const absl::string_view filter_config,
     const absl::string_view metrics_namespace, const bool terminal_filter,
     Extensions::DynamicModules::DynamicModulePtr dynamic_module, Stats::Scope& stats_scope,
-    Server::Configuration::ServerFactoryContext& context, OptRef<Init::Manager> init_manager) {
+    Server::Configuration::ServerFactoryContext& context, OptRef<Init::Manager> init_manager,
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider) {
   auto constructor =
       dynamic_module->getFunctionPointer<decltype(&envoy_dynamic_module_on_http_filter_config_new)>(
           "envoy_dynamic_module_on_http_filter_config_new");
@@ -292,12 +426,17 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
 
   auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
       filter_name, filter_config, metrics_namespace, std::move(dynamic_module), stats_scope,
-      context, init_manager);
+      context, init_manager, load_shed_point_provider);
+  config->scheduler_target_->initialize(config->main_thread_dispatcher_, config);
 
   const void* filter_config_envoy_ptr = (*constructor.value())(
       static_cast<void*>(config.get()), {filter_name.data(), filter_name.size()},
       {filter_config.data(), filter_config.size()});
   if (filter_config_envoy_ptr == nullptr) {
+    if (!config->rejection_message_.empty()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Failed to initialize dynamic module: ", config->rejection_message_));
+    }
     return absl::InvalidArgumentError("Failed to initialize dynamic module");
   }
 
@@ -311,6 +450,10 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   // Same contract for secret subscriptions, which are likewise only allowed while the module's
   // ``config_new`` hook is running. The init manager reference does not outlive that hook either.
   config->secret_subscription_frozen_.store(true, std::memory_order_release);
+  // Same contract again for disabling hooks, which the code below applies once.
+  config->hook_disabling_frozen_.store(true, std::memory_order_release);
+  // Same contract again for the rejection message, which only the failure path above reads.
+  config->rejection_message_frozen_.store(true, std::memory_order_release);
   config->init_manager_ = std::nullopt;
 
   config->in_module_config_ = filter_config_envoy_ptr;
@@ -359,6 +502,31 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   if (on_local_reply.ok()) {
     config->on_http_filter_local_reply_ = on_local_reply.value();
   }
+  const uint64_t disabled_hooks = config->disabled_hooks_;
+  if (disabled_hooks != 0) {
+    // Once per configuration load, so an operator can see which hooks Envoy no longer calls.
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
+                        "dynamic module http filter config '{}' disables the hooks {:#x}",
+                        filter_name, disabled_hooks);
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody) {
+    config->on_http_filter_request_body_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers) {
+    config->on_http_filter_request_trailers_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders) {
+    config->on_http_filter_response_headers_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody) {
+    config->on_http_filter_response_body_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers) {
+    config->on_http_filter_response_trailers_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete) {
+    config->on_http_filter_stream_complete_ = nullptr;
+  }
   return config;
 }
 
@@ -379,8 +547,8 @@ envoy_dynamic_module_type_http_callout_init_result DynamicModuleHttpFilterConfig
   options.setTimeout(std::chrono::milliseconds(timeout_milliseconds));
 
   const uint64_t callout_id = getNextCalloutId();
-  auto http_callout_callback =
-      std::make_unique<DynamicModuleHttpFilterConfig::HttpCalloutCallback>(*this, callout_id);
+  auto http_callout_callback = std::make_unique<DynamicModuleHttpFilterConfig::HttpCalloutCallback>(
+      *this, callout_id, cluster->httpAsyncClient().dispatcher());
   DynamicModuleHttpFilterConfig::HttpCalloutCallback& callback = *http_callout_callback;
 
   auto request = cluster->httpAsyncClient().send(std::move(message), callback, options);
@@ -459,9 +627,16 @@ void DynamicModuleHttpFilterConfig::HttpCalloutCallback::onFailure(
       result = envoy_dynamic_module_type_http_callout_result_ExceedResponseBufferLimit;
       break;
     }
-    config.on_http_filter_config_http_callout_done_(config.thisAsVoidPtr(),
-                                                    config.in_module_config_, callout_id, result,
-                                                    nullptr, 0, nullptr, 0);
+    // This can run inside a cluster manager update, so report it from a posted callback.
+    dispatcher_.post([weak_config = config.weak_from_this(), callout_id, result]() {
+      DynamicModuleHttpFilterConfigSharedPtr config = weak_config.lock();
+      if (config == nullptr) {
+        return;
+      }
+      config->on_http_filter_config_http_callout_done_(config->thisAsVoidPtr(),
+                                                       config->in_module_config_, callout_id,
+                                                       result, nullptr, 0, nullptr, 0);
+    });
   }
 }
 
@@ -477,8 +652,8 @@ envoy_dynamic_module_type_http_callout_init_result DynamicModuleHttpFilterConfig
   }
 
   const uint64_t callout_id = getNextCalloutId();
-  auto callback =
-      std::make_unique<DynamicModuleHttpFilterConfig::HttpStreamCalloutCallback>(*this, callout_id);
+  auto callback = std::make_unique<DynamicModuleHttpFilterConfig::HttpStreamCalloutCallback>(
+      *this, callout_id, cluster->httpAsyncClient().dispatcher());
 
   Http::AsyncClient::StreamOptions options;
   options.setTimeout(std::chrono::milliseconds(timeout_milliseconds));
@@ -517,17 +692,46 @@ envoy_dynamic_module_type_http_callout_init_result DynamicModuleHttpFilterConfig
 
 void DynamicModuleHttpFilterConfig::resetHttpStream(uint64_t stream_id) {
   auto it = http_stream_callouts_.find(stream_id);
-  if (it == http_stream_callouts_.end() || !it->second->stream_) {
+  if (it == http_stream_callouts_.end()) {
     return;
   }
+  // Envoy reset the stream and has not reported it yet.
+  if (it->second->stream_ == nullptr) {
+    reportHttpStreamReset(stream_id);
+    return;
+  }
+  it->second->reset_by_module_ = true;
   it->second->stream_->reset();
+}
+
+void DynamicModuleHttpFilterConfig::reportHttpStreamReset(uint64_t stream_id) {
+  auto it = http_stream_callouts_.find(stream_id);
+  if (it == http_stream_callouts_.end()) {
+    return;
+  }
+  // Get the async client callback out of the map first to ensure it's cleaned up when this function
+  // returns.
+  auto callback = std::move(it->second);
+  http_stream_callouts_.erase(it);
+
+  if (in_module_config_ == nullptr || on_http_filter_config_http_stream_reset_ == nullptr) {
+    return;
+  }
+
+  on_http_filter_config_http_stream_reset_(
+      thisAsVoidPtr(), in_module_config_, stream_id,
+      envoy_dynamic_module_type_http_stream_reset_reason_LocalReset);
 }
 
 bool DynamicModuleHttpFilterConfig::sendStreamData(uint64_t stream_id, Buffer::Instance& data,
                                                    bool end_stream) {
   auto it = http_stream_callouts_.find(stream_id);
-  if (it == http_stream_callouts_.end() || !it->second->stream_) {
+  if (it == http_stream_callouts_.end()) {
     return false;
+  }
+  // Envoy reset the stream and reports it later, so the data is dropped.
+  if (it->second->stream_ == nullptr) {
+    return true;
   }
   it->second->stream_->sendData(data, end_stream);
   return true;
@@ -536,8 +740,12 @@ bool DynamicModuleHttpFilterConfig::sendStreamData(uint64_t stream_id, Buffer::I
 bool DynamicModuleHttpFilterConfig::sendStreamTrailers(uint64_t stream_id,
                                                        Http::RequestTrailerMapPtr trailers) {
   auto it = http_stream_callouts_.find(stream_id);
-  if (it == http_stream_callouts_.end() || !it->second->stream_) {
+  if (it == http_stream_callouts_.end()) {
     return false;
+  }
+  // Envoy reset the stream and reports it later, so the trailers are dropped.
+  if (it->second->stream_ == nullptr) {
+    return true;
   }
   it->second->request_trailers_ = std::move(trailers);
   it->second->stream_->sendTrailers(*it->second->request_trailers_);
@@ -665,27 +873,28 @@ void DynamicModuleHttpFilterConfig::HttpStreamCalloutCallback::onReset() {
   DynamicModuleHttpFilterConfig& config = config_;
   const uint64_t callout_id = callout_id_;
 
-  // Get the async client callback out of the map first to ensure it's cleaned up when this function
-  // returns.
-  auto it = config.http_stream_callouts_.find(callout_id);
-  if (it == config.http_stream_callouts_.end()) {
+  if (!config.http_stream_callouts_.contains(callout_id)) {
     return;
   }
-  auto callback = std::move(it->second);
-  config.http_stream_callouts_.erase(it);
 
   // Any in map callback must have a non-null stream_.
   ASSERT(stream_ != nullptr);
   stream_ = nullptr;
 
-  if (config.in_module_config_ == nullptr ||
-      config.on_http_filter_config_http_stream_reset_ == nullptr) {
+  // The module hears about a reset that it requested before its call returns.
+  if (reset_by_module_) {
+    config.reportHttpStreamReset(callout_id);
     return;
   }
 
-  config.on_http_filter_config_http_stream_reset_(
-      config.thisAsVoidPtr(), config.in_module_config_, callout_id,
-      envoy_dynamic_module_type_http_stream_reset_reason_LocalReset);
+  // This can run inside a cluster manager update, so report it from a posted callback. Until then
+  // the stream stays in the map, so that a reset by the module still reaches it inline.
+  dispatcher_.post([weak_config = config.weak_from_this(), callout_id]() {
+    DynamicModuleHttpFilterConfigSharedPtr config = weak_config.lock();
+    if (config != nullptr) {
+      config->reportHttpStreamReset(callout_id);
+    }
+  });
 }
 
 } // namespace HttpFilters

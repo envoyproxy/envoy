@@ -94,7 +94,17 @@ void ActiveLookupContext::getHeaders(GetHeadersCallback&& cb) {
         dispatcher(), lookup().timestamp(),
         [ranges = std::move(ranges.value()), cl = content_length_,
          cb = std::move(cb)](Http::ResponseHeaderMapPtr headers, EndStream end_stream) mutable {
+          if (end_stream == EndStream::Reset) {
+            return cb(nullptr, EndStream::Reset);
+          }
           ASSERT(headers != nullptr, "it should be impossible for headers to be null");
+          // The Range header field is evaluated after evaluating the precondition header
+          // fields defined in Section 13.1, and only if the result in absence of the Range
+          // header field would be a 200 (OK) response.
+          // https://httpwg.org/specs/rfc9110.html#field.range
+          if (Http::Utility::getResponseStatus(*headers) != enumToInt(Http::Code::OK)) {
+            return cb(std::move(headers), end_stream);
+          }
           if (cl == 0 && headers->ContentLength()) {
             absl::SimpleAtoi(headers->getContentLengthValue(), &cl) || (cl = 0);
           }
@@ -137,6 +147,11 @@ CacheSessions::create(Server::Configuration::ServerFactoryContext& context,
 CacheSession::CacheSession(std::weak_ptr<CacheSessionsImpl> cache_sessions, const Key& key)
     : cache_sessions_(std::move(cache_sessions)), key_(key) {}
 
+CacheSession::CacheSession(std::weak_ptr<CacheSessionsImpl> cache_sessions, const Key& key,
+                           std::vector<LookupSubscriber>&& lookup_subscribers)
+    : state_(State::Pending), cache_sessions_(std::move(cache_sessions)), key_(key),
+      lookup_subscribers_(std::move(lookup_subscribers)) {}
+
 void CacheSession::clearUncacheableState() {
   absl::MutexLock lock(mu_);
   if (state_ != State::NotCacheable) {
@@ -145,12 +160,16 @@ void CacheSession::clearUncacheableState() {
   state_ = State::New;
 }
 
-void CacheSession::wantHeaders(Event::Dispatcher&, SystemTime lookup_timestamp,
+void CacheSession::wantHeaders(Event::Dispatcher& dispatcher, SystemTime lookup_timestamp,
                                GetHeadersCallback&& cb) {
   Http::ResponseHeaderMapPtr headers;
   EndStream end_stream_after_headers;
   {
     absl::MutexLock lock(mu_);
+    if (state_ == State::Failed) {
+      dispatcher.post([cb = std::move(cb)]() mutable { cb(nullptr, EndStream::Reset); });
+      return;
+    }
     ASSERT(entry_.response_headers_ != nullptr,
            "headers should have been initialized during lookup");
     headers = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*entry_.response_headers_);
@@ -165,6 +184,10 @@ void CacheSession::wantHeaders(Event::Dispatcher&, SystemTime lookup_timestamp,
 void CacheSession::wantBodyRange(AdjustedByteRange range, Event::Dispatcher& dispatcher,
                                  GetBodyCallback&& cb) {
   absl::MutexLock lock(mu_);
+  if (state_ == State::Failed) {
+    dispatcher.post([cb = std::move(cb)]() mutable { cb(nullptr, EndStream::Reset); });
+    return;
+  }
   ASSERT(entry_.response_headers_ != nullptr,
          "body should not be requested when headers haven't been sent");
   if (auto cache_sessions = cache_sessions_.lock()) {
@@ -177,6 +200,10 @@ void CacheSession::wantBodyRange(AdjustedByteRange range, Event::Dispatcher& dis
 
 void CacheSession::wantTrailers(Event::Dispatcher& dispatcher, GetTrailersCallback&& cb) {
   absl::MutexLock lock(mu_);
+  if (state_ == State::Failed) {
+    dispatcher.post([cb = std::move(cb)]() mutable { cb(nullptr, EndStream::Reset); });
+    return;
+  }
   if (entry_.response_trailers_ != nullptr) {
     auto trailers = Http::createHeaderMap<Http::ResponseTrailerMapImpl>(*entry_.response_trailers_);
     dispatcher.post([cb = std::move(cb), trailers = std::move(trailers)]() mutable {
@@ -195,6 +222,9 @@ void CacheSession::wantTrailers(Event::Dispatcher& dispatcher, GetTrailersCallba
 void CacheSession::onHeadersInserted(CacheReaderPtr cache_reader,
                                      Http::ResponseHeaderMapPtr headers, bool end_stream) {
   absl::MutexLock lock(mu_);
+  if (state_ == State::Failed) {
+    return;
+  }
   std::shared_ptr<CacheSessionsImpl> cache_sessions = cache_sessions_.lock();
   if (!cache_sessions) {
     ENVOY_LOG(error, "cache config was deleted while header-insertion was in flight");
@@ -279,6 +309,9 @@ void CacheSession::sendSuccessfulLookupResultTo(LookupSubscriber& subscriber,
 
 void CacheSession::onBodyInserted(AdjustedByteRange range, bool end_stream) {
   absl::MutexLock lock(mu_);
+  if (state_ == State::Failed) {
+    return;
+  }
   body_length_available_ = range.end();
   if (end_stream) {
     insertComplete();
@@ -290,6 +323,9 @@ void CacheSession::onBodyInserted(AdjustedByteRange range, bool end_stream) {
 void CacheSession::onTrailersInserted(Http::ResponseTrailerMapPtr trailers) {
   ASSERT(trailers);
   absl::MutexLock lock(mu_);
+  if (state_ == State::Failed) {
+    return;
+  }
   entry_.response_trailers_ = std::move(trailers);
   insertComplete();
   for (TrailerSubscriber& subscriber : trailer_subscribers_) {
@@ -348,8 +384,14 @@ static void postUpstreamPassThroughWithReset(CacheSession::LookupSubscriber&& su
   });
 }
 
-void CacheSession::onCacheError() {
+void CacheSession::onCacheError(bool reset_lookups) {
   mu_.AssertHeld();
+  if (state_ == State::Failed) {
+    return;
+  }
+  // Old readers and insertion callbacks may outlive the failure. Keep them isolated from
+  // subsequent lookups by retiring this session instead of reusing its state.
+  state_ = State::Failed;
   auto cache_sessions = cache_sessions_.lock();
   if (cache_sessions) {
     Event::Dispatcher* dispatcher = nullptr;
@@ -360,7 +402,9 @@ void CacheSession::onCacheError() {
     } else if (!trailer_subscribers_.empty()) {
       dispatcher = &trailer_subscribers_.front().dispatcher();
     }
-    if (dispatcher) {
+    // A replaced session's entry has already been evicted. Evicting the key again
+    // would remove the replacement's entry.
+    if (dispatcher && replacement_ == nullptr) {
       // TODO(toddmgreer): there may be some kinds of cache error that
       // don't merit evicting the entry.
       cache_sessions->cache().evict(*dispatcher, key_);
@@ -370,18 +414,27 @@ void CacheSession::onCacheError() {
     cache_sessions->stats().subCacheSessionsSubscribers(lookup_subscribers_.size());
   }
   for (LookupSubscriber& sub : lookup_subscribers_) {
-    postUpstreamPassThrough(std::move(sub), CacheEntryStatus::LookupError);
+    if (reset_lookups) {
+      sub.dispatcher().post([cb = std::move(sub.callback_)]() mutable {
+        auto result = std::make_unique<ActiveLookupResult>();
+        result->status_ = CacheEntryStatus::UpstreamReset;
+        cb(std::move(result));
+      });
+    } else {
+      postUpstreamPassThrough(std::move(sub), CacheEntryStatus::LookupError);
+    }
   }
   for (BodySubscriber& sub : body_subscribers_) {
-    sub.callback_(nullptr, EndStream::Reset);
+    sub.dispatcher().post(
+        [cb = std::move(sub.callback_)]() mutable { cb(nullptr, EndStream::Reset); });
   }
   for (TrailerSubscriber& sub : trailer_subscribers_) {
-    sub.callback_(nullptr, EndStream::Reset);
+    sub.dispatcher().post(
+        [cb = std::move(sub.callback_)]() mutable { cb(nullptr, EndStream::Reset); });
   }
   lookup_subscribers_.clear();
   body_subscribers_.clear();
   trailer_subscribers_.clear();
-  state_ = State::New;
 }
 
 void CacheSession::insertComplete() {
@@ -417,13 +470,11 @@ void CacheSession::abortBodyOutOfRangeSubscribers() {
   std::erase_if(body_subscribers_, [this, end_stream, &cache_sessions](
                                        BodySubscriber& bs) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     if (bs.range_.begin() >= body_length_available_) {
-      if (bs.range_.begin() == body_length_available_) {
-        auto cb = std::move(bs.callback_);
-        bs.dispatcher().post(
-            [cb = std::move(cb), end_stream]() mutable { cb(nullptr, end_stream); });
-      } else {
-        bs.callback_(nullptr, EndStream::Reset);
-      }
+      const EndStream subscriber_end_stream =
+          (bs.range_.begin() == body_length_available_) ? end_stream : EndStream::Reset;
+      bs.dispatcher().post([cb = std::move(bs.callback_), subscriber_end_stream]() mutable {
+        cb(nullptr, subscriber_end_stream);
+      });
       if (cache_sessions) {
         cache_sessions->stats().subCacheSessionsSubscribers(1);
       }
@@ -465,6 +516,8 @@ void CacheSession::maybeTriggerBodyReadForWaitingSubscriber() {
   // Also, by ensuring the action occurs from a dispatcher queue, we guarantee that
   // the "trigger again" at the end of onBodyChunkFromCache can't build up to a stack overflow
   // of maybeTrigger->getBody->onBodyChunk->maybeTrigger->...
+  // The raw cache_reader stays valid because p keeps this session, and so entry_, alive: a
+  // session's entry is never cleared once it may have readers (see handOverToReplacement).
   read_action_in_flight_ = true;
   it->dispatcher().post([&dispatcher = it->dispatcher(), p = shared_from_this(), range,
                          cache_reader = entry_.cache_reader_.get()]() mutable {
@@ -485,6 +538,9 @@ void CacheSession::onBodyChunkFromCache(AdjustedByteRange range, Buffer::Instanc
                                         EndStream end_stream) {
   absl::MutexLock lock(mu_);
   read_action_in_flight_ = false;
+  if (state_ == State::Failed) {
+    return;
+  }
   if (end_stream == EndStream::Reset) {
     ENVOY_LOG(error, "cache entry provoked reset");
     onCacheError();
@@ -549,10 +605,29 @@ CacheSession::~CacheSession() { ASSERT(!upstream_request_); }
 void CacheSession::getLookupResult(ActiveLookupRequestPtr lookup, ActiveLookupResultCallback&& cb) {
   ASSERT(lookup->dispatcher().isThreadSafe());
   absl::MutexLock lock(mu_);
+  if (replacement_ != nullptr) {
+    // The entry was replaced after getEntry() returned this session. Posted so that the
+    // replacement's lock is not taken while this session's lock is held.
+    Event::Dispatcher& dispatcher = lookup->dispatcher();
+    dispatcher.post(
+        [replacement = replacement_, lookup = std::move(lookup), cb = std::move(cb)]() mutable {
+          replacement->getLookupResult(std::move(lookup), std::move(cb));
+        });
+    return;
+  }
   LookupSubscriber sub{std::make_unique<ActiveLookupContext>(std::move(lookup), shared_from_this(),
                                                              content_length_header_),
                        std::move(cb)};
   switch (state_) {
+  case State::Failed: {
+    // The session may have failed between getEntry() and getLookupResult().
+    sub.dispatcher().post([cb = std::move(sub.callback_)]() mutable {
+      auto result = std::make_unique<ActiveLookupResult>();
+      result->status_ = CacheEntryStatus::UpstreamReset;
+      cb(std::move(result));
+    });
+    return;
+  }
   case State::Vary:
     IS_ENVOY_BUG("not implemented yet");
     ABSL_FALLTHROUGH_INTENDED;
@@ -625,7 +700,7 @@ void CacheSession::getLookupResult(ActiveLookupRequestPtr lookup, ActiveLookupRe
 void CacheSession::onCacheLookupResult(absl::StatusOr<LookupResult>&& lookup_result) {
   absl::MutexLock lock(mu_);
   if (!lookup_result.ok()) {
-    return onCacheError();
+    return onCacheError(/*reset_lookups=*/false);
   }
   entry_ = std::move(lookup_result.value());
   if (!entry_.populated()) {
@@ -692,18 +767,32 @@ void CacheSession::processSuccessfulValidation(Http::ResponseHeaderMapPtr header
   // A response that has been validated should not contain an Age header as it is equivalent to a
   // freshly served response from the origin, unless the 304 response has an Age header, which
   // means it was served by an upstream cache.
-  // Remove any existing Age header in the cached response.
-  entry_.response_headers_->removeInline(CacheCustomHeaders::age());
+  // So any Age header in the cached response is not copied. The cached headers themselves are
+  // left unmodified, as readers of this session keep using them if the entry is replaced below.
 
   // Add any missing headers from the cached response to the 304 response.
   entry_.response_headers_->iterate([&headers](const Http::HeaderEntry& cached_header) {
     // TODO(yosrym93): see if we do this without copying the header key twice.
     Http::LowerCaseString key(cached_header.key().getStringView());
-    if (headers->get(key).empty()) {
+    if (key != Http::CustomHeaders::get().Age && headers->get(key).empty()) {
       headers->setCopy(key, cached_header.value().getStringView());
     }
     return Http::HeaderMap::Iterate::Continue;
   });
+
+  // Only the response decides eviction. A request's own Cache-Control: no-store forbids storing
+  // its response, but must not evict an entry that was stored for other requests.
+  const ActiveLookupRequest& validating_lookup = lookup_subscribers_.front().context_->lookup();
+  if (!validating_lookup.cacheableResponseChecker()->isCacheableResponse(*headers) ||
+      VaryHeaderUtils::hasVary(*headers)) {
+    // A 304 can make a previously cacheable response private or otherwise uncacheable.
+    // Evict before publishing the merged headers to any subscribers. Since a 304 has no
+    // body, fetch a full response and apply the usual insertion/cacheability checks.
+    if (auto cache_sessions = cache_sessions_.lock()) {
+      cache_sessions->cache().evict(lookup_subscribers_.front().dispatcher(), key_);
+    }
+    return handOverToReplacement(nullptr, EndStream::More, false);
+  }
 
   entry_.response_headers_ = std::move(headers);
   state_ = State::Exists;
@@ -772,11 +861,19 @@ void CacheSession::onUncacheable(Http::ResponseHeaderMapPtr headers, EndStream e
 void CacheSession::onUpstreamHeaders(Http::ResponseHeaderMapPtr headers, EndStream end_stream,
                                      bool range_header_was_stripped) {
   absl::MutexLock lock(mu_);
+  if (state_ == State::Failed) {
+    upstream_request_ = nullptr;
+    return;
+  }
   Event::Dispatcher& dispatcher = lookup_subscribers_.front().dispatcher();
   ASSERT(upstream_request_);
   if (end_stream == EndStream::Reset) {
     upstream_request_ = nullptr;
-    state_ = State::New;
+    if (state_ != State::Validating) {
+      return onCacheError();
+    }
+    // A failed validation does not invalidate the cached response already being read.
+    state_ = State::Exists;
     for (LookupSubscriber& subscriber : lookup_subscribers_) {
       subscriber.dispatcher().post([callback = std::move(subscriber.callback_)]() mutable {
         auto result = std::make_unique<ActiveLookupResult>();
@@ -796,13 +893,11 @@ void CacheSession::onUpstreamHeaders(Http::ResponseHeaderMapPtr headers, EndStre
       upstream_request_ = nullptr;
       return processSuccessfulValidation(std::move(headers));
     } else {
-      // Validate failed, so going down the 'insert' path instead.
-      state_ = State::Pending;
+      // Validate failed, so the new response goes down the 'insert' path instead.
       if (auto cache_sessions = cache_sessions_.lock()) {
         cache_sessions->cache().evict(dispatcher, key_);
       }
-      body_length_available_ = 0;
-      entry_ = {};
+      return handOverToReplacement(std::move(headers), end_stream, range_header_was_stripped);
     }
   } else {
     ASSERT(state_ == State::Pending, "should only get upstreamHeaders for Validating or Pending");
@@ -846,6 +941,49 @@ void CacheSession::onUpstreamHeaders(Http::ResponseHeaderMapPtr headers, EndStre
       });
 }
 
+void CacheSession::handOverToReplacement(Http::ResponseHeaderMapPtr headers, EndStream end_stream,
+                                         bool range_header_was_stripped) {
+  mu_.AssertHeld();
+  ASSERT(state_ == State::Validating);
+  ASSERT(!lookup_subscribers_.empty());
+  Event::Dispatcher& dispatcher = lookup_subscribers_.front().dispatcher();
+  // Existing readers may still have reads in flight against entry_, or not yet have asked for
+  // headers, so entry_ is left intact and the session returns to Exists for them. The waiting
+  // lookups move to the replacement, which getEntry() and getLookupResult() also send new
+  // lookups to. The subscriber count is unchanged as the replacement now owns them.
+  replacement_ =
+      std::make_shared<CacheSession>(cache_sessions_, key_, std::move(lookup_subscribers_));
+  lookup_subscribers_.clear();
+  state_ = State::Exists;
+  // Posted so that the replacement's lock is never taken while this session's lock is held.
+  dispatcher.post([replacement = replacement_, upstream_request = std::move(upstream_request_),
+                   headers = std::move(headers), end_stream, range_header_was_stripped]() mutable {
+    replacement->takeOverLookups(std::move(upstream_request), std::move(headers), end_stream,
+                                 range_header_was_stripped);
+  });
+}
+
+void CacheSession::takeOverLookups(UpstreamRequestPtr upstream_request,
+                                   Http::ResponseHeaderMapPtr headers, EndStream end_stream,
+                                   bool range_header_was_stripped) {
+  {
+    absl::MutexLock lock(mu_);
+    // Nothing else can move this session on from Pending until it has an upstream request.
+    ASSERT(state_ == State::Pending);
+    ASSERT(!upstream_request_);
+    for (LookupSubscriber& sub : lookup_subscribers_) {
+      // Lookups handed over from the replaced session must read this session's entry.
+      sub.context_->setSession(shared_from_this());
+    }
+    if (headers == nullptr) {
+      // A 304 has no body, so a full response is needed.
+      return performUpstreamRequest();
+    }
+    upstream_request_ = std::move(upstream_request);
+  }
+  onUpstreamHeaders(std::move(headers), end_stream, range_header_was_stripped);
+}
+
 void CacheSessionsImpl::lookup(ActiveLookupRequestPtr request, ActiveLookupResultCallback&& cb) {
   ASSERT(request);
   ASSERT(cb);
@@ -882,10 +1020,19 @@ void CacheSession::performValidation() {
 std::shared_ptr<CacheSession> CacheSessionsImpl::getEntry(const Key& key) {
   const SystemTime now = time_source_.systemTime();
   cache().touch(key, now);
+  SerializedKey serialized_key = serializeKey(key);
   absl::MutexLock lock(mu_);
-  auto [it, is_new] = entries_.try_emplace(key);
+  auto [it, is_new] = entries_.try_emplace(std::move(serialized_key));
   if (is_new) {
     stats().incCacheSessionsEntries();
+  } else {
+    // A session whose entry was replaced keeps serving the readers it already has, but new
+    // lookups use its replacement.
+    while (std::shared_ptr<CacheSession> replacement = it->second->replacement()) {
+      it->second = std::move(replacement);
+    }
+  }
+  if (is_new || it->second->failed()) {
     it->second = std::make_shared<CacheSession>(weak_from_this(), key);
   }
   auto ret = it->second;
@@ -895,7 +1042,9 @@ std::shared_ptr<CacheSession> CacheSessionsImpl::getEntry(const Key& key) {
   // if the adjacent entry hasn't been touched in a while.
   // This should do a decent job of expiring them simply, with a low cost, and
   // without taking any long-lived locks as would be required for periodic
-  // scanning.
+  // scanning. Advancing the iterator that try_emplace() returns always yields end(),
+  // so look the entry up again.
+  it = entries_.find(it->first);
   if (++it == entries_.end()) {
     it = entries_.begin();
   }

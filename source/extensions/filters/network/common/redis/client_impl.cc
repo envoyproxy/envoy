@@ -2,6 +2,7 @@
 
 #include "envoy/extensions/filters/network/redis_proxy/v3/redis_proxy.pb.h"
 
+#include "source/common/upstream/host_utility.h"
 #include "source/extensions/filters/network/common/redis/aws_iam_authenticator_impl.h"
 #include "source/extensions/filters/network/common/redis/client.h"
 
@@ -309,7 +310,7 @@ void ClientImpl::onData(Buffer::Instance& data) {
   END_TRY catch (ProtocolError&) {
     putOutlierEvent(Upstream::Outlier::Result::ExtOriginRequestFailed);
     host_->cluster().trafficStats()->upstream_cx_protocol_error_.inc();
-    host_->stats().rq_error_.inc();
+    Upstream::HostUtility::chargeRequestError(*host_);
     connection_->close(Network::ConnectionCloseType::NoFlush);
   }
 }
@@ -383,11 +384,11 @@ void ClientImpl::onRespValue(RespValuePtr&& value) {
     ENVOY_LOG(debug, "redis: dropping unexpected upstream RESP3 Push frame");
     return;
   }
-  // An init callback (e.g. Hello3InitCallbacks::onResponse on a HELLO 3 failure) can close the
-  // connection from within this very call while the decoder is still draining the same buffer.
-  // A subsequent complete frame in that buffer would then reach onRespValue with no outstanding
-  // request, so guard against front() on an empty list (undefined behavior in release builds) and
-  // drop the surplus frame.
+  // A frame can reach onRespValue with no outstanding request: the upstream sent a surplus or
+  // unsolicited reply, or a callback (e.g. Hello3InitCallbacks::onResponse on a HELLO 3 failure)
+  // closed the connection from within this very call while the decoder is still draining the same
+  // buffer. Guard against front() on an empty list (undefined behavior in release builds) and
+  // drop the frame.
   if (pending_requests_.empty()) {
     ENVOY_LOG(debug, "redis: dropping upstream frame with no outstanding request");
     return;
@@ -480,9 +481,8 @@ ClientImpl::PendingRequest::PendingRequest(ClientImpl& parent, ClientCallbacks& 
         parent_.scope_, command_, parent_.time_source_);
   }
   parent.host_->cluster().trafficStats()->upstream_rq_total_.inc();
-  parent.host_->stats().rq_total_.inc();
   parent.host_->cluster().trafficStats()->upstream_rq_active_.inc();
-  parent.host_->stats().rq_active_.inc();
+  Upstream::HostUtility::chargeRequestIssued(*parent.host_);
 }
 
 ClientImpl::PendingRequest::~PendingRequest() {

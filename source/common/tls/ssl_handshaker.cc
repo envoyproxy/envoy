@@ -98,8 +98,26 @@ void SslExtendedSocketInfoImpl::onCertificateSelectionCompleted(
     // This will only return NULL if memory allocation fails.
     RELEASE_ASSERT(SSL_set_SSL_CTX(ssl_handshaker_.ssl(), selected_ctx->ssl_ctx_.get()) != nullptr,
                    "");
+    // QUIC selects certs via ProofSource::GetProof(), not cert_cb, so tls_params_ never applies
+    // there.
+    bool params_ok = true;
+    if (selected_ctx->tls_params_.has_value()) {
+      if (absl::Status s = Utility::applyTlsParamsToSsl(
+              *selected_ctx->tls_params_, selected_ctx->provides_ciphers_and_curves_,
+              selected_ctx->provides_sigalgs_, ssl_handshaker_.ssl());
+          !s.ok()) {
+        ENVOY_LOG_MISC(warn, "Failed to apply per-certificate tls_params: {}", s.message());
+        cert_selection_result_ = Ssl::CertificateSelectionStatus::Failed;
+        params_ok = false;
+      }
+    }
 
-    if (staple) {
+    // Upstream client certificates, which are also selected here, have no counter.
+    if (params_ok && selected_ctx->selected_counter_ != nullptr) {
+      selected_ctx->selected_counter_->inc();
+    }
+
+    if (params_ok && staple) {
       // We avoid setting the OCSP response if the client didn't request it, but doing so is safe.
       RELEASE_ASSERT(selected_ctx->ocsp_response_,
                      "OCSP response must be present under OcspStapleAction::Staple");

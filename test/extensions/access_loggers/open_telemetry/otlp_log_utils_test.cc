@@ -3,6 +3,7 @@
 #include "source/extensions/access_loggers/open_telemetry/otlp_log_utils.h"
 
 #include "test/mocks/local_info/mocks.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/test_common/utility.h"
 
@@ -15,7 +16,9 @@ namespace AccessLoggers {
 namespace OpenTelemetry {
 namespace {
 
+using testing::_;
 using testing::NiceMock;
+using testing::Return;
 using testing::ReturnRef;
 
 // A minimal command parser that resolves the "%FAKE_COMMAND%" token to a fixed value, used to
@@ -181,14 +184,69 @@ TEST(OtlpLogUtilsTest, GetGrpcServiceFallsBackToCommonConfig) {
   EXPECT_EQ("common_config_cluster", grpc_service.envoy_grpc().cluster_name());
 }
 
+// Tests for getGrpcRequestTimeout.
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutPrefersTopLevel) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_grpc_service()->mutable_timeout()->set_seconds(5);
+  config.mutable_common_config()->mutable_grpc_service()->mutable_timeout()->set_seconds(2);
+
+  EXPECT_EQ(std::chrono::milliseconds(5000), getGrpcRequestTimeout(config));
+}
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutFallsBackToCommonConfig) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_common_config()->mutable_grpc_service()->mutable_timeout()->set_seconds(3);
+
+  EXPECT_EQ(std::chrono::milliseconds(3000), getGrpcRequestTimeout(config));
+}
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutReturnsNulloptWhenNotSet) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+
+  EXPECT_EQ(std::nullopt, getGrpcRequestTimeout(config));
+}
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutReturnsNulloptWhenZero) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_grpc_service()->mutable_timeout()->set_seconds(0);
+
+  EXPECT_EQ(std::nullopt, getGrpcRequestTimeout(config));
+}
+
+TEST(OtlpLogUtilsTest, GetGrpcRequestTimeoutSubMillisecondRoundsUpToOneMs) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_grpc_service()->mutable_timeout()->set_nanos(500000);
+
+  EXPECT_EQ(std::chrono::milliseconds(1), getGrpcRequestTimeout(config));
+}
+
 // Tests for buffer_flush_interval.
 
-// Verifies that buffer_flush_interval is read from config.
+// Verifies that top-level buffer_flush_interval takes precedence over common_config.
 TEST(OtlpLogUtilsTest, GetBufferFlushIntervalFromConfig) {
   envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
   config.mutable_buffer_flush_interval()->set_seconds(5);
+  config.mutable_common_config()->mutable_buffer_flush_interval()->set_seconds(2);
 
   EXPECT_EQ(std::chrono::milliseconds(5000), getBufferFlushInterval(config));
+}
+
+// Verifies fallback to common_config.buffer_flush_interval when top-level is not set.
+TEST(OtlpLogUtilsTest, GetBufferFlushIntervalFallsBackToCommonConfig) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_common_config()->mutable_buffer_flush_interval()->set_seconds(2);
+
+  EXPECT_EQ(std::chrono::milliseconds(2000), getBufferFlushInterval(config));
+}
+
+// Verifies that HTTP configs do not fall back to deprecated common_config.buffer_flush_interval.
+TEST(OtlpLogUtilsTest, GetBufferFlushIntervalIgnoresCommonConfigForHttpService) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_http_service()->mutable_http_uri()->set_cluster("otel_collector");
+  config.mutable_common_config()->mutable_buffer_flush_interval()->set_seconds(2);
+
+  EXPECT_EQ(DefaultBufferFlushInterval, getBufferFlushInterval(config));
 }
 
 // Verifies that the default (1 second) is returned when not set.
@@ -200,12 +258,30 @@ TEST(OtlpLogUtilsTest, GetBufferFlushIntervalReturnsDefaultWhenNotSet) {
 
 // Tests for buffer_size_bytes.
 
-// Verifies that buffer_size_bytes is read from config.
+// Verifies that top-level buffer_size_bytes takes precedence over common_config.
 TEST(OtlpLogUtilsTest, GetBufferSizeBytesFromConfig) {
   envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
   config.mutable_buffer_size_bytes()->set_value(32768);
+  config.mutable_common_config()->mutable_buffer_size_bytes()->set_value(4096);
 
   EXPECT_EQ(32768, getBufferSizeBytes(config));
+}
+
+// Verifies fallback to common_config.buffer_size_bytes when top-level is not set.
+TEST(OtlpLogUtilsTest, GetBufferSizeBytesFallsBackToCommonConfig) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_common_config()->mutable_buffer_size_bytes()->set_value(4096);
+
+  EXPECT_EQ(4096, getBufferSizeBytes(config));
+}
+
+// Verifies that HTTP configs do not fall back to deprecated common_config.buffer_size_bytes.
+TEST(OtlpLogUtilsTest, GetBufferSizeBytesIgnoresCommonConfigForHttpService) {
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.mutable_http_service()->mutable_http_uri()->set_cluster("otel_collector");
+  config.mutable_common_config()->mutable_buffer_size_bytes()->set_value(4096);
+
+  EXPECT_EQ(DefaultMaxBufferSizeBytes, getBufferSizeBytes(config));
 }
 
 // Verifies that the default (16KB) is returned when not set.
@@ -454,12 +530,14 @@ TEST(OtlpLogUtilsTest, InitOtlpMessageRootWithBuiltinLabels) {
   envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
   config.set_log_name("test_log");
 
-  NiceMock<LocalInfo::MockLocalInfo> local_info;
-  ON_CALL(local_info, zoneName()).WillByDefault(ReturnRef(kTestZone));
-  ON_CALL(local_info, clusterName()).WillByDefault(ReturnRef(kTestCluster));
-  ON_CALL(local_info, nodeName()).WillByDefault(ReturnRef(kTestNode));
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context.local_info_, zoneName()).WillByDefault(ReturnRef(kTestZone));
+  ON_CALL(context.local_info_, clusterName()).WillByDefault(ReturnRef(kTestCluster));
+  ON_CALL(context.local_info_, nodeName()).WillByDefault(ReturnRef(kTestNode));
 
-  auto* root = initOtlpMessageRoot(message, config, local_info);
+  auto* root =
+      initOtlpMessageRoot(message, config, context,
+                          ::Envoy::Extensions::Tracers::OpenTelemetry::ResourceProviderImpl{});
 
   ASSERT_NE(nullptr, root);
   ASSERT_EQ(1, message.resource_logs_size());
@@ -487,9 +565,11 @@ TEST(OtlpLogUtilsTest, InitOtlpMessageRootDisableBuiltinLabels) {
   envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
   config.set_disable_builtin_labels(true);
 
-  NiceMock<LocalInfo::MockLocalInfo> local_info;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
 
-  auto* root = initOtlpMessageRoot(message, config, local_info);
+  auto* root =
+      initOtlpMessageRoot(message, config, context,
+                          ::Envoy::Extensions::Tracers::OpenTelemetry::ResourceProviderImpl{});
 
   ASSERT_NE(nullptr, root);
   ASSERT_EQ(1, message.resource_logs_size());
@@ -507,9 +587,11 @@ TEST(OtlpLogUtilsTest, InitOtlpMessageRootWithResourceAttributes) {
   kv->set_key("custom_key");
   kv->mutable_value()->set_string_value("custom_value");
 
-  NiceMock<LocalInfo::MockLocalInfo> local_info;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
 
-  auto* root = initOtlpMessageRoot(message, config, local_info);
+  auto* root =
+      initOtlpMessageRoot(message, config, context,
+                          ::Envoy::Extensions::Tracers::OpenTelemetry::ResourceProviderImpl{});
 
   ASSERT_NE(nullptr, root);
 
@@ -519,6 +601,160 @@ TEST(OtlpLogUtilsTest, InitOtlpMessageRootWithResourceAttributes) {
   attr->mutable_value()->set_string_value("custom_value");
 
   EXPECT_TRUE(TestUtility::protoEqual(message.resource_logs(0).resource(), expected_resource));
+}
+
+class MockResourceProvider : public Extensions::Tracers::OpenTelemetry::ResourceProvider {
+public:
+  MOCK_METHOD(Extensions::Tracers::OpenTelemetry::Resource, getResource,
+              (const Protobuf::RepeatedPtrField<envoy::config::core::v3::TypedExtensionConfig>&
+                   resource_detectors,
+               Server::Configuration::ServerFactoryContext& context, absl::string_view service_name,
+               const Extensions::Tracers::OpenTelemetry::ResourceProviderOptions& options),
+              (const));
+};
+
+// Verifies that resource detectors detect and populate resource attributes and schema URL.
+TEST(OtlpLogUtilsTest, InitOtlpMessageRootWithResourceDetectors) {
+  opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest message;
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.set_disable_builtin_labels(true);
+  auto* detector = config.add_resource_detectors();
+  detector->set_name("mock_detector");
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  MockResourceProvider mock_resource_provider;
+
+  Extensions::Tracers::OpenTelemetry::Resource detected_resource;
+  detected_resource.schema_url_ = "https://opentelemetry.io/schemas/1.24.0";
+  detected_resource.attributes_["host.name"] = "test-host";
+  detected_resource.attributes_["service.name"] = "test-service";
+
+  EXPECT_CALL(mock_resource_provider, getResource(_, _, _, _))
+      .WillOnce(
+          [&](const Protobuf::RepeatedPtrField<envoy::config::core::v3::TypedExtensionConfig>&,
+              Server::Configuration::ServerFactoryContext&, absl::string_view service_name,
+              const Extensions::Tracers::OpenTelemetry::ResourceProviderOptions& options) {
+            EXPECT_TRUE(service_name.empty());
+            EXPECT_FALSE(options.set_service_name_resource_attribute);
+            EXPECT_FALSE(options.set_telemetry_sdk_resource_attributes);
+            return detected_resource;
+          });
+
+  auto* root = initOtlpMessageRoot(message, config, context, mock_resource_provider);
+
+  ASSERT_NE(nullptr, root);
+  ASSERT_EQ(1, message.resource_logs_size());
+  EXPECT_EQ("https://opentelemetry.io/schemas/1.24.0", message.resource_logs(0).schema_url());
+
+  const auto& resource = message.resource_logs(0).resource();
+  EXPECT_EQ(2, resource.attributes_size());
+  absl::flat_hash_map<std::string, std::string> actual_attrs;
+  for (const auto& attr : resource.attributes()) {
+    actual_attrs[attr.key()] = attr.value().string_value();
+  }
+  EXPECT_EQ((absl::flat_hash_map<std::string, std::string>{{"host.name", "test-host"},
+                                                           {"service.name", "test-service"}}),
+            actual_attrs);
+}
+
+// Verifies that both resource detectors and custom resource_attributes are added together.
+TEST(OtlpLogUtilsTest, InitOtlpMessageRootWithResourceDetectorsAndResourceAttributes) {
+  opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest message;
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.set_disable_builtin_labels(true);
+  auto* detector = config.add_resource_detectors();
+  detector->set_name("mock_detector");
+  auto* kv = config.mutable_resource_attributes()->add_values();
+  kv->set_key("custom_key");
+  kv->mutable_value()->set_string_value("custom_val");
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  MockResourceProvider mock_resource_provider;
+
+  Extensions::Tracers::OpenTelemetry::Resource detected_resource;
+  detected_resource.attributes_["detected_key"] = "detected_val";
+
+  EXPECT_CALL(mock_resource_provider, getResource(_, _, _, _)).WillOnce(Return(detected_resource));
+
+  auto* root = initOtlpMessageRoot(message, config, context, mock_resource_provider);
+
+  ASSERT_NE(nullptr, root);
+  ASSERT_EQ(1, message.resource_logs_size());
+
+  opentelemetry::proto::resource::v1::Resource expected_resource;
+  auto* attr = expected_resource.add_attributes();
+  attr->set_key("detected_key");
+  attr->mutable_value()->set_string_value("detected_val");
+  attr = expected_resource.add_attributes();
+  attr->set_key("custom_key");
+  attr->mutable_value()->set_string_value("custom_val");
+
+  EXPECT_TRUE(TestUtility::protoEqual(message.resource_logs(0).resource(), expected_resource));
+}
+
+// Verifies that conflicting attribute keys are properly overridden without duplicates.
+// Precedence: resource_attributes > resource_detectors > built-in labels.
+TEST(OtlpLogUtilsTest, InitOtlpMessageRootAttributePrecedenceAndDeduplication) {
+  opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest message;
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  config.set_log_name("test_log");
+
+  auto* detector = config.add_resource_detectors();
+  detector->set_name("mock_detector");
+
+  // Overrides built-in log_name.
+  auto* kv1 = config.mutable_resource_attributes()->add_values();
+  kv1->set_key("log_name");
+  kv1->mutable_value()->set_string_value("overridden_log");
+
+  // Overrides detector attribute.
+  auto* kv2 = config.mutable_resource_attributes()->add_values();
+  kv2->set_key("detector_key");
+  kv2->mutable_value()->set_string_value("overridden_detector_val");
+
+  // New custom attribute.
+  auto* kv3 = config.mutable_resource_attributes()->add_values();
+  kv3->set_key("custom_key");
+  kv3->mutable_value()->set_string_value("custom_val");
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context.local_info_, zoneName()).WillByDefault(ReturnRef(kTestZone));
+  ON_CALL(context.local_info_, clusterName()).WillByDefault(ReturnRef(kTestCluster));
+  ON_CALL(context.local_info_, nodeName()).WillByDefault(ReturnRef(kTestNode));
+
+  MockResourceProvider mock_resource_provider;
+  Extensions::Tracers::OpenTelemetry::Resource detected_resource;
+  // Overrides built-in cluster_name.
+  detected_resource.attributes_["cluster_name"] = "detected_cluster";
+  detected_resource.attributes_["detector_key"] = "detected_val";
+
+  EXPECT_CALL(mock_resource_provider, getResource(_, _, _, _)).WillOnce(Return(detected_resource));
+
+  auto* root = initOtlpMessageRoot(message, config, context, mock_resource_provider);
+
+  ASSERT_NE(nullptr, root);
+  ASSERT_EQ(1, message.resource_logs_size());
+
+  const auto& resource = message.resource_logs(0).resource();
+  ASSERT_EQ(6, resource.attributes_size());
+
+  EXPECT_EQ("log_name", resource.attributes(0).key());
+  EXPECT_EQ("overridden_log", resource.attributes(0).value().string_value());
+
+  EXPECT_EQ("zone_name", resource.attributes(1).key());
+  EXPECT_EQ(kTestZone, resource.attributes(1).value().string_value());
+
+  EXPECT_EQ("cluster_name", resource.attributes(2).key());
+  EXPECT_EQ("detected_cluster", resource.attributes(2).value().string_value());
+
+  EXPECT_EQ("node_name", resource.attributes(3).key());
+  EXPECT_EQ(kTestNode, resource.attributes(3).value().string_value());
+
+  EXPECT_EQ("detector_key", resource.attributes(4).key());
+  EXPECT_EQ("overridden_detector_val", resource.attributes(4).value().string_value());
+
+  EXPECT_EQ("custom_key", resource.attributes(5).key());
+  EXPECT_EQ("custom_val", resource.attributes(5).value().string_value());
 }
 
 } // namespace

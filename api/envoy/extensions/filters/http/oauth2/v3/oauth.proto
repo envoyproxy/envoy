@@ -144,6 +144,10 @@ message OAuth2Credentials {
   //
   // The multi-entry form is only read when ``auth_type`` is ``PRIVATE_KEY_JWT``. The other auth
   // types read the single-value form only.
+  //
+  // When ``auth_type`` is ``CLIENT_ASSERTION``, this field must contain an externally issued JWT,
+  // such as a Kubernetes service account token. The JWT is sent as the client assertion without
+  // being signed by Envoy. Use dynamic SDS secrets to update the JWT before it expires.
   transport_sockets.tls.v3.SdsSecretConfig token_secret = 2;
 
   // Configures how the secret token should be created.
@@ -240,9 +244,32 @@ message PostLogoutRedirectUri {
   }
 }
 
+// Splits OAuth token cookies that are too large for a browser to store.
+//
+// A token that fits in one cookie is written as a single cookie, as without chunking. A larger
+// token is written as ``<name>_0`` to ``<name>_N-1``, plus a ``<name>_chunks`` cookie that holds
+// the count ``N``. If a token needs more than
+// :ref:`max_chunks <envoy_v3_api_field_extensions.filters.http.oauth2.v3.TokenCookieChunking.max_chunks>`
+// cookies, the filter responds with ``503`` instead of setting cookies that the client would drop.
+//
+// Chunked cookies add to the request header size. A session with more than one large token may
+// need a larger :ref:`max_request_headers_kb
+// <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.max_request_headers_kb>`.
+message TokenCookieChunking {
+  // The largest cookie Envoy writes for a token, counting its name, value and attributes. A token
+  // whose cookie would be larger is split. Defaults to ``4096``, the limit browsers enforce.
+  google.protobuf.UInt32Value max_cookie_size = 1 [(validate.rules).uint32 = {lte: 4096 gte: 512}];
+
+  // The most cookies a single token is split into. Defaults to ``8``.
+  //
+  // Envoy rejoins up to 16 chunks on requests regardless of this value, so lowering it does not
+  // invalidate existing sessions.
+  google.protobuf.UInt32Value max_chunks = 2 [(validate.rules).uint32 = {lte: 16 gte: 2}];
+}
+
 // OAuth config
 //
-// [#next-free-field: 34]
+// [#next-free-field: 35]
 message OAuth2Config {
   enum AuthType {
     // The ``client_id`` and ``client_secret`` will be sent in the URL encoded request body.
@@ -265,6 +292,13 @@ message OAuth2Config {
     // The JWT assertion is sent as ``client_assertion`` in the token request body along with
     // ``client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer``.
     PRIVATE_KEY_JWT = 3;
+
+    // The client authenticates using an externally issued JWT assertion (RFC 7523).
+    // The ``token_secret`` in credentials must contain the JWT, not a private key or shared secret.
+    // The JWT is sent as ``client_assertion`` in both authorization code and refresh token requests,
+    // with ``client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer``.
+    // Envoy does not obtain or sign the JWT; it must be supplied and rotated through SDS.
+    CLIENT_ASSERTION = 4;
   }
 
   // Endpoint on the authorization server to retrieve the access token from.
@@ -473,6 +507,16 @@ message OAuth2Config {
   // Only used when :ref:`auth_type <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.auth_type>`
   // is set to ``PRIVATE_KEY_JWT``.
   PrivateKeyJwtConfig private_key_jwt_config = 32;
+
+  // If set, an access, ID or refresh token cookie that is larger than
+  // :ref:`max_cookie_size <envoy_v3_api_field_extensions.filters.http.oauth2.v3.TokenCookieChunking.max_cookie_size>`
+  // is split across multiple cookies. If not set, every token is written as a single cookie,
+  // which a browser drops when it is larger than 4096 bytes.
+  //
+  // Envoy always rejoins chunked token cookies on requests, whether or not this is set, so it can
+  // be removed safely. In a rolling upgrade, set it only after every Envoy that may serve the same
+  // client understands chunked cookies.
+  TokenCookieChunking token_cookie_chunking = 34;
 }
 
 // Per-route OAuth2 config.

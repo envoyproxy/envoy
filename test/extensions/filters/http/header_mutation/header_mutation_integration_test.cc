@@ -2,10 +2,14 @@
 
 #include "source/extensions/filters/http/header_mutation/config.h"
 
+#include "test/common/formatter/command_extension.h"
 #include "test/integration/http_integration.h"
+#include "test/integration/http_protocol_integration.h"
+#include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -1296,6 +1300,191 @@ TEST_P(HeaderMutationIntegrationTest,
 
   codec_client_->close();
 }
+
+TEST_P(HeaderMutationIntegrationTest, TestCustomFormatter) {
+  Formatter::TestCommandFactory factory;
+  Registry::InjectFactory<Formatter::CommandParserFactory> register_factory(factory);
+
+  config_helper_.prependFilter(R"EOF(
+name: downstream-header-mutation
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+  mutations:
+    request_mutations:
+    - append:
+        header:
+          key: "request-custom-formatter-header"
+          value: "%COMMAND_EXTENSION()%"
+        append_action: APPEND_IF_EXISTS_OR_ADD
+    response_mutations:
+    - append:
+        header:
+          key: "response-custom-formatter-header"
+          value: "%COMMAND_EXTENSION()%"
+        append_action: APPEND_IF_EXISTS_OR_ADD
+    formatters:
+    - name: envoy.formatter.TestFormatter
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.StringValue
+)EOF");
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        PerRouteProtoConfig header_mutation;
+        TestUtility::loadFromYaml(R"EOF(
+mutations:
+  request_mutations:
+  - append:
+      header:
+        key: "per-route-custom-formatter-header"
+        value: "%COMMAND_EXTENSION()%"
+      append_action: APPEND_IF_EXISTS_OR_ADD
+  formatters:
+  - name: envoy.formatter.TestFormatter
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.StringValue
+)EOF",
+                                  header_mutation);
+        Protobuf::Any per_route_config;
+        std::ignore = per_route_config.PackFrom(header_mutation);
+        hcm.mutable_route_config()
+            ->mutable_virtual_hosts(0)
+            ->mutable_routes(0)
+            ->mutable_typed_per_filter_config()
+            ->insert({"downstream-header-mutation", per_route_config});
+      });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+
+  EXPECT_EQ("TestFormatter", upstream_request_->headers()
+                                 .get(Http::LowerCaseString("request-custom-formatter-header"))[0]
+                                 ->value()
+                                 .getStringView());
+  EXPECT_EQ("TestFormatter", upstream_request_->headers()
+                                 .get(Http::LowerCaseString("per-route-custom-formatter-header"))[0]
+                                 ->value()
+                                 .getStringView());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ(response->headers().getStatusValue(), "200");
+
+  checkHeader(__LINE__, *response, "response-custom-formatter-header", true, "TestFormatter");
+
+  codec_client_->close();
+}
+
+// HTTP/2 and HTTP/3 codecs merge cookie headers into one header, while HTTP/1 keeps them apart, so
+// cookie mutations are tested with every protocol.
+class HeaderMutationCookieIntegrationTest : public HttpProtocolIntegrationTest {
+protected:
+  void initializeFilter(const std::string& mutations_yaml, bool downstream = true) {
+    config_helper_.prependFilter(absl::StrCat(R"EOF(
+name: envoy.filters.http.header_mutation
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+  mutations:
+)EOF",
+                                              mutations_yaml),
+                                 downstream);
+    initialize();
+  }
+
+  // Sends a request with the given cookie headers and returns the cookies received upstream,
+  // joined with "; " so that the result does not depend on how the codecs split them.
+  std::string sendRequestWithCookies(const std::vector<std::string>& cookie_headers) {
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    Http::TestRequestHeaderMapImpl request_headers = default_request_headers_;
+    for (const std::string& cookie_header : cookie_headers) {
+      request_headers.addCopy(Http::LowerCaseString("cookie"), cookie_header);
+    }
+    auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+    waitForNextUpstreamRequest();
+
+    std::vector<absl::string_view> cookies;
+    const auto upstream_cookies = upstream_request_->headers().get(Http::LowerCaseString("cookie"));
+    for (size_t i = 0; i < upstream_cookies.size(); i++) {
+      cookies.push_back(upstream_cookies[i]->value().getStringView());
+    }
+    std::string result = absl::StrJoin(cookies, "; ");
+
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    EXPECT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    codec_client_->close();
+    return result;
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(Protocols, HeaderMutationCookieIntegrationTest,
+                         testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams()),
+                         HttpProtocolIntegrationTest::protocolTestParamsToString);
+
+TEST_P(HeaderMutationCookieIntegrationTest, DisallowedRequestCookies) {
+  initializeFilter(R"EOF(
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "ad_id"
+)EOF");
+
+  EXPECT_EQ("session=abc; theme=dark",
+            sendRequestWithCookies({"session=abc; ad_id=1", "ad_id=2; theme=dark"}));
+}
+
+TEST_P(HeaderMutationCookieIntegrationTest, AllowedRequestCookies) {
+  initializeFilter(R"EOF(
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - exact: "session"
+        - exact: "XSRF-TOKEN"
+)EOF");
+
+  EXPECT_EQ("session=abc; XSRF-TOKEN=x",
+            sendRequestWithCookies({"session=abc; IdToken-1=t; OauthHMAC-1=h", "XSRF-TOKEN=x"}));
+}
+
+TEST_P(HeaderMutationCookieIntegrationTest, DisallowedRequestCookiesInUpstreamFilter) {
+  initializeFilter(R"EOF(
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "ad_id"
+)EOF",
+                   false);
+
+  EXPECT_EQ("session=abc; theme=dark",
+            sendRequestWithCookies({"session=abc; ad_id=1", "ad_id=2; theme=dark"}));
+}
+
+TEST_P(HeaderMutationCookieIntegrationTest, RemoveEveryRequestCookie) {
+  initializeFilter(R"EOF(
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "ad_id"
+)EOF");
+
+  EXPECT_EQ("", sendRequestWithCookies({"ad_id=1", "ad_id=2"}));
+}
+
+TEST_P(HeaderMutationCookieIntegrationTest, DisallowedRequestCookiesWithoutEquals) {
+  initializeFilter(R"EOF(
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "ad_id"
+)EOF");
+
+  EXPECT_EQ("session=abc; theme", sendRequestWithCookies({"session=abc; ad_id", "ad_id; theme"}));
+}
+
 } // namespace
 } // namespace HeaderMutation
 } // namespace HttpFilters

@@ -1,21 +1,33 @@
 load(
     "//bazel:envoy_build_system.bzl",
-    "envoy_benchmark_test",
-    "envoy_cc_benchmark_binary",
-    "envoy_cc_test",
     "envoy_package",
+)
+load(
+    "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_benchmark_test",
+    "envoy_extension_cc_benchmark_binary",
+    "envoy_extension_cc_test",
 )
 
 licenses(["notice"])  # Apache 2
 
 envoy_package()
 
-envoy_cc_test(
+envoy_extension_cc_test(
     name = "eds_test",
     srcs = ["eds_test.cc"],
-    rbe_pool = "linux_x64_small",
+    extension_names = ["envoy.clusters.eds"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
+        "//source/common/common:base64_lib",
         "//source/common/config:utility_lib",
+        "//source/common/network:address_lib",
         "//source/extensions/clusters/eds:eds_lib",
         "//source/extensions/load_balancing_policies/round_robin:config",
         "//source/extensions/transport_sockets/raw_buffer:config",
@@ -33,6 +45,7 @@ envoy_cc_test(
         "//test/mocks/ssl:ssl_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "//test/mocks/upstream:health_checker_mocks",
+        "//test/mocks/upstream:host_mocks",
         "//test/test_common:simulated_time_system_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:test_runtime_lib",
@@ -44,12 +57,14 @@ envoy_cc_test(
     ],
 )
 
-envoy_cc_benchmark_binary(
+envoy_extension_cc_benchmark_binary(
     name = "eds_speed_test",
     srcs = ["eds_speed_test.cc"],
-    rbe_pool = "linux_x64_small",
+    extension_names = ["envoy.clusters.eds"],
+    rbe_pool = {"build": "linux_x64_small"},
     deps = [
         "//envoy/config:xds_resources_delegate_interface",
+        "//source/common/config:metadata_lib",
         "//source/common/config:protobuf_link_hacks",
         "//source/common/config:utility_lib",
         "//source/extensions/clusters/eds:eds_lib",
@@ -78,15 +93,23 @@ envoy_cc_benchmark_binary(
     ],
 )
 
-envoy_benchmark_test(
+envoy_extension_benchmark_test(
     name = "eds_speed_test_benchmark_test",
     benchmark_binary = "eds_speed_test",
+    extension_names = ["envoy.clusters.eds"],
 )
 
-envoy_cc_test(
+envoy_extension_cc_test(
     name = "leds_test",
     srcs = ["leds_test.cc"],
-    rbe_pool = "linux_x64_small",
+    extension_names = ["envoy.clusters.eds"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//source/common/config:utility_lib",
         "//source/extensions/clusters/eds:leds_lib",

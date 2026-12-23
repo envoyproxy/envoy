@@ -13,6 +13,7 @@
 #include "source/extensions/access_loggers/open_telemetry/access_log_impl.h"
 #include "source/extensions/access_loggers/open_telemetry/access_log_proto_descriptors.h"
 #include "source/extensions/access_loggers/open_telemetry/http_access_log_impl.h"
+#include "source/extensions/access_loggers/open_telemetry/otlp_log_utils.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -24,12 +25,12 @@ SINGLETON_MANAGER_REGISTRATION(open_telemetry_access_logger_cache);
 SINGLETON_MANAGER_REGISTRATION(open_telemetry_http_access_logger_cache);
 
 std::shared_ptr<GrpcAccessLoggerCacheImpl>
-getGrpcAccessLoggerCacheSingleton(Server::Configuration::CommonFactoryContext& context) {
+getGrpcAccessLoggerCacheSingleton(Server::Configuration::ServerFactoryContext& context) {
   return context.singletonManager().getTyped<GrpcAccessLoggerCacheImpl>(
       SINGLETON_MANAGER_REGISTERED_NAME(open_telemetry_access_logger_cache), [&context] {
         return std::make_shared<GrpcAccessLoggerCacheImpl>(
             context.clusterManager().grpcAsyncClientManager(), context.serverScope(),
-            context.threadLocal(), context.localInfo());
+            context.threadLocal(), context);
       });
 }
 
@@ -69,6 +70,12 @@ getHttpAccessLoggerCacheSingleton(Server::Configuration::ServerFactoryContext& c
     throw EnvoyException(
         "OpenTelemetry access logger can only have one transport configured. "
         "Specify exactly one of: grpc_service, http_service, or common_config.grpc_service.");
+  }
+
+  // MessageUtil::downcastAndValidate rejects negative/out-of-range durations, but accepts 0s and
+  // sub-millisecond durations that truncate to 0ms and would spin the periodic flush timer.
+  if (getBufferFlushInterval(proto_config).count() == 0) {
+    throw EnvoyException("OpenTelemetry access logger buffer_flush_interval must be at least 1ms.");
   }
 
   auto commands =

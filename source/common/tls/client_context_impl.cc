@@ -26,6 +26,7 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/utility.h"
+#include "source/common/tls/cert_compression.h"
 #include "source/common/tls/cert_validator/factory.h"
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
@@ -69,6 +70,13 @@ ClientContextImpl::ClientContextImpl(
     return;
   }
 
+  const CertCompression::Algorithms cert_compression =
+      CertCompression::enabledAlgorithms(config.certificateCompression(), /*quic=*/false);
+  for (const Ssl::TlsContext& ctx : tls_contexts_) {
+    CertCompression::registerAlgorithms(ctx.ssl_ctx_.get(), CertCompression::Mode::Decompress,
+                                        cert_compression);
+  }
+
   // Disallow insecure configuration.
   if (config.autoSniSanMatch() && config.certificateValidationContext() == nullptr) {
     creation_status = absl::InvalidArgumentError(
@@ -88,6 +96,12 @@ ClientContextImpl::ClientContextImpl(
     creation_status =
         absl::InvalidArgumentError("Client TLS context supports only a single certificate");
     return;
+  }
+
+  if (tls_contexts_[0].tls_params_.has_value()) {
+    ENVOY_LOG(warn, "tls_params on a client TlsCertificate is not supported; "
+                    "use context-level tls_params instead");
+    tls_contexts_[0].tls_params_.reset();
   }
 
   if (!parsed_alpn_protocols_.empty()) {

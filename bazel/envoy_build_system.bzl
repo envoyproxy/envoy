@@ -8,7 +8,6 @@ load("@protobuf//bazel:proto_library.bzl", "proto_library")
 
 # The main Envoy bazel file. Load this file for all Envoy-specific build macros
 # and rules that you'd like to use in your BUILD files.
-load("@rules_foreign_cc//foreign_cc:cmake.bzl", "cmake")
 load(":envoy_binary.bzl", _envoy_cc_binary = "envoy_cc_binary")
 load(":envoy_internal.bzl", "envoy_external_dep_path", _envoy_linkstatic = "envoy_linkstatic")
 load(
@@ -68,6 +67,13 @@ load(
     _envoy_py_test_binary = "envoy_py_test_binary",
     _envoy_sh_test = "envoy_sh_test",
 )
+load(
+    ":execution_context_transition.bzl",
+    _execution_context_dual_test = "execution_context_dual_test",
+)
+
+_LINUX = Label("//bazel:linux")
+_WINDOWS_X86_64 = Label("//bazel:windows_x86_64")
 
 def envoy_package(default_visibility = ["//visibility:public"]):
     native.package(default_visibility = default_visibility)
@@ -91,76 +97,12 @@ def envoy_mobile_package(default_visibility = ["//visibility:public"]):
 def envoy_contrib_package():
     envoy_extension_package(default_visibility = CONTRIB_EXTENSION_PACKAGE_VISIBILITY)
 
-# External CMake C++ library targets should be specified with this function. This defaults
-# to building the dependencies with ninja
-def envoy_cmake(
-        name,
-        cache_entries = {},
-        debug_cache_entries = {},
-        default_cache_entries = {"CMAKE_BUILD_TYPE": "Bazel"},
-        lib_source = "",
-        postfix_script = "",
-        copy_pdb = False,
-        pdb_name = "",
-        cmake_files_dir = "$BUILD_TMPDIR/CMakeFiles",
-        generate_crosstool_file = False,
-        generate_args = ["-GNinja"],
-        targets = ["", "install"],
-        **kwargs):
-    # If cache_entries is a dict, merge defaults and wrap for debug builds.
-    # If it's a select(), pass it through directly.
-    if hasattr(cache_entries, "update"):
-        cache_entries.update(default_cache_entries)
-        cache_entries_debug = dict(cache_entries)
-        cache_entries_debug.update(debug_cache_entries)
-        final_cache_entries = select({
-            "@envoy//bazel:dbg_build": cache_entries_debug,
-            "//conditions:default": cache_entries,
-        })
-    else:
-        final_cache_entries = cache_entries
-
-    pf = ""
-    if copy_pdb:
-        # TODO: Add iterator of the first list presented of these options;
-        # static_libraries[.pdb], pdb_names, name[.pdb] files
-        if pdb_name == "":
-            pdb_name = name
-
-        copy_command = "cp {cmake_files_dir}/{pdb_name}.dir/{pdb_name}.pdb $$INSTALLDIR/lib/{pdb_name}.pdb".format(cmake_files_dir = cmake_files_dir, pdb_name = pdb_name)
-        if postfix_script != "":
-            copy_command = copy_command + " && " + postfix_script
-
-        pf = select({
-            "@envoy//bazel:windows_dbg_build": copy_command,
-            "//conditions:default": postfix_script,
-        })
-    else:
-        pf = postfix_script
-
-    cmake(
-        name = name,
-        cache_entries = final_cache_entries,
-        generate_args = generate_args,
-        targets = targets,
-        # TODO: Remove install target and make this work
-        install = False,
-        # TODO(lizan): Make this always true
-        generate_crosstool_file = select({
-            "@envoy//bazel:windows_x86_64": True,
-            "//conditions:default": generate_crosstool_file,
-        }),
-        lib_source = lib_source,
-        postfix_script = pf,
-        **kwargs
-    )
-
 # Used to select a dependency that has different implementations on POSIX vs Windows.
 # The platform-specific implementations should be specified with envoy_cc_posix_library
 # and envoy_cc_win32_library respectively
 def envoy_cc_platform_dep(name):
     return select({
-        "@envoy//bazel:windows_x86_64": [name + "_win32"],
+        _WINDOWS_X86_64: [name + "_win32"],
         "//conditions:default": [name + "_posix"],
     })
 
@@ -169,8 +111,8 @@ def envoy_cc_platform_dep(name):
 # envoy_cc_posix_without_library and envoy_cc_win32_library respectively
 def envoy_cc_platform_specific_dep(name):
     return select({
-        "@envoy//bazel:windows_x86_64": [name + "_win32"],
-        "@envoy//bazel:linux": [name + "_linux"],
+        _WINDOWS_X86_64: [name + "_win32"],
+        _LINUX: [name + "_linux"],
         "//conditions:default": [name + "_posix"],
     })
 
@@ -273,6 +215,7 @@ envoy_benchmark_test = _envoy_benchmark_test
 envoy_py_test = _envoy_py_test
 envoy_py_test_binary = _envoy_py_test_binary
 envoy_sh_test = _envoy_sh_test
+execution_context_dual_test = _execution_context_dual_test
 
 # Envoy Mobile defines (from envoy_mobile_defines.bz)
 envoy_mobile_defines = _envoy_mobile_defines

@@ -16,6 +16,7 @@
 
 using testing::Eq;
 using testing::Return;
+using testing::ReturnArg;
 using testing::ReturnRef;
 
 namespace Envoy {
@@ -26,6 +27,25 @@ namespace Aggregate {
 namespace {
 const std::string primary_name("primary");
 const std::string secondary_name("secondary");
+
+// Handle returned by a child performing asynchronous host selection. It records whether it was
+// cancelled and runs `on_destroy` when destroyed.
+class TestAsyncHostSelectionHandle : public Upstream::AsyncHostSelectionHandle {
+public:
+  TestAsyncHostSelectionHandle(bool* cancelled, std::function<void()> on_destroy)
+      : cancelled_(cancelled), on_destroy_(std::move(on_destroy)) {}
+  ~TestAsyncHostSelectionHandle() override { on_destroy_(); }
+
+  void cancel() override {
+    if (cancelled_ != nullptr) {
+      *cancelled_ = true;
+    }
+  }
+
+private:
+  bool* cancelled_;
+  std::function<void()> on_destroy_;
+};
 } // namespace
 
 class AggregateClusterTest : public Event::TestUsingSimulatedTime, public testing::Test {
@@ -174,12 +194,12 @@ TEST_F(AggregateClusterTest, LoadBalancerTest) {
   //     Priority 0: 33.3%
   //     Priority 1: 33.3%
   Upstream::HostSharedPtr host = Upstream::makeTestHost(primary_info_, "tcp://127.0.0.1:80");
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
+  });
 
   for (int i = 0; i <= 65; ++i) {
     EXPECT_CALL(random_, random()).WillRepeatedly(Return(i));
@@ -195,12 +215,12 @@ TEST_F(AggregateClusterTest, LoadBalancerTest) {
     EXPECT_EQ(host.get(), target.get());
   }
 
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
+  });
   for (int i = 66; i < 100; ++i) {
     EXPECT_CALL(random_, random()).WillRepeatedly(Return(i));
     Upstream::HostConstSharedPtr target = lb_->chooseHost(nullptr).host;
@@ -217,12 +237,12 @@ TEST_F(AggregateClusterTest, LoadBalancerTest) {
   // Cluster 2:
   //     Priority 0: 33.3%
   //     Priority 1: 33.3%
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
+  });
 
   for (int i = 0; i <= 57; ++i) {
     EXPECT_CALL(random_, random()).WillRepeatedly(Return(i));
@@ -230,12 +250,12 @@ TEST_F(AggregateClusterTest, LoadBalancerTest) {
     EXPECT_EQ(host.get(), target.get());
   }
 
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
+  });
   for (int i = 58; i < 100; ++i) {
     EXPECT_CALL(random_, random()).WillRepeatedly(Return(i));
     Upstream::HostConstSharedPtr target = lb_->chooseHost(nullptr).host;
@@ -260,12 +280,12 @@ TEST_F(AggregateClusterTest, AllHostAreUnhealthyTest) {
   // Cluster 2:
   //     Priority 0: 0%
   //     Priority 1: 0%
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
+  });
 
   // Choose the first cluster as the second one is unavailable.
   for (int i = 0; i < 50; ++i) {
@@ -274,12 +294,12 @@ TEST_F(AggregateClusterTest, AllHostAreUnhealthyTest) {
     EXPECT_EQ(host.get(), target.get());
   }
 
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
+  });
 
   // Choose the second cluster as the first one is unavailable.
   for (int i = 50; i < 100; ++i) {
@@ -304,12 +324,12 @@ TEST_F(AggregateClusterTest, ClusterInPanicTest) {
   //     Priority 0: 20%
   //     Priority 1: 20%
   // All priorities are in panic mode. Traffic will be distributed evenly among four priorities.
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
+  });
 
   for (int i = 0; i < 50; ++i) {
     EXPECT_CALL(random_, random()).WillRepeatedly(Return(i));
@@ -317,12 +337,12 @@ TEST_F(AggregateClusterTest, ClusterInPanicTest) {
     EXPECT_EQ(host.get(), target.get());
   }
 
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
+  });
 
   for (int i = 50; i < 100; ++i) {
     EXPECT_CALL(random_, random()).WillRepeatedly(Return(i));
@@ -341,12 +361,12 @@ TEST_F(AggregateClusterTest, ClusterInPanicTest) {
   // Cluster 2:
   //     Priority 0: 10%
   //     Priority 0: 50%
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
+  });
 
   for (int i = 0; i <= 25; ++i) {
     EXPECT_CALL(random_, random()).WillRepeatedly(Return(i));
@@ -354,12 +374,12 @@ TEST_F(AggregateClusterTest, ClusterInPanicTest) {
     EXPECT_EQ(host.get(), target.get());
   }
 
-  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([] {
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([] {
     return Upstream::HostSelectionResponse{nullptr};
-  }));
-  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(Invoke([host] {
+  });
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
     return Upstream::HostSelectionResponse{host};
-  }));
+  });
 
   for (int i = 26; i < 100; ++i) {
     EXPECT_CALL(random_, random()).WillRepeatedly(Return(i));
@@ -400,9 +420,9 @@ TEST_F(AggregateClusterTest, ContextDeterminePriorityLoad) {
   // Validate that lb_context->determinePriorityLoad() is called and that the mapping function
   // passed in works correctly.
   EXPECT_CALL(lb_context, determinePriorityLoad(_, _, _))
-      .WillOnce(Invoke([&](const Upstream::PrioritySet&, const Upstream::HealthyAndDegradedLoad&,
-                           const Upstream::RetryPriority::PriorityMappingFunc& mapping_func)
-                           -> const Upstream::HealthyAndDegradedLoad& {
+      .WillOnce([&](const Upstream::PrioritySet&, const Upstream::HealthyAndDegradedLoad&,
+                    const Upstream::RetryPriority::PriorityMappingFunc& mapping_func)
+                    -> const Upstream::HealthyAndDegradedLoad& {
         // This one isn't part of the mapping due to an invalid priority.
         EXPECT_FALSE(mapping_func(*host).has_value());
 
@@ -418,13 +438,13 @@ TEST_F(AggregateClusterTest, ContextDeterminePriorityLoad) {
         EXPECT_EQ(mapping_func(host_from_priority(secondary_ps_, 1)), std::optional<uint32_t>(3));
 
         return secondary_priority_1;
-      }));
+      });
 
   // Validate that the AggregateLoadBalancerContext is initialized with the weights from
   // lb_context->determinePriorityLoad().
   EXPECT_CALL(secondary_load_balancer_, chooseHost(_))
-      .WillOnce(Invoke([this, &host](
-                           Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([this,
+                 &host](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         const Upstream::HealthyAndDegradedLoad& adjusted_load = context->determinePriorityLoad(
             secondary_ps_, {Upstream::HealthyLoad({100, 0}), Upstream::DegradedLoad()}, nullptr);
 
@@ -433,9 +453,98 @@ TEST_F(AggregateClusterTest, ContextDeterminePriorityLoad) {
         EXPECT_EQ(adjusted_load.healthy_priority_load_.get().at(1), 100);
 
         return host;
-      }));
+      });
 
   lb_->chooseHost(&lb_context);
+}
+
+// A child that selects asynchronously keeps the context it was given and completes after
+// chooseHost() returns, so that context must stay alive and forward the result to the request.
+TEST_F(AggregateClusterTest, AsyncHostSelectionCompletesThroughLiveContext) {
+  initialize(default_yaml_config_);
+
+  NiceMock<Upstream::MockLoadBalancerContext> first_context;
+  NiceMock<Upstream::MockLoadBalancerContext> second_context;
+  ON_CALL(first_context, determinePriorityLoad(_, _, _)).WillByDefault(ReturnArg<1>());
+  ON_CALL(second_context, determinePriorityLoad(_, _, _)).WillByDefault(ReturnArg<1>());
+
+  // The child keeps each context it is given, as an asynchronous load balancer does, and reads it
+  // again when its handle is destroyed.
+  std::vector<Upstream::LoadBalancerContext*> kept;
+  bool second_cancelled = false;
+  auto async_select = [&](Upstream::LoadBalancerContext* child_context) {
+    kept.push_back(child_context);
+    return Upstream::HostSelectionResponse{
+        nullptr, std::make_unique<TestAsyncHostSelectionHandle>(
+                     kept.size() == 2 ? &second_cancelled : nullptr,
+                     [child_context]() { child_context->hostSelectionRetryCount(); })};
+  };
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly(async_select);
+  EXPECT_CALL(secondary_load_balancer_, chooseHost(_)).WillRepeatedly(async_select);
+  EXPECT_CALL(random_, random()).WillRepeatedly(Return(0));
+
+  auto first = lb_->chooseHost(&first_context);
+  auto second = lb_->chooseHost(&second_context);
+  ASSERT_NE(nullptr, first.cancelable);
+  ASSERT_NE(nullptr, second.cancelable);
+  ASSERT_EQ(2, kept.size());
+
+  // Two selections in flight on one worker get distinct contexts, so a child that keys its
+  // pending selections by context cannot confuse them.
+  EXPECT_NE(kept[0], kept[1]);
+
+  // The first selection completes after chooseHost() returned, and its result reaches the first
+  // request only. The request drops the handle inside the callback, as the router does, which
+  // destroys the context the call is running on once it has forwarded the result.
+  Upstream::HostSharedPtr host = Upstream::makeTestHost(primary_info_, "tcp://127.0.0.1:80");
+  EXPECT_CALL(first_context, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&& selected, std::string&& details) {
+        EXPECT_EQ(host, selected);
+        EXPECT_EQ("resolved", details);
+        first.cancelable.reset();
+      });
+  EXPECT_CALL(second_context, onAsyncHostSelection(_, _)).Times(0);
+  kept[0]->onAsyncHostSelection(Upstream::HostConstSharedPtr(host), "resolved");
+  EXPECT_EQ(nullptr, first.cancelable);
+
+  // Cancelling the aggregate handle cancels the child's selection.
+  second.cancelable->cancel();
+  EXPECT_TRUE(second_cancelled);
+  second.cancelable.reset();
+}
+
+// The aggregate context forwards an asynchronous result to the request's context.
+TEST_F(AggregateClusterTest, LBContextForwardsAsyncHostSelection) {
+  NiceMock<Upstream::MockLoadBalancerContext> request_context;
+  AggregateLoadBalancerContext context(&request_context,
+                                       Upstream::LoadBalancerBase::HostAvailability::Healthy, 0);
+
+  Upstream::HostSharedPtr host = Upstream::makeTestHost(primary_info_, "tcp://127.0.0.1:80");
+  EXPECT_CALL(request_context, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&& selected, std::string&& details) {
+        EXPECT_EQ(host, selected);
+        EXPECT_EQ("resolved", details);
+      });
+  context.onAsyncHostSelection(Upstream::HostConstSharedPtr(host), "resolved");
+}
+
+// A worker may call the factory after a CDS update has already destroyed the Cluster.
+TEST_F(AggregateClusterTest, LoadBalancerFactoryOutlivesCluster) {
+  initialize(default_yaml_config_);
+
+  lb_.reset();
+  thread_aware_lb_.reset();
+  cluster_.reset();
+
+  lb_ = lb_factory_->create(lb_params_);
+  ASSERT_NE(nullptr, lb_);
+
+  Upstream::HostSharedPtr host = Upstream::makeTestHost(primary_info_, "tcp://127.0.0.1:80");
+  EXPECT_CALL(primary_load_balancer_, chooseHost(_)).WillRepeatedly([host] {
+    return Upstream::HostSelectionResponse{host};
+  });
+  EXPECT_CALL(random_, random()).WillRepeatedly(Return(0));
+  EXPECT_EQ(host.get(), lb_->chooseHost(nullptr).host.get());
 }
 
 } // namespace Aggregate

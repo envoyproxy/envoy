@@ -14,6 +14,7 @@ envoy_cc_library(
     deps = [
         "//envoy/common:pure_lib",
         "//envoy/event:timer_interface",
+        "@abseil-cpp//absl/functional:any_invocable",
     ],
 )
 
@@ -80,6 +81,7 @@ envoy_cc_library(
         "//envoy/event:dispatcher_interface",
         "//envoy/event:timer_interface",
         "//source/common/common:assert_lib",
+        "@abseil-cpp//absl/functional:any_invocable",
     ],
 )
 
@@ -115,6 +117,18 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "backtrace_lib",
+    srcs = ["backtrace.cc"],
+    hdrs = ["backtrace.h"],
+    deps = [
+        ":task_lib",
+        "//source/common/common:minimal_logger_lib",
+        "//source/common/common:stderr_writer_lib",
+        "@abseil-cpp//absl/debugging:symbolize",
+    ],
+)
+
+envoy_cc_library(
     name = "coroutine_lib",
     deps = [
         ":async_queue_lib",
@@ -126,5 +140,55 @@ envoy_cc_library(
         ":semaphore_lib",
         ":status_macros_lib",
         ":task_lib",
+    ],
+)
+
+envoy_cc_library(
+    name = "http_client_lib",
+    srcs = [
+        "http_client.cc",
+    ],
+    hdrs = [
+        "http_client.h",
+    ],
+    deps = [
+        ":leaf_awaitable_lib",
+        ":status_macros_lib",
+        ":task_lib",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/common:pure_lib",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/http:async_client_interface",
+        "//envoy/stream_info:stream_info_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/http:utility_lib",
+        "//source/common/stream_info:stream_info_lib",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
+envoy_cc_library(
+    name = "http_client_utility_lib",
+    srcs = [
+        "http_client_utility.cc",
+    ],
+    hdrs = [
+        "http_client_utility.h",
+    ],
+    deps = [
+        ":http_client_lib",
+        ":status_macros_lib",
+        ":task_lib",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/http:async_client_interface",
+        "//envoy/http:message_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/http:header_map_lib",
+        "//source/common/http:message_lib",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
     ],
 )

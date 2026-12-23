@@ -52,7 +52,13 @@ envoy_cc_test(
     srcs = [
         "config_test.cc",
     ],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         ":tcp_proxy_test_base",
         "//envoy/common:hashable_interface",
@@ -65,13 +71,29 @@ envoy_cc_test(
     srcs = [
         "tcp_proxy_test.cc",
     ],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "gcc": {"build": "linux_x64_large"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+        "tsan": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+        "msan": {
+            "build": "linux_x64_small",
+            "test": "linux_x64_small",
+        },
+    },
     # MemorySanitizer's instrumentation overhead makes this large parameterized suite exceed the
     # default 300s cap, so allow 900s and shard the work to keep each shard well under the limit.
     shard_count = 5,
     deps = [
         ":tcp_proxy_test_base",
         "//source/common/router:string_accessor_lib",
+        "//test/mocks/http:http_mocks",
         "//test/mocks/server:factory_context_mocks",
         "@envoy_api//envoy/config/accesslog/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/access_loggers/file/v3:pkg_cc_proto",
@@ -84,9 +106,25 @@ envoy_cc_test(
 envoy_cc_test(
     name = "upstream_test",
     srcs = ["upstream_test.cc"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+        "tsan": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+        "msan": {
+            "build": "linux_x64_small",
+            "test": "linux_x64_small",
+        },
+    },
     deps = [
         "//source/common/formatter:formatter_extension_lib",
+        "//source/common/stream_info:filter_state_lib",
+        "//source/common/stream_info:internal_connection_tunnel_state_lib",
         "//source/common/tcp_proxy",
         "//test/common/formatter:command_extension_lib",
         "//test/common/memory:memory_test_utility_lib",
@@ -98,6 +136,7 @@ envoy_cc_test(
         "//test/mocks/stream_info:stream_info_mocks",
         "//test/mocks/tcp:tcp_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/mocks/upstream:host_mocks",
         "//test/mocks/upstream:load_balancer_context_mock",
         "//test/test_common:registry_lib",
         "//test/test_common:test_runtime_lib",

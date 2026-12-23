@@ -12,8 +12,8 @@ x-envoy-build-base: &envoy-build-base
   - BUILD_DIR=/build
   - DOCKER_COMMAND
   - ENVOY_DOCKER_SOURCE_DIR=${ENVOY_DOCKER_SOURCE_DIR:-/source}
+  - ENVOY_DOCKER_BPF
   - ENVOY_DOCKER_BUILD_DIR="${ENVOY_DOCKER_BUILD_DIR:-/tmp/envoy-docker-build}"
-  - ENVOY_OCI_DIR
 
   # Proxy settings
   - HTTP_PROXY
@@ -45,6 +45,7 @@ x-envoy-build-base: &envoy-build-base
   - ENVOY_DEFLAKE_RUNS
   - ENVOY_DEFLAKE_TARGET
   - ENVOY_DEFLAKE_TEST
+  - ENVOY_DEFLAKE_TRACE
 
   # Build configuration
   - NUM_CPUS
@@ -59,13 +60,20 @@ x-envoy-build-base: &envoy-build-base
   - ENVOY_HEAD_REF
   - ENVOY_OUTPUT_BASE_DIR
   - ENVOY_REPO
+  - ENVOY_REGISTRY_HASH
+  - ENVOY_REGISTRY_ALLOW_UNSAFE
   - ENVOY_BUILD_ARCH
   - ENVOY_GEN_COMPDB_OPTIONS
 
   # Publishing and artifacts
-  - ENVOY_DOCKER_SAVE_IMAGE
   - ENVOY_PUBLISH_DRY_RUN
-  - ENVOY_TARBALL_DIR
+  - DOCS_BUILD_RELEASE
+  - BUILD_DOCS_TAG
+  - BUILD_DOCS_SHA
+
+  # Release signing
+  - ENVOY_SIGNING_KEY_PATH
+  - ENVOY_SIGNING_PASSPHRASE_PATH
 
   - MOBILE_DOCS_CHECKOUT_DIR
   - SYSTEM_STAGEDISPLAYNAME
@@ -92,6 +100,13 @@ x-envoy-build-base: &envoy-build-base
     chown envoybuild:envoybuild /build
     chown envoybuild /proc/self/fd/2 2>/dev/null || true
     [[ -e /entrypoint-extra.sh ]] && /entrypoint-extra.sh
+    if [[ -n "$${ENVOY_DOCKER_BPF:-}" ]]; then
+        # `sudo` would drop the capability.
+        export HOME=/build USER=envoybuild LOGNAME=envoybuild
+        exec setpriv --reuid envoybuild --regid envoybuild --init-groups \
+            --inh-caps +bpf --ambient-caps +bpf \
+            bash -c 'cd ${ENVOY_DOCKER_SOURCE_DIR:-/source} && exec ${DOCKER_COMMAND:-bash}'
+    fi
     sudo -EHs -u envoybuild bash -c 'cd ${ENVOY_DOCKER_SOURCE_DIR:-/source} && exec ${DOCKER_COMMAND:-bash}'
 
 services:
@@ -102,14 +117,6 @@ services:
     - ${SOURCE_DIR:-..}:/source${MOUNT_ACCESS_MODE:-}
     - ${SHARED_TMP_DIR:-/tmp/bazel-shared}:${SHARED_TMP_DIR:-/tmp/bazel-shared}${MOUNT_ACCESS_MODE:-}
 
-  envoy-build-gpg:
-    <<: *envoy-build-base
-    volumes:
-    - ${ENVOY_DOCKER_BUILD_DIR:-/tmp/envoy-docker-build}:/build
-    - ${SOURCE_DIR:-..}:/source
-    - ${ENVOY_GPG_DIR-${HOME}/.gnupg}:/build/.gnupg
-    - ${SHARED_TMP_DIR:-/tmp/bazel-shared}:${SHARED_TMP_DIR:-/tmp/bazel-shared}
-
   envoy-build-dind:
     privileged: true
     <<: *envoy-build-base
@@ -119,3 +126,21 @@ services:
     - /var/run/docker.sock:/var/run/docker.sock
     - ${SHARED_TMP_DIR:-/tmp/bazel-shared}:${SHARED_TMP_DIR:-/tmp/bazel-shared}
     - ${ENVOY_ENTRYPOINT_EXTRA:-./docker-entrypoint-extra.sh}:/entrypoint-extra.sh
+
+  # For tests that load eBPF programs: `CAP_BPF`, and a bpffs at `/bpffs`.
+  envoy-build-bpf:
+    <<: *envoy-build-base
+    cap_add:
+    - BPF
+    volumes:
+    - ${ENVOY_DOCKER_BUILD_DIR:-/tmp/envoy-docker-build}:/build${MOUNT_ACCESS_MODE:-}
+    - ${SOURCE_DIR:-..}:/source${MOUNT_ACCESS_MODE:-}
+    - ${SHARED_TMP_DIR:-/tmp/bazel-shared}:${SHARED_TMP_DIR:-/tmp/bazel-shared}${MOUNT_ACCESS_MODE:-}
+    - bpffs:/bpffs
+
+volumes:
+  bpffs:
+    driver_opts:
+      type: bpf
+      device: bpf
+      o: mode=1777

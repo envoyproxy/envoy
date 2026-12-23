@@ -50,22 +50,19 @@ Filter ordering
 ---------------
 
 Filter ordering in the :ref:`http_filters <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.http_filters>`
-field matters. If filters are configured in the following order (and assuming all three filters are
-decoder/encoder filters):
+field matters. If filters are configured in the following order, where ``A`` and ``B`` are
+decoder/encoder filters and ``C`` is the terminal router filter, which is a decoder filter only:
 
-.. code-block:: yaml
-
-  http_filters:
-    - A
-    - B
-    # The last configured filter has to be a terminal filter, as determined by the
-    # NamedHttpFilterConfigFactory::isTerminalFilterByProto(config, context) function. This is most likely the router
-    # filter.
-    - C
+.. yamlinclude:: _include/http-filters-ordering.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 The connection manager will invoke decoder filters in the order: ``A``, ``B``, ``C``.
 On the other hand, the connection manager will invoke encoder filters in the **reverse**
-order: ``C``, ``B``, ``A``.
+order: ``B``, ``A`` (``C`` would come first if it were also an encoder filter).
 
 Conditional filter configuration
 --------------------------------
@@ -159,13 +156,15 @@ The key of the per filter config map should match the :ref:`filter config name
 
 For example, given following HTTP filter config:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: custom-filter-name-for-lua # Custom name be used as filter config name
-    typed_config: { ... }
-  - name: envoy.filters.http.buffer # Canonical name be used as filter config name
-    typed_config: { ... }
+.. yamlinclude:: _include/http-filters-names.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=custom-filter-name-for-lua].name
+       [name=envoy.filters.http.buffer].name
 
 The ``custom-filter-name-for-lua`` and ``envoy.filters.http.buffer`` will be used as the key to lookup
 related per filter config.
@@ -179,7 +178,48 @@ for if and how it is utilized for every filter.
 Route based filter chain
 ------------------------
 
-There is support for having different filter chains for different routes. There are two different modes for this:
+There is support for having different filter chains for different routes. There are currently two
+different ways to achieve this:
+
+* Configuring complete route level filter chains by using the
+  :ref:`filter chain filter <config_http_filters_filter_chain>`.
+* Simulating route level filter chains by disabling filters in the ``http_filters`` chain for
+  specific routes, or enabling filters that are disabled by default for specific routes.
+
+.. _arch_overview_http_filters_filter_chain_filter:
+
+Filter chain filter based route filter chain
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The :ref:`filter chain filter <config_http_filters_filter_chain>` is a general solution for route
+level filter chains. It inserts a placeholder entry in ``http_filters`` and then lets every route
+configure a complete filter chain of its own through the per filter config map.
+
+The filter chain filter:
+
+* does not require the filters used in the route level chain to provide any route level
+  configuration support — any HTTP filter can be used as is, and different routes can use
+  different configurations of the same filter naturally.
+* can compose global filters and route level filter chains easily: the route level chain runs
+  exactly where the ``filter_chain`` filter sits in the ``http_filters`` list, so global filters
+  before and after it keep their positions.
+* supports multiple route level chains by configuring multiple ``filter_chain`` filter entries in
+  ``http_filters``, for example one before the global authentication filter and another one after
+  it.
+* allows adding a new filter to the chain for a specific route by only updating the route
+  configuration, without touching ``http_filters`` and draining downstream connections.
+
+See the :ref:`filter chain filter <config_http_filters_filter_chain>` documentation for more
+details and example configurations.
+
+.. _arch_overview_http_filters_disabled_flag_based_filter_chain:
+
+Disabled flag based route filter chain
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Before the filter chain filter was introduced, route based filter chains could be simulated by
+disabling or enabling filters in the ``http_filters`` chain for specific routes. This still works
+and is fine if it meets your requirements. There are two different modes for this:
 
 * Disabling a filter in the filter chain for specific routes.
 * Overriding a filter in the filter chain that is disabled by default and enabling it for specific
@@ -193,23 +233,26 @@ per filter config map in the route configuration. See the
 
 For example, given following HTTP filter config:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: buffer
-    typed_config: { ... }
-  - name: lua
-    typed_config: { ... }
+.. yamlinclude:: _include/http-filters-route-disable.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=buffer]
+       [name=lua]
 
 Both the ``buffer`` and ``lua`` filters are enabled by default. If we want to disable the ``buffer`` filter
 for a specific route, we can set the per filter config map in the route configuration:
 
-.. code-block:: yaml
-
-  typed_per_filter_config:
-    buffer:
-      "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
-      disabled: true
+.. yamlinclude:: _include/http-filters-route-disable.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0].typed_per_filter_config
 
 In addition, we can set a filter to be disabled by default by setting the :ref:`disabled field
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpFilter.disabled>`
@@ -217,26 +260,37 @@ in the HttpFilter configuration and then enable it for specific routes if needed
 
 For example, given following HTTP filter config:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: buffer
-    typed_config: { ... }
-    disabled: true
-  - name: lua
-    typed_config: { ... }
-    disabled: true
+.. yamlinclude:: _include/http-filters-route-enable.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=buffer].disabled
+       [name=lua].disabled
 
 Both the ``buffer`` and ``lua`` filters are disabled by default. If we want to enable one of them
 for a specific route, we can set per filter config map in the route configuration:
 
-.. code-block:: yaml
-
-  typed_per_filter_config:
-    lua:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute
-      name: my_lua_script
+.. yamlinclude:: _include/http-filters-route-enable.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0].typed_per_filter_config
 
 
 Legitimate route-specific configuration for filter (like the above ``lua`` filter) is valid way to
 enable the filter for the route.
+
+Note that this approach has the following limitations:
+
+* It requires the filters to support route level filter configuration to override the filter
+  configuration in ``http_filters``, or all routes will share the same configuration.
+* If we want to add a new filter to the chain for a specific route, we still need to update
+  ``http_filters`` and drain downstream connections.
+
+The :ref:`filter chain filter <config_http_filters_filter_chain>` has no such limitations and is
+the suggested way to configure route based filter chains.

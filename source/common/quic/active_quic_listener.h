@@ -1,5 +1,6 @@
 #pragma once
 
+#include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/config/listener/v3/quic_config.pb.h"
 #include "envoy/network/connection_handler.h"
 #include "envoy/network/listener.h"
@@ -14,6 +15,7 @@
 #include "source/common/quic/envoy_quic_proof_source_factory_interface.h"
 #include "source/common/quic/envoy_quic_server_preferred_address_config_factory.h"
 #include "source/common/runtime/runtime_protos.h"
+#include "source/common/tls/cert_compression.h"
 #include "source/server/active_udp_listener.h"
 
 #include "quiche/quic/core/quic_packet_writer.h"
@@ -30,20 +32,19 @@ public:
   // TODO(bencebeky): Tune this value.
   static constexpr size_t kNumSessionsToCreatePerLoop = 16;
 
-  ActiveQuicListener(Runtime::Loader& runtime, uint32_t worker_index, uint32_t concurrency,
-                     Event::Dispatcher& dispatcher, Network::UdpConnectionHandler& parent,
-                     Network::SocketSharedPtr&& listen_socket,
-                     Network::ListenerConfig& listener_config, const quic::QuicConfig& quic_config,
-                     bool kernel_worker_routing,
-                     const envoy::config::core::v3::RuntimeFeatureFlag& enabled,
-                     QuicStatNames& quic_stat_names,
-                     uint32_t packets_to_read_to_connection_count_ratio,
-                     EnvoyQuicCryptoServerStreamFactoryInterface& crypto_server_stream_factory,
-                     EnvoyQuicProofSourceFactoryInterface& proof_source_factory,
-                     QuicConnectionIdGeneratorPtr&& cid_generator,
-                     QuicConnectionIdWorkerSelector worker_selector,
-                     EnvoyQuicConnectionDebugVisitorFactoryInterfaceOptRef debug_visitor_factory,
-                     bool reject_new_connections = false, bool enable_session_idle_list = false);
+  ActiveQuicListener(
+      Runtime::Loader& runtime, uint32_t worker_index, uint32_t concurrency,
+      Event::Dispatcher& dispatcher, Network::UdpConnectionHandler& parent,
+      Network::SocketSharedPtr&& listen_socket, Network::ListenerConfig& listener_config,
+      const quic::QuicConfig& quic_config, bool kernel_worker_routing,
+      const envoy::config::core::v3::RuntimeFeatureFlag& enabled, QuicStatNames& quic_stat_names,
+      uint32_t packets_to_read_to_connection_count_ratio,
+      EnvoyQuicCryptoServerStreamFactoryInterface& crypto_server_stream_factory,
+      EnvoyQuicProofSourceFactoryInterface& proof_source_factory,
+      QuicConnectionIdGeneratorPtr&& cid_generator, QuicConnectionIdWorkerSelector worker_selector,
+      EnvoyQuicConnectionDebugVisitorFactoryInterfaceOptRef debug_visitor_factory,
+      const Extensions::TransportSockets::Tls::CertCompression::Algorithms& cert_compression,
+      bool reject_new_connections = false, bool enable_session_idle_list = false);
 
   ~ActiveQuicListener() override;
 
@@ -122,10 +123,12 @@ using ActiveQuicListenerPtr = std::unique_ptr<ActiveQuicListener>;
 class ActiveQuicListenerFactory : public Network::ActiveUdpListenerFactory,
                                   Logger::Loggable<Logger::Id::quic> {
 public:
-  ActiveQuicListenerFactory(const envoy::config::listener::v3::QuicProtocolOptions& config,
-                            uint32_t concurrency, QuicStatNames& quic_stat_names,
-                            ProtobufMessage::ValidationVisitor& validation_visitor,
-                            Server::Configuration::ListenerFactoryContext& context);
+  ActiveQuicListenerFactory(
+      const envoy::config::listener::v3::QuicProtocolOptions& config, uint32_t concurrency,
+      QuicStatNames& quic_stat_names, ProtobufMessage::ValidationVisitor& validation_visitor,
+      Server::Configuration::ListenerFactoryContext& context,
+      const Extensions::TransportSockets::Tls::CertCompression::Algorithms& cert_compression,
+      absl::Status& creation_status);
 
   // Network::ActiveUdpListenerFactory.
   Network::ConnectionHandler::ActiveUdpListenerPtr
@@ -135,12 +138,25 @@ public:
                           Event::Dispatcher& dispatcher, Network::ListenerConfig& config) override;
   bool isTransportConnectionless() const override { return false; }
   const Network::Socket::OptionsSharedPtr& socketOptions() const override { return options_; }
+  absl::Status initializeCidGeneratorAndWorkerRouting();
+  absl::Status initializeWorkerRouting(
+      absl::Span<const Network::ListenSocketFactoryPtr> socket_factories) override;
 
   static void setDisableKernelBpfPacketRoutingForTest(bool val) {
     disable_kernel_bpf_packet_routing_for_test_ = val;
   }
 
+  static absl::StatusOr<Extensions::TransportSockets::Tls::CertCompression::Algorithms>
+  certCompressionForListener(const envoy::config::listener::v3::Listener& config,
+                             ProtobufMessage::ValidationVisitor& validation_visitor);
+
+  const Extensions::TransportSockets::Tls::CertCompression::Algorithms& certCompression() const {
+    return cert_compression_;
+  }
+
 protected:
+  const Extensions::TransportSockets::Tls::CertCompression::Algorithms cert_compression_;
+
   virtual Network::ConnectionHandler::ActiveUdpListenerPtr createActiveQuicListener(
       Runtime::Loader& runtime, uint32_t worker_index, uint32_t concurrency,
       Event::Dispatcher& dispatcher, Network::UdpConnectionHandler& parent,
@@ -155,10 +171,10 @@ protected:
 private:
   friend class ActiveQuicListenerFactoryPeer;
 
-  std::optional<std::reference_wrapper<EnvoyQuicCryptoServerStreamFactoryInterface>>
-      crypto_server_stream_factory_;
-  std::optional<std::reference_wrapper<EnvoyQuicProofSourceFactoryInterface>> proof_source_factory_;
+  OptRef<EnvoyQuicCryptoServerStreamFactoryInterface> crypto_server_stream_factory_;
+  OptRef<EnvoyQuicProofSourceFactoryInterface> proof_source_factory_;
   EnvoyQuicConnectionDebugVisitorFactoryInterfacePtr connection_debug_visitor_factory_;
+  envoy::config::core::v3::TypedExtensionConfig cid_generator_config_;
   EnvoyQuicConnectionIdGeneratorFactoryPtr quic_cid_generator_factory_;
   EnvoyQuicServerPreferredAddressConfigPtr server_preferred_address_config_;
   quic::QuicConfig quic_config_;

@@ -94,7 +94,8 @@ public:
    * @param contexts the store context
    * @param handshaker_provides_certificates whether or not a handshaker implementation provides
    * certificates itself.
-   * @param scope the stats scope.
+   * @param scope the scope of the stats of the validator's CA certificates, the same as the one
+   * given to CertValidatorFactory::createCertValidator().
    * @return the ssl verification mode flag or an error if initialization failed.
    */
   virtual absl::StatusOr<int> initializeSslContexts(std::vector<SSL_CTX*> contexts,
@@ -115,9 +116,16 @@ public:
                                         uint8_t hash_buffer[EVP_MAX_MD_SIZE],
                                         unsigned hash_length) PURE;
 
+  /**
+   * @return whether downstream sessions may be resumed. This must return false if whether a peer
+   * certificate is accepted can change without this validator being recreated, or can depend on
+   * per-connection state, since neither is reflected in `updateDigestForSessionId()`.
+   */
+  virtual bool supportsSessionResumption() const { return true; }
+
   virtual std::optional<uint32_t> daysUntilFirstCertExpires() const PURE;
   virtual std::string getCaFileName() const PURE;
-  virtual Envoy::Ssl::CertificateDetailsPtr getCaCertInformation() const PURE;
+  virtual std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const PURE;
 };
 
 using CertValidatorPtr = std::unique_ptr<CertValidator>;

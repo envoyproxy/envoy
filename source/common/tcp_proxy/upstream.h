@@ -218,6 +218,7 @@ public:
   // GenericUpstream
   bool readDisable(bool disable) override;
   void encodeData(Buffer::Instance& data, bool end_stream) override;
+  bool accountsForUpstreamBytes() const override { return true; }
   void addBytesSentCallback(Network::Connection::BytesSentCb cb) override;
   Tcp::ConnectionPool::ConnectionData* onDownstreamEvent(Network::ConnectionEvent event,
                                                          absl::string_view details = "") override;
@@ -259,7 +260,8 @@ private:
       bool is_valid_response = parent_.isValidResponse(*headers);
       const uint64_t response_code = Http::Utility::getResponseStatus(*headers);
       parent_.config_.propagateResponseHeaders(std::move(headers),
-                                               parent_.downstream_info_.filterState());
+                                               parent_.downstream_info_.filterState(),
+                                               is_valid_response && !end_stream);
       if (!is_valid_response || end_stream) {
         parent_.tunnel_response_status_ = response_code;
         if (parent_.conn_pool_callbacks_ != nullptr) {
@@ -322,6 +324,7 @@ public:
   void setRouterUpstreamRequest(UpstreamRequestPtr);
   void newStream(GenericConnectionPoolCallbacks& callbacks);
   void encodeData(Buffer::Instance& data, bool end_stream) override;
+  bool accountsForUpstreamBytes() const override { return true; }
   Tcp::ConnectionPool::ConnectionData* onDownstreamEvent(Network::ConnectionEvent event,
                                                          absl::string_view details = "") override;
   bool isValidResponse(const Http::ResponseHeaderMap&);
@@ -372,6 +375,10 @@ public:
   bool downstreamResponseStarted() const override { return false; }
   bool downstreamEndStream() const override { return false; }
   uint32_t attemptCount() const override { return 0; }
+  // TODO(rblaze): Route upstream HTTP filter local replies through the upstream filter chain for
+  // TCP tunneling in a follow-up PR. Currently the local reply goes to the decoder filter callbacks
+  // of the TCP proxy filter instead.
+  bool routeUpstreamLocalReplyThroughFilterChain() const override { return false; }
   uint64_t tunnelResponseStatus() const { return tunnel_response_status_; }
 
 protected:
@@ -395,7 +402,8 @@ private:
       bool is_valid_response = parent_.isValidResponse(*headers);
       const uint64_t response_code = Http::Utility::getResponseStatus(*headers);
       parent_.config_.propagateResponseHeaders(std::move(headers),
-                                               parent_.downstream_info_.filterState());
+                                               parent_.downstream_info_.filterState(),
+                                               is_valid_response && !end_stream);
       if (!is_valid_response || end_stream) {
         parent_.tunnel_response_status_ = response_code;
         if (parent_.conn_pool_callbacks_ != nullptr) {

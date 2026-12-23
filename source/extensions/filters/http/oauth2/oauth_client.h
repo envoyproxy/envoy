@@ -12,6 +12,7 @@
 #include "source/common/http/headers.h"
 #include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/filters/http/oauth2/oauth.h"
 
 namespace Envoy {
@@ -66,6 +67,8 @@ public:
 
 class OAuth2ClientImpl : public OAuth2Client, Logger::Loggable<Logger::Id::oauth2> {
 public:
+  // `uri` is owned by the filter config, which outlives the client, so it is referenced rather
+  // than copied: copying the proto message on every client creation is not free.
   OAuth2ClientImpl(Upstream::ClusterManager& cm, const HttpUri& uri,
                    Router::RetryPolicyConstSharedPtr retry_policy,
                    const std::chrono::seconds default_expires_in)
@@ -105,7 +108,7 @@ private:
   Http::StreamDecoderFilterCallbacks* decoder_callbacks_{nullptr};
 
   Upstream::ClusterManager& cm_;
-  const HttpUri uri_;
+  const HttpUri& uri_;
   const Router::RetryPolicyConstSharedPtr retry_policy_;
   const std::chrono::seconds default_expires_in_;
 
@@ -134,7 +137,9 @@ private:
   void handleRefreshTokenFailure(bool is_request_dispatched);
 
   Http::RequestMessagePtr createPostRequest() {
-    auto request = Http::Utility::prepareHeaders(uri_);
+    auto request = Http::Utility::prepareHeaders(
+        uri_, Runtime::runtimeFeatureEnabled(
+                  "envoy.reloadable_features.oauth2_use_scheme_from_token_endpoint_uri"));
     request->headers().setReferenceMethod(Http::Headers::get().MethodValues.Post);
     request->headers().setReferenceContentType(
         Http::Headers::get().ContentTypeValues.FormUrlEncoded);

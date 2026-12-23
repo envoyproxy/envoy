@@ -43,6 +43,10 @@ public:
   compliancePolicy() const override {
     return compliance_policy_;
   }
+  const envoy::extensions::transport_sockets::tls::v3::CertificateCompression&
+  certificateCompression() const override {
+    return certificate_compression_;
+  }
   // TODO(htuch): This needs to be made const again and/or zero copy and/or callers fixed.
   std::vector<std::reference_wrapper<const Envoy::Ssl::TlsCertificateConfig>>
   tlsCertificates() const override {
@@ -57,8 +61,12 @@ public:
   certificateValidationContext() const override {
     return validation_context_config_.get();
   }
+  bool validationContextConfigured() const override {
+    return certificate_validation_context_provider_.provider_ != nullptr;
+  }
   unsigned minProtocolVersion() const override { return min_protocol_version_; };
   unsigned maxProtocolVersion() const override { return max_protocol_version_; };
+  std::optional<uint32_t> maxSendFragment() const override { return max_send_fragment_; }
   const Network::Address::IpList& tlsKeyLogLocal() const override { return *tls_keylog_local_; };
   const Network::Address::IpList& tlsKeyLogRemote() const override { return *tls_keylog_remote_; };
   const std::string& tlsKeyLogPath() const override { return tls_keylog_path_; };
@@ -93,6 +101,11 @@ protected:
                     const std::string& default_cipher_suites, const std::string& default_curves,
                     Server::Configuration::TransportSocketFactoryContext& factory_context,
                     absl::Status& creation_status);
+
+  // The DEFAULT_CURVES* constants of the client and server contexts end with P-384. This removes it
+  // when envoy.reloadable_features.p384_default_ecdh_curves is disabled.
+  static std::string maybeRemoveP384(const std::string& default_curves);
+
   Api::Api& api_;
   const Server::Options& options_;
   Singleton::Manager& singleton_manager_;
@@ -126,6 +139,7 @@ private:
   Envoy::Common::CallbackHandlePtr cvc_validation_callback_handle_;
   const unsigned min_protocol_version_;
   const unsigned max_protocol_version_;
+  const std::optional<uint32_t> max_send_fragment_;
 
   Ssl::HandshakerFactoryCb handshaker_factory_cb_;
   Ssl::HandshakerCapabilities capabilities_;
@@ -137,6 +151,8 @@ private:
   const std::optional<
       envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy>
       compliance_policy_;
+  const envoy::extensions::transport_sockets::tls::v3::CertificateCompression
+      certificate_compression_;
 };
 
 class ClientContextConfigImpl : public ContextConfigImpl, public Envoy::Ssl::ClientContextConfig {
@@ -144,7 +160,9 @@ public:
   static const std::string DEFAULT_CIPHER_SUITES;
   static const std::string DEFAULT_CIPHER_SUITES_FIPS;
   static const std::string DEFAULT_CURVES;
+  static const std::string DEFAULT_CURVES_NO_PQC;
   static const std::string DEFAULT_CURVES_FIPS;
+  static const std::string DEFAULT_CURVES_FIPS_NO_PQC;
 
   static absl::StatusOr<std::unique_ptr<ClientContextConfigImpl>>
   create(const envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& config,
@@ -172,6 +190,7 @@ private:
 
   static const unsigned DEFAULT_MIN_VERSION;
   static const unsigned DEFAULT_MAX_VERSION;
+  static const unsigned DEFAULT_MAX_VERSION_LEGACY;
 
   const std::string server_name_indication_;
   const bool auto_host_sni_ : 1;

@@ -27,6 +27,10 @@ MockClientContextConfig::MockClientContextConfig() {
 
   ON_CALL(*this, serverNameIndication()).WillByDefault(testing::ReturnRef(sni_));
   ON_CALL(*this, cipherSuites()).WillByDefault(testing::ReturnRef(ciphers_));
+  ON_CALL(*this, ecdhCurves()).WillByDefault(testing::ReturnRef(curves_));
+  ON_CALL(*this, minProtocolVersion()).WillByDefault(testing::Return(0));
+  ON_CALL(*this, maxProtocolVersion()).WillByDefault(testing::Return(0));
+  ON_CALL(*this, maxSendFragment()).WillByDefault(testing::Return(std::nullopt));
   ON_CALL(*this, capabilities()).WillByDefault(testing::Return(capabilities_));
   ON_CALL(*this, alpnProtocols()).WillByDefault(testing::ReturnRef(alpn_));
   ON_CALL(*this, signatureAlgorithms()).WillByDefault(testing::ReturnRef(sigalgs_));
@@ -34,6 +38,8 @@ MockClientContextConfig::MockClientContextConfig() {
   ON_CALL(*this, tlsKeyLogRemote()).WillByDefault(testing::ReturnRef(iplist_));
   ON_CALL(*this, tlsKeyLogPath()).WillByDefault(testing::ReturnRef(path_));
   ON_CALL(*this, compliancePolicy()).WillByDefault(testing::Return(std::nullopt));
+  ON_CALL(*this, certificateCompression())
+      .WillByDefault(testing::ReturnRef(certificate_compression_));
 }
 MockClientContextConfig::~MockClientContextConfig() = default;
 
@@ -42,6 +48,10 @@ MockServerContextConfig::MockServerContextConfig() {
   capabilities_.provides_sigalgs = true;
 
   ON_CALL(*this, cipherSuites()).WillByDefault(testing::ReturnRef(ciphers_));
+  ON_CALL(*this, ecdhCurves()).WillByDefault(testing::ReturnRef(curves_));
+  ON_CALL(*this, minProtocolVersion()).WillByDefault(testing::Return(0));
+  ON_CALL(*this, maxProtocolVersion()).WillByDefault(testing::Return(0));
+  ON_CALL(*this, maxSendFragment()).WillByDefault(testing::Return(std::nullopt));
   ON_CALL(*this, capabilities()).WillByDefault(testing::Return(capabilities_));
   ON_CALL(*this, alpnProtocols()).WillByDefault(testing::ReturnRef(alpn_));
   ON_CALL(*this, signatureAlgorithms()).WillByDefault(testing::ReturnRef(sigalgs_));
@@ -50,6 +60,8 @@ MockServerContextConfig::MockServerContextConfig() {
   ON_CALL(*this, tlsKeyLogRemote()).WillByDefault(testing::ReturnRef(iplist_));
   ON_CALL(*this, tlsKeyLogPath()).WillByDefault(testing::ReturnRef(path_));
   ON_CALL(*this, compliancePolicy()).WillByDefault(testing::Return(std::nullopt));
+  ON_CALL(*this, certificateCompression())
+      .WillByDefault(testing::ReturnRef(certificate_compression_));
   ON_CALL(*this, serverNames()).WillByDefault(testing::ReturnRef(server_names_));
 }
 MockServerContextConfig::~MockServerContextConfig() = default;

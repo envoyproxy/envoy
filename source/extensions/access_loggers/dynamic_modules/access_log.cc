@@ -36,12 +36,7 @@ DynamicModuleAccessLog::DynamicModuleAccessLog(AccessLog::FilterPtr&& filter,
       auto concurrency = context->options().concurrency();
       worker_index = concurrency; // Set main/test thread on free index.
     } else {
-      const std::string& worker_name = dispatcher.name();
-      auto pos = worker_name.find_first_of('_');
-      ENVOY_BUG(pos != std::string::npos, "worker name is not in expected format worker_{index}");
-      if (!absl::SimpleAtoi(worker_name.substr(pos + 1), &worker_index)) {
-        IS_ENVOY_BUG("failed to parse worker index from name");
-      }
+      worker_index = dispatcher.workerId().value_or(0);
     }
     // Create a thread-local logger wrapper first, then pass it to the module.
     auto tl_logger = std::make_shared<ThreadLocalLogger>(nullptr, config, worker_index);
@@ -58,6 +53,10 @@ void DynamicModuleAccessLog::emitLog(const Formatter::Context& context,
     return;
   }
 
+  // The module can trigger a nested log from its log callback, so the context of the outer log is
+  // restored afterwards.
+  const Formatter::Context* const outer_log_context = tl_logger.log_context_;
+  const StreamInfo::StreamInfo* const outer_stream_info = tl_logger.stream_info_;
   tl_logger.log_context_ = &context;
   tl_logger.stream_info_ = &stream_info;
 
@@ -67,8 +66,8 @@ void DynamicModuleAccessLog::emitLog(const Formatter::Context& context,
   // Invoke the module's log callback with the context pointer.
   config_->on_logger_log_(tl_logger.thisAsVoidPtr(), tl_logger.logger_, abi_log_type);
 
-  tl_logger.log_context_ = nullptr;
-  tl_logger.stream_info_ = nullptr;
+  tl_logger.log_context_ = outer_log_context;
+  tl_logger.stream_info_ = outer_stream_info;
 }
 
 } // namespace DynamicModules

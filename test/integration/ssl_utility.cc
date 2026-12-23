@@ -27,6 +27,10 @@ void initializeUpstreamTlsContextConfig(
     const ClientSslTransportOptions& options,
     envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& tls_context,
     bool connect_to_upstream) {
+  if (options.certificate_compression_.has_value()) {
+    *tls_context.mutable_common_tls_context()->mutable_certificate_compression() =
+        *options.certificate_compression_;
+  }
   const std::string rundir = TestEnvironment::runfilesDirectory();
   if (connect_to_upstream) {
     tls_context.mutable_common_tls_context()
@@ -53,6 +57,9 @@ void initializeUpstreamTlsContextConfig(
       key = rundir + "/test/common/tls/test_data/expired_spiffe_san_key.pem";
     } else if (options.client_with_intermediate_cert_) {
       chain = rundir + "/test/config/integration/certs/client2_chain.pem";
+      key = rundir + "/test/config/integration/certs/client2key.pem";
+    } else if (options.client_cert_without_intermediates_) {
+      chain = rundir + "/test/config/integration/certs/client2cert.pem";
       key = rundir + "/test/config/integration/certs/client2key.pem";
     } else {
       chain = rundir + "/test/config/integration/certs/clientcert.pem";
@@ -164,9 +171,10 @@ createUpstreamSslContext(ContextManager& context_manager, Api::Api& api, bool us
   return *config_factory.createTransportSocketFactory(quic_config, mock_factory_ctx, server_names);
 }
 
-Network::DownstreamTransportSocketFactoryPtr createFakeUpstreamSslContext(
-    const std::string& upstream_cert_name, ContextManager& context_manager,
-    Server::Configuration::TransportSocketFactoryContext& factory_context) {
+Network::DownstreamTransportSocketFactoryPtr
+createFakeUpstreamSslContext(const std::string& upstream_cert_name, ContextManager& context_manager,
+                             Server::Configuration::TransportSocketFactoryContext& factory_context,
+                             Stats::Scope& stats_scope) {
   envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
   auto* common_tls_context = tls_context.mutable_common_tls_context();
   auto* tls_cert = common_tls_context->add_tls_certificates();
@@ -179,7 +187,7 @@ Network::DownstreamTransportSocketFactoryPtr createFakeUpstreamSslContext(
       tls_context, factory_context, {}, false);
 
   return *Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
-      std::move(cfg), context_manager, factory_context.serverFactoryContext().serverScope());
+      std::move(cfg), context_manager, stats_scope);
 }
 Network::Address::InstanceConstSharedPtr getSslAddress(const Network::Address::IpVersion& version,
                                                        int port) {

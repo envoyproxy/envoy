@@ -61,6 +61,14 @@ public:
   virtual const CertificateValidationContextConfig* certificateValidationContext() const PURE;
 
   /**
+   * @return true if a certificate validation context is configured. Unlike
+   * certificateValidationContext(), which is null until a validation context delivered over SDS
+   * has been downloaded, this reflects the configuration itself and never changes, so it is safe
+   * to read from any thread.
+   */
+  virtual bool validationContextConfigured() const PURE;
+
+  /**
    * @return The minimum TLS protocol version to negotiate.
    */
   virtual unsigned minProtocolVersion() const PURE;
@@ -69,6 +77,12 @@ public:
    * @return The maximum TLS protocol version to negotiate.
    */
   virtual unsigned maxProtocolVersion() const PURE;
+
+  /**
+   * @return the maximum number of plaintext bytes in each TLS record sent, or nullopt to use the
+   * TLS library default of 16384.
+   */
+  virtual std::optional<uint32_t> maxSendFragment() const PURE;
 
   /**
    * @return true if the ContextConfig is able to provide secrets to create SSL context,
@@ -124,6 +138,9 @@ public:
   virtual std::optional<
       envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy>
   compliancePolicy() const PURE;
+
+  virtual const envoy::extensions::transport_sockets::tls::v3::CertificateCompression&
+  certificateCompression() const PURE;
 };
 
 class ClientContextConfig : public virtual ContextConfig {

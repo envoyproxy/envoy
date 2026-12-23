@@ -221,7 +221,43 @@ TEST(ZipkinSpanContextExtractorTest, Empty) {
                             "Invalid input: empty");
 }
 
+TEST(ZipkinSpanContextExtractorTest, MultipleHeaderIdBounds) {
+  Tracing::TestTraceContextImpl request_headers{
+      {"x-b3-traceid", "FFFFFFFFFFFFFFFF8000000000000000"},
+      {"x-b3-spanid", "a"},
+      {"x-b3-parentspanid", ""}};
+  SpanContextExtractor extractor(request_headers);
+  const auto context = extractor.extractSpanContext(true);
+  ASSERT_TRUE(context.second);
+  EXPECT_EQ(UINT64_MAX, context.first.traceIdHigh());
+  EXPECT_EQ(0x8000000000000000, context.first.traceId());
+  EXPECT_EQ(10, context.first.id());
+  EXPECT_EQ(0, context.first.parentId());
+
+  request_headers.set("x-b3-parentspanid", "ffffffffffffffff");
+  EXPECT_EQ(UINT64_MAX, extractor.extractSpanContext(true).first.parentId());
+
+  request_headers.set("x-b3-parentspanid", "10000000000000000");
+  EXPECT_THROW_WITH_MESSAGE(extractor.extractSpanContext(true), ExtractorException,
+                            "Invalid parent span id 10000000000000000");
+}
+
 TEST(ZipkinSpanContextExtractorTest, InvalidInput) {
+  const std::string invalid_ids[] = {std::string("01234567\0abcdef0", 16), "0x0123456789abcd",
+                                     " 123456789abcdef", "+123456789abcdef", "-123456789abcdef"};
+  for (const auto& id : invalid_ids) {
+    SCOPED_TRACE(id);
+    Tracing::TestTraceContextImpl single{{"b3", fmt::format("{}-{}", trace_id, id)}};
+    EXPECT_THROW(SpanContextExtractor(single).extractSpanContext(true), ExtractorException);
+
+    Tracing::TestTraceContextImpl multi{{"x-b3-traceid", id}, {"x-b3-spanid", span_id}};
+    EXPECT_THROW(SpanContextExtractor(multi).extractSpanContext(true), ExtractorException);
+
+    multi.set("x-b3-traceid", trace_id);
+    multi.set("x-b3-spanid", id);
+    EXPECT_THROW(SpanContextExtractor(multi).extractSpanContext(true), ExtractorException);
+  }
+
   {
     Tracing::TestTraceContextImpl request_headers{
         {"x-b3-traceid", trace_id_high + trace_id.substr(0, 15) + "!"}, {"x-b3-spanid", span_id}};
@@ -626,6 +662,32 @@ TEST(ZipkinSpanContextExtractorTest, W3CFallbackWithMalformedTraceparent) {
   SpanContextExtractor extractor3(request_headers3, true);
   auto context3 = extractor3.extractSpanContext(true);
   EXPECT_FALSE(context3.second);
+}
+
+TEST(ZipkinSpanContextExtractorTest, B3SingleFormatUsed) {
+  Tracing::TestTraceContextImpl request_headers{
+      {"b3", fmt::format("{}-{}-1-{}", trace_id, span_id, parent_id)}};
+  SpanContextExtractor extractor(request_headers);
+  EXPECT_FALSE(extractor.b3SingleFormatUsed());
+  auto context = extractor.extractSpanContext(true);
+  EXPECT_TRUE(context.second);
+  EXPECT_TRUE(extractor.b3SingleFormatUsed());
+
+  // Sampling state only: no span context, but the B3 single format is still used.
+  Tracing::TestTraceContextImpl request_headers2{{"b3", "0"}};
+  SpanContextExtractor extractor2(request_headers2);
+  auto context2 = extractor2.extractSpanContext(true);
+  EXPECT_FALSE(context2.second);
+  EXPECT_TRUE(extractor2.b3SingleFormatUsed());
+}
+
+TEST(ZipkinSpanContextExtractorTest, B3SingleFormatNotUsedForMultipleHeaders) {
+  Tracing::TestTraceContextImpl request_headers{
+      {"x-b3-traceid", trace_id}, {"x-b3-spanid", span_id}, {"x-b3-sampled", "1"}};
+  SpanContextExtractor extractor(request_headers);
+  auto context = extractor.extractSpanContext(true);
+  EXPECT_TRUE(context.second);
+  EXPECT_FALSE(extractor.b3SingleFormatUsed());
 }
 
 } // namespace Zipkin

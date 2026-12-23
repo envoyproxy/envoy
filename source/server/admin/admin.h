@@ -71,7 +71,7 @@ class AdminImpl : public Admin,
                   Logger::Loggable<Logger::Id::admin> {
 public:
   AdminImpl(const std::string& profile_path, Server::Instance& server,
-            bool ignore_global_conn_limit);
+            bool ignore_global_conn_limit, uint32_t per_connection_buffer_limit_bytes = 0);
 
   Http::Code runCallback(Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
                          AdminStream& admin_stream);
@@ -207,6 +207,7 @@ public:
   bool shouldNormalizePath() const override { return true; }
   bool shouldMergeSlashes() const override { return true; }
   bool shouldStripTrailingHostDot() const override { return false; }
+  bool recordRouteResolutionStats() const override { return false; }
   Http::StripPortType stripPortType() const override { return Http::StripPortType::None; }
   envoy::config::core::v3::HttpProtocolOptions::HeadersWithUnderscoresAction
   headersWithUnderscoresAction() const override {
@@ -373,7 +374,7 @@ private:
       socket_create_ = true;
       return socket_;
     }
-    Network::ListenSocketFactoryPtr clone() const override { return nullptr; }
+    Network::ListenSocketFactoryPtr clone(uint32_t) const override { return nullptr; }
     void closeAllSockets() override {}
     absl::Status doFinalPreWorkerInit() override { return absl::OkStatus(); }
 
@@ -386,7 +387,7 @@ private:
   public:
     AdminListener(AdminImpl& parent, Stats::Scope& listener_scope)
         : parent_(parent), name_("admin"), scope_(listener_scope),
-          stats_(Http::ConnectionManagerImpl::generateListenerStats("http.admin.", scope_)),
+          stats_(Http::ConnectionManagerImpl::generateListenerStats(AdminStatPrefix, scope_)),
           init_manager_(nullptr), ignore_global_conn_limit_(parent.ignore_global_conn_limit_) {}
 
     // Network::ListenerConfig
@@ -397,7 +398,9 @@ private:
     }
     bool bindToPort() const override { return true; }
     bool handOffRestoredDestinationConnections() const override { return false; }
-    uint32_t perConnectionBufferLimitBytes() const override { return 0; }
+    uint32_t perConnectionBufferLimitBytes() const override {
+      return parent_.per_connection_buffer_limit_bytes_;
+    }
     std::chrono::milliseconds perConnectionBufferHighWatermarkTimeout() const override {
       return std::chrono::milliseconds::zero();
     }
@@ -473,6 +476,10 @@ private:
     const Network::FilterChainInfoSharedPtr filter_chain_info_;
   };
 
+  // The stat prefix of the admin's HTTP connection manager: its stats are 'http.admin.*' and its
+  // listener stats are 'listener.admin.http.admin.*'.
+  static constexpr absl::string_view AdminStatPrefix = "admin";
+
   Server::Instance& server_;
   const Network::ListenerInfoConstSharedPtr listener_info_;
   AdminFactoryContext factory_context_;
@@ -483,11 +490,14 @@ private:
   const bool flush_access_log_on_new_request_ = false;
   const std::optional<std::chrono::milliseconds> null_access_log_flush_interval_;
   const std::string profile_path_;
+  // http.(admin.)*
+  const Stats::ScopeSharedPtr http_scope_;
   Http::ConnectionManagerStats stats_;
   NullOverloadManager null_overload_manager_;
   // Note: this is here to essentially blackhole the tracing stats since they aren't used in the
   // Admin case.
   Stats::IsolatedStoreImpl no_op_store_;
+  const Stats::ScopeSharedPtr no_op_http_scope_;
   Http::ConnectionManagerTracingStats tracing_stats_;
   NullRouteConfigProvider route_config_provider_;
   NullScopedRouteConfigProvider scoped_route_config_provider_;
@@ -527,6 +537,7 @@ private:
   const std::optional<std::string> scheme_;
   const bool scheme_match_upstream_ = false;
   const bool ignore_global_conn_limit_;
+  const uint32_t per_connection_buffer_limit_bytes_;
   std::unique_ptr<HttpConnectionManagerProto::ProxyStatusConfig> proxy_status_config_;
   const Http::HeaderValidatorFactoryPtr header_validator_factory_;
   const absl::flat_hash_set<uint32_t> https_destination_ports_;

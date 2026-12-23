@@ -51,6 +51,7 @@ public:
   Api::IoCallUint64Result close() override;
   bool isOpen() const override;
   bool wasConnected() const override;
+  bool wasPeerFullyClosed() const override;
   Api::IoCallUint64Result readv(uint64_t max_length, Buffer::RawSlice* slices,
                                 uint64_t num_slice) override;
   Api::IoCallUint64Result read(Buffer::Instance& buffer,
@@ -128,10 +129,7 @@ public:
           (receive_data_end_stream_ ? Event::FileReadyType::Closed : 0));
     }
   }
-  void onPeerDestroy() override {
-    peer_handle_ = nullptr;
-    sent_eof_ = true;
-  }
+  void onPeerDestroy() override;
   void onPeerBufferLowWatermark() override {
     if (user_file_event_) {
       user_file_event_->activateIfEnabled(Event::FileReadyType::Write);
@@ -166,6 +164,14 @@ public:
 
   PassthroughStateSharedPtr passthroughState() override { return passthrough_state_; }
 
+  void mergeStateInto(envoy::config::core::v3::Metadata& metadata,
+                      StreamInfo::FilterState& filter_state) override {
+    // This must be called only once as the internal listener does not allow listener handoff.
+    if (passthrough_state_) {
+      passthrough_state_->mergeInto(metadata, filter_state);
+    }
+  }
+
 private:
   friend class IoHandleFactory;
   explicit IoHandleImpl(PassthroughStateSharedPtr passthrough_state = nullptr);
@@ -183,6 +189,10 @@ private:
   // pending data to drain.
   bool receive_data_end_stream_{false};
   bool receive_data_reset_{false};
+  // Set by onPeerDestroy() when the in-process peer fully closed (close(), not shutdown(WR)).
+  // Reads still drain pending data and return a normal EOF, while ConnectionImpl queries
+  // wasPeerFullyClosed() to close half-close-enabled connections cleanly after end_stream.
+  bool peer_closed_{false};
 
   // The buffer owned by this socket. This buffer is populated by the write operations of the peer
   // socket and drained by read operations of this socket.
@@ -209,12 +219,15 @@ public:
                   const StreamInfo::FilterState::Objects& filter_state_objects) override;
   void mergeInto(envoy::config::core::v3::Metadata& metadata,
                  StreamInfo::FilterState& filter_state) override;
+  void setCloseDetails(absl::string_view close_details) override;
+  absl::string_view closeDetails() const override { return close_details_; }
 
 protected:
   enum class State { Created, Initialized, Done };
   State state_{State::Created};
   std::unique_ptr<envoy::config::core::v3::Metadata> metadata_;
   StreamInfo::FilterState::Objects filter_state_objects_;
+  std::string close_details_;
 };
 
 using IoHandleImplPtr = std::unique_ptr<IoHandleImpl>;
@@ -235,7 +248,7 @@ public:
    * newly constructed PassthroughStateImpl will be used.
    */
   static std::pair<IoHandleImplPtr, IoHandleImplPtr>
-  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStatePtr state = nullptr);
+  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStateSharedPtr state = nullptr);
 };
 } // namespace UserSpace
 } // namespace IoSocket

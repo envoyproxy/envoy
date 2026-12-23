@@ -1,11 +1,15 @@
 
 common --registry=https://bcr.bazel.build/
-common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/7b38d27d192670d0ec16ef9309d875387c781de9
-
-# Java runtime configuration for bzlmod
-# Use remote JDK to avoid dependency on local Java installation
-build --java_runtime_version=remotejdk_11
-build --tool_java_runtime_version=remotejdk_11
+common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/9f53d68f97bc8e810eb87d498751b6b49b15078e
 
 # Build settings
 build --incompatible_strict_action_env
+
+
+#############################################################################
+# ci
+#############################################################################
+
+common:ci --noshow_progress
+common:ci --noshow_loading_progress
+common:ci --test_output=errors

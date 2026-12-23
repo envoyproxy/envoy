@@ -1,6 +1,6 @@
 #include "source/extensions/compression/zstd/decompressor/zstd_decompressor_impl.h"
 
-#include "source/common/runtime/runtime_features.h"
+#include <limits>
 
 namespace Envoy {
 namespace Extensions {
@@ -8,25 +8,25 @@ namespace Compression {
 namespace Zstd {
 namespace Decompressor {
 
-namespace {
-
-// How many times the output buffer is allowed to be bigger than the size of
-// accumulated input. This value is used to detect compression bombs.
-// TODO(rojkov): Re-design the Decompressor interface to handle compression
-// bombs gracefully instead of this quick solution.
-constexpr uint64_t MaxInflateRatio = 100;
-
-} // namespace
-
 ZstdDecompressorImpl::ZstdDecompressorImpl(Stats::Scope& scope, const std::string& stats_prefix,
                                            const ZstdDDictManagerPtr& ddict_manager,
-                                           uint32_t chunk_size)
+                                           uint32_t chunk_size, uint32_t max_inflate_ratio,
+                                           uint32_t max_block_size)
     : Envoy::Compression::Zstd::Common::Base(chunk_size), dctx_(ZSTD_createDCtx(), &ZSTD_freeDCtx),
-      ddict_manager_(ddict_manager), stats_(generateStats(stats_prefix, scope)) {}
+      ddict_manager_(ddict_manager), stats_(generateStats(stats_prefix, scope)),
+      max_inflate_ratio_(max_inflate_ratio), max_block_size_(max_block_size) {}
 
 void ZstdDecompressorImpl::decompress(const Buffer::Instance& input_buffer,
                                       Buffer::Instance& output_buffer) {
-  uint64_t limit = MaxInflateRatio * input_buffer.length();
+  const uint64_t input_size = input_buffer.length();
+  if (input_size == 0) {
+    return;
+  }
+  constexpr uint64_t max_output = std::numeric_limits<uint64_t>::max();
+  const uint64_t limit = max_inflate_ratio_ > (max_output - max_block_size_) / input_size
+                             ? max_output
+                             : input_size * max_inflate_ratio_ + max_block_size_;
+  const uint64_t output_start = output_buffer.length();
 
   for (const Buffer::RawSlice& input_slice : input_buffer.getRawSlices()) {
     if (input_slice.len_ > 0) {
@@ -49,14 +49,15 @@ void ZstdDecompressorImpl::decompress(const Buffer::Instance& input_buffer,
       }
 
       setInput(input_slice);
-      if (!process(output_buffer, limit)) {
+      if (!process(output_buffer, output_start, limit)) {
         return;
       }
     }
   }
 }
 
-bool ZstdDecompressorImpl::process(Buffer::Instance& output_buffer, uint64_t limit) {
+bool ZstdDecompressorImpl::process(Buffer::Instance& output_buffer, uint64_t output_start,
+                                   uint64_t limit) {
   while (input_.pos < input_.size) {
     const size_t result = ZSTD_decompressStream(dctx_.get(), &output_, &input_);
     if (isError(result)) {
@@ -67,14 +68,11 @@ bool ZstdDecompressorImpl::process(Buffer::Instance& output_buffer, uint64_t lim
 
     // Check bomb protection after every decompression step, not after the
     // entire slice is drained. This matches gzip and brotli behavior.
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.enable_compression_bomb_protection") &&
-        (output_buffer.length() > limit)) {
+    const uint64_t output_size = output_buffer.length() - output_start;
+    if (output_size > limit) {
       stats_.zstd_generic_error_.inc();
-      ENVOY_LOG(trace,
-                "excessive decompression ratio detected: output "
-                "size {} for limit {}",
-                output_buffer.length(), limit);
+      ENVOY_LOG(trace, "excessive decompression ratio detected: output size {} for limit {}",
+                output_size, limit);
       return false;
     }
   }

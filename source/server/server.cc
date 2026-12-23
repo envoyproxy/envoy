@@ -1,5 +1,6 @@
 #include "source/server/server.h"
 
+#include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <ctime>
@@ -12,11 +13,13 @@
 #include "envoy/common/time.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.validate.h"
+#include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/signal.h"
 #include "envoy/event/timer.h"
 #include "envoy/network/dns.h"
 #include "envoy/registry/registry.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/server/instance.h"
 #include "envoy/server/options.h"
@@ -30,6 +33,7 @@
 #include "source/common/common/mutex_tracer_impl.h"
 #include "source/common/common/notification.h"
 #include "source/common/common/utility.h"
+#include "source/common/config/dependent_type_urls.h"
 #include "source/common/config/utility.h"
 #include "source/common/config/well_known_names.h"
 #include "source/common/config/xds_manager_impl.h"
@@ -42,6 +46,8 @@
 #include "source/common/network/socket_interface.h"
 #include "source/common/network/socket_interface_impl.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/breaking_changes.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/common/runtime/runtime_impl.h"
 #include "source/common/runtime/runtime_keys.h"
 #include "source/common/signal/fatal_error_handler.h"
@@ -58,6 +64,8 @@
 #include "source/server/listener_manager_factory.h"
 #include "source/server/regex_engine.h"
 #include "source/server/utils.h"
+
+#include "absl/flags/flag.h"
 
 namespace Envoy {
 namespace Server {
@@ -97,8 +105,9 @@ InstanceBase::InstanceBase(Init::Manager& init_manager, const Options& options,
           process_context ? ProcessContextOptRef(std::ref(*process_context)) : std::nullopt,
           watermark_factory)),
       dispatcher_(api_->allocateDispatcher("main_thread")),
-      access_log_manager_(options.fileFlushIntervalMsec(), options.fileFlushMinSizeKB(), *api_,
-                          *dispatcher_, access_log_lock, store),
+      access_log_manager_(options.fileFlushIntervalMsec(), options.fileFlushMinSizeKB(),
+                          options.fileBufferMaxSizeKB(), *api_, *dispatcher_, access_log_lock,
+                          store),
       handler_(getHandler(*dispatcher_)), worker_factory_(thread_local_, *api_, hooks),
       mutex_tracer_(options.mutexTracingEnabled() ? &Envoy::MutexTracerImpl::getOrCreateTracer()
                                                   : nullptr),
@@ -133,6 +142,8 @@ InstanceBase::~InstanceBase() {
   ENVOY_LOG(debug, "destroyed listener manager");
   dispatcher_->shutdown();
   ENVOY_LOG(debug, "shut down dispatcher");
+
+  ExtensibleRuntime::ProviderSingleton::clear();
 
 #ifdef ENVOY_PERFETTO
   if (tracing_session_ != nullptr) {
@@ -178,60 +189,104 @@ void InstanceBase::failHealthcheck(bool fail) {
   server_stats_->live_.set(live_.load());
 }
 
-MetricSnapshotImpl::MetricSnapshotImpl(Stats::Store& store,
-                                       Upstream::ClusterManager& cluster_manager,
-                                       TimeSource& time_source) {
-  store.forEachSinkedCounter(
-      [this](std::size_t size) {
-        snapped_counters_.reserve(size);
-        counters_.reserve(size);
-      },
-      [this](Stats::Counter& counter) {
-        snapped_counters_.push_back(Stats::CounterSharedPtr(&counter));
-        counters_.push_back({counter.latch(), counter});
-      });
+namespace {
 
-  store.forEachSinkedGauge(
-      [this](std::size_t size) {
-        snapped_gauges_.reserve(size);
-        gauges_.reserve(size);
-      },
-      [this](Stats::Gauge& gauge) {
-        snapped_gauges_.push_back(Stats::GaugeSharedPtr(&gauge));
-        gauges_.push_back(gauge);
-      });
+// Local implementation of Stats::MetricSnapshot used to flush metrics to sinks. We could
+// potentially have a single class instance held in a static and have a clear() method to avoid some
+// vector constructions and reservations, but I'm not sure it's worth the extra complexity until it
+// shows up in perf traces.
+// TODO(mattklein123): One thing we probably want to do is switch from returning vectors of metrics
+//                     to a lambda based callback iteration API. This would require less vector
+//                     copying and probably be a cleaner API in general.
+class MetricSnapshotImpl : public Stats::MetricSnapshot {
+public:
+  // MetricSnapshotImpl captures a snapshot of metrics by latching the delta usage.
+  explicit MetricSnapshotImpl(Stats::Store& store, Upstream::ClusterManager& cluster_manager,
+                              TimeSource& time_source) {
+    store.forEachSinkedCounter(
+        [this](std::size_t size) {
+          snapped_counters_.reserve(size);
+          counters_.reserve(size);
+        },
+        [this](Stats::Counter& counter) {
+          snapped_counters_.push_back(Stats::CounterSharedPtr(&counter));
+          counters_.push_back({counter.latch(), counter});
+        });
 
-  store.forEachSinkedHistogram(
-      [this](std::size_t size) {
-        snapped_histograms_.reserve(size);
-        histograms_.reserve(size);
-      },
-      [this](Stats::ParentHistogram& histogram) {
-        snapped_histograms_.push_back(Stats::ParentHistogramSharedPtr(&histogram));
-        histograms_.push_back(histogram);
-      });
+    store.forEachSinkedGauge(
+        [this](std::size_t size) {
+          snapped_gauges_.reserve(size);
+          gauges_.reserve(size);
+        },
+        [this](Stats::Gauge& gauge) {
+          snapped_gauges_.push_back(Stats::GaugeSharedPtr(&gauge));
+          gauges_.push_back(gauge);
+        });
 
-  store.forEachSinkedTextReadout(
-      [this](std::size_t size) {
-        snapped_text_readouts_.reserve(size);
-        text_readouts_.reserve(size);
-      },
-      [this](Stats::TextReadout& text_readout) {
-        snapped_text_readouts_.push_back(Stats::TextReadoutSharedPtr(&text_readout));
-        text_readouts_.push_back(text_readout);
-      });
+    store.forEachSinkedHistogram(
+        [this](std::size_t size) {
+          snapped_histograms_.reserve(size);
+          histograms_.reserve(size);
+        },
+        [this](Stats::ParentHistogram& histogram) {
+          snapped_histograms_.push_back(Stats::ParentHistogramSharedPtr(&histogram));
+          histograms_.push_back(histogram);
+        });
 
-  Upstream::HostUtility::forEachHostMetric(
-      cluster_manager,
-      [this](Stats::PrimitiveCounterSnapshot&& metric) {
-        host_counters_.emplace_back(std::move(metric));
-      },
-      [this](Stats::PrimitiveGaugeSnapshot&& metric) {
-        host_gauges_.emplace_back(std::move(metric));
-      });
+    store.forEachSinkedTextReadout(
+        [this](std::size_t size) {
+          snapped_text_readouts_.reserve(size);
+          text_readouts_.reserve(size);
+        },
+        [this](Stats::TextReadout& text_readout) {
+          snapped_text_readouts_.push_back(Stats::TextReadoutSharedPtr(&text_readout));
+          text_readouts_.push_back(text_readout);
+        });
 
-  snapshot_time_ = time_source.systemTime();
-}
+    Upstream::HostUtility::forEachHostMetric(
+        cluster_manager,
+        [this](Stats::PrimitiveCounterSnapshot&& metric) {
+          host_counters_.emplace_back(std::move(metric));
+        },
+        [this](Stats::PrimitiveGaugeSnapshot&& metric) {
+          host_gauges_.emplace_back(std::move(metric));
+        });
+
+    snapshot_time_ = time_source.systemTime();
+  }
+
+  // Stats::MetricSnapshot
+  const std::vector<CounterSnapshot>& counters() override { return counters_; }
+  const std::vector<std::reference_wrapper<const Stats::Gauge>>& gauges() override {
+    return gauges_;
+  };
+  const std::vector<std::reference_wrapper<const Stats::ParentHistogram>>& histograms() override {
+    return histograms_;
+  }
+  const std::vector<std::reference_wrapper<const Stats::TextReadout>>& textReadouts() override {
+    return text_readouts_;
+  }
+  const std::vector<Stats::PrimitiveCounterSnapshot>& hostCounters() override {
+    return host_counters_;
+  }
+  const std::vector<Stats::PrimitiveGaugeSnapshot>& hostGauges() override { return host_gauges_; }
+  SystemTime snapshotTime() const override { return snapshot_time_; }
+
+private:
+  std::vector<Stats::CounterSharedPtr> snapped_counters_;
+  std::vector<CounterSnapshot> counters_;
+  std::vector<Stats::GaugeSharedPtr> snapped_gauges_;
+  std::vector<std::reference_wrapper<const Stats::Gauge>> gauges_;
+  std::vector<Stats::ParentHistogramSharedPtr> snapped_histograms_;
+  std::vector<std::reference_wrapper<const Stats::ParentHistogram>> histograms_;
+  std::vector<Stats::TextReadoutSharedPtr> snapped_text_readouts_;
+  std::vector<std::reference_wrapper<const Stats::TextReadout>> text_readouts_;
+  std::vector<Stats::PrimitiveCounterSnapshot> host_counters_;
+  std::vector<Stats::PrimitiveGaugeSnapshot> host_gauges_;
+  SystemTime snapshot_time_;
+};
+
+} // namespace
 
 void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, Stats::Store& store,
                                        Upstream::ClusterManager& cm, TimeSource& time_source) {
@@ -241,7 +296,7 @@ void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, S
   //       done so this should not be removed.
   MetricSnapshotImpl snapshot(store, cm, time_source);
   for (const auto& sink : sinks) {
-    sink->flush(snapshot);
+    sink->flush(snapshot, store.fixedTags());
   }
 }
 
@@ -285,13 +340,8 @@ void InstanceBase::updateServerStats() {
                                         parent_stats.parent_connections_);
   server_stats_->days_until_first_cert_expiring_.set(
       ssl_context_manager_->daysUntilFirstCertExpires().value_or(0));
-
-  auto secs_until_ocsp_response_expires =
-      ssl_context_manager_->secondsUntilFirstOcspResponseExpires();
-  if (secs_until_ocsp_response_expires) {
-    server_stats_->seconds_until_first_ocsp_response_expiring_.set(
-        secs_until_ocsp_response_expires.value());
-  }
+  server_stats_->seconds_until_first_ocsp_response_expiring_.set(
+      ssl_context_manager_->secondsUntilFirstOcspResponseExpires().value_or(0));
   server_stats_->state_.set(enumToInt(Utility::serverState(init_manager_.state(), !live_.load())));
   server_stats_->stats_recent_lookups_.set(
       stats_store_.symbolTable().getRecentLookups([](absl::string_view, uint64_t) {}));
@@ -303,7 +353,21 @@ void InstanceBase::flushStatsInternal() {
   ASSERT(config_.clusterManager() != nullptr);
   InstanceUtil::flushMetricsToSinks(stats_config.sinks(), stats_store_, *config_.clusterManager(),
                                     time_source_);
-  if (const auto evict_on_flush = stats_config.evictOnFlush(); evict_on_flush > 0) {
+  uint32_t evict_on_flush = stats_config.evictOnFlush();
+  if (const auto& runtime_key = stats_config.evictionIntervalRuntimeKey();
+      !runtime_key.empty() && runtime_ != nullptr) {
+    const uint64_t flush_ms = stats_config.flushInterval().count();
+    const uint64_t evict_ms =
+        runtime_->snapshot().getInteger(runtime_key, evict_on_flush * flush_ms);
+    if (flush_ms != 0 && evict_ms % flush_ms == 0 && evict_ms / flush_ms <= UINT32_MAX) {
+      evict_on_flush = evict_ms / flush_ms;
+    } else {
+      ENVOY_LOG(debug,
+                "ignoring invalid stats eviction interval {}ms from runtime key {}, using default",
+                evict_ms, runtime_key);
+    }
+  }
+  if (evict_on_flush > 0) {
     stats_eviction_counter_ = (stats_eviction_counter_ + 1) % evict_on_flush;
     if (stats_eviction_counter_ == 0) {
       stats_store_.evictUnused();
@@ -370,6 +434,29 @@ registerCustomInlineHeadersFromBootstrap(const envoy::config::bootstrap::v3::Boo
   return absl::OkStatus();
 }
 
+// The runtime guard enabling the explicit stats tags is needed before the runtime loader is
+// created, so it can ONLY be overridden by the static layers of the bootstrap, which are parsed
+// here as the runtime loader parses them; disk, admin and RTDS layers have no effect on it. As in
+// the runtime loader, a later layer overrides an earlier one and a value that is not a boolean
+// leaves the guard at its default.
+bool statsExplicitTagsEnabled(const envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+  constexpr absl::string_view key = "envoy.restart_features.enable_stats_explicit_tags";
+  const bool default_value = Runtime::runtimeFeatureEnabled(key);
+  bool enabled = default_value;
+  for (const auto& layer : bootstrap.layered_runtime().layers()) {
+    if (!layer.has_static_layer()) {
+      continue;
+    }
+    absl::Status status;
+    const Runtime::ProtoLayer proto_layer(layer.name(), layer.static_layer(), status);
+    const auto it = proto_layer.values().find(key);
+    if (status.ok() && it != proto_layer.values().end()) {
+      enabled = it->second.bool_value_.value_or(default_value);
+    }
+  }
+  return enabled;
+}
+
 } // namespace
 
 absl::Status InstanceUtil::loadBootstrapConfig(
@@ -404,6 +491,8 @@ absl::Status InstanceUtil::loadBootstrapConfig(
     bootstrap.MergeFrom(config_proto);
   }
   MessageUtil::validate(bootstrap, validation_visitor);
+  absl::SetFlag(&FLAGS_breaking_change_observability_enabled,
+                bootstrap.enable_breaking_changes_observability());
   return absl::OkStatus();
 }
 
@@ -483,15 +572,23 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // rules.
   // To keep the backwards compatibility, we only enable the explicit-tags logic if the user
   // has not specified any custom tags extraction rules and has not disabled the use of default
-  // tags.
+  // tags. Fixed value tags are added at export time and extract nothing, so they are allowed.
+  const bool stats_explicit_tags_guard = statsExplicitTagsEnabled(bootstrap_);
   {
     const auto& stats_config = bootstrap_.stats_config();
     const bool use_all_default_tags =
         !stats_config.has_use_all_default_tags() || stats_config.use_all_default_tags().value();
-    if (stats_config.stats_tags().empty() && use_all_default_tags &&
-        Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_stats_explicit_tags")) {
+    const bool only_fixed_tags = std::ranges::all_of(
+        stats_config.stats_tags(), [](const envoy::config::metrics::v3::TagSpecifier& tag) {
+          return tag.tag_value_case() == envoy::config::metrics::v3::TagSpecifier::kFixedValue;
+        });
+    const bool explicit_tags = only_fixed_tags && use_all_default_tags && stats_explicit_tags_guard;
+    if (explicit_tags) {
       stats_store_.setUseExplicitTags(true);
+      http_context_.setUseExplicitTags(true);
     }
+    // Later runtime layers may still change the guard, so this is where the mode in use is shown.
+    ENVOY_LOG(info, "stats tags mode: {}", explicit_tags ? "explicit tags" : "tag extraction");
   }
 
   if (bootstrap_.has_application_log_config()) {
@@ -666,8 +763,10 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
 
   OptRef<Server::ConfigTracker> config_tracker;
 #ifdef ENVOY_ADMIN_FUNCTIONALITY
-  auto admin_impl = std::make_shared<AdminImpl>(initial_config.admin().profilePath(), *this,
-                                                initial_config.admin().ignoreGlobalConnLimit());
+  const Configuration::Admin& admin_config = initial_config.admin();
+  auto admin_impl = std::make_shared<AdminImpl>(admin_config.profilePath(), *this,
+                                                admin_config.ignoreGlobalConnLimit(),
+                                                admin_config.perConnectionBufferLimitBytes());
 
   for (const auto& allowlisted_path : bootstrap_.admin().allow_paths()) {
     admin_impl->addAllowlistedPath(
@@ -685,6 +784,27 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // runtime keys (e.g. RuntimeUInt64).
   runtime_ = component_factory.createRuntime(*this, initial_config);
   validation_context_.setRuntime(runtime());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.enable_stats_explicit_tags") !=
+      stats_explicit_tags_guard) {
+    ENVOY_LOG(error,
+              "envoy.restart_features.enable_stats_explicit_tags can only be set in a static "
+              "layer of the bootstrap; the value set in other runtime layers is ignored and the "
+              "stats tags mode is chosen by the static layers");
+  }
+
+  if (bootstrap_.layered_runtime().has_extensible_runtime()) {
+    const auto& extensible_runtime = bootstrap_.layered_runtime().extensible_runtime();
+    auto& factory =
+        Config::Utility::getAndCheckFactory<ExtensibleRuntime::ProviderFactory>(extensible_runtime);
+    auto config = Config::Utility::translateAnyToFactoryConfig(
+        extensible_runtime.typed_config(), messageValidationContext().staticValidationVisitor(),
+        factory);
+    extensible_runtime_ = factory.createProvider(*config);
+    if (extensible_runtime_ != nullptr) {
+      ExtensibleRuntime::ProviderSingleton::clear();
+      ExtensibleRuntime::ProviderSingleton::initialize(extensible_runtime_.get());
+    }
+  }
 
   // Initialize the overload manager early so other modules can register for actions.
   auto overload_manager_or_error = createOverloadManager();
@@ -700,8 +820,9 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
     auto config = Config::Utility::translateAnyToFactoryConfig(
         bootstrap_extension.typed_config(), messageValidationContext().staticValidationVisitor(),
         factory);
-    bootstrap_extensions_.push_back(
-        factory.createBootstrapExtension(*config, serverFactoryContext()));
+    auto extension_or_error = factory.createBootstrapExtension(*config, serverFactoryContext());
+    RETURN_IF_NOT_OK_REF(extension_or_error.status());
+    bootstrap_extensions_.push_back(std::move(extension_or_error.value()));
   }
 
   // Register the fatal actions.
@@ -856,6 +977,10 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // cluster_manager_factory_ is available.
   RETURN_IF_NOT_OK(config_.initialize(bootstrap_, *this, *cluster_manager_factory_));
 
+  // All the bootstrap (static) resources have been loaded at this point, so the default message
+  // validation visitor switches to the dynamic one.
+  bootstrap_config_loaded_.store(true);
+
   // Instruct the listener manager to create the LDS provider if needed. This must be done later
   // because various items do not yet exist when the listener manager is created.
   if (bootstrap_.dynamic_resources().has_lds_config() ||
@@ -988,6 +1113,9 @@ Runtime::LoaderPtr InstanceUtil::createRuntime(Instance& server,
       server.stats(), server.api().randomGenerator(),
       server.messageValidationContext().dynamicValidationVisitor(), server.api());
   THROW_IF_NOT_OK_REF(loader.status());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.freeze_restart_features")) {
+    (*loader)->freezeRestartFeatures();
+  }
   return std::move(loader.value());
 }
 
@@ -1064,18 +1192,14 @@ RunHelper::RunHelper(Instance& instance, const Options& options, Event::Dispatch
       return;
     }
 
-    const auto type_url = Config::getTypeUrl<envoy::config::route::v3::RouteConfiguration>();
-    // Pause RDS to ensure that we don't send any requests until we've
-    // subscribed to all the RDS resources. The subscriptions happen in the init callbacks,
-    // so we pause RDS until we've completed all the callbacks.
-    Config::ScopedResume resume_rds = xds_manager.pause(type_url);
+    // Pause all Listener-dependent resource types (RDS, SRDS, VHDS, SDS) to ensure
+    // that no subscription requests are sent until all subscriptions have been registered
+    // in the init callbacks. The pause is lifted when resume goes out of scope.
+    const auto listener_type_url = Config::getTypeUrl<envoy::config::listener::v3::Listener>();
+    Config::ScopedResume resume = xds_manager.pause(Config::dependentTypeUrls(listener_type_url));
 
     ENVOY_LOG(info, "all clusters initialized. initializing init manager");
     init_manager.initialize(init_watcher_);
-
-    // Now that we're execute all the init callbacks we can resume RDS
-    // as we've subscribed to all the statically defined RDS resources.
-    // This is done by tearing down the maybe_resume_rds Cleanup object.
   });
 }
 
@@ -1096,8 +1220,6 @@ void InstanceBase::run() {
     watchdog = main_thread_guard_dog_->createWatchDog(api_->threadFactory().currentThreadId(),
                                                       "main_thread", *dispatcher_);
   }
-
-  main_dispatch_loop_started_.store(true);
 
   dispatcher_->post([this] { notifyCallbacksForStage(Stage::Startup); });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -1232,6 +1354,10 @@ void InstanceBase::notifyCallbacksForStage(Stage stage, std::function<void()> co
 ProtobufTypes::MessagePtr InstanceBase::dumpBootstrapConfig() {
   auto config_dump = std::make_unique<envoy::admin::v3::BootstrapConfigDump>();
   config_dump->mutable_bootstrap()->MergeFrom(bootstrap_);
+  // Report the live node's dynamic context, which bootstrap extensions can set via the context
+  // provider and which otherwise only appears in xDS discovery requests.
+  *config_dump->mutable_bootstrap()->mutable_node()->mutable_dynamic_parameters() =
+      localInfo().node().dynamic_parameters();
   TimestampUtil::systemClockToTimestamp(bootstrap_config_update_time_,
                                         *(config_dump->mutable_last_updated()));
   return config_dump;

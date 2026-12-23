@@ -52,12 +52,12 @@ Configuration
 A simple example of configuring the Lua HTTP filter that contains only :ref:`default source code
 <envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.default_source_code>` is as follows:
 
-.. literalinclude:: _include/lua-filter.yaml
-    :language: yaml
-    :lines: 41-53
-    :lineno-start: 41
-    :linenos:
-    :caption: :download:`lua-filter.yaml <_include/lua-filter.yaml>`
+.. yamlinclude:: _include/lua-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=lua-custom-name]
 
 By default, the Lua script defined in ``default_source_code`` will be treated as a ``default`` script. Envoy will
 execute it for every HTTP request. This ``default`` script is optional.
@@ -79,43 +79,49 @@ LuaPerRoute provides two ways of overriding the ``default`` Lua script:
 
 As a concrete example, given the following Lua filter configuration:
 
-.. literalinclude:: _include/lua-filter-override.yaml
-    :language: yaml
-    :lines: 58-76
-    :lineno-start: 58
-    :linenos:
-    :caption: :download:`lua-filter-override.yaml <_include/lua-filter-override.yaml>`
+.. yamlinclude:: _include/lua-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.lua]
 
 The HTTP Lua filter can be disabled on some virtual host, route, or weighted cluster by the
 :ref:`LuaPerRoute <envoy_v3_api_msg_extensions.filters.http.lua.v3.LuaPerRoute>` configuration as
 follows:
 
-.. literalinclude:: _include/lua-filter-override.yaml
-    :language: yaml
-    :lines: 31-34
-    :lineno-start: 31
-    :linenos:
-    :caption: :download:`lua-filter-override.yaml <_include/lua-filter-override.yaml>`
+.. yamlinclude:: _include/lua-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[1]
+       typed_per_filter_config
 
 We can also refer to a Lua script in the filter configuration by specifying a name in LuaPerRoute.
 The ``default`` Lua script will be overridden by the referenced script:
 
-.. literalinclude:: _include/lua-filter-override.yaml
-    :language: yaml
-    :lines: 40-43
-    :lineno-start: 40
-    :linenos:
-    :caption: :download:`lua-filter-override.yaml <_include/lua-filter-override.yaml>`
+.. yamlinclude:: _include/lua-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[2]
+       typed_per_filter_config
 
 Or we can define a new Lua script in the LuaPerRoute configuration directly to override the ``default``
 Lua script as follows:
 
-.. literalinclude:: _include/lua-filter-override.yaml
-    :language: yaml
-    :lines: 49-56
-    :lineno-start: 49
-    :linenos:
-    :caption: :download:`lua-filter-override.yaml <_include/lua-filter-override.yaml>`
+.. yamlinclude:: _include/lua-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[3]
+       typed_per_filter_config
 
 .. _config_http_filters_lua_package_paths:
 
@@ -170,6 +176,62 @@ well. A route which selects a script by :ref:`name
 script at all, runs in a VM belonging to the filter and already has the filter-level patterns; its
 own patterns are unused.
 
+.. _config_http_filters_lua_shared_vm_id:
+
+Sharing Lua VMs between configurations
+--------------------------------------
+
+Every configured script gets its own set of Lua VMs: one per worker thread plus one on the main
+thread. A deployment that repeats the same script across many listeners, filter chains or routes
+therefore pays for the same code many times over. Setting :ref:`shared_vm_id
+<envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.shared_vm_id>` opts a configuration into
+sharing those VMs with every other Lua configuration that sets the same id:
+
+.. yamlinclude:: _include/lua-filter-shared-vm.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.lua]
+    :emphasize: typed_config.shared_vm_id
+
+Sharing is decided per script rather than per configuration. Two configurations that agree on the
+id share a VM only for the scripts whose contents match and whose :ref:`package_paths
+<envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.package_paths>` and :ref:`package_cpaths
+<envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.package_cpaths>` match, since a script that
+resolves its ``require`` calls elsewhere does not produce an equivalent VM. The id applies to every
+script the configuration defines: the default script, the deprecated ``inline_code``, and each
+entry of :ref:`source_codes <envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.source_codes>`.
+Routes draw from the same pool, so a route setting :ref:`LuaPerRoute.shared_vm_id
+<envoy_v3_api_field_extensions.filters.http.lua.v3.LuaPerRoute.shared_vm_id>` can reuse a VM a
+filter configuration already built, and the other way around.
+
+.. attention::
+
+  A Lua VM is not only an amount of memory, it is also a set of Lua globals that outlive a
+  request. Scripts sharing a VM see each other's globals, exactly as separate requests through one
+  configuration already do. Only share VMs between configurations whose scripts are prepared for
+  that.
+
+A shared VM lives for as long as at least one configuration using it is alive. Once the last one is
+drained the VM is torn down, and the next configuration asking for that id and script builds a
+fresh one. Leaving the field unset, which is the default, keeps every configuration's scripts in
+VMs of their own.
+
+.. _config_http_filters_lua_failure_policy:
+
+Script errors
+-------------
+
+An error a script raises and does not catch is logged and counted in the ``errors``
+:ref:`statistic <config_http_filters_lua_stats>`, and the script stops running. By default the
+filter chain then continues as though the script had returned, so a request a script meant to
+reject reaches the upstream anyway. A script that makes an admission decision, such as an
+authorization check, should set :ref:`failure_policy
+<envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.failure_policy>` to ``FAIL_CLOSED``, which
+fails the stream with a ``503`` local reply instead, or resets it if the response has already
+started downstream.
+
 Upstream Filter
 ---------------
 
@@ -196,7 +258,8 @@ individual filter instance/script can be tracked by providing a per-filter
 In addition, a single process-wide ``lua.lua_vm_count`` gauge (not affected by ``stat_prefix``) tracks
 the total number of active Lua VMs across every filter-config-level and route-level Lua script
 configured in the process. Each configured script accounts for ``concurrency + 1`` VMs (one per
-worker thread, plus the main thread).
+worker thread, plus the main thread), except that scripts sharing VMs through :ref:`shared_vm_id
+<config_http_filters_lua_shared_vm_id>` are counted once between them.
 
 Script examples
 ---------------
@@ -355,6 +418,32 @@ Returns the stream's headers. The headers can be modified as long as they have n
 the next filter in the filter chain. For example, they can be modified after an ``httpCall()`` or
 after a ``body()`` call returns. The script will fail if the headers are modified in any other
 situation.
+
+Returns a :ref:`header object <config_http_filters_lua_header_wrapper>`.
+
+``requestHeaders()``
+^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lua
+
+  local request_headers = handle:requestHeaders()
+
+Returns the stream's request headers, on both the request and the response path. In
+``envoy_on_request`` this is the same header map that ``headers()`` returns. In
+``envoy_on_response`` it is the request's headers, which are otherwise unreachable from the
+response path -- previously the only ways to carry a request value into ``envoy_on_response`` were
+dynamic metadata and filter state, both of which cost a write and a read per request.
+
+The returned handle may be modified on either path. On the response path the request has already
+been sent upstream, so a write does not change what the upstream saw; it is visible to access
+logging, tracing, and any later filter that reads the request headers on the encode path. This
+matches what native C++ encode-path filters can already do through
+``StreamEncoderFilterCallbacks::requestHeaders()``.
+
+Returns ``nil`` if the stream has no request headers. That happens when a response is generated
+before the request headers were fully received -- for example an early error response from a
+request-header timeout, a stream idle timeout that fires before headers arrive, or a
+protocol-level rejection during header parsing.
 
 Returns a :ref:`header object <config_http_filters_lua_header_wrapper>`.
 
@@ -533,6 +622,7 @@ body. May be nil.
 .. code-block:: lua
 
   local metadata = handle:metadata()
+  local metadata = handle:metadata(ns)
 
 Returns the current route entry metadata. Note that the metadata should be specified
 under the :ref:`filter config name
@@ -540,6 +630,10 @@ under the :ref:`filter config name
 If no entry could be found by the filter config name, then the filter canonical name
 i.e. ``envoy.filters.http.lua`` will be used as an alternative. Note that this downgrade will be
 deprecated in the future.
+
+``ns`` is an optional string that supplies the namespace, i.e. the key in the ``filter_metadata``
+of the route entry, to get the metadata from. If it is set, only the metadata under the given
+namespace is returned and neither the filter config name nor the filter canonical name is used.
 
 .. note::
 
@@ -551,12 +645,14 @@ deprecated in the future.
 
 Below is an example of a ``metadata`` in a :ref:`route entry <envoy_v3_api_msg_config.route.v3.Route>`.
 
-.. literalinclude:: _include/lua-filter.yaml
-    :language: yaml
-    :lines: 33-39
-    :lineno-start: 33
-    :linenos:
-    :caption: :download:`lua-filter.yaml <_include/lua-filter.yaml>`
+.. yamlinclude:: _include/lua-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       metadata
 
 Returns a :ref:`metadata object <config_http_filters_lua_metadata_wrapper>`.
 
@@ -672,13 +768,13 @@ indexing it by key returns ``nil``. It can be iterated with ``pairs()``.
 
 For example, given the following filter context in the route entry:
 
-.. code-block:: yaml
-
-  typed_per_filter_config:
-    "lua-filter-name":
-      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute
-      filter_context:
-        key: xxxxxx
+.. yamlinclude:: _include/lua-filter-context.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0].typed_per_filter_config
 
 The filter context can be accessed in the related Lua script as follows:
 
@@ -695,19 +791,12 @@ The filter context can be accessed in the related Lua script as follows:
 The same script reads a filter-level context the same way, which is useful for values shared by
 every route the filter serves:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.lua
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
-      default_source_code:
-        inline_string: |
-          function envoy_on_request(request_handle)
-            local value = request_handle:filterContext():get("key")
-          end
-      filter_context:
-        key: xxxxxx
+.. yamlinclude:: _include/lua-filter-context.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=lua-filter-name]
 
 ``importPublicKey()``
 ^^^^^^^^^^^^^^^^^^^^^
@@ -1883,12 +1972,13 @@ under the :ref:`filter config name
 
 Below is an example of a ``metadata`` in a :ref:`route entry <envoy_v3_api_msg_config.route.v3.VirtualHost>`.
 
-.. literalinclude:: _include/lua-filter.yaml
-    :language: yaml
-    :lines: 20-26
-    :lineno-start: 20
-    :linenos:
-    :caption: :download:`lua-filter.yaml <_include/lua-filter.yaml>`
+.. yamlinclude:: _include/lua-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       metadata
 
 Returns a :ref:`metadata object <config_http_filters_lua_metadata_wrapper>`.
 
@@ -1907,19 +1997,26 @@ Route object API
 .. code-block:: lua
 
   local metadata = route:metadata()
+  local metadata = route:metadata(ns)
 
 Returns the route metadata. Note that the metadata should be specified
 under the :ref:`filter config name
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpFilter.name>`.
 
+``ns`` is an optional string that supplies the namespace, i.e. the key in the ``filter_metadata``
+of the route entry, to get the metadata from. If it is set, the metadata under the given
+namespace is returned rather than the metadata under the filter config name.
+
 Below is an example of a ``metadata`` in a :ref:`route entry <envoy_v3_api_msg_config.route.v3.Route>`.
 
-.. literalinclude:: _include/lua-filter.yaml
-    :language: yaml
-    :lines: 33-39
-    :lineno-start: 33
-    :linenos:
-    :caption: :download:`lua-filter.yaml <_include/lua-filter.yaml>`
+.. yamlinclude:: _include/lua-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       metadata
 
 Returns a :ref:`metadata object <config_http_filters_lua_metadata_wrapper>`.
 
@@ -1968,8 +2065,8 @@ histogram()
 
 Returns a :ref:`histogram object <config_http_filters_lua_histogram_wrapper>`
 with the given name and unit. The second argument specifies the unit and must be
-one of: ``"unspecified"``, ``"bytes"``, ``"microseconds"``, ``"milliseconds"``, or ``"ms"``
-(shorthand for milliseconds).
+one of: ``"unspecified"``, ``"bytes"``, ``"nanoseconds"``, ``"microseconds"``, ``"milliseconds"``,
+or ``"ms"`` (shorthand for milliseconds).
 
 .. _config_http_filters_lua_counter_wrapper:
 

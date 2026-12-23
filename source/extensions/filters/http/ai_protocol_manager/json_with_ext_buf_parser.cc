@@ -58,6 +58,10 @@ void JsonWithExtBufParser::setError(absl::Status status) {
 }
 
 absl::StatusOr<nlohmann::json*> JsonWithExtBufParser::attach(nlohmann::json&& value) {
+  // Defense in depth: once an error is recorded, build nothing more.
+  if (!status_.ok()) {
+    return status_;
+  }
   if (++node_count_ > config_.max_nodes) {
     return absl::InvalidArgumentError("ai json: document exceeds the node budget");
   }
@@ -148,11 +152,17 @@ void JsonWithExtBufParser::closeStringCapture(absl::string_view, int, size_t tok
     setError(absl::InternalError("ai json: string token range is shorter than its quotes"));
     return;
   }
-  setError(addValue(JsonWithExtBuf::makeExternalRef(
-      {string_token_start_ + 1, token_end - string_token_start_ - 2})));
+  has_external_refs_ = true;
+  const std::uint64_t ref_len = token_end - string_token_start_ - 2;
+  external_ref_bytes_ += ref_len;
+  setError(addValue(JsonWithExtBuf::makeExternalRef({string_token_start_ + 1, ref_len})));
 }
 
 absl::Status JsonWithExtBufParser::onKey(absl::string_view key, int, size_t) {
+  // Return the recorded error so the cursor stops instead of moving on to the value.
+  if (!status_.ok()) {
+    return status_;
+  }
   pending_key_.assign(key.data(), key.size());
   return absl::OkStatus();
 }

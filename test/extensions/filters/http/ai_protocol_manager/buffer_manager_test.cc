@@ -1,20 +1,26 @@
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/coroutine/dispatcher_executor.h"
+#include "source/common/coroutine/launch.h"
 #include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
+#include "source/extensions/filters/http/ai_protocol_manager/external_buffer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
+#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 
 #include "test/extensions/filters/http/ai_protocol_manager/fake_bridge.h"
 #include "test/mocks/event/mocks.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
-using testing::Invoke;
 using testing::NiceMock;
 
 namespace Envoy {
@@ -23,22 +29,21 @@ namespace HttpFilters {
 namespace AiProtocolManager {
 namespace {
 
-// An ExternalBuffer that completes both write and read asynchronously, via
-// dispatcher.post() -- modelling a network/disk-backed store. Used to exercise
-// the BufferManager's asynchronous (non-re-entrant) replay path, where each read
-// completion runs on its own event-loop iteration.
+using ::Envoy::StatusHelpers::IsOk;
+
+// An ExternalBuffer that completes writes and reads asynchronously via dispatcher.post() and
+// asserts the single-writer contract.
 class PostingExternalBuffer : public ExternalBuffer {
 public:
   explicit PostingExternalBuffer(Event::Dispatcher& dispatcher) : dispatcher_(dispatcher) {}
   ~PostingExternalBuffer() override { *alive_ = false; }
 
-  void write(Buffer::InstancePtr data, WriteCallback cb) override {
-    // Enforce the single-writer contract: the manager must never issue a write
-    // while another is outstanding.
+  void write(Buffer::InstancePtr data, bool end_stream, WriteCallback cb) override {
     EXPECT_FALSE(write_active_);
     write_active_ = true;
     ++write_calls_;
     write_sizes_.push_back(data->length());
+    write_end_streams_.push_back(end_stream);
     dispatcher_.post([this, alive = alive_, data = std::move(data), cb = std::move(cb)]() mutable {
       if (!*alive) {
         return;
@@ -48,12 +53,13 @@ public:
       cb(ExternalBufferStatus::Ok);
     });
   }
+
   void read(uint64_t offset, uint64_t length, ReadCallback cb) override {
     auto out = std::make_unique<Buffer::OwnedImpl>();
     if (length > 0) {
-      auto slice = std::make_unique<uint8_t[]>(length);
-      data_.copyOut(offset, length, slice.get());
-      out->add(slice.get(), length);
+      Buffer::ReservationSingleSlice reservation = out->reserveSingleSlice(length);
+      data_.copyOut(offset, length, reservation.slice().mem_);
+      reservation.commit(length);
     }
     dispatcher_.post([alive = alive_, out = std::move(out), cb = std::move(cb)]() mutable {
       if (!*alive) {
@@ -62,143 +68,115 @@ public:
       cb(ExternalBufferStatus::Ok, std::move(out));
     });
   }
+
   uint64_t length() const override { return data_.length(); }
 
-  // Number of write() calls and the byte length each carried, so tests can assert
-  // that the manager serializes and coalesces queued writes.
   int write_calls_{0};
   std::vector<uint64_t> write_sizes_;
+  std::vector<bool> write_end_streams_;
 
 private:
   Event::Dispatcher& dispatcher_;
   Buffer::OwnedImpl data_;
-  // True while a write's posted completion has not yet run; used to verify the
-  // single-writer contract.
   bool write_active_{false};
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
 class PostingExternalBufferFactory : public ExternalBufferFactory {
 public:
+  using ExternalBufferFactory::createBuffer;
   ExternalBufferPtr createBuffer(Event::Dispatcher& dispatcher) override {
     auto buffer = std::make_unique<PostingExternalBuffer>(dispatcher);
     last_ = buffer.get();
+    ++create_calls_;
     return buffer;
   }
 
-  // The most recently created buffer (owned by the BufferManager under test).
   PostingExternalBuffer* last_{nullptr};
+  int create_calls_{0};
 };
 
-// An ExternalBuffer that reports an I/O error from its write or read completion,
-// to exercise the BufferManager's unrecoverable-error path. The write completion
-// is posted (so the test drives it via the event loop); the read completes
-// synchronously, like the in-memory store.
-class FailingExternalBuffer : public ExternalBuffer {
+// An ExternalBuffer whose writes asynchronously fail via dispatcher.post().
+class WriteFailingExternalBuffer : public ExternalBuffer {
 public:
-  enum class FailMode { Write, Read };
-  FailingExternalBuffer(Event::Dispatcher& dispatcher, FailMode mode)
-      : dispatcher_(dispatcher), mode_(mode) {}
-  ~FailingExternalBuffer() override { *alive_ = false; }
+  explicit WriteFailingExternalBuffer(Event::Dispatcher& dispatcher) : dispatcher_(dispatcher) {}
+  ~WriteFailingExternalBuffer() override { *alive_ = false; }
 
-  void write(Buffer::InstancePtr data, WriteCallback cb) override {
-    dispatcher_.post([this, alive = alive_, data = std::move(data), cb = std::move(cb)]() mutable {
-      if (!*alive) {
-        return;
-      }
-      if (mode_ == FailMode::Write) {
+  void write(Buffer::InstancePtr, bool, WriteCallback cb) override {
+    dispatcher_.post([alive = alive_, cb = std::move(cb)]() mutable {
+      if (*alive) {
         cb(ExternalBufferStatus::Error);
-        return;
       }
-      // A read-failure run still needs the bytes to become durable so replay can
-      // begin and reach the failing read.
-      data_.move(*data);
-      cb(ExternalBufferStatus::Ok);
     });
   }
-  void read(uint64_t offset, uint64_t length, ReadCallback cb) override {
-    if (mode_ == FailMode::Read) {
-      // On error `data` is nullptr (see external_buffer.h).
-      cb(ExternalBufferStatus::Error, nullptr);
-      return;
-    }
-    auto out = std::make_unique<Buffer::OwnedImpl>();
-    if (length > 0) {
-      auto slice = std::make_unique<uint8_t[]>(length);
-      data_.copyOut(offset, length, slice.get());
-      out->add(slice.get(), length);
-    }
-    cb(ExternalBufferStatus::Ok, std::move(out));
+
+  void read(uint64_t, uint64_t, ReadCallback cb) override {
+    cb(ExternalBufferStatus::Error, nullptr);
   }
-  uint64_t length() const override { return data_.length(); }
+
+  uint64_t length() const override { return 0; }
 
 private:
   Event::Dispatcher& dispatcher_;
-  FailMode mode_;
-  Buffer::OwnedImpl data_;
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
-class FailingExternalBufferFactory : public ExternalBufferFactory {
+class WriteFailingExternalBufferFactory : public ExternalBufferFactory {
 public:
-  explicit FailingExternalBufferFactory(FailingExternalBuffer::FailMode mode) : mode_(mode) {}
+  using ExternalBufferFactory::createBuffer;
   ExternalBufferPtr createBuffer(Event::Dispatcher& dispatcher) override {
-    return std::make_unique<FailingExternalBuffer>(dispatcher, mode_);
+    return std::make_unique<WriteFailingExternalBuffer>(dispatcher);
   }
-  FailingExternalBuffer::FailMode mode_;
 };
 
 class BufferManagerTest : public testing::Test {
 public:
   BufferManagerTest() {
-    // The in-memory buffer delivers write completions via dispatcher.post().
-    // Capture those callbacks so the test can run the event loop deterministically.
-    ON_CALL(dispatcher_, post(testing::_)).WillByDefault(Invoke([this](Event::PostCb cb) {
+    ON_CALL(dispatcher_, post(testing::_)).WillByDefault([this](Event::PostCb cb) {
       posted_.push_back(std::move(cb));
-    }));
+    });
     resetManager(factory_);
   }
 
-  // The manager requires onDestroy() before destruction (see buffer_manager.h);
-  // detach the one still standing at end of test. Idempotent, so tests that already
-  // called onDestroy() are fine.
-  void TearDown() override {
-    if (manager_ != nullptr) {
-      manager_->onDestroy();
-    }
+  ~BufferManagerTest() override {
+    manager_.reset();
+    drain();
   }
 
-  // Builds a BufferManager backed by `factory`, wiring a fresh FakeBridge and a
-  // MockSchedulableCallback (which the manager creates for replay yielding and
-  // takes ownership of). Updates bridge_/replay_cb_ to point at the new ones.
   BufferManagerPtr makeManager(ExternalBufferFactory& factory) {
-    auto bridge = std::make_unique<FakeBridge>(dispatcher_);
-    bridge_ = bridge.get();
-    replay_cb_ = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
-    return std::make_unique<BufferManager>(factory, std::move(bridge));
+    bridges_.push_back(std::make_unique<FakeBridge>(dispatcher_, bridge_buffer_limit_));
+    bridge_ = bridges_.back().get();
+    return std::make_unique<BufferManager>(manager_config_, factory, *bridge_);
   }
 
-  // Swaps in a manager backed by `factory`, detaching the outgoing one first so it
-  // honors the onDestroy()-before-destruction contract when it is replaced.
   void resetManager(ExternalBufferFactory& factory) {
-    if (manager_ != nullptr) {
-      manager_->onDestroy();
-    }
+    manager_.reset();
+    drain();
+    exported_reader_.reset();
     manager_ = makeManager(factory);
   }
 
-  // Replays the whole offloaded payload, recording completion in replay_done_.
-  // (End-of-stream handling lives in the filter, not the manager, so the unit
-  // tests just observe that the requested range was injected and done fired.)
-  void replayAll() {
-    manager_->replay(0, manager_->length(), [this](absl::Status status) {
-      if (status.ok()) {
-        replay_done_ = true;
-      }
-    });
+  // Exports `manager_` (retaining the reader on the fixture so the backing ExternalBuffer stays
+  // alive for post-flush assertions) and reads the entire payload back.
+  std::string exportAndReadAll() {
+    exported_reader_ = BufferManager::exportPayloadReader(std::move(manager_));
+    return readAll(*exported_reader_);
   }
 
-  // Run all posted callbacks, including ones enqueued while draining.
+  std::string readAll(PayloadReader& reader) {
+    absl::StatusOr<Buffer::InstancePtr> chunk_or = absl::UnknownError("pending");
+    auto handle = Coroutine::launch(
+        reader.readChunk(0, reader.length()), executor_,
+        [&chunk_or](absl::StatusOr<Buffer::InstancePtr> res) { chunk_or = std::move(res); },
+        Coroutine::StartMode::Inline);
+    drain();
+    EXPECT_THAT(chunk_or.status(), IsOk());
+    if (!chunk_or.ok() || *chunk_or == nullptr) {
+      return {};
+    }
+    return (*chunk_or)->toString();
+  }
+
   void drain() {
     while (!posted_.empty()) {
       Event::PostCb cb = std::move(posted_.front());
@@ -207,263 +185,42 @@ public:
     }
   }
 
-  // Runs exactly one posted callback (FIFO), leaving the rest queued -- lets a test
-  // pause with a write or read still in flight.
-  void runOnePosted() {
-    ASSERT_FALSE(posted_.empty());
-    Event::PostCb cb = std::move(posted_.front());
-    posted_.pop_front();
-    cb();
-  }
-
   NiceMock<Event::MockDispatcher> dispatcher_;
   std::deque<Event::PostCb> posted_;
+  // Offload from the first byte unless a test opts into the in-memory tier before resetManager().
+  BufferManager::Config manager_config_{};
+  // The bridge samples this at construction, so a test must set it before resetManager().
+  uint32_t bridge_buffer_limit_{1024 * 1024};
   InMemoryExternalBufferFactory factory_;
-  // Declared before manager_ so it outlives the manager that references it.
   PostingExternalBufferFactory posting_factory_;
-  FailingExternalBufferFactory write_failing_factory_{FailingExternalBuffer::FailMode::Write};
-  FailingExternalBufferFactory read_failing_factory_{FailingExternalBuffer::FailMode::Read};
+  WriteFailingExternalBufferFactory write_failing_factory_;
+  // Bridges outlive the managers that reference them.
+  std::vector<std::unique_ptr<FakeBridge>> bridges_;
   FakeBridge* bridge_{nullptr};
-  // Owned by manager_; fire invokeCallback() to simulate the next event-loop
-  // iteration resuming replay after a per-iteration budget yield, starting a
-  // replay that was deferred because the offload was already durable, or resuming
-  // replay after chain back-pressure clears (deferred out of the watermark
-  // callback).
-  NiceMock<Event::MockSchedulableCallback>* replay_cb_{nullptr};
-  bool replay_done_{false};
+  std::shared_ptr<Coroutine::DispatcherExecutor> executor_{
+      std::make_shared<Coroutine::DispatcherExecutor>(dispatcher_)};
   BufferManagerPtr manager_;
+  PayloadReaderSharedPtr exported_reader_;
 };
 
-// The body is offloaded chunk-by-chunk and replayed verbatim once the caller
-// triggers replay; completion is reported through the done callback.
-TEST_F(BufferManagerTest, OffloadsAndReplaysBody) {
+// Offloaded chunks export a pending PayloadReader that becomes readable once the flush completes.
+TEST_F(BufferManagerTest, OffloadsAndExportsReadablePayload) {
   Buffer::OwnedImpl chunk1("{\"messages\":");
   manager_->onData(chunk1);
   Buffer::OwnedImpl chunk2("[\"hi\"]}");
   manager_->onData(chunk2);
   manager_->endStream();
-  replayAll();
 
-  // Nothing has been replayed yet: writes and replay are all asynchronous.
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-  EXPECT_FALSE(replay_done_);
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  ASSERT_EQ(manager_, nullptr);
+  EXPECT_FALSE(reader->allBytesReadable());
+  EXPECT_EQ(reader->length(), 19);
 
-  drain();
-
-  EXPECT_GE(bridge_->inject_calls_, 1);
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), "{\"messages\":[\"hi\"]}");
+  EXPECT_EQ(readAll(*reader), "{\"messages\":[\"hi\"]}");
+  EXPECT_TRUE(reader->allBytesReadable());
 }
 
-// A body that arrives in a single frame is still round-tripped.
-TEST_F(BufferManagerTest, SingleFrameBody) {
-  Buffer::OwnedImpl body("{}");
-  manager_->onData(body);
-  manager_->endStream();
-  replayAll();
-  drain();
-
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), "{}");
-}
-
-// An empty body has nothing to inject: a zero-length replay still reports done so
-// the caller can terminate the stream. With nothing offloaded the data is already
-// durable, so replay is deferred to a fresh event-loop iteration.
-TEST_F(BufferManagerTest, EmptyBody) {
-  Buffer::OwnedImpl empty;
-  manager_->onData(empty);
-  manager_->endStream();
-  replayAll();
-
-  EXPECT_FALSE(replay_done_);
-  EXPECT_TRUE(replay_cb_->enabled());
-
-  replay_cb_->invokeCallback();
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-}
-
-// A payload larger than the replay chunk size is streamed back in multiple
-// bounded frames and reassembles to the original bytes.
-TEST_F(BufferManagerTest, LargePayloadReplayedInChunks) {
-  const std::string big(200 * 1024, 'x'); // > ReadChunkSize (64KiB)
-  Buffer::OwnedImpl body(big);
-  manager_->onData(body);
-  manager_->endStream();
-  replayAll();
-  drain();
-
-  EXPECT_GT(bridge_->inject_calls_, 1);
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.length(), big.size());
-  EXPECT_EQ(bridge_->injected_.toString(), big);
-}
-
-// A payload larger than the per-iteration replay budget (ReplayChunksPerIteration
-// chunks of ReadChunkSize) is not replayed all at once: replay injects one budget
-// of chunks, yields to the event loop, and resumes via the scheduled continuation.
-// This keeps a large replay from monopolizing the worker thread.
-TEST_F(BufferManagerTest, ReplayYieldsAcrossIterationsForLargePayload) {
-  // 10 chunks total; the budget is 8, so replay should stop after 8 and resume
-  // for the remaining 2 on the next iteration.
-  const uint64_t chunk = 64 * 1024;
-  const std::string big(10 * chunk, 'x');
-  Buffer::OwnedImpl body(big);
-  manager_->onData(body);
-  manager_->endStream();
-  replayAll();
-
-  // First iteration: exactly the budget of chunks is injected, then replay yields
-  // (the continuation is scheduled, not posted) without finishing.
-  drain();
-  EXPECT_EQ(bridge_->inject_calls_, 8);
-  EXPECT_EQ(bridge_->injected_.length(), 8 * chunk);
-  EXPECT_FALSE(replay_done_);
-  EXPECT_TRUE(replay_cb_->enabled());
-
-  // The scheduled continuation (next event-loop iteration) resumes replay to
-  // completion with the original bytes intact.
-  replay_cb_->invokeCallback();
-  drain();
-  EXPECT_EQ(bridge_->inject_calls_, 10);
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), big);
-}
-
-// A store that completes reads asynchronously (posts; like a network/disk
-// backend) is not re-entrant, so the manager drives exactly one chunk per
-// completion and never schedules an artificial yield -- the store paces itself.
-// Even a payload larger than ReplayChunksPerIteration replays without a yield.
-TEST_F(BufferManagerTest, AsyncStoreReplaysOneChunkPerCallWithoutYield) {
-  resetManager(posting_factory_);
-
-  const std::string big(10 * 64 * 1024, 'x'); // 10 chunks > ReplayChunksPerIteration (8).
-  Buffer::OwnedImpl body(big);
-  manager_->onData(body);
-  manager_->endStream();
-  replayAll();
-  drain();
-
-  EXPECT_FALSE(replay_cb_->enabled());
-  EXPECT_EQ(bridge_->inject_calls_, 10);
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), big);
-}
-
-// Replay is caller-triggered: the body can be fully offloaded and durable before
-// the caller decides to replay. replay() then starts playback on a fresh
-// event-loop iteration, decoupling offload from playback.
-TEST_F(BufferManagerTest, ReplayDeferredUntilCallerRequests) {
-  Buffer::OwnedImpl body("{\"messages\":[\"hi\"]}");
-  manager_->onData(body);
-  manager_->endStream();
-
-  // The write completes, but with no replay() request nothing is injected.
-  drain();
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-
-  // The caller decides to proceed. Replay is deferred to a fresh iteration (the
-  // caller may be inside a data callback), so nothing is injected synchronously.
-  replayAll();
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-  EXPECT_TRUE(replay_cb_->enabled());
-
-  replay_cb_->invokeCallback();
-  EXPECT_GE(bridge_->inject_calls_, 1);
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), "{\"messages\":[\"hi\"]}");
-}
-
-// The caller can stream the payload back as independent sub-ranges, chaining the
-// next from each range's done callback. The ranges reassemble to the full payload.
-TEST_F(BufferManagerTest, ReplaysSubRangesInSequence) {
-  Buffer::OwnedImpl body("HELLOWORLD");
-  manager_->onData(body);
-  manager_->endStream();
-  drain(); // Make the payload durable; replay not yet requested.
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-
-  bool second_done = false;
-  // Replay the first half, then chain the second half from its done callback.
-  manager_->replay(0, 5, [&](absl::Status status) {
-    ASSERT_OK(status);
-    EXPECT_EQ(bridge_->injected_.toString(), "HELLO");
-    manager_->replay(5, 5, [&second_done](absl::Status status2) {
-      ASSERT_OK(status2);
-      second_done = true;
-    });
-  });
-
-  // First range was deferred (offload already durable).
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-  EXPECT_FALSE(second_done);
-
-  // The chained second range is itself deferred; fire it to completion.
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-  EXPECT_TRUE(second_done);
-  EXPECT_EQ(bridge_->injected_.toString(), "HELLOWORLD");
-}
-
-// Destroying the manager mid-flight cancels pending callbacks; no replay occurs.
-TEST_F(BufferManagerTest, DestroyBeforeReplay) {
-  Buffer::OwnedImpl body("payload");
-  manager_->onData(body);
-  manager_->endStream();
-  replayAll();
-  manager_->onDestroy();
-  drain();
-
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-  EXPECT_FALSE(replay_done_);
-}
-
-// A synchronous store completes its final replay read on-stack, so finishReplay()
-// invokes the caller's done() from inside buffer_->read(). That callback may end
-// the stream and detach the manager on-stack (onDestroy()) -- exactly what the real
-// filter does when the terminal end-of-stream injection triggers teardown. Per the
-// onDestroy()-before-destruction contract the manager is only detached here, not
-// freed, so the read loop must unwind cleanly (guarding on destroyed_) rather than
-// touch the released buffer/bridge. The actual free happens later (TearDown).
-TEST_F(BufferManagerTest, TerminalReplayDoneDetachesManagerSynchronously) {
-  Buffer::OwnedImpl body("payload");
-  manager_->onData(body);
-  manager_->endStream();
-
-  std::string injected;
-  bool done_ran = false;
-  // The write is still in flight (posted) when replay() is requested, so replay
-  // starts from the write completion during drain() and runs synchronously through
-  // the in-memory store into this done callback.
-  manager_->replay(0, manager_->length(), [&](absl::Status status) {
-    ASSERT_OK(status);
-    done_ran = true;
-    injected = bridge_->injected_.toString();
-    // Mirror the filter's teardown: detach on-stack, mid-read.
-    manager_->onDestroy();
-  });
-
-  drain();
-  EXPECT_TRUE(done_ran);
-  EXPECT_EQ(injected, "payload");
-}
-
-// The manager subscribes to replay watermarks on construction so it can observe
-// chain back-pressure during replay.
-TEST_F(BufferManagerTest, RegistersReplayWatermarks) { EXPECT_NE(bridge_->handler_, nullptr); }
-
-// onDestroy() unregisters the replay watermark subscription.
-TEST_F(BufferManagerTest, DestroyUnregistersReplayWatermarks) {
-  ASSERT_NE(bridge_->handler_, nullptr);
-  manager_->onDestroy();
-  EXPECT_EQ(bridge_->handler_, nullptr);
-}
-
-// With no body offloaded the manager reports empty(), so the caller knows there is
-// nothing to replay (a trailer-only request lets its trailers flow without calling
-// endStream()/replay()).
+// With no body offloaded the manager reports empty(), so callers know there is nothing to flush.
 TEST_F(BufferManagerTest, EmptyWhenNoDataOffloaded) {
   EXPECT_TRUE(manager_->empty());
   Buffer::OwnedImpl body("x");
@@ -471,41 +228,49 @@ TEST_F(BufferManagerTest, EmptyWhenNoDataOffloaded) {
   EXPECT_FALSE(manager_->empty());
 }
 
-// length() reports the total offloaded so far, including not-yet-durable bytes.
+// Even with max_in_memory_bytes == 0, an empty body creates no ExternalBuffer and exports an
+// immediately readable zero-length PayloadReader.
+TEST_F(BufferManagerTest, EmptyBodyExportsInMemoryReaderWithoutCreatingStore) {
+  resetManager(posting_factory_);
+  Buffer::OwnedImpl empty;
+  manager_->onData(empty);
+  manager_->endStream();
+
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  EXPECT_EQ(posting_factory_.create_calls_, 0);
+  EXPECT_TRUE(reader->allBytesReadable());
+  EXPECT_EQ(reader->length(), 0);
+  EXPECT_EQ(readAll(*reader), "");
+}
+
+// length() reports the total accepted so far, including not-yet-durable bytes.
 TEST_F(BufferManagerTest, LengthCountsNotYetDurableBytes) {
   Buffer::OwnedImpl chunk1("abc");
   manager_->onData(chunk1);
   Buffer::OwnedImpl chunk2("defg");
   manager_->onData(chunk2);
   manager_->endStream();
-  // The writes are still in flight (posted), but length() already reflects them.
   EXPECT_EQ(manager_->length(), 7);
   drain();
   EXPECT_EQ(manager_->length(), 7);
 }
 
-// Not-yet-durable bytes crossing the buffer limit pause the data source via the
-// bridge; once the write completes and they drain, the source resumes.
+// Not-yet-durable bytes crossing the buffer limit pause the data source via the bridge; once the
+// write completes and they drain, the source resumes.
 TEST_F(BufferManagerTest, IngestBackpressureDrivesSourceFlowControl) {
-  // Small limit so a single frame crosses the high watermark (high=100, low=50).
-  bridge_->buffer_limit_ = 100;
+  bridge_buffer_limit_ = 100;
+  resetManager(factory_);
 
-  // The frame exceeds the high watermark. The in-memory write completion is
-  // posted, so its bytes stay not-yet-durable until the event loop runs: the
-  // source is paused immediately.
   Buffer::OwnedImpl body(std::string(150, 'x'));
   manager_->onData(body);
   EXPECT_EQ(bridge_->pause_source_calls_, 1);
   EXPECT_EQ(bridge_->resume_source_calls_, 0);
 
-  // Draining makes the write durable; not-yet-durable bytes fall to zero (<= low)
-  // and the source resumes.
   drain();
   EXPECT_EQ(bridge_->resume_source_calls_, 1);
 }
 
-// Sub-threshold frames are batched: each is held in the queue rather than written
-// individually, and they coalesce into a single write flushed at endStream().
+// Sub-threshold frames are batched and coalesce into a single write flushed at endStream().
 TEST_F(BufferManagerTest, BatchesSmallFramesUntilEndStream) {
   resetManager(posting_factory_);
 
@@ -514,8 +279,6 @@ TEST_F(BufferManagerTest, BatchesSmallFramesUntilEndStream) {
   manager_->onData(f1);
   manager_->onData(f2);
 
-  // The buffer is created lazily on the first onData(); neither small frame has
-  // triggered a write -- they wait in the queue.
   PostingExternalBuffer* buffer = posting_factory_.last_;
   ASSERT_NE(buffer, nullptr);
   EXPECT_EQ(buffer->write_calls_, 0);
@@ -524,25 +287,17 @@ TEST_F(BufferManagerTest, BatchesSmallFramesUntilEndStream) {
   manager_->onData(f3);
   manager_->endStream();
 
-  // endStream() flushes the batched backlog as a single write.
   EXPECT_EQ(buffer->write_calls_, 1);
-  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(8)); // "aaa"+"bbb"+"cc".
-
-  replayAll();
-  drain();
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), "aaabbbcc");
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(8));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(true));
+  EXPECT_EQ(exportAndReadAll(), "aaabbbcc");
 }
 
-// A frame at the flush threshold is written immediately; frames that arrive while
-// that write is in flight queue and coalesce into a single follow-up write. The
-// manager issues exactly one write at a time (asserted in the fake) and replays
-// the reassembled payload verbatim.
+// A frame at the flush threshold is written immediately; frames arriving while that write is in
+// flight coalesce into one follow-up write without overlapping writes.
 TEST_F(BufferManagerTest, SerializesAndCoalescesQueuedWrites) {
   resetManager(posting_factory_);
 
-  // Each frame is exactly the flush threshold (WriteFlushThreshold == 64KiB), so
-  // the first flushes at once.
   const uint64_t threshold = 64 * 1024;
   const std::string chunk(threshold, 'x');
   Buffer::OwnedImpl f1(chunk);
@@ -553,376 +308,633 @@ TEST_F(BufferManagerTest, SerializesAndCoalescesQueuedWrites) {
   manager_->onData(f3);
   manager_->endStream();
 
-  // Only the first frame has been written; f2 and f3 wait behind the in-flight write.
   PostingExternalBuffer* buffer = posting_factory_.last_;
   ASSERT_NE(buffer, nullptr);
   EXPECT_EQ(buffer->write_calls_, 1);
 
-  replayAll();
-  drain();
-
-  // The queued backlog coalesced into one follow-up write -- two writes total,
-  // never overlapping (asserted in the fake) -- and the payload round-trips.
+  EXPECT_EQ(exportAndReadAll(), chunk + chunk + chunk);
   EXPECT_EQ(buffer->write_calls_, 2);
   EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(threshold, 2 * threshold));
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), chunk + chunk + chunk);
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
 }
 
-// When the chain we replay into is backed up before replay starts, no data is
-// injected until the back-pressure is released.
-TEST_F(BufferManagerTest, ReplayPausesUnderBackPressure) {
-  const std::string big(200 * 1024, 'x'); // > ReadChunkSize, multiple chunks.
-  Buffer::OwnedImpl body(big);
-  manager_->onData(body);
+// When the last data write already drained the backlog before endStream(), the manager still
+// issues one zero-length terminal write carrying end_stream.
+TEST_F(BufferManagerTest, EndStreamAfterDrainedBacklogIssuesTerminalWrite) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_EQ(buffer->write_calls_, 1);
+  drain();
+
   manager_->endStream();
-  replayAll();
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size(), 0));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
 
-  // The chain signals back-pressure before replay begins.
-  ASSERT_NE(bridge_->handler_, nullptr);
-  bridge_->handler_->onReplayAboveHighWatermark();
-
-  // Draining completes the write and starts replay, but replay is paused: no
-  // chunk is read or injected while the high watermark is held.
-  drain();
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-  EXPECT_FALSE(replay_done_);
-
-  // Releasing back-pressure schedules the resume off the watermark callback stack
-  // (deferred so we never read/inject reentrantly from within it); firing the
-  // continuation runs replay to completion.
-  bridge_->handler_->onReplayBelowLowWatermark();
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-  drain();
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.length(), big.size());
-  EXPECT_EQ(bridge_->injected_.toString(), big);
+  EXPECT_EQ(exportAndReadAll(), chunk);
+  EXPECT_EQ(buffer->write_calls_, 2);
 }
 
-// Back-pressure arising mid-replay (the chain fills as we inject) halts the
-// synchronous read loop, and replay resumes when it clears.
-TEST_F(BufferManagerTest, ReplayResumesMidStream) {
-  const std::string big(200 * 1024, 'x'); // 4 chunks of 64KiB + remainder.
-  // The chain raises its replay high watermark right after the first injected
-  // chunk; the loop must then stop until it is released.
-  bridge_->raise_replay_watermark_at_inject_ = 1;
-  Buffer::OwnedImpl body(big);
-  manager_->onData(body);
+// endStream() while a data write is in flight is carried by one zero-length follow-up write.
+TEST_F(BufferManagerTest, EndStreamDuringInFlightWriteIssuesOneTerminalWrite) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame);
   manager_->endStream();
-  replayAll();
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_EQ(buffer->write_calls_, 1);
 
-  // The write completes, replay injects one chunk, then pauses on the watermark
-  // raised during that inject.
-  drain();
-  EXPECT_EQ(bridge_->inject_calls_, 1);
-  EXPECT_FALSE(replay_done_);
-  EXPECT_LT(bridge_->injected_.length(), big.size());
-
-  // Release back-pressure; the resume is scheduled off the watermark callback
-  // stack (deferred to avoid reentrant read/inject) and the continuation runs
-  // replay to completion.
-  ASSERT_NE(bridge_->handler_, nullptr);
-  bridge_->handler_->onReplayBelowLowWatermark();
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), big);
+  EXPECT_EQ(exportAndReadAll(), chunk);
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size(), 0));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
 }
 
-// High watermark callbacks can nest (stream + connection); replay resumes only
-// after a matching number of low-watermark callbacks.
-TEST_F(BufferManagerTest, NestedWatermarksRequireBalancedRelease) {
-  const std::string big(200 * 1024, 'x');
-  Buffer::OwnedImpl body(big);
-  manager_->onData(body);
+// A last frame passed with end_stream is written once, carrying end_stream.
+TEST_F(BufferManagerTest, FinalFrameWithEndStreamIsWrittenOnce) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame, /*end_stream=*/true);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
   manager_->endStream();
-  replayAll();
+  EXPECT_EQ(buffer->write_calls_, 1);
 
-  ASSERT_NE(bridge_->handler_, nullptr);
-  bridge_->handler_->onReplayAboveHighWatermark();
-  bridge_->handler_->onReplayAboveHighWatermark();
-  drain();
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-
-  // One release is not enough to resume.
-  bridge_->handler_->onReplayBelowLowWatermark();
-  drain();
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-  EXPECT_FALSE(replay_done_);
-
-  // Balanced release schedules the resume off the watermark callback stack; the
-  // continuation runs replay to completion.
-  bridge_->handler_->onReplayBelowLowWatermark();
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-  drain();
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), big);
+  EXPECT_EQ(exportAndReadAll(), chunk);
+  EXPECT_EQ(buffer->write_calls_, 1);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size()));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(true));
 }
 
-// A write that fails fails the stream: the manager surfaces the unrecoverable
-// error through the bridge and injects nothing. A pending replay never starts.
+// A last frame passed with end_stream during an in-flight write folds into the follow-up write.
+TEST_F(BufferManagerTest, FinalFrameWithEndStreamDuringInFlightWriteFoldsIntoFollowUp) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  const std::string tail(16, 'y');
+  Buffer::OwnedImpl frame(chunk);
+  Buffer::OwnedImpl last_frame(tail);
+  manager_->onData(frame);
+  manager_->onData(last_frame, /*end_stream=*/true);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_EQ(buffer->write_calls_, 1);
+
+  EXPECT_EQ(exportAndReadAll(), chunk + tail);
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size(), tail.size()));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
+}
+
+// An empty end_stream frame after the backlog has drained issues a zero-length terminal write.
+TEST_F(BufferManagerTest, EmptyFinalFrameAfterDrainedBacklogIssuesTerminalWrite) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  drain();
+
+  Buffer::OwnedImpl empty;
+  manager_->onData(empty, /*end_stream=*/true);
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size(), 0));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
+  EXPECT_EQ(exportAndReadAll(), chunk);
+}
+
+// A small body passed with end_stream stays in memory and creates no ExternalBuffer.
+TEST_F(BufferManagerTest, FinalFrameWithEndStreamWithinInMemoryTierCreatesNoStore) {
+  manager_config_.max_in_memory_bytes = 1024;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl body("{}");
+  manager_->onData(body, /*end_stream=*/true);
+  manager_->endStream();
+  EXPECT_EQ(posting_factory_.create_calls_, 0);
+  ASSERT_NE(manager_->inMemoryBytes(), nullptr);
+  EXPECT_EQ(manager_->inMemoryBytes()->toString(), "{}");
+
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  EXPECT_TRUE(reader->allBytesReadable());
+  EXPECT_EQ(readAll(*reader), "{}");
+}
+
+// Data after end of stream is reported via ENVOY_BUG and dropped.
+TEST_F(BufferManagerTest, DataAfterEndStreamIsReportedAndDropped) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame, /*end_stream=*/true);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+
+  Buffer::OwnedImpl late("late");
+  EXPECT_ENVOY_BUG(manager_->onData(late), "data after end of stream");
+  drain();
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(true));
+}
+
+// A write failure surfaces an unrecoverable error through the bridge and fails the exported reader.
 TEST_F(BufferManagerTest, WriteErrorFailsStream) {
   resetManager(write_failing_factory_);
 
   Buffer::OwnedImpl body("payload");
   manager_->onData(body);
   manager_->endStream();
-  replayAll();
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
 
-  // The failing completion is posted; nothing has happened yet.
   EXPECT_EQ(bridge_->error_calls_, 0);
-
   drain();
 
   EXPECT_EQ(bridge_->error_calls_, 1);
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-  EXPECT_FALSE(replay_done_);
+  EXPECT_TRUE(reader->hasFailed());
+  EXPECT_FALSE(reader->allBytesReadable());
 }
 
-// A read that fails during replay fails the stream: the manager reports the error
-// through the bridge and does not finish the replay or inject the failed chunk.
-TEST_F(BufferManagerTest, ReadErrorFailsStream) {
-  resetManager(read_failing_factory_);
-
-  Buffer::OwnedImpl body("payload");
-  manager_->onData(body);
-  manager_->endStream();
-  replayAll();
-
-  // Draining makes the write durable and starts replay, whose first read fails.
-  drain();
-
-  EXPECT_EQ(bridge_->error_calls_, 1);
-  EXPECT_EQ(bridge_->inject_calls_, 0);
-  EXPECT_FALSE(replay_done_);
-}
-
-// An external-buffer error delivered after onDestroy() is inert: the completion
-// handlers bail out and never touch the (detached) bridge.
-TEST_F(BufferManagerTest, ErrorAfterDestroyIsInert) {
+// Once the exported reader expires before a posted write failure arrives, the self-owned manager
+// tears down silently without touching the bridge error hook.
+TEST_F(BufferManagerTest, ErrorAfterReaderDropIsInert) {
   resetManager(write_failing_factory_);
 
   Buffer::OwnedImpl body("payload");
   manager_->onData(body);
   manager_->endStream();
-  replayAll();
-  manager_->onDestroy();
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  reader.reset();
 
-  // The posted write completion (whether it carried Ok or Error) is dropped once
-  // the buffer is reset in onDestroy(); no error reaches the bridge.
   drain();
   EXPECT_EQ(bridge_->error_calls_, 0);
 }
 
-// With an asynchronous store, a replay resumed by a watermark drain while a read is
-// still in flight must not issue an overlapping read -- it waits for the in-flight
-// read to complete.
-TEST_F(BufferManagerTest, ResumeSkipsReadWhileOneInFlight) {
+// Destroying the manager before exportPayloadReader() cancels any posted write failure so the
+// bridge error hook is not invoked.
+TEST_F(BufferManagerTest, WriteErrorAfterDestroyBeforeExportIsInert) {
+  resetManager(write_failing_factory_);
+
+  Buffer::OwnedImpl body("payload");
+  manager_->onData(body);
+  manager_->endStream();
+  manager_.reset();
+
+  drain();
+  EXPECT_EQ(bridge_->error_calls_, 0);
+}
+
+// A payload staying within the in-memory limit never creates a store or pauses the source.
+TEST_F(BufferManagerTest, PayloadUnderTheInMemoryLimitSkipsStorage) {
+  manager_config_.max_in_memory_bytes = 1024;
   resetManager(posting_factory_);
 
-  const std::string big(200 * 1024, 'x'); // Multiple chunks.
-  Buffer::OwnedImpl body(big);
-  manager_->onData(body);
+  Buffer::OwnedImpl chunk1("{\"messages\":");
+  manager_->onData(chunk1);
+  Buffer::OwnedImpl chunk2("[\"hello\"]}");
+  manager_->onData(chunk2);
   manager_->endStream();
-  replayAll();
+  EXPECT_EQ(posting_factory_.create_calls_, 0);
+  EXPECT_EQ(manager_->length(), 22);
+  EXPECT_FALSE(manager_->empty());
+  ASSERT_NE(manager_->inMemoryBytes(), nullptr);
 
-  // Run just the write completion: replay starts and posts its first read (now in
-  // flight, not yet completed).
-  runOnePosted();
-
-  // A watermark cycle schedules a resume while the read is still in flight.
-  ASSERT_NE(bridge_->handler_, nullptr);
-  bridge_->handler_->onReplayAboveHighWatermark();
-  bridge_->handler_->onReplayBelowLowWatermark();
-  ASSERT_TRUE(replay_cb_->enabled());
-  // The continuation finds a read in flight and returns without issuing another.
-  replay_cb_->invokeCallback();
-
-  // Draining the in-flight read (and its successors) still completes the replay
-  // with the payload intact -- no read was dropped or duplicated.
-  drain();
-  EXPECT_TRUE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.toString(), big);
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  EXPECT_TRUE(reader->allBytesReadable());
+  EXPECT_EQ(readAll(*reader), "{\"messages\":[\"hello\"]}");
+  EXPECT_EQ(posting_factory_.create_calls_, 0);
+  EXPECT_EQ(bridge_->pause_source_calls_, 0);
 }
 
-// In-memory replay injects small buffer data into the filter chain verbatim and triggers done
-// callback.
-TEST_F(BufferManagerTest, ReplaysInMemoryDataVerbatim) {
-  Buffer::OwnedImpl body("{\"messages\":[\"hello\"]}");
-  manager_->onData(body);
-  manager_->endStream();
-  drain();
-
-  Buffer::OwnedImpl in_memory_data("{\"modified\":true}");
-  bool in_mem_done = false;
-  manager_->replay(in_memory_data, [&in_mem_done](absl::Status status) {
-    ASSERT_OK(status);
-    in_mem_done = true;
-  });
-
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-
-  EXPECT_TRUE(in_mem_done);
-  EXPECT_EQ(bridge_->injected_.toString(), "{\"modified\":true}");
-}
-
-// In-memory replay pauses when high watermark is hit and resumes when low watermark drains.
-TEST_F(BufferManagerTest, ReplaysInMemoryDataWithWatermarkBackpressure) {
-  Buffer::OwnedImpl body("initial");
-  manager_->onData(body);
-  manager_->endStream();
-  drain();
-
-  // Set bridge to raise high watermark on the first injected chunk.
-  bridge_->raise_replay_watermark_at_inject_ = 1;
-
-  const std::string big_payload(200 * 1024, 'z'); // Multiple 64KB chunks
-  Buffer::OwnedImpl in_memory_data(big_payload);
-  bool in_mem_done = false;
-  manager_->replay(in_memory_data, [&in_mem_done](absl::Status status) {
-    ASSERT_OK(status);
-    in_mem_done = true;
-  });
-
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-
-  // The first chunk injected and triggered high watermark, pausing replay.
-  EXPECT_FALSE(in_mem_done);
-  EXPECT_EQ(bridge_->injected_.length(), 64 * 1024);
-
-  // Now clear the watermark: low watermark schedules continuation to resume draining.
-  ASSERT_NE(bridge_->handler_, nullptr);
-  bridge_->handler_->onReplayBelowLowWatermark();
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-
-  EXPECT_TRUE(in_mem_done);
-  EXPECT_EQ(bridge_->injected_.toString(), big_payload);
-}
-
-// cancelReplay cancels in-flight external buffer replay so late read completions are dropped.
-TEST_F(BufferManagerTest, CancelReplayCancelsPendingExternalBufferReplay) {
+// Crossing the in-memory limit creates the store and offloads everything held up to that point.
+TEST_F(BufferManagerTest, CrossingTheInMemoryLimitOffloadsEverything) {
+  manager_config_.max_in_memory_bytes = 8;
   resetManager(posting_factory_);
 
-  Buffer::OwnedImpl body("message data for offload");
-  manager_->onData(body);
+  Buffer::OwnedImpl chunk1("12345678");
+  manager_->onData(chunk1);
+  EXPECT_EQ(posting_factory_.create_calls_, 0);
+  EXPECT_NE(manager_->inMemoryBytes(), nullptr);
+
+  Buffer::OwnedImpl chunk2("9");
+  manager_->onData(chunk2);
+  ASSERT_EQ(posting_factory_.create_calls_, 1);
+  EXPECT_EQ(manager_->inMemoryBytes(), nullptr);
+
   manager_->endStream();
   drain();
+  ASSERT_NE(posting_factory_.last_, nullptr);
+  ASSERT_EQ(posting_factory_.last_->write_calls_, 1);
+  EXPECT_EQ(posting_factory_.last_->write_sizes_[0], 9);
 
-  replayAll();
-
-  // A deferred replay was scheduled; fire replay_cb_ to issue read().
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-
-  // The read callback was posted to dispatcher, so read is currently in flight.
-  EXPECT_FALSE(posted_.empty());
-
-  // Now cancel replay before the posted read callback completes.
-  manager_->cancelReplay();
-
-  // Run the remaining posted read callback.
-  drain();
-
-  EXPECT_FALSE(replay_done_);
-  EXPECT_EQ(bridge_->injected_.length(), 0);
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  EXPECT_TRUE(reader->allBytesReadable());
+  EXPECT_EQ(readAll(*reader), "123456789");
 }
 
-// cancelReplay cancels in-flight in-memory replay so scheduled callbacks do not inject.
-TEST_F(BufferManagerTest, CancelReplayCancelsPendingInMemoryReplay) {
-  Buffer::OwnedImpl in_memory_data("{\"modified\":true}");
-  bool in_mem_done = false;
-  manager_->replay(in_memory_data, [&in_mem_done](absl::Status) { in_mem_done = true; });
+// Destroying a spilled BufferManager while writes are in-flight or pending releases its unacked
+// byte count back to the bridge so ingest back-pressure does not deadlock the stream.
+TEST_F(BufferManagerTest, DestroyReleasesUnackedBytesAndUnpausesSource) {
+  bridge_buffer_limit_ = 1024;
+  resetManager(posting_factory_);
 
-  ASSERT_TRUE(replay_cb_->enabled());
-  manager_->cancelReplay();
-  EXPECT_FALSE(replay_cb_->enabled());
+  Buffer::OwnedImpl body(std::string(2048, 'a'));
+  manager_->onData(body);
+  EXPECT_TRUE(bridge_->ingestPaused());
+  EXPECT_EQ(bridge_->pause_source_calls_, 1);
+  EXPECT_EQ(bridge_->resume_source_calls_, 0);
 
-  drain();
-  EXPECT_FALSE(in_mem_done);
-  EXPECT_EQ(bridge_->injected_.length(), 0);
+  manager_.reset();
+  EXPECT_FALSE(bridge_->ingestPaused());
+  EXPECT_EQ(bridge_->resume_source_calls_, 1);
 }
 
-// onDestroy cancels in-flight in-memory replay so scheduled callbacks do not inject or trigger
-// done.
-TEST_F(BufferManagerTest, DestroyCancelsPendingInMemoryReplay) {
-  Buffer::OwnedImpl in_memory_data("{\"modified\":true}");
-  bool in_mem_done = false;
-  manager_->replay(in_memory_data, [&in_mem_done](absl::Status) { in_mem_done = true; });
+// Destroying FilterChainBridge while a BufferManager is still alive detaches all registered
+// managers so subsequent destruction does not touch the destroyed bridge.
+TEST_F(BufferManagerTest, BridgeDestructionDetachesRegisteredManagers) {
+  auto local_bridge = std::make_unique<FakeBridge>(dispatcher_, 1024);
+  auto local_manager =
+      std::make_unique<BufferManager>(BufferManager::Config{}, factory_, *local_bridge);
 
-  ASSERT_TRUE(replay_cb_->enabled());
-  manager_->onDestroy();
-  EXPECT_FALSE(replay_cb_->enabled());
+  Buffer::OwnedImpl body("payload");
+  local_manager->onData(body);
+  local_manager->endStream();
 
-  drain();
-  EXPECT_FALSE(in_mem_done);
-  EXPECT_EQ(bridge_->injected_.length(), 0);
+  local_bridge.reset();
+  local_manager.reset();
 }
 
-// cancelReplay permanently disables starting any new replay.
-TEST_F(BufferManagerTest, CancelReplayPermanentlyPreventsFurtherReplay) {
-  Buffer::OwnedImpl body("some payload");
+// Write failure completion that triggers onUnrecoverableError() and drops the last external
+// BufferManagerPtr while onWriteComplete() is on the call stack must not cause UAF.
+TEST_F(BufferManagerTest, SynchronousDeallocationDuringWriteFailureDoesNotUAF) {
+  manager_config_.max_in_memory_bytes = 0;
+  BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+
+  bridge_->on_error_ = [&]() {
+    bridge_->detachFromFilterChain();
+    local_manager.reset();
+  };
+
+  Buffer::OwnedImpl body(std::string(128 * 1024, 'x'));
+  local_manager->onData(body);
+  drain();
+
+  EXPECT_EQ(local_manager, nullptr);
+  EXPECT_EQ(bridge_->error_calls_, 1);
+}
+
+// If onDestroy() releases unacked bytes, which lowers ingest back-pressure and calls
+// resumeSource(), and resumeSource() synchronously triggers bridge_.detachFromFilterChain(),
+// unregistering before releaseUnacked() prevents an infinite loop.
+TEST_F(BufferManagerTest, SynchronousDetachDuringResumeSourceInOnDestroyDoesNotInfiniteLoop) {
+  bridge_buffer_limit_ = 1024;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl body(std::string(2048, 'a'));
+  manager_->onData(body);
+  ASSERT_TRUE(bridge_->ingestPaused());
+
+  bridge_->on_resume_source_ = [this]() { bridge_->detachFromFilterChain(); };
+
+  manager_.reset();
+  EXPECT_EQ(bridge_->resume_source_calls_, 1);
+}
+
+// When a BufferManager holds a sub-WriteFlushThreshold pending backlog (> low_watermark_) while
+// ingestPaused() is false, and a second charger (such as ScopedUnacked) pushes unacked_ over
+// high_watermark_, the bridge notifies registered BufferManagers to flush so unacked_ drains.
+TEST_F(BufferManagerTest, SubThresholdPendingFlushedWhenExternalChargerPausesIngest) {
+  bridge_buffer_limit_ = 40 * 1024;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl chunk(std::string(30 * 1024, 'a'));
+  manager_->onData(chunk);
+  EXPECT_FALSE(bridge_->ingestPaused());
+  EXPECT_EQ(posting_factory_.last_->write_calls_, 0);
+
+  {
+    FilterChainBridge::ScopedUnacked unacked(*bridge_, 20 * 1024);
+    EXPECT_TRUE(bridge_->ingestPaused());
+    EXPECT_EQ(posting_factory_.last_->write_calls_, 1);
+    drain();
+  }
+
+  EXPECT_FALSE(bridge_->ingestPaused());
+  EXPECT_EQ(bridge_->resume_source_calls_, 1);
+}
+
+// When exportPayloadReader() leaves a still-flushing BufferManager self-owned, dropping the
+// PayloadReader causes the next write completion to skip any remaining backlog, release unacked
+// bytes, and destroy the manager without surfacing errors.
+TEST_F(BufferManagerTest, DroppingPendingPayloadReaderCleansUpSelfOwnedManagerOnWriteCompletion) {
+  bridge_buffer_limit_ = 32 * 1024;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl chunk1(std::string(64 * 1024, 'a'));
+  manager_->onData(chunk1, /*end_stream=*/false);
+  Buffer::OwnedImpl chunk2(std::string(16 * 1024, 'b'));
+  manager_->onData(chunk2, /*end_stream=*/true);
+  ASSERT_TRUE(bridge_->ingestPaused());
+  ASSERT_EQ(posting_factory_.last_->write_calls_, 1);
+
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  ASSERT_EQ(manager_, nullptr);
+  EXPECT_FALSE(reader->allBytesReadable());
+
+  // Drop the sole reader while write #1 is still in flight; completing write #1 must abort
+  // flushing chunk2, release unacked bytes, and destroy the self-owned manager.
+  reader.reset();
+  drain();
+
+  EXPECT_FALSE(bridge_->ingestPaused());
+  EXPECT_EQ(bridge_->error_calls_, 0);
+  EXPECT_EQ(bridge_->resume_source_calls_, 1);
+}
+
+// When exportPayloadReader() leaves a still-flushing BufferManager self-owned, detaching the
+// FilterChainBridge must immediately fail the PayloadReader and destroy the self-owned manager
+// even if the caller retains the PayloadReaderSharedPtr past bridge destruction.
+TEST_F(BufferManagerTest, DetachingBridgeDestroysSelfOwnedManagerEvenWhileReaderSurvives) {
+  auto local_bridge = std::make_unique<FakeBridge>(dispatcher_, 1024 * 1024);
+  auto local_manager =
+      std::make_unique<BufferManager>(BufferManager::Config{}, posting_factory_, *local_bridge);
+
+  Buffer::OwnedImpl body(std::string(64 * 1024, 'x'));
+  local_manager->onData(body, /*end_stream=*/true);
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  ASSERT_EQ(local_manager, nullptr);
+  EXPECT_FALSE(reader->allBytesReadable());
+
+  local_bridge->detachFromFilterChain();
+  EXPECT_TRUE(reader->hasFailed());
+  EXPECT_FALSE(reader->allBytesReadable());
+
+  // Destroying the bridge before draining or dropping `reader` must not UAF.
+  local_bridge.reset();
+  drain();
+  EXPECT_TRUE(reader->hasFailed());
+}
+
+// When a self-owned flushing BufferManager's write fails and triggers synchronous bridge
+// detachment and reader drop inside onUnrecoverableError(), onWriteComplete() must not UAF.
+TEST_F(BufferManagerTest, SelfOwnedWriteFailureWithSynchronousDetachDoesNotUAF) {
+  manager_config_.max_in_memory_bytes = 0;
+  BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+
+  Buffer::OwnedImpl body(std::string(128 * 1024, 'x'));
+  local_manager->onData(body, /*end_stream=*/true);
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  ASSERT_EQ(local_manager, nullptr);
+
+  bridge_->on_error_ = [&]() {
+    bridge_->detachFromFilterChain();
+    reader.reset();
+  };
+
+  drain();
+  EXPECT_EQ(reader, nullptr);
+  EXPECT_EQ(bridge_->error_calls_, 1);
+}
+
+// A synchronous ExternalBuffer::write() failure triggered reentrantly from bridge_.addUnacked() ->
+// onIngestPaused() that destroys the BufferManager must not UAF when addUnacked() unwinds.
+TEST_F(BufferManagerTest, SynchronousWriteFailureDuringAddUnackedDoesNotUAF) {
+  class SyncFailingWriteBuffer : public ExternalBuffer {
+  public:
+    void write(Buffer::InstancePtr, bool, WriteCallback cb) override {
+      cb(ExternalBufferStatus::Error);
+    }
+    void read(uint64_t, uint64_t, ReadCallback cb) override {
+      cb(ExternalBufferStatus::Error, nullptr);
+    }
+    uint64_t length() const override { return 0; }
+  };
+  class SyncFailingWriteFactory : public ExternalBufferFactory {
+  public:
+    using ExternalBufferFactory::createBuffer;
+    ExternalBufferPtr createBuffer(Event::Dispatcher&) override {
+      return std::make_unique<SyncFailingWriteBuffer>();
+    }
+  };
+
+  bridge_buffer_limit_ = 1024;
+  manager_config_.max_in_memory_bytes = 0;
+  SyncFailingWriteFactory sync_failing_factory;
+  BufferManagerPtr local_manager = makeManager(sync_failing_factory);
+
+  bridge_->on_error_ = [&]() {
+    bridge_->detachFromFilterChain();
+    local_manager.reset();
+  };
+
+  Buffer::OwnedImpl body(std::string(2048, 'x'));
+  local_manager->onData(body);
+
+  EXPECT_EQ(local_manager, nullptr);
+  EXPECT_EQ(bridge_->error_calls_, 1);
+}
+
+// Calling onData() or endStream() after onDestroy() must drain the input and never resurrect an
+// ExternalBuffer on a destroyed BufferManager.
+TEST_F(BufferManagerTest, OnDataAndEndStreamAfterDestroyAreNoOps) {
+  class CountingFactory : public ExternalBufferFactory {
+  public:
+    using ExternalBufferFactory::createBuffer;
+    ExternalBufferPtr createBuffer(Event::Dispatcher& dispatcher) override {
+      ++create_calls;
+      return inner.createBuffer(dispatcher);
+    }
+    InMemoryExternalBufferFactory inner;
+    int create_calls{0};
+  };
+
+  CountingFactory counting_factory;
+  manager_config_.max_in_memory_bytes = 0;
+  resetManager(counting_factory);
+  bridge_->detachFromFilterChain();
+
+  Buffer::OwnedImpl body("late bytes");
   manager_->onData(body);
   manager_->endStream();
-  drain();
 
-  manager_->cancelReplay();
-
-  // Attempting to replay after cancelReplay triggers an assert in debug builds.
-  EXPECT_DEBUG_DEATH(manager_->replay(0, 5, [](absl::Status) {}), ".*");
-
-  Buffer::OwnedImpl in_mem("test");
-  EXPECT_DEBUG_DEATH(manager_->replay(in_mem, [](absl::Status) {}), ".*");
+  EXPECT_EQ(body.length(), 0);
+  EXPECT_EQ(counting_factory.create_calls, 0);
+  EXPECT_FALSE(bridge_->ingestPaused());
 }
 
-// If in-memory replay is cancelled synchronously during injectData, draining stops immediately.
-TEST_F(BufferManagerTest, SynchronousCancelReplayStopsInMemoryDrainImmediately) {
-  Buffer::OwnedImpl body("initial");
-  manager_->onData(body);
-  manager_->endStream();
-  drain();
+// Calling endStream() or onData(..., /*end_stream=*/true) followed by exportPayloadReader() after
+// a write failure or onDestroy() must return a failed PayloadReader without hitting
+// ASSERT(end_stream_seen_).
+TEST_F(BufferManagerTest, ExportAfterWriteFailureAndAfterDestroyReturnsFailedReader) {
+  manager_config_.max_in_memory_bytes = 0;
 
-  const std::string big_payload(200 * 1024, 'z'); // Multiple 64KB chunks
-  Buffer::OwnedImpl in_memory_data(big_payload);
-  bool in_mem_done = false;
+  // 1) After an async write failure + endStream().
+  {
+    BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+    Buffer::OwnedImpl body(std::string(64 * 1024, 'x'));
+    local_manager->onData(body);
+    drain();
+    local_manager->endStream();
+    PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+    ASSERT_NE(reader, nullptr);
+    EXPECT_TRUE(reader->hasFailed());
+    EXPECT_EQ(reader->length(), 64 * 1024);
+  }
 
-  bridge_->on_inject_ = [this]() { manager_->cancelReplay(); };
+  // 2) After an async write failure + onData(..., /*end_stream=*/true).
+  {
+    BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+    Buffer::OwnedImpl chunk1(std::string(64 * 1024, 'x'));
+    local_manager->onData(chunk1);
+    drain();
+    Buffer::OwnedImpl chunk2("tail");
+    local_manager->onData(chunk2, /*end_stream=*/true);
+    EXPECT_EQ(chunk2.length(), 0);
+    PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+    ASSERT_NE(reader, nullptr);
+    EXPECT_TRUE(reader->hasFailed());
+  }
 
-  manager_->replay(in_memory_data, [&in_mem_done](absl::Status) { in_mem_done = true; });
-
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-
-  // Draining stopped after the first chunk was injected; no further chunks or done callback ran.
-  EXPECT_EQ(bridge_->inject_calls_, 1);
-  EXPECT_EQ(bridge_->injected_.length(), 64 * 1024);
-  EXPECT_FALSE(in_mem_done);
+  // 3) After bridge detach + endStream().
+  {
+    BufferManagerPtr local_manager = makeManager(factory_);
+    bridge_->detachFromFilterChain();
+    local_manager->endStream();
+    PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+    ASSERT_NE(reader, nullptr);
+    EXPECT_TRUE(reader->hasFailed());
+  }
 }
 
-// If external buffer replay is cancelled synchronously during injectData, replay stops immediately.
-TEST_F(BufferManagerTest, SynchronousCancelReplayStopsExternalBufferReplayImmediately) {
-  const std::string big_payload(200 * 1024, 'z');
-  Buffer::OwnedImpl body(big_payload);
-  manager_->onData(body);
-  manager_->endStream();
+// A synchronous ExternalBuffer::write(Ok) on a follow-up write of a self-owned BufferManager must
+// complete the PayloadReader handoff and tear down self_owner_ cleanly without UAF.
+TEST_F(BufferManagerTest, SynchronousWriteOkCompletesSelfOwnedFollowUpWrite) {
+  class HybridSyncOkBuffer : public ExternalBuffer {
+  public:
+    void write(Buffer::InstancePtr data, bool, WriteCallback cb) override {
+      stored_ += data->toString();
+      if (write_count_++ == 0) {
+        pending_cb_ = std::move(cb);
+        return;
+      }
+      cb(ExternalBufferStatus::Ok);
+    }
+    void read(uint64_t offset, uint64_t length, ReadCallback cb) override {
+      auto out = std::make_unique<Buffer::OwnedImpl>();
+      out->add(stored_.data() + offset, length);
+      cb(ExternalBufferStatus::Ok, std::move(out));
+    }
+    uint64_t length() const override { return stored_.size(); }
+
+    void completeFirstWrite() {
+      WriteCallback cb = std::move(pending_cb_);
+      pending_cb_ = nullptr;
+      ASSERT_NE(cb, nullptr);
+      cb(ExternalBufferStatus::Ok);
+    }
+
+  private:
+    std::string stored_;
+    int write_count_{0};
+    WriteCallback pending_cb_;
+  };
+  class HybridSyncOkFactory : public ExternalBufferFactory {
+  public:
+    using ExternalBufferFactory::createBuffer;
+    ExternalBufferPtr createBuffer(Event::Dispatcher&) override {
+      auto buf = std::make_unique<HybridSyncOkBuffer>();
+      last_buffer = buf.get();
+      return buf;
+    }
+    HybridSyncOkBuffer* last_buffer{nullptr};
+  };
+
+  HybridSyncOkFactory hybrid_factory;
+  manager_config_.max_in_memory_bytes = 0;
+  BufferManagerPtr local_manager = makeManager(hybrid_factory);
+
+  const std::string part1(64 * 1024, 'a');
+  const std::string part2 = "tail-bytes";
+  Buffer::OwnedImpl b1(part1);
+  local_manager->onData(b1, /*end_stream=*/false);
+  ASSERT_NE(hybrid_factory.last_buffer, nullptr);
+
+  Buffer::OwnedImpl b2(part2);
+  local_manager->onData(b2, /*end_stream=*/true);
+
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  ASSERT_EQ(local_manager, nullptr);
+  EXPECT_FALSE(reader->allBytesReadable());
+
+  // Completing write #1 triggers write #2 synchronously inside maybeIssueWrite(), which completes
+  // handoff and destroys self_owner_ before the outer onWriteComplete() returns.
+  hybrid_factory.last_buffer->completeFirstWrite();
+  EXPECT_TRUE(reader->allBytesReadable());
+  EXPECT_FALSE(reader->hasFailed());
+  EXPECT_EQ(reader->length(), part1.size() + part2.size());
+  EXPECT_EQ(readAll(*reader), part1 + part2);
+}
+
+// If an already-durable ExternalBuffer reports a different length than the bytes accepted,
+// exportPayloadReader() returns a failed reader (matching completeExternalHandoff()).
+TEST_F(BufferManagerTest, ExportDurableExternalBufferWithLengthMismatchReturnsFailedReader) {
+  class ShortLengthBuffer : public ExternalBuffer {
+  public:
+    void write(Buffer::InstancePtr, bool, WriteCallback cb) override {
+      cb(ExternalBufferStatus::Ok);
+    }
+    void read(uint64_t, uint64_t, ReadCallback cb) override {
+      cb(ExternalBufferStatus::Error, nullptr);
+    }
+    uint64_t length() const override { return 1; }
+  };
+  class ShortLengthFactory : public ExternalBufferFactory {
+  public:
+    using ExternalBufferFactory::createBuffer;
+    ExternalBufferPtr createBuffer(Event::Dispatcher&) override {
+      return std::make_unique<ShortLengthBuffer>();
+    }
+  };
+
+  ShortLengthFactory short_factory;
+  manager_config_.max_in_memory_bytes = 0;
+  BufferManagerPtr local_manager = makeManager(short_factory);
+  Buffer::OwnedImpl body("hello world");
+  local_manager->onData(body, /*end_stream=*/true);
+
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  ASSERT_NE(reader, nullptr);
+  EXPECT_TRUE(reader->hasFailed());
+  EXPECT_EQ(reader->length(), 11);
+}
+
+// When an async write fails while ingest back-pressure is active, onWriteComplete(Error) notifies
+// the bridge (detaching it) before releasing unacked bytes so resumeSource() is not triggered on
+// the dying stream.
+TEST_F(BufferManagerTest, WriteFailureWhileIngestPausedDoesNotResumeSource) {
+  bridge_buffer_limit_ = 1024;
+  manager_config_.max_in_memory_bytes = 0;
+  BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+
+  Buffer::OwnedImpl body(std::string(2048, 'x'));
+  local_manager->onData(body);
+  ASSERT_TRUE(bridge_->ingestPaused());
+  ASSERT_EQ(bridge_->pause_source_calls_, 1);
+
   drain();
-
-  bool replay_done = false;
-  bridge_->on_inject_ = [this]() { manager_->cancelReplay(); };
-
-  manager_->replay(0, big_payload.size(), [&replay_done](absl::Status) { replay_done = true; });
-
-  ASSERT_TRUE(replay_cb_->enabled());
-  replay_cb_->invokeCallback();
-
-  // Replay stopped after the first chunk was injected.
-  EXPECT_EQ(bridge_->inject_calls_, 1);
-  EXPECT_EQ(bridge_->injected_.length(), 64 * 1024);
-  EXPECT_FALSE(replay_done);
+  EXPECT_EQ(bridge_->error_calls_, 1);
+  EXPECT_TRUE(bridge_->detached());
+  EXPECT_EQ(bridge_->resume_source_calls_, 0);
 }
 
 } // namespace

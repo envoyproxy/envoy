@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <optional>
+#include <thread>
 
 #include "envoy/access_log/access_log.h"
 #include "envoy/http/filter.h"
@@ -67,8 +68,7 @@ public:
   std::optional<const std::string> secret(const std::string& name) const;
 
 private:
-  absl::flat_hash_map<std::string, std::unique_ptr<Secret::ThreadLocalGenericSecretProvider>>
-      secrets_;
+  absl::flat_hash_map<std::string, Secret::ThreadLocalGenericSecretProviderPtr> secrets_;
 };
 /**
  * Configuration for the HTTP golang extension filter.
@@ -87,6 +87,7 @@ public:
   uint64_t getConfigId();
   GolangFilterStats& stats() { return stats_; }
   const SecretReader& getSecretReader() const { return *secret_reader_; }
+  bool continueOnPanic() const { return continue_on_panic_; }
 
   absl::Status newGoPluginConfig();
   CAPIStatus defineMetric(uint32_t metric_type, absl::string_view name, uint32_t* metric_id);
@@ -100,6 +101,7 @@ private:
   const std::string so_path_;
   const Protobuf::Any plugin_config_;
   uint32_t concurrency_;
+  const bool continue_on_panic_;
 
   GolangFilterStats stats_;
 
@@ -150,7 +152,7 @@ class FilterConfigPerRoute : public Router::RouteSpecificFilterConfig,
 public:
   FilterConfigPerRoute(const envoy::extensions::filters::http::golang::v3alpha::ConfigsPerRoute&,
                        Server::Configuration::ServerFactoryContext&);
-  uint64_t getPluginConfigId(uint64_t parent_id, std::string plugin_name) const;
+  uint64_t getPluginConfigId(uint64_t parent_id, const std::string& plugin_name) const;
 
   ~FilterConfigPerRoute() override { plugins_config_.clear(); }
 
@@ -216,7 +218,7 @@ public:
   }
 
   void setWeakFilter(std::weak_ptr<Filter> f) { filter_ = f; }
-  std::weak_ptr<Filter> weakFilter() { return filter_; }
+  const std::weak_ptr<Filter>& weakFilter() const { return filter_; }
 
   DecodingProcessorState& decodingState() { return decoding_state_; }
   EncodingProcessorState& encodingState() { return encoding_state_; }
@@ -280,6 +282,7 @@ public:
     decoding_state_.setDecoderFilterCallbacks(callbacks);
     // We initializes dispatcher as soon as it is available.
     dispatcher_ = &callbacks.dispatcher();
+    worker_thread_id_ = std::this_thread::get_id();
   }
 
   // Http::StreamEncoderFilter
@@ -357,7 +360,21 @@ private:
   bool hasDestroyed() { return has_destroyed_.load(std::memory_order_acquire); };
   const StreamInfo::StreamInfo& streamInfo() const { return decoding_state_.streamInfo(); }
   StreamInfo::StreamInfo& streamInfo() { return decoding_state_.streamInfo(); }
-  bool isThreadSafe() { return decoding_state_.isThreadSafe(); };
+  // Whether the caller is on the worker thread of this stream. This is called from Go threads, so
+  // it must not dereference anything that the worker thread may be destroying at the same time:
+  // neither the filter callbacks, which are owned by the stream, nor the dispatcher.
+  bool isThreadSafe() const { return std::this_thread::get_id() == worker_thread_id_; };
+  // Posts to the worker thread, usually from a Go thread. mutex_ is held across the destroy check
+  // and the post, so that onDestroy() on the worker thread waits for it: the worker thread, and so
+  // its dispatcher, cannot go away in between. Nothing is posted once the filter is destroyed.
+  void postToWorker(Event::PostCb cb) ABSL_LOCKS_EXCLUDED(mutex_) {
+    Thread::LockGuard lock(mutex_);
+    if (!hasDestroyed()) {
+      dispatcher_->post(std::move(cb));
+    }
+  }
+  // Lock for CAPI methods guarded by mutex_, null on the worker thread. See mutex_ below.
+  Thread::BasicLockable* offThreadMutex() { return isThreadSafe() ? nullptr : &mutex_; }
   Event::Dispatcher& getDispatcher() { return *dispatcher_; }
 
   bool doHeaders(ProcessorState& state, Http::RequestOrResponseHeaderMap& headers, bool end_stream);
@@ -375,6 +392,7 @@ private:
 
   void continueEncodeLocalReply(ProcessorState& state);
   void continueStatusInternal(ProcessorState& state, GolangStatus status);
+  CAPIStatus continueAfterPanic(ProcessorState& state);
   void continueData(ProcessorState& state);
 
   void sendLocalReplyInternal(ProcessorState& state, Http::Code response_code,
@@ -409,9 +427,14 @@ private:
   DecodingProcessorState& decoding_state_;
   EncodingProcessorState& encoding_state_;
 
-  Event::Dispatcher* dispatcher_;
+  Event::Dispatcher* dispatcher_{nullptr};
+  std::thread::id worker_thread_id_;
 
-  // mutex_ has two distinct roles:
+  // Set once a plugin panic is continued (panic_policy CONTINUE), possibly from a Go thread. From
+  // then on the plugin is not called again for this stream, except to destroy it.
+  std::atomic<bool> bypass_go_{false};
+
+  // mutex_ has three distinct roles:
   //
   // 1. Serialises off-thread Go callers that write to req_->strValue (getStringValue,
   //    getDynamicMetadata, getStringFilterState, getStringProperty, getSecret) so that
@@ -432,10 +455,19 @@ private:
   //    and committed to the deref, so the lock acquisition in onDestroy is what actually
   //    serialises the two sides.
   //
+  // 3. Fences the destroy check and the post to the worker thread in postToWorker(). A Go
+  //    thread that has seen the filter as not destroyed must be able to post before the
+  //    worker thread, and its dispatcher, can go away. onDestroy() waits on mutex_ for it.
+  //
+  // For roles 1 and 2 only off-thread callers take mutex_ (see offThreadMutex()). On the worker
+  // thread, onDestroy() cannot run concurrently with a CAPI call, and the Go side already
+  // serialises every req_->strValue writer under httpRequest.mutex. postToWorker() always takes
+  // it, as it does not know which thread it is on; it must not be called with mutex_ held.
+  //
   // The bare destroy-flag check (`if (hasDestroyed()) return CAPIFilterIsDestroy;`) does
   // NOT require this mutex; see has_destroyed_ below. CAPI methods whose only Envoy-side
-  // work is either Filter-owned (e.g. doDataList buffers) or runs on the worker thread
-  // (via dispatcher.post or under isThreadSafe()) do not need to take mutex_ at all.
+  // work is either Filter-owned (e.g. doDataList buffers) or runs inline on the worker thread
+  // (under isThreadSafe()) do not need to take mutex_ at all.
   Thread::MutexBasicLockable mutex_{};
   // Set exactly once by onDestroy() while holding mutex_ (acq_rel exchange), read lock-free
   // by hasDestroyed() (acquire load) from any thread. Concurrent cgo callers from Go bail
@@ -454,7 +486,7 @@ struct httpConfigInternal : httpConfig {
   std::weak_ptr<FilterConfig> config_;
   // NOLINTNEXTLINE(readability-identifier-naming)
   httpConfigInternal(std::weak_ptr<FilterConfig> c) { config_ = c; }
-  std::weak_ptr<FilterConfig> weakFilterConfig() { return config_; }
+  const std::weak_ptr<FilterConfig>& weakFilterConfig() const { return config_; }
 };
 
 } // namespace Golang

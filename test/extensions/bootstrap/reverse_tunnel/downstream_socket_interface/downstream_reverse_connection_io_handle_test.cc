@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.h"
+#include "envoy/router/string_accessor.h"
 #include "envoy/server/factory_context.h"
 #include "envoy/thread_local/thread_local.h"
 
@@ -13,6 +14,8 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/io_socket_error_impl.h"
 #include "source/common/network/socket_impl.h"
+#include "source/common/router/string_accessor_impl.h"
+#include "source/common/stream_info/filter_state_impl.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/downstream_reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
@@ -55,7 +58,7 @@ protected:
     EXPECT_CALL(context_, clusterManager()).WillRepeatedly(ReturnRef(cluster_manager_));
 
     // Create the socket interface.
-    socket_interface_ = std::make_unique<ReverseTunnelInitiator>(context_);
+    socket_interface_ = std::make_unique<ReverseTunnelInitiator>();
 
     // Create the extension.
     extension_ = std::make_unique<ReverseTunnelInitiatorExtension>(context_, config_);
@@ -82,7 +85,7 @@ protected:
 
     // Create the IO handle.
     return std::make_unique<ReverseConnectionIOHandle>(test_fd, config, cluster_manager_,
-                                                       extension_.get(), *stats_scope_);
+                                                       *extension_, *stats_scope_);
   }
 
   // Helper to create a default test configuration.
@@ -167,6 +170,20 @@ protected:
                                                                  connection_key, connection_id);
   }
 
+  // Register a tunnel key on the parent so terminal cleanup has something to drop.
+  void registerParentHostKey(const std::string& host, const std::string& cluster,
+                             const std::string& key) {
+    ReverseConnectionIOHandle::HostConnectionInfo info(host, cluster, 1, dispatcher_);
+    info.connection_keys.insert(key);
+    io_handle_->host_to_conn_info_map_.insert_or_assign(host, std::move(info));
+  }
+
+  bool parentHostHasKey(const std::string& host, const std::string& key) const {
+    auto it = io_handle_->host_to_conn_info_map_.find(host);
+    return it != io_handle_->host_to_conn_info_map_.end() &&
+           it->second.connection_keys.contains(key);
+  }
+
   // Test fixtures.
   std::unique_ptr<NiceMock<Network::MockConnectionSocket>> mock_socket_;
   NiceMock<Network::MockIoHandle>* mock_io_handle_; // Raw pointer, managed by socket
@@ -178,6 +195,7 @@ TEST_F(DownstreamReverseConnectionIOHandleTest, Setup) {
   {
     auto handle = createHandle(io_handle_.get(), "test_key_1");
     EXPECT_NE(handle, nullptr);
+    EXPECT_FALSE(handle->listenerStopped());
     // Test fdDoNotUse() before any other operations.
     EXPECT_EQ(handle->fdDoNotUse(), 42);
   } // Destructor called here
@@ -186,20 +204,30 @@ TEST_F(DownstreamReverseConnectionIOHandleTest, Setup) {
   {
     auto handle = createHandle(nullptr, "test_key_2");
     EXPECT_NE(handle, nullptr);
+    EXPECT_FALSE(handle->listenerStopped());
     // Test fdDoNotUse() before any other operations.
     EXPECT_EQ(handle->fdDoNotUse(), 42);
   } // Destructor called here
 }
 
 // When the parent ReverseConnectionIOHandle is destroyed first, it detaches its still-live children
-// so a surviving tunnel's parent() returns nullptr instead of a dangling pointer.
+// so surviving drain/close notifications are no-ops instead of using a dangling parent pointer.
 TEST_F(DownstreamReverseConnectionIOHandleTest, ParentTeardownDetachesChild) {
   auto child = createHandle(io_handle_.get(), "detach_key");
-  EXPECT_EQ(child->parent(), io_handle_.get());
+  EXPECT_FALSE(child->listenerStopped());
 
   // Destroying the parent runs cleanup(), which detaches its registered children.
   io_handle_.reset();
-  EXPECT_EQ(child->parent(), nullptr);
+  EXPECT_TRUE(child->listenerStopped());
+
+  // Drain, connectionInfo, and close must not crash after detach (parent back-pointer is null).
+  EXPECT_EQ(child->connectionInfo(), "test-node:test-cluster:");
+  child->markTunnelDrainingAndDialReplacement();
+  EXPECT_EQ(child->close().err_, nullptr);
+
+  // A handle constructed without a parent must also report connectionInfo() safely.
+  auto orphan = createHandle(nullptr, "no_parent_key");
+  EXPECT_TRUE(orphan->connectionInfo().empty());
 }
 
 // Test close() method and all edge cases.
@@ -221,6 +249,21 @@ TEST_F(DownstreamReverseConnectionIOHandleTest, CloseMethod) {
     EXPECT_EQ(result2.err_, nullptr);
     EXPECT_ENVOY_BUG(handle->activateFileEvents(0), "Null file_event_");
   }
+}
+
+// A handle disposed without an explicit close(), as a listener filter timeout or rejection does,
+// still runs the terminal cleanup so the parent drops the tunnel key and redials.
+TEST_F(DownstreamReverseConnectionIOHandleTest, DestructorRunsTerminalCleanup) {
+  const std::string connection_key = "destructor_key";
+  registerParentHostKey("192.168.1.1", "test-cluster", connection_key);
+  ASSERT_TRUE(parentHostHasKey("192.168.1.1", connection_key));
+
+  // Destroy the handle without calling close().
+  {
+    auto handle = createHandle(io_handle_.get(), connection_key);
+  }
+
+  EXPECT_FALSE(parentHostHasKey("192.168.1.1", connection_key));
 }
 
 // Test getSocket() method.
@@ -394,6 +437,80 @@ TEST_F(DownstreamReverseConnectionIOHandleTest, ReadRpingEchoScenarios) {
 
     close(fds[1]);
   }
+}
+
+// Bytes the responder coalesced with the handshake response are replayed before the socket on the
+// read() path, then the handle falls through to the socket in order.
+TEST_F(DownstreamReverseConnectionIOHandleTest, ResidualBytesServedBeforeSocketRead) {
+  int fds[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+  auto mock_socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+  auto mock_io_handle = std::make_unique<Network::IoSocketHandleImpl>(fds[0]);
+  EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_io_handle));
+  auto* io_handle_ptr = mock_io_handle.release();
+  mock_socket->io_handle_.reset(io_handle_ptr);
+  auto socket_ptr = Network::ConnectionSocketPtr(mock_socket.release());
+
+  const std::string preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+  auto residual = std::make_unique<Buffer::OwnedImpl>();
+  residual->add(preface);
+  auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+      std::move(socket_ptr), io_handle_.get(), "test_key", /*connection_id=*/1,
+      std::move(residual));
+
+  // The first read returns the residual preface rather than touching the socket.
+  Buffer::OwnedImpl buffer;
+  auto result = handle->read(buffer, std::nullopt);
+  EXPECT_EQ(result.err_, nullptr);
+  EXPECT_EQ(result.return_value_, preface.size());
+  EXPECT_EQ(buffer.toString(), preface);
+
+  // The next read falls through to the socket.
+  const std::string socket_data = "application bytes";
+  ASSERT_EQ(write(fds[1], socket_data.data(), socket_data.size()),
+            static_cast<ssize_t>(socket_data.size()));
+  Buffer::OwnedImpl buffer2;
+  auto result2 = handle->read(buffer2, std::nullopt);
+  EXPECT_EQ(result2.err_, nullptr);
+  EXPECT_EQ(buffer2.toString(), socket_data);
+
+  close(fds[1]);
+}
+
+// The TLS read path (readv) also replays the residual before the socket, draining it across calls
+// when the caller slice is smaller than the residual.
+TEST_F(DownstreamReverseConnectionIOHandleTest, ResidualBytesServedBeforeSocketReadv) {
+  int fds[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+  auto mock_socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+  auto mock_io_handle = std::make_unique<Network::IoSocketHandleImpl>(fds[0]);
+  EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_io_handle));
+  auto* io_handle_ptr = mock_io_handle.release();
+  mock_socket->io_handle_.reset(io_handle_ptr);
+  auto socket_ptr = Network::ConnectionSocketPtr(mock_socket.release());
+
+  const std::string preface = "PRI * HTTP/2.0\r\n\r\n";
+  auto residual = std::make_unique<Buffer::OwnedImpl>();
+  residual->add(preface);
+  auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+      std::move(socket_ptr), io_handle_.get(), "test_key", /*connection_id=*/2,
+      std::move(residual));
+
+  // A small slice drains the residual across multiple calls, preserving order.
+  std::string assembled;
+  char scratch[8];
+  while (assembled.size() < preface.size()) {
+    Buffer::RawSlice slice{scratch, sizeof(scratch)};
+    auto result = handle->readv(sizeof(scratch), &slice, 1);
+    ASSERT_EQ(result.err_, nullptr);
+    ASSERT_GT(result.return_value_, 0);
+    assembled.append(scratch, result.return_value_);
+  }
+  EXPECT_EQ(assembled, preface);
+
+  close(fds[1]);
 }
 
 // Test read() method with partial data handling using real sockets.
@@ -629,6 +746,63 @@ TEST_F(DownstreamReverseConnectionIOHandleTest, DoubleShutdownCallNoDoubleClose)
   handle.reset();
 
   ::close(fds[1]);
+}
+
+TEST_F(DownstreamReverseConnectionIOHandleTest, MergeStateIntoSetsConnectionIdInFilterState) {
+  auto mock_socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+  mock_socket->io_handle_ = std::make_unique<Network::IoSocketHandleImpl>(101);
+  EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_socket->io_handle_));
+
+  auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+      std::move(mock_socket), io_handle_.get(), "550e8400-e29b-41d4-a716-446655440000",
+      /*connection_id=*/7);
+
+  envoy::config::core::v3::Metadata metadata;
+  StreamInfo::FilterStateImpl filter_state(StreamInfo::FilterState::LifeSpan::Connection);
+  handle->mergeStateInto(metadata, filter_state);
+
+  const auto* accessor = filter_state.getDataReadOnly<Router::StringAccessor>(
+      "envoy.reverse_tunnel.initiator_connection_id");
+  ASSERT_NE(accessor, nullptr);
+  EXPECT_EQ(accessor->asString(), "550e8400-e29b-41d4-a716-446655440000");
+}
+
+TEST_F(DownstreamReverseConnectionIOHandleTest,
+       MergeStateIntoSkipsEmptyKeyAndPreservesExistingEntry) {
+  envoy::config::core::v3::Metadata metadata;
+
+  // Empty connection_key_ must not populate filter state.
+  {
+    auto mock_socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    mock_socket->io_handle_ = std::make_unique<Network::IoSocketHandleImpl>(102);
+    EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_socket->io_handle_));
+    auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+        std::move(mock_socket), io_handle_.get(), "", /*connection_id=*/8);
+
+    StreamInfo::FilterStateImpl filter_state(StreamInfo::FilterState::LifeSpan::Connection);
+    handle->mergeStateInto(metadata, filter_state);
+    EXPECT_FALSE(filter_state.hasDataWithName("envoy.reverse_tunnel.initiator_connection_id"));
+  }
+
+  // Existing filter-state entry must not be overwritten.
+  {
+    auto mock_socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    mock_socket->io_handle_ = std::make_unique<Network::IoSocketHandleImpl>(103);
+    EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_socket->io_handle_));
+    auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+        std::move(mock_socket), io_handle_.get(), "new-uuid", /*connection_id=*/9);
+
+    StreamInfo::FilterStateImpl filter_state(StreamInfo::FilterState::LifeSpan::Connection);
+    filter_state.setData("envoy.reverse_tunnel.initiator_connection_id",
+                         std::make_shared<Router::StringAccessorImpl>("existing-uuid"),
+                         StreamInfo::FilterState::LifeSpan::Connection);
+    handle->mergeStateInto(metadata, filter_state);
+
+    const auto* accessor = filter_state.getDataReadOnly<Router::StringAccessor>(
+        "envoy.reverse_tunnel.initiator_connection_id");
+    ASSERT_NE(accessor, nullptr);
+    EXPECT_EQ(accessor->asString(), "existing-uuid");
+  }
 }
 
 } // namespace ReverseConnection

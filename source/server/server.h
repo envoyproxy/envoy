@@ -11,6 +11,7 @@
 #include "envoy/common/regex.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/event/timer.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/server/configuration.h"
 #include "envoy/server/drain_manager.h"
@@ -29,6 +30,7 @@
 #include "source/common/common/cleanup.h"
 #include "source/common/common/logger_delegates.h"
 #include "source/common/common/perf_tracing.h"
+#include "source/common/config/worker_config_update_notifier_impl.h"
 #include "source/common/grpc/async_client_manager_impl.h"
 #include "source/common/grpc/context_impl.h"
 #include "source/common/http/context_impl.h"
@@ -187,6 +189,9 @@ public:
   // Configuration::ServerFactoryContext
   Upstream::ClusterManager& clusterManager() override { return server_.clusterManager(); }
   Config::XdsManager& xdsManager() override { return server_.xdsManager(); }
+  Config::WorkerConfigUpdateNotifier& workerConfigUpdateNotifier() override {
+    return *Config::WorkerConfigUpdateNotifierImpl::get(singletonManager());
+  }
   Http::HttpServerPropertiesCacheManager& httpServerPropertiesCacheManager() override {
     return server_.httpServerPropertiesCacheManager();
   }
@@ -321,12 +326,11 @@ public:
     return validation_context_;
   }
   ProtobufMessage::ValidationVisitor& messageValidationVisitor() override {
-    // Server has two message validation visitors, one for static and
-    // other for dynamic configuration. Choose the dynamic validation
-    // visitor if server main dispatch loop started, as if all configuration
-    // after main dispatch loop started should be dynamic.
-    return main_dispatch_loop_started_.load() ? validation_context_.dynamicValidationVisitor()
-                                              : validation_context_.staticValidationVisitor();
+    // Server has two message validation visitors, one for static and other for dynamic
+    // configuration. The bootstrap (static) resources are all loaded during initialization, so
+    // anything validated after that point was delivered by xDS and is dynamic.
+    return bootstrap_config_loaded_.load() ? validation_context_.dynamicValidationVisitor()
+                                           : validation_context_.staticValidationVisitor();
   }
   void setDefaultTracingConfig(const envoy::config::trace::v3::Tracing& tracing_config) override {
     http_context_.setDefaultTracingConfig(tracing_config);
@@ -380,7 +384,9 @@ private:
   bool shutdown_{false};
   const Options& options_;
   ProtobufMessage::ProdValidationContextImpl validation_context_;
-  std::atomic<bool> main_dispatch_loop_started_{false};
+  // Set once all the bootstrap (static) configuration has been loaded, which is the boundary
+  // between static and dynamic configuration. See messageValidationVisitor().
+  std::atomic<bool> bootstrap_config_loaded_{false};
   TimeSource& time_source_;
   // Delete local_info_ as late as possible as some members below may reference it during their
   // destruction.
@@ -408,6 +414,7 @@ private:
   Singleton::ManagerImpl singleton_manager_;
   Network::ConnectionHandlerPtr handler_;
   std::unique_ptr<Runtime::Loader> runtime_;
+  ExtensibleRuntime::ProviderPtr extensible_runtime_;
   ProdWorkerFactory worker_factory_;
   std::unique_ptr<ListenerManager> listener_manager_;
   absl::node_hash_map<Stage, LifecycleNotifierCallbacks> stage_callbacks_;
@@ -459,51 +466,6 @@ private:
   std::unique_ptr<perfetto::TracingSession> tracing_session_{};
   os_fd_t tracing_fd_{INVALID_HANDLE};
 #endif
-};
-
-// Local implementation of Stats::MetricSnapshot used to flush metrics to sinks. We could
-// potentially have a single class instance held in a static and have a clear() method to avoid some
-// vector constructions and reservations, but I'm not sure it's worth the extra complexity until it
-// shows up in perf traces.
-// TODO(mattklein123): One thing we probably want to do is switch from returning vectors of metrics
-//                     to a lambda based callback iteration API. This would require less vector
-//                     copying and probably be a cleaner API in general.
-class MetricSnapshotImpl : public Stats::MetricSnapshot {
-public:
-  // MetricSnapshotImpl captures a snapshot of metrics by latching the delta usage, and optionally
-  // marking the stats as used.
-  explicit MetricSnapshotImpl(Stats::Store& store, Upstream::ClusterManager& cluster_manager,
-                              TimeSource& time_source);
-
-  // Stats::MetricSnapshot
-  const std::vector<CounterSnapshot>& counters() override { return counters_; }
-  const std::vector<std::reference_wrapper<const Stats::Gauge>>& gauges() override {
-    return gauges_;
-  };
-  const std::vector<std::reference_wrapper<const Stats::ParentHistogram>>& histograms() override {
-    return histograms_;
-  }
-  const std::vector<std::reference_wrapper<const Stats::TextReadout>>& textReadouts() override {
-    return text_readouts_;
-  }
-  const std::vector<Stats::PrimitiveCounterSnapshot>& hostCounters() override {
-    return host_counters_;
-  }
-  const std::vector<Stats::PrimitiveGaugeSnapshot>& hostGauges() override { return host_gauges_; }
-  SystemTime snapshotTime() const override { return snapshot_time_; }
-
-private:
-  std::vector<Stats::CounterSharedPtr> snapped_counters_;
-  std::vector<CounterSnapshot> counters_;
-  std::vector<Stats::GaugeSharedPtr> snapped_gauges_;
-  std::vector<std::reference_wrapper<const Stats::Gauge>> gauges_;
-  std::vector<Stats::ParentHistogramSharedPtr> snapped_histograms_;
-  std::vector<std::reference_wrapper<const Stats::ParentHistogram>> histograms_;
-  std::vector<Stats::TextReadoutSharedPtr> snapped_text_readouts_;
-  std::vector<std::reference_wrapper<const Stats::TextReadout>> text_readouts_;
-  std::vector<Stats::PrimitiveCounterSnapshot> host_counters_;
-  std::vector<Stats::PrimitiveGaugeSnapshot> host_gauges_;
-  SystemTime snapshot_time_;
 };
 
 } // namespace Server

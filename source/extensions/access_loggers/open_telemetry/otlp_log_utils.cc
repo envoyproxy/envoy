@@ -1,12 +1,15 @@
 #include "source/extensions/access_loggers/open_telemetry/otlp_log_utils.h"
 
 #include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string>
 
 #include "envoy/data/accesslog/v3/accesslog.pb.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/common/macros.h"
+#include "source/common/grpc/common.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/tracing/custom_tag_impl.h"
@@ -84,12 +87,24 @@ const envoy::config::core::v3::GrpcService& getGrpcService(
   return config.common_config().grpc_service();
 }
 
+std::optional<std::chrono::milliseconds> getGrpcRequestTimeout(
+    const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
+        config) {
+  return Grpc::Common::getGrpcTimeout(getGrpcService(config));
+}
+
 std::chrono::milliseconds getBufferFlushInterval(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config) {
+  // Prefer top-level buffer_flush_interval, fall back to common_config.buffer_flush_interval
+  // (deprecated) for gRPC configs.
   if (config.has_buffer_flush_interval()) {
     return std::chrono::milliseconds(
         DurationUtil::durationToMilliseconds(config.buffer_flush_interval()));
+  }
+  if (!config.has_http_service() && config.common_config().has_buffer_flush_interval()) {
+    return std::chrono::milliseconds(
+        DurationUtil::durationToMilliseconds(config.common_config().buffer_flush_interval()));
   }
   return DefaultBufferFlushInterval;
 }
@@ -97,8 +112,13 @@ std::chrono::milliseconds getBufferFlushInterval(
 uint64_t getBufferSizeBytes(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config) {
+  // Prefer top-level buffer_size_bytes, fall back to common_config.buffer_size_bytes
+  // (deprecated) for gRPC configs.
   if (config.has_buffer_size_bytes()) {
     return config.buffer_size_bytes().value();
+  }
+  if (!config.has_http_service() && config.common_config().has_buffer_size_bytes()) {
+    return config.common_config().buffer_size_bytes().value();
   }
   return DefaultMaxBufferSizeBytes;
 }
@@ -193,18 +213,46 @@ opentelemetry::proto::logs::v1::ScopeLogs* initOtlpMessageRoot(
     opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest& message,
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config,
-    const LocalInfo::LocalInfo& local_info) {
+    Server::Configuration::ServerFactoryContext& context,
+    const Extensions::Tracers::OpenTelemetry::ResourceProvider& resource_provider) {
   auto* resource_logs = message.add_resource_logs();
   auto* root = resource_logs->add_scope_logs();
   auto* resource = resource_logs->mutable_resource();
+  auto* attributes = resource->mutable_attributes();
+
+  absl::flat_hash_map<std::string, int> key_to_index;
+
+  auto add_or_update_attribute = [&](opentelemetry::proto::common::v1::KeyValue kv) {
+    auto it = key_to_index.find(kv.key());
+    if (it != key_to_index.end()) {
+      *attributes->Mutable(it->second) = std::move(kv);
+    } else {
+      key_to_index.emplace(kv.key(), attributes->size());
+      *attributes->Add() = std::move(kv);
+    }
+  };
+
   if (!config.disable_builtin_labels()) {
-    *resource->add_attributes() = getStringKeyValue("log_name", getLogName(config));
-    *resource->add_attributes() = getStringKeyValue("zone_name", local_info.zoneName());
-    *resource->add_attributes() = getStringKeyValue("cluster_name", local_info.clusterName());
-    *resource->add_attributes() = getStringKeyValue("node_name", local_info.nodeName());
+    add_or_update_attribute(getStringKeyValue("log_name", getLogName(config)));
+    add_or_update_attribute(getStringKeyValue("zone_name", context.localInfo().zoneName()));
+    add_or_update_attribute(getStringKeyValue("cluster_name", context.localInfo().clusterName()));
+    add_or_update_attribute(getStringKeyValue("node_name", context.localInfo().nodeName()));
+  }
+  if (!config.resource_detectors().empty()) {
+    Extensions::Tracers::OpenTelemetry::ResourceProviderOptions options;
+    options.set_service_name_resource_attribute = false;
+    options.set_telemetry_sdk_resource_attributes = false;
+    Extensions::Tracers::OpenTelemetry::Resource detected_resource =
+        resource_provider.getResource(config.resource_detectors(), context, "", options);
+    if (!detected_resource.schema_url_.empty()) {
+      resource_logs->set_schema_url(detected_resource.schema_url_);
+    }
+    for (const auto& [key, value] : detected_resource.attributes_) {
+      add_or_update_attribute(getStringKeyValue(key, value));
+    }
   }
   for (const auto& pair : config.resource_attributes().values()) {
-    *resource->add_attributes() = pair;
+    add_or_update_attribute(pair);
   }
   return root;
 }

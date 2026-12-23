@@ -20,7 +20,6 @@ namespace DynamicModules {
 namespace {
 
 using testing::_;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::ReturnRef;
 
@@ -44,7 +43,8 @@ public:
   envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshotHandle() { return &context_; }
 
   NiceMock<Stats::MockMetricSnapshot> snapshot_;
-  DynamicModuleStatsSinkFlushContext context_{snapshot_};
+  Stats::TagVector fixed_tags_;
+  DynamicModuleStatsSinkFlushContext context_{snapshot_, fixed_tags_};
 
   NiceMock<Stats::MockCounter> c0_, c1_, c2_;
   NiceMock<Stats::MockGauge> g0_, g1_;
@@ -169,6 +169,156 @@ TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterOutOfRange) {
 // Tag callbacks
 // =============================================================================
 
+TEST_F(DynamicModuleStatsSinkAbiTest, GetHistogramTagExtractedNameAndTags) {
+  NiceMock<Stats::MockParentHistogram> h0, h1;
+  Stats::MockParentHistogram* histograms[] = {&h0, &h1};
+  const std::string prefixes[] = {"ingress_http", "egress_http"};
+  for (size_t i = 0; i < 2; ++i) {
+    auto& histogram = *histograms[i];
+    histogram.name_ = "http." + prefixes[i] + ".downstream_rq_time";
+    histogram.setTagExtractedName("http.downstream_rq_time");
+    // Include a fixed/custom tag that cannot be recovered from the raw name.
+    histogram.setTags({{"envoy.http_conn_manager_prefix", prefixes[i]}, {"region", "us-east-4"}});
+    snapshot_.histograms_.push_back(histogram);
+    // The new callbacks must only read metadata, never statistics or samples.
+    EXPECT_CALL(histogram, intervalStatistics()).Times(0);
+    EXPECT_CALL(histogram, cumulativeStatistics()).Times(0);
+    EXPECT_CALL(histogram, recordValue(_)).Times(0);
+  }
+
+  for (size_t i = 0; i < 2; ++i) {
+    char name_buffer[256];
+    size_t name_size = 0;
+    ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
+        snapshotHandle(), i, name_buffer, sizeof(name_buffer), &name_size));
+    EXPECT_EQ("http.downstream_rq_time", written(name_buffer, name_size, sizeof(name_buffer)));
+
+    size_t tag_count = 0;
+    ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_count(
+        snapshotHandle(), i, &tag_count));
+    ASSERT_EQ(2u, tag_count);
+    const Stats::TagVector expected = {{"envoy.http_conn_manager_prefix", prefixes[i]},
+                                       {"region", "us-east-4"}};
+    for (size_t t = 0; t < tag_count; ++t) {
+      char value_buffer[256];
+      size_t value_size = 0;
+      ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
+          snapshotHandle(), i, t, name_buffer, sizeof(name_buffer), &name_size, value_buffer,
+          sizeof(value_buffer), &value_size));
+      EXPECT_EQ(expected[t].name_, written(name_buffer, name_size, sizeof(name_buffer)));
+      EXPECT_EQ(expected[t].value_, written(value_buffer, value_size, sizeof(value_buffer)));
+    }
+  }
+}
+
+TEST_F(DynamicModuleStatsSinkAbiTest, GetHistogramTagCountZero) {
+  NiceMock<Stats::MockParentHistogram> histogram;
+  histogram.name_ = "server.initialization_time_ms";
+  histogram.setTagExtractedName(histogram.name());
+  snapshot_.histograms_.push_back(histogram);
+
+  size_t tag_count = 12345;
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_count(
+      snapshotHandle(), 0, &tag_count));
+  EXPECT_EQ(0u, tag_count);
+
+  char name_buffer[64];
+  size_t name_size = 0;
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
+      snapshotHandle(), 0, name_buffer, sizeof(name_buffer), &name_size));
+  EXPECT_EQ(histogram.name(), written(name_buffer, name_size, sizeof(name_buffer)));
+
+  char value_buffer[64];
+  size_t value_size = 0;
+  EXPECT_FALSE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
+      snapshotHandle(), 0, 0, name_buffer, sizeof(name_buffer), &name_size, value_buffer,
+      sizeof(value_buffer), &value_size));
+}
+
+TEST_F(DynamicModuleStatsSinkAbiTest, GetHistogramTagOutOfRange) {
+  char name_buffer[16] = {'N'};
+  char value_buffer[16] = {'V'};
+  size_t name_size = 12345;
+  size_t value_size = 6789;
+  size_t tag_count = 42;
+  auto check_invalid_histogram = [&](size_t index) {
+    EXPECT_FALSE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
+        snapshotHandle(), index, name_buffer, sizeof(name_buffer), &name_size));
+    EXPECT_FALSE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_count(
+        snapshotHandle(), index, &tag_count));
+    EXPECT_FALSE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
+        snapshotHandle(), index, 0, name_buffer, sizeof(name_buffer), &name_size, value_buffer,
+        sizeof(value_buffer), &value_size));
+  };
+  check_invalid_histogram(0); // Empty snapshot.
+
+  NiceMock<Stats::MockParentHistogram> histogram;
+  histogram.setTags({{"envoy.cluster_name", "foo"}});
+  snapshot_.histograms_.push_back(histogram);
+  check_invalid_histogram(1);
+  EXPECT_FALSE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
+      snapshotHandle(), 0, 1, name_buffer, sizeof(name_buffer), &name_size, value_buffer,
+      sizeof(value_buffer), &value_size));
+  EXPECT_EQ(12345u, name_size);
+  EXPECT_EQ(6789u, value_size);
+  EXPECT_EQ(42u, tag_count);
+  EXPECT_EQ('N', name_buffer[0]);
+  EXPECT_EQ('V', value_buffer[0]);
+}
+
+TEST_F(DynamicModuleStatsSinkAbiTest, GetHistogramTagExtractedNameTruncatedThenRetry) {
+  NiceMock<Stats::MockParentHistogram> histogram;
+  histogram.setTagExtractedName("http.downstream_rq_time");
+  snapshot_.histograms_.push_back(histogram);
+
+  size_t name_size = 0;
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
+      snapshotHandle(), 0, nullptr, 0, &name_size));
+  EXPECT_EQ(std::string("http.downstream_rq_time").size(), name_size);
+
+  char small[5] = {'Z', 'Z', 'Z', 'Z', 'Z'};
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
+      snapshotHandle(), 0, small, 4, &name_size));
+  EXPECT_EQ("http", written(small, name_size, 4));
+  EXPECT_EQ('Z', small[4]); // No terminator or write beyond the supplied capacity.
+
+  std::string retry(name_size, '\0');
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
+      snapshotHandle(), 0, retry.data(), retry.size(), &name_size));
+  EXPECT_EQ("http.downstream_rq_time", retry);
+}
+
+TEST_F(DynamicModuleStatsSinkAbiTest, GetHistogramTagTruncatedThenRetry) {
+  NiceMock<Stats::MockParentHistogram> histogram;
+  const std::string tag_name = "custom.tag";
+  const std::string tag_value = std::string(300, 'x') + "\"\\\n";
+  histogram.setTags({{tag_name, tag_value}});
+  snapshot_.histograms_.push_back(histogram);
+
+  size_t name_size = 0;
+  size_t value_size = 0;
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
+      snapshotHandle(), 0, 0, nullptr, 0, &name_size, nullptr, 0, &value_size));
+  EXPECT_EQ(tag_name.size(), name_size);
+  EXPECT_EQ(tag_value.size(), value_size);
+
+  char name_small[4];
+  char value_small[3];
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
+      snapshotHandle(), 0, 0, name_small, sizeof(name_small), &name_size, value_small,
+      sizeof(value_small), &value_size));
+  EXPECT_EQ("cust", written(name_small, name_size, sizeof(name_small)));
+  EXPECT_EQ("xxx", written(value_small, value_size, sizeof(value_small)));
+
+  std::string name_retry(name_size, '\0');
+  std::string value_retry(value_size, '\0');
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
+      snapshotHandle(), 0, 0, name_retry.data(), name_retry.size(), &name_size, value_retry.data(),
+      value_retry.size(), &value_size));
+  EXPECT_EQ(tag_name, name_retry);   // Keys are not sanitized by the ABI.
+  EXPECT_EQ(tag_value, value_retry); // Values are not escaped by the ABI.
+}
+
 TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagExtractedNameAndTags) {
   c0_.name_ = "cluster.foo.rq_total";
   c0_.setTagExtractedName("cluster.rq_total");
@@ -201,6 +351,81 @@ TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagExtractedNameAndTags) {
     EXPECT_EQ(expected[i].name, written(tag_name, tag_name_size, sizeof(tag_name)));
     EXPECT_EQ(expected[i].value, written(tag_value, tag_value_size, sizeof(tag_value)));
   }
+}
+
+TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagsIncludeFixedTags) {
+  fixed_tags_ = {{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  context_.fixed_tags_ = fixed_tags_;
+  c0_.name_ = "cluster.foo.rq_total";
+  c0_.setTags({{"envoy.cluster_name", "foo"}});
+  snapshot_.counters_.push_back({/*delta=*/1, c0_});
+
+  size_t tag_count = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 0, &tag_count));
+  EXPECT_EQ(2u, tag_count);
+
+  // The counter's own envoy.cluster_name tag wins over the fixed tag with the same name.
+  struct Expected {
+    const char* name;
+    const char* value;
+  } expected[] = {{"zone", "a"}, {"envoy.cluster_name", "foo"}};
+  for (size_t i = 0; i < 2; i++) {
+    char tag_name[256];
+    char tag_value[256];
+    size_t tag_name_size = 0;
+    size_t tag_value_size = 0;
+    ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
+        snapshotHandle(), 0, i, tag_name, sizeof(tag_name), &tag_name_size, tag_value,
+        sizeof(tag_value), &tag_value_size));
+    EXPECT_EQ(expected[i].name, written(tag_name, tag_name_size, sizeof(tag_name)));
+    EXPECT_EQ(expected[i].value, written(tag_value, tag_value_size, sizeof(tag_value)));
+  }
+}
+
+TEST_F(DynamicModuleStatsSinkAbiTest, FixedTagMatchCachedPerTagName) {
+  fixed_tags_ = {{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  context_.fixed_tags_ = fixed_tags_;
+  c0_.name_ = "cluster.foo.rq_total";
+  c0_.setTags({{"envoy.cluster_name", "foo"}, {"envoy.response_code", "200"}});
+  c1_.name_ = "cluster.bar.rq_total";
+  c1_.setTags({{"envoy.cluster_name", "bar"}});
+  c2_.name_ = "rq_total";
+  snapshot_.counters_.push_back({/*delta=*/1, c0_});
+  snapshot_.counters_.push_back({/*delta=*/1, c1_});
+  snapshot_.counters_.push_back({/*delta=*/1, c2_});
+
+  size_t tag_count = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 0, &tag_count));
+  EXPECT_EQ(3u, tag_count);
+  EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 1, &tag_count));
+  EXPECT_EQ(2u, tag_count);
+  EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 2, &tag_count));
+  EXPECT_EQ(2u, tag_count);
+
+  // Each distinct own tag name is resolved once for the snapshot.
+  ASSERT_EQ(2u, context_.tag_name_to_fixed_index_.size());
+  for (const auto& [name, index] : context_.tag_name_to_fixed_index_) {
+    if (c0_.constSymbolTable().toString(name) == "envoy.cluster_name") {
+      EXPECT_EQ(0u, index);
+    } else {
+      EXPECT_EQ(DynamicModuleStatsSinkFlushContext::kNoFixedTagMatch, index);
+    }
+  }
+
+  // The second counter's own envoy.cluster_name tag still overrides the fixed one.
+  char tag_name[256];
+  char tag_value[256];
+  size_t tag_name_size = 0;
+  size_t tag_value_size = 0;
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
+      snapshotHandle(), 1, 0, tag_name, sizeof(tag_name), &tag_name_size, tag_value,
+      sizeof(tag_value), &tag_value_size));
+  EXPECT_EQ("zone", written(tag_name, tag_name_size, sizeof(tag_name)));
+  EXPECT_EQ("a", written(tag_value, tag_value_size, sizeof(tag_value)));
 }
 
 // A counter with no tags reports zero and no tag is readable.
@@ -247,6 +472,55 @@ TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagOutOfRange) {
   EXPECT_EQ(6789u, value_size);
   EXPECT_EQ(42u, tag_count);
   EXPECT_EQ('Z', name_buffer[0]);
+}
+
+// Reading a second metric and then returning to the first must not serve stale cached tags. This
+// exercises the per-flush tag cache invalidating when the metric changes.
+TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagCachesPerMetric) {
+  c0_.name_ = "cluster.foo.rq_total";
+  c0_.setTags({{"envoy.cluster_name", "foo"}});
+  c1_.name_ = "cluster.bar.rq_total";
+  c1_.setTags({{"envoy.cluster_name", "bar"}, {"envoy.response_code", "200"}});
+  snapshot_.counters_.push_back({/*delta=*/1, c0_});
+  snapshot_.counters_.push_back({/*delta=*/1, c1_});
+
+  auto read_tag = [&](size_t index, size_t tag_index, std::string& name, std::string& value) {
+    char tag_name[256];
+    char tag_value[256];
+    size_t tag_name_size = 0;
+    size_t tag_value_size = 0;
+    bool ok = envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
+        snapshotHandle(), index, tag_index, tag_name, sizeof(tag_name), &tag_name_size, tag_value,
+        sizeof(tag_value), &tag_value_size);
+    name = written(tag_name, tag_name_size, sizeof(tag_name));
+    value = written(tag_value, tag_value_size, sizeof(tag_value));
+    return ok;
+  };
+
+  // Read the first metric, then the second, then the first again so the cache switches metrics
+  // between reads and must refill each time.
+  std::string name;
+  std::string value;
+  ASSERT_TRUE(read_tag(0, 0, name, value));
+  EXPECT_EQ("envoy.cluster_name", name);
+  EXPECT_EQ("foo", value);
+
+  ASSERT_TRUE(read_tag(1, 1, name, value));
+  EXPECT_EQ("envoy.response_code", name);
+  EXPECT_EQ("200", value);
+
+  ASSERT_TRUE(read_tag(0, 0, name, value));
+  EXPECT_EQ("envoy.cluster_name", name);
+  EXPECT_EQ("foo", value);
+
+  // The counts must track the active metric rather than a stale cached one.
+  size_t tag_count = 0;
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 1, &tag_count));
+  EXPECT_EQ(2u, tag_count);
+  ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+      snapshotHandle(), 0, &tag_count));
+  EXPECT_EQ(1u, tag_count);
 }
 
 // Gauge and text-readout tag callbacks share the counter code path; a gauge spot check confirms
@@ -672,9 +946,11 @@ TEST_F(DynamicModuleStatsSinkConfigAbiTest, SchedulerNewCommitDelete) {
         envoy_dynamic_module_callback_stat_sink_config_set_gauge(config_envoy_ptr, 1, event_id);
       };
 
+  // newDynamicModuleStatsSinkConfig does this for a config the module creates.
+  config_->scheduler_target_->initialize(context_.dispatcher_, config_);
   auto* scheduler = envoy_dynamic_module_callback_stat_sink_config_scheduler_new(configHandle());
   ASSERT_NE(nullptr, scheduler);
-  EXPECT_CALL(context_.dispatcher_, post(_)).WillOnce(Invoke([](Event::PostCb cb) { cb(); }));
+  EXPECT_CALL(context_.dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
   envoy_dynamic_module_callback_stat_sink_config_scheduler_commit(scheduler, 77);
   envoy_dynamic_module_callback_stat_sink_config_scheduler_delete(scheduler);
 

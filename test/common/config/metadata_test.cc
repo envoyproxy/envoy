@@ -1,10 +1,13 @@
 #include "envoy/common/exception.h"
 #include "envoy/config/core/v3/base.pb.h"
 
+#include "source/common/common/base64.h"
 #include "source/common/config/metadata.h"
 #include "source/common/config/well_known_names.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/singleton/manager_impl.h"
 
+#include "test/mocks/event/mocks.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
@@ -47,6 +50,123 @@ TEST(MetadataTest, MetadataValuePath) {
   // empty path returns not found
   EXPECT_EQ(Metadata::metadataValue(&metadata, filter, std::vector<std::string>{}).kind_case(),
             Protobuf::Value::KindCase::KIND_NOT_SET);
+}
+
+TEST(MetadataTest, MetadataValuePathWithIndex) {
+  const std::string filter = "com.test";
+  envoy::config::core::v3::Metadata metadata;
+  Protobuf::Struct& filter_struct = (*metadata.mutable_filter_metadata())[filter];
+
+  // Create a ListValue with string elements
+  Protobuf::Value list_val;
+  auto* list = list_val.mutable_list_value();
+  *list->add_values() = ValueUtil::stringValue("first");
+  *list->add_values() = ValueUtil::stringValue("second");
+  *list->add_values() = ValueUtil::stringValue("third");
+  (*filter_struct.mutable_fields())["tenant_ids"] = list_val;
+
+  // Test: access first element via index
+  {
+    envoy::type::metadata::v3::MetadataKey metadata_key;
+    metadata_key.set_key(filter);
+    auto* seg1 = metadata_key.add_path();
+    seg1->set_key("tenant_ids");
+    auto* seg2 = metadata_key.add_path();
+    seg2->set_index(0);
+    MetadataKey key(metadata_key);
+    EXPECT_EQ(Metadata::metadataValue(&metadata, key).string_value(), "first");
+  }
+
+  // Test: access second element via index
+  {
+    envoy::type::metadata::v3::MetadataKey metadata_key;
+    metadata_key.set_key(filter);
+    auto* seg1 = metadata_key.add_path();
+    seg1->set_key("tenant_ids");
+    auto* seg2 = metadata_key.add_path();
+    seg2->set_index(1);
+    MetadataKey key(metadata_key);
+    EXPECT_EQ(Metadata::metadataValue(&metadata, key).string_value(), "second");
+  }
+
+  // Test: access third element via index
+  {
+    envoy::type::metadata::v3::MetadataKey metadata_key;
+    metadata_key.set_key(filter);
+    auto* seg1 = metadata_key.add_path();
+    seg1->set_key("tenant_ids");
+    auto* seg2 = metadata_key.add_path();
+    seg2->set_index(2);
+    MetadataKey key(metadata_key);
+    EXPECT_EQ(Metadata::metadataValue(&metadata, key).string_value(), "third");
+  }
+
+  // Test: out of bounds index returns empty
+  {
+    envoy::type::metadata::v3::MetadataKey metadata_key;
+    metadata_key.set_key(filter);
+    auto* seg1 = metadata_key.add_path();
+    seg1->set_key("tenant_ids");
+    auto* seg2 = metadata_key.add_path();
+    seg2->set_index(10);
+    MetadataKey key(metadata_key);
+    EXPECT_EQ(Metadata::metadataValue(&metadata, key).kind_case(),
+              Protobuf::Value::KindCase::KIND_NOT_SET);
+  }
+
+  // Test: index on non-list returns empty
+  {
+    (*filter_struct.mutable_fields())["scalar"] = ValueUtil::stringValue("not_a_list");
+    envoy::type::metadata::v3::MetadataKey metadata_key;
+    metadata_key.set_key(filter);
+    auto* seg1 = metadata_key.add_path();
+    seg1->set_key("scalar");
+    auto* seg2 = metadata_key.add_path();
+    seg2->set_index(0);
+    MetadataKey key(metadata_key);
+    EXPECT_EQ(Metadata::metadataValue(&metadata, key).kind_case(),
+              Protobuf::Value::KindCase::KIND_NOT_SET);
+  }
+
+  // Test: nested struct inside list element
+  {
+    Protobuf::Value nested_list_val;
+    auto* nested_list = nested_list_val.mutable_list_value();
+    auto nested_struct = MessageUtil::keyValueStruct("inner", "value");
+    Protobuf::Value struct_val;
+    *struct_val.mutable_struct_value() = nested_struct;
+    *nested_list->add_values() = struct_val;
+    (*filter_struct.mutable_fields())["nested"] = nested_list_val;
+
+    envoy::type::metadata::v3::MetadataKey metadata_key;
+    metadata_key.set_key(filter);
+    auto* seg1 = metadata_key.add_path();
+    seg1->set_key("nested");
+    auto* seg2 = metadata_key.add_path();
+    seg2->set_index(0);
+    auto* seg3 = metadata_key.add_path();
+    seg3->set_key("inner");
+    MetadataKey key(metadata_key);
+    EXPECT_EQ(Metadata::metadataValue(&metadata, key).string_value(), "value");
+  }
+
+  // Test: list of numbers
+  {
+    Protobuf::Value num_list_val;
+    auto* num_list = num_list_val.mutable_list_value();
+    *num_list->add_values() = ValueUtil::numberValue(42.0);
+    *num_list->add_values() = ValueUtil::numberValue(123.0);
+    (*filter_struct.mutable_fields())["numbers"] = num_list_val;
+
+    envoy::type::metadata::v3::MetadataKey metadata_key;
+    metadata_key.set_key(filter);
+    auto* seg1 = metadata_key.add_path();
+    seg1->set_key("numbers");
+    auto* seg2 = metadata_key.add_path();
+    seg2->set_index(0);
+    MetadataKey key(metadata_key);
+    EXPECT_EQ(Metadata::metadataValue(&metadata, key).number_value(), 42.0);
+  }
 }
 
 TEST(MetadataTest, MetadataLabelMatch) {
@@ -124,6 +244,61 @@ TEST(MetadataTest, MetadataLabelMatch) {
     labels.push_back({"key1", ValueUtil::stringValue("val1")});
     EXPECT_FALSE(Metadata::metadataLabelMatch(labels, &metadata, "non_existent", false));
   }
+}
+
+TEST(MetadataTest, ConstMetadataSharedPoolSharesMetadataWithEqualBytes) {
+  Singleton::ManagerImpl singleton_manager;
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  ConstMetadataSharedPoolSharedPtr pool =
+      Metadata::getConstMetadataSharedPool(singleton_manager, dispatcher);
+
+  // Two maps with only a few entries can iterate in the same order by chance, which would hide a
+  // serialization that does not sort them, so this inserts many entries in opposite orders.
+  constexpr int num_entries = 16;
+  envoy::config::core::v3::Metadata metadata;
+  envoy::config::core::v3::Metadata reordered_metadata;
+  for (int i = 0; i < num_entries; ++i) {
+    const int reversed = num_entries - 1 - i;
+    Metadata::mutableMetadataValue(metadata, "namespace", "key_" + std::to_string(i))
+        .set_string_value(std::to_string(i));
+    Metadata::mutableMetadataValue(reordered_metadata, "namespace",
+                                   "key_" + std::to_string(reversed))
+        .set_string_value(std::to_string(reversed));
+  }
+  const std::shared_ptr<const envoy::config::core::v3::Metadata> shared_metadata =
+      pool->getObject(metadata);
+  EXPECT_EQ(shared_metadata, pool->getObject(reordered_metadata));
+  // In an optimized build a pool with a single entry compares without hashing, so this checks the
+  // functors directly too.
+  EXPECT_EQ(SerializedMetadataHash{}(metadata), SerializedMetadataHash{}(reordered_metadata));
+  EXPECT_TRUE(SerializedMetadataEqual{}(metadata, reordered_metadata));
+
+  // A changed value of the same size still gets its own object.
+  Metadata::mutableMetadataValue(reordered_metadata, "namespace", "key_0").set_string_value("9");
+  EXPECT_NE(shared_metadata, pool->getObject(reordered_metadata));
+  EXPECT_FALSE(SerializedMetadataEqual{}(metadata, reordered_metadata));
+}
+
+TEST(MetadataTest, ConstMetadataSharedPoolKeepsReserializedAnyPayloadsApart) {
+  Singleton::ManagerImpl singleton_manager;
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  ConstMetadataSharedPoolSharedPtr pool =
+      Metadata::getConstMetadataSharedPool(singleton_manager, dispatcher);
+
+  // The same struct with its two fields serialized in two orders.
+  envoy::config::core::v3::Metadata metadata;
+  Protobuf::Any& any = (*metadata.mutable_typed_filter_metadata())["custom_namespace"];
+  any.set_type_url("type.googleapis.com/google.protobuf.Struct");
+  any.set_value(Base64::decode("CgsKA2NkZRIEGgJpagoLCgJhYhIFGgNmZ2g="));
+  envoy::config::core::v3::Metadata reserialized_metadata = metadata;
+  (*reserialized_metadata.mutable_typed_filter_metadata())["custom_namespace"].set_value(
+      Base64::decode("CgsKAmFiEgUaA2ZnaAoLCgNjZGUSBBoCaWo="));
+
+  const std::shared_ptr<const envoy::config::core::v3::Metadata> shared_metadata =
+      pool->getObject(metadata);
+  EXPECT_NE(shared_metadata, pool->getObject(reserialized_metadata));
+  // Host updates fall back to this hash when two hosts hold distinct objects.
+  EXPECT_EQ(MessageUtil::hash(metadata), MessageUtil::hash(reserialized_metadata));
 }
 
 class TypedMetadataTest : public testing::Test {

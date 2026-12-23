@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "envoy/config/cluster/v3/cluster.pb.h"
@@ -18,6 +19,7 @@
 #include "envoy/upstream/locality.h"
 
 #include "source/common/config/resource_type_helper.h"
+#include "source/common/protobuf/arena_wrapped_proto.h"
 #include "source/common/upstream/cluster_factory_impl.h"
 #include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/clusters/eds/leds.h"
@@ -40,6 +42,16 @@ public:
   // Upstream::Cluster
   InitializePhase initializePhase() const override { return initialize_phase_; }
 
+  /**
+   * @return true only if updateDynamicHostList() would keep the given host and take nothing from
+   * a newly built one, so the host can be registered instead. A false result costs a build.
+   */
+  static bool
+  endpointMatchesHost(const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+                      const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
+                      const Network::Address::Instance& address, const Host& host,
+                      Config::ConstMetadataSharedPoolSharedPtr metadata_pool);
+
 protected:
   EdsClusterImpl(const envoy::config::cluster::v3::Cluster& cluster,
                  ClusterFactoryContext& cluster_context, absl::Status& creation_status);
@@ -60,8 +72,14 @@ private:
                               LocalityWeightsMap& locality_weights_map,
                               LocalityWeightsMap& new_locality_weights_map,
                               PriorityStateManager& priority_state_manager,
-                              const HostMap& all_hosts,
+                              const HostLookupMap& all_hosts,
                               const absl::flat_hash_set<std::string>& all_new_hosts);
+  // Updates the priorities when graceful_host_removal is enabled. Returns whether any priority was
+  // rebuilt.
+  bool updatePrioritiesWithGracefulHostRemoval(
+      bool weighted_priority_health, uint32_t overprovisioning_factor,
+      PriorityStateManager& priority_state_manager, const HostLookupMap& all_hosts,
+      const absl::flat_hash_set<std::string>& all_new_hosts);
   bool validateUpdateSize(int num_resources);
   const std::string& edsServiceName() const {
     const std::string& name = info_->edsServiceName();
@@ -69,7 +87,7 @@ private:
   }
 
   // Updates the internal data structures with a given cluster load assignment.
-  void update(envoy::config::endpoint::v3::ClusterLoadAssignment&& cluster_load_assignment);
+  void update(const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment);
 
   // EdsResourceRemovalCallback
   void onCachedResourceRemoved(absl::string_view resource_name) override;
@@ -78,6 +96,18 @@ private:
   void reloadHealthyHostsHelper(const HostSharedPtr& host) override;
   void startPreInit() override;
   void onAssignmentTimeout();
+  // Reloads the healthy hosts when graceful_host_removal is enabled. The hosts retained with
+  // PENDING_DYNAMIC_REMOVAL that are not needed anymore are only removed if remove_hosts is true,
+  // and otherwise on a later event loop iteration (see scheduleGracefulHostRemoval()). If
+  // changed_host is not null, the healthy hosts are reloaded because its health changed.
+  void reloadHealthyHostsWithGracefulHostRemoval(bool remove_hosts,
+                                                 const HostSharedPtr& changed_host = nullptr);
+  // Schedules a reload of the healthy hosts that removes the hosts retained with
+  // PENDING_DYNAMIC_REMOVAL that are not needed anymore on a later event loop iteration.
+  void scheduleGracefulHostRemoval();
+  // Returns the effective healthy panic threshold percentage in [0, 100], honoring runtime
+  // overrides of upstream.healthy_panic_threshold.
+  uint64_t healthyPanicThresholdPercent() const;
 
   // Returns true iff all the LEDS based localities were updated.
   bool validateAllLedsUpdated() const;
@@ -97,7 +127,7 @@ private:
         const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
         const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
         PriorityStateManager& priority_state_manager,
-        absl::flat_hash_set<std::string>& all_new_hosts);
+        absl::flat_hash_set<std::string>& all_new_hosts, const HostLookupMap* existing_hosts);
 
     EdsClusterImpl& parent_;
     const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment_;
@@ -108,7 +138,19 @@ private:
   Config::SubscriptionPtr subscription_;
   const LocalInfo::LocalInfo& local_info_;
   std::vector<LocalityWeightsMap> locality_weights_map_;
+  // Tracks whether each priority's HostSet currently holds proportionally scaled locality weights
+  // (while locality_weights_map_ keeps the unscaled weights to restore once retained hosts drop).
+  std::vector<bool> locality_weights_scaled_;
   Event::TimerPtr assignment_timeout_;
+  Event::Dispatcher& main_thread_dispatcher_;
+  // Created on first use by scheduleGracefulHostRemoval().
+  Event::TimerPtr graceful_host_removal_timer_;
+  // Whether a reload of the healthy hosts was deferred to graceful_host_removal_timer_ because it
+  // was requested during a batch update.
+  bool graceful_host_removal_reload_pending_{};
+  // Whether any priority currently holds hosts retained with PENDING_DYNAMIC_REMOVAL.
+  bool has_retained_hosts_{};
+  uint32_t default_healthy_panic_percent_{50};
   InitializePhase initialize_phase_;
   using LedsConfigSet = absl::flat_hash_set<envoy::config::endpoint::v3::LedsClusterLocalityConfig,
                                             MessageUtil, MessageUtil>;
@@ -120,7 +162,7 @@ private:
   // TODO(adisuissa): Avoid saving the entire cluster load assignment, only the
   // relevant parts of the config for each locality. Note that this field must
   // be set when LEDS is used.
-  std::unique_ptr<envoy::config::endpoint::v3::ClusterLoadAssignment> cluster_load_assignment_;
+  ArenaWrappedProto<envoy::config::endpoint::v3::ClusterLoadAssignment> cluster_load_assignment_;
 
   // An optional cache for the EDS resources.
   // Upon a (warming) timeout, a cached resource will be used.
