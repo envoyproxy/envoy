@@ -41,6 +41,10 @@
 // the handshaker service. Disable to restore the previous blocking gRPC calls.
 RUNTIME_GUARD(envoy_reloadable_features_alts_async_handshaker);
 RUNTIME_GUARD(envoy_reloadable_features_async_host_selection);
+// When enabled, which is the default, merging buffers copies and packs sparse read slices
+// (data occupying less than a quarter of a read-sized slice) into the destination instead of
+// retaining the mostly-empty slice. Disable to restore the previous move-as-is behavior.
+RUNTIME_GUARD(envoy_reloadable_features_buffer_coalesce_sparse_slices);
 RUNTIME_GUARD(envoy_reloadable_features_cache_parsed_tls_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_cares_dual_resolution_preserve_failure);
 // A SotW CDS update removes only the clusters received through that CDS subscription, so it no

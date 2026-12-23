@@ -5,6 +5,7 @@
 #include <string>
 
 #include "source/common/common/assert.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/container/fixed_array.h"
 #include "event2/buffer.h"
@@ -336,18 +337,21 @@ void OwnedImpl::coalesceOrAddSlice(Slice&& other_slice) {
   // slice IFF:
   // 1. The `other_slice` can be coalesced. Immutable slices can not be safely coalesced because
   // their destructors can be arbitrary global side effects.
-  // 2. Either the content length is under the CopyThreshold and there is enough unused space
-  // in the existing last slice to accommodate it, or the slice is sparse (read-sized, with
-  // data occupying less than 1/SparseSliceDenominator of its capacity), in which case
-  // retaining the slice would hold far more memory than the data it contains. Copying a
-  // sparse slice packs the data into this buffer's existing slices, allocating a
-  // right-sized slice only when needed.
-  const bool sparse_slice = slice_size > 0 &&
-                            other_slice.capacity() >= Slice::default_slice_size_ &&
-                            slice_size * SparseSliceDenominator < other_slice.capacity();
-  if (other_slice.canCoalesce() &&
-      (sparse_slice || (!slices_.empty() && slice_size < CopyThreshold &&
-                        slices_.back().reservableSize() >= slice_size))) {
+  // 2. There are existing slices;
+  // 3. Either the content length is under the CopyThreshold, or the slice is sparse
+  // (read-sized, with data occupying less than 1/SparseSliceDenominator of its capacity),
+  // in which case retaining the slice would hold far more memory than the data it contains.
+  // Keeping the non-empty requirement preserves zero-copy pass-through moves into an empty
+  // destination; subsequent small reads pack into the first slice's remaining space, so
+  // buffered memory stays bounded by at most one extra tail slice.
+  // 4. There is enough unused space in the existing last slice to accommodate it.
+  const bool sparse_slice =
+      slice_size > 0 && other_slice.capacity() >= Slice::default_slice_size_ &&
+      slice_size * SparseSliceDenominator < other_slice.capacity() &&
+      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.buffer_coalesce_sparse_slices");
+  if (other_slice.canCoalesce() && !slices_.empty() &&
+      (slice_size < CopyThreshold || sparse_slice) &&
+      slices_.back().reservableSize() >= slice_size) {
     // Copy content of the `other_slice`. The `move` methods which call this method effectively
     // drain the source buffer.
     addImpl(other_slice.data(), slice_size);
