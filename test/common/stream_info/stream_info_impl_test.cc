@@ -660,6 +660,15 @@ TEST_F(StreamInfoImplTest, DownstreamTransportFailureReason) {
   EXPECT_EQ(stream_info.downstreamTransportFailureReason(), "TLS error");
 }
 
+TEST_F(StreamInfoImplTest, ShouldDisableRequestBodyBuffering) {
+  StreamInfoImpl stream_info(test_time_.timeSystem(), nullptr, FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(stream_info.shouldDisableRequestBodyBuffering());
+  stream_info.setShouldDisableRequestBodyBuffering(true);
+  EXPECT_TRUE(stream_info.shouldDisableRequestBodyBuffering());
+  stream_info.setShouldDisableRequestBodyBuffering(false);
+  EXPECT_FALSE(stream_info.shouldDisableRequestBodyBuffering());
+}
+
 TEST(UpstreamInfoImplTest, DumpState) {
   UpstreamInfoImpl upstream_info;
 

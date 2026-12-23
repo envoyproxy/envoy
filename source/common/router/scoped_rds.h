@@ -123,7 +123,7 @@ public:
       RouteConfigProviderManager& route_config_provider_manager,
       ScopedRoutesConfigProviderManager& config_provider_manager);
 
-  ~ScopedRdsConfigSubscription() override = default;
+  ~ScopedRdsConfigSubscription() override;
 
   const std::string& name() const { return name_; }
 
@@ -166,6 +166,11 @@ private:
 
     // Runs all the callback from worker thread to continue filter chain.
     void runOnDemandUpdateCallback();
+
+    // Drops any queued callbacks without invoking them. Used when the owning
+    // subscription is destroyed (at which point no active streams remain and
+    // worker dispatchers may already have been destroyed during shutdown).
+    void clearOnDemandUpdateCallbacks() { on_demand_update_callbacks_.clear(); }
 
     // Hands the callbacks still waiting for a route configuration over to the
     // helper that replaces this one for the same scope, so that a scope update

@@ -1340,7 +1340,8 @@ public:
    * @param reason supplies the failure reason.
    * @param transport_failure_reason supplies the details of the transport failure reason.
    * @param host supplies the description of the host that caused the failure. This may be nullptr
-   *             if no host was involved in the failure (for example overflow).
+   *             if no host was involved in the failure (for example overflow). For a pending
+   *             timeout it is the pool's host, which should not be charged for the timeout.
    */
   virtual void onPoolFailure(ConnectionPool::PoolFailureReason reason,
                              absl::string_view transport_failure_reason,

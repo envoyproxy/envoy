@@ -69,3 +69,21 @@ message HttpRequestQueryParamMatchInput {
   // The query parameter to match on.
   string query_param = 1 [(validate.rules).string = {min_len: 1}];
 }
+
+// Match input indicates that matching should be done on the HTTP request path
+// with query parameters and URL fragment stripped.
+//
+// Unlike :ref:`RouteMatch <envoy_v3_api_msg_config.route.v3.RouteMatch>`,
+// this input does not strip ``;param`` path matrix parameters even when
+// :ref:`ignore_path_parameters_in_path_matching
+// <envoy_v3_api_field_config.route.v3.RouteConfiguration.ignore_path_parameters_in_path_matching>`
+// is enabled.
+// [#extension: envoy.matching.inputs.request_path]
+message HttpRequestPathMatchInput {
+  // If true, the request path is converted to ASCII lowercase before matching.
+  // Matching itself remains case-sensitive, so configured map keys (for example,
+  // in ``exact_match_map`` or ``prefix_match_map``) must be lowercase to match.
+  // Note that this also converts ASCII hex digits inside percent-encoded octets
+  // to lowercase (for example, ``%2F`` becomes ``%2f``).
+  bool lowercase = 1;
+}

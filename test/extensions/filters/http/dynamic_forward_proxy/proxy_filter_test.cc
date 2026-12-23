@@ -4,6 +4,7 @@
 #include "envoy/stream_info/uint32_accessor.h"
 
 #include "source/common/router/string_accessor_impl.h"
+#include "source/common/singleton/manager_impl.h"
 #include "source/common/stream_info/uint32_accessor_impl.h"
 #include "source/common/stream_info/upstream_address.h"
 #include "source/extensions/common/dynamic_forward_proxy/cluster_store.h"
@@ -520,6 +521,43 @@ TEST_F(ProxyFilterTest, DFPClusterIsGone) {
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
             filter_->decodeHeaders(request_headers_, false));
 
+  filter_->onDestroy();
+}
+
+// Registering and tearing down a cluster with the same name in a separate Singleton::Manager
+// must not overwrite or expire this filter's DFP cluster entry.
+TEST_F(ProxyFilterTest, SiblingSingletonManagerTeardownDoesNotInvalidateCluster) {
+  {
+    Singleton::ManagerImpl sibling_manager;
+    auto sibling_cluster =
+        std::make_shared<NiceMock<Extensions::Common::DynamicForwardProxy::MockDfpCluster>>();
+    Extensions::Common::DynamicForwardProxy::DFPClusterStoreFactory sibling_store_factory(
+        sibling_manager);
+    sibling_store_factory.get()->save("fake_cluster", sibling_cluster);
+  }
+
+  auto* circuit_breakers = new Upstream::ResourceAutoIncDec(pending_requests_);
+  InSequence s;
+
+  EXPECT_CALL(callbacks_, route());
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_, getThreadLocalCluster(_));
+  EXPECT_CALL(*transport_socket_factory_, implementsSecureTransport()).WillOnce(Return(false));
+  EXPECT_CALL(callbacks_, route());
+  EXPECT_CALL(*dfp_cluster_, enableSubCluster()).WillOnce(Return(false));
+  EXPECT_CALL(*dns_cache_manager_->dns_cache_, canCreateDnsRequest_())
+      .WillOnce(Return(circuit_breakers));
+  EXPECT_CALL(callbacks_, streamInfo());
+  EXPECT_CALL(callbacks_, dispatcher());
+  EXPECT_CALL(callbacks_, streamInfo());
+
+  auto* handle = new Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle();
+  EXPECT_CALL(*dns_cache_manager_->dns_cache_, loadDnsCacheEntry_(Eq("foo"), 80, _, _))
+      .WillOnce(Return(
+          MockLoadDnsCacheEntryResult{LoadDnsCacheEntryStatus::Loading, handle, std::nullopt}));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+            filter_->decodeHeaders(request_headers_, false));
+
+  EXPECT_CALL(*handle, onDestroy());
   filter_->onDestroy();
 }
 
