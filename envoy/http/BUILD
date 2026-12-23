@@ -1,5 +1,6 @@
 load(
     "//bazel:envoy_build_system.bzl",
+    "envoy_basic_cc_library",
     "envoy_cc_library",
     "envoy_package",
 )
@@ -160,11 +161,21 @@ envoy_cc_library(
     ],
 )
 
+envoy_basic_cc_library(
+    name = "lower_case_string",
+    hdrs = ["lower_case_string.h"],
+    deps = [
+        "//source/common/common:assert_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
 envoy_cc_library(
     name = "header_map_interface",
     hdrs = ["header_map.h"],
     deps = [
         ":header_formatter_interface",
+        ":lower_case_string",
         "//envoy/common:union_string",
         "//envoy/stream_info:filter_state_interface",
         "//source/common/common:assert_lib",

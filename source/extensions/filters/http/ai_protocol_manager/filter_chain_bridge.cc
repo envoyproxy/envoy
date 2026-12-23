@@ -76,12 +76,15 @@ void FilterChainBridge::detachFromFilterChain() {
     detached_ = true;
     unsubscribeWriteWatermarks();
   }
-  write_resume_cb_ = nullptr;
   // Client::onBridgeDetached() unregisters the client, erasing it from registered_clients_.
   // Re-querying begin() on each iteration avoids holding an iterator across flat_hash_set
   // mutations.
   while (!registered_clients_.empty()) {
     (*registered_clients_.begin())->onBridgeDetached();
+  }
+  // Wake any parked writer after detaching so it checks `detached()` and aborts promptly.
+  if (WriteResumeCallback cb = std::exchange(write_resume_cb_, nullptr); cb != nullptr) {
+    cb();
   }
 }
 

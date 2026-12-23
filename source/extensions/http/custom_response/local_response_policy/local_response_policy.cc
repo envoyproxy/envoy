@@ -2,7 +2,6 @@
 
 #include "envoy/stream_info/filter_state.h"
 
-#include "source/common/common/empty_string.h"
 #include "source/common/common/enum_to_int.h"
 #include "source/common/config/datasource.h"
 #include "source/common/formatter/substitution_format_string.h"
@@ -110,11 +109,16 @@ Envoy::Http::FilterHeadersStatus LocalResponsePolicy::encodeHeaders(
 
   // Resolve details before sendLocalReply, which overwrites response_code_details.
   absl::string_view details;
+  // Owned copy so details never aliases the stream info buffer that sendLocalReply replaces.
+  std::string preserved_details;
   if (response_code_details_.has_value()) {
     details = *response_code_details_;
   } else if (preserve_response_code_details_) {
     const auto& stream_details = encoder_callbacks->streamInfo().responseCodeDetails();
-    details = stream_details.has_value() ? *stream_details : EMPTY_STRING;
+    if (stream_details.has_value()) {
+      preserved_details = *stream_details;
+    }
+    details = preserved_details;
   }
 
   const auto mutate_headers = [this, encoder_callbacks](Envoy::Http::ResponseHeaderMap& headers) {

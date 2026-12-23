@@ -49,6 +49,9 @@ public:
                     LLMProtocol request_protocol = LLMProtocol::Unspecified,
                     AiRequest::BindingMatcher binding_matcher = nullptr);
 
+  // Whether any filter in the chain handles responses.
+  bool hasResponseFilters() const;
+
   // Starts the SSE response filter chain in reverse filter order (N-1..0).
   void startSseResponse(ExternalBufferFactory& buffer_factory, FilterChainBridge& bridge,
                         ChainWriter& writer, OnCompleteFn on_complete,

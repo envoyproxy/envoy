@@ -1,17 +1,24 @@
 #include <memory>
 
+#include "envoy/common/exception.h"
 #include "envoy/http/filter.h"
+#include "envoy/matcher/matcher.h"
+#include "envoy/registry/registry.h"
 
 #include "source/common/http/matching/data_impl.h"
 #include "source/common/http/matching/inputs.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/socket_impl.h"
+#include "source/common/protobuf/message_validator_impl.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/matching/network/common/inputs.h"
 
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/test_time.h"
 #include "test/test_common/utility.h"
+
+#include "gtest/gtest.h"
 
 namespace Envoy {
 namespace Http {
@@ -186,6 +193,23 @@ TEST(MatchingData, HttpRequestQueryParamsDataInput) {
   }
 
   {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.matching_query_params_input_missing_path", "true"}});
+    HttpRequestQueryParamsDataInput input("username");
+    TestRequestHeaderMapImpl request_headers;
+    data.onRequestHeaders(request_headers);
+
+    const auto result = input.get(data);
+
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
+    EXPECT_EQ(result.stringData(), std::nullopt);
+  }
+
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.matching_query_params_input_missing_path", "false"}});
     HttpRequestQueryParamsDataInput input("username");
     TestRequestHeaderMapImpl request_headers;
     data.onRequestHeaders(request_headers);
@@ -194,6 +218,14 @@ TEST(MatchingData, HttpRequestQueryParamsDataInput) {
 
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::NotAvailable);
     EXPECT_EQ(result.stringData(), std::nullopt);
+  }
+
+  // Factory rejects empty query_param via PGV validation.
+  {
+    HttpRequestQueryParamsDataInputFactory factory;
+    envoy::type::matcher::v3::HttpRequestQueryParamMatchInput config;
+    ProtobufMessage::NullValidationVisitorImpl validation_visitor;
+    EXPECT_THROW(factory.createDataInputFactoryCb(config, validation_visitor), EnvoyException);
   }
 }
 
@@ -228,6 +260,132 @@ TEST(MatchingData, FilterStateInput) {
     const auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
     EXPECT_EQ(result.stringData().value(), "filter_state_value");
+  }
+}
+
+TEST(MatchingData, HttpRequestPathDataInput) {
+  StreamInfo::StreamInfoImpl stream_info(createStreamInfo());
+  HttpMatchingDataImpl data(stream_info);
+
+  // Request headers not available yet.
+  {
+    HttpRequestPathDataInput input(/*lowercase=*/false);
+    const auto result = input.get(data);
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::NotAvailable);
+    EXPECT_EQ(result.stringData(), std::nullopt);
+  }
+
+  // Missing :path header when request headers are present.
+  {
+    HttpRequestPathDataInput input(/*lowercase=*/false);
+    TestRequestHeaderMapImpl request_headers({{"host", "example.com"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
+    EXPECT_EQ(result.stringData(), std::nullopt);
+  }
+
+  // Case-sensitive path strips query parameters and fragment (zero-copy view).
+  {
+    HttpRequestPathDataInput input(/*lowercase=*/false);
+    TestRequestHeaderMapImpl request_headers({{":path", "/Api/V1/Items?foo=bar&baz=1#section"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
+    ASSERT_TRUE(result.stringData().has_value());
+    EXPECT_EQ(*result.stringData(), "/Api/V1/Items");
+    EXPECT_EQ(result.stringData()->data(), request_headers.getPathValue().data());
+  }
+
+  // Fragment before '?' strips from the first '#' as well.
+  {
+    HttpRequestPathDataInput input(/*lowercase=*/false);
+    TestRequestHeaderMapImpl request_headers({{":path", "/Api/V1#section?notquery"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    ASSERT_TRUE(result.stringData().has_value());
+    EXPECT_EQ(*result.stringData(), "/Api/V1");
+    EXPECT_EQ(result.stringData()->data(), request_headers.getPathValue().data());
+  }
+
+  // Lowercase mode converts ASCII characters (including percent-encoded hex digits) to lowercase,
+  // leaves non-ASCII UTF-8 bytes untouched, and strips query/fragment.
+  {
+    HttpRequestPathDataInput input(/*lowercase=*/true);
+    TestRequestHeaderMapImpl request_headers({{":path", "/Api/V1/%2FItems/\xC3\x89?Foo=Bar#Top"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
+    EXPECT_EQ(result.stringData().value(), "/api/v1/%2fitems/\xC3\x89");
+
+    TestRequestHeaderMapImpl empty_headers({{":path", ""}});
+    data.onRequestHeaders(empty_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "");
+
+    TestRequestHeaderMapImpl fragment_only_headers({{":path", "#FRAG"}});
+    data.onRequestHeaders(fragment_only_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "");
+
+    const std::string long_lower = "/" + std::string(64, 'a');
+    const std::string long_upper = "/" + std::string(64, 'A');
+    TestRequestHeaderMapImpl long_upper_headers({{":path", long_upper + "?q=1"}});
+    data.onRequestHeaders(long_upper_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), long_lower);
+  }
+
+  // Matrix parameters (';param') are preserved as part of the path.
+  {
+    HttpRequestPathDataInput input(/*lowercase=*/false);
+    TestRequestHeaderMapImpl request_headers({{":path", "/api;v=1/items;x=2?q=1"}});
+    data.onRequestHeaders(request_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "/api;v=1/items;x=2");
+  }
+
+  // Factory creation and registration.
+  {
+    auto* factory =
+        Registry::FactoryRegistry<Matcher::DataInputFactory<HttpMatchingData>>::getFactory(
+            "envoy.matching.inputs.request_path");
+    ASSERT_NE(factory, nullptr);
+    EXPECT_EQ(factory->name(), "envoy.matching.inputs.request_path");
+    EXPECT_NE(factory->createEmptyConfigProto(), nullptr);
+    envoy::type::matcher::v3::HttpRequestPathMatchInput config;
+    config.set_lowercase(true);
+    ProtobufMessage::NullValidationVisitorImpl validation_visitor;
+    auto data_input = factory->createDataInputFactoryCb(config, validation_visitor)();
+    TestRequestHeaderMapImpl request_headers({{":path", "/Users?id=7"}});
+    data.onRequestHeaders(request_headers);
+    EXPECT_EQ(data_input->get(data).stringData().value(), "/users");
+  }
+}
+
+TEST(MatchingData, HttpRequestPathDataInputZeroCopyFastPaths) {
+  StreamInfo::StreamInfoImpl stream_info(createStreamInfo());
+  HttpMatchingDataImpl data(stream_info);
+
+  const std::string long_lower = "/" + std::string(64, 'a');
+  const std::string long_upper = "/" + std::string(64, 'A');
+
+  // Default (lowercase=false) returns a zero-copy view even for uppercase paths.
+  {
+    HttpRequestPathDataInput input(/*lowercase=*/false);
+    TestRequestHeaderMapImpl request_headers({{":path", long_upper + "?q=1"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    ASSERT_TRUE(result.stringData().has_value());
+    EXPECT_EQ(*result.stringData(), long_upper);
+    EXPECT_EQ(result.stringData()->data(), request_headers.getPathValue().data());
+  }
+
+  // lowercase=true on an already-lowercase path returns a view without allocating.
+  {
+    HttpRequestPathDataInput input(/*lowercase=*/true);
+    TestRequestHeaderMapImpl request_headers({{":path", long_lower + "?Q=UPPER#FRAG"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    ASSERT_TRUE(result.stringData().has_value());
+    EXPECT_EQ(*result.stringData(), long_lower);
+    EXPECT_EQ(result.stringData()->data(), request_headers.getPathValue().data());
   }
 }
 

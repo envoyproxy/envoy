@@ -38,10 +38,11 @@ public:
       : TaskGroup(dispatcher), filters_(std::move(filters)),
         payload_index_(std::move(payload_index)),
         received_payload_reader_(payload_index_.payloadReader()), pipeline_(filters_.size()),
-        writer_(writer), stream_info_(stream_info), on_complete_(std::move(on_complete)),
-        request_headers_(request_headers), local_reply_fn_(std::move(local_reply_fn)),
-        always_serialize_(always_serialize), request_protocol_(request_protocol),
-        binding_matcher_(std::move(binding_matcher)), filter_handoff_status_(filters_.size()) {}
+        http_filter_chain_writer_(writer), stream_info_(stream_info),
+        on_complete_(std::move(on_complete)), request_headers_(request_headers),
+        local_reply_fn_(std::move(local_reply_fn)), always_serialize_(always_serialize),
+        request_protocol_(request_protocol), binding_matcher_(std::move(binding_matcher)),
+        filter_handoff_status_(filters_.size()) {}
 
   ~AsyncState() override { cancel(); }
 
@@ -160,6 +161,9 @@ private:
     co_return co_await pipeline_.propagate(index, std::move(req));
   }
 
+  // Waits for the final AiRequest to exit the filter pipeline, publishes any detected request
+  // protocol to filter state, emits the body back into the HTTP filter chain (either re-serialized
+  // or verbatim), and notifies `on_complete_`.
   Coroutine::Task<absl::Status> runSink() {
     ASSIGN_OR_CO_RETURN(auto res, co_await pipeline_.receive(pipeline_.numStages() - 1));
     if (!res.has_value()) {
@@ -186,6 +190,10 @@ private:
     co_return absl::OkStatus();
   }
 
+  // Computes serialized byte offsets for the post-filter request document, publishes the updated
+  // index to filter state, updates Content-Length if present, and streams the serialized JSON
+  // (splicing any offloaded string ranges from `request.payloadReader()`) into
+  // `http_filter_chain_writer_`.
   Coroutine::Task<absl::Status> serializeFinalRequest() {
     JsonWithExtBuf request = final_req_->takeRequest();
     if (request.payloadReader() == nullptr && received_payload_reader_ != nullptr) {
@@ -195,11 +203,15 @@ private:
                         co_await Serializer::calculateSerializedOffsets(request));
     publishPayloadIndex(std::move(serialized_offsets.doc));
     setContentLength(serialized_offsets.total_size);
-    ASSIGN_OR_CO_RETURN(std::ignore, co_await Serializer::serialize(request, writer_));
+    ASSIGN_OR_CO_RETURN(std::ignore,
+                        co_await Serializer::serialize(request, http_filter_chain_writer_));
     co_return absl::OkStatus();
   }
 
-  // The request's own index already locates its external references in the received body.
+  // Forwards the original request body verbatim from `received_payload_reader_` into
+  // `http_filter_chain_writer_` without re-serializing. Because the body bytes are unchanged, the
+  // request's own index already has valid external reference offsets and is published directly to
+  // filter state before streaming.
   Coroutine::Task<absl::Status> forwardReceivedBody() {
     if (received_payload_reader_ == nullptr) {
       co_return absl::InternalError("no payload reader holds the received request body");
@@ -210,7 +222,7 @@ private:
     publishPayloadIndex(std::move(request));
     setContentLength(length);
     PayloadReaderSharedPtr reader = received_payload_reader_;
-    co_return co_await streamPayload(*reader, 0, length, *writer_);
+    co_return co_await streamPayload(*reader, 0, length, *http_filter_chain_writer_);
   }
 
   // Names the API a filter detected, which makes the request an AI call to whatever reads the key.
@@ -225,6 +237,8 @@ private:
                                         StreamInfo::FilterState::LifeSpan::FilterChain);
   }
 
+  // Stores the final JsonWithExtBuf offset index in request-scoped filter state for later HTTP
+  // filters.
   void publishPayloadIndex(JsonWithExtBuf index) {
     if (stream_info_.filterState() != nullptr) {
       stream_info_.filterState()->setData(
@@ -234,6 +248,8 @@ private:
     }
   }
 
+  // Updates the request Content-Length header when one was originally present (preserving chunked
+  // framing when absent).
   void setContentLength(uint64_t length) {
     if (request_headers_ != nullptr && request_headers_->ContentLength() != nullptr) {
       request_headers_->setContentLength(length);
@@ -281,7 +297,7 @@ private:
     cancel();
     ENVOY_LOG(debug, "ai_protocol_manager: filter chain error: {}", status.message());
 
-    if (reply_fn != nullptr && !absl::IsDataLoss(status)) {
+    if (reply_fn != nullptr && !isExternalBufferError(status)) {
       reply_fn(Http::Code::BadGateway, std::string(status.message()));
     }
     if (on_complete != nullptr) {
@@ -321,7 +337,7 @@ private:
   // external references on a replacement document whose `payloadReader()` is unset.
   PayloadReaderSharedPtr received_payload_reader_;
   FilterPipeline<AiRequestPtr> pipeline_;
-  ChainWriter* writer_{nullptr};
+  ChainWriter* http_filter_chain_writer_{nullptr};
   StreamInfo::StreamInfo& stream_info_;
   OnCompleteFn on_complete_;
   Http::RequestHeaderMap* request_headers_{nullptr};

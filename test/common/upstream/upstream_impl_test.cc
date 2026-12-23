@@ -9,6 +9,7 @@
 
 #include "envoy/api/api.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
+#include "envoy/config/cluster/v3/cluster.pb.validate.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/health_check.pb.h"
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
@@ -533,6 +534,58 @@ TEST_P(StrictDnsClusterImplParamTest, ZeroHostsHealthChecker) {
   resolver.dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "", {});
   EXPECT_EQ(0UL, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
   EXPECT_EQ(0UL, cluster->prioritySet().hostSetsPerPriority()[0]->healthyHosts().size());
+}
+
+// A replacement cluster shares its membership gauges with the cluster it replaces. If its first
+// DNS lookup fails, it goes active with no hosts and must report zero, not the old cluster's count.
+TEST_P(StrictDnsClusterImplParamTest, ReplacementClusterResetsMembershipStatsOnFailedLookup) {
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
+
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+  envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+
+  // The original cluster resolves one host.
+  ResolverData old_resolver(*dns_resolver_, server_context_.dispatcher_);
+  auto old_cluster = *createStrictDnsCluster(cluster_config, factory_context, dns_resolver_);
+  MockInitializeCallback old_initialize_cb;
+  EXPECT_CALL(old_initialize_cb, Call).WillOnce(Return(absl::OkStatus()));
+  old_cluster->initialize(old_initialize_cb.AsStdFunction());
+  EXPECT_CALL(*old_resolver.timer_, enableTimer(_, _));
+  old_resolver.dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                             TestUtility::makeDnsResponse({"127.0.0.1"}));
+  EXPECT_EQ(1UL, old_cluster->info()->endpointStats().membership_total_.value());
+  EXPECT_EQ(1UL, old_cluster->info()->endpointStats().membership_healthy_.value());
+
+  // The replacement cluster sees the old cluster's values while it warms.
+  ResolverData new_resolver(*dns_resolver_, server_context_.dispatcher_);
+  auto new_cluster = *createStrictDnsCluster(cluster_config, factory_context, dns_resolver_);
+  EXPECT_EQ(1UL, new_cluster->info()->endpointStats().membership_total_.value());
+  MockInitializeCallback new_initialize_cb;
+  new_cluster->initialize(new_initialize_cb.AsStdFunction());
+
+  // Its first lookup fails, so it goes active with no hosts and the gauges drop to zero.
+  EXPECT_CALL(new_initialize_cb, Call).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*new_resolver.timer_, enableTimer(_, _));
+  new_resolver.dns_callback_(Network::DnsResolver::ResolutionStatus::Failure, "", {});
+  EXPECT_EQ(0UL, new_cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(0UL, new_cluster->info()->endpointStats().membership_total_.value());
+  EXPECT_EQ(0UL, new_cluster->info()->endpointStats().membership_healthy_.value());
 }
 
 TEST_P(StrictDnsClusterImplParamTest, DontWaitForDNSOnInit) {
@@ -5905,6 +5958,21 @@ TEST_P(ParametrizedClusterInfoImplTest, EdsServiceNamePopulation) {
   )EOF";
   EXPECT_THROW_WITH_MESSAGE(makeCluster(unexpected_eds_config_yaml), EnvoyException,
                             "eds_cluster_config set in a non-EDS cluster");
+
+  const std::string conflicting_graceful_removal_yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: EDS
+    lb_policy: ROUND_ROBIN
+    eds_cluster_config:
+      service_name: service_foo
+      graceful_host_removal: true
+    common_lb_config:
+      close_connections_on_host_set_change: true
+  )EOF";
+  EXPECT_THROW_WITH_MESSAGE(
+      makeCluster(conflicting_graceful_removal_yaml), EnvoyException,
+      "graceful_host_removal cannot be combined with close_connections_on_host_set_change");
 }
 
 // Typed metadata loading throws exception.
@@ -7929,6 +7997,55 @@ TEST_F(ClusterInfoImplTest, QueuePolicyCreationSuccess) {
   EXPECT_EQ("google.protobuf.Struct", policy->config_->GetTypeName());
   EXPECT_EQ("cluster.cluster1.envoy.queue_policy.successful", policy->stat_prefix_);
   EXPECT_EQ(policy->stat_prefix_, factory.stat_prefix_);
+}
+
+TEST_F(ClusterInfoImplTest, PendingRqTimeout) {
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  connect_timeout: 0.1s
+)EOF";
+
+  const std::string with_timeout = R"EOF(
+  queuing_policies:
+    pending_rq_timeout: 0.25s
+)EOF";
+
+  EXPECT_EQ(std::nullopt, makeCluster(yaml)->info()->pendingRqTimeout());
+  auto cluster = makeCluster(yaml + with_timeout);
+  EXPECT_EQ(std::chrono::milliseconds(250), cluster->info()->pendingRqTimeout());
+}
+
+// A pending request timeout may be at or below the connect timeout, so that it can bound the wait
+// for a stream on an established connection well below the time a new connection may take.
+TEST_F(ClusterInfoImplTest, PendingRqTimeoutAtOrBelowConnectTimeout) {
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  connect_timeout: 0.25s
+  queuing_policies:
+    pending_rq_timeout: )EOF";
+
+  EXPECT_EQ(std::chrono::milliseconds(250),
+            makeCluster(yaml + "0.25s")->info()->pendingRqTimeout());
+  EXPECT_EQ(std::chrono::milliseconds(100), makeCluster(yaml + "0.1s")->info()->pendingRqTimeout());
+  EXPECT_EQ(std::chrono::milliseconds(1), makeCluster(yaml + "0.001s")->info()->pendingRqTimeout());
+}
+
+// The pending request timeout must be at least one millisecond.
+TEST(ClusterPendingRqTimeoutValidationTest, AtLeastOneMillisecond) {
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  queuing_policies:
+    pending_rq_timeout: )EOF";
+
+  EXPECT_THROW_WITH_REGEX(TestUtility::validate(parseClusterFromV3Yaml(yaml + "0.000999s")),
+                          EnvoyException, "Proto constraint validation failed.*PendingRqTimeout");
+  EXPECT_NO_THROW(TestUtility::validate(parseClusterFromV3Yaml(yaml + "0.001s")));
 }
 
 TEST_F(ClusterInfoImplTest, DeprecatedMaxRequestsPerConnection) {
