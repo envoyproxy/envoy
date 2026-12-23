@@ -289,7 +289,7 @@ absl::Status Cluster::addOrUpdateHost(
     if (host_map_it != host_map_.end()) {
       ASSERT(host_info == host_map_it->second.shared_host_info_);
       if (skip_draining_on_resolution_) {
-        // If we only have an address change, we can do that swap inline without any other updates.
+        // If we only have an address change, we can do that swap inline without replacing the host.
         // The appropriate R/W locking is in place to allow this. The details of this locking are:
         //  - Hosts are not thread local, they are global.
         //  - We take a read lock when reading the address and a write lock when changing it.
@@ -339,10 +339,26 @@ absl::Status Cluster::addOrUpdateHost(
   }
 
   if (moved_host != nullptr) {
-    // Moving the host's cross priority host map entry can copy that map, so it runs once the host
-    // map lock that worker host lookups take is released. It runs on the main thread, as this
-    // function does.
-    priority_set_.updateCrossPriorityHostAddress(moved_host, old_address);
+    // A host whose add is still queued is not in the priority set yet, and its add uses its current
+    // address. Updating the cross priority host map can copy that map, so it runs once the host map
+    // lock that worker host lookups take is released. It runs on the main thread, as this function
+    // does.
+    if (!pending_hosts_added_.contains(Upstream::HostSharedPtr{moved_host})) {
+      priority_set_.updateCrossPriorityHostAddress(moved_host, old_address);
+      // When the host that holds the new address has a queued removal, the queued host updates are
+      // published now, so that this host can take the address that removal frees unless a queued
+      // add takes it first. The publish carries the host away from its old address but not to its
+      // new one, which workers see with the next update. Neither a proxied host, which has no
+      // address, nor a host whose primary address did not change publishes early.
+      const Network::Address::InstanceConstSharedPtr new_address = moved_host->address();
+      if (new_address != nullptr &&
+          (old_address == nullptr || old_address->asStringView() != new_address->asStringView()) &&
+          queuedRemovalHoldsAddress(new_address->asStringView())) {
+        host_update_flush_->cancel();
+        flushHostUpdates();
+        priority_set_.updateCrossPriorityHostAddress(moved_host, old_address);
+      }
+    }
     return absl::OkStatus();
   }
 
@@ -367,6 +383,25 @@ absl::Status Cluster::onDnsHostAddOrUpdate(
     }
   }
   return absl::OkStatus();
+}
+
+bool Cluster::queuedRemovalHoldsAddress(absl::string_view address) const {
+  // The cross priority host map keys each host by its current address, so a queued removal can
+  // hold this address only if it sits at it. Checking that first keeps the map from being read,
+  // which on the flat backing makes the next change to the map copy all of it.
+  const bool removal_at_address =
+      std::any_of(pending_hosts_removed_.begin(), pending_hosts_removed_.end(),
+                  [address](const Upstream::HostSharedPtr& removed) {
+                    const Network::Address::InstanceConstSharedPtr removed_address =
+                        removed->address();
+                    return removed_address != nullptr && removed_address->asStringView() == address;
+                  });
+  if (!removal_at_address) {
+    return false;
+  }
+  const Upstream::HostSharedPtr holder = priority_set_.crossPriorityHostMap()->findHost(address);
+  return std::find(pending_hosts_removed_.begin(), pending_hosts_removed_.end(), holder) !=
+         pending_hosts_removed_.end();
 }
 
 bool Cluster::coalesceHostUpdates() {

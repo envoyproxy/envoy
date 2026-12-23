@@ -9,5 +9,8 @@ A drain that reaches a worker before the pending publish, such as Envoy Mobile's
 change, and a strict override host pick miss hosts added since the last publish, and updating or
 removing the cluster cancels the pending publish, so pools to those hosts close only on idle
 timeout. Clusters with outlier detection or health checking keep publishing once per DNS result.
+A published host whose primary address changes in place onto an address whose holder's removal is
+still queued publishes the queued updates at once, so that it can take that address unless a
+queued add takes it first.
 This behavior can be reverted by setting the runtime guard
 ``envoy.reloadable_features.dfp_cluster_coalesce_host_updates`` to ``false``.

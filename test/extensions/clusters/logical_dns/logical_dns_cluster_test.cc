@@ -1139,6 +1139,9 @@ TEST_P(LogicalDnsImplementationsTest, LogicalDnsUpdatesEntireAddressList) {
     actual_addresses.push_back(addr->asString());
   }
   EXPECT_THAT(actual_addresses, ::testing::UnorderedElementsAreArray(expected_addresses));
+  // The primary address did not change, so the host keeps its cross priority host map entry.
+  EXPECT_EQ(logical_host,
+            cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.1:443"));
 }
 
 TEST_P(LogicalDnsImplementationsTest, AddressChangeUpdatesHostInPlaceByDefault) {

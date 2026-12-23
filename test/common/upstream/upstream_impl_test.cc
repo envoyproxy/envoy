@@ -5539,12 +5539,26 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, RemovalOfHostWithoutEntryKeepsHo
 }
 
 // A host whose address changes in place, as a logical host's does, reads its address from
-// `address`.
+// `address`, which must outlive every call to the host's address().
 std::shared_ptr<NiceMock<MockHost>>
 makeHostWithMovableAddress(const Network::Address::InstanceConstSharedPtr& address) {
   auto host = std::make_shared<NiceMock<MockHost>>();
   ON_CALL(*host, address()).WillByDefault(ReturnPointee(&address));
   return host;
+}
+
+// An in-place change that keeps a host's address, as a change of only its address list does, keeps
+// its entry.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, InPlaceChangeToSameAddressKeepsEntry) {
+  const Network::Address::InstanceConstSharedPtr address =
+      *Network::Utility::resolveUrl("tcp://127.0.0.1:80");
+  auto host = makeHostWithMovableAddress(address);
+  updateHosts(0, {host}, {host}, {});
+
+  priority_set_.updateCrossPriorityHostAddress(host,
+                                               *Network::Utility::resolveUrl("tcp://127.0.0.1:80"));
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
 }
 
 // A host whose address changes in place moves its entry to the new address, so removing it frees
@@ -5565,7 +5579,8 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, InPlaceAddressChangeMovesEntry) 
   EXPECT_EQ(host, published->findHost("127.0.0.1:80"));
   EXPECT_EQ(nullptr, published->findHost("127.0.0.1:81"));
 
-  // The old address no longer names the host, so a second call changes nothing.
+  // The host no longer holds the old address and already holds the new one, so a second call
+  // changes nothing.
   priority_set_.updateCrossPriorityHostAddress(host, first);
   EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
   EXPECT_EQ(host, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:81"));
@@ -5598,23 +5613,62 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, InPlaceAddressChangeKeepsHolderO
   EXPECT_EQ(holder, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:81"));
 }
 
-// A host that shares its old address with the host holding that entry moves nothing when its
-// address changes in place.
-TEST_P(MainPrioritySetCrossPriorityHostMapTest,
-       InPlaceAddressChangeOfHostWithoutEntryMovesNothing) {
-  HostSharedPtr holder = makeHost("tcp://127.0.0.1:80");
+// A host whose address changes in place onto an address another host holds does not take the entry
+// when that holder is removed later, since outside a batch update a removal promotes no other host
+// to the address it frees.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, InPlaceAddressChangeOntoHeldAddressIsNotPromoted) {
+  HostSharedPtr holder = makeHost("tcp://127.0.0.1:81");
   const Network::Address::InstanceConstSharedPtr first =
       *Network::Utility::resolveUrl("tcp://127.0.0.1:80");
   Network::Address::InstanceConstSharedPtr address = first;
   auto host = makeHostWithMovableAddress(address);
   updateHosts(0, {holder, host}, {holder, host}, {});
+
+  address = *Network::Utility::resolveUrl("tcp://127.0.0.1:81");
+  priority_set_.updateCrossPriorityHostAddress(host, first);
+  updateHosts(0, {host}, {}, {holder});
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+}
+
+// A host without an entry, such as one that shares its address with the host holding that entry,
+// takes the entry of an address no other host holds when its address changes in place there.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest,
+       InPlaceAddressChangeOfHostWithoutEntryTakesFreeAddress) {
+  HostSharedPtr holder = makeHost("tcp://127.0.0.1:80");
+  HostSharedPtr other = makeHost("tcp://127.0.0.1:83");
+  const Network::Address::InstanceConstSharedPtr first =
+      *Network::Utility::resolveUrl("tcp://127.0.0.1:80");
+  Network::Address::InstanceConstSharedPtr address = first;
+  auto host = makeHostWithMovableAddress(address);
+  updateHosts(0, {holder, host, other}, {holder, host, other}, {});
   ASSERT_EQ(holder, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
 
   address = *Network::Utility::resolveUrl("tcp://127.0.0.1:81");
   priority_set_.updateCrossPriorityHostAddress(host, first);
-  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(3, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(holder, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+  EXPECT_EQ(host, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:81"));
+
+  // Two moves before the map is read again apply in order.
+  const Network::Address::InstanceConstSharedPtr second = address;
+  address = *Network::Utility::resolveUrl("tcp://127.0.0.1:82");
+  priority_set_.updateCrossPriorityHostAddress(host, second);
+  const Network::Address::InstanceConstSharedPtr third = address;
+  address = *Network::Utility::resolveUrl("tcp://127.0.0.1:83");
+  priority_set_.updateCrossPriorityHostAddress(host, third);
+  EXPECT_EQ(2, priority_set_.crossPriorityHostMap()->size());
   EXPECT_EQ(holder, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
   EXPECT_EQ(nullptr, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:81"));
+  EXPECT_EQ(nullptr, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:82"));
+  EXPECT_EQ(other, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:83"));
+
+  // A host without an entry that moves onto an address another host holds changes nothing.
+  const Network::Address::InstanceConstSharedPtr fourth = address;
+  address = first;
+  priority_set_.updateCrossPriorityHostAddress(host, fourth);
+  EXPECT_EQ(2, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(holder, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+  EXPECT_EQ(other, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:83"));
 }
 
 // Batch update that updates the hosts of the given priorities in order, with all the hosts healthy.
