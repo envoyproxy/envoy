@@ -186,11 +186,12 @@ public:
    * whole request was sent. Retried attempts and cancelled hedges are reported too. An attempt that
    * ends without final response headers before the whole request was sent, such as on an upstream
    * HTTP filter local reply, a client disconnect or a host reset during the upload, is not
-   * reported. For a CONNECT or upgrade request whose body Envoy holds until the host answers, the
-   * request headers count as the whole request. An attempt whose response Envoy synthesizes before
-   * the request headers are sent, as the TCP and UDP upstreams do, is not reported. A response that
-   * an upstream extension makes after that, as a dynamic module HTTP-TCP bridge can, is reported as
-   * the host's.
+   * reported. One that ends after it, an upstream HTTP filter local reply included, is reported
+   * without a status. For a CONNECT or upgrade request whose body Envoy holds until the host
+   * answers, the request headers count as the whole request. An attempt whose response Envoy
+   * synthesizes before the request headers are sent, as the TCP and UDP upstreams do, is not
+   * reported. A response that an upstream extension makes after that, as a dynamic module HTTP-TCP
+   * bridge can, is reported as the host's.
    * NOTE: this method runs inline on the thread that runs the request, so it should be cheap and
    * must not block. It may be called concurrently from multiple threads, including the main thread
    * when an async client request runs there. Please ensure that the implementation is thread-safe.
