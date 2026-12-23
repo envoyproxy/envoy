@@ -19,6 +19,10 @@ using testing::Ge;
 using testing::Lt;
 
 constexpr absl::string_view PressureRuntimeKey = "test.dynamic_module_monitor.pressure";
+constexpr char MemoryReservedBytesStat[] =
+    "dynamic_modules.memory.reserved_bytes.module_name.memory_tracking_integration_test";
+constexpr char MemoryRefusedAllocationsStat[] =
+    "dynamic_modules.memory.refused_allocations.module_name.memory_tracking_integration_test";
 
 class DynamicModuleResourceMonitorIntegrationTest
     : public testing::TestWithParam<Network::Address::IpVersion>,
@@ -97,9 +101,13 @@ resource_monitors:
 
   // Monitors the memory of the given module with the given configuration of its memory monitor.
   // The HTTP filter of the same module answers every request, so that the filters and the resource
-  // monitor share the module and its allocator.
+  // monitor share the module and its allocator. The dynamic_modules.memory statistics refresh at
+  // the stats flush interval of 100 ms.
   void initializeMemoryMonitor(const std::string& module_name,
                                const std::string& resource_monitor_config) {
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
+    });
     config_helper_.prependFilter(fmt::format(R"EOF(
 name: envoy.extensions.filters.http.dynamic_modules
 typed_config:
@@ -201,9 +209,13 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByFilte
 
   expectReply("x-retain-bytes", "786432", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));
+  test_server_->waitForGauge(MemoryReservedBytesStat, Ge(786432));
 
   expectReply("x-release", "true", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
+  // The gauge also counts the credit that the threads of the module hold, which is far less than
+  // the memory released.
+  test_server_->waitForGauge(MemoryReservedBytesStat, Lt(786432));
 }
 
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit) {
@@ -212,8 +224,14 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   // The budget does not refuse allocations, so the module can retain more than it.
   expectReply("x-retain-bytes", "1572864", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Eq(100));
+  test_server_->waitForGauge(MemoryReservedBytesStat, Ge(1572864));
 
+  // The module stays loaded between the tests of this binary, so the gauge also holds the refusals
+  // of the earlier tests.
+  test_server_->waitForGauge(MemoryRefusedAllocationsStat, Ge(0));
+  const uint64_t refused_before = test_server_->gauge(MemoryRefusedAllocationsStat)->value();
   expectReply("x-retain-bytes", "1048576", "507");
+  test_server_->waitForGauge(MemoryRefusedAllocationsStat, Eq(refused_before + 1));
   expectReply("x-release", "true", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }

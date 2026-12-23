@@ -713,6 +713,20 @@ typedef enum envoy_dynamic_module_type_upstream_timing_event {
  */
 typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
 
+/**
+ * envoy_dynamic_module_type_memory_usage is the memory that a module reports through
+ * envoy_dynamic_module_on_program_get_memory_usage.
+ */
+typedef struct envoy_dynamic_module_type_memory_usage {
+  // The bytes that the module has reserved for its allocations, which its memory limit caps. This
+  // can exceed its live allocations by the memory that its allocator holds in reserve, such as the
+  // credit that it reserved for its threads and has not allocated yet. A module that does not
+  // reserve memory for its allocations reports its best count of the bytes of memory that it holds.
+  uint64_t reserved_bytes;
+  // The allocations that the module refused under its memory limit since it was loaded.
+  uint64_t refused_allocations;
+} envoy_dynamic_module_type_memory_usage;
+
 // =============================================================================
 // Common Event Hooks
 // =============================================================================
@@ -742,6 +756,26 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
  * was built against. Null means the error and the load fails.
  */
 envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program_init(void);
+
+/**
+ * envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
+ * module uses, which Envoy reports in the dynamic_modules.memory statistics.
+ *
+ * Optional. Returns false when the module does not track its memory. Envoy calls it only after
+ * envoy_dynamic_module_on_program_init succeeded and only while it holds the module, so never after
+ * it unloads the module. A call can run on any thread, at the same time as other calls of it and
+ * other hooks of the module, so it can only call the callbacks that any thread can call, such as
+ * the logging callbacks. Loading and releasing any module can wait while it runs, so it must return
+ * promptly, must not load or release a module, and must not wait for a lock that the module holds
+ * while it calls Envoy.
+ *
+ * @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
+ * until this function returns.
+ * @return true if the module wrote its memory usage to usage, false if it does not track its
+ * memory.
+ */
+bool envoy_dynamic_module_on_program_get_memory_usage(
+    envoy_dynamic_module_type_memory_usage* usage);
 
 // =============================================================================
 // Common Callbacks

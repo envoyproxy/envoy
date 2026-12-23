@@ -208,6 +208,8 @@ Getting started
 We have a dedicated repository for the dynamic module examples to help you get started.
 The repository is available at `envoyproxy/dynamic-modules-examples <https://github.com/envoyproxy/dynamic-modules-examples>`_
 
+.. _arch_overview_dynamic_modules_stats:
+
 Statistics
 ---------------------------
 
@@ -234,6 +236,43 @@ In addition to the counters above, a module can define its own custom metrics wh
 type receives a factory context. These are emitted under the configurable :ref:`metrics_namespace
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.metrics_namespace>`
 (``dynamicmodulescustom`` by default), separately from the ``dynamic_modules.`` namespace above.
+
+A module that reports its memory through the optional
+``envoy_dynamic_module_on_program_get_memory_usage`` event hook also emits the following statistics
+in the ``dynamic_modules.memory.`` namespace, whichever extension loads the module, including one
+created without a factory context, such as a resource monitor. They start with the first module load
+attempt on the main thread of the server. From then on, Envoy polls every loaded module on a timer
+of its own at the :ref:`stats_flush_interval
+<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_flush_interval>` of the bootstrap
+configuration, or every 5 seconds when it is not set. When stats are flushed only on admin
+requests, an admin request reads the values of the last poll.
+
+Each statistic is tagged with ``module_name``, which a load that holds a module that no other load
+holds sets to its configured
+:ref:`name <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>`,
+or else to its file name without the ``lib`` prefix and its extension, and sums the loaded
+modules whose names give the same tag. Envoy sanitizes the tag as it does other stat names, so it
+drops a leading or trailing dot and turns each ``://``, ``:/``, ``:`` or NUL character into one
+underscore. Setting ``name`` keeps the series stable when the module file changes. A changed
+``name`` takes effect once no load holds the module under its earlier tag, so a configuration update
+that keeps the module loaded throughout keeps the earlier tag. A remote module without a
+``name`` gets a series for each SHA-256, since its cached file is named after it. The statistics of
+a tag whose loaded modules all stop reporting go back to 0. When stats eviction is on, through
+:ref:`stats_eviction_interval
+<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_eviction_interval>` or its runtime
+counterpart, Envoy removes them, as eviction removes every unused gauge at 0 in the scopes it
+covers. A loaded module's gauge at 0 can then also leave between two polls, such as when admin
+requests flush stats more often than Envoy polls, and the next poll sets it again. A module built
+with the Rust SDK reports these statistics once it passes a ``MemoryUsageSource``, such as its
+``TrackingAllocator``, to ``memory::report_memory_usage``. A ``TrackingAllocator`` reports after
+its first allocation.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. This includes the memory that its allocator holds in reserve, such as the idle credit of the Rust SDK's ``TrackingAllocator``, up to two batches of 64 KiB in each of its 256 thread slots without a limit, which a slot keeps after its thread exits. It returns to 0 when none of the loaded objects of the module reports its memory, such as when no loaded object holds the module, even if the module stays resident."
+  refused_allocations, Gauge, "Allocations that the module refused under its memory limit since it was loaded. A module that stays resident keeps its count when no loaded object holds it, and reports it again when a later load holds it. It returns to 0 as ``reserved_bytes`` does, so it is not a counter, and a rate over it is wrong across an unload."
 
 Logging
 ---------------------------
