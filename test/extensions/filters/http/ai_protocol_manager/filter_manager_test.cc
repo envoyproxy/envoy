@@ -10,10 +10,10 @@
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_request.h"
-#include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
+#include "source/extensions/filters/http/ai_protocol_manager/ingestion_buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
 #include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 #include "source/extensions/filters/http/ai_protocol_manager/serializer.h"
@@ -719,14 +719,14 @@ public:
 
   // Buffers the body as the AI Protocol Manager does before parsing it.
   JsonWithExtBuf receive() {
-    auto buffer_manager =
-        std::make_unique<BufferManager>(BufferManager::Config{}, factory_, bridge_);
+    auto buffer_manager = std::make_unique<IngestionBufferManager>(IngestionBufferManager::Config{},
+                                                                   factory_, bridge_);
     Buffer::OwnedImpl data(kReceived);
     buffer_manager->onData(data);
     buffer_manager->endStream();
     JsonWithExtBuf doc;
     doc.setJson(nlohmann::json::parse(kReceived));
-    doc.setPayloadReader(BufferManager::exportPayloadReader(std::move(buffer_manager)));
+    doc.setPayloadReader(IngestionBufferManager::exportPayloadReader(std::move(buffer_manager)));
     return doc;
   }
 
@@ -1006,15 +1006,16 @@ TEST_F(FilterManagerTest, HasResponseFiltersReflectsChainAndSkipsRequestOnlyOnRe
 }
 
 TEST_F(FilterManagerTest, ExternalRefRequestSerializesAfterIngestBufferManagerDestroyed) {
-  const std::string prompt = "Long offloaded prompt body that outlives the BufferManager.";
+  const std::string prompt = "Long offloaded prompt body that outlives the IngestionBufferManager.";
   PayloadReaderSharedPtr reader;
   {
-    auto ingest_bm = std::make_unique<BufferManager>(BufferManager::Config{}, factory_, bridge_);
+    auto ingest_bm = std::make_unique<IngestionBufferManager>(IngestionBufferManager::Config{},
+                                                              factory_, bridge_);
     Buffer::OwnedImpl prompt_buf(prompt);
     ingest_bm->onData(prompt_buf);
     ingest_bm->endStream();
     drain();
-    reader = BufferManager::exportPayloadReader(std::move(ingest_bm));
+    reader = IngestionBufferManager::exportPayloadReader(std::move(ingest_bm));
   }
 
   JsonWithExtBuf doc;

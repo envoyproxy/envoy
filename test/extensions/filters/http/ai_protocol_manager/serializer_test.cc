@@ -5,9 +5,9 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/coroutine/dispatcher_executor.h"
 #include "source/common/coroutine/launch.h"
-#include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
+#include "source/extensions/filters/http/ai_protocol_manager/ingestion_buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
 #include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 #include "source/extensions/filters/http/ai_protocol_manager/serializer.h"
@@ -31,8 +31,8 @@ class SerializerTest : public testing::Test {
 public:
   SerializerTest()
       : api_(Api::createApiForTest()), dispatcher_(api_->allocateDispatcher("test")), factory_(),
-        bridge_(*dispatcher_), buffer_manager_(std::make_unique<BufferManager>(
-                                   BufferManager::Config{}, factory_, bridge_)),
+        bridge_(*dispatcher_), buffer_manager_(std::make_unique<IngestionBufferManager>(
+                                   IngestionBufferManager::Config{}, factory_, bridge_)),
         writer_(bridge_) {}
 
   void drain() {
@@ -42,13 +42,13 @@ public:
   }
 
   absl::StatusOr<JsonWithExtBuf> runSerialize(JsonWithExtBuf& doc,
-                                              BufferManagerPtr buffer_manager) {
+                                              IngestionBufferManagerPtr buffer_manager) {
     if (buffer_manager == nullptr) {
       return runSerialize(doc, static_cast<ChainWriter*>(nullptr));
     }
     if (doc.payloadReader() == nullptr) {
       buffer_manager->endStream();
-      doc.setPayloadReader(BufferManager::exportPayloadReader(std::move(buffer_manager)));
+      doc.setPayloadReader(IngestionBufferManager::exportPayloadReader(std::move(buffer_manager)));
     }
     return runSerialize(doc, &writer_);
   }
@@ -94,7 +94,7 @@ public:
   InMemoryExternalBufferFactory factory_;
   // Declared before buffer_manager_ and writer_ so it outlives the objects that reference it.
   FakeBridge bridge_;
-  BufferManagerPtr buffer_manager_;
+  IngestionBufferManagerPtr buffer_manager_;
   ChainWriter writer_;
 };
 
@@ -324,15 +324,16 @@ TEST_F(SerializerTest, InvalidUtf8KeyReturnsError) {
 }
 
 TEST_F(SerializerTest, ExternalRefSurvivesIngestBufferManagerDestruction) {
-  const std::string secret = "Offloaded prompt payload that outlives the BufferManager.";
+  const std::string secret = "Offloaded prompt payload that outlives the IngestionBufferManager.";
   PayloadReaderSharedPtr reader;
   {
-    auto ingest_bm = std::make_unique<BufferManager>(BufferManager::Config{}, factory_, bridge_);
+    auto ingest_bm = std::make_unique<IngestionBufferManager>(IngestionBufferManager::Config{},
+                                                              factory_, bridge_);
     Buffer::OwnedImpl secret_buf(secret);
     ingest_bm->onData(secret_buf);
     ingest_bm->endStream();
     drain();
-    reader = BufferManager::exportPayloadReader(std::move(ingest_bm));
+    reader = IngestionBufferManager::exportPayloadReader(std::move(ingest_bm));
   }
 
   JsonWithExtBuf doc;

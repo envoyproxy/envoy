@@ -135,6 +135,36 @@ TEST_P(DynamicModulesNetworkIntegrationTest, ConfigTimerFiresOnMainThread) {
   EXPECT_EQ(3, test_server_->gauge("dynamicmodulescustom.config_timer_fires")->value());
 }
 
+// The filter takes each read slice from Envoy and owns it, upper-cases its bytes in place and keeps
+// the slices until end of stream. It then returns the bytes to the read buffer and frees the slices
+// on another thread, so the upstream gets the whole stream upper-cased, once, with the end of
+// stream.
+TEST_P(DynamicModulesNetworkIntegrationTest, OwnedReadBufferSlices) {
+  initializeFilter("owned_slices", "network_integration_test",
+                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->connected());
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  ASSERT_TRUE(tcp_client->write("hello ", false));
+  // The first read is taken and kept, so it reaches the filter before the second write.
+  test_server_->waitForCounter("dynamicmodulescustom.owned_bytes_taken", testing::Eq(6));
+  ASSERT_TRUE(tcp_client->write("world", true));
+
+  std::string data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(11, &data));
+  EXPECT_EQ("HELLO WORLD", data);
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+  EXPECT_EQ(11, test_server_->counter("dynamicmodulescustom.owned_bytes_taken")->value());
+  EXPECT_LE(2, test_server_->counter("dynamicmodulescustom.owned_slices_taken")->value());
+
+  ASSERT_TRUE(fake_upstream_connection->close());
+  tcp_client->waitForHalfClose();
+  tcp_client->close();
+}
+
 TEST_P(DynamicModulesNetworkIntegrationTest, PassThrough) {
   initializeCFilter("passthrough");
 

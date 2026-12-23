@@ -192,6 +192,8 @@ public:
   MOCK_METHOD(DetectedCloseType, downstreamDetectedCloseType, (), (const));
   MOCK_METHOD(bool, shouldSchemeMatchUpstream, (), (const));
   MOCK_METHOD(void, setShouldSchemeMatchUpstream, (bool));
+  MOCK_METHOD(bool, shouldDisableRequestBodyBuffering, (), (const, override));
+  MOCK_METHOD(void, setShouldDisableRequestBodyBuffering, (bool), (override));
   MOCK_METHOD(bool, shouldDrainConnectionUponCompletion, (), (const));
   MOCK_METHOD(void, setShouldDrainConnectionUponCompletion, (bool));
   MOCK_METHOD(void, setParentStreamInfo, (const StreamInfo&), ());
@@ -231,6 +233,7 @@ public:
   std::string stream_flags_;
   Router::RouteConstSharedPtr route_;
   Router::VirtualHostConstSharedPtr virtual_host_;
+  bool should_disable_request_body_buffering_{false};
 };
 
 } // namespace StreamInfo

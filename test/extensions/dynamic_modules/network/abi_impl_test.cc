@@ -4,8 +4,11 @@
 #include <thread>
 #include <vector>
 
+#include "envoy/config/overload/v3/overload.pb.h"
 #include "envoy/registry/registry.h"
 
+#include "source/common/buffer/buffer_impl.h"
+#include "source/common/buffer/watermark_buffer.h"
 #include "source/common/http/message_impl.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/router/string_accessor_impl.h"
@@ -19,6 +22,7 @@
 #include "test/mocks/access_log/mocks.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
+#include "test/mocks/http/stream_reset_handler.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/overload_manager.h"
 #include "test/mocks/ssl/mocks.h"
@@ -174,6 +178,24 @@ public:
   }
 
   void* filterPtr() { return static_cast<void*>(filter_.get()); }
+
+  // Calls a take callback and checks that its result agrees with the slice it hands over.
+  envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr
+  takeReadSlice(envoy_dynamic_module_type_network_filter_buffer_slice_data* data) {
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice = nullptr;
+    const bool taken = envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+        filterPtr(), &slice, data);
+    EXPECT_EQ(taken, slice != nullptr);
+    return slice;
+  }
+  envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr
+  takeWriteSlice(envoy_dynamic_module_type_network_filter_buffer_slice_data* data) {
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice = nullptr;
+    const bool taken = envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+        filterPtr(), &slice, data);
+    EXPECT_EQ(taken, slice != nullptr);
+    return slice;
+  }
 
   Stats::IsolatedStoreImpl stats_;
   NiceMock<Upstream::MockClusterManager> cluster_manager_;
@@ -334,6 +356,332 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, DrainReadBufferZeroLength) {
   EXPECT_EQ("test", buffer.toString());
 
   filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+// =============================================================================
+// Tests for take_read_buffer_front_slice, take_write_buffer_front_slice and buffer_slice_delete.
+// =============================================================================
+
+// Socket reads land in slices with their own storage, so taking one hands the module the same bytes
+// without a copy, one slice at a time, until the buffer is empty.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceMovesWithoutCopy) {
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest("hello");
+  buffer.appendSliceForTest(" world");
+  const Buffer::RawSliceVector raw_slices = buffer.getRawSlices();
+  ASSERT_EQ(2, raw_slices.size());
+  filter_->setCurrentReadBufferForTest(&buffer);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data first{nullptr, 0};
+  auto* first_slice = takeReadSlice(&first);
+  ASSERT_NE(nullptr, first_slice);
+  EXPECT_EQ(raw_slices[0].mem_, first.ptr);
+  EXPECT_EQ("hello", absl::string_view(first.ptr, first.length));
+  EXPECT_EQ(" world", buffer.toString());
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data second{nullptr, 0};
+  auto* second_slice = takeReadSlice(&second);
+  ASSERT_NE(nullptr, second_slice);
+  EXPECT_EQ(raw_slices[1].mem_, second.ptr);
+  EXPECT_EQ(" world", absl::string_view(second.ptr, second.length));
+  EXPECT_EQ(0, buffer.length());
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data none{nullptr, 7};
+  EXPECT_EQ(nullptr, takeReadSlice(&none));
+  EXPECT_EQ(nullptr, none.ptr);
+  EXPECT_EQ(7, none.length);
+
+  // The module owns writable bytes.
+  first.ptr[0] = 'H';
+  EXPECT_EQ("Hello", absl::string_view(first.ptr, first.length));
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(first_slice);
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(second_slice);
+  filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+// An external fragment's slice has no storage of its own, so the module gets a copy, and the
+// fragment is released when it leaves the buffer rather than when the module deletes the copy.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceCopiesExternalFragment) {
+  const std::string external = "external";
+  bool released = false;
+  Buffer::BufferFragmentImpl fragment(
+      external.data(), external.size(),
+      [&released](const void*, size_t, const Buffer::BufferFragmentImpl*) { released = true; });
+  Buffer::OwnedImpl buffer;
+  buffer.addBufferFragment(fragment);
+  filter_->setCurrentReadBufferForTest(&buffer);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeReadSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_NE(external.data(), data.ptr);
+  EXPECT_EQ(external, absl::string_view(data.ptr, data.length));
+  EXPECT_TRUE(released);
+  EXPECT_EQ(0, buffer.length());
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+// The slice's drain trackers run when it is taken, so a slice the module keeps holds no callback
+// into the connection that produced it.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceRunsDrainTrackers) {
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest("tracked");
+  bool drained = false;
+  buffer.addDrainTracker([&drained]() { drained = true; });
+  filter_->setCurrentReadBufferForTest(&buffer);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeReadSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_TRUE(drained);
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+// Taking bytes out of a watermark buffer lowers it as a drain does, so reading resumes.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceCrossesLowWatermark) {
+  bool below_low = false;
+  bool above_high = false;
+  Buffer::WatermarkBuffer buffer([&below_low]() { below_low = true; },
+                                 [&above_high]() { above_high = true; }, []() {});
+  buffer.setWatermarks(4);
+  buffer.add("0123456789");
+  ASSERT_TRUE(above_high);
+  filter_->setCurrentReadBufferForTest(&buffer);
+
+  std::vector<envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr> slices;
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  while (auto* slice = takeReadSlice(&data)) {
+    slices.push_back(slice);
+  }
+  EXPECT_EQ(0, buffer.length());
+  EXPECT_TRUE(below_low);
+
+  for (auto* slice : slices) {
+    envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  }
+  filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+// A slice outlives the filter and its buffer and can be freed on another thread.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakenSliceOutlivesFilterAndFreesOnAnotherThread) {
+  envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice = nullptr;
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  {
+    Buffer::OwnedImpl buffer("kept");
+    filter_->setCurrentReadBufferForTest(&buffer);
+    slice = takeReadSlice(&data);
+    filter_->setCurrentReadBufferForTest(nullptr);
+  }
+  ASSERT_NE(nullptr, slice);
+  filter_->onEvent(Network::ConnectionEvent::LocalClose);
+  filter_.reset();
+
+  std::string seen;
+  std::thread other([&]() {
+    seen = std::string(data.ptr, data.length);
+    envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  });
+  other.join();
+  EXPECT_EQ("kept", seen);
+}
+
+// A partly drained slice hands over only its remaining bytes.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceAfterPartialDrain) {
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest("abcdef");
+  const char* mem = static_cast<const char*>(buffer.frontSlice().mem_);
+  buffer.drain(2);
+  filter_->setCurrentReadBufferForTest(&buffer);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeReadSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_EQ(mem + 2, data.ptr);
+  EXPECT_EQ("cdef", absl::string_view(data.ptr, data.length));
+  EXPECT_EQ(0, buffer.length());
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+// Outside on_read the take reaches the connection's read buffer, as the read getters do.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceFromConnectionBuffer) {
+  Buffer::OwnedImpl connection_buffer;
+  connection_buffer.appendSliceForTest("held");
+  ON_CALL(read_callbacks_, readBuffer())
+      .WillByDefault(testing::Return(makeOptRef<Buffer::Instance>(connection_buffer)));
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeReadSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_EQ("held", absl::string_view(data.ptr, data.length));
+  EXPECT_EQ(0, connection_buffer.length());
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceNoBuffer) {
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  EXPECT_EQ(nullptr, takeReadSlice(&data));
+
+  Buffer::OwnedImpl empty;
+  filter_->setCurrentReadBufferForTest(&empty);
+  EXPECT_EQ(nullptr, takeReadSlice(&data));
+  EXPECT_EQ(nullptr, data.ptr);
+  filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSlice) {
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  // The write buffer exists only inside on_write.
+  EXPECT_EQ(nullptr, takeWriteSlice(&data));
+
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest("response");
+  const void* mem = buffer.frontSlice().mem_;
+  filter_->setCurrentWriteBufferForTest(&buffer);
+  auto* slice = takeWriteSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_EQ(mem, data.ptr);
+  EXPECT_EQ("response", absl::string_view(data.ptr, data.length));
+  EXPECT_EQ(0, buffer.length());
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  filter_->setCurrentWriteBufferForTest(nullptr);
+}
+
+// A drain releases the zero-length fragments behind the bytes it drains, so a take does too. The
+// fragment between the two slices is released by the first take, not by the second.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeReadBufferFrontSliceReleasesEmptyFragment) {
+  bool released = false;
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest("first");
+  buffer.addBufferFragment(*Buffer::OwnedBufferFragmentImpl::create(
+                                absl::string_view("", 0),
+                                [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
+                                  released = true;
+                                  delete fragment;
+                                })
+                                .release());
+  buffer.appendSliceForTest("second");
+  filter_->setCurrentReadBufferForTest(&buffer);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeReadSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_EQ("first", absl::string_view(data.ptr, data.length));
+  EXPECT_TRUE(released);
+  EXPECT_EQ(1, buffer.sliceCount());
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  filter_->setCurrentReadBufferForTest(nullptr);
+}
+
+// The HTTP/1 codec ends each response with a zero-length fragment, whose release counts the
+// response as written. Taking every slice of the response runs its drain trackers and releases
+// that fragment, as draining it would.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceReleasesResponseEnd) {
+  bool drained = false;
+  bool released = false;
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest("response");
+  buffer.addDrainTracker([&drained]() { drained = true; });
+  buffer.addBufferFragment(*Buffer::OwnedBufferFragmentImpl::create(
+                                absl::string_view("", 0),
+                                [&released](const Buffer::OwnedBufferFragmentImpl* fragment) {
+                                  released = true;
+                                  delete fragment;
+                                })
+                                .release());
+  filter_->setCurrentWriteBufferForTest(&buffer);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeWriteSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  EXPECT_EQ("response", absl::string_view(data.ptr, data.length));
+  EXPECT_EQ(nullptr, takeWriteSlice(&data));
+  EXPECT_TRUE(drained);
+  EXPECT_TRUE(released);
+  EXPECT_EQ(0, buffer.sliceCount());
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  filter_->setCurrentWriteBufferForTest(nullptr);
+}
+
+// A take credits the slice's memory account before it returns, so a slice the module keeps, or
+// frees on another thread, holds no charge against the stream that wrote it.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceCreditsMemoryAccount) {
+  envoy::config::overload::v3::BufferFactoryConfig config;
+  config.set_minimum_account_to_track_power_of_two(20);
+  Buffer::WatermarkBufferFactory factory(config);
+  Http::MockStreamResetHandler reset_handler;
+  Buffer::BufferMemoryAccountSharedPtr account = factory.createAccount(reset_handler);
+  auto* charged = static_cast<Buffer::BufferMemoryAccountImpl*>(account.get());
+  {
+    Buffer::OwnedImpl buffer(account);
+    buffer.appendSliceForTest("response");
+    ASSERT_EQ(4096, charged->balance());
+    filter_->setCurrentWriteBufferForTest(&buffer);
+
+    envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+    auto* slice = takeWriteSlice(&data);
+    ASSERT_NE(nullptr, slice);
+    EXPECT_EQ(0, charged->balance());
+    filter_->setCurrentWriteBufferForTest(nullptr);
+
+    std::thread other(
+        [slice]() { envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice); });
+    other.join();
+    EXPECT_EQ(0, charged->balance());
+  }
+  account->clearDownstream();
+}
+
+// The write buffer is gone again once on_write returns.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeWriteBufferFrontSliceAfterOnWrite) {
+  Buffer::OwnedImpl buffer("response");
+  filter_->onWrite(buffer, false);
+
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  EXPECT_EQ(nullptr, takeWriteSlice(&data));
+  EXPECT_EQ("response", buffer.toString());
+}
+
+// A missing out parameter fails before the slice leaves, so the buffer keeps its bytes.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, TakeFrontSliceNullOutParameters) {
+  Buffer::OwnedImpl buffer("kept");
+  filter_->setCurrentReadBufferForTest(&buffer);
+  envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice = nullptr;
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+      filterPtr(), nullptr, &data));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+      filterPtr(), &slice, nullptr));
+  EXPECT_EQ(nullptr, slice);
+  EXPECT_EQ(nullptr, data.ptr);
+  EXPECT_EQ("kept", buffer.toString());
+  filter_->setCurrentReadBufferForTest(nullptr);
+
+  Buffer::OwnedImpl write_buffer("kept");
+  filter_->setCurrentWriteBufferForTest(&write_buffer);
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+      filterPtr(), nullptr, &data));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+      filterPtr(), &slice, nullptr));
+  EXPECT_EQ(nullptr, slice);
+  EXPECT_EQ(nullptr, data.ptr);
+  EXPECT_EQ("kept", write_buffer.toString());
+  filter_->setCurrentWriteBufferForTest(nullptr);
+}
+
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, BufferSliceDeleteIgnoresNull) {
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(nullptr);
 }
 
 // =============================================================================

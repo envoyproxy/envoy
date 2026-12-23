@@ -25,7 +25,7 @@ namespace AiProtocolManager {
 // user data.
 //
 // A reference locates its bytes by offset into the request body. The body is
-// what the BufferManager offloads into an ExternalBuffer, verbatim and from
+// what the IngestionBufferManager offloads into an ExternalBuffer, verbatim and from
 // offset 0, so those offsets are equally valid against that buffer, and
 // `payloadReader()` carries the shared reader over it.
 //
