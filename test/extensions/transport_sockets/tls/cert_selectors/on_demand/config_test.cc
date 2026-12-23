@@ -855,13 +855,12 @@ TEST_F(OnDemandSecretManagerTest, UpdateAllRefreshesRemainingSecretsAfterFailure
   ON_CALL(factory_context_.server_context_, secretManager())
       .WillByDefault(::testing::ReturnRef(mock_secret_manager_));
   ON_CALL(mock_secret_manager_, findOrCreateTlsCertificateProvider(_, _, _, _, _))
-      .WillByDefault([&providers](const envoy::config::core::v3::ConfigSource&,
-                                  const std::string& name,
-                                  Server::Configuration::ServerFactoryContext&,
-                                  OptRef<Init::Manager>,
-                                  bool) -> Secret::TlsCertificateConfigProviderSharedPtr {
-        return providers.at(name);
-      });
+      .WillByDefault(
+          [&providers](const envoy::config::core::v3::ConfigSource&, const std::string& name,
+                       Server::Configuration::ServerFactoryContext&, OptRef<Init::Manager>,
+                       bool) -> Secret::TlsCertificateConfigProviderSharedPtr {
+            return providers.at(name);
+          });
 
   std::string failing_name;
   auto secret_manager = std::make_shared<SecretManager>(
