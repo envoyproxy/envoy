@@ -2,17 +2,19 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
-	"runtime"
 
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	_ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/abi"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
+	"github.com/envoyproxy/envoy/test/extensions/dynamic_modules/test_data/go/pending_task"
 )
 
 func init() {
 	sdk.RegisterStatSinkConfigFactories(map[string]shared.StatSinkConfigFactory{
 		"integration_test": &integrationTestConfigFactory{},
+		"pending_task":     &pendingTaskConfigFactory{},
 	})
 }
 
@@ -226,8 +228,22 @@ func (s *integrationTestSink) OnDestroy() {
 	close(s.flushes)
 	<-s.done
 	s.handle.Log(shared.LogLevelInfo, "stat sink integration test: config_destroy called")
-	// Drop the scheduler reference and force the GC to release the scheduler and its Envoy-side
-	// resource through the finalizer before process exit.
-	s.scheduler = nil
-	runtime.GC()
 }
+
+type pendingTaskConfigFactory struct{}
+
+func (f *pendingTaskConfigFactory) Create(handle shared.StatSinkHandle, config []byte) (shared.StatSink, error) {
+	sink := &pendingTaskSink{Owner: pending_task.NewOwner(handle, string(config))}
+	sink.StartFactory()
+	if sink.Mode == "no_config" {
+		return nil, errors.New("no_config")
+	}
+	return sink, nil
+}
+
+type pendingTaskSink struct {
+	shared.EmptyStatSink
+	pending_task.Owner
+}
+
+func (s *pendingTaskSink) OnDestroy() { s.DestroyFactory() }

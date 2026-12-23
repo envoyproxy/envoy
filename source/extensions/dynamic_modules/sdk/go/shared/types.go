@@ -277,7 +277,9 @@ type Scheduler interface {
 	// Schedule schedules a function to be executed asynchronously in the thread where the stream
 	// plugin is being processed.
 	//
-	// NOTE: The function may be ignored if the related plugin processing is completed.
+	// NOTE: The function may be ignored if the related plugin processing is completed. The functions
+	// that have not run when the plugin, config or stats sink that the scheduler came from is destroyed
+	// are dropped, and so is any function scheduled later.
 	Schedule(func())
 }
 

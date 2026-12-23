@@ -49,14 +49,18 @@ envoy_extension_cc_test(
     ],
 )
 
-envoy_extension_cc_test(
+envoy_extension_cc_dyn_module_test(
     name = "sink_test",
     srcs = ["sink_test.cc"],
     data = [
         "//test/extensions/dynamic_modules/test_data/c:stat_sink_config_new_fail",
         "//test/extensions/dynamic_modules/test_data/c:stat_sink_missing_config_new",
         "//test/extensions/dynamic_modules/test_data/c:stat_sink_no_op",
+        "//test/extensions/dynamic_modules/test_data/go:stat_sink_integration_test",
     ],
+    env = {
+        "GODEBUG": "cgocheck=0",
+    },
     extension_names = ["envoy.stat_sinks.dynamic_modules"],
     rbe_pool = {
         "default": {"build": "linux_x64_small"},
@@ -69,8 +73,10 @@ envoy_extension_cc_test(
         ":test_util_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/dynamic_modules/abi",
+        "//source/extensions/stat_sinks/dynamic_modules:abi_impl",
         "//source/extensions/stat_sinks/dynamic_modules:sink_config_lib",
         "//source/extensions/stat_sinks/dynamic_modules:sink_lib",
+        "//test/extensions/dynamic_modules:pending_task_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/mocks/stats:stats_mocks",

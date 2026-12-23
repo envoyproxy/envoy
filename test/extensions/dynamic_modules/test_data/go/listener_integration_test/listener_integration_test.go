@@ -1,9 +1,12 @@
 package main
 
 import (
+	"errors"
+
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	_ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/abi"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
+	"github.com/envoyproxy/envoy/test/extensions/dynamic_modules/test_data/go/pending_task"
 )
 
 func init() {
@@ -12,6 +15,7 @@ func init() {
 		"buffer_read":      &bufferReadConfigFactory{},
 		"dynamic_metadata": &dynamicMetadataConfigFactory{},
 		"load_shed_point":  &loadShedPointConfigFactory{},
+		"pending_task":     &pendingTaskConfigFactory{},
 	})
 }
 
@@ -174,3 +178,47 @@ func (f *loadShedPointFilter) OnAccept() shared.ListenerFilterStatus {
 	f.handle.CloseSocket("load_shed")
 	return shared.ListenerFilterStatusStop
 }
+
+// --- pending_task ---
+
+type pendingTaskConfigFactory struct {
+	shared.EmptyListenerFilterConfigFactory
+}
+
+func (f *pendingTaskConfigFactory) Create(handle shared.ListenerFilterConfigHandle,
+	config []byte) (shared.ListenerFilterFactory, error) {
+	factory := &pendingTaskFactory{Owner: pending_task.NewOwner(handle, string(config))}
+	factory.StartFactory()
+	if factory.Mode == "no_config" {
+		return nil, errors.New("no_config")
+	}
+	return factory, nil
+}
+
+type pendingTaskFactory struct {
+	shared.EmptyListenerFilterFactory
+	pending_task.Owner
+}
+
+func (f *pendingTaskFactory) Create(handle shared.ListenerFilterHandle) shared.ListenerFilter {
+	filter := &pendingTaskFilter{Owner: pending_task.NewOwner(handle, f.Mode)}
+	if f.Mode == "no_filter" {
+		filter.Schedule()
+		return nil
+	}
+	return filter
+}
+
+func (f *pendingTaskFactory) OnDestroy() { f.DestroyFactory() }
+
+type pendingTaskFilter struct {
+	shared.EmptyListenerFilter
+	pending_task.Owner
+}
+
+func (f *pendingTaskFilter) OnAccept() shared.ListenerFilterStatus {
+	f.Start()
+	return shared.ListenerFilterStatusStop
+}
+
+func (f *pendingTaskFilter) OnDestroy() { f.Destroy() }

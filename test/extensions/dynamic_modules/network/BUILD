@@ -41,6 +41,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/dynamic_modules:abi_impl",
         "//source/extensions/filters/network/dynamic_modules:config",
         "//source/extensions/filters/network/dynamic_modules:filter_lib",
+        "//test/extensions/dynamic_modules:pending_task_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks:common_lib",
         "//test/mocks/access_log:access_log_mocks",
