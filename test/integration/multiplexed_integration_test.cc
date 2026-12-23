@@ -2655,7 +2655,7 @@ TEST_P(SocketSwappableMultiplexedIntegrationTest, BackedUpDownstreamConnectionCl
   // Stop writes to the downstream.
   write_matcher_->setSourcePort(lookupPort("http"));
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   auto response_decoder = codec_client_->makeRequestWithBody(default_request_headers_, 10);
 
@@ -2686,7 +2686,7 @@ TEST_P(SocketSwappableMultiplexedIntegrationTest, BackedUpUpstreamConnectionClos
 
   // Stop writes to the upstream.
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   auto [request_encoder, response_decoder] = codec_client_->startRequest(default_request_headers_);
