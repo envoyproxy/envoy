@@ -32,7 +32,7 @@ public:
    * @return the request names, expressed as StatName.
    */
   virtual std::optional<RequestStatNames>
-  resolveDynamicServiceAndMethod(const Http::HeaderEntry* path) PURE;
+  resolveDynamicServiceAndMethod(Http::HeaderEntryOptConstRef path) PURE;
 
   /**
    * Parses out request grpc service-name and method from the path with dots
@@ -46,7 +46,7 @@ public:
    * @return the request names, expressed as StatName.
    */
   virtual std::optional<RequestStatNames>
-  resolveDynamicServiceAndMethodWithDotReplaced(const Http::HeaderEntry* path) PURE;
+  resolveDynamicServiceAndMethodWithDotReplaced(Http::HeaderEntryOptConstRef path) PURE;
 
   /**
    * Charge a success/failure stat to a cluster/service/method.

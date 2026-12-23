@@ -267,7 +267,7 @@ bool headerAsAttribute(HeadersMapOptConstRef map, const Envoy::Http::LowerCaseSt
 
 // A null entry means the header is absent, in which case we leave the attribute unset rather than
 // reporting it as an empty string.
-bool headerEntryAsAttribute(const Envoy::Http::HeaderEntry* entry,
+bool headerEntryAsAttribute(Envoy::Http::HeaderEntryOptConstRef entry,
                             envoy_dynamic_module_type_envoy_buffer* result) {
   if (entry == nullptr) {
     return false;

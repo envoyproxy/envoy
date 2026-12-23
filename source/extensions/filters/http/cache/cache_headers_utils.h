@@ -101,7 +101,7 @@ std::ostream& operator<<(std::ostream& os, const ResponseCacheControl& response_
 namespace CacheHeadersUtils {
 // Parses header_entry as an HTTP time. Returns SystemTime() if
 // header_entry is null or malformed.
-SystemTime httpTime(const Http::HeaderEntry* header_entry);
+SystemTime httpTime(Http::HeaderEntryOptConstRef header_entry);
 
 // Calculates the age of a cached response
 Seconds calculateAge(const Http::ResponseHeaderMap& response_headers, SystemTime response_time,
