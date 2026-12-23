@@ -237,6 +237,10 @@ TEST_F(PeakEwmaConfigTest, InitializeAttachesHostDataOnMainThread) {
   priority_set_.getMockHostSet(1)->hosts_.push_back(added_host);
   priority_set_.getMockHostSet(1)->runCallbacks({added_host}, {});
   EXPECT_TRUE(added_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+
+  // A host that an update adds again keeps the data it already has.
+  priority_set_.getMockHostSet(1)->runCallbacks({added_host}, {});
+  EXPECT_EQ(added_host->lbPolicyDataCount(), 1);
 }
 
 // The thread aware load balancer sizes each host's RTT ring from the configured
@@ -277,19 +281,23 @@ TEST_F(PeakEwmaConfigTest, WorkerLoadBalancerUsesWorkerPrioritySetAndAddsNoHostD
                              *cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_TRUE(talb->initialize().ok());
 
-  // A worker builds its load balancer on an empty priority set, and hosts reach it later through
-  // a worker side priority update.
+  // A host can be in the worker priority set when the worker load balancer is built, or reach it
+  // later through a worker side priority update. Neither path attaches host data.
   NiceMock<Upstream::MockPrioritySet> worker_priority_set;
-  Upstream::LoadBalancerParams params{worker_priority_set, nullptr};
-  auto lb = talb->factory()->create(params);
-  ASSERT_NE(lb, nullptr);
-
   auto worker_host = std::make_shared<NiceMock<Upstream::MockHost>>();
   EXPECT_CALL(*worker_host, addLbPolicyData(_)).Times(0);
   worker_priority_set.getMockHostSet(0)->hosts_ = {worker_host};
   worker_priority_set.getMockHostSet(0)->healthy_hosts_ = {worker_host};
-  worker_priority_set.getMockHostSet(0)->runCallbacks({worker_host}, {});
+
+  Upstream::LoadBalancerParams params{worker_priority_set, nullptr};
+  auto lb = talb->factory()->create(params);
+  ASSERT_NE(lb, nullptr);
   EXPECT_EQ(lb->chooseHost(nullptr).host, worker_host);
+
+  auto added_host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  EXPECT_CALL(*added_host, addLbPolicyData(_)).Times(0);
+  worker_priority_set.getMockHostSet(0)->hosts_.push_back(added_host);
+  worker_priority_set.getMockHostSet(0)->runCallbacks({added_host}, {});
 }
 
 } // namespace
