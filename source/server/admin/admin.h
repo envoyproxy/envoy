@@ -267,7 +267,7 @@ private:
 
   RequestPtr makeRequest(AdminStream& admin_stream) const override;
 
-  // Creates a request for /clusters. Only the text output is streamed.
+  // Creates a request for /clusters.
   RequestPtr makeClustersRequest(AdminStream& admin_stream);
 
   /**

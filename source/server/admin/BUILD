@@ -371,6 +371,10 @@ envoy_cc_library(
         "//envoy/upstream:cluster_manager_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:macros",
+        "//source/common/http:headers_lib",
+        "//source/common/protobuf:utility_lib",
+        "@abseil-cpp//absl/strings",
+        "@envoy_api//envoy/admin/v3:pkg_cc_proto",
     ],
 )
 

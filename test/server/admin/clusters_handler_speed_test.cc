@@ -261,7 +261,8 @@ private:
     if (json) {
       return std::make_unique<BufferedClustersRequest>(handler_, admin_stream_);
     }
-    return std::make_unique<ClustersRequest>(cluster_manager_, std::nullopt);
+    return std::make_unique<ClustersRequest>(cluster_manager_, ClustersRequest::Format::Text,
+                                             std::nullopt);
   }
 
   Upstream::HostVectorConstSharedPtr makeHosts(uint64_t cluster_index, uint64_t count) {

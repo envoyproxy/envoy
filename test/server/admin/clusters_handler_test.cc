@@ -579,7 +579,7 @@ TEST(ClustersRequestTest, ClusterRemovedBetweenChunks) {
   }
 
   // The chunk size makes each chunk hold a single cluster.
-  ClustersRequest request(cluster_manager, std::nullopt, 1);
+  ClustersRequest request(cluster_manager, ClustersRequest::Format::Text, std::nullopt, 1);
   Http::TestResponseHeaderMapImpl response_headers;
   EXPECT_EQ(Http::Code::OK, request.start(response_headers));
   Buffer::OwnedImpl response;

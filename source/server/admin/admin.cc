@@ -419,13 +419,12 @@ Admin::RequestPtr Admin::makeStaticTextRequest(Buffer::Instance& response, Http:
 }
 
 Admin::RequestPtr AdminImpl::makeClustersRequest(AdminStream& admin_stream) {
-  // TODO: stream the JSON output too.
-  if (Utility::formatParam(admin_stream.queryParams()) == "json") {
-    return RequestGasket::makeGen(MAKE_ADMIN_HANDLER(clusters_handler_.handlerClusters))(
-        admin_stream);
-  }
-  return std::make_unique<ClustersRequest>(server_.clusterManager(),
-                                           admin_stream.queryParams().getFirstValue("filter"));
+  const Http::Utility::QueryParamsMulti params = admin_stream.queryParams();
+  const ClustersRequest::Format format = Utility::formatParam(params) == "json"
+                                             ? ClustersRequest::Format::Json
+                                             : ClustersRequest::Format::Text;
+  return std::make_unique<ClustersRequest>(server_.clusterManager(), format,
+                                           params.getFirstValue("filter"));
 }
 
 Http::Code AdminImpl::runCallback(Http::ResponseHeaderMap& response_headers,
