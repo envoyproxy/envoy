@@ -286,7 +286,7 @@ private:
   // Main thread only. Created lazily by coalesceHostUpdates().
   Event::SchedulableCallbackPtr host_update_flush_;
   absl::flat_hash_set<Upstream::HostSharedPtr> pending_hosts_added_;
-  Upstream::HostVector pending_hosts_removed_;
+  absl::flat_hash_set<Upstream::HostSharedPtr> pending_hosts_removed_;
 
   mutable absl::Mutex cluster_map_lock_;
   ClusterInfoMap cluster_map_ ABSL_GUARDED_BY(cluster_map_lock_);

@@ -5672,6 +5672,28 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest,
   EXPECT_EQ(other, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:83"));
 }
 
+// findCrossPriorityHost() sees changes not yet published to a snapshot, and reading it publishes
+// none.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, FindCrossPriorityHostDoesNotPublish) {
+  HostSharedPtr holder = makeHost("tcp://127.0.0.1:80");
+  updateHosts(0, {holder}, {holder}, {});
+  const HostLookupMapConstSharedPtr published = priority_set_.crossPriorityHostMap();
+  const long published_refs = published.use_count();
+
+  HostSharedPtr added = makeHost("tcp://127.0.0.1:81");
+  updateHosts(0, {holder, added}, {added}, {});
+  EXPECT_EQ(holder, priority_set_.findCrossPriorityHost("127.0.0.1:80"));
+  EXPECT_EQ(added, priority_set_.findCrossPriorityHost("127.0.0.1:81"));
+  EXPECT_EQ(nullptr, priority_set_.findCrossPriorityHost("127.0.0.1:82"));
+  if (!GetParam()) {
+    // The flat backing publishes the add on the next crossPriorityHostMap() call, so the priority
+    // set still holds the earlier snapshot.
+    EXPECT_EQ(published_refs, published.use_count());
+    EXPECT_EQ(nullptr, published->findHost("127.0.0.1:81"));
+  }
+  EXPECT_EQ(added, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:81"));
+}
+
 // Batch update that updates the hosts of the given priorities in order, with all the hosts healthy.
 class UpdateHostsInOrderBatch : public PrioritySet::BatchUpdateCb {
 public:

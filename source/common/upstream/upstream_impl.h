@@ -922,6 +922,13 @@ public:
   void updateCrossPriorityHostAddress(const HostSharedPtr& host,
                                       const Network::Address::InstanceConstSharedPtr& old_address);
 
+  /**
+   * @return the host that holds the address in the cross priority host map, counting changes not
+   * yet published, or null. Unlike crossPriorityHostMap(), this publishes no snapshot, so on the
+   * flat backing it does not make the next change copy the map.
+   */
+  HostSharedPtr findCrossPriorityHost(absl::string_view address) const;
+
 protected:
   void updateCrossPriorityHostMap(uint32_t priority, const HostVector& hosts_added,
                                   const HostVector& hosts_removed);

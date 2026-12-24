@@ -386,22 +386,13 @@ absl::Status Cluster::onDnsHostAddOrUpdate(
 }
 
 bool Cluster::queuedRemovalHoldsAddress(absl::string_view address) const {
-  // The cross priority host map keys each host by its current address, so a queued removal can
-  // hold this address only if it sits at it. Checking that first keeps the map from being read,
-  // which on the flat backing makes the next change to the map copy all of it.
-  const bool removal_at_address =
-      std::any_of(pending_hosts_removed_.begin(), pending_hosts_removed_.end(),
-                  [address](const Upstream::HostSharedPtr& removed) {
-                    const Network::Address::InstanceConstSharedPtr removed_address =
-                        removed->address();
-                    return removed_address != nullptr && removed_address->asStringView() == address;
-                  });
-  if (!removal_at_address) {
+  if (pending_hosts_removed_.empty()) {
     return false;
   }
-  const Upstream::HostSharedPtr holder = priority_set_.crossPriorityHostMap()->findHost(address);
-  return std::find(pending_hosts_removed_.begin(), pending_hosts_removed_.end(), holder) !=
-         pending_hosts_removed_.end();
+  // Unlike crossPriorityHostMap(), this lookup publishes no snapshot, so it does not make the next
+  // change to the map copy all of it.
+  const Upstream::HostSharedPtr holder = priority_set_.findCrossPriorityHost(address);
+  return holder != nullptr && pending_hosts_removed_.contains(holder);
 }
 
 bool Cluster::coalesceHostUpdates() {
@@ -430,7 +421,7 @@ void Cluster::queueHostUpdate(const Upstream::HostVector& hosts_added,
     // A host added and removed before the next publish is not added, but is still published as
     // removed: workers may have opened connection pools to it through the host map.
     pending_hosts_added_.erase(host);
-    pending_hosts_removed_.push_back(host);
+    pending_hosts_removed_.insert(host);
   }
   if (!host_update_flush_->enabled()) {
     // Publish at the end of this event loop pass, after the events the pass already holds, so the
@@ -444,7 +435,7 @@ void Cluster::queueHostUpdate(const Upstream::HostVector& hosts_added,
 
 void Cluster::flushHostUpdates() {
   Upstream::HostVector added(pending_hosts_added_.begin(), pending_hosts_added_.end());
-  Upstream::HostVector removed = std::move(pending_hosts_removed_);
+  Upstream::HostVector removed(pending_hosts_removed_.begin(), pending_hosts_removed_.end());
   pending_hosts_added_.clear();
   pending_hosts_removed_.clear();
   if (!added.empty() || !removed.empty()) {

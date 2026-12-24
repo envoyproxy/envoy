@@ -1206,13 +1206,12 @@ void MainPrioritySetImpl::updateCrossPriorityHostAddress(
 
   // The host leaves its old address as a removal would, freeing the entry only when it holds it,
   // and takes its new address as an add would, only when no other host holds that address.
+  const bool release = findCrossPriorityHost(old_key) == host;
+  const bool claim = findCrossPriorityHost(new_key) == nullptr;
+  if (!release && !claim) {
+    return;
+  }
   if (use_persistent_cross_priority_host_map_) {
-    const HostSharedPtr* old_holder = persistent_cross_priority_host_map_.find(old_key);
-    const bool release = old_holder != nullptr && *old_holder == host;
-    const bool claim = persistent_cross_priority_host_map_.find(new_key) == nullptr;
-    if (!release && !claim) {
-      return;
-    }
     if (release) {
       persistent_cross_priority_host_map_.erase(old_key);
     }
@@ -1224,15 +1223,6 @@ void MainPrioritySetImpl::updateCrossPriorityHostAddress(
     return;
   }
 
-  const HostMap& current = mutable_cross_priority_host_map_ != nullptr
-                               ? *mutable_cross_priority_host_map_
-                               : *const_cross_priority_host_map_;
-  const auto old_holder = current.find(old_key);
-  const bool release = old_holder != current.end() && old_holder->second == host;
-  const bool claim = !current.contains(new_key);
-  if (!release && !claim) {
-    return;
-  }
   if (mutable_cross_priority_host_map_ == nullptr) {
     mutable_cross_priority_host_map_ = std::make_shared<HostMap>(*const_cross_priority_host_map_);
   }
@@ -1242,6 +1232,18 @@ void MainPrioritySetImpl::updateCrossPriorityHostAddress(
   if (claim) {
     mutable_cross_priority_host_map_->emplace(std::move(new_key), host);
   }
+}
+
+HostSharedPtr MainPrioritySetImpl::findCrossPriorityHost(absl::string_view address) const {
+  if (use_persistent_cross_priority_host_map_) {
+    const HostSharedPtr* host = persistent_cross_priority_host_map_.find(address);
+    return host != nullptr ? *host : nullptr;
+  }
+  const HostMap& current = mutable_cross_priority_host_map_ != nullptr
+                               ? *mutable_cross_priority_host_map_
+                               : *const_cross_priority_host_map_;
+  const auto it = current.find(address);
+  return it != current.end() ? it->second : nullptr;
 }
 
 void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
