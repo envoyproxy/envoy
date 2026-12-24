@@ -1,4 +1,5 @@
 #include <atomic>
+#include <chrono>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -6,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/stats/allocator.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/common/stats/null_counter.h"
@@ -490,8 +492,9 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
   for (Thread::ThreadPtr& worker : workers) {
     worker->join();
   }
-  // Drain all posted final releases before `store_` and `alloc_` are destroyed.
-  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  // Drain all posted final releases and next-iteration continuations before `store_` and `alloc_`
+  // are destroyed.
+  dispatcher->run(Event::Dispatcher::RunType::Block);
 
   EXPECT_EQ(kWorkers * kRounds, worker_rounds.load());
   // Every temporary stat had its scope dropped while held only by the worker snapshots, so at
@@ -507,10 +510,26 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
 }
 
 // Releasing more than the default chunk size of potential last references splits deletion across
-// multiple main-thread posts, allowing other posted callbacks to interleave between chunks.
+// multiple event-loop iterations, allowing newly ready I/O events and timers to run between chunks.
 TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunksLargeRelease) {
   Api::ApiPtr api = Api::createApiForTest();
   Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+  Api::OsSysCalls& os_sys_calls = Api::OsSysCallsSingleton::get();
+
+  os_fd_t fds[2]{INVALID_SOCKET, INVALID_SOCKET};
+#ifdef WIN32
+  ASSERT_EQ(0, os_sys_calls.socketpair(AF_INET, SOCK_STREAM, 0, fds).return_value_);
+#else
+  ASSERT_EQ(0, os_sys_calls.socketpair(AF_UNIX, SOCK_DGRAM, 0, fds).return_value_);
+#endif
+  struct FdCloser {
+    Api::OsSysCalls& syscalls;
+    os_fd_t (&pair)[2];
+    ~FdCloser() {
+      syscalls.close(pair[0]);
+      syscalls.close(pair[1]);
+    }
+  } fd_closer{os_sys_calls, fds};
 
   constexpr size_t kNumCounters = 2500;
   ScopeSharedPtr scope = store_.createScope("bulk");
@@ -520,27 +539,98 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunksLargeRelease) {
   StatSnapshot<Counter> snapshot(store_);
   scope.reset();
 
-  EXPECT_EQ(kNumCounters, snapshot.releaseOnMainThread(*dispatcher));
-  EXPECT_THAT(snapshot.stats(), IsEmpty());
-
-  // Post a probe callback after the initial release post. Chunk 1 deletes at most 1000 counters
-  // and re-posts the remainder, so the probe runs between chunk 1 and chunk 2 and observes 1500
-  // counters still alive; a second probe posted from the first observes 500 counters still alive.
   size_t remaining_after_chunk1 = 0;
-  size_t remaining_after_chunk2 = 0;
-  dispatcher->post([&]() {
-    remaining_after_chunk1 = counterNames().size();
-    dispatcher->post([&]() { remaining_after_chunk2 = counterNames().size(); });
+  bool io_ran = false;
+  size_t remaining_at_io = 0;
+  bool timer_ran = false;
+  size_t remaining_at_timer = 0;
+
+  Event::FileEventPtr file_event;
+  file_event = dispatcher->createFileEvent(
+      fds[0],
+      [&](uint32_t) {
+        io_ran = true;
+        remaining_at_io = counterNames().size();
+        file_event.reset();
+        return absl::OkStatus();
+      },
+      Event::PlatformDefaultTriggerType, Event::FileReadyType::Read);
+
+  Event::TimerPtr interleaved_timer = dispatcher->createTimer([&]() {
+    timer_ran = true;
+    remaining_at_timer = counterNames().size();
   });
 
-  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  // Start the release from inside the running event loop so chunk continuations compete with
+  // subsequent I/O polls and timers just as in production.
+  Event::TimerPtr trigger_timer = dispatcher->createTimer([&]() {
+    EXPECT_EQ(kNumCounters, snapshot.releaseOnMainThread(*dispatcher));
+    EXPECT_THAT(snapshot.stats(), IsEmpty());
+
+    // Runs in the same post-callback batch immediately after chunk 1 (which releases 1000
+    // counters), making an fd readable and enabling a 0ms timer. If chunk 2 were chained via
+    // `post()`, chunks 2 and 3 would run in the same iteration before the event loop polls fds
+    // or fires expired timers, leaving 0 counters for both callbacks.
+    dispatcher->post([&]() {
+      remaining_after_chunk1 = counterNames().size();
+      const char byte = 1;
+      ASSERT_EQ(1, os_sys_calls.write(fds[1], &byte, sizeof(byte)).return_value_);
+      interleaved_timer->enableTimer(std::chrono::milliseconds(0));
+    });
+  });
+  trigger_timer->enableTimer(std::chrono::milliseconds(0));
+
+  dispatcher->run(Event::Dispatcher::RunType::Block);
+
   EXPECT_EQ(1500, remaining_after_chunk1);
-  EXPECT_EQ(500, remaining_after_chunk2);
+  EXPECT_TRUE(io_ran);
+  // Libevent polls fds before running next-iteration callbacks, so the ready fd runs strictly
+  // between chunk 1 (1500 remaining) and chunk 2 (500 remaining).
+  EXPECT_EQ(1500, remaining_at_io);
+  EXPECT_TRUE(timer_ran);
+  // The 0ms timer runs on the same iteration as chunk 2, strictly before chunk 3 finishes.
+  EXPECT_GE(remaining_at_timer, 500U);
+  EXPECT_LE(remaining_at_timer, 1500U);
   EXPECT_THAT(counterNames(), IsEmpty());
 }
 
-// Verifies chunk boundary counts (exact multiples do not post an empty trailing callback) and
-// confirms that pending continuation chunks still coalesce subsequent off-main snapshot releases.
+// Destroying a real dispatcher mid-drain frees remaining held stats via `Evwatch::Observer`
+// teardown without leaking the pending continuation.
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadDispatcherDestroyedMidDrain) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+
+  ScopeSharedPtr scope = store_.createScope("teardown");
+  for (size_t i = 0; i < 5; ++i) {
+    scope->counterFromString(absl::StrCat("c", i));
+  }
+  StatSnapshot<Counter> snapshot(store_);
+  scope.reset();
+
+  size_t remaining_after_chunk1 = 0;
+  Event::TimerPtr trigger_timer = dispatcher->createTimer([&]() {
+    EXPECT_EQ(5, snapshot.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+    dispatcher->post([&]() {
+      remaining_after_chunk1 = counterNames().size();
+      dispatcher->exit();
+    });
+  });
+  trigger_timer->enableTimer(std::chrono::milliseconds(0));
+
+  dispatcher->run(Event::Dispatcher::RunType::Block);
+  EXPECT_EQ(3, remaining_after_chunk1);
+  EXPECT_EQ(3, counterNames().size());
+
+  // Destroying the dispatcher while the next-iteration continuation is still pending must release
+  // the remaining stats cleanly.
+  trigger_timer.reset();
+  dispatcher.reset();
+  EXPECT_THAT(counterNames(), IsEmpty());
+}
+
+// Verifies chunk boundary counts (exact multiples do not schedule an empty trailing continuation),
+// confirms that pending next-iteration continuations still coalesce subsequent off-main snapshot
+// releases, and checks mid-drain `onClose()` cleanup.
 TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
   NiceMock<Event::MockDispatcher> dispatcher;
   std::vector<Event::PostCb> posted;
@@ -548,7 +638,7 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     posted.push_back(std::move(cb));
   });
 
-  // Exact multiple of chunk_size (4 counters, chunk_size = 2): exactly 2 posts.
+  // Exact multiple of chunk_size (4 counters, chunk_size = 2): 1 post + 1 next-iteration callback.
   {
     ScopeSharedPtr scope = store_.createScope("exact");
     for (size_t i = 0; i < 4; ++i) {
@@ -559,21 +649,30 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     EXPECT_EQ(4, snapshot.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
     ASSERT_EQ(1, posted.size());
 
+    testing::MockFunction<void()> destroy_cb;
+    auto* schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher, &destroy_cb);
+    EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration()).Times(1);
+    EXPECT_CALL(dispatcher, registerEvwatchObserver(_)).Times(1);
+    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_)).Times(1);
+    EXPECT_CALL(dispatcher, deferredDelete_(_)).Times(1);
+
     Event::PostCb chunk1 = std::move(posted.back());
     posted.pop_back();
     chunk1();
     EXPECT_EQ(2, counterNames().size());
-    ASSERT_EQ(1, posted.size());
-
-    Event::PostCb chunk2 = std::move(posted.back());
-    posted.pop_back();
-    chunk2();
-    EXPECT_THAT(counterNames(), IsEmpty());
     EXPECT_THAT(posted, IsEmpty());
+    EXPECT_TRUE(schedulable_cb->enabled());
+
+    schedulable_cb->invokeCallback();
+    EXPECT_THAT(counterNames(), IsEmpty());
+    EXPECT_FALSE(schedulable_cb->enabled());
+    EXPECT_CALL(destroy_cb, Call()).Times(1);
+    dispatcher.clearDeferredDeleteList();
   }
 
-  // Non-multiple (5 counters, chunk_size = 2): 3 posts (5 -> 3 -> 1 -> 0), and a snapshot taken
-  // and released while 3 counters wait in the continuation post posts nothing more.
+  // Non-multiple (5 counters, chunk_size = 2): 1 post + 2 next-iteration callbacks
+  // (5 -> 3 -> 1 -> 0), and a snapshot taken and released while 3 counters wait in the pending
+  // continuation posts nothing more.
   {
     ScopeSharedPtr scope = store_.createScope("rem");
     for (size_t i = 0; i < 5; ++i) {
@@ -584,47 +683,62 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     EXPECT_EQ(5, snapshot.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
     ASSERT_EQ(1, posted.size());
 
+    testing::MockFunction<void()> destroy_cb;
+    auto* schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher, &destroy_cb);
+    EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration()).Times(2);
+    EXPECT_CALL(dispatcher, registerEvwatchObserver(_)).Times(1);
+    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_)).Times(1);
+    EXPECT_CALL(dispatcher, deferredDelete_(_)).Times(1);
+
     Event::PostCb chunk1 = std::move(posted.back());
     posted.pop_back();
     chunk1();
     EXPECT_EQ(3, counterNames().size());
-    ASSERT_EQ(1, posted.size());
+    EXPECT_THAT(posted, IsEmpty());
+    EXPECT_TRUE(schedulable_cb->enabled());
 
     StatSnapshot<Counter> overlapping(store_);
     EXPECT_EQ(3, overlapping.stats().size());
     EXPECT_EQ(0, overlapping.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
-    EXPECT_EQ(1, posted.size());
-
-    Event::PostCb chunk2 = std::move(posted.back());
-    posted.pop_back();
-    chunk2();
-    EXPECT_EQ(1, counterNames().size());
-    ASSERT_EQ(1, posted.size());
-
-    Event::PostCb chunk3 = std::move(posted.back());
-    posted.pop_back();
-    chunk3();
-    EXPECT_THAT(counterNames(), IsEmpty());
     EXPECT_THAT(posted, IsEmpty());
+
+    schedulable_cb->invokeCallback();
+    EXPECT_EQ(1, counterNames().size());
+    EXPECT_TRUE(schedulable_cb->enabled());
+
+    schedulable_cb->invokeCallback();
+    EXPECT_THAT(counterNames(), IsEmpty());
+    EXPECT_FALSE(schedulable_cb->enabled());
+    EXPECT_CALL(destroy_cb, Call()).Times(1);
+    dispatcher.clearDeferredDeleteList();
   }
 
-  // Destroying an unexecuted continuation post (as during dispatcher teardown) still frees all
-  // remaining held stats cleanly.
+  // Invoking `onClose()` mid-drain (as during dispatcher teardown) cancels the callback and frees
+  // all remaining held stats cleanly.
   {
-    ScopeSharedPtr scope = store_.createScope("teardown");
+    ScopeSharedPtr scope = store_.createScope("close");
     for (size_t i = 0; i < 5; ++i) {
       scope->counterFromString(absl::StrCat("c", i));
     }
     StatSnapshot<Counter> snapshot(store_);
     scope.reset();
     EXPECT_EQ(5, snapshot.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
+
+    testing::MockFunction<void()> destroy_cb;
+    auto* schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher, &destroy_cb);
+    Event::Evwatch::Observer* observer = nullptr;
+    EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration()).Times(1);
+    EXPECT_CALL(dispatcher, registerEvwatchObserver(_))
+        .WillOnce([&observer](Event::Evwatch::Observer& obs) { observer = &obs; });
+
     Event::PostCb chunk1 = std::move(posted.back());
     posted.pop_back();
     chunk1();
     EXPECT_EQ(3, counterNames().size());
-    ASSERT_EQ(1, posted.size());
+    ASSERT_NE(nullptr, observer);
 
-    posted.clear();
+    EXPECT_CALL(destroy_cb, Call()).Times(1);
+    observer->onClose();
     EXPECT_THAT(counterNames(), IsEmpty());
   }
 }

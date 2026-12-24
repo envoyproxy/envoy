@@ -200,7 +200,11 @@ envoy_cc_library(
     srcs = ["store_snapshot.cc"],
     hdrs = ["store_snapshot.h"],
     deps = [
+        "//envoy/common:time_interface",
+        "//envoy/event:deferred_deletable",
         "//envoy/event:dispatcher_interface",
+        "//envoy/event:evwatch_interface",
+        "//envoy/event:schedulable_cb_interface",
         "//envoy/stats:histogram_interface",
         "//envoy/stats:refcount_ptr_interface",
         "//envoy/stats:scope_interface",

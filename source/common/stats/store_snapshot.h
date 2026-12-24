@@ -158,7 +158,7 @@ private:
  */
 template <class StatType> class StatSnapshot {
 public:
-  // Maximum number of potential last references released in a single main-thread post callback.
+  // Maximum number of potential last references released per main-thread event-loop iteration.
   static constexpr size_t DefaultReleaseChunkSize = 1000;
 
   /**
@@ -190,9 +190,9 @@ public:
    * Stats are released on the main thread, so those references are posted to
    * `main_thread_dispatcher`.
    *
-   * Each main-thread callback releases at most `chunk_size` references and re-posts any remainder,
-   * bounding single-callback main-thread work and allowing the dispatcher to touch the watchdog
-   * and run other queued posts and active callbacks between chunks.
+   * Each main-thread callback releases at most `chunk_size` references and schedules any remainder
+   * for the next event-loop iteration, bounding single-iteration main-thread work and allowing the
+   * dispatcher to touch the watchdog and process ready I/O and timers between chunks.
    *
    * For stats that implement `decRefCountIfNotLast()` (including `Allocator`-allocated stats,
    * `ParentHistogramImpl`, and `RefcountHelper`-backed stats), the main thread does work only for
@@ -202,10 +202,10 @@ public:
    * at most one reference to each stat.
    *
    * The `Store` (and its `Allocator` and `SymbolTable`) must outlive `main_thread_dispatcher`, or
-   * all posted callbacks must execute or be destroyed before the store is destroyed.
+   * all pending release callbacks must execute or be destroyed before the store is destroyed.
    *
    * @param main_thread_dispatcher the dispatcher of the main thread.
-   * @param chunk_size maximum references released per main-thread callback; must be > 0.
+   * @param chunk_size maximum references released per event-loop iteration; must be > 0.
    * @return the number of references handed off to the main thread.
    */
   size_t releaseOnMainThread(Event::Dispatcher& main_thread_dispatcher,
