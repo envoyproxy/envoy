@@ -11,6 +11,12 @@ that has everything needed inside of it to build and *statically link* Envoy, se
 
 In order to build without using the Docker container, follow the instructions at :repo:`bazel/README.md`.
 
+.. _build_hardened_abseil:
+
+Optimized builds can keep Abseil's hardening checks enabled. Follow the
+:repo:`Abseil hardening instructions <bazel/README.md#enable-abseil-hardening-in-optimized-builds>`
+and use the same repository override for all build and test targets.
+
 .. _install_requirements:
 
 Linux/Mac Target Requirements

@@ -834,9 +834,11 @@ case $CI_TARGET in
         registry_check
         echo "Check bazel lockfiles ..."
         lockfiles_check
-        echo "Check dependency release dates/releases ..."
+        echo "Test dependency helpers ..."
         bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
-              //tools/dependency:check_dependencies_test
+              //tools/dependency:check_dependencies_test \
+              //tools/dependency:prepare_hardened_abseil_test
+        echo "Check dependency release dates/releases ..."
         bazel run "${BAZEL_BUILD_OPTIONS[@]}" //tools/dependency:check \
               -- -v warn \
                  -c release_dates releases
