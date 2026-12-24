@@ -83,9 +83,14 @@ struct Jwt {
 
   /**
    * Parse Jwt from string text
+   * @param jwt the JWT text.
+   * @param allow_unimplemented_alg if true, a well-formed JWT whose ``alg`` is not one of the
+   *        algorithms supported for verification is still decoded instead of being rejected with
+   *        ``JwtHeaderNotImplementedAlg``. This is only meant for callers that decode a JWT without
+   *        verifying it. Verification must keep the default (false).
    * @return the status.
    */
-  Status parseFromString(const std::string& jwt);
+  Status parseFromString(const std::string& jwt, bool allow_unimplemented_alg = false);
 
   /*
    * Verify Jwt time constraint if specified
