@@ -2,6 +2,7 @@
 
 #include <iterator>
 #include <list>
+#include <memory>
 
 #include "source/common/common/assert.h"
 #include "source/common/queue_policy/queue_policy_base.h"
@@ -57,11 +58,14 @@ public:
     // are not visited. remove() moves the end of the run past a node that it erases, so the
     // callback may remove any item, including items that have not been visited yet. Nothing here
     // touches an item after its callback returns.
-    Traversal traversal(items_, active_traversals_);
-    while (!traversal.done_) {
+    //
+    // Heap allocated, as GCC warns (-Wdangling-pointer) about storing the address of a local in
+    // active_traversals_, although ~Traversal() removes it again.
+    const auto traversal = std::make_unique<Traversal>(items_, active_traversals_);
+    while (!traversal->done_) {
       // Re-evaluated on every step because callback removal can change the dequeue order.
       const bool use_lifo = shouldDequeueFromBack();
-      ItemType* item = traversal.take(use_lifo);
+      ItemType* item = traversal->take(use_lifo);
       if (!cb(*item)) {
         return;
       }
