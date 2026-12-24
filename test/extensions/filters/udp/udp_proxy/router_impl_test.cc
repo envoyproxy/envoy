@@ -390,6 +390,31 @@ matcher:
               testing::UnorderedElementsAre("udp_service", "udp_service2", "udp_service3"));
 }
 
+TEST_F(RouterImplTest, RejectKeepMatching) {
+  const std::string yaml = R"EOF(
+stat_prefix: foo
+matcher:
+  matcher_tree:
+    input:
+      name: envoy.matching.inputs.source_ip
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput
+    exact_match_map:
+      map:
+        "10.0.0.1":
+          keep_matching: true
+          action:
+            name: route
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route
+              cluster: udp_service
+  )EOF";
+
+  EXPECT_THROW_WITH_REGEX(setup(yaml), EnvoyException,
+                          "requirement violation while creating route match tree: "
+                          "INVALID_ARGUMENT: keep_matching is not supported in this context");
+}
+
 } // namespace
 } // namespace Router
 } // namespace UdpProxy

@@ -86,14 +86,20 @@ ForwardClientCertActionFactory::createAction(const Protobuf::Message& config,
 REGISTER_FACTORY(ForwardClientCertActionFactory,
                  Matcher::ActionFactory<ForwardClientCertActionFactoryContext>);
 
-Matcher::MatchTreePtr<Http::HttpMatchingData>
+absl::StatusOr<Matcher::MatchTreePtr<Http::HttpMatchingData>>
 createForwardClientCertMatcher(const xds::type::matcher::v3::Matcher& matcher_config,
                                Server::Configuration::ServerFactoryContext& factory_context) {
   ForwardClientCertMatcherValidationVisitor validation_visitor;
   ForwardClientCertActionFactoryContext action_factory_context{factory_context};
   Matcher::MatchTreeFactory<Http::HttpMatchingData, ForwardClientCertActionFactoryContext> factory(
       action_factory_context, factory_context, validation_visitor);
-  return factory.create(matcher_config)();
+  auto factory_cb = factory.create(matcher_config);
+  if (!validation_visitor.errors().empty()) {
+    return absl::InvalidArgumentError(
+        fmt::format("requirement violation while creating forward client cert match tree: {}",
+                    validation_visitor.errors()[0]));
+  }
+  return factory_cb();
 }
 
 } // namespace HttpConnectionManager

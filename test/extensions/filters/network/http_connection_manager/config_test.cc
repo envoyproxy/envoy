@@ -3757,6 +3757,36 @@ TEST_F(HttpConnectionManagerConfigTest, ForwardClientCertMatcherAllDetailsTypes)
   EXPECT_NE(nullptr, config.forwardClientCertMatcher());
 }
 
+TEST_F(HttpConnectionManagerConfigTest, ForwardClientCertMatcherRejectsKeepMatching) {
+  const std::string yaml_string = R"EOF(
+  stat_prefix: ingress_http
+  forward_client_cert_matcher:
+    on_no_match:
+      keep_matching: true
+      action:
+        name: forward_client_cert
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
+          forward_client_cert_details: FORWARD_ONLY
+  route_config:
+    name: local_route
+  http_filters:
+  - name: envoy.filters.http.router
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  )EOF";
+
+  HttpConnectionManagerConfig config(parseHttpConnectionManagerFromYaml(yaml_string), context_,
+                                     date_provider_, route_config_provider_manager_,
+                                     &scoped_routes_config_provider_manager_, tracer_manager_,
+                                     *filter_config_provider_manager_, creation_status_);
+  EXPECT_FALSE(creation_status_.ok());
+  EXPECT_THAT(
+      creation_status_.message(),
+      testing::HasSubstr("requirement violation while creating forward client cert match tree: "
+                         "INVALID_ARGUMENT: keep_matching is not supported in this context"));
+}
+
 namespace {
 
 class TestHeaderValidatorFactoryConfig : public Http::HeaderValidatorFactoryConfig {
