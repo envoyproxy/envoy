@@ -98,6 +98,13 @@ public:
   void OnStopSendingReceived(webtransport::StreamErrorCode /*error*/) override {}
   void OnWriteSideInDataRecvdState() override {}
 
+  bool write(absl::string_view data) {
+    quiche::QuicheMemSlice slice(
+        quiche::QuicheBuffer::Copy(quiche::SimpleBufferAllocator::Get(), data));
+    absl::Span<quiche::QuicheMemSlice> span(&slice, 1);
+    return stream_->Writev(span, webtransport::StreamWriteOptions()).ok();
+  }
+
   const std::string& received() const { return received_; }
 
 private:
@@ -197,6 +204,9 @@ public:
                        [&](const CaptureStreamVisitor* v) { return v->received() == payload; });
   }
   size_t streamCount() const { return captured_.size(); }
+  CaptureStreamVisitor* firstStream() const {
+    return captured_.empty() ? nullptr : captured_.front();
+  }
 
 private:
   webtransport::Session* session_;
@@ -211,19 +221,6 @@ public:
   void initialize() override {
     config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_support_web_transport",
                                       "true");
-    if (accept_server_initiated_streams_) {
-      // Opt the upstream cluster in to server-initiated bidirectional streams. Default-off, so the
-      // other tests in this file keep exercising the rejecting path.
-      config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
-        ConfigHelper::HttpProtocolOptions protocol_options;
-        protocol_options.mutable_explicit_http_config()
-            ->mutable_http3_protocol_options()
-            ->mutable_quic_protocol_options()
-            ->set_accept_server_initiated_streams(true);
-        ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
-                                         protocol_options);
-      });
-    }
     config_helper_.addConfigModifier(
         [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
                hcm) {
@@ -290,8 +287,6 @@ public:
     EXPECT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(15)));
     return ok;
   }
-
-  bool accept_server_initiated_streams_ = false;
 };
 
 INSTANTIATE_TEST_SUITE_P(Protocols, WebTransportIntegrationTest,
@@ -381,14 +376,7 @@ TEST_P(WebTransportIntegrationTest, EchoesBidirectionalStreamThroughBridge) {
   cleanupUpstreamAndDownstream();
 }
 
-// The upstream opens a bidirectional WebTransport stream toward Envoy; the bridge mirrors it to a
-// stream opened toward the downstream client and forwards the payload. Requires
-// accept_server_initiated_streams on the upstream cluster.
 TEST_P(WebTransportIntegrationTest, EchoesServerInitiatedBidirectionalStreamThroughBridge) {
-  accept_server_initiated_streams_ = true;
-  // The downstream test client must accept the peer-opened stream too, the way a real WebTransport
-  // client does; the H/3 test codec rejects server-initiated streams unless told otherwise.
-  client_accepts_server_initiated_streams_ = true;
   initialize();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -424,47 +412,23 @@ TEST_P(WebTransportIntegrationTest, EchoesServerInitiatedBidirectionalStreamThro
       time_system.advanceTimeWait(std::chrono::milliseconds(10));
     }
   }
-  EXPECT_TRUE(got) << "streams accepted: " << accepting_ptr->streamCount();
+  ASSERT_TRUE(got) << "streams accepted: " << accepting_ptr->streamCount();
 
-  cleanupUpstreamAndDownstream();
-}
-
-// Without the option, an upstream-initiated bidirectional stream is not proxied: the downstream
-// client never sees a peer-opened stream. This is the default and guards plain HTTP/3 conformance.
-TEST_P(WebTransportIntegrationTest, ServerInitiatedStreamNotBridgedByDefault) {
-  // Let the downstream client accept peer-opened streams, so that the only thing keeping the
-  // stream from reaching it is Envoy's upstream-side rejection.
-  client_accepts_server_initiated_streams_ = true;
-  initialize();
-
-  codec_client_ = makeHttpConnection(lookupPort("http"));
-  auto encoder_decoder = codec_client_->startRequest(webTransportHeaders());
-  request_encoder_ = &encoder_decoder.first;
-  auto response = std::move(encoder_decoder.second);
-
-  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
-  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
-  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
-
-  upstream_request_->encodeHeaders(default_response_headers_, false);
-  response->waitForHeaders();
-
-  OptRef<Http::WebTransportSession> client = request_encoder_->getStream().webTransportSession();
-  ASSERT_TRUE(client.has_value());
-  ASSERT_NE(client->rawWebTransportSession(), nullptr);
-  auto accepting = std::make_unique<AcceptingSessionVisitor>(client->rawWebTransportSession());
-  AcceptingSessionVisitor* accepting_ptr = accepting.get();
-  client->setWebTransportVisitor(std::move(accepting));
-
-  // The upstream can still open the stream on its own session; Envoy just drops it.
-  ASSERT_TRUE(openUpstreamInitiatedStream("hello from the server"));
-
-  Event::TestTimeSystem& time_system = timeSystem();
-  for (int i = 0; i < 50; i++) {
+  // Client -> upstream: the upstream EchoStreamVisitor sends the reply back on the same stream.
+  CaptureStreamVisitor* client_stream = accepting_ptr->firstStream();
+  ASSERT_NE(client_stream, nullptr);
+  const std::string reply = "client-to-server";
+  ASSERT_TRUE(client_stream->write(reply));
+  const std::string expected = payload + reply;
+  got = false;
+  for (int i = 0; i < 200 && !got; i++) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-    time_system.advanceTimeWait(std::chrono::milliseconds(10));
+    got = client_stream->received() == expected;
+    if (!got) {
+      time_system.advanceTimeWait(std::chrono::milliseconds(10));
+    }
   }
-  EXPECT_EQ(0, accepting_ptr->streamCount());
+  EXPECT_EQ(expected, client_stream->received());
 
   cleanupUpstreamAndDownstream();
 }

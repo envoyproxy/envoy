@@ -187,6 +187,13 @@ void EnvoyQuicClientSession::OnConnectionClosed(const quic::QuicConnectionCloseF
 }
 
 void EnvoyQuicClientSession::Initialize() {
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+  // A GOAWAY only stops new requests, which Envoy already enforces itself: OnHttp3GoAway() drains
+  // the connection and ShouldCreateOutgoingBidirectionalStream() ignores respect_goaway_. A server
+  // may still open streams for a live WebTransport session, so keep accepting them after GOAWAY
+  // rather than leaving them unanswered.
+  set_respect_goaway(false);
+#endif
   quic::QuicSpdyClientSession::Initialize();
   initialized_ = true;
   network_connection_->setEnvoyConnection(*this, *this);
@@ -231,14 +238,11 @@ std::unique_ptr<quic::QuicSpdyClientStream> EnvoyQuicClientSession::CreateClient
 
 quic::QuicSpdyStream* EnvoyQuicClientSession::CreateIncomingStream(quic::QuicStreamId id) {
 #ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
-  // A server may open a bidirectional stream only as part of a WebTransport session. Delegate to
-  // QUICHE, which creates a QuicServerInitiatedSpdyStream: a carrier for a WEBTRANSPORT_STREAM
-  // frame which fails on any HTTP semantics, so a server-initiated stream that is not a
-  // WebTransport data stream is still rejected. ShouldCreateIncomingStream() of QUICHE closes the
-  // connection with QUIC_HTTP_SERVER_INITIATED_BIDIRECTIONAL_STREAM when WebTransport was not
-  // negotiated; that check keys off LocallySupportedWebTransportVersions(), which is already empty
-  // unless the WebTransport runtime feature is enabled.
-  if (accept_server_initiated_streams_ && quic::QuicUtils::IsBidirectionalStreamId(id, version())) {
+  // A server may open a bidirectional stream only as part of a WebTransport session. When Envoy
+  // offers WebTransport, delegate to QUICHE, which creates a QuicServerInitiatedSpdyStream: a
+  // carrier for a WEBTRANSPORT_STREAM frame which fails on any HTTP semantics. This matches
+  // server-initiated unidirectional WebTransport streams, which QUICHE accepts in the same state.
+  if (WillNegotiateWebTransport() && quic::QuicUtils::IsBidirectionalStreamId(id, version())) {
     return quic::QuicSpdyClientSession::CreateIncomingStream(id);
   }
 #else
@@ -349,12 +353,6 @@ void EnvoyQuicClientSession::setHttp3Options(
   if (!http3_options_->has_quic_protocol_options()) {
     return;
   }
-#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
-  // Latched here rather than read on demand: setHttp3Options() runs before Initialize(), so the
-  // value is in place before any stream can arrive.
-  accept_server_initiated_streams_ =
-      http3_options_->quic_protocol_options().accept_server_initiated_streams();
-#endif
   static_cast<EnvoyQuicClientConnection*>(connection())
       ->setNumPtosForPortMigration(PROTOBUF_GET_WRAPPED_OR_DEFAULT(
           http3_options.quic_protocol_options(), num_timeouts_to_trigger_port_migration, 0));

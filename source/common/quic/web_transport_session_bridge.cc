@@ -272,6 +272,13 @@ void WebTransportSessionBridge::installBridge(Http::WebTransportSession& downstr
 
   auto ds_bridge = std::make_unique<WebTransportSessionBridge>(session_state, true);
   auto us_bridge = std::make_unique<WebTransportSessionBridge>(session_state, false);
+  // A peer may open streams before the bridge exists, e.g. an upstream stream that overtakes the
+  // 2xx response. QUICHE queued them and notified its no-op visitor, and SetVisitor() does not
+  // replay that, so drain both sides before transferring ownership.
+  ds_bridge->OnIncomingBidirectionalStreamAvailable();
+  ds_bridge->OnIncomingUnidirectionalStreamAvailable();
+  us_bridge->OnIncomingBidirectionalStreamAvailable();
+  us_bridge->OnIncomingUnidirectionalStreamAvailable();
   // Transfer ownership to the sessions via setWebTransportVisitor (which wraps the concrete
   // WebTransportHttp3::SetVisitor; the interface decouples installBridge from the concrete type).
   downstream_session.setWebTransportVisitor(std::move(ds_bridge));
