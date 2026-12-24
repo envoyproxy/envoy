@@ -104,8 +104,9 @@ public:
    * main thread. Passes that evict no metrics do not advance the generation.
    *
    * Thread-local consumers can compare this value before using cached metric pointers and discard
-   * their cache when it changes. References held across dispatcher callbacks still require owning
-   * pointers. Generations are local to each thread and must not be compared across threads.
+   * their cache when it changes. Holding stats across dispatcher callbacks requires a
+   * `ScopeSharedPtr` or a snapshot such as `StatSnapshot`, `StoreSnapshot`, or `ScopeSnapshot`.
+   * Generations are local to each thread and must not be compared across threads.
    *
    * @return uint64_t the generation, or zero for stores without eviction notifications and before
    * threading is initialized. After threading shuts down it returns the maximum uint64_t value, so
@@ -138,11 +139,13 @@ public:
 
   /**
    * Calls 'fn' for every stat. Note that in the case of overlapping scopes, the
-   * implementation may call fn more than one time for each counter. Iteration
-   * stops if `fn` returns false;
+   * implementation may call fn more than one time for each stat. Implementations
+   * may hold a store mutex while `fn` runs, so `fn` must not create or delete
+   * stats, and the passed reference is valid only until `fn` returns. Iteration
+   * stops if `fn` returns false.
    *
-   * @param fn Function to be run for every counter, or until fn return false.
-   * @return false if fn(counter) return false during iteration, true if every counter was hit.
+   * @param fn Function to be run for every stat, or until fn returns false.
+   * @return false if fn returned false during iteration, true if every stat was hit.
    */
   virtual bool iterate(const IterateFn<Counter>& fn) const PURE;
   virtual bool iterate(const IterateFn<Gauge>& fn) const PURE;

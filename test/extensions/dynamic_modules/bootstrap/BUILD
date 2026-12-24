@@ -202,6 +202,7 @@ envoy_extension_cc_dyn_module_test(
     },
     deps = [
         "//envoy/common:regex_interface",
+        "//source/common/common:thread_lib",
         "//source/common/config:ecds_subscription_registry_lib",
         "//source/common/config:xds_manager_lib",
         "//source/common/runtime:runtime_lib",

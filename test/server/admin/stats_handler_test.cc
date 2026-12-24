@@ -1895,5 +1895,34 @@ envoy_cluster_version{envoy_cluster_name="c2",text_value="v2"} 0
   EXPECT_EQ(5, renderer.metricNameCount());
 }
 
+TEST_F(StatsHandlerPrometheusDefaultTest, PrometheusRequestReleasesSnapshotOnCompletion) {
+  Stats::ScopeSharedPtr scope = store_->createScope("cluster.c1");
+  Stats::Counter& counter = scope->counterFromString("upstream_cx_total");
+  counter.add(10);
+  const uint32_t scope_refs = counter.use_count();
+
+  NiceMock<MockInstance> instance;
+  EXPECT_CALL(admin_stream_, getRequestHeaders()).WillRepeatedly(ReturnRef(request_headers_));
+  EXPECT_CALL(instance, statsConfig()).WillRepeatedly(ReturnRef(stats_config_));
+  EXPECT_CALL(stats_config_, flushOnAdmin()).WillRepeatedly(Return(false));
+  ON_CALL(instance, stats()).WillByDefault(ReturnRef(*store_));
+  ON_CALL(instance, clusterManager()).WillByDefault(ReturnRef(endpoints_helper_.cm_));
+  EXPECT_CALL(instance, api()).WillRepeatedly(ReturnRef(api_));
+  EXPECT_CALL(api_, customStatNamespaces()).WillRepeatedly(ReturnRef(custom_namespaces_));
+
+  StatsHandler handler(instance);
+  request_headers_.setPath("/stats/prometheus");
+  Admin::RequestPtr request = handler.makePrometheusRequest(admin_stream_);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  EXPECT_EQ(scope_refs + 1, counter.use_count());
+
+  Buffer::OwnedImpl data;
+  while (request->nextChunk(data)) {
+  }
+  // Once the final chunk completes, the snapshot is released before `request` is destroyed.
+  EXPECT_EQ(scope_refs, counter.use_count());
+}
+
 } // namespace Server
 } // namespace Envoy

@@ -1,3 +1,5 @@
+#include <atomic>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -6,13 +8,21 @@
 
 #include "source/common/stats/allocator.h"
 #include "source/common/stats/isolated_store_impl.h"
+#include "source/common/stats/null_counter.h"
+#include "source/common/stats/null_gauge.h"
+#include "source/common/stats/null_text_readout.h"
 #include "source/common/stats/store_snapshot.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/common/stats/thread_local_store.h"
 
 #include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/event/mocks.h"
+#include "test/mocks/stats/mocks.h"
+#include "test/test_common/thread_factory_for_test.h"
+#include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -144,12 +154,16 @@ TEST_F(StoreSnapshotTest, ScopeSnapshotHoldsAcceptedStats) {
   EXPECT_THAT(TestUtil::histograms(store_), IsEmpty());
 }
 
-// Iterating a `RangeView` yields references, never owning pointers.
+// Iterating a `RangeView` yields references, never owning pointers, and satisfies random-access
+// iterator requirements.
 static_assert(
     std::is_same_v<decltype(*std::declval<RangeView<Counter>::Iterator>()), const Counter&>);
+static_assert(std::random_access_iterator<RangeView<Counter>::Iterator>);
+static_assert(std::is_same_v<RangeView<Counter>::value_type, Counter>);
+static_assert(std::is_same_v<RangeView<Counter>::const_reference, const Counter&>);
 
 // A `RangeView` presents the stats of a vector of references in place, taking no references of its
-// own.
+// own, and supports random-access iteration.
 TEST_F(StoreSnapshotTest, RangeViewPresentsStatsInPlace) {
   store_.rootScope()->counterFromString("a");
   store_.rootScope()->counterFromString("b");
@@ -171,9 +185,22 @@ TEST_F(StoreSnapshotTest, RangeViewPresentsStatsInPlace) {
   }
   EXPECT_THAT(visited, ElementsAre(counters[0].get(), counters[1].get()));
   RangeView<Counter>::Iterator iter = view.begin();
+  EXPECT_EQ(2, std::distance(view.begin(), view.end()));
+  EXPECT_EQ(2, view.end() - view.begin());
+  EXPECT_LT(view.begin(), view.end());
+  EXPECT_LE(view.begin(), view.begin());
+  EXPECT_GT(view.end(), view.begin());
+  EXPECT_GE(view.end(), view.end());
+  EXPECT_EQ(counters[1].get(), &iter[1]);
+  EXPECT_EQ(counters[1].get(), &*(iter + 1));
+  EXPECT_EQ(counters[1].get(), &*(1 + iter));
   EXPECT_EQ(counters[0].get(), &*iter++);
   EXPECT_EQ(counters[1].get(), &*iter);
+  EXPECT_EQ(counters[0].get(), &*(iter - 1));
   EXPECT_EQ(view.end(), ++iter);
+  EXPECT_EQ(counters[1].get(), &*--iter);
+  EXPECT_EQ(counters[1].get(), &*iter--);
+  EXPECT_EQ(view.begin(), iter);
 
   EXPECT_TRUE(RangeView<Counter>().empty());
   EXPECT_EQ(RangeView<Counter>().begin(), RangeView<Counter>().end());
@@ -199,20 +226,32 @@ TEST_F(StoreSnapshotTest, StatSnapshotHoldsStatsOfOneType) {
 TEST_F(StoreSnapshotTest, ReleaseOnMainThreadDropsReferencesThatAreNotLast) {
   ScopeSharedPtr scope = makeStats(store_);
   StatSnapshot<Counter> counters(store_);
+  StatSnapshot<Gauge> gauges(store_);
   StatSnapshot<ParentHistogram> histograms(store_);
+  StatSnapshot<TextReadout> text_readouts(store_);
   const Counter& counter = counters.stats().front();
+  const Gauge& gauge = gauges.stats().front();
   const ParentHistogram& histogram = histograms.stats().front();
+  const TextReadout& text_readout = text_readouts.stats().front();
   EXPECT_EQ(2, counter.use_count());
+  EXPECT_EQ(2, gauge.use_count());
   EXPECT_EQ(2, histogram.use_count());
+  EXPECT_EQ(2, text_readout.use_count());
 
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(dispatcher, post(_)).Times(0);
   EXPECT_EQ(0, counters.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, gauges.releaseOnMainThread(dispatcher));
   EXPECT_EQ(0, histograms.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, text_readouts.releaseOnMainThread(dispatcher));
   EXPECT_THAT(counters.stats(), IsEmpty());
+  EXPECT_THAT(gauges.stats(), IsEmpty());
   EXPECT_THAT(histograms.stats(), IsEmpty());
+  EXPECT_THAT(text_readouts.stats(), IsEmpty());
   EXPECT_EQ(1, counter.use_count());
+  EXPECT_EQ(1, gauge.use_count());
   EXPECT_EQ(1, histogram.use_count());
+  EXPECT_EQ(1, text_readout.use_count());
 }
 
 // A reference that may be the last one to its stat is posted to the main thread, which keeps the
@@ -220,33 +259,186 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadDropsReferencesThatAreNotLast) {
 // stat is posted only once, however many snapshots are released.
 TEST_F(StoreSnapshotTest, ReleaseOnMainThreadPostsLastReferencesOnce) {
   store_.rootScope()->counterFromString("root");
+  store_.rootScope()->gaugeFromString("root_g", Gauge::ImportMode::Accumulate);
+  store_.rootScope()->textReadoutFromString("root_t");
+  store_.rootScope()->histogramFromString("root_h", Histogram::Unit::Unspecified);
   ScopeSharedPtr scope = makeStats(store_);
-  StatSnapshot<Counter> first(store_);
-  StatSnapshot<Counter> second(store_);
+
+  StatSnapshot<Counter> first_counter(store_);
+  StatSnapshot<Counter> second_counter(store_);
+  StatSnapshot<Gauge> first_gauge(store_);
+  StatSnapshot<Gauge> second_gauge(store_);
+  StatSnapshot<ParentHistogram> first_hist(store_);
+  StatSnapshot<ParentHistogram> second_hist(store_);
+  StatSnapshot<TextReadout> first_text(store_);
+  StatSnapshot<TextReadout> second_text(store_);
   scope.reset();
 
   NiceMock<Event::MockDispatcher> dispatcher;
-  Event::PostCb posted;
-  EXPECT_CALL(dispatcher, post(_)).WillOnce([&posted](Event::PostCb cb) {
-    posted = std::move(cb);
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(dispatcher, post(_)).Times(4).WillRepeatedly([&posted](Event::PostCb cb) {
+    posted.push_back(std::move(cb));
   });
-  // The second snapshot also holds the scope's counter, so the first one's reference is not the
-  // last.
-  EXPECT_EQ(0, first.releaseOnMainThread(dispatcher));
-  // The second snapshot holds the last reference to the scope's counter, but not to the root one.
-  EXPECT_EQ(1, second.releaseOnMainThread(dispatcher));
-  ASSERT_NE(nullptr, posted);
+  // The second snapshot also holds the scope's stats, so the first one's references are not last.
+  EXPECT_EQ(0, first_counter.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, first_gauge.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, first_hist.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, first_text.releaseOnMainThread(dispatcher));
+
+  // The second snapshots hold the last references to the scope's stats, but not to the root ones.
+  EXPECT_EQ(1, second_counter.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(1, second_gauge.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(1, second_hist.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(1, second_text.releaseOnMainThread(dispatcher));
+  ASSERT_EQ(4, posted.size());
   EXPECT_THAT(counterNames(), UnorderedElementsAre("root", "scope.counter"));
 
-  // While the scope's counter waits in the post, a new snapshot still lists it, but releasing that
-  // snapshot posts nothing more.
-  StatSnapshot<Counter> third(store_);
-  EXPECT_THAT(names(third.stats()), UnorderedElementsAre("root", "scope.counter"));
-  EXPECT_EQ(0, third.releaseOnMainThread(dispatcher));
+  // While the scope's stats wait in the posts, new snapshots still list them, but releasing those
+  // snapshots posts nothing more.
+  StatSnapshot<Counter> third_counter(store_);
+  StatSnapshot<Gauge> third_gauge(store_);
+  StatSnapshot<ParentHistogram> third_hist(store_);
+  StatSnapshot<TextReadout> third_text(store_);
+  EXPECT_THAT(names(third_counter.stats()), UnorderedElementsAre("root", "scope.counter"));
+  EXPECT_EQ(0, third_counter.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, third_gauge.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, third_hist.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, third_text.releaseOnMainThread(dispatcher));
 
-  // Running the post releases the scope's counter.
-  posted();
+  // Running the posts releases the scope's stats.
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
   EXPECT_THAT(counterNames(), ElementsAre("root"));
+  EXPECT_EQ(1, TestUtil::gauges(store_).size());
+  EXPECT_EQ(1, TestUtil::histograms(store_).size());
+  EXPECT_EQ(1, TestUtil::textReadouts(store_).size());
+}
+
+// `RefcountHelper`-backed stats (Null*Impl and mocks) implement `decRefCountIfNotLast()`, so
+// non-last references are dropped locally rather than posted.
+TEST_F(StoreSnapshotTest, RefcountHelperStatsDropNonLastReferences) {
+  auto null_counter = RefcountPtr<NullCounterImpl>::make(symbol_table_);
+  auto null_counter_copy = null_counter;
+  EXPECT_TRUE(null_counter_copy.resetIfNotLast());
+  EXPECT_EQ(nullptr, null_counter_copy);
+  EXPECT_EQ(1, null_counter.use_count());
+  EXPECT_FALSE(null_counter.resetIfNotLast());
+
+  auto null_gauge = RefcountPtr<NullGaugeImpl>::make(symbol_table_);
+  auto null_gauge_copy = null_gauge;
+  EXPECT_TRUE(null_gauge_copy.resetIfNotLast());
+  EXPECT_EQ(1, null_gauge.use_count());
+  EXPECT_FALSE(null_gauge.resetIfNotLast());
+
+  auto null_text = RefcountPtr<NullTextReadoutImpl>::make(symbol_table_);
+  auto null_text_copy = null_text;
+  EXPECT_TRUE(null_text_copy.resetIfNotLast());
+  EXPECT_EQ(1, null_text.use_count());
+  EXPECT_FALSE(null_text.resetIfNotLast());
+
+  auto mock_counter = RefcountPtr<NiceMock<MockCounter>>::make();
+  auto mock_counter_copy = mock_counter;
+  EXPECT_TRUE(mock_counter_copy.resetIfNotLast());
+  EXPECT_EQ(1, mock_counter.use_count());
+  EXPECT_FALSE(mock_counter.resetIfNotLast());
+
+  auto mock_hist = RefcountPtr<NiceMock<MockParentHistogram>>::make();
+  auto mock_hist_copy = mock_hist;
+  EXPECT_TRUE(mock_hist_copy.resetIfNotLast());
+  EXPECT_EQ(1, mock_hist.use_count());
+  EXPECT_FALSE(mock_hist.resetIfNotLast());
+}
+
+TEST_F(StoreSnapshotTest, StatSnapshotMoveAndEmptyRelease) {
+  NiceMock<Event::MockDispatcher> dispatcher;
+  EXPECT_CALL(dispatcher, post(_)).Times(0);
+
+  StatSnapshot<Counter> empty;
+  EXPECT_EQ(0, empty.releaseOnMainThread(dispatcher));
+
+  ScopeSharedPtr scope = makeStats(store_);
+  StatSnapshot<Counter> moved_from(store_);
+  StatSnapshot<Counter> moved_to(std::move(moved_from));
+  EXPECT_THAT(moved_from.stats(), IsEmpty()); // NOLINT(bugprone-use-after-move)
+  EXPECT_THAT(names(moved_to.stats()), ElementsAre("scope.counter"));
+
+  StatSnapshot<Counter> assigned;
+  assigned = std::move(moved_to);
+  EXPECT_THAT(moved_to.stats(), IsEmpty()); // NOLINT(bugprone-use-after-move)
+  EXPECT_THAT(names(assigned.stats()), ElementsAre("scope.counter"));
+
+  EXPECT_EQ(0, assigned.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, assigned.releaseOnMainThread(dispatcher));
+}
+
+// Worker threads repeatedly take snapshots of all stat types and release them via
+// `releaseOnMainThread()` while the main thread creates and destroys scopes and drains a real
+// dispatcher. Exercises concurrent `forEach*()`, `resetIfNotLast()`, and main-thread posts under
+// TSAN and ASAN.
+TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+
+  store_.rootScope()->counterFromString("root.c");
+  store_.rootScope()->gaugeFromString("root.g", Gauge::ImportMode::Accumulate);
+  store_.rootScope()->textReadoutFromString("root.t");
+  store_.rootScope()->histogramFromString("root.h", Histogram::Unit::Unspecified);
+
+  std::atomic<bool> done{false};
+  absl::Notification go;
+  std::vector<Thread::ThreadPtr> workers;
+  constexpr uint32_t kWorkers = 4;
+  for (uint32_t i = 0; i < kWorkers; ++i) {
+    workers.push_back(thread_factory.createThread([&]() {
+      go.WaitForNotification();
+      while (!done.load(std::memory_order_relaxed)) {
+        StatSnapshot<Counter> counters(store_);
+        StatSnapshot<Gauge> gauges(store_);
+        StatSnapshot<ParentHistogram> histograms(store_);
+        StatSnapshot<TextReadout> text_readouts(store_);
+        for (const Counter& c : counters.stats()) {
+          EXPECT_LE(c.value(), 1U);
+        }
+        for (const Gauge& g : gauges.stats()) {
+          EXPECT_LT(g.value(), 100U);
+        }
+        for (const ParentHistogram& h : histograms.stats()) {
+          EXPECT_EQ(Histogram::Unit::Unspecified, h.unit());
+        }
+        for (const TextReadout& t : text_readouts.stats()) {
+          EXPECT_LE(t.value().size(), 1U);
+        }
+        counters.releaseOnMainThread(*dispatcher);
+        gauges.releaseOnMainThread(*dispatcher);
+        histograms.releaseOnMainThread(*dispatcher);
+        text_readouts.releaseOnMainThread(*dispatcher);
+      }
+    }));
+  }
+
+  go.Notify();
+  for (uint32_t iter = 0; iter < 100; ++iter) {
+    ScopeSharedPtr scope = store_.createScope(absl::StrCat("iter.", iter));
+    scope->counterFromString("c").inc();
+    scope->gaugeFromString("g", Gauge::ImportMode::Accumulate).set(iter);
+    scope->textReadoutFromString("t").set("v");
+    scope->histogramFromString("h", Histogram::Unit::Unspecified);
+    scope.reset();
+    dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  }
+  done.store(true, std::memory_order_relaxed);
+  for (Thread::ThreadPtr& worker : workers) {
+    worker->join();
+  }
+  // Drain all posted final releases before `store_` and `alloc_` are destroyed.
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+
+  EXPECT_THAT(counterNames(), ElementsAre("root.c"));
+  EXPECT_EQ(1, TestUtil::gauges(store_).size());
+  EXPECT_EQ(1, TestUtil::histograms(store_).size());
+  EXPECT_EQ(1, TestUtil::textReadouts(store_).size());
 }
 
 } // namespace

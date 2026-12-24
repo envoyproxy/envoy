@@ -14,20 +14,23 @@
 
 #include "source/common/common/assert.h"
 
+#include "absl/base/attributes.h"
+
 namespace Envoy {
 namespace Stats {
 
 /**
- * A read-only view of stats held in a vector of `RefcountPtr`s, such as the stats of a
+ * A read-only view of stats held in a vector of non-null `RefcountPtr`s, such as the stats of a
  * `StatSnapshot`, presenting each stat as `const StatType&`. The view holds no references of its
- * own, so the vector must outlive it, and it exposes no owning pointers, so callers cannot extend
- * the lifetime of the stats. Like `absl::Span`, it converts implicitly from the vector it views.
+ * own, so the vector must outlive it without being modified or reallocated, and it exposes no
+ * owning pointers, so callers cannot extend the lifetime of the stats. Like `absl::Span`, it
+ * converts implicitly from the vector it views.
  */
 template <class StatType> class RangeView {
 public:
   class Iterator {
   public:
-    using iterator_category = std::forward_iterator_tag;
+    using iterator_category = std::random_access_iterator_tag;
     using value_type = StatType;
     using difference_type = std::ptrdiff_t;
     using pointer = const StatType*;
@@ -35,8 +38,18 @@ public:
 
     Iterator() = default;
 
-    reference operator*() const { return **stat_; }
-    pointer operator->() const { return stat_->get(); }
+    reference operator*() const {
+      ASSERT(stat_ != nullptr && *stat_ != nullptr);
+      return **stat_;
+    }
+    pointer operator->() const {
+      ASSERT(stat_ != nullptr && *stat_ != nullptr);
+      return stat_->get();
+    }
+    reference operator[](difference_type n) const {
+      ASSERT(stat_ != nullptr && stat_[n] != nullptr);
+      return *stat_[n];
+    }
     Iterator& operator++() {
       ++stat_;
       return *this;
@@ -46,8 +59,46 @@ public:
       ++stat_;
       return prev;
     }
+    Iterator& operator--() {
+      --stat_;
+      return *this;
+    }
+    Iterator operator--(int) {
+      Iterator prev = *this;
+      --stat_;
+      return prev;
+    }
+    Iterator& operator+=(difference_type n) {
+      stat_ += n;
+      return *this;
+    }
+    Iterator& operator-=(difference_type n) {
+      stat_ -= n;
+      return *this;
+    }
+    friend Iterator operator+(Iterator it, difference_type n) {
+      it += n;
+      return it;
+    }
+    friend Iterator operator+(difference_type n, Iterator it) {
+      it += n;
+      return it;
+    }
+    friend Iterator operator-(Iterator it, difference_type n) {
+      it -= n;
+      return it;
+    }
+    friend difference_type operator-(const Iterator& a, const Iterator& b) {
+      return a.stat_ - b.stat_;
+    }
     bool operator==(const Iterator& other) const { return stat_ == other.stat_; }
+#if __cplusplus < 202002L
     bool operator!=(const Iterator& other) const { return stat_ != other.stat_; }
+#endif
+    bool operator<(const Iterator& other) const { return stat_ < other.stat_; }
+    bool operator<=(const Iterator& other) const { return stat_ <= other.stat_; }
+    bool operator>(const Iterator& other) const { return stat_ > other.stat_; }
+    bool operator>=(const Iterator& other) const { return stat_ >= other.stat_; }
 
   private:
     friend class RangeView;
@@ -56,15 +107,24 @@ public:
     const RefcountPtr<StatType>* stat_{nullptr};
   };
 
+  using value_type = StatType;
+  using const_reference = const StatType&;
+  using size_type = size_t;
+  using difference_type = std::ptrdiff_t;
+  using iterator = Iterator;
+  using const_iterator = Iterator;
+
   /**
    * Constructs an empty view.
    */
   RangeView() = default;
 
   /**
-   * @param stats the stats to view, which must outlive the view.
+   * @param stats the non-null stats to view; the vector must outlive the view without being
+   *              modified or reallocated.
    */
-  RangeView(const std::vector<RefcountPtr<StatType>>& stats)
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  RangeView(const std::vector<RefcountPtr<StatType>>& stats ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : stats_(stats.data()), size_(stats.size()) {}
 
   Iterator begin() const { return Iterator(stats_); }
@@ -73,6 +133,7 @@ public:
   bool empty() const { return size_ == 0; }
   const StatType& operator[](size_t index) const {
     ASSERT(index < size_);
+    ASSERT(stats_[index] != nullptr);
     return *stats_[index];
   }
   const StatType& front() const { return (*this)[0]; }
@@ -114,9 +175,10 @@ public:
   StatSnapshot& operator=(const StatSnapshot&) = delete;
 
   /**
-   * @return the stats in the snapshot, valid until the snapshot is released or destroyed.
+   * @return the stats in the snapshot, valid until the snapshot is released, moved from,
+   *         move-assigned, or destroyed.
    */
-  RangeView<StatType> stats() const { return holds_; }
+  RangeView<StatType> stats() const ABSL_ATTRIBUTE_LIFETIME_BOUND { return holds_; }
 
   /**
    * Releases the snapshot off the main thread, leaving it empty. Each reference that is not the
@@ -125,10 +187,15 @@ public:
    * Stats are released on the main thread, so those references are posted together to
    * `main_thread_dispatcher`.
    *
-   * The main thread thus does work only for stats that are being destroyed, rather than for every
-   * reference. A stat waits in at most one such post at a time: while it waits, the post holds a
-   * reference, so no other holder's reference to it is the last one. However often snapshots are
-   * released, the pending posts hold at most one reference to each stat.
+   * For stats that implement `decRefCountIfNotLast()` (including `Allocator`-allocated stats,
+   * `ParentHistogramImpl`, and `RefcountHelper`-backed stats), the main thread does work only for
+   * stats that are being destroyed, rather than for every reference. A stat waits in at most one
+   * such post at a time: while it waits, the post holds a reference, so no other holder's
+   * reference to it is the last one. However often snapshots are released, the pending posts hold
+   * at most one reference to each stat.
+   *
+   * The `Store` (and its `Allocator` and `SymbolTable`) must outlive `main_thread_dispatcher`, or
+   * all posted callbacks must execute or be destroyed before the store is destroyed.
    *
    * @param main_thread_dispatcher the dispatcher of the main thread.
    * @return the number of references posted to the main thread.
@@ -152,10 +219,14 @@ public:
   StoreSnapshot(const StoreSnapshot&) = delete;
   StoreSnapshot& operator=(const StoreSnapshot&) = delete;
 
-  RangeView<Counter> counters() const { return counters_.stats(); }
-  RangeView<Gauge> gauges() const { return gauges_.stats(); }
-  RangeView<ParentHistogram> histograms() const { return histograms_.stats(); }
-  RangeView<TextReadout> textReadouts() const { return text_readouts_.stats(); }
+  RangeView<Counter> counters() const ABSL_ATTRIBUTE_LIFETIME_BOUND { return counters_.stats(); }
+  RangeView<Gauge> gauges() const ABSL_ATTRIBUTE_LIFETIME_BOUND { return gauges_.stats(); }
+  RangeView<ParentHistogram> histograms() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return histograms_.stats();
+  }
+  RangeView<TextReadout> textReadouts() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return text_readouts_.stats();
+  }
 
 private:
   StatSnapshot<Counter> counters_;

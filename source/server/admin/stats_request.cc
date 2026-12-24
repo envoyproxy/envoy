@@ -93,6 +93,9 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
         }
 
         render_->finalize(response);
+        ASSERT(pending_stats_ == 0);
+        held_stats_.clear();
+        scopes_.clear();
         return false;
       }
 
@@ -116,6 +119,9 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
         break;
       case Phase::Histograms:
         render_->finalize(response);
+        ASSERT(pending_stats_ == 0);
+        held_stats_.clear();
+        scopes_.clear();
         return false;
       }
     }
@@ -155,7 +161,14 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
         ++phase_stat_count_;
       }
       stat_map_.erase(iter);
+      break;
     }
+    }
+    if (index != StatOrScopesIndex::Scopes) {
+      ASSERT(pending_stats_ > 0);
+      if (--pending_stats_ == 0) {
+        held_stats_.clear();
+      }
     }
   }
   return true;
@@ -163,6 +176,7 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
 
 void StatsRequest::startPhase() {
   ASSERT(stat_map_.empty());
+  ASSERT(pending_stats_ == 0);
 
   // The stats of the previous phase have all been rendered, so stop holding them.
   held_stats_.clear();
@@ -217,17 +231,24 @@ template <class StatType> void StatsRequest::populateStatsFromScopes(const Scope
     }
     // Scopes with the same prefix share their stats, so a stat can be visited once per scope. Hold
     // it only once, but still replace a different entry of the same name, as before.
-    StatOrScopes& entry = stat_map_[name];
-    StatType** existing = absl::get_if<StatType*>(&entry);
+    auto [iter, inserted] = stat_map_.try_emplace(name, &stat);
+    if (inserted) {
+      ++pending_stats_;
+      return true;
+    }
+    StatType** existing = absl::get_if<StatType*>(&iter->second);
     if (existing != nullptr && *existing == &stat) {
       return false;
     }
-    entry = &stat;
+    if (absl::holds_alternative<ScopeVec>(iter->second)) {
+      ++pending_stats_;
+    }
+    iter->second = &stat;
     return true;
   };
-  // `stat_map_` keeps only pointers to the stats, so hold references to them until the phase ends.
-  // Otherwise eviction between chunks could free them before they are rendered. This delays
-  // releasing the stats that were rendered earlier in the phase; see `held_stats_`.
+  // `stat_map_` keeps only pointers to the stats, so hold references to them until all pending
+  // stats in `stat_map_` have been rendered. Otherwise eviction between chunks could free them
+  // before they are rendered; see `held_stats_`.
   for (const Stats::ConstScopeSharedPtr& scope : scope_vec) {
     held_stats_.add<StatType>(*scope, accept_stat);
   }

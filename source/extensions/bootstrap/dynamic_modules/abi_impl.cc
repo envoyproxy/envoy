@@ -63,6 +63,22 @@ template <class StatType, class IteratorFn>
 void iterateStats(DynamicModuleBootstrapExtension& extension, IteratorFn iterator_fn,
                   void* user_data) {
   Envoy::Stats::StatSnapshot<StatType> snapshot(extension.statsStore());
+  // Release off-main snapshots on scope exit, including if a callback unwinds. When Envoy runs
+  // embedded on a spawned thread, `TestThread::isTestThread()` still returns true on the host
+  // process's initial OS thread; prefer `isMainThread()` whenever a `MainThread` is active so only
+  // Envoy's main thread destroys last references directly.
+  struct SnapshotReleaseGuard {
+    Envoy::Stats::StatSnapshot<StatType>& snapshot;
+    DynamicModuleBootstrapExtension& extension;
+    ~SnapshotReleaseGuard() {
+      const bool on_main_thread = Envoy::Thread::MainThread::isMainThreadActive()
+                                      ? Envoy::Thread::MainThread::isMainThread()
+                                      : Envoy::Thread::MainThread::isMainOrTestThread();
+      if (!on_main_thread) {
+        snapshot.releaseOnMainThread(extension.getExtensionConfig().main_thread_dispatcher_);
+      }
+    }
+  } release_guard{snapshot, extension};
   std::vector<char> name_buffer;
   for (const StatType& stat : snapshot.stats()) {
     const absl::string_view name = serializeMetricName(stat, name_buffer);
@@ -71,9 +87,6 @@ void iterateStats(DynamicModuleBootstrapExtension& extension, IteratorFn iterato
         envoy_dynamic_module_type_stats_iteration_action_Stop) {
       break;
     }
-  }
-  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
-    snapshot.releaseOnMainThread(extension.getExtensionConfig().main_thread_dispatcher_);
   }
 }
 

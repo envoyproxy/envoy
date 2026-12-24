@@ -23,14 +23,6 @@ using SharedString = RefcountPtr<RefcountedString>;
 class DerivedRefcountedString : public RefcountedString {};
 using DerivedSharedString = RefcountPtr<RefcountedString>;
 
-// A `RefcountedString` whose references other than the last one can be dropped without freeing it.
-class TryReleaseString : public RefcountedString {
-public:
-  using RefcountedString::RefcountedString;
-  bool decRefCountIfNotLast() { return tryDecRefCountFastPath(ref_count_); }
-};
-using TryReleaseSharedString = RefcountPtr<TryReleaseString>;
-
 // Only the stats system may take a reference from a raw pointer, so these must
 // not compile outside the friends of RefcountPtr.
 static_assert(!std::is_constructible_v<SharedString, RefcountedString*>);
@@ -137,16 +129,36 @@ TEST(RefcountPtr, ThreadedCopyDropChurn) {
   }
 }
 
+// A `RefcountInterface` subclass that inherits the default `decRefCountIfNotLast()`.
+class DefaultRefcountString : public std::string, public RefcountInterface {
+public:
+  explicit DefaultRefcountString(const std::string& s) : std::string(s) {}
+  void incRefCount() override { helper_.incRefCount(); }
+  bool decRefCount() override { return helper_.decRefCount(); }
+  uint32_t use_count() const override { return helper_.use_count(); }
+
+private:
+  RefcountHelper helper_;
+};
+
 TEST(RefcountPtr, ResetIfNotLast) {
-  TryReleaseSharedString shared = TryReleaseSharedString::make("Hello");
-  TryReleaseSharedString copy(shared);
+  SharedString shared = SharedString::make("Hello");
+  SharedString copy(shared);
   EXPECT_TRUE(copy.resetIfNotLast());
   EXPECT_EQ(nullptr, copy);
   EXPECT_EQ(1, shared.use_count());
   EXPECT_FALSE(shared.resetIfNotLast()); // The last reference is left alone.
   EXPECT_EQ(1, shared.use_count());
   EXPECT_EQ("Hello", *shared);
-  EXPECT_FALSE(copy.resetIfNotLast()); // A null pointer has nothing to drop.
+  EXPECT_TRUE(copy.resetIfNotLast()); // A null pointer is already empty.
+}
+
+TEST(RefcountPtr, DefaultDecRefCountIfNotLastReturnsFalse) {
+  auto shared = RefcountPtr<DefaultRefcountString>::make("Hello");
+  RefcountPtr<DefaultRefcountString> copy(shared);
+  EXPECT_FALSE(copy.resetIfNotLast());
+  EXPECT_NE(nullptr, copy);
+  EXPECT_EQ(2, shared.use_count());
 }
 
 // Threads holding the only references to an object race to drop them with resetIfNotLast(). However
@@ -157,13 +169,13 @@ TEST(RefcountPtr, ThreadedResetIfNotLast) {
   const uint32_t num_threads = 8;
   const uint32_t iters = 500;
   for (uint32_t iter = 0; iter < iters; ++iter) {
-    TryReleaseSharedString shared = TryReleaseSharedString::make("Hello");
+    SharedString shared = SharedString::make("Hello");
     absl::Notification go;
     std::atomic<uint32_t> num_last{0};
     std::vector<Thread::ThreadPtr> threads;
     for (uint32_t i = 0; i < num_threads; ++i) {
-      threads.push_back(thread_factory.createThread(
-          [copy = TryReleaseSharedString(shared), &go, &num_last]() mutable {
+      threads.push_back(
+          thread_factory.createThread([copy = SharedString(shared), &go, &num_last]() mutable {
             go.WaitForNotification();
             if (!copy.resetIfNotLast()) {
               ++num_last;

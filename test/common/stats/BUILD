@@ -174,10 +174,18 @@ envoy_cc_test(
         ":stat_test_utility_lib",
         "//source/common/stats:allocator_lib",
         "//source/common/stats:isolated_store_lib",
+        "//source/common/stats:null_counter_lib",
+        "//source/common/stats:null_gauge_lib",
+        "//source/common/stats:null_text_readout_lib",
         "//source/common/stats:store_snapshot_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:thread_local_store_lib",
         "//test/mocks/event:event_mocks",
+        "//test/mocks/stats:stats_mocks",
+        "//test/test_common:thread_factory_for_test_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
     ],
 )
 

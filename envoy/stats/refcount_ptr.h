@@ -27,6 +27,7 @@ class ThreadLocalStoreImpl;
 //    void incRefCount()
 //    bool decRefCount()  -- returns true if the reference count goes to zero.
 //    uint32_t use_count()
+// and may also implement `bool decRefCountIfNotLast()` for `resetIfNotLast()`.
 // It may implement them by delegating to RefcountHelper (see below), or by
 // inheriting from RefcountInterface (see below).
 //
@@ -116,11 +117,15 @@ public:
    * Drops this reference if it is not the last one to the object, leaving this pointer null.
    * Unlike reset(), this never destroys the object. The object must implement
    * decRefCountIfNotLast(), as RefcountInterface does.
-   * @return true if the reference was dropped, or false if this may hold the last reference, in
+   * @return true if this pointer is now null (it was already null, or a non-last reference was
+   *         dropped), or false if this pointer is non-null and may hold the last reference, in
    *         which case nothing changes.
    */
   bool resetIfNotLast() {
-    if (ptr_ != nullptr && ptr_->decRefCountIfNotLast()) {
+    if (ptr_ == nullptr) {
+      return true;
+    }
+    if (ptr_->decRefCountIfNotLast()) {
       ptr_ = nullptr;
       return true;
     }
@@ -183,9 +188,9 @@ template <class T> static bool operator!=(std::nullptr_t, const RefcountPtr<T>& 
 #endif
 
 // Helper interface for classes to derive from, enabling implementation of the
-// three methods as part of derived classes. It is not necessary to inherit from
-// this interface to wrap a class in RefcountPtr; instead the class can just
-// implement the same method.
+// reference-counting methods as part of derived classes. It is not necessary to
+// inherit from this interface to wrap a class in RefcountPtr; instead the class
+// can just implement the same methods.
 class RefcountInterface {
 public:
   virtual ~RefcountInterface() = default;
@@ -213,34 +218,6 @@ public:
    * @return the number of references to the object.
    */
   virtual uint32_t use_count() const PURE;
-};
-
-// Delegation helper for RefcountPtr. This can be instantiated in a class, but
-// explicit delegation will be needed for each of the three methods.
-struct RefcountHelper {
-  // Implements the RefcountInterface API, using the memory orderings from the
-  // canonical reference-counting example:
-  // https://www.boost.org/doc/libs/1_69_0/doc/html/atomic/usage_examples.html#boost_atomic.usage_examples.example_reference_counters
-  //
-  // Incrementing needs atomicity but no ordering: no action is taken based on
-  // the result, and a new reference can only be created by a thread that
-  // already holds a valid one. Decrementing must ensure that all of this
-  // thread's accesses to the object happen-before the object's destruction,
-  // so each decrement releases, and the final decrement (the one that takes
-  // the count to zero and triggers destruction) also acquires. We use an
-  // acq_rel read-modify-write rather than the fence-based formulation from
-  // the Boost example because TSAN models RMW orderings precisely, while
-  // standalone fences are not as well supported. On x86 the difference from
-  // the previous sequentially-consistent operations is minimal, but the
-  // savings are real on weakly-ordered platforms such as ARM.
-  void incRefCount() { ref_count_.fetch_add(1, std::memory_order_relaxed); }
-  bool decRefCount() {
-    ASSERT(ref_count_ >= 1);
-    return ref_count_.fetch_sub(1, std::memory_order_acq_rel) == 1;
-  }
-  uint32_t use_count() const { return ref_count_.load(std::memory_order_relaxed); }
-
-  std::atomic<uint32_t> ref_count_{0};
 };
 
 // Lock-free release fast path shared by stat implementations whose final
@@ -280,6 +257,35 @@ inline bool tryDecRefCountFastPath(std::atomic<uint32_t>& ref_count) {
   }
   return false;
 }
+
+// Delegation helper for RefcountPtr. This can be instantiated in a class, with
+// explicit delegation for the four RefcountInterface methods.
+struct RefcountHelper {
+  // Implements the RefcountInterface API, using the memory orderings from the
+  // canonical reference-counting example:
+  // https://www.boost.org/doc/libs/1_69_0/doc/html/atomic/usage_examples.html#boost_atomic.usage_examples.example_reference_counters
+  //
+  // Incrementing needs atomicity but no ordering: no action is taken based on
+  // the result, and a new reference can only be created by a thread that
+  // already holds a valid one. Decrementing must ensure that all of this
+  // thread's accesses to the object happen-before the object's destruction,
+  // so each decrement releases, and the final decrement (the one that takes
+  // the count to zero and triggers destruction) also acquires. We use an
+  // acq_rel read-modify-write rather than the fence-based formulation from
+  // the Boost example because TSAN models RMW orderings precisely, while
+  // standalone fences are not as well supported. On x86 the difference from
+  // the previous sequentially-consistent operations is minimal, but the
+  // savings are real on weakly-ordered platforms such as ARM.
+  void incRefCount() { ref_count_.fetch_add(1, std::memory_order_relaxed); }
+  bool decRefCount() {
+    ASSERT(ref_count_ >= 1);
+    return ref_count_.fetch_sub(1, std::memory_order_acq_rel) == 1;
+  }
+  bool decRefCountIfNotLast() { return tryDecRefCountFastPath(ref_count_); }
+  uint32_t use_count() const { return ref_count_.load(std::memory_order_relaxed); }
+
+  std::atomic<uint32_t> ref_count_{0};
+};
 
 } // namespace Stats
 } // namespace Envoy

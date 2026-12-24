@@ -98,7 +98,7 @@ public:
 
   // Renders the templatized type, exploiting the fact that Render::generate is
   // generic to avoid code duplication.
-  template <class SharedStatType>
+  template <class StatType>
   void renderStat(const std::string& name, Buffer::Instance& response, StatOrScopes& variant);
 
   // Sets the chunk size.
@@ -109,13 +109,16 @@ private:
   std::unique_ptr<StatsRender> render_;
   Stats::Store& stats_;
   ScopeVec scopes_;
-  // Holds the stats that `stat_map_` points to, from the scopes expanded in the current phase. They
-  // are released when the next phase starts or the request ends, not as each is rendered. So the
-  // memory of a rendered stat that has since been evicted, or whose scope was removed, is reclaimed
-  // only then. Until then, looking up its name again finds the stat with its old value, rather than
-  // creating a new one.
+  // Holds the stats that `stat_map_` points to, from the scopes expanded so far in the current
+  // phase. References are released whenever `stat_map_` has no remaining stat entries (between
+  // disjoint scope prefixes, on phase transitions, and when the request completes), rather than
+  // per stat as each is rendered. So the memory of a rendered stat that has since been evicted, or
+  // whose scope was removed, is reclaimed once its batch drains; until then, looking up its name
+  // again finds the stat with its old value rather than creating a new one.
   Stats::ScopeSnapshot held_stats_;
   absl::btree_map<std::string, StatOrScopes> stat_map_;
+  // Number of leaf stat entries (non-`ScopeVec`) currently stored in `stat_map_`.
+  uint64_t pending_stats_{0};
   Phase phase_{Phase::TextReadouts};
   uint64_t phase_stat_count_{0};
   absl::string_view phase_string_{"text readouts"};

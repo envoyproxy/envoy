@@ -58,7 +58,14 @@ public:
       response.move(response_);
       return false;
     }
-    return renderer_->nextChunk(response, StatsRequest::DefaultChunkSize);
+    const bool more = renderer_->nextChunk(response, StatsRequest::DefaultChunkSize);
+    if (!more) {
+      // Release the renderer before the snapshot that owns its stat pointers, so held stats are
+      // dropped on the main thread when rendering completes rather than waiting for ~Request().
+      renderer_.reset();
+      snapshot_.reset();
+    }
+    return more;
   }
 
 private:

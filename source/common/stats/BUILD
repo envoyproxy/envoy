@@ -207,6 +207,7 @@ envoy_cc_library(
         "//envoy/stats:stats_interface",
         "//envoy/stats:store_interface",
         "//source/common/common:assert_lib",
+        "@abseil-cpp//absl/base",
     ],
 )
 

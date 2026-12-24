@@ -41,9 +41,8 @@ public:
   ScopeSharedPtr rootScope() override;
   ConstScopeSharedPtr constRootScope() const override;
 
-  // Lists the stats of the store. An isolated store never deletes its stats, so the returned
-  // references keep them alive only past the store's destruction: the store must outlive the
-  // returned vectors.
+  // Lists the stats of the store. An isolated store owns its stats for its entire lifetime, so
+  // the store must outlive the returned vectors.
   std::vector<CounterSharedPtr> counters() const { return counters_.toVector(); }
   std::vector<GaugeSharedPtr> gauges() const {
     // TODO(jmarantz): should we filter out gauges where

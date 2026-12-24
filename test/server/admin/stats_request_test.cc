@@ -269,9 +269,12 @@ TEST_F(StatsRequestTest, EvictionBetweenChunks) {
 TEST_F(StatsRequestTest, OverlappingScopesHoldEachStatOnce) {
   Stats::ScopeSharedPtr scope1 = store_.createScope("scope");
   Stats::ScopeSharedPtr scope2 = store_.createScope("scope");
-  Stats::Counter& counter = scope1->counterFromString("c");
-  ASSERT_EQ(&counter, &scope2->counterFromString("c"));
-  const uint32_t scope_refs = counter.use_count();
+  Stats::Counter& c1 = scope1->counterFromString("c1");
+  Stats::Counter& c2 = scope1->counterFromString("c2");
+  ASSERT_EQ(&c1, &scope2->counterFromString("c1"));
+  ASSERT_EQ(&c2, &scope2->counterFromString("c2"));
+  const uint32_t c1_scope_refs = c1.use_count();
+  const uint32_t c2_scope_refs = c2.use_count();
 
   std::unique_ptr<StatsRequest> request =
       makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
@@ -280,11 +283,158 @@ TEST_F(StatsRequestTest, OverlappingScopesHoldEachStatOnce) {
   ASSERT_EQ(Http::Code::OK, request->start(response_headers));
   Buffer::OwnedImpl data;
   ASSERT_TRUE(request->nextChunk(data));
-  EXPECT_EQ("scope.c: 0\n", data.toString());
-  EXPECT_EQ(scope_refs + 1, counter.use_count());
+  EXPECT_EQ("scope.c1: 0\n", data.toString());
+  // `scope.c2` is still pending in `stat_map_`, so both stats are held, each once rather than once
+  // per overlapping scope.
+  EXPECT_EQ(c1_scope_refs + 1, c1.use_count());
+  EXPECT_EQ(c2_scope_refs + 1, c2.use_count());
 
-  request.reset();
-  EXPECT_EQ(scope_refs, counter.use_count());
+  // Rendering the last pending stat drains `held_stats_` immediately.
+  Buffer::OwnedImpl data2;
+  ASSERT_TRUE(request->nextChunk(data2));
+  EXPECT_EQ("scope.c2: 0\n", data2.toString());
+  EXPECT_EQ(c1_scope_refs, c1.use_count());
+  EXPECT_EQ(c2_scope_refs, c2.use_count());
+  Buffer::OwnedImpl data3;
+  EXPECT_FALSE(request->nextChunk(data3));
+}
+
+// Completing a request releases held stats when nextChunk() returns false, before the request
+// object itself is destroyed.
+TEST_F(StatsRequestTest, ReleasesHeldStatsOnCompletion) {
+  Stats::ScopeSharedPtr scope = store_.createScope("scope");
+  Stats::Counter& counter = scope->counterFromString("c");
+  Stats::Gauge& gauge = scope->gaugeFromString("g", Stats::Gauge::ImportMode::Accumulate);
+  Stats::TextReadout& text_readout = scope->textReadoutFromString("t");
+  Stats::Histogram& histogram =
+      scope->histogramFromString("h", Stats::Histogram::Unit::Unspecified);
+  const uint32_t counter_refs = counter.use_count();
+  const uint32_t gauge_refs = gauge.use_count();
+  const uint32_t text_refs = text_readout.use_count();
+  const uint32_t histogram_refs = histogram.use_count();
+
+  // Single-type request.
+  {
+    std::unique_ptr<StatsRequest> request =
+        makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+    request->setChunkSize(1);
+    Http::TestResponseHeaderMapImpl response_headers;
+    ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+    Buffer::OwnedImpl data;
+    while (request->nextChunk(data)) {
+    }
+    EXPECT_EQ(counter_refs, counter.use_count());
+  }
+
+  // All-types request across all phases.
+  {
+    std::unique_ptr<StatsRequest> request =
+        makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::All);
+    request->setChunkSize(1);
+    Http::TestResponseHeaderMapImpl response_headers;
+    ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+    Buffer::OwnedImpl data;
+    while (request->nextChunk(data)) {
+    }
+    EXPECT_EQ(counter_refs, counter.use_count());
+    EXPECT_EQ(gauge_refs, gauge.use_count());
+    EXPECT_EQ(text_refs, text_readout.use_count());
+    EXPECT_EQ(histogram_refs, histogram.use_count());
+  }
+}
+
+// Once every expanded stat currently in `stat_map_` has been rendered, held references are
+// released before later scope prefixes are expanded.
+TEST_F(StatsRequestTest, DrainsHeldStatsBetweenDisjointPrefixes) {
+  Stats::ScopeSharedPtr scope_a = store_.createScope("a");
+  Stats::ScopeSharedPtr scope_b = store_.createScope("b");
+  Stats::Counter& counter_a = scope_a->counterFromString("c");
+  Stats::Counter& counter_b = scope_b->counterFromString("c");
+  const uint32_t refs_a = counter_a.use_count();
+  const uint32_t refs_b = counter_b.use_count();
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+
+  Buffer::OwnedImpl chunk1;
+  ASSERT_TRUE(request->nextChunk(chunk1));
+  EXPECT_EQ("a.c: 0\n", chunk1.toString());
+  // All stats expanded from scope "a" have been rendered, so `counter_a` is already released.
+  EXPECT_EQ(refs_a, counter_a.use_count());
+  EXPECT_EQ(refs_b, counter_b.use_count());
+
+  Buffer::OwnedImpl chunk2;
+  ASSERT_TRUE(request->nextChunk(chunk2));
+  EXPECT_EQ("b.c: 0\n", chunk2.toString());
+  EXPECT_EQ(refs_b, counter_b.use_count());
+  Buffer::OwnedImpl chunk3;
+  EXPECT_FALSE(request->nextChunk(chunk3));
+}
+
+// Evictable stats of every type stay alive across chunks until rendered, and are released when the
+// request completes.
+TEST_F(StatsRequestTest, EvictionBetweenChunksAllTypes) {
+  auto test_type = [this](StatsType type, const std::string& expected_last) {
+    Stats::ScopeSharedPtr scope = store_.rootScope()->createScope("scope", /*evictable=*/true);
+    for (uint32_t i = 0; i < 20; ++i) {
+      switch (type) {
+      case StatsType::TextReadouts:
+        scope->textReadoutFromString(absl::StrCat("t", i));
+        break;
+      case StatsType::Counters:
+        scope->counterFromString(absl::StrCat("c", i));
+        break;
+      case StatsType::Gauges:
+        scope->gaugeFromString(absl::StrCat("g", i), Stats::Gauge::ImportMode::Accumulate);
+        break;
+      case StatsType::Histograms:
+        scope->histogramFromString(absl::StrCat("h", i), Stats::Histogram::Unit::Unspecified);
+        break;
+      case StatsType::All:
+        break;
+      }
+    }
+    std::unique_ptr<StatsRequest> request =
+        makeRequest(/*used_only=*/false, StatsFormat::Text, type);
+    request->setChunkSize(32);
+    Http::TestResponseHeaderMapImpl response_headers;
+    ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+    Buffer::OwnedImpl data;
+    ASSERT_TRUE(request->nextChunk(data));
+    // Evict while the remaining stats of this type are held only by `request`.
+    store_.evictUnused();
+    while (request->nextChunk(data)) {
+    }
+    EXPECT_THAT(data.toString(), testing::HasSubstr(expected_last));
+  };
+
+  test_type(StatsType::TextReadouts, "scope.t19:");
+  test_type(StatsType::Counters, "scope.c19: 0");
+  test_type(StatsType::Gauges, "scope.g19: 0");
+  test_type(StatsType::Histograms, "scope.h19:");
+}
+
+// A stat whose full name matches another scope's prefix overwrites the scope entry in `stat_map_`
+// without leaking held references or unbalancing the pending-stat count.
+TEST_F(StatsRequestTest, StatNameCollidingWithScopePrefix) {
+  Stats::Counter& root_foo = store_.rootScope()->counterFromString("foo");
+  Stats::ScopeSharedPtr foo_scope = store_.createScope("foo");
+  foo_scope->counterFromString("bar");
+  const uint32_t refs = root_foo.use_count();
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  Buffer::OwnedImpl data;
+  while (request->nextChunk(data)) {
+  }
+  EXPECT_EQ("foo: 0\n", data.toString());
+  EXPECT_EQ(refs, root_foo.use_count());
 }
 
 } // namespace Server
