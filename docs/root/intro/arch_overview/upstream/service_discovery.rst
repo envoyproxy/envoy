@@ -195,7 +195,8 @@ DNS answers with no addresses
 
 The DNS cluster extension's
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
-lets a strict DNS endpoint keep its hosts through DNS resolutions that complete with no addresses. The hold starts with the first such resolution while the endpoint has hosts, so it holds
+lets a strict DNS endpoint keep its hosts through DNS resolutions that complete with no
+addresses. The hold starts with the first such resolution while the endpoint has hosts, so it holds
 at least one such resolution whatever the refresh rate or the TTL. Until the hold has passed, each
 such resolution keeps the hosts and counts *update_success* and *update_empty*, so a rising
 *update_empty* shows a hold in progress. The first such resolution that completes after the hold
