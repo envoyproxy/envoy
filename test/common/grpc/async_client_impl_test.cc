@@ -998,6 +998,66 @@ TEST_F(EnvoyAsyncClientImplTest, ClientDestroyedWhileWaitingForGracefulClose) {
   grpc_client_ptr.reset();
 }
 
+// Verify that watermark callbacks registered via setWatermarkCallbacks() after stream creation are
+// properly unregistered by removeWatermarkCallbacks().
+TEST_F(EnvoyAsyncClientImplTest, SetAndRemoveWatermarkCallbacks) {
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  EXPECT_CALL(http_client_, start(_, _)).WillOnce(Return(&http_stream));
+  EXPECT_CALL(http_stream, sendHeaders(_, _));
+
+  auto grpc_stream =
+      grpc_client_->start(*method_descriptor_, grpc_callbacks, Http::AsyncClient::StreamOptions());
+  ASSERT_NE(grpc_stream, nullptr);
+
+  testing::StrictMock<Http::MockSidestreamWatermarkCallbacks> watermark_callbacks;
+  EXPECT_CALL(http_stream, setWatermarkCallbacks(testing::Ref(watermark_callbacks)));
+  grpc_stream.setWatermarkCallbacks(watermark_callbacks);
+
+  EXPECT_CALL(http_stream, removeWatermarkCallbacks()).Times(1);
+  grpc_stream.removeWatermarkCallbacks();
+  // Calling removeWatermarkCallbacks() again is a no-op.
+  grpc_stream.removeWatermarkCallbacks();
+
+  EXPECT_CALL(http_stream, reset());
+  grpc_stream.resetStream();
+}
+
+// Verify that watermark callbacks registered via setWatermarkCallbacks() after stream creation are
+// unregistered when waitForRemoteCloseAndDelete() detaches the owner.
+TEST_F(EnvoyAsyncClientImplTest, SetWatermarkCallbacksRemovedOnWaitForRemoteCloseAndDelete) {
+  Http::AsyncClient::StreamCallbacks* http_callbacks = nullptr;
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  EXPECT_CALL(http_client_, start(_, _))
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) {
+        http_callbacks = &callbacks;
+        return &http_stream;
+      });
+  EXPECT_CALL(http_stream, sendHeaders(_, _));
+
+  {
+    NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+    testing::StrictMock<Http::MockSidestreamWatermarkCallbacks> watermark_callbacks;
+    auto grpc_stream = grpc_client_->start(*method_descriptor_, grpc_callbacks,
+                                           Http::AsyncClient::StreamOptions());
+    ASSERT_NE(grpc_stream, nullptr);
+
+    EXPECT_CALL(http_stream, setWatermarkCallbacks(testing::Ref(watermark_callbacks)));
+    grpc_stream.setWatermarkCallbacks(watermark_callbacks);
+
+    EXPECT_CALL(http_stream, removeWatermarkCallbacks()).Times(1);
+    grpc_stream.waitForRemoteCloseAndDelete();
+  }
+
+  // Simulate remote close arriving after the owner and watermark callbacks have been destroyed.
+  EXPECT_CALL(http_stream, reset());
+  http_callbacks->onTrailers(
+      std::make_unique<Http::TestResponseTrailerMapImpl>(Http::TestResponseTrailerMapImpl{
+          {"grpc-status", "0"},
+      }));
+}
+
 } // namespace
 } // namespace Grpc
 } // namespace Envoy
