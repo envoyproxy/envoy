@@ -4,6 +4,7 @@
 #include "source/common/http/path_utility.h"
 #include "source/common/protobuf/utility.h"
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 
@@ -120,6 +121,13 @@ Http::FilterDataStatus A2aFilter::decodeData(Buffer::Instance& data, bool end_st
     parser_ = std::make_unique<A2aJsonParser>(config_->parserConfig());
   }
 
+  // The parser is only needed while the body is being parsed.
+  absl::Cleanup release_parser = [this] {
+    if (parsing_complete_ || !is_a2a_request_) {
+      parser_.reset();
+    }
+  };
+
   ENVOY_LOG(trace, "decodeData: buffer_size={}, already_parsed={}, end_stream={}", data.length(),
             bytes_parsed_, end_stream);
 
@@ -153,11 +161,11 @@ Http::FilterDataStatus A2aFilter::decodeData(Buffer::Instance& data, bool end_st
   }
 
   // Wait for end_stream even after the root object closes, so bytes after it are still checked
-  // and a body larger than max_request_body_size is still rejected.
+  // and a body larger than max_request_body_size is still rejected. A body that ends exactly at
+  // the limit is judged by finishParse.
   const bool has_unparsed_bytes = bytes_parsed_in_this_call < data.length();
   const bool size_limit_hit = (max_size > 0 && bytes_parsed_ == max_size);
-  const bool body_too_large =
-      size_limit_hit && (has_unparsed_bytes || !parser_->isParsingComplete());
+  const bool body_too_large = size_limit_hit && has_unparsed_bytes;
 
   if (body_too_large) {
     config_->stats().body_too_large_.inc();
@@ -169,16 +177,36 @@ Http::FilterDataStatus A2aFilter::decodeData(Buffer::Instance& data, bool end_st
   }
 
   if (end_stream) {
-    auto final_status = parser_->finishParse();
-    if (!final_status.ok()) {
-      config_->stats().invalid_json_.inc();
-      handleParseError("not a valid JSON (incomplete).");
-      return Http::FilterDataStatus::StopIterationNoBuffer;
-    }
-    return completeParsing();
+    return finishBody();
   }
 
   return Http::FilterDataStatus::StopIterationAndWatermark;
+}
+
+Http::FilterTrailersStatus A2aFilter::decodeTrailers(Http::RequestTrailerMap&) {
+  if (!is_a2a_request_ || parsing_complete_) {
+    return Http::FilterTrailersStatus::Continue;
+  }
+
+  // The body ends with trailers instead of a data frame with end_stream, so finish it here.
+  if (!parser_) {
+    parser_ = std::make_unique<A2aJsonParser>(config_->parserConfig());
+  }
+  absl::Cleanup release_parser = [this] { parser_.reset(); };
+
+  return finishBody() == Http::FilterDataStatus::Continue
+             ? Http::FilterTrailersStatus::Continue
+             : Http::FilterTrailersStatus::StopIteration;
+}
+
+Http::FilterDataStatus A2aFilter::finishBody() {
+  auto final_status = parser_->finishParse();
+  if (!final_status.ok()) {
+    config_->stats().invalid_json_.inc();
+    handleParseError("not a valid JSON (incomplete).");
+    return Http::FilterDataStatus::StopIterationNoBuffer;
+  }
+  return completeParsing();
 }
 
 void A2aFilter::handleParseError(absl::string_view error_msg) {

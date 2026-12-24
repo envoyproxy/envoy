@@ -37,6 +37,16 @@ public:
     filter_->setDecoderFilterCallbacks(decoder_callbacks_);
   }
 
+  void configure(envoy::extensions::filters::http::a2a::v3::A2a::TrafficMode mode,
+                 uint32_t max_request_body_size) {
+    envoy::extensions::filters::http::a2a::v3::A2a proto_config;
+    proto_config.set_traffic_mode(mode);
+    proto_config.mutable_max_request_body_size()->set_value(max_request_body_size);
+    config_ = std::make_shared<A2aFilterConfig>(proto_config, "test_prefix", *scope_.rootScope());
+    filter_ = std::make_unique<A2aFilter>(config_);
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  }
+
   Stats::IsolatedStoreImpl scope_;
   A2aFilterStats stats_;
   A2aFilterConfigSharedPtr config_;
@@ -702,6 +712,168 @@ TEST_F(A2aFilterTest, EmptyArrayBodyIsRejectedInRejectMode) {
               sendLocalReply(Http::Code::BadRequest,
                              "request must be a valid JSON-RPC 2.0 message for A2A", _, _, _));
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+}
+
+// A complete body that is not a root object and ends exactly at the limit is judged by finishParse,
+// like a body one byte under the limit, and does not get a 413.
+TEST_F(A2aFilterTest, ArrayEndingAtLimit) {
+  const std::string json = "[1,2]";
+  for (const auto mode : {envoy::extensions::filters::http::a2a::v3::A2a::PASS_THROUGH,
+                          envoy::extensions::filters::http::a2a::v3::A2a::REJECT}) {
+    for (const uint32_t limit :
+         {static_cast<uint32_t>(json.size()), static_cast<uint32_t>(json.size() + 1)}) {
+      configure(mode, limit);
+      Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                             {"content-type", "application/json"}};
+      EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+      Buffer::OwnedImpl buffer(json);
+      EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+      if (mode == envoy::extensions::filters::http::a2a::v3::A2a::REJECT) {
+        EXPECT_CALL(decoder_callbacks_,
+                    sendLocalReply(Http::Code::BadRequest,
+                                   "request must be a valid JSON-RPC 2.0 message for A2A", _, _,
+                                   _));
+        EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+      } else {
+        EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+        EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+      }
+      EXPECT_EQ(0, config_->stats().body_too_large_.value());
+      testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+      testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_.stream_info_);
+    }
+  }
+}
+
+// An unfinished body that reaches the limit waits for more data, and a byte past the limit gets a
+// 413.
+TEST_F(A2aFilterTest, UnfinishedBodyAtLimitIsRejectedWhenMoreBytesArrive) {
+  const std::string json = R"({"jsonrpc":"2.0","id":1,"method":"tasks/get")";
+  configure(envoy::extensions::filters::http::a2a::v3::A2a::PASS_THROUGH, json.size());
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl first(json);
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(first, false));
+
+  Buffer::OwnedImpl second("}");
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::PayloadTooLarge, "request body is too large.", _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(second, true));
+  EXPECT_EQ(1, config_->stats().body_too_large_.value());
+}
+
+// A body that ends with trailers is finished in decodeTrailers, so the last "method" sets the
+// metadata, as it does for a body that ends with end_stream on a data frame.
+TEST_F(A2aFilterTest, BodyEndingWithTrailersSetsMetadata) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t1"},)"
+                           R"("method":"tasks/cancel"})");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
+
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("a2a_filter", _))
+      .WillOnce(testing::SaveArg<1>(&captured));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "1"}};
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(trailers));
+  ASSERT_TRUE(captured.fields().contains("method"));
+  EXPECT_EQ("tasks/cancel", captured.fields().at("method").string_value());
+}
+
+// A body that ends with trailers and is not valid A2A gets the same decision as at end_stream: a
+// 400 in REJECT mode, and no metadata in PASS_THROUGH mode.
+TEST_F(A2aFilterTest, InvalidBodyEndingWithTrailers) {
+  for (const auto mode : {envoy::extensions::filters::http::a2a::v3::A2a::PASS_THROUGH,
+                          envoy::extensions::filters::http::a2a::v3::A2a::REJECT}) {
+    configure(mode, 8192);
+    Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                           {"content-type", "application/json"}};
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+    Buffer::OwnedImpl buffer(R"({"jsonrpc":"1.0","id":1,"method":"tasks/get"})");
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark,
+              filter_->decodeData(buffer, false));
+
+    EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+    Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "1"}};
+    if (mode == envoy::extensions::filters::http::a2a::v3::A2a::REJECT) {
+      EXPECT_CALL(decoder_callbacks_,
+                  sendLocalReply(Http::Code::BadRequest,
+                                 "request must be a valid JSON-RPC 2.0 message for A2A", _, _, _));
+      EXPECT_EQ(Http::FilterTrailersStatus::StopIteration, filter_->decodeTrailers(trailers));
+    } else {
+      EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+      EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(trailers));
+    }
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_.stream_info_);
+  }
+}
+
+// An unfinished body that ends with trailers gets the same 400 as one that ends with end_stream.
+TEST_F(A2aFilterTest, UnfinishedBodyEndingWithTrailersIsRejected) {
+  for (const auto mode : {envoy::extensions::filters::http::a2a::v3::A2a::PASS_THROUGH,
+                          envoy::extensions::filters::http::a2a::v3::A2a::REJECT}) {
+    configure(mode, 8192);
+    Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                           {"content-type", "application/json"}};
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+    Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get")");
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark,
+              filter_->decodeData(buffer, false));
+
+    const uint64_t invalid_json_before = config_->stats().invalid_json_.value();
+    EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_,
+                sendLocalReply(Http::Code::BadRequest, "not a valid JSON (incomplete).", _, _, _));
+    Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "1"}};
+    EXPECT_EQ(Http::FilterTrailersStatus::StopIteration, filter_->decodeTrailers(trailers));
+    EXPECT_EQ(invalid_json_before + 1, config_->stats().invalid_json_.value());
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_.stream_info_);
+  }
+}
+
+// Headers followed only by trailers carry no body, and get the same 400 as an empty final data
+// frame.
+TEST_F(A2aFilterTest, NoBodyEndingWithTrailers) {
+  for (const auto mode : {envoy::extensions::filters::http::a2a::v3::A2a::PASS_THROUGH,
+                          envoy::extensions::filters::http::a2a::v3::A2a::REJECT}) {
+    for (const bool use_trailers : {true, false}) {
+      configure(mode, 8192);
+      Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                             {"content-type", "application/json"}};
+      EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+      EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+      EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::BadRequest,
+                                                     "not a valid JSON (incomplete).", _, _, _));
+      if (use_trailers) {
+        Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "1"}};
+        EXPECT_EQ(Http::FilterTrailersStatus::StopIteration, filter_->decodeTrailers(trailers));
+      } else {
+        Buffer::OwnedImpl empty;
+        EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(empty, true));
+      }
+      testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+      testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_.stream_info_);
+    }
+  }
+}
+
+// Trailers on a request the filter does not parse pass through.
+TEST_F(A2aFilterTest, TrailersOnNonA2aRequestPassThrough) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "text/plain"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "1"}};
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(trailers));
 }
 
 } // namespace
