@@ -5681,16 +5681,18 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, FindCrossPriorityHostDoesNotPubl
   const long published_refs = published.use_count();
 
   HostSharedPtr added = makeHost("tcp://127.0.0.1:81");
-  updateHosts(0, {holder, added}, {added}, {});
-  EXPECT_EQ(holder, priority_set_.findCrossPriorityHost("127.0.0.1:80"));
+  updateHosts(0, {added}, {added}, {holder});
+  EXPECT_EQ(nullptr, priority_set_.findCrossPriorityHost("127.0.0.1:80"));
   EXPECT_EQ(added, priority_set_.findCrossPriorityHost("127.0.0.1:81"));
   EXPECT_EQ(nullptr, priority_set_.findCrossPriorityHost("127.0.0.1:82"));
   if (!GetParam()) {
-    // The flat backing publishes the add on the next crossPriorityHostMap() call, so the priority
-    // set still holds the earlier snapshot.
+    // The flat backing publishes the add and the removal on the next crossPriorityHostMap() call,
+    // so the priority set still holds the earlier snapshot.
     EXPECT_EQ(published_refs, published.use_count());
+    EXPECT_EQ(holder, published->findHost("127.0.0.1:80"));
     EXPECT_EQ(nullptr, published->findHost("127.0.0.1:81"));
   }
+  EXPECT_EQ(nullptr, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
   EXPECT_EQ(added, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:81"));
 }
 

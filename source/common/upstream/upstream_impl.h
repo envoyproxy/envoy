@@ -925,7 +925,7 @@ public:
   /**
    * @return the host that holds the address in the cross priority host map, counting changes not
    * yet published, or null. Unlike crossPriorityHostMap(), this publishes no snapshot, so on the
-   * flat backing it does not make the next change copy the map.
+   * flat backing it does not make the next change copy the map. Call it on the main thread.
    */
   HostSharedPtr findCrossPriorityHost(absl::string_view address) const;
 

@@ -570,6 +570,38 @@ TEST_F(ClusterTest, CoalescedInPlaceAddressChangeOntoAddressOfQueuedRemoval) {
   EXPECT_EQ(host2, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
 }
 
+// A host whose address changes in place onto the address of a queued removal does not take it when
+// a queued add at that address takes it first.
+TEST_F(ClusterTest, CoalescedInPlaceAddressChangeOntoAddressOfQueuedRemovalAndAdd) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  makeTestHost("host2:0", "2.3.4.5");
+  makeTestHost("host3:0", "1.2.3.4");
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(2), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  const Upstream::HostSharedPtr host2 =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0");
+  ASSERT_NE(nullptr, host2);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(1)));
+  update_callbacks_->onDnsHostRemove("host1:0");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host3:0", host_map_["host3:0"]));
+  updateTestHostAddress("host2:0", "1.2.3.4");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  testing::Mock::VerifyAndClearExpectations(this);
+  EXPECT_FALSE(host_update_flush_->enabled_);
+  ASSERT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  const Upstream::HostSharedPtr holder =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0");
+  ASSERT_NE(nullptr, holder);
+  EXPECT_EQ("host3:0", holder->hostname());
+  EXPECT_EQ(1, cluster_->prioritySet().crossPriorityHostMap()->size());
+}
+
 // A queued removal of a host at another address stays queued when a host's address changes in
 // place, so the pass still publishes once.
 TEST_F(ClusterTest, CoalescedInPlaceAddressChangeKeepsUnrelatedRemovalQueued) {
