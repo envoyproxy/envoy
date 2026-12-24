@@ -1635,6 +1635,12 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_get_connection_writ
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events,
           false, envoy_dynamic_module_type_network_filter_envoy_ptr)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_should_drain_close, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr)
+
+WEAK_STUB(uint64_t, envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms, 0,
+          envoy_dynamic_module_type_network_filter_envoy_ptr, uint64_t)
+
 WEAK_STUB(envoy_dynamic_module_type_network_filter_scheduler_module_ptr,
           envoy_dynamic_module_callback_network_filter_scheduler_new, nullptr,
           envoy_dynamic_module_type_network_filter_envoy_ptr)

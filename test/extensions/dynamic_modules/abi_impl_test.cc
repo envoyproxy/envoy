@@ -1507,6 +1507,10 @@ WEAK_STUB(NetworkFilterGetConnectionWriteBufferLength,
                                                                                           nullptr))
 WEAK_STUB(NetworkFilterEnableWriteBufferDrainedEvents,
           envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(nullptr))
+WEAK_STUB(NetworkFilterShouldDrainClose,
+          envoy_dynamic_module_callback_network_filter_should_drain_close(nullptr))
+WEAK_STUB(NetworkFilterGetProactiveDrainDelayMs,
+          envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms(nullptr, 0))
 WEAK_STUB(NetworkGetSocketOptionInt,
           envoy_dynamic_module_callback_network_get_socket_option_int(
               nullptr, 0, 0, envoy_dynamic_module_type_socket_option_state_Prebind, nullptr))

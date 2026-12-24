@@ -25,16 +25,16 @@
 /// drops the reset once the stream has completed. The reset needs the wrapper's own
 /// `on_scheduled`, so the wrapper must be the filter that Envoy calls rather than a part of one.
 ///
-/// Network data-path hooks and `on_http_callout_done`, `on_scheduled`, `on_timer_fired` and
-/// `on_write_buffer_drained` close the connection if they panic or if a nested hook poisons the
-/// wrapper while they run. Data-path hooks also return `StopIteration`. Panics in network
-/// watermark hooks or `on_event` while the connection is open schedule a close instead, so the
-/// connection fails closed even if no later data-path hook runs, without closing it during a
-/// write-buffer or connection-event notification. Panic closes use `Abort`, discarding buffered
-/// output instead of waiting for a stalled peer to drain it. A data-path or asynchronous hook that
-/// closes the connection takes over any pending close. Connection-close events cancel the pending
-/// close too, and Envoy drops scheduled events after the filter is destroyed. As with HTTP, the
-/// wrapper must receive its own `on_scheduled` calls.
+/// Network data-path hooks and `on_http_callout_done`, `on_scheduled`, `on_timer_fired`,
+/// `on_write_buffer_drained` and `on_drain_started` close the connection if they panic or if a
+/// nested hook poisons the wrapper while they run. Data-path hooks also return `StopIteration`.
+/// Panics in network watermark hooks or `on_event` while the connection is open schedule a close
+/// instead, so the connection fails closed even if no later data-path hook runs, without closing
+/// it during a write-buffer or connection-event notification. Panic closes use `Abort`, discarding
+/// buffered output instead of waiting for a stalled peer to drain it. A data-path or asynchronous
+/// hook that closes the connection takes over any pending close. Connection-close events cancel
+/// the pending close too, and Envoy drops scheduled events after the filter is destroyed. As with
+/// HTTP, the wrapper must receive its own `on_scheduled` calls.
 ///
 /// The filter is borrowed in place for each callback rather than moved out, so synchronous
 /// re-entrancy (Envoy calling back into the same wrapper while a callback is still on the stack,
@@ -675,6 +675,15 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
       self.catch_network("on_write_buffer_drained", |f| {
         f.on_write_buffer_drained(envoy_filter)
       }),
+      Err(CatchError::Panicked)
+    ) {
+      self.close_network_now(envoy_filter);
+    }
+  }
+
+  fn on_drain_started(&self, envoy_filter: &mut ENF) {
+    if matches!(
+      self.catch_network("on_drain_started", |f| f.on_drain_started(envoy_filter)),
       Err(CatchError::Panicked)
     ) {
       self.close_network_now(envoy_filter);

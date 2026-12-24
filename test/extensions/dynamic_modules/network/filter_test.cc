@@ -881,6 +881,27 @@ TEST_P(DynamicModuleNetworkFilterLanguageTest, LoaderFindsTheSdkWriteBufferDrain
   EXPECT_NE(nullptr, config.value()->on_network_filter_write_buffer_drained_);
 }
 
+// The Rust SDK exports the optional drain started hook from every module it builds, so the loader
+// finds it under the name it looks up. The C module exports no hook, so the loader leaves it null.
+TEST_F(DynamicModuleNetworkFilterTest, LoaderFindsTheRustSdkDrainStartedHook) {
+  auto dynamic_module =
+      newDynamicModule(testSharedObjectPath("network_integration_test", "rust"), false);
+  ASSERT_TRUE(dynamic_module.ok());
+  auto config = newDynamicModuleNetworkFilterConfig(
+      "flow_control", "", DefaultMetricsNamespace, std::move(dynamic_module.value()),
+      cluster_manager_, *stats_.rootScope(), main_thread_dispatcher_);
+  ASSERT_TRUE(config.ok());
+  EXPECT_NE(nullptr, config.value()->on_network_filter_drain_started_);
+
+  auto no_op_module = newDynamicModule(testSharedObjectPath("network_no_op", "c"), false);
+  ASSERT_TRUE(no_op_module.ok());
+  auto no_op_config = newDynamicModuleNetworkFilterConfig(
+      "test_filter", "", DefaultMetricsNamespace, std::move(no_op_module.value()), cluster_manager_,
+      *stats_.rootScope(), main_thread_dispatcher_);
+  ASSERT_TRUE(no_op_config.ok());
+  EXPECT_EQ(nullptr, no_op_config.value()->on_network_filter_drain_started_);
+}
+
 } // namespace NetworkFilters
 } // namespace DynamicModules
 } // namespace Extensions

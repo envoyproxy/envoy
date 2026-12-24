@@ -1707,6 +1707,28 @@ bool envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_ev
   return filter->enableWriteBufferDrainedEvents();
 }
 
+bool envoy_dynamic_module_callback_network_filter_should_drain_close(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  // The filter is marked destroyed before its destroy hook runs, so the hook gets false.
+  if (filter->readCallbacks() == nullptr || filter->isDestroyed()) {
+    return false;
+  }
+  return filter->shouldDrainClose();
+}
+
+uint64_t envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint64_t grace_period_ms) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  if (filter->readCallbacks() == nullptr || filter->isDestroyed()) {
+    return 0;
+  }
+  // A grace period longer than milliseconds can hold leaves no window either.
+  const std::chrono::milliseconds grace_period(
+      std::min<uint64_t>(grace_period_ms, std::numeric_limits<int64_t>::max()));
+  return filter->proactiveDrainDelay(grace_period).count();
+}
+
 // -----------------------------------------------------------------------------
 // Network filter scheduler callbacks.
 // -----------------------------------------------------------------------------
