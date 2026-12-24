@@ -173,6 +173,7 @@ envoy_cc_test(
     deps = [
         ":stat_test_utility_lib",
         "//source/common/stats:allocator_lib",
+        "//source/common/stats:histogram_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/common/stats:null_counter_lib",
         "//source/common/stats:null_gauge_lib",

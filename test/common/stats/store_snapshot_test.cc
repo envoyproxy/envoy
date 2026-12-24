@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "source/common/stats/allocator.h"
+#include "source/common/stats/histogram_impl.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/common/stats/null_counter.h"
 #include "source/common/stats/null_gauge.h"
@@ -341,6 +342,12 @@ TEST_F(StoreSnapshotTest, RefcountHelperStatsDropNonLastReferences) {
   EXPECT_TRUE(null_text_copy.resetIfNotLast());
   EXPECT_EQ(1, null_text.use_count());
   EXPECT_FALSE(null_text.resetIfNotLast());
+
+  auto null_hist = RefcountPtr<NullHistogramImpl>::make(symbol_table_);
+  auto null_hist_copy = null_hist;
+  EXPECT_TRUE(null_hist_copy.resetIfNotLast());
+  EXPECT_EQ(1, null_hist.use_count());
+  EXPECT_FALSE(null_hist.resetIfNotLast());
 
   auto mock_counter = RefcountPtr<NiceMock<MockCounter>>::make();
   auto mock_counter_copy = mock_counter;
@@ -797,6 +804,38 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
 
     EXPECT_CALL(destroy_cb, Call());
     observer->onClose();
+    EXPECT_THAT(counterNames(), IsEmpty());
+  }
+
+  // Destroying an unexecuted initial `post()` before `onPost()` runs frees all held stats and
+  // cleans up the registry entry.
+  {
+    ScopeSharedPtr scope = store_.createScope("unexecuted");
+    for (size_t i = 0; i < 3; ++i) {
+      scope->counterFromString(absl::StrCat("c", i));
+    }
+    StatSnapshot<Counter> snapshot(store_);
+    scope.reset();
+    EXPECT_EQ(3, snapshot.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
+    ASSERT_EQ(1, posted.size());
+    EXPECT_EQ(3, counterNames().size());
+
+    posted.clear();
+    EXPECT_THAT(counterNames(), IsEmpty());
+  }
+
+  // If a mock dispatcher allows `createSchedulableCallback()` to return null, remaining stats are
+  // drained synchronously on the main thread rather than leaked.
+  {
+    NiceMock<Event::MockDispatcher> null_cb_dispatcher;
+    null_cb_dispatcher.allow_null_callback_ = true;
+    ScopeSharedPtr scope = store_.createScope("null_cb");
+    for (size_t i = 0; i < 5; ++i) {
+      scope->counterFromString(absl::StrCat("c", i));
+    }
+    StatSnapshot<Counter> snapshot(store_);
+    scope.reset();
+    EXPECT_EQ(5, snapshot.releaseOnMainThread(null_cb_dispatcher, /*chunk_size=*/2));
     EXPECT_THAT(counterNames(), IsEmpty());
   }
 }

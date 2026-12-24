@@ -66,18 +66,15 @@ public:
     {
       ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
       absl::MutexLock reg_lock(registry.mutex_);
-      auto it = registry.queues_.find(&dispatcher);
-      if (it != registry.queues_.end()) {
+      if (auto it = registry.queues_.find(&dispatcher); it != registry.queues_.end()) {
         if (std::shared_ptr<ReleaseQueue> existing = it->second.lock()) {
           absl::MutexLock queue_lock(existing->mutex_);
-          if (!existing->retired_ && !existing->closed_) {
-            existing->pending_.reserve(existing->pending_.size() + stats.size());
-            for (RefcountPtr<Metric>& stat : stats) {
-              existing->pending_.push_back(std::move(stat));
-            }
-            existing->chunk_size_ = std::min(existing->chunk_size_, chunk_size);
-            return;
+          existing->pending_.reserve(existing->pending_.size() + stats.size());
+          for (RefcountPtr<Metric>& stat : stats) {
+            existing->pending_.push_back(std::move(stat));
           }
+          existing->chunk_size_ = std::min(existing->chunk_size_, chunk_size);
+          return;
         }
       }
       new_queue =
@@ -105,8 +102,6 @@ public:
       ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
       absl::MutexLock reg_lock(registry.mutex_);
       absl::MutexLock queue_lock(mutex_);
-      closed_ = true;
-      retired_ = true;
       to_clear.swap(pending_);
       auto it = registry.queues_.find(&dispatcher_);
       if (it != registry.queues_.end() && it->second.lock().get() == this) {
@@ -134,15 +129,7 @@ private:
 
   void onPost() {
     auto keep_alive = shared_from_this();
-    std::vector<RefcountPtr<Metric>> batch;
-    {
-      absl::MutexLock queue_lock(mutex_);
-      if (closed_) {
-        return;
-      }
-      takeChunkLockHeld(batch);
-    }
-    batch.clear();
+    drainOneChunk();
     if (!retireIfEmpty()) {
       scheduleNextIteration();
     }
@@ -150,82 +137,62 @@ private:
 
   void onNextIteration() {
     auto keep_alive = shared_from_this();
-    std::vector<RefcountPtr<Metric>> batch;
-    {
-      absl::MutexLock queue_lock(mutex_);
-      if (closed_) {
-        return;
-      }
-      takeChunkLockHeld(batch);
-    }
-    batch.clear();
+    drainOneChunk();
     if (retireIfEmpty()) {
-      if (observer_keep_alive_ != nullptr || cb_ != nullptr) {
-        auto observer_ref = std::move(observer_keep_alive_);
-        auto cb = std::move(cb_);
-        dispatcher_.unregisterEvwatchObserver(*this);
-        dispatcher_.deferredDelete(
-            std::make_unique<DeferredCleanup>(std::move(observer_ref), std::move(cb)));
-      }
+      auto observer_ref = std::move(observer_keep_alive_);
+      auto cb = std::move(cb_);
+      dispatcher_.unregisterEvwatchObserver(*this);
+      dispatcher_.deferredDelete(
+          std::make_unique<DeferredCleanup>(std::move(observer_ref), std::move(cb)));
       return;
     }
     cb_->scheduleCallbackNextIteration();
   }
 
   void scheduleNextIteration() {
+    cb_ = dispatcher_.createSchedulableCallback([this]() { onNextIteration(); });
     if (cb_ == nullptr) {
-      cb_ = dispatcher_.createSchedulableCallback([this]() { onNextIteration(); });
-      if (cb_ == nullptr) {
-        drainAllOnMainThread();
-        return;
-      }
+      drainSync();
+      return;
     }
-    if (observer_keep_alive_ == nullptr) {
-      observer_keep_alive_ = shared_from_this();
-      dispatcher_.registerEvwatchObserver(*this);
-    }
+    observer_keep_alive_ = shared_from_this();
+    dispatcher_.registerEvwatchObserver(*this);
     cb_->scheduleCallbackNextIteration();
   }
 
-  void drainAllOnMainThread() {
-    while (true) {
+  void drainSync() {
+    do {
       std::vector<RefcountPtr<Metric>> batch;
       {
         absl::MutexLock queue_lock(mutex_);
-        if (closed_) {
-          return;
-        }
         batch.swap(pending_);
       }
       batch.clear();
-      if (retireIfEmpty()) {
-        return;
-      }
-    }
+    } while (!retireIfEmpty());
   }
 
-  void takeChunkLockHeld(std::vector<RefcountPtr<Metric>>& batch)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-    const size_t count = std::min(pending_.size(), chunk_size_);
-    const size_t new_size = pending_.size() - count;
-    batch.reserve(count);
-    for (size_t i = new_size; i < pending_.size(); ++i) {
-      batch.push_back(std::move(pending_[i]));
+  void drainOneChunk() {
+    std::vector<RefcountPtr<Metric>> batch;
+    {
+      absl::MutexLock queue_lock(mutex_);
+      const size_t count = std::min(pending_.size(), chunk_size_);
+      const size_t new_size = pending_.size() - count;
+      batch.reserve(count);
+      for (size_t i = new_size; i < pending_.size(); ++i) {
+        batch.push_back(std::move(pending_[i]));
+      }
+      pending_.erase(pending_.begin() + new_size, pending_.end());
     }
-    pending_.erase(pending_.begin() + new_size, pending_.end());
+    batch.clear();
   }
 
   bool retireIfEmpty() {
     ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
     absl::MutexLock reg_lock(registry.mutex_);
     absl::MutexLock queue_lock(mutex_);
-    if (closed_) {
-      return true;
-    }
     if (!pending_.empty()) {
       return false;
     }
-    retired_ = true;
     auto it = registry.queues_.find(&dispatcher_);
     if (it != registry.queues_.end() && it->second.lock().get() == this) {
       registry.queues_.erase(it);
@@ -237,8 +204,6 @@ private:
   absl::Mutex mutex_;
   std::vector<RefcountPtr<Metric>> pending_ ABSL_GUARDED_BY(mutex_);
   size_t chunk_size_ ABSL_GUARDED_BY(mutex_);
-  bool retired_ ABSL_GUARDED_BY(mutex_){false};
-  bool closed_ ABSL_GUARDED_BY(mutex_){false};
 
   // Main-thread-only state.
   Event::SchedulableCallbackPtr cb_;
