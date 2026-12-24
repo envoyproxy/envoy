@@ -1891,9 +1891,13 @@ TEST_F(FilterTest, NewStreamAndReplyNormallyWithTracing) {
   auto active_stream = filter_->activeStreamsForTest().front();
 
   absl::flat_hash_map<std::string, std::string> final_tags;
-  EXPECT_CALL(*span, setTag(_, _))
+  EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _))
       .WillRepeatedly([&final_tags](absl::string_view key, absl::string_view value) {
         final_tags[key] = std::string(value);
+      });
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _))
+      .WillRepeatedly([&final_tags](Tracing::WellKnownTagName key, absl::string_view value) {
+        final_tags[Tracing::wellKnownTagNameToView(key)] = std::string(value);
       });
   EXPECT_CALL(*span, finishSpan());
 
@@ -1957,7 +1961,9 @@ TEST_F(FilterTest, NewStreamAndReplyNormallyWithTracingAndSamplingToTrue) {
 
   auto active_stream = filter_->activeStreamsForTest().front();
 
-  EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*span, setTag(testing::An<Tracing::WellKnownTagName>(), _))
+      .Times(testing::AnyNumber());
   EXPECT_CALL(*span, finishSpan());
 
   EXPECT_CALL(filter_callbacks_.connection_, write(BufferString("test"), false));

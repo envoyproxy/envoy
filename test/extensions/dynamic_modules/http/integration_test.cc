@@ -35,6 +35,7 @@ public:
   explicit TestTracerSpan(std::string operation) : operation_(std::move(operation)) {}
   void setOperation(absl::string_view operation) override { operation_ = std::string(operation); }
   void setTag(absl::string_view, absl::string_view) override {}
+  void setTag(Tracing::WellKnownTagName, absl::string_view) override {}
   void log(SystemTime, const std::string&) override {}
   void finishSpan() override {
     if (operation_ == "off_thread_work") {

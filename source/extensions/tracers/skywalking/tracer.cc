@@ -17,14 +17,14 @@ const Tracing::TraceContextHandler& skywalkingPropagationHeaderKey() {
 }
 
 void Span::setTag(absl::string_view name, absl::string_view value) {
-  if (name == Tracing::Tags::get().HttpUrl) {
+  if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpUrl)) {
     span_entity_->addTag(UrlTag.data(), std::string(value));
-  } else if (name == Tracing::Tags::get().HttpStatusCode) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpStatusCode)) {
     span_entity_->addTag(StatusCodeTag.data(), std::string(value));
-  } else if (name == Tracing::Tags::get().Error) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().Error)) {
     span_entity_->setErrorStatus();
     span_entity_->addTag(std::string(name), std::string(value));
-  } else if (name == Tracing::Tags::get().PeerAddress) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().PeerAddress)) {
     span_entity_->setPeer(std::string(value));
   } else {
     span_entity_->addTag(std::string(name), std::string(value));

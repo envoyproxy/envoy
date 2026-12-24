@@ -71,13 +71,13 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
     // sets the Datadog service name. The tag is kept for anyone filtering on it.
     span_->set_service_name(value);
     span_->set_tag(name, value);
-  } else if (name == Tags.Error) {
+  } else if (name == Envoy::Tracing::wellKnownTagNameToView(Tags.Error)) {
     // Envoy marks spans as containing errors by setting the "error" tag.
     // Here we translate into the dd-trace-cpp equivalent.
     if (value == Tags.True) {
       span_->set_error(true);
     }
-  } else if (name == Tags.ErrorReason) {
+  } else if (name == Envoy::Tracing::wellKnownTagNameToView(Tags.ErrorReason)) {
     // Envoy conveys information about an error by setting the "error.reason"
     // tag.
     // Here we translate into the dd-trace-cpp equivalent.

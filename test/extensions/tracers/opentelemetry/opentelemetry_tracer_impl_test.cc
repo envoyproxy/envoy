@@ -2830,6 +2830,150 @@ TEST_F(OpenTelemetryDriverTest, GrpcExporterSubMillisecondTimeoutRoundsUpToOneMs
   span->finishSpan();
 }
 
+class OpenTelemetrySemconvOptInTest : public OpenTelemetryDriverTest {
+protected:
+  Tracing::SpanPtr startSpan(absl::string_view opt_in_yaml) {
+    envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config;
+    TestUtility::loadFromYaml(absl::StrCat(R"EOF(
+grpc_service:
+  envoy_grpc:
+    cluster_name: fake-cluster
+)EOF",
+                                           opt_in_yaml),
+                              opentelemetry_config);
+    setup(opentelemetry_config);
+    return driver_->startSpan(mock_tracing_config_, request_headers_, stream_info_, operation_name_,
+                              {Tracing::Reason::Sampling, true});
+  }
+
+  Tracing::SpanPtr startSpanWithTags(absl::string_view opt_in_yaml) {
+    Tracing::SpanPtr span = startSpan(opt_in_yaml);
+    span->setTag(Tracing::Tags::get().UserAgent, "curl/8.0.1");
+    span->setTag(Tracing::Tags::get().HttpMethod, "FOO");
+    span->setTag(Tracing::Tags::get().HttpStatusCode, "503");
+    span->setTag(Tracing::Tags::get().HttpUrl, "http://test.com/");
+    span->setTag(Tracing::Tags::get().RequestSize, "10");
+    span->setTag(Tracing::Tags::get().ResponseSize, "20");
+    span->setTag(Tracing::Tags::get().RetryCount, "2");
+    span->setTag(Tracing::Tags::get().PeerAddress, "10.0.0.1:443");
+    span->setTag(Tracing::Tags::get().HttpProtocol, "HTTP/1.1");
+    return span;
+  }
+
+  static std::map<std::string, std::string> attributes(const Tracing::Span& span) {
+    std::map<std::string, std::string> result;
+    for (const auto& attribute : dynamic_cast<const Span&>(span).spanForTest().attributes()) {
+      result[attribute.key()] = attribute.value().has_int_value()
+                                    ? absl::StrCat("int ", attribute.value().int_value())
+                                    : attribute.value().string_value();
+    }
+    return result;
+  }
+
+  static ::opentelemetry::proto::trace::v1::Status::StatusCode
+  statusCode(const Tracing::Span& span) {
+    return dynamic_cast<const Span&>(span).spanForTest().status().code();
+  }
+
+  Tracing::TestTraceContextImpl request_headers_{
+      {":authority", "test.com"}, {":path", "/"}, {":method", "GET"}};
+};
+
+TEST_F(OpenTelemetrySemconvOptInTest, DefaultEmitsLegacyNames) {
+  Tracing::SpanPtr span = startSpanWithTags("");
+  EXPECT_EQ(attributes(*span), (std::map<std::string, std::string>{
+                                   {"user_agent", "curl/8.0.1"},
+                                   {"http.method", "_OTHER"},
+                                   {"http.status_code", "503"},
+                                   {"http.url", "http://test.com/"},
+                                   {"request_size", "10"},
+                                   {"response_size", "20"},
+                                   {"retry.count", "2"},
+                                   {"peer.address", "10.0.0.1:443"},
+                                   {"http.protocol", "HTTP/1.1"},
+                               }));
+  EXPECT_EQ(statusCode(*span), ::opentelemetry::proto::trace::v1::Status::STATUS_CODE_ERROR);
+}
+
+TEST_F(OpenTelemetrySemconvOptInTest, SemanticConventionNamesOnly) {
+  Tracing::SpanPtr span = startSpanWithTags(R"EOF(
+otel_semconv_stability_opt_in:
+  emit_legacy_tags: false
+  emit_semantic_convention_tags: true
+)EOF");
+  EXPECT_EQ(attributes(*span), (std::map<std::string, std::string>{
+                                   {"user_agent.original", "curl/8.0.1"},
+                                   {"http.request.method", "_OTHER"},
+                                   {"http.response.status_code", "int 503"},
+                                   {"http.url", "http://test.com/"},
+                                   {"http.request.body.size", "int 10"},
+                                   {"http.response.body.size", "int 20"},
+                                   {"http.request.resend_count", "int 2"},
+                                   {"peer.address", "10.0.0.1:443"},
+                                   {"http.protocol", "HTTP/1.1"},
+                               }));
+  EXPECT_EQ(statusCode(*span), ::opentelemetry::proto::trace::v1::Status::STATUS_CODE_ERROR);
+}
+
+TEST_F(OpenTelemetrySemconvOptInTest, UrlFullOnClientSpansOnly) {
+  mock_tracing_config_.operation_name_ = Tracing::OperationName::Egress;
+  Tracing::SpanPtr span = startSpan(R"EOF(
+otel_semconv_stability_opt_in:
+  emit_legacy_tags: false
+  emit_semantic_convention_tags: true
+)EOF");
+  span->setTag(Tracing::Tags::get().HttpUrl, "http://test.com/");
+  EXPECT_EQ(attributes(*span), (std::map<std::string, std::string>{
+                                   {"url.full", "http://test.com/"},
+                               }));
+}
+
+TEST_F(OpenTelemetrySemconvOptInTest, LegacyAndSemanticConventionNames) {
+  Tracing::SpanPtr span = startSpan(R"EOF(
+otel_semconv_stability_opt_in:
+  emit_semantic_convention_tags: true
+)EOF");
+  span->setTag(Tracing::Tags::get().UserAgent, "curl/8.0.1");
+  span->setTag(Tracing::Tags::get().HttpStatusCode, "503");
+  span->setTag(Tracing::Tags::get().HttpProtocol, "HTTP/1.1");
+  EXPECT_EQ(attributes(*span), (std::map<std::string, std::string>{
+                                   {"user_agent", "curl/8.0.1"},
+                                   {"user_agent.original", "curl/8.0.1"},
+                                   {"http.status_code", "503"},
+                                   {"http.response.status_code", "int 503"},
+                                   {"http.protocol", "HTTP/1.1"},
+                               }));
+}
+
+TEST_F(OpenTelemetrySemconvOptInTest, NoNamesStillSetsStatus) {
+  Tracing::SpanPtr span = startSpan(R"EOF(
+otel_semconv_stability_opt_in:
+  emit_legacy_tags: false
+)EOF");
+  span->setTag(Tracing::Tags::get().UserAgent, "curl/8.0.1");
+  span->setTag(Tracing::Tags::get().HttpStatusCode, "503");
+  span->setTag(Tracing::Tags::get().HttpProtocol, "HTTP/1.1");
+  span->setTag(Tracing::Tags::get().HttpUrl, "http://test.com/");
+  EXPECT_EQ(attributes(*span), (std::map<std::string, std::string>{
+                                   {"http.protocol", "HTTP/1.1"},
+                                   {"http.url", "http://test.com/"},
+                               }));
+  EXPECT_EQ(statusCode(*span), ::opentelemetry::proto::trace::v1::Status::STATUS_CODE_ERROR);
+}
+
+TEST_F(OpenTelemetrySemconvOptInTest, PlaceholderValuesSkipSemanticConventionNames) {
+  Tracing::SpanPtr span = startSpan(R"EOF(
+otel_semconv_stability_opt_in:
+  emit_semantic_convention_tags: true
+)EOF");
+  span->setTag(Tracing::Tags::get().UserAgent, "-");
+  span->setTag(Tracing::Tags::get().HttpStatusCode, "0");
+  EXPECT_EQ(attributes(*span), (std::map<std::string, std::string>{
+                                   {"user_agent", "-"},
+                                   {"http.status_code", "0"},
+                               }));
+}
+
 } // namespace OpenTelemetry
 } // namespace Tracers
 } // namespace Extensions

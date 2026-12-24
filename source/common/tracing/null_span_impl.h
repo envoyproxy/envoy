@@ -20,6 +20,7 @@ public:
   // Tracing::Span
   void setOperation(absl::string_view) override {}
   void setTag(absl::string_view, absl::string_view) override {}
+  void setTag(WellKnownTagName, absl::string_view) override {}
   void log(SystemTime, const std::string&) override {}
   void finishSpan() override {}
   void injectContext(Tracing::TraceContext&, const UpstreamContext&) override {}

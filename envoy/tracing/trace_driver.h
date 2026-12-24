@@ -7,6 +7,7 @@
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/tracing/trace_config.h"
 #include "envoy/tracing/trace_context.h"
+#include "envoy/tracing/trace_tag.h"
 
 #include "absl/strings/string_view.h"
 
@@ -83,6 +84,13 @@ public:
    * @param value the value to associate with the tag
    */
   virtual void setTag(absl::string_view name, absl::string_view value) PURE;
+
+  /**
+   * Attach a well known tag to a Span.
+   * @param name the well known name of the tag
+   * @param value the value to associate with the tag
+   */
+  virtual void setTag(WellKnownTagName name, absl::string_view value) PURE;
 
   /**
    * Attach a typed tag to a Span.

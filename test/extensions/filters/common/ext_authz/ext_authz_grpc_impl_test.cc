@@ -101,7 +101,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationOk) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzResponseNoAttributes(authz_response))));
   client_->onSuccess(std::move(check_response), span_);
@@ -144,7 +144,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationOkWithAllAtributes) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_,
               onComplete_(WhenDynamicCastTo<ResponsePtr&>(AuthzOkResponse(authz_response))));
   client_->onSuccess(std::move(check_response), span_);
@@ -173,7 +173,7 @@ TEST_F(ExtAuthzGrpcClientTest, IndifferentToInvalidHeaders) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_,
               onComplete_(WhenDynamicCastTo<ResponsePtr&>(AuthzOkResponse(authz_response))));
   client_->onSuccess(std::move(check_response), span_);
@@ -198,7 +198,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationDenied) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
   EXPECT_EQ(nullptr, headers.RequestId());
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_unauthorized")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_unauthorized")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzResponseNoAttributes(authz_response))));
 
@@ -224,7 +224,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationDeniedGrpcUnknownStatus) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
   EXPECT_EQ(nullptr, headers.RequestId());
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_unauthorized")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_unauthorized")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzResponseNoAttributes(authz_response))));
 
@@ -254,7 +254,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationDeniedWithAllAttributes) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
   EXPECT_EQ(nullptr, headers.RequestId());
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_unauthorized")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_unauthorized")));
   EXPECT_CALL(request_callbacks_,
               onComplete_(WhenDynamicCastTo<ResponsePtr&>(AuthzDeniedResponse(authz_response))));
 
@@ -288,7 +288,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationDeniedWithEmptyDeniedResponseStatus)
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
   EXPECT_EQ(nullptr, headers.RequestId());
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_unauthorized")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_unauthorized")));
   EXPECT_CALL(request_callbacks_,
               onComplete_(WhenDynamicCastTo<ResponsePtr&>(AuthzDeniedResponse(authz_response))));
 
@@ -385,7 +385,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationErrorWithAllAttributes) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
   EXPECT_EQ(nullptr, headers.RequestId());
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_error")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_error")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzErrorResponseWithAttributes(authz_response))));
 
@@ -416,7 +416,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationErrorWithEmptyErrorResponseStatus) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
   EXPECT_EQ(nullptr, headers.RequestId());
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_error")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_error")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzErrorResponseWithAttributes(authz_response))));
 
@@ -441,7 +441,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationErrorNoAttributes) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
   EXPECT_EQ(nullptr, headers.RequestId());
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_error")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_error")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzErrorResponseWithAttributes(authz_response))));
 
@@ -483,7 +483,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationOkWithDynamicMetadata) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzResponseNoAttributes(authz_response))));
   client_->onSuccess(std::move(check_response), span_);
@@ -525,7 +525,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationOkWithQueryParameters) {
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_,
               onComplete_(WhenDynamicCastTo<ResponsePtr&>(AuthzOkResponse(authz_response))));
   client_->onSuccess(std::move(check_response), span_);
@@ -585,7 +585,7 @@ ok_response:
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzOkResponse(expected_authz_response))));
   client_->onSuccess(CheckResponsePtr(std::move(check_response)), span_);
@@ -633,7 +633,7 @@ ok_response:
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzOkResponse(expected_authz_response))));
   client_->onSuccess(CheckResponsePtr(std::move(check_response)), span_);
@@ -675,7 +675,7 @@ ok_response:
   Http::TestRequestHeaderMapImpl headers;
   client_->onCreateInitialMetadata(headers);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzOkResponse(expected_authz_response))));
   client_->onSuccess(CheckResponsePtr(std::move(check_response)), span_);
@@ -688,7 +688,10 @@ TEST_F(ExtAuthzGrpcClientTest, TestGrpcClientResetOnComplete) {
   expectCallSend(request);
   client_->check(request_callbacks_, request, Tracing::NullSpan::instance(), stream_info_);
 
-  EXPECT_CALL(span_, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(span_, setTag(testing::An<absl::string_view>(), _)).Times(testing::AnyNumber());
+
+  EXPECT_CALL(span_, setTag(testing::An<Tracing::WellKnownTagName>(), _))
+      .Times(testing::AnyNumber());
   EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([this](ResponsePtr&) {
     // Synchronously destroy the client while inside onComplete()!
     client_.reset();
@@ -850,7 +853,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationOkWithRawValue) {
   expectCallSend(request);
   client_->check(request_callbacks_, request, Tracing::NullSpan::instance(), stream_info_);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
   EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([&](ResponsePtr& response) {
     EXPECT_EQ(CheckStatus::OK, response->status);
     EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Ok, response->grpc_status);
@@ -928,7 +931,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationDeniedWithRawValue) {
   expectCallSend(request);
   client_->check(request_callbacks_, request, Tracing::NullSpan::instance(), stream_info_);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_unauthorized")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_unauthorized")));
   EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([&](ResponsePtr& response) {
     EXPECT_EQ(CheckStatus::Denied, response->status);
     EXPECT_EQ(Http::Code::Unauthorized, response->status_code);
@@ -991,7 +994,7 @@ TEST_F(ExtAuthzGrpcClientTest, AuthorizationErrorWithRawValue) {
   expectCallSend(request);
   client_->check(request_callbacks_, request, Tracing::NullSpan::instance(), stream_info_);
 
-  EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_error")));
+  EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_error")));
   EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([&](ResponsePtr& response) {
     EXPECT_EQ(CheckStatus::Error, response->status);
     EXPECT_EQ(Http::Code::InternalServerError, response->status_code);
@@ -1079,7 +1082,7 @@ TEST_F(ExtAuthzGrpcClientTest, ReadRawHeaderValueDisabledByDefault) {
     expectCallSend(request);
     client_->check(request_callbacks_, request, Tracing::NullSpan::instance(), stream_info_);
 
-    EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_ok")));
+    EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_ok")));
     EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([&](ResponsePtr& response) {
       EXPECT_EQ(CheckStatus::OK, response->status);
       EXPECT_EQ(static_cast<Http::Code>(0), response->status_code);
@@ -1129,7 +1132,7 @@ TEST_F(ExtAuthzGrpcClientTest, ReadRawHeaderValueDisabledByDefault) {
     expectCallSend(request);
     client_->check(request_callbacks_, request, Tracing::NullSpan::instance(), stream_info_);
 
-    EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_unauthorized")));
+    EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_unauthorized")));
     EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([&](ResponsePtr& response) {
       EXPECT_EQ(CheckStatus::Denied, response->status);
       EXPECT_EQ(Http::Code::Unauthorized, response->status_code);
@@ -1168,7 +1171,7 @@ TEST_F(ExtAuthzGrpcClientTest, ReadRawHeaderValueDisabledByDefault) {
     expectCallSend(request);
     client_->check(request_callbacks_, request, Tracing::NullSpan::instance(), stream_info_);
 
-    EXPECT_CALL(span_, setTag(Eq("ext_authz_status"), Eq("ext_authz_error")));
+    EXPECT_CALL(span_, setTag("ext_authz_status", Eq("ext_authz_error")));
     EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([&](ResponsePtr& response) {
       EXPECT_EQ(CheckStatus::Error, response->status);
       EXPECT_EQ(Http::Code::ServiceUnavailable, response->status_code);

@@ -48,8 +48,10 @@ public:
          Random::RandomGenerator& random, Runtime::Loader& runtime, Event::Dispatcher& dispatcher,
          OpenTelemetryTracerStats tracing_stats, const ResourceConstSharedPtr resource,
          SamplerSharedPtr sampler, uint64_t max_cache_size, bool set_instrumentation_scope = true,
-         TraceContextFormats outgoing_trace_context = {
-             envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT});
+         TraceContextFormats outgoing_trace_context =
+             {envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT},
+         const envoy::config::trace::v3::OpenTelemetryConfig::OtelSemconvStabilityOptIn&
+             otel_semconv_stability_opt_in = {});
 
   void sendSpan(::opentelemetry::proto::trace::v1::Span& span);
 
@@ -71,6 +73,9 @@ public:
                              OTelSpanKind span_kind, bool preserve_headers = false);
 
   const SamplerSharedPtr& sampler() const { return sampler_; }
+
+  bool emitLegacyTags() const { return emit_legacy_tags_; }
+  bool emitSemanticConventionTags() const { return emit_semantic_convention_tags_; }
 
 private:
   /**
@@ -94,6 +99,8 @@ private:
   uint64_t max_cache_size_;
   const bool set_instrumentation_scope_{true};
   const TraceContextFormats outgoing_trace_context_;
+  const bool emit_legacy_tags_;
+  const bool emit_semantic_convention_tags_;
 };
 
 /**
@@ -109,6 +116,7 @@ public:
   // Tracing::Span functions
   void setOperation(absl::string_view /*operation*/) override;
   void setTag(absl::string_view /*name*/, absl::string_view /*value*/) override;
+  void setTag(Tracing::WellKnownTagName /*name*/, absl::string_view /*value*/) override;
   void setTypedTag(absl::string_view name, absl::string_view value,
                    Tracing::TagValueType type) override;
   void reserveTags(size_t size) override;
@@ -221,6 +229,8 @@ public:
 
 private:
   void clearSamplerAttributes();
+  absl::string_view normalizeTagValueAndUpdateStatus(absl::string_view name,
+                                                     absl::string_view value);
 
   ::opentelemetry::proto::trace::v1::Span span_;
   const StreamInfo::StreamInfo& stream_info_;

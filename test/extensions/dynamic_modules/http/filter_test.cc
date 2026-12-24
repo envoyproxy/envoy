@@ -1925,7 +1925,8 @@ TEST_P(DynamicModuleHttpLanguageTests, SpanAcrossCallbacks) {
   filter->setDecoderFilterCallbacks(callbacks);
 
   // The first event hook spawns and stores the child span. It must not be tagged or finished yet.
-  EXPECT_CALL(*child_span, setTag(_, _)).Times(0);
+  EXPECT_CALL(*child_span, setTag(testing::An<absl::string_view>(), _)).Times(0);
+  EXPECT_CALL(*child_span, setTag(testing::An<Tracing::WellKnownTagName>(), _)).Times(0);
   EXPECT_CALL(*child_span, finishSpan()).Times(0);
   EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
   EXPECT_EQ(request_headers.get_("x-span-stored"), "true");

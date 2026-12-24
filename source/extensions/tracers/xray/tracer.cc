@@ -193,29 +193,32 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
     return;
   }
 
-  if (name == Tracing::Tags::get().HttpUrl) {
+  if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpUrl)) {
     addToHttpRequestAnnotations(SpanUrl, ValueUtil::stringValue(value));
-  } else if (name == Tracing::Tags::get().HttpMethod) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpMethod)) {
     addToHttpRequestAnnotations(SpanMethod, ValueUtil::stringValue(value));
-  } else if (name == Tracing::Tags::get().UserAgent) {
-    addToHttpRequestAnnotations(Tracing::Tags::get().UserAgent, ValueUtil::stringValue(value));
-  } else if (name == Tracing::Tags::get().HttpStatusCode) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().UserAgent)) {
+    addToHttpRequestAnnotations(Tracing::wellKnownTagNameToView(Tracing::Tags::get().UserAgent),
+                                ValueUtil::stringValue(value));
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpStatusCode)) {
     uint64_t status_code;
     if (!absl::SimpleAtoi(value, &status_code)) {
-      ENVOY_LOG(debug, "{} must be a number, given: {}", Tracing::Tags::get().HttpStatusCode,
-                value);
+      ENVOY_LOG(debug, "{} must be a number, given: {}",
+                Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpStatusCode), value);
       return;
     }
     setResponseStatusCode(status_code);
-    addToHttpResponseAnnotations(Tracing::Tags::get().Status, ValueUtil::numberValue(status_code));
-  } else if (name == Tracing::Tags::get().ResponseSize) {
+    addToHttpResponseAnnotations(Tracing::wellKnownTagNameToView(Tracing::Tags::get().Status),
+                                 ValueUtil::numberValue(status_code));
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().ResponseSize)) {
     uint64_t response_size;
     if (!absl::SimpleAtoi(value, &response_size)) {
-      ENVOY_LOG(debug, "{} must be a number, given: {}", Tracing::Tags::get().ResponseSize, value);
+      ENVOY_LOG(debug, "{} must be a number, given: {}",
+                Tracing::wellKnownTagNameToView(Tracing::Tags::get().ResponseSize), value);
       return;
     }
     addToHttpResponseAnnotations(SpanContentLength, ValueUtil::numberValue(response_size));
-  } else if (name == Tracing::Tags::get().PeerAddress) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().PeerAddress)) {
     // Use PeerAddress if client_ip is not already set from the header.
     if (!hasKeyInHttpRequestAnnotations(SpanClientIp)) {
       addToHttpRequestAnnotations(SpanClientIp, ValueUtil::stringValue(value));
@@ -223,7 +226,8 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
       // the address specified in the HTTP X-Forwarded-For header.
       addToHttpRequestAnnotations(SpanXForwardedFor, ValueUtil::boolValue(false));
     }
-  } else if (name == Tracing::Tags::get().Error && value == Tracing::Tags::get().True) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().Error) &&
+             value == Tracing::Tags::get().True) {
     setServerError();
   } else {
     custom_annotations_.emplace(name, value);

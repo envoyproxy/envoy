@@ -545,6 +545,8 @@ TEST_P(DriverWithSdkTest, SpanSetTagRecordsKeyAndValue) {
   ASSERT_NE(span, nullptr);
   span->setTag("component", "proxy");
   EXPECT_EQ(span->getBaggage("component"), "proxy");
+  span->setTag(Tracing::WellKnownTagName::HttpStatusCode, "200");
+  EXPECT_EQ(span->getBaggage("http.status_code"), "200");
 }
 
 TEST_P(DriverWithSdkTest, SpanReserveTagsRecordsSize) {

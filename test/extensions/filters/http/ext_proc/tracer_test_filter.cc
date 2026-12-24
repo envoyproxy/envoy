@@ -69,6 +69,10 @@ public:
     ENVOY_LOG_MISC(trace, "TestTracer tags size: {}", tags_.size());
   }
 
+  void setTag(Tracing::WellKnownTagName name, absl::string_view value) override {
+    setTag(Tracing::wellKnownTagNameToView(name), value);
+  }
+
   void setOperation(absl::string_view operation_name) override {
     ENVOY_LOG_MISC(trace, "TestTracer setOperation: {}", operation_name);
     operation_name_ = operation_name;

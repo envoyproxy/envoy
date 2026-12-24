@@ -103,7 +103,7 @@ TEST_F(RateLimitGrpcClientTest, Basic) {
 
     response = Grpc::ResponsePtr<envoy::service::ratelimit::v3::RateLimitResponse>();
     response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OVER_LIMIT);
-    EXPECT_CALL(span_, setTag(Eq("ratelimit_status"), Eq("over_limit")));
+    EXPECT_CALL(span_, setTag("ratelimit_status", Eq("over_limit")));
     EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OverLimit, _, _, _, _, _));
     client_.onSuccess(std::move(response), span_);
   }
@@ -122,7 +122,7 @@ TEST_F(RateLimitGrpcClientTest, Basic) {
 
     response = Grpc::ResponsePtr<envoy::service::ratelimit::v3::RateLimitResponse>();
     response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
-    EXPECT_CALL(span_, setTag(Eq("ratelimit_status"), Eq("ok")));
+    EXPECT_CALL(span_, setTag("ratelimit_status", Eq("ok")));
     EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OK, _, _, _, _, _));
     client_.onSuccess(std::move(response), span_);
   }
@@ -165,7 +165,7 @@ TEST_F(RateLimitGrpcClientTest, Basic) {
 
     response = Grpc::ResponsePtr<envoy::service::ratelimit::v3::RateLimitResponse>();
     response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
-    EXPECT_CALL(span_, setTag(Eq("ratelimit_status"), Eq("ok")));
+    EXPECT_CALL(span_, setTag("ratelimit_status", Eq("ok")));
     EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OK, _, _, _, _, _));
     client_.onSuccess(std::move(response), span_);
   }
@@ -208,7 +208,7 @@ TEST_F(RateLimitGrpcClientTest, RequestWithHitsAddend) {
 
   response = Grpc::ResponsePtr<envoy::service::ratelimit::v3::RateLimitResponse>();
   response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OVER_LIMIT);
-  EXPECT_CALL(span_, setTag(Eq("ratelimit_status"), Eq("over_limit")));
+  EXPECT_CALL(span_, setTag("ratelimit_status", Eq("over_limit")));
   EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OverLimit, _, _, _, _, _));
   client_.onSuccess(std::move(response), span_);
 }
@@ -239,7 +239,7 @@ TEST_F(RateLimitGrpcClientTest, RequestWithPerDescriptorHitsAddend) {
 
   response = Grpc::ResponsePtr<envoy::service::ratelimit::v3::RateLimitResponse>();
   response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OVER_LIMIT);
-  EXPECT_CALL(span_, setTag(Eq("ratelimit_status"), Eq("over_limit")));
+  EXPECT_CALL(span_, setTag("ratelimit_status", Eq("over_limit")));
   EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OverLimit, _, _, _, _, _));
   client_.onSuccess(std::move(response), span_);
 }
@@ -276,7 +276,7 @@ TEST_F(RateLimitGrpcClientTest, RequestWithPerDescriptorIsNegativeHits) {
 
   response = Grpc::ResponsePtr<envoy::service::ratelimit::v3::RateLimitResponse>();
   response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
-  EXPECT_CALL(span_, setTag(Eq("ratelimit_status"), Eq("ok")));
+  EXPECT_CALL(span_, setTag("ratelimit_status", Eq("ok")));
   EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OK, _, _, _, _, _));
   client_.onSuccess(std::move(response), span_);
 }

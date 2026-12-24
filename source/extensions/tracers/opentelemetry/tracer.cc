@@ -65,6 +65,42 @@ void callSampler(const SamplerSharedPtr& sampler, const StreamInfo::StreamInfo& 
   }
 }
 
+struct SemanticConventionAttribute {
+  absl::string_view name;
+  bool is_int;
+};
+
+std::optional<SemanticConventionAttribute>
+semanticConventionAttribute(Tracing::WellKnownTagName name,
+                            ::opentelemetry::proto::trace::v1::Span::SpanKind span_kind) {
+  switch (name) {
+  case Tracing::WellKnownTagName::HttpMethod:
+    return SemanticConventionAttribute{"http.request.method", false};
+  case Tracing::WellKnownTagName::HttpStatusCode:
+    return SemanticConventionAttribute{"http.response.status_code", true};
+  case Tracing::WellKnownTagName::HttpUrl:
+    if (span_kind != ::opentelemetry::proto::trace::v1::Span::SPAN_KIND_CLIENT) {
+      return std::nullopt;
+    }
+    return SemanticConventionAttribute{"url.full", false};
+  case Tracing::WellKnownTagName::RequestSize:
+    return SemanticConventionAttribute{"http.request.body.size", true};
+  case Tracing::WellKnownTagName::ResponseSize:
+    return SemanticConventionAttribute{"http.response.body.size", true};
+  case Tracing::WellKnownTagName::RetryCount:
+    return SemanticConventionAttribute{"http.request.resend_count", true};
+  case Tracing::WellKnownTagName::UserAgent:
+    return SemanticConventionAttribute{"user_agent.original", false};
+  default:
+    return std::nullopt;
+  }
+}
+
+bool isPlaceholderTagValue(Tracing::WellKnownTagName name, absl::string_view value) {
+  return (name == Tracing::WellKnownTagName::UserAgent && value == "-") ||
+         (name == Tracing::WellKnownTagName::HttpStatusCode && value == "0");
+}
+
 } // namespace
 
 Span::Span(const std::string& name, const StreamInfo::StreamInfo& stream_info,
@@ -265,16 +301,41 @@ convertGrpcStatusToTraceStatusCode(::opentelemetry::proto::trace::v1::Span_SpanK
 }
 
 void Span::setTag(absl::string_view name, absl::string_view value) {
-  if (name == Tracing::Tags::get().HttpMethod) {
+  setAttribute(name, normalizeTagValueAndUpdateStatus(name, value));
+}
+
+void Span::setTag(Tracing::WellKnownTagName name, absl::string_view value) {
+  const absl::string_view legacy_name = Tracing::wellKnownTagNameToView(name);
+  value = normalizeTagValueAndUpdateStatus(legacy_name, value);
+  const std::optional<SemanticConventionAttribute> attribute =
+      semanticConventionAttribute(name, span_.kind());
+  if (!attribute.has_value() || parent_tracer_.emitLegacyTags()) {
+    setAttribute(legacy_name, value);
+  }
+  if (!attribute.has_value() || !parent_tracer_.emitSemanticConventionTags() ||
+      isPlaceholderTagValue(name, value)) {
+    return;
+  }
+  int64_t int_value;
+  if (attribute->is_int && absl::SimpleAtoi(value, &int_value)) {
+    setAttribute(attribute->name, int_value);
+  } else {
+    setAttribute(attribute->name, value);
+  }
+}
+
+absl::string_view Span::normalizeTagValueAndUpdateStatus(absl::string_view name,
+                                                         absl::string_view value) {
+  if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpMethod)) {
     static constexpr std::array<absl::string_view, 10> KnownMethods{
         "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"};
     if (std::find(KnownMethods.begin(), KnownMethods.end(), value) == KnownMethods.end()) {
       value = "_OTHER";
     }
   }
-  if (name == Tracing::Tags::get().GrpcStatusCode) {
+  if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().GrpcStatusCode)) {
     span_.mutable_status()->set_code(convertGrpcStatusToTraceStatusCode(span_.kind(), value));
-  } else if (name == Tracing::Tags::get().HttpStatusCode) {
+  } else if (name == Tracing::wellKnownTagNameToView(Tracing::Tags::get().HttpStatusCode)) {
     uint64_t status_code;
     // For HTTP status codes in the 5xx range, as well as any other code the client failed to
     // interpret, span status MUST be set to Error.
@@ -290,7 +351,7 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
       }
     }
   }
-  setAttribute(name, value);
+  return value;
 }
 
 void Span::setTypedTag(absl::string_view name, absl::string_view value,
@@ -349,11 +410,18 @@ Tracer::Tracer(OpenTelemetryTraceExporterPtr exporter, Envoy::TimeSource& time_s
                Event::Dispatcher& dispatcher, OpenTelemetryTracerStats tracing_stats,
                const ResourceConstSharedPtr resource, SamplerSharedPtr sampler,
                uint64_t max_cache_size, bool set_instrumentation_scope,
-               TraceContextFormats outgoing_trace_context)
+               TraceContextFormats outgoing_trace_context,
+               const envoy::config::trace::v3::OpenTelemetryConfig::OtelSemconvStabilityOptIn&
+                   otel_semconv_stability_opt_in)
     : exporter_(std::move(exporter)), time_source_(time_source), random_(random), runtime_(runtime),
       tracing_stats_(tracing_stats), resource_(resource), sampler_(sampler),
       max_cache_size_(max_cache_size), set_instrumentation_scope_(set_instrumentation_scope),
-      outgoing_trace_context_(std::move(outgoing_trace_context)) {
+      outgoing_trace_context_(std::move(outgoing_trace_context)),
+      emit_legacy_tags_(!otel_semconv_stability_opt_in.has_emit_legacy_tags() ||
+                        otel_semconv_stability_opt_in.emit_legacy_tags().value()),
+      emit_semantic_convention_tags_(
+          otel_semconv_stability_opt_in.has_emit_semantic_convention_tags() &&
+          otel_semconv_stability_opt_in.emit_semantic_convention_tags().value()) {
   flush_timer_ = dispatcher.createTimer([this]() -> void {
     tracing_stats_.timer_flushed_.inc();
     flushSpans();

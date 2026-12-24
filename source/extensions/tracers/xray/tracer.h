@@ -95,6 +95,9 @@ public:
    * An allowlist of keys are added to the annotations, everything else is added to the metadata.
    */
   void setTag(absl::string_view name, absl::string_view value) override;
+  void setTag(Tracing::WellKnownTagName name, absl::string_view value) override {
+    setTag(Tracing::wellKnownTagNameToView(name), value);
+  }
 
   /**
    * Sets the ID of the parent segment. This is different from the Trace ID.

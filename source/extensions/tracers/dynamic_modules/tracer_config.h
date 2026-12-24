@@ -133,6 +133,9 @@ public:
   // Tracing::Span interface.
   void setOperation(absl::string_view operation) override;
   void setTag(absl::string_view name, absl::string_view value) override;
+  void setTag(Tracing::WellKnownTagName name, absl::string_view value) override {
+    setTag(Tracing::wellKnownTagNameToView(name), value);
+  }
   void reserveTags(size_t size) override;
   void log(SystemTime timestamp, const std::string& event) override;
   void finishSpan() override;

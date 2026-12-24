@@ -2,6 +2,8 @@
 
 #include <string>
 
+#include "envoy/tracing/trace_tag.h"
+
 #include "source/common/singleton/const_singleton.h"
 
 namespace Envoy {
@@ -13,49 +15,49 @@ namespace Tracing {
 class TracingTagValues {
 public:
   // OpenTracing standard tag names.
-  const std::string Component = "component";
-  const std::string DbInstance = "db.instance";
-  const std::string DbStatement = "db.statement";
-  const std::string DbUser = "db.user";
-  const std::string DbType = "db.type";
-  const std::string Error = "error";
-  const std::string HttpMethod = "http.method";
-  const std::string HttpStatusCode = "http.status_code";
-  const std::string HttpUrl = "http.url";
-  const std::string MessageBusDestination = "message_bus.destination";
+  const WellKnownTagName Component = WellKnownTagName::Component;
+  const WellKnownTagName DbInstance = WellKnownTagName::DbInstance;
+  const WellKnownTagName DbStatement = WellKnownTagName::DbStatement;
+  const WellKnownTagName DbUser = WellKnownTagName::DbUser;
+  const WellKnownTagName DbType = WellKnownTagName::DbType;
+  const WellKnownTagName Error = WellKnownTagName::Error;
+  const WellKnownTagName HttpMethod = WellKnownTagName::HttpMethod;
+  const WellKnownTagName HttpStatusCode = WellKnownTagName::HttpStatusCode;
+  const WellKnownTagName HttpUrl = WellKnownTagName::HttpUrl;
+  const WellKnownTagName MessageBusDestination = WellKnownTagName::MessageBusDestination;
   // Downstream remote address for the downstream span and upstream remote address for the upstream
   // span.
-  const std::string PeerAddress = "peer.address";
-  const std::string PeerHostname = "peer.hostname";
-  const std::string PeerIpv4 = "peer.ipv4";
-  const std::string PeerIpv6 = "peer.ipv6";
-  const std::string PeerPort = "peer.port";
-  const std::string PeerService = "peer.service";
-  const std::string SpanKind = "span.kind";
+  const WellKnownTagName PeerAddress = WellKnownTagName::PeerAddress;
+  const WellKnownTagName PeerHostname = WellKnownTagName::PeerHostname;
+  const WellKnownTagName PeerIpv4 = WellKnownTagName::PeerIpv4;
+  const WellKnownTagName PeerIpv6 = WellKnownTagName::PeerIpv6;
+  const WellKnownTagName PeerPort = WellKnownTagName::PeerPort;
+  const WellKnownTagName PeerService = WellKnownTagName::PeerService;
+  const WellKnownTagName SpanKind = WellKnownTagName::SpanKind;
 
   // Non-standard tag names.
-  const std::string DownstreamCluster = "downstream_cluster";
-  const std::string ErrorReason = "error.reason";
-  const std::string GrpcAuthority = "grpc.authority";
-  const std::string GrpcContentType = "grpc.content_type";
-  const std::string GrpcMessage = "grpc.message";
-  const std::string GrpcPath = "grpc.path";
-  const std::string GrpcStatusCode = "grpc.status_code";
-  const std::string GrpcTimeout = "grpc.timeout";
-  const std::string GuidXClientTraceId = "guid:x-client-trace-id";
-  const std::string GuidXRequestId = "guid:x-request-id";
-  const std::string HttpProtocol = "http.protocol";
-  const std::string NodeId = "node_id";
-  const std::string RequestSize = "request_size";
-  const std::string ResponseFlags = "response_flags";
-  const std::string ResponseSize = "response_size";
-  const std::string RetryCount = "retry.count";
-  const std::string Status = "status";
-  const std::string UpstreamAddress = "upstream_address";
-  const std::string UpstreamCluster = "upstream_cluster";
-  const std::string UpstreamClusterName = "upstream_cluster.name";
-  const std::string UserAgent = "user_agent";
-  const std::string Zone = "zone";
+  const WellKnownTagName DownstreamCluster = WellKnownTagName::DownstreamCluster;
+  const WellKnownTagName ErrorReason = WellKnownTagName::ErrorReason;
+  const WellKnownTagName GrpcAuthority = WellKnownTagName::GrpcAuthority;
+  const WellKnownTagName GrpcContentType = WellKnownTagName::GrpcContentType;
+  const WellKnownTagName GrpcMessage = WellKnownTagName::GrpcMessage;
+  const WellKnownTagName GrpcPath = WellKnownTagName::GrpcPath;
+  const WellKnownTagName GrpcStatusCode = WellKnownTagName::GrpcStatusCode;
+  const WellKnownTagName GrpcTimeout = WellKnownTagName::GrpcTimeout;
+  const WellKnownTagName GuidXClientTraceId = WellKnownTagName::GuidXClientTraceId;
+  const WellKnownTagName GuidXRequestId = WellKnownTagName::GuidXRequestId;
+  const WellKnownTagName HttpProtocol = WellKnownTagName::HttpProtocol;
+  const WellKnownTagName NodeId = WellKnownTagName::NodeId;
+  const WellKnownTagName RequestSize = WellKnownTagName::RequestSize;
+  const WellKnownTagName ResponseFlags = WellKnownTagName::ResponseFlags;
+  const WellKnownTagName ResponseSize = WellKnownTagName::ResponseSize;
+  const WellKnownTagName RetryCount = WellKnownTagName::RetryCount;
+  const WellKnownTagName Status = WellKnownTagName::Status;
+  const WellKnownTagName UpstreamAddress = WellKnownTagName::UpstreamAddress;
+  const WellKnownTagName UpstreamCluster = WellKnownTagName::UpstreamCluster;
+  const WellKnownTagName UpstreamClusterName = WellKnownTagName::UpstreamClusterName;
+  const WellKnownTagName UserAgent = WellKnownTagName::UserAgent;
+  const WellKnownTagName Zone = WellKnownTagName::Zone;
 
   // Tag values.
   const std::string Canceled = "canceled";
