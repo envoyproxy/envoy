@@ -44,6 +44,7 @@ envoy_cc_library(
         "//envoy/stats:stats_macros",
         "//envoy/stream_info:filter_state_interface",
         "//envoy/tracing:trace_driver_interface",
+        "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",
         "//source/common/common:base64_lib",
         "//source/common/common:logger_lib",
