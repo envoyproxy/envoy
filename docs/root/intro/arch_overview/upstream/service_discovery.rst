@@ -34,7 +34,7 @@ from the result Envoy assumes it no longer exists and will drain traffic from an
 connection pools. Consequently, if a successful DNS resolution returns 0 hosts, Envoy will assume
 that the cluster does not have any hosts, unless the DNS cluster extension's
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
-keeps the endpoint's current hosts for the hold, as
+keeps the endpoint's current hosts for a configured hold, as
 :ref:`DNS answers with no addresses <arch_overview_service_discovery_dns_empty_response_hold>`
 describes. Note that Envoy never synchronously resolves DNS in the forwarding path. At the expense
 of eventual consistency, there is never a worry of blocking on a long running DNS query.

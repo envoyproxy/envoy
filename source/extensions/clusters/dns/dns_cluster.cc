@@ -31,15 +31,19 @@ DnsClusterFactory::createClusterWithConfig(
 
   // TODO(agrawroh): Apply empty_response_hold_time to logical DNS too if its users need it. A
   // logical DNS cluster that sets it ignores it today, so that change needs a runtime guard.
-  if (proto_config.has_empty_response_hold_time() &&
-      (proto_config.all_addresses_in_single_endpoint() ||
-       !Runtime::runtimeFeatureEnabled(
-           "envoy.reloadable_features.enable_new_dns_implementation"))) {
-    ENVOY_LOG(warn,
-              "cluster '{}': empty_response_hold_time only takes effect for strict DNS with "
-              "envoy.reloadable_features.enable_new_dns_implementation; it is ignored for this "
-              "cluster",
-              cluster.name());
+  if (proto_config.has_empty_response_hold_time()) {
+    if (proto_config.all_addresses_in_single_endpoint()) {
+      ENVOY_LOG(warn,
+                "cluster '{}': empty_response_hold_time is ignored for this cluster, since it "
+                "takes effect only for strict DNS and this is logical DNS",
+                cluster.name());
+    } else if (!Runtime::runtimeFeatureEnabled(
+                   "envoy.reloadable_features.enable_new_dns_implementation")) {
+      ENVOY_LOG(warn,
+                "cluster '{}': empty_response_hold_time is ignored for this cluster, since it "
+                "takes effect only with envoy.reloadable_features.enable_new_dns_implementation",
+                cluster.name());
+    }
   }
 
   if (proto_config.has_skip_draining_on_resolution() &&
@@ -363,8 +367,8 @@ absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDn
 }
 
 bool DnsClusterImpl::ResolveTarget::holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) {
-  if (parent_.empty_response_hold_time_.count() == 0 || !parsed.address_list.empty() ||
-      hosts_.empty()) {
+  if (parent_.empty_response_hold_time_.count() == 0 || parent_.all_addresses_in_single_endpoint_ ||
+      !parsed.address_list.empty() || hosts_.empty()) {
     return false;
   }
   const MonotonicTime now = time_source_.monotonicTime();
@@ -444,7 +448,8 @@ void DnsClusterImpl::ResolveTarget::startResolve() {
           const ParsedDnsResponse parsed = parseDnsResponse(response);
           absl::Status update_status = absl::OkStatus();
           if (holdHostsOnEmptyResponse(parsed)) {
-            ENVOY_LOG(debug, "DNS response for {} has no addresses, keeping {} hosts for {} ms",
+            ENVOY_LOG(debug,
+                      "DNS response for {} has no addresses, keeping {} hosts for up to {} ms more",
                       dns_address_, hosts_.size(),
                       std::chrono::duration_cast<std::chrono::milliseconds>(
                           parent_.empty_response_hold_time_ -

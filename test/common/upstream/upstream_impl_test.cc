@@ -8497,22 +8497,26 @@ TEST_P(StrictDnsClusterImplParamTest, WarnEmptyResponseHoldTimeWhereIgnored) {
                                                              false);
 
   // Strict DNS takes the field with the new implementation. Logical DNS ignores it, and the older
-  // implementation ignores it for both.
+  // implementation ignores it for both, and the warning names the reason.
   for (const bool logical : {false, true}) {
     const std::string yaml = fmt::format(yaml_template, logical, "empty_response_hold_time: 30s");
     if (std::string(GetParam()) == "true" && !logical) {
-      EXPECT_LOG_NOT_CONTAINS("warn", "empty_response_hold_time only takes effect", {
+      EXPECT_LOG_NOT_CONTAINS("warn", "empty_response_hold_time is ignored", {
         auto cluster =
             *createStrictDnsCluster(parseClusterFromV3Yaml(yaml), factory_context, dns_resolver_);
       });
     } else {
-      EXPECT_LOG_CONTAINS("warn", "empty_response_hold_time only takes effect", {
-        auto cluster =
-            *createStrictDnsCluster(parseClusterFromV3Yaml(yaml), factory_context, dns_resolver_);
-      });
+      EXPECT_LOG_CONTAINS("warn",
+                          logical ? "takes effect only for strict DNS and this is logical DNS"
+                                  : "takes effect only with "
+                                    "envoy.reloadable_features.enable_new_dns_implementation",
+                          {
+                            auto cluster = *createStrictDnsCluster(parseClusterFromV3Yaml(yaml),
+                                                                   factory_context, dns_resolver_);
+                          });
     }
     // Without the field there is nothing to warn about.
-    EXPECT_LOG_NOT_CONTAINS("warn", "empty_response_hold_time only takes effect", {
+    EXPECT_LOG_NOT_CONTAINS("warn", "empty_response_hold_time is ignored", {
       auto cluster =
           *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, logical, "")),
                                   factory_context, dns_resolver_);
@@ -8956,7 +8960,7 @@ TEST_F(DnsEmptyResponseHoldTest, LogicalDnsIgnoresHold) {
     // A failure reschedules by the failure backoff, below 1s and then below 2s, rather than at the
     // 5s refresh rate.
     EXPECT_CALL(*resolvers_[0]->timer_,
-                enableTimer(testing::Lt(std::chrono::milliseconds(2000)), _));
+                enableTimer(testing::Lt(std::chrono::milliseconds(1000 << i)), _));
     resolvers_[0]->dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
                                  TestUtility::makeDnsResponse({}));
   }
