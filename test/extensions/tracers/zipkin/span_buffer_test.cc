@@ -345,11 +345,7 @@ TEST(ZipkinSpanBufferTest, SerializeSpan) {
   EXPECT_EQ(withDefaultTimestampAndDuration("{"
                                             R"("spans":[{)"
                                             R"("traceId":"AAAAAAAAAAE=",)"
-#ifdef ABSL_IS_BIG_ENDIAN
                                             R"("id":"AAAAAAAAAAE=",)"
-#else
-                                            R"("id":"AQAAAAAAAAA=",)"
-#endif
                                             R"("kind":"CLIENT",)"
                                             R"("timestamp":"ANNOTATION_TEST_TIMESTAMP",)"
                                             R"("duration":"DEFAULT_TEST_DURATION",)"
@@ -368,11 +364,7 @@ TEST(ZipkinSpanBufferTest, SerializeSpan) {
                 "{"
                 R"("spans":[{)"
                 R"("traceId":"AAAAAAAAAAE=",)"
-#ifdef ABSL_IS_BIG_ENDIAN
                 R"("id":"AAAAAAAAAAE=",)"
-#else
-                R"("id":"AQAAAAAAAAA=",)"
-#endif
                 R"("kind":"CLIENT",)"
                 R"("timestamp":"ANNOTATION_TEST_TIMESTAMP",)"
                 R"("duration":"DEFAULT_TEST_DURATION",)"
@@ -391,11 +383,7 @@ TEST(ZipkinSpanBufferTest, SerializeSpan) {
   EXPECT_EQ(withDefaultTimestampAndDuration("{"
                                             R"("spans":[{)"
                                             R"("traceId":"AAAAAAAAAAE=",)"
-#ifdef ABSL_IS_BIG_ENDIAN
                                             R"("id":"AAAAAAAAAAE=",)"
-#else
-                                            R"("id":"AQAAAAAAAAA=",)"
-#endif
                                             R"("kind":"CLIENT",)"
                                             R"("timestamp":"ANNOTATION_TEST_TIMESTAMP",)"
                                             R"("duration":"DEFAULT_TEST_DURATION",)"
@@ -407,11 +395,7 @@ TEST(ZipkinSpanBufferTest, SerializeSpan) {
                                             R"("response_size":"DEFAULT_TEST_DURATION"}},)"
                                             R"({)"
                                             R"("traceId":"AAAAAAAAAAE=",)"
-#ifdef ABSL_IS_BIG_ENDIAN
                                             R"("id":"AAAAAAAAAAE=",)"
-#else
-                                            R"("id":"AQAAAAAAAAA=",)"
-#endif
                                             R"("kind":"SERVER",)"
                                             R"("timestamp":"ANNOTATION_TEST_TIMESTAMP",)"
                                             R"("duration":"DEFAULT_TEST_DURATION",)"
@@ -430,11 +414,7 @@ TEST(ZipkinSpanBufferTest, SerializeSpan) {
   EXPECT_EQ(withDefaultTimestampAndDuration("{"
                                             R"("spans":[{)"
                                             R"("traceId":"AAAAAAAAAAE=",)"
-#ifdef ABSL_IS_BIG_ENDIAN
                                             R"("id":"AAAAAAAAAAE=",)"
-#else
-                                            R"("id":"AQAAAAAAAAA=",)"
-#endif
                                             R"("kind":"CLIENT",)"
                                             R"("timestamp":"ANNOTATION_TEST_TIMESTAMP",)"
                                             R"("duration":"DEFAULT_TEST_DURATION",)"
@@ -446,11 +426,7 @@ TEST(ZipkinSpanBufferTest, SerializeSpan) {
                                             R"("response_size":"DEFAULT_TEST_DURATION"}},)"
                                             R"({)"
                                             R"("traceId":"AAAAAAAAAAE=",)"
-#ifdef ABSL_IS_BIG_ENDIAN
                                             R"("id":"AAAAAAAAAAE=",)"
-#else
-                                            R"("id":"AQAAAAAAAAA=",)"
-#endif
                                             R"("kind":"SERVER",)"
                                             R"("timestamp":"ANNOTATION_TEST_TIMESTAMP",)"
                                             R"("duration":"DEFAULT_TEST_DURATION",)"
@@ -462,6 +438,28 @@ TEST(ZipkinSpanBufferTest, SerializeSpan) {
                                             R"("response_size":"DEFAULT_TEST_DURATION"})"
                                             "}]}"),
             serializedMessageToJson<zipkin::proto3::ListOfSpans>(buffer6.serialize()));
+}
+
+TEST(ZipkinSpanBufferTest, SerializeSpanBigEndianIds) {
+  Event::SimulatedTimeSystem simulated_time_system;
+  EmptyTracer tracer;
+  Span span(simulated_time_system, tracer);
+  span.setTraceIdHigh(0x0102030405060708ULL);
+  span.setTraceId(0x090a0b0c0d0e0f10ULL);
+  span.setId(0x1122334455667788ULL);
+  span.setParentId(0x99aabbccddeeff00ULL);
+  span.setAnnotations({createAnnotation("cs", IpType::V4)});
+
+  SpanBuffer buffer(envoy::config::trace::v3::ZipkinConfig::HTTP_PROTO, true, 1);
+  ASSERT_TRUE(buffer.addSpan(std::move(span)));
+
+  zipkin::proto3::ListOfSpans spans;
+  ASSERT_TRUE(spans.ParseFromString(buffer.serialize()));
+  ASSERT_EQ(1, spans.spans_size());
+  EXPECT_EQ(std::string("\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10", 16),
+            spans.spans(0).trace_id());
+  EXPECT_EQ(std::string("\x11\x22\x33\x44\x55\x66\x77\x88", 8), spans.spans(0).id());
+  EXPECT_EQ(std::string("\x99\xaa\xbb\xcc\xdd\xee\xff\x00", 8), spans.spans(0).parent_id());
 }
 
 TEST(ZipkinSpanBufferTest, TestSerializeTimestampInTheFuture) {

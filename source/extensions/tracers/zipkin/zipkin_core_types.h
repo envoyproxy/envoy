@@ -441,7 +441,7 @@ public:
   /**
    * @return the span's id as a byte string.
    */
-  const std::string idAsByteString() const { return Util::toByteString(id_); }
+  const std::string idAsByteString() const { return Util::toBigEndianByteString(id_); }
 
   /**
    * @return the span's name.
@@ -465,7 +465,7 @@ public:
    */
   const std::string parentIdAsByteString() const {
     ASSERT(parent_id_);
-    return Util::toByteString(parent_id_.value());
+    return Util::toBigEndianByteString(parent_id_.value());
   }
 
   /**
