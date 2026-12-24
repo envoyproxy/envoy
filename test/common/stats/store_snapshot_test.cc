@@ -635,10 +635,10 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
 
     testing::MockFunction<void()> destroy_cb;
     auto* schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher, &destroy_cb);
-    EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration()).Times(1);
-    EXPECT_CALL(dispatcher, registerEvwatchObserver(_)).Times(1);
-    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_)).Times(1);
-    EXPECT_CALL(dispatcher, deferredDelete_(_)).Times(1);
+    EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration());
+    EXPECT_CALL(dispatcher, registerEvwatchObserver(_));
+    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_));
+    EXPECT_CALL(dispatcher, deferredDelete_(_));
 
     Event::PostCb chunk1 = std::move(posted.back());
     posted.pop_back();
@@ -650,7 +650,7 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     schedulable_cb->invokeCallback();
     EXPECT_THAT(counterNames(), IsEmpty());
     EXPECT_FALSE(schedulable_cb->enabled());
-    EXPECT_CALL(destroy_cb, Call()).Times(1);
+    EXPECT_CALL(destroy_cb, Call());
     dispatcher.clearDeferredDeleteList();
   }
 
@@ -670,9 +670,9 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     testing::MockFunction<void()> destroy_cb;
     auto* schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher, &destroy_cb);
     EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration()).Times(2);
-    EXPECT_CALL(dispatcher, registerEvwatchObserver(_)).Times(1);
-    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_)).Times(1);
-    EXPECT_CALL(dispatcher, deferredDelete_(_)).Times(1);
+    EXPECT_CALL(dispatcher, registerEvwatchObserver(_));
+    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_));
+    EXPECT_CALL(dispatcher, deferredDelete_(_));
 
     Event::PostCb chunk1 = std::move(posted.back());
     posted.pop_back();
@@ -693,7 +693,7 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     schedulable_cb->invokeCallback();
     EXPECT_THAT(counterNames(), IsEmpty());
     EXPECT_FALSE(schedulable_cb->enabled());
-    EXPECT_CALL(destroy_cb, Call()).Times(1);
+    EXPECT_CALL(destroy_cb, Call());
     dispatcher.clearDeferredDeleteList();
   }
 
@@ -711,7 +711,7 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     testing::MockFunction<void()> destroy_cb;
     auto* schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher, &destroy_cb);
     Event::Evwatch::Observer* observer = nullptr;
-    EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration()).Times(1);
+    EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration());
     EXPECT_CALL(dispatcher, registerEvwatchObserver(_))
         .WillOnce([&observer](Event::Evwatch::Observer& obs) { observer = &obs; });
 
@@ -721,7 +721,7 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     EXPECT_EQ(3, counterNames().size());
     ASSERT_NE(nullptr, observer);
 
-    EXPECT_CALL(destroy_cb, Call()).Times(1);
+    EXPECT_CALL(destroy_cb, Call());
     observer->onClose();
     EXPECT_THAT(counterNames(), IsEmpty());
   }
