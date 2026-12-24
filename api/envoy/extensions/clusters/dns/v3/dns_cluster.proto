@@ -108,22 +108,18 @@ message DnsCluster {
   // frequently, e.g. for load balancing. If false, the logical host is replaced by a new host
   // whenever the resolved addresses change, which drains the connection pools of the old host,
   // so that connections to addresses that are no longer resolved are drained as well.
-  // Either way, a resolution with no addresses removes the host once a configured
-  // :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
-  // has passed.
   // Defaults to true.
   google.protobuf.BoolValue skip_draining_on_resolution = 11;
 
-  // If set, an endpoint keeps its hosts through DNS resolutions that complete with no addresses,
-  // such as an NXDOMAIN or a NODATA answer from c-ares, until this much time has passed since the
-  // first of them. The first such resolution after that removes the hosts, by the host removal
-  // rules for strict DNS and at once for logical DNS, and a resolution that returns addresses ends
-  // the hold. A failed resolution keeps the hosts whether or not this is set. This applies to
-  // strict and logical DNS alike. Logical DNS keeps its host through such resolutions when this is
-  // unset, so for logical DNS it bounds that and counts each such resolution as a success rather
-  // than a failure. It takes effect only when
-  // ``envoy.reloadable_features.enable_new_dns_implementation`` is true, and must be at least 1ms.
-  // See
+  // Only takes effect when
+  // :ref:`all_addresses_in_single_endpoint <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.all_addresses_in_single_endpoint>`
+  // is false. If set, a strict DNS endpoint keeps its hosts through DNS resolutions that complete
+  // with no addresses, such as an NXDOMAIN or a NODATA answer from c-ares, until this much time has
+  // passed since the first of them. The first such resolution after that removes the hosts by the
+  // host removal rules, and a resolution that returns addresses ends the hold. A failed resolution
+  // keeps the hosts whether or not this is set. It is ignored, with a warning when the cluster is
+  // created, for logical DNS and when ``envoy.reloadable_features.enable_new_dns_implementation``
+  // is false. It must be at least 1ms. See
   // :ref:`DNS answers with no addresses <arch_overview_service_discovery_dns_empty_response_hold>`.
   google.protobuf.Duration empty_response_hold_time = 12
       [(validate.rules).duration = {gte {nanos: 1000000}}];

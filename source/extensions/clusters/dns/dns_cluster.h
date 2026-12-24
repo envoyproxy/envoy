@@ -74,7 +74,7 @@ private:
     ParsedDnsResponse parseDnsResponse(const std::list<Network::DnsResponse>& response);
     absl::Status updateLogicalDnsHosts(const ParsedDnsResponse& parsed);
     absl::Status updateStrictDnsHosts(const ParsedDnsResponse& parsed);
-    // True when a response with no addresses arrives while there are hosts and within
+    // True when a strict DNS response with no addresses arrives while there are hosts and within
     // empty_response_hold_time of the first such response since the last one with addresses, so
     // the hosts stay as they are. The first such response starts the hold.
     bool holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed);

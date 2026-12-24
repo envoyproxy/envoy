@@ -29,10 +29,13 @@ DnsClusterFactory::createClusterWithConfig(
 
   RETURN_IF_NOT_OK(dns_resolver_or_error.status());
 
+  // TODO(agrawroh): Apply empty_response_hold_time to logical DNS too if its users need it.
   if (proto_config.has_empty_response_hold_time() &&
-      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_new_dns_implementation")) {
+      (proto_config.all_addresses_in_single_endpoint() ||
+       !Runtime::runtimeFeatureEnabled(
+           "envoy.reloadable_features.enable_new_dns_implementation"))) {
     ENVOY_LOG(warn,
-              "cluster '{}': empty_response_hold_time only takes effect with "
+              "cluster '{}': empty_response_hold_time only takes effect for strict DNS with "
               "envoy.reloadable_features.enable_new_dns_implementation; it is ignored for this "
               "cluster",
               cluster.name());
@@ -294,10 +297,8 @@ bool DnsClusterImpl::ResolveTarget::isSuccessfulResponse(
     const std::list<Network::DnsResponse>& response,
     const Network::DnsResolver::ResolutionStatus& status) {
   if (parent_.all_addresses_in_single_endpoint_) {
-    // Logical DNS doesn't accept empty responses, unless empty_response_hold_time bounds how long
-    // its host outlives them.
-    return status == Network::DnsResolver::ResolutionStatus::Completed &&
-           (!response.empty() || parent_.empty_response_hold_time_.count() > 0);
+    // Logical DNS doesn't accept empty responses.
+    return status == Network::DnsResolver::ResolutionStatus::Completed && !response.empty();
   } else {
     // For Strict DNS, an empty response just means no available hosts.
     return status == Network::DnsResolver::ResolutionStatus::Completed;
@@ -332,22 +333,6 @@ DnsClusterImpl::ResolveTarget::parseDnsResponse(const std::list<Network::DnsResp
 }
 
 absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDnsResponse& parsed) {
-  if (parsed.address_list.empty()) {
-    // Only empty_response_hold_time lets logical DNS accept a response with no addresses, and this
-    // one is not held, so the logical host goes.
-    if (logical_host_ == nullptr) {
-      parent_.info_->configUpdateStats().update_no_rebuild_.inc();
-      return absl::OkStatus();
-    }
-    ENVOY_LOG(debug, "DNS hosts have changed for {}", dns_address_);
-    HostVector previous_hosts;
-    previous_hosts.swap(hosts_);
-    logical_host_.reset();
-    logic_dns_cached_address_.reset();
-    logic_dns_cached_address_list_.clear();
-    parent_.updateAllHosts({}, previous_hosts, locality_lb_endpoints_.priority());
-    return absl::OkStatus();
-  }
   ASSERT(parsed.primary_address != nullptr);
   if (logic_dns_cached_address_ != nullptr &&
       *parsed.primary_address == *logic_dns_cached_address_ &&
@@ -377,8 +362,8 @@ absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDn
 }
 
 bool DnsClusterImpl::ResolveTarget::holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) {
-  if (parent_.empty_response_hold_time_.count() == 0 || !parsed.address_list.empty() ||
-      hosts_.empty()) {
+  if (parent_.empty_response_hold_time_.count() == 0 || parent_.all_addresses_in_single_endpoint_ ||
+      !parsed.address_list.empty() || hosts_.empty()) {
     return false;
   }
   const MonotonicTime now = time_source_.monotonicTime();

@@ -68,16 +68,8 @@ Logical DNS uses a similar asynchronous resolution mechanism to strict DNS. Howe
 strictly taking the results of the DNS query and assuming that they comprise the entire upstream
 cluster, a logical DNS cluster only uses the first IP address returned *when a new connection needs
 to be initiated*. Thus, a single logical connection pool may contain physical connections to a
-variety of different upstream hosts. Connections are not drained when the resolved addresses
-change, unless the DNS cluster extension's
-:ref:`skip_draining_on_resolution <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.skip_draining_on_resolution>`
-is false in the new DNS implementation, and are not drained on a DNS resolution that completes with
-no addresses, unless its
-:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
-is set in the new DNS implementation, in which case the first such resolution after the hold removes
-the host and drains its connections, as
-:ref:`DNS answers with no addresses <arch_overview_service_discovery_dns_empty_response_hold>`
-describes.
+variety of different upstream hosts. Connections are never drained,
+including on a successful DNS resolution that returns 0 hosts.
 
 This service discovery type is
 optimal for large scale web services that must be accessed via DNS. Such services typically use
@@ -97,9 +89,6 @@ defaults to 5000ms if not specified. The :ref:`dns_failure_refresh_rate <envoy_v
 controls the refresh frequency during failures, and, if not configured, the DNS refresh rate will be used.
 
 DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*.
-It also emits *update_empty* for a resolution with no addresses that
-:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
-holds.
 
 .. _arch_overview_service_discovery_types_original_destination:
 
@@ -206,8 +195,7 @@ DNS answers with no addresses
 
 The DNS cluster extension's
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
-lets a strict or logical DNS endpoint keep its hosts through DNS resolutions that complete with no
-addresses. The hold starts with the first such resolution while the endpoint has hosts, so it holds
+lets a strict DNS endpoint keep its hosts through DNS resolutions that complete with no addresses. The hold starts with the first such resolution while the endpoint has hosts, so it holds
 at least one such resolution whatever the refresh rate or the TTL. Until the hold has passed, each
 such resolution keeps the hosts and counts *update_success* and *update_empty*, so a rising
 *update_empty* shows a hold in progress. The first such resolution that completes after the hold
@@ -222,22 +210,7 @@ a failed resolution, so the hosts stay with no time limit, though getaddrinfo st
 no addresses when the name has addresses only outside
 :ref:`dns_lookup_family <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.dns_lookup_family>`.
 
-Without the field, strict DNS removes the hosts on the first resolution with no addresses, by the
-host removal rules below, and logical DNS keeps its host, counts such a resolution as
-*update_failure* and schedules the next one at
-:ref:`dns_failure_refresh_rate <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.dns_failure_refresh_rate>`.
-With the field set, logical DNS treats such a resolution as strict DNS does, as a success that
-counts *update_success* and schedules the next resolution at the refresh rate, so for logical DNS
-the field bounds how long the host outlives such resolutions. Once the hold has passed it removes
-its host at once, whatever
-:ref:`skip_draining_on_resolution <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.skip_draining_on_resolution>`
-or health checking says, which is an exception to the health checking rules of
-:ref:`eventually consistent service discovery <arch_overview_service_discovery_eventually_consistent>`,
-and builds a new host on the next resolution that returns addresses. Since such resolutions no
-longer count *update_failure*, watch the membership statistics, such as *membership_total*, for the
-removal.
-
-Strict DNS removes hosts as it removes any host that leaves DNS. With active health checking, a
+Strict DNS removes the hosts as it removes any host that leaves DNS. With active health checking, a
 host that still passes its checks stays until it fails them and the next resolution completes,
 unless
 :ref:`ignore_health_on_host_removal <envoy_v3_api_field_config.cluster.v3.Cluster.ignore_health_on_host_removal>`
@@ -246,7 +219,8 @@ is set.
 The hold lives with the cluster, so anything that rebuilds the cluster, such as a change to any of
 its fields or a restart, starts it with no hosts, and a rebuild while DNS returns no addresses
 leaves the endpoint empty. Change the cluster, or roll it back, while DNS returns addresses. The
-field is ignored, with a warning when the cluster is created, when
+field is ignored, with a warning when the cluster is created, for logical DNS, which keeps its host
+through such resolutions without it, and when
 ``envoy.reloadable_features.enable_new_dns_implementation`` is false, and that flag takes effect
 only for clusters created after it changes.
 
