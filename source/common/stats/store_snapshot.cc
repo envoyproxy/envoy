@@ -1,5 +1,6 @@
 #include "source/common/stats/store_snapshot.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace Envoy {
@@ -22,6 +23,22 @@ void forEachStat(const Store& store, SizeFn size_fn, StatFn<TextReadout> stat_fn
   store.forEachTextReadout(std::move(size_fn), std::move(stat_fn));
 }
 
+// Releases up to `chunk_size` stats from the tail of `remaining` in one main-thread post callback,
+// re-posting any remainder so per-callback work stays bounded and other queued posts, active
+// callbacks, and watchdog touches can interleave between chunks.
+template <class StatType>
+void postReleaseChunk(std::vector<RefcountPtr<StatType>>&& remaining,
+                      Event::Dispatcher& main_thread_dispatcher, size_t chunk_size) {
+  main_thread_dispatcher.post(
+      [remaining = std::move(remaining), &main_thread_dispatcher, chunk_size]() mutable {
+        const size_t new_size = remaining.size() > chunk_size ? remaining.size() - chunk_size : 0;
+        remaining.erase(remaining.begin() + new_size, remaining.end());
+        if (!remaining.empty()) {
+          postReleaseChunk(std::move(remaining), main_thread_dispatcher, chunk_size);
+        }
+      });
+}
+
 } // namespace
 
 template <class StatType> StatSnapshot<StatType>::StatSnapshot(const Store& store) {
@@ -34,7 +51,10 @@ template <class StatType> StatSnapshot<StatType>::StatSnapshot(const Store& stor
 }
 
 template <class StatType>
-size_t StatSnapshot<StatType>::releaseOnMainThread(Event::Dispatcher& main_thread_dispatcher) {
+size_t StatSnapshot<StatType>::releaseOnMainThread(Event::Dispatcher& main_thread_dispatcher,
+                                                   size_t chunk_size) {
+  ASSERT(chunk_size > 0);
+  const size_t effective_chunk_size = std::max<size_t>(chunk_size, 1);
   std::vector<RefcountPtr<StatType>> maybe_last;
   for (RefcountPtr<StatType>& stat : holds_) {
     if (!stat.resetIfNotLast()) {
@@ -44,8 +64,7 @@ size_t StatSnapshot<StatType>::releaseOnMainThread(Event::Dispatcher& main_threa
   holds_.clear();
   const size_t num_posted = maybe_last.size();
   if (num_posted > 0) {
-    main_thread_dispatcher.post(
-        [maybe_last = std::move(maybe_last)]() mutable { maybe_last.clear(); });
+    postReleaseChunk(std::move(maybe_last), main_thread_dispatcher, effective_chunk_size);
   }
   return num_posted;
 }

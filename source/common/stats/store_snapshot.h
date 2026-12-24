@@ -158,6 +158,9 @@ private:
  */
 template <class StatType> class StatSnapshot {
 public:
+  // Maximum number of potential last references released in a single main-thread post callback.
+  static constexpr size_t DefaultReleaseChunkSize = 1000;
+
   /**
    * Constructs an empty snapshot.
    */
@@ -184,8 +187,12 @@ public:
    * Releases the snapshot off the main thread, leaving it empty. Each reference that is not the
    * last one to its stat is dropped right here, without taking a lock. The others may be the last
    * references to stats whose scopes were removed, or that were evicted, while they were held.
-   * Stats are released on the main thread, so those references are posted together to
+   * Stats are released on the main thread, so those references are posted to
    * `main_thread_dispatcher`.
+   *
+   * Each main-thread callback releases at most `chunk_size` references and re-posts any remainder,
+   * bounding single-callback main-thread work and allowing the dispatcher to touch the watchdog
+   * and run other queued posts and active callbacks between chunks.
    *
    * For stats that implement `decRefCountIfNotLast()` (including `Allocator`-allocated stats,
    * `ParentHistogramImpl`, and `RefcountHelper`-backed stats), the main thread does work only for
@@ -198,9 +205,11 @@ public:
    * all posted callbacks must execute or be destroyed before the store is destroyed.
    *
    * @param main_thread_dispatcher the dispatcher of the main thread.
-   * @return the number of references posted to the main thread.
+   * @param chunk_size maximum references released per main-thread callback; must be > 0.
+   * @return the number of references handed off to the main thread.
    */
-  size_t releaseOnMainThread(Event::Dispatcher& main_thread_dispatcher);
+  size_t releaseOnMainThread(Event::Dispatcher& main_thread_dispatcher,
+                             size_t chunk_size = DefaultReleaseChunkSize);
 
 private:
   std::vector<RefcountPtr<StatType>> holds_;

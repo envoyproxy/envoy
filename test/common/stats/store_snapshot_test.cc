@@ -410,10 +410,10 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
         for (const TextReadout& t : text_readouts.stats()) {
           EXPECT_LE(t.value().size(), 1U);
         }
-        counters.releaseOnMainThread(*dispatcher);
-        gauges.releaseOnMainThread(*dispatcher);
-        histograms.releaseOnMainThread(*dispatcher);
-        text_readouts.releaseOnMainThread(*dispatcher);
+        counters.releaseOnMainThread(*dispatcher, /*chunk_size=*/2);
+        gauges.releaseOnMainThread(*dispatcher, /*chunk_size=*/2);
+        histograms.releaseOnMainThread(*dispatcher, /*chunk_size=*/2);
+        text_readouts.releaseOnMainThread(*dispatcher, /*chunk_size=*/2);
       }
     }));
   }
@@ -421,10 +421,12 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
   go.Notify();
   for (uint32_t iter = 0; iter < 100; ++iter) {
     ScopeSharedPtr scope = store_.createScope(absl::StrCat("iter.", iter));
-    scope->counterFromString("c").inc();
-    scope->gaugeFromString("g", Gauge::ImportMode::Accumulate).set(iter);
-    scope->textReadoutFromString("t").set("v");
-    scope->histogramFromString("h", Histogram::Unit::Unspecified);
+    for (uint32_t j = 0; j < 4; ++j) {
+      scope->counterFromString(absl::StrCat("c", j)).inc();
+      scope->gaugeFromString(absl::StrCat("g", j), Gauge::ImportMode::Accumulate).set(iter);
+      scope->textReadoutFromString(absl::StrCat("t", j)).set("v");
+      scope->histogramFromString(absl::StrCat("h", j), Histogram::Unit::Unspecified);
+    }
     scope.reset();
     dispatcher->run(Event::Dispatcher::RunType::NonBlock);
   }
@@ -439,6 +441,129 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
   EXPECT_EQ(1, TestUtil::gauges(store_).size());
   EXPECT_EQ(1, TestUtil::histograms(store_).size());
   EXPECT_EQ(1, TestUtil::textReadouts(store_).size());
+}
+
+// Releasing more than the default chunk size of potential last references splits deletion across
+// multiple main-thread posts, allowing other posted callbacks to interleave between chunks.
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunksLargeRelease) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+
+  constexpr size_t kNumCounters = 2500;
+  ScopeSharedPtr scope = store_.createScope("bulk");
+  for (size_t i = 0; i < kNumCounters; ++i) {
+    scope->counterFromString(absl::StrCat("c", i));
+  }
+  StatSnapshot<Counter> snapshot(store_);
+  scope.reset();
+
+  EXPECT_EQ(kNumCounters, snapshot.releaseOnMainThread(*dispatcher));
+  EXPECT_THAT(snapshot.stats(), IsEmpty());
+
+  // Post a probe callback after the initial release post. Chunk 1 deletes at most 1000 counters
+  // and re-posts the remainder, so the probe runs between chunk 1 and chunk 2 and observes 1500
+  // counters still alive; a second probe posted from the first observes 500 counters still alive.
+  size_t remaining_after_chunk1 = 0;
+  size_t remaining_after_chunk2 = 0;
+  dispatcher->post([&]() {
+    remaining_after_chunk1 = counterNames().size();
+    dispatcher->post([&]() { remaining_after_chunk2 = counterNames().size(); });
+  });
+
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(1500, remaining_after_chunk1);
+  EXPECT_EQ(500, remaining_after_chunk2);
+  EXPECT_THAT(counterNames(), IsEmpty());
+}
+
+// Verifies chunk boundary counts (exact multiples do not post an empty trailing callback) and
+// confirms that pending continuation chunks still coalesce subsequent off-main snapshot releases.
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
+  NiceMock<Event::MockDispatcher> dispatcher;
+  std::vector<Event::PostCb> posted;
+  ON_CALL(dispatcher, post(_)).WillByDefault([&posted](Event::PostCb cb) {
+    posted.push_back(std::move(cb));
+  });
+
+  // Exact multiple of chunk_size (4 counters, chunk_size = 2): exactly 2 posts.
+  {
+    ScopeSharedPtr scope = store_.createScope("exact");
+    for (size_t i = 0; i < 4; ++i) {
+      scope->counterFromString(absl::StrCat("c", i));
+    }
+    StatSnapshot<Counter> snapshot(store_);
+    scope.reset();
+    EXPECT_EQ(4, snapshot.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
+    ASSERT_EQ(1, posted.size());
+
+    Event::PostCb chunk1 = std::move(posted.back());
+    posted.pop_back();
+    chunk1();
+    EXPECT_EQ(2, counterNames().size());
+    ASSERT_EQ(1, posted.size());
+
+    Event::PostCb chunk2 = std::move(posted.back());
+    posted.pop_back();
+    chunk2();
+    EXPECT_THAT(counterNames(), IsEmpty());
+    EXPECT_THAT(posted, IsEmpty());
+  }
+
+  // Non-multiple (5 counters, chunk_size = 2): 3 posts (5 -> 3 -> 1 -> 0), and a snapshot taken
+  // and released while 3 counters wait in the continuation post posts nothing more.
+  {
+    ScopeSharedPtr scope = store_.createScope("rem");
+    for (size_t i = 0; i < 5; ++i) {
+      scope->counterFromString(absl::StrCat("c", i));
+    }
+    StatSnapshot<Counter> snapshot(store_);
+    scope.reset();
+    EXPECT_EQ(5, snapshot.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
+    ASSERT_EQ(1, posted.size());
+
+    Event::PostCb chunk1 = std::move(posted.back());
+    posted.pop_back();
+    chunk1();
+    EXPECT_EQ(3, counterNames().size());
+    ASSERT_EQ(1, posted.size());
+
+    StatSnapshot<Counter> overlapping(store_);
+    EXPECT_EQ(3, overlapping.stats().size());
+    EXPECT_EQ(0, overlapping.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
+    EXPECT_EQ(1, posted.size());
+
+    Event::PostCb chunk2 = std::move(posted.back());
+    posted.pop_back();
+    chunk2();
+    EXPECT_EQ(1, counterNames().size());
+    ASSERT_EQ(1, posted.size());
+
+    Event::PostCb chunk3 = std::move(posted.back());
+    posted.pop_back();
+    chunk3();
+    EXPECT_THAT(counterNames(), IsEmpty());
+    EXPECT_THAT(posted, IsEmpty());
+  }
+
+  // Destroying an unexecuted continuation post (as during dispatcher teardown) still frees all
+  // remaining held stats cleanly.
+  {
+    ScopeSharedPtr scope = store_.createScope("teardown");
+    for (size_t i = 0; i < 5; ++i) {
+      scope->counterFromString(absl::StrCat("c", i));
+    }
+    StatSnapshot<Counter> snapshot(store_);
+    scope.reset();
+    EXPECT_EQ(5, snapshot.releaseOnMainThread(dispatcher, /*chunk_size=*/2));
+    Event::PostCb chunk1 = std::move(posted.back());
+    posted.pop_back();
+    chunk1();
+    EXPECT_EQ(3, counterNames().size());
+    ASSERT_EQ(1, posted.size());
+
+    posted.clear();
+    EXPECT_THAT(counterNames(), IsEmpty());
+  }
 }
 
 } // namespace
