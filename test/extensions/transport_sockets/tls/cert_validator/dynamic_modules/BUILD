@@ -56,6 +56,7 @@ envoy_extension_cc_dyn_module_test(
     data = [
         "//test/common/tls/test_data:certs",
         "//test/config/integration/certs",
+        "//test/extensions/dynamic_modules/test_data/c:cert_validator_accept_once",
         "//test/extensions/dynamic_modules/test_data/c:cert_validator_verify_mode",
     ],
     extension_names = ["envoy.tls.cert_validator.dynamic_modules"],

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "source/common/common/assert.h"
+#include "source/common/common/byte_order.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/hex.h"
@@ -621,6 +622,20 @@ std::optional<std::string> Utility::getLastCryptoError() {
   }
 
   return std::nullopt;
+}
+
+void Utility::updateDigestForSessionIdField(bssl::ScopedEVP_MD_CTX& md, bool prefix_type_and_length,
+                                            uint8_t type, const void* data, size_t length) {
+  int rc;
+  if (prefix_type_and_length) {
+    rc = EVP_DigestUpdate(md.get(), &type, sizeof(type));
+    RELEASE_ASSERT(rc == 1, getLastCryptoError().value_or(""));
+    const uint64_t field_length = toEndianness<ByteOrder::BigEndian>(static_cast<uint64_t>(length));
+    rc = EVP_DigestUpdate(md.get(), &field_length, sizeof(field_length));
+    RELEASE_ASSERT(rc == 1, getLastCryptoError().value_or(""));
+  }
+  rc = EVP_DigestUpdate(md.get(), data, length);
+  RELEASE_ASSERT(rc == 1, getLastCryptoError().value_or(""));
 }
 
 absl::string_view Utility::getErrorDescription(int err) {

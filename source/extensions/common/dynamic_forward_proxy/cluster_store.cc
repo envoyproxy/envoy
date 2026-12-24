@@ -30,9 +30,12 @@ void DFPClusterStore::remove(const std::string cluster_name) {
 }
 
 DFPClusterStoreSharedPtr DFPClusterStoreFactory::get() {
+  // Pin the store to the server's Singleton::Manager because DFP clusters save
+  // themselves during cluster initialization (before HTTP filters are created)
+  // without retaining a shared_ptr to the store.
   return singleton_manager_.getTyped<DFPClusterStore>(
       SINGLETON_MANAGER_REGISTERED_NAME(dynamic_forward_proxy_cluster_store),
-      []() { return std::make_shared<DFPClusterStore>(); });
+      []() { return std::make_shared<DFPClusterStore>(); }, /*pin=*/true);
 }
 
 } // namespace DynamicForwardProxy

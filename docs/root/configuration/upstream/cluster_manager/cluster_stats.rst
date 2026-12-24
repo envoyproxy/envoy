@@ -106,6 +106,7 @@ Every cluster has a statistics tree rooted at *cluster.<name>.* with the followi
   upstream_rq_active_overflow, Counter, Total requests rejected because the ``max_requests`` circuit breaker was exhausted while attaching to a ready upstream connection (see ``envoy.reloadable_features.skip_pending_overflow_count_on_active_rq``)
   upstream_rq_pending_overflow, Counter, Total requests that overflowed connection pool or requests (mainly for HTTP/2 and above) circuit breaking and were failed
   upstream_rq_pending_failure_eject, Counter, Total requests that were failed due to a connection pool connection failure or remote connection termination
+  upstream_rq_pending_timeout, Counter, Total waits in a connection pool's queue that were failed because they lasted longer than the :ref:`pending request timeout <envoy_v3_api_field_config.cluster.v3.Cluster.QueuingPolicies.pending_rq_timeout>`
   upstream_rq_pending_active, Gauge, Total active requests pending a connection pool connection
   upstream_rq_per_cx, Histogram, Number of requests handled per upstream connection for all HTTP protocols
   upstream_rq_cancelled, Counter, Total requests cancelled before obtaining a connection pool connection
@@ -335,6 +336,29 @@ TLS and CA certificate statistics are rooted in the ``cluster.<name>.ssl.certifi
 
 .. include:: ../../../_include/cert_stats.rst
 
+.. _config_cluster_manager_cluster_stats_transport_socket_match:
+
+Transport socket match statistics
+---------------------------------
+
+Transport socket match statistics are rooted at *cluster.<name>.*. Every cluster has a
+``transport_socket.<match_name>.match_total`` counter for each of its
+:ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`,
+plus one named ``default`` for the cluster's default transport socket. For
+``transport_socket.<match_name>.match_total``, the match name is extracted as the
+``envoy.transport_socket_match`` tag (when
+:ref:`use_all_default_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.use_all_default_tags>`
+is ``false``, the tag is only extracted once
+:ref:`stats_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.stats_tags>` lists
+``envoy.transport_socket_match``):
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  transport_socket.<match_name>.match_total, Counter, "Number of times this transport socket match was selected. The transport socket is resolved when a host is created and again when its metadata is updated. It is also resolved for each new connection when the matcher reads filter state that the downstream connection shares with the upstream, and for each health check or ORCA reporting connection that carries its own transport socket match metadata"
+  transport_socket_match_reused, Counter, "Only available for clusters with :ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`. Total matches whose transport socket factory a cluster update reused instead of building a new one"
+
 .. _config_cluster_manager_cluster_stats_tcp:
 
 TCP statistics
@@ -371,19 +395,6 @@ Envoy will track the following statistics in *cluster.<name>.zone.<from_zone>.<t
   upstream_rq_<\*xx>, Counter, "Aggregate HTTP response codes (e.g., 2xx, 3xx, etc.)"
   upstream_rq_<\*>, Counter, "Specific HTTP response codes (e.g., 201, 302, etc.)"
   upstream_rq_time, Histogram, Request time milliseconds
-
-Transport socket match statistics
----------------------------------
-
-If a cluster has :ref:`transport_socket_matches
-<envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`, statistics are rooted at
-*cluster.<name>.* and contain the following statistics:
-
-.. csv-table::
-  :header: Name, Type, Description
-  :widths: 1, 1, 2
-
-  transport_socket_match_reused, Counter, Total matches whose transport socket factory a cluster update reused instead of building a new one
 
 Load balancer statistics
 ------------------------

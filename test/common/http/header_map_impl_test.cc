@@ -11,6 +11,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
 
 using ::testing::ElementsAre;
@@ -964,6 +965,82 @@ TEST(HeaderMapImplTest, TestRequestHeaderMapImplCopy) {
   const TestRequestHeaderMapImpl& baz2 = baz;
   baz = baz2;
   EXPECT_EQ("bar", baz.get(LowerCaseString("foo"))[0]->value().getStringView());
+}
+
+// Inserts every registered inline header by name, which reaches the static lookup through
+// insertByKey as a codec insert does, and checks that the header lands in its own slot under the
+// registry's key and that a lookup by name returns that entry.
+template <class MapImpl> size_t expectInlineHeadersResolveToTheirSlots() {
+  using Handle = typename MapImpl::Handle;
+  // Creating a map finalizes the registry, which headers() requires.
+  MapImpl::create();
+  const auto& registry = CustomInlineHeaderRegistry::headers<MapImpl::header_map_type>();
+  for (auto it = registry.begin(); it != registry.end(); ++it) {
+    SCOPED_TRACE(it->first.get());
+    auto map = MapImpl::create();
+    const std::string value = absl::StrCat("value-", it->second);
+    map->addCopy(it->first, value);
+    EXPECT_EQ(1, map->size());
+
+    const HeaderEntry* entry = map->getInline(Handle(it));
+    EXPECT_NE(nullptr, entry);
+    if (entry == nullptr) {
+      continue;
+    }
+    EXPECT_EQ(value, entry->value().getStringView());
+    // The entry refers to the registry's key rather than to a copy of the inserted name.
+    EXPECT_EQ(it->first.get().data(), entry->key().getStringView().data());
+
+    const auto result = map->get(it->first);
+    EXPECT_EQ(1, result.size());
+    if (result.size() == 1) {
+      EXPECT_EQ(entry, result[0]);
+    }
+  }
+  return registry.size();
+}
+
+TEST(HeaderMapImplTest, InlineHeadersResolveToTheirSlots) {
+  EXPECT_LT(0, expectInlineHeadersResolveToTheirSlots<RequestHeaderMapImpl>());
+  // This test binary registers no request trailer inline headers, which only a bootstrap's
+  // inline_headers adds, so this pass only builds the table.
+  expectInlineHeadersResolveToTheirSlots<RequestTrailerMapImpl>();
+  EXPECT_LT(0, expectInlineHeadersResolveToTheirSlots<ResponseHeaderMapImpl>());
+  EXPECT_LT(0, expectInlineHeadersResolveToTheirSlots<ResponseTrailerMapImpl>());
+}
+
+// The legacy host name resolves to the :authority slot and key of a request header map, and a name
+// the registry lacks takes no inline slot.
+TEST(HeaderMapImplTest, StaticLookupHostAliasAndMiss) {
+  auto map = RequestHeaderMapImpl::create();
+  map->addCopy(Headers::get().HostLegacy, "example.com");
+  map->addCopy(LowerCaseString("x-not-registered-inline"), "1");
+  EXPECT_EQ(2, map->size());
+  ASSERT_NE(nullptr, map->Host());
+  EXPECT_EQ("example.com", map->getHostValue());
+
+  const auto authority =
+      CustomInlineHeaderRegistry::getInlineHeader<RequestHeaderMap::header_map_type>(
+          Headers::get().Host);
+  ASSERT_TRUE(authority.has_value());
+  // The entry refers to the registry's :authority key, and both names find it.
+  EXPECT_EQ(authority->it_->first.get().data(), map->Host()->key().getStringView().data());
+  for (const auto& name : {Headers::get().HostLegacy, Headers::get().Host}) {
+    const auto result = map->get(name);
+    ASSERT_EQ(1, result.size()) << name.get();
+    EXPECT_EQ(map->Host(), result[0]) << name.get();
+  }
+
+  const auto other = map->get(LowerCaseString("x-not-registered-inline"));
+  ASSERT_EQ(1, other.size());
+  EXPECT_EQ("1", other[0]->value().getStringView());
+  // Every slot but :authority is still empty.
+  const auto& registry = CustomInlineHeaderRegistry::headers<RequestHeaderMap::header_map_type>();
+  for (auto it = registry.begin(); it != registry.end(); ++it) {
+    if (it != authority->it_) {
+      EXPECT_EQ(nullptr, map->getInline(RequestHeaderMap::Handle(it))) << it->first.get();
+    }
+  }
 }
 
 // Make sure 'host' -> ':authority' auto translation only occurs for request headers.

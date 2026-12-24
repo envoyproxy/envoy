@@ -595,6 +595,9 @@ public:
   MOCK_METHOD(void, onListenerAddressesDrain,
               (const ListenerConfig& listener, ConnectionDrainEvent drain_event));
   MOCK_METHOD(void, removeListenerAddresses, (const ListenerConfig& listener));
+  MOCK_METHOD(uint64_t, numConnectionsOnFilterChains,
+              (uint64_t listener_tag, const absl::flat_hash_set<const FilterChain*>& filter_chains),
+              (const));
   MOCK_METHOD(void, disableListeners, ());
   MOCK_METHOD(void, enableListeners, ());
   MOCK_METHOD(void, setListenerRejectFraction, (UnitFloat), (override));

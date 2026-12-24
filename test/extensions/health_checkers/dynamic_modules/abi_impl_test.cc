@@ -1,6 +1,12 @@
+#include <memory>
+#include <optional>
+
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/health_checkers/dynamic_modules/health_checker.h"
 
+#include "test/mocks/event/mocks.h"
+
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -60,19 +66,34 @@ TEST(DynamicModuleHealthCheckerAbiImplTest, NullArgumentsAreSafe) {
 }
 
 struct StubReceiver : public HealthCheckResultReceiver {
-  void reportResult(envoy_dynamic_module_type_host_health) override { called = true; }
-  bool called{false};
+  void reportResult(envoy_dynamic_module_type_host_health reported) override { health = reported; }
+  std::optional<envoy_dynamic_module_type_host_health> health;
 };
 
-// When the owning checker's weak_ptr has expired, reporting is a safe no-op: the dispatcher is gone
-// too, so nothing is posted and the receiver is never invoked.
-TEST(DynamicModuleHealthCheckerAbiImplTest, ReportAfterCheckerGoneIsNoop) {
+// A module can keep its scheduler after the session is torn down. A report made then is not posted,
+// since the dispatcher may be gone.
+TEST(DynamicModuleHealthCheckerAbiImplTest, ReportAfterTeardownIsNotPosted) {
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
   StubReceiver receiver;
-  auto control_block = std::make_shared<DynamicModuleHealthCheckSessionControlBlock>(
-      std::weak_ptr<Upstream::HealthCheckerImplBase>(), receiver);
-  DynamicModuleHealthCheckerScheduler scheduler(control_block);
-  scheduler.report(envoy_dynamic_module_type_host_health_Healthy);
-  EXPECT_FALSE(receiver.called);
+  auto forwarder = std::make_shared<HealthCheckResultForwarder>(receiver);
+  auto target = std::make_shared<DynamicModuleHealthCheckerSchedulerTarget>();
+  target->initialize(dispatcher, forwarder);
+  auto* scheduler = new DynamicModuleHealthCheckerScheduler(target);
+
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher, post(testing::_)).WillOnce([&](Event::PostCb callback) {
+    posted = std::move(callback);
+  });
+  envoy_dynamic_module_callback_health_checker_scheduler_report(
+      scheduler, envoy_dynamic_module_type_host_health_Degraded);
+  posted();
+  EXPECT_EQ(envoy_dynamic_module_type_host_health_Degraded, receiver.health);
+
+  target->clear();
+  envoy_dynamic_module_callback_health_checker_scheduler_report(
+      scheduler, envoy_dynamic_module_type_host_health_Unhealthy);
+  EXPECT_EQ(envoy_dynamic_module_type_host_health_Degraded, receiver.health);
+  envoy_dynamic_module_callback_health_checker_scheduler_delete(scheduler);
 }
 
 } // namespace

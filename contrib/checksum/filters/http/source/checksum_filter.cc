@@ -43,7 +43,7 @@ ChecksumFilter::ChecksumFilter(ChecksumFilterConfigSharedPtr config) : config_(c
 
 Http::FilterHeadersStatus ChecksumFilter::decodeHeaders(Http::RequestHeaderMap& headers,
                                                         bool /*end_stream*/) {
-  expected_checksum_ = config_->expectedChecksum(headers.Path()->value().getStringView());
+  expected_checksum_ = config_->expectedChecksum(headers.getPathValue());
   if (!expected_checksum_.has_value() && config_->rejectUnmatched()) {
     decoder_callbacks_->sendLocalReply(Http::Code::Forbidden, "No checksum for path", nullptr,
                                        std::nullopt, "no_checksum_for_path");

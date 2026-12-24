@@ -24,7 +24,9 @@ envoy_cc_library(
         "//source/common/common:assert_lib",
         "//source/common/common:empty_string",
         "//source/common/common:enum_to_int",
+        "//source/common/config:utility_lib",
         "//source/common/http:codes_lib",
+        "//source/common/protobuf:utility_lib",
         "//source/common/router:config_lib",
         "//source/common/runtime:runtime_protos_lib",
         "//source/common/stream_info:uint32_accessor_lib",
@@ -34,6 +36,8 @@ envoy_cc_library(
         "@abseil-cpp//absl/container:inlined_vector",
         "@envoy_api//envoy/extensions/common/ratelimit/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/ratelimit/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/ratelimit/v3:pkg_cc_proto",
+        "@envoy_api//envoy/type/v3:pkg_cc_proto",
     ],
 )
 

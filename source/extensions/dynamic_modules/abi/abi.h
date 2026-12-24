@@ -830,6 +830,41 @@ uint32_t envoy_dynamic_module_callback_get_concurrency();
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_is_validation_mode();
 
+// ----------------------------- Local Info -----------------------------------
+
+/**
+ * envoy_dynamic_module_callback_get_local_info_node_name may be called by the dynamic module to
+ * get the id of the server's node. The --service-node option overrides the bootstrap's node id.
+ * NOTE: This function must be called on the main thread.
+ *
+ * @param node_name_out is the output buffer where the node id owned by Envoy will be stored. It
+ * is valid until the end of the current event hook. Copy it if it is needed beyond that hook.
+ * @return true if the node id was read, false if called off the main thread, before the server
+ * context was initialized, or after it was cleared during shutdown. On failure, node_name_out
+ * is set to an empty buffer. These invalid calls trigger an ENVOY_BUG (aborting in debug builds).
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_get_local_info_node_name(
+    envoy_dynamic_module_type_envoy_buffer* node_name_out);
+
+/**
+ * envoy_dynamic_module_callback_get_local_info_node_cluster_name may be called by the dynamic
+ * module to get the cluster of the server's node. The --service-cluster option overrides the
+ * bootstrap's node cluster.
+ * NOTE: This function must be called on the main thread.
+ *
+ * @param cluster_name_out is the output buffer where the node's cluster name owned by Envoy will
+ * be stored. It is valid until the end of the current event hook. Copy it if it is needed beyond
+ * that hook.
+ * @return true if the cluster name was read, false if called off the main thread, before the
+ * server context was initialized, or after it was cleared during shutdown. On failure,
+ * cluster_name_out is set to an empty buffer. These invalid calls trigger an ENVOY_BUG
+ * (aborting in debug builds).
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+    envoy_dynamic_module_type_envoy_buffer* cluster_name_out);
+
 // ----------------------------- Runtime -----------------------------------
 //
 // The callbacks in this section each read a single value from the Envoy runtime, i.e. the layered
@@ -837,7 +872,12 @@ bool envoy_dynamic_module_callback_is_validation_mode();
 // layers and values set through the admin `/runtime_modify` endpoint. They differ only in the type
 // they read the value as, and all share the following semantics.
 //
-//  * They may be called from any thread.
+//  * They may be called from any thread. Envoy's main and worker threads read the runtime of the
+//    server that loaded the module, including RTDS and admin updates, which reach a worker when
+//    Envoy posts the new snapshot to it, as for Envoy's own reads. A thread Envoy does not manage,
+//    such as one the module starts, cannot reach the runtime.
+//  * A read takes a reference on the snapshot every thread shares, as Envoy's own per-request
+//    reads do, so a value that need not follow RTDS is better read once and cached in the config.
 //  * key is only read during the call.
 //  * default_value is returned whenever the key does not exist, the stored value cannot be read as
 //    the requested type, or the runtime is not reachable from the calling thread.
@@ -1260,7 +1300,8 @@ typedef enum envoy_dynamic_module_type_http_filter_skippable_hook {
  * @param config is the configuration for the module.
  * @return envoy_dynamic_module_type_http_filter_config_module_ptr is the pointer to the
  * in-module HTTP filter configuration. Returning nullptr indicates a failure to initialize the
- * module. When it fails, the filter configuration will be rejected.
+ * module. When it fails, the filter configuration will be rejected. A rejection message may be set
+ * with envoy_dynamic_module_callback_http_filter_config_set_rejection_message before returning.
  */
 envoy_dynamic_module_type_http_filter_config_module_ptr
 envoy_dynamic_module_on_http_filter_config_new(
@@ -2272,6 +2313,34 @@ envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, uint64_t hooks);
+
+// ------------------------ Configuration rejection ----------------------------
+
+/**
+ * envoy_dynamic_module_callback_http_filter_config_set_rejection_message is called by the
+ * module during envoy_dynamic_module_on_http_filter_config_new to set the rejection message for
+ * a configuration that the hook refuses by returning nullptr. Envoy copies the buffer
+ * immediately, so the module does not need to keep it alive after this call returns.
+ *
+ * Envoy includes a non-empty message in the error with which it rejects a configuration that the
+ * hook refuses. If the hook returns a configuration instead, the message is not used.
+ *
+ * This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ * A call after the hook returned a configuration records nothing and returns false. So does a call
+ * off the main thread, which also reports an Envoy bug.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ * envoy_dynamic_module_on_http_filter_config_new received.
+ * @param rejection_message is the rejection details string owned by the module. An empty message is
+ * treated the same as not setting a rejection message.
+ * @return true if Envoy recorded the message, and false if it did not, because
+ * envoy_dynamic_module_on_http_filter_config_new had returned or the call was made off the main
+ * thread.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer rejection_message);
 
 // ---------------------- HTTP Header/Trailer callbacks ------------------------
 
@@ -3306,6 +3375,41 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
 
 /**
+ * Read a string field from a stream filter state object without serializing the object.
+ *
+ * @param filter_envoy_ptr is the pointer to the HTTP filter.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result must be non-null. It receives a borrowed string, valid until the object is
+ * modified or replaced or the current event hook returns, whichever comes first. On failure it
+ * receives an empty buffer.
+ * @return true for a string field, including an empty string. False if stream info, the object or
+ * the field is missing, the object does not support field access, or the field is not a string.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_filter_state_field_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * Read a signed integer field from a stream filter state object without serializing the object.
+ *
+ * @param filter_envoy_ptr is the pointer to the HTTP filter.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result must be non-null. It receives the integer on success and is unchanged on failure.
+ * @return true for an integer field, including zero. False in the same cases as
+ * envoy_dynamic_module_callback_http_get_filter_state_field_string, except that an integer
+ * field succeeds and a string field fails.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_filter_state_field_int(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result);
+
+/**
  * envoy_dynamic_module_callback_http_has_filter_state is called by the module to check whether a
  * filter state entry with the given key exists, regardless of its type. Unlike the getter
  * callbacks, this does not read or serialize the stored object.
@@ -3890,7 +3994,12 @@ bool envoy_dynamic_module_callback_http_filter_config_stream_send_trailers(
 
 /**
  * envoy_dynamic_module_callback_http_filter_continue_decoding is called by the module to continue
- * decoding the HTTP request.
+ * decoding the HTTP request after a request headers, body or trailers event hook stopped it. Call
+ * it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ * call is ignored while the request is iterating, which includes a call from inside the request
+ * headers hook. To resume the request from inside a body or trailers hook, return Continue from
+ * that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ * is dropped too.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -3901,7 +4010,12 @@ void envoy_dynamic_module_callback_http_filter_continue_decoding(
 
 /**
  * envoy_dynamic_module_callback_http_filter_continue_encoding is called by the module to continue
- * encoding the HTTP response.
+ * encoding the HTTP response after a response headers, body or trailers event hook stopped it. Call
+ * it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ * call is ignored while the response is iterating, which includes a call from inside the response
+ * headers hook. To resume the response from inside a body or trailers hook, return Continue from
+ * that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ * is dropped too.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -4547,6 +4661,20 @@ typedef const void* envoy_dynamic_module_type_network_filter_module_ptr;
 typedef void* envoy_dynamic_module_type_network_filter_scheduler_module_ptr;
 
 /**
+ * envoy_dynamic_module_type_network_filter_timer_module_ptr is a raw pointer to the
+ * DynamicModuleNetworkFilterTimer class in Envoy. The timer runs on the connection's worker thread,
+ * so the timer, its callback, and its deletion are all confined to that single thread.
+ *
+ * OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ * lifetime of the pointer. Notably, it must be explicitly destroyed by the module when the timer is
+ * no longer needed. The creation of this pointer is done by
+ * envoy_dynamic_module_callback_network_filter_timer_new and the destruction is done by
+ * envoy_dynamic_module_callback_network_filter_timer_delete. Since its lifecycle is owned/managed
+ * by the module, this has _module_ptr suffix.
+ */
+typedef void* envoy_dynamic_module_type_network_filter_timer_module_ptr;
+
+/**
  * envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr is a raw pointer to the
  * DynamicModuleNetworkFilterConfigScheduler class in Envoy.
  *
@@ -4558,6 +4686,50 @@ typedef void* envoy_dynamic_module_type_network_filter_scheduler_module_ptr;
  * Since its lifecycle is owned/managed by the module, this has _module_ptr suffix.
  */
 typedef void* envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_network_filter_config_timer_module_ptr is a raw pointer to the
+ * DynamicModuleNetworkFilterConfigTimer class in Envoy. The timer runs on the main thread.
+ *
+ * OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ * lifetime of the pointer. Notably, it must be explicitly destroyed by the module when the timer is
+ * no longer needed. The creation of this pointer is done by
+ * envoy_dynamic_module_callback_network_filter_config_timer_new and the destruction is done by
+ * envoy_dynamic_module_callback_network_filter_config_timer_delete. Since its lifecycle is
+ * owned/managed by the module, this has _module_ptr suffix.
+ */
+typedef void* envoy_dynamic_module_type_network_filter_config_timer_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr is a raw pointer to one slice of
+ * bytes that the module took out of a network filter's read or write buffer. It corresponds to
+ * `Buffer::SliceData` in envoy/buffer/buffer.h.
+ *
+ * OWNERSHIP: The allocation is done by Envoy but the module owns the slice from the moment it is
+ * taken. It is created by envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice
+ * or envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice and must be
+ * destroyed exactly once by envoy_dynamic_module_callback_network_filter_buffer_slice_delete. Since
+ * its lifecycle is owned/managed by the module, this has _module_ptr suffix.
+ *
+ * THREADING: The slice holds no reference to the filter, the connection or the buffer it came from,
+ * so it may outlive them, and it may be read, written and deleted on any thread. The module must
+ * keep a write or the delete from racing another use of the same slice.
+ */
+typedef void* envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_network_filter_buffer_slice_data gives the bytes of a slice the module
+ * took as an envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr. It corresponds to
+ * `Buffer::SliceData::getMutableData()` in envoy/buffer/buffer.h. When a take returns true, ptr is
+ * not null and length is not zero.
+ *
+ * OWNERSHIP: The module owns the bytes with the slice. It may read and write them until it deletes
+ * the slice, and must not use them afterwards.
+ */
+typedef struct envoy_dynamic_module_type_network_filter_buffer_slice_data {
+  char* ptr;
+  size_t length;
+} envoy_dynamic_module_type_network_filter_buffer_slice_data;
 
 /**
  * envoy_dynamic_module_type_on_network_filter_data_status represents the status of the filter
@@ -4810,6 +4982,31 @@ void envoy_dynamic_module_on_network_filter_config_scheduled(
     uint64_t event_id);
 
 /**
+ * envoy_dynamic_module_on_network_filter_config_timer_fired is called on the main thread when a
+ * timer created by envoy_dynamic_module_callback_network_filter_config_timer_new fires.
+ *
+ * This is optional. Only modules that create config timers need to implement it.
+ *
+ * The timer is one-shot per Envoy semantics; the module re-arms it by calling
+ * envoy_dynamic_module_callback_network_filter_config_timer_enable again for periodic behavior.
+ *
+ * If the module calls envoy_dynamic_module_callback_network_filter_config_timer_delete on this
+ * timer from inside this hook, the deletion is deferred until the hook returns, so timer_ptr stays
+ * usable until then. The timer is freed when the hook returns, so a call to
+ * envoy_dynamic_module_callback_network_filter_config_timer_enable made after that delete has no
+ * lasting effect: the timer will not fire.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleNetworkFilterConfig object.
+ * @param filter_config_module_ptr is the pointer to the in-module network filter configuration
+ * created by envoy_dynamic_module_on_network_filter_config_new.
+ * @param timer_ptr is the pointer to the timer that fired.
+ */
+void envoy_dynamic_module_on_network_filter_config_timer_fired(
+    envoy_dynamic_module_type_network_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_config_module_ptr filter_config_module_ptr,
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr);
+
+/**
  * envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark is called when the
  * write buffer for the connection goes over its high watermark. This can be used to implement
  * flow control by disabling reads when the write buffer is full.
@@ -4836,6 +5033,68 @@ void envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark(
 void envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_network_filter_write_buffer_drained is called after a write to the
+ * transport socket leaves the connection's own write buffer empty, once the module has called
+ * envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events. Bytes a write
+ * filter is still holding are not in that buffer, so they don't hold the event back.
+ *
+ * It is delivered on the connection's worker thread from the dispatcher, after the write and the
+ * callbacks it ran inside have returned, so it never runs inside another event hook of the same
+ * filter. That matters because Envoy's write path can run inside a hook: for example,
+ * envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport flushes clear-text
+ * bytes first when it is called from the read callback. Writes that empty the buffer before the
+ * event is delivered raise it once.
+ *
+ * When it is delivered, the event is raised only if the buffer is still empty and the connection
+ * is still open. So it is not raised once the connection is closing or closed: during a FlushWrite
+ * or FlushWriteAndDelay close, after a NoFlush close, when the transport socket closes or the peer
+ * resets the connection, or once both directions have ended. Bytes written in the meantime also
+ * hold it back, until a later write empties the buffer again. Closing is terminal: once the
+ * connection has closed,
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length returns false.
+ *
+ * Whether both directions have ended is judged from the end of stream this filter sees in each
+ * direction. If a read filter ahead of it stops iteration on the read that ends the stream, the
+ * event can still be raised once just before the connection closes.
+ *
+ * This is optional: a module that doesn't implement it never gets the event.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ * corresponding network filter.
+ * @param filter_module_ptr is the pointer to the in-module network filter created by
+ * envoy_dynamic_module_on_network_filter_new.
+ */
+void envoy_dynamic_module_on_network_filter_write_buffer_drained(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_network_filter_timer_fired is called when a timer created by
+ * envoy_dynamic_module_callback_network_filter_timer_new fires. It runs on the connection's worker
+ * thread, so it can safely touch the filter's state without synchronization.
+ *
+ * This is optional. Only modules that create timers need to implement it.
+ *
+ * The timer is one-shot per Envoy semantics; the module re-arms it by calling
+ * envoy_dynamic_module_callback_network_filter_timer_enable again for periodic behavior.
+ *
+ * If the module calls envoy_dynamic_module_callback_network_filter_timer_delete on this timer from
+ * inside this hook, the deletion is deferred until the hook returns, so timer_ptr stays usable
+ * until then. The timer is freed when the hook returns, so a call to
+ * envoy_dynamic_module_callback_network_filter_timer_enable made after that delete has no lasting
+ * effect: the timer will not fire.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ * corresponding network filter.
+ * @param filter_module_ptr is the pointer to the in-module network filter that owns the timer.
+ * @param timer_ptr is the pointer to the timer that fired.
+ */
+void envoy_dynamic_module_on_network_filter_timer_fired(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr,
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr);
 
 // =============================================================================
 // Network Filter Callbacks
@@ -4974,7 +5233,9 @@ size_t envoy_dynamic_module_callback_network_filter_get_read_buffer_size(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param result_buffer_vector is the pointer to the array of envoy_dynamic_module_type_envoy_buffer
  * where the chunks will be stored. The lifetime of the buffer is guaranteed until the end of the
- * current callback.
+ * current callback, or until a call removes those bytes from the buffer, such as a drain,
+ * envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice or
+ * envoy_dynamic_module_callback_network_filter_continue_reading, which runs later filters.
  * @return true if the buffer is available, false otherwise.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
@@ -4986,8 +5247,8 @@ bool envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks(
  * envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks_size is called by the module
  * to get the number of chunks in the current write data buffer. Combined with
  * envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks, this can be used to iterate
- * over all chunks in the write buffer. This is valid after the first
- * envoy_dynamic_module_on_network_filter_write callback for the lifetime of the connection.
+ * over all chunks in the write buffer. This is valid only during
+ * envoy_dynamic_module_on_network_filter_write.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the number of chunks in the write buffer. 0 if the buffer is not available or empty.
@@ -4998,8 +5259,8 @@ size_t envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks_size
 
 /**
  * envoy_dynamic_module_callback_network_filter_get_write_buffer_size is called by the module to
- * get the total size of the current write data buffer. This is valid after the first
- * envoy_dynamic_module_on_network_filter_write callback for the lifetime of the connection.
+ * get the total size of the current write data buffer. This is valid only during
+ * envoy_dynamic_module_on_network_filter_write.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the total size of the write buffer. 0 if the buffer is not available or empty.
@@ -5010,8 +5271,8 @@ size_t envoy_dynamic_module_callback_network_filter_get_write_buffer_size(
 
 /**
  * envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks is called by the module to
- * get the current write data buffer as chunks. This is valid after the first
- * envoy_dynamic_module_on_network_filter_write callback for the lifetime of the connection.
+ * get the current write data buffer as chunks. This is valid only during
+ * envoy_dynamic_module_on_network_filter_write.
  *
  * PRECONDITION: The module must ensure that the result_buffer_vector is valid and has enough length
  * to store all the chunks. The module can use
@@ -5021,7 +5282,8 @@ size_t envoy_dynamic_module_callback_network_filter_get_write_buffer_size(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param result_buffer_vector is the pointer to the array of envoy_dynamic_module_type_envoy_buffer
  * where the chunks will be stored. The lifetime of the buffer is guaranteed until the end of the
- * current callback.
+ * current callback, or until a drain or
+ * envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice removes those bytes.
  * @return true if the buffer is available, false otherwise.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
@@ -5052,6 +5314,89 @@ bool envoy_dynamic_module_callback_network_filter_drain_read_buffer(
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_drain_write_buffer(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, size_t length);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice is called by the module
+ * to take ownership of the first slice of the read buffer. The slice's bytes leave the buffer, as a
+ * drain of the same length would, and the module owns them until it calls
+ * envoy_dynamic_module_callback_network_filter_buffer_slice_delete. A module that takes the whole
+ * buffer calls this until it returns false.
+ *
+ * A slice with its own storage, such as one the default socket or TLS reads into, moves to the
+ * module without a copy. A slice backed by a buffer fragment, whoever allocated it, is copied into
+ * a new slice first, and Envoy releases the fragment before this returns. That covers an external
+ * fragment added by another filter and a read the io_uring socket hands over as a fragment. Envoy
+ * sets the slice boundaries, and the slice a take hands over is the first chunk that
+ * envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks reports, so a module knows
+ * its length before the take. Handing the bytes back to Envoy through a write, an inject or an
+ * append copies them.
+ *
+ * After a take only the data out parameter refers to the taken bytes. A chunk that
+ * envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks returned over them must not
+ * be used again, since a copied slice's original is already gone, so a module calls
+ * envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks again after a take.
+ *
+ * Taking bytes out of the read buffer lowers its length as a drain does, so it can re-enable
+ * reading once the buffer falls below its low watermark. From then on neither the connection's
+ * buffer limit nor a stream's memory account counts the slice, so a module that keeps slices bounds
+ * them itself. A module that keeps read slices can call
+ * envoy_dynamic_module_callback_network_filter_read_disable on the worker thread until it frees
+ * some. A slice keeps the whole allocation behind it, which is 16 KiB for a socket or TLS read even
+ * of one byte, whole 4 KiB pages for a copied fragment, and can be far larger than its bytes when a
+ * filter or a codec added them in one block that was partly drained since. The module sees only
+ * the bytes, so a module that bounds its memory closely copies the bytes it keeps out and deletes
+ * the slices.
+ *
+ * This is valid wherever envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks is,
+ * and must be called on the connection's worker thread.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param slice is set to the taken slice when this returns true.
+ * @param data is set to the slice's bytes when this returns true.
+ * @return true if a slice was taken. It returns false, and changes neither out parameter, if the
+ * buffer is not available or empty, or if slice or data is null.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr* slice,
+    envoy_dynamic_module_type_network_filter_buffer_slice_data* data);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice is called by the
+ * module to take ownership of the first slice of the write buffer. It behaves as
+ * envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice does for the read
+ * buffer. The write buffer is only available during envoy_dynamic_module_on_network_filter_write,
+ * so this returns false outside it. A take runs the slice's drain trackers as a drain does, so the
+ * codec that wrote the bytes counts them as sent, such as for its flood protection, while the
+ * module still holds them. Kept write slices never reach the connection's write buffer either, so
+ * its high watermark does not pause the writer, and a module that keeps them stops taking once it
+ * holds its budget, or closes the connection.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param slice is set to the taken slice when this returns true.
+ * @param data is set to the slice's bytes when this returns true.
+ * @return true if a slice was taken. It returns false, and changes neither out parameter, if the
+ * buffer is not available or empty, or if slice or data is null.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr* slice,
+    envoy_dynamic_module_type_network_filter_buffer_slice_data* data);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_buffer_slice_delete is called by the module to free
+ * a slice it took with envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice or
+ * envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice. It may be called on
+ * any thread, after the filter and its connection are gone. The slice's bytes must not be used
+ * afterwards.
+ *
+ * @param slice is the slice to free. A null slice is ignored.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_network_filter_buffer_slice_delete(
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice);
 
 /**
  * envoy_dynamic_module_callback_network_filter_prepend_read_buffer is called by the module to
@@ -6267,6 +6612,45 @@ ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
+/**
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length is called by the
+ * module to get the number of bytes in the connection's own write buffer that it has not yet
+ * handed to its transport socket. Unlike
+ * envoy_dynamic_module_callback_network_filter_get_write_buffer_size, which is the data passing
+ * through this filter's write callback, this is the connection's buffer. Bytes a write filter is
+ * still holding, and the kernel's send buffer, are not counted. Before a happy eyeballs connection
+ * picks its connection, this includes the writes it holds to replay on the winner, which haven't
+ * been through the write filters yet.
+ *
+ * Call it on the connection's worker thread, from within a network filter callback.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param length is the pointer to receive the number of bytes.
+ * @return true if *length was set. False if the connection does not report it, for example a QUIC
+ * connection, or once the connection has closed, which discards whatever was unwritten.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint64_t* length);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events is called by the
+ * module to receive envoy_dynamic_module_on_network_filter_write_buffer_drained after writes to the
+ * transport socket leave the connection's write buffer empty; that event's comment says when it is
+ * delivered. Filters that don't call it pay nothing per write. Calling it again has no further
+ * effect. A buffer that is already empty when
+ * this is called raises no event; use
+ * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length to check it.
+ * Call it on the connection's worker thread, from within a network filter callback.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @return true if the events are enabled. False if the connection does not report its write
+ * buffer, for example a QUIC connection, or has closed.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
+
 // ---------------------- Network filter scheduler callbacks -------------------
 
 /**
@@ -6378,6 +6762,205 @@ ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_config_scheduler_commit(
     envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
+
+// --------------------- Network Filter Callbacks - Timers -------------------------------------
+
+/**
+ * envoy_dynamic_module_callback_network_filter_timer_new creates a new timer on the connection's
+ * worker thread. The timer is created disarmed; call
+ * envoy_dynamic_module_callback_network_filter_timer_enable to arm it.
+ *
+ * When the timer fires, envoy_dynamic_module_on_network_filter_timer_fired is called on the
+ * connection's worker thread.
+ *
+ * This must be called on the connection's worker thread, for example from a network filter event
+ * hook.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @return the new timer, or NULL if the filter has been destroyed or its read filter callbacks
+ * have not been set yet.
+ *
+ * NOTE: it is the caller's responsibility to delete the timer using
+ * envoy_dynamic_module_callback_network_filter_timer_delete when it is no longer needed, on the
+ * connection's worker thread. A timer that outlives the filter never fires; Envoy disarms it when
+ * the filter is destroyed, but the module must still delete it.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_network_filter_timer_module_ptr
+envoy_dynamic_module_callback_network_filter_timer_new(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_timer_enable enables the timer with a given delay.
+ * If the timer is already enabled, it is reset to the new delay. Once the filter has been
+ * destroyed this has no effect: the timer stays disarmed and
+ * envoy_dynamic_module_callback_network_filter_timer_enabled returns false.
+ *
+ * This must be called on the connection's worker thread.
+ *
+ * @param timer_ptr is the pointer to the timer created by
+ * envoy_dynamic_module_callback_network_filter_timer_new.
+ * @param delay_milliseconds is the delay in milliseconds before the timer fires. Delays longer than
+ * 365 days are clamped to 365 days.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_network_filter_timer_enable(
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr,
+    uint64_t delay_milliseconds);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_timer_disable disables the timer without
+ * destroying it. The timer can be re-enabled later using
+ * envoy_dynamic_module_callback_network_filter_timer_enable.
+ *
+ * This must be called on the connection's worker thread.
+ *
+ * @param timer_ptr is the pointer to the timer created by
+ * envoy_dynamic_module_callback_network_filter_timer_new.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_network_filter_timer_disable(
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_timer_enabled checks whether the timer is currently
+ * armed.
+ *
+ * This must be called on the connection's worker thread.
+ *
+ * @param timer_ptr is the pointer to the timer created by
+ * envoy_dynamic_module_callback_network_filter_timer_new.
+ * @return true if the timer is currently enabled, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_timer_enabled(
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_timer_delete deletes a timer created by
+ * envoy_dynamic_module_callback_network_filter_timer_new. The timer is automatically disabled
+ * before deletion.
+ *
+ * This must be called on the connection's worker thread. It is valid to call it after the filter
+ * has been destroyed, as long as it is still on that worker thread. The underlying Envoy timer is
+ * removed from that worker dispatcher's timer list in its destructor, so calling this from any
+ * other thread is undefined behavior. Only a call from the main thread is detected: it logs an
+ * Envoy bug and does nothing. A call from any other thread, such as a thread the module created, is
+ * not detected and races the worker.
+ *
+ * If the module calls this from inside envoy_dynamic_module_on_network_filter_timer_fired for that
+ * same timer, the deletion is deferred until that hook returns, so the timer pointer the hook
+ * received stays usable until then.
+ *
+ * @param timer_ptr is the pointer to the timer created by
+ * envoy_dynamic_module_callback_network_filter_timer_new.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_network_filter_timer_delete(
+    envoy_dynamic_module_type_network_filter_timer_module_ptr timer_ptr);
+
+// --------------------- Network Filter Callbacks - Config Timers ------------------------------
+
+/**
+ * envoy_dynamic_module_callback_network_filter_config_timer_new creates a new timer on the main
+ * thread. The timer is created disarmed; call
+ * envoy_dynamic_module_callback_network_filter_config_timer_enable to arm it.
+ *
+ * When the timer fires, envoy_dynamic_module_on_network_filter_config_timer_fired is called on the
+ * main thread as long as the filter configuration is still alive. Envoy destroys a filter
+ * configuration once its listener or filter chain is gone or an ECDS update has replaced it, and
+ * the last connection that uses it has closed. Until then, each connection opened before the
+ * change keeps the old configuration alive, so its timer keeps firing beside the new one's for as
+ * long as such a connection stays open.
+ *
+ * This must be called on the main thread, for example from
+ * envoy_dynamic_module_on_network_filter_config_new or from a config scheduled event. Off the main
+ * thread an Envoy bug is logged and the returned timer can't be armed.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleNetworkFilterConfig object.
+ * @return the new timer. It is never NULL.
+ *
+ * NOTE: it is the caller's responsibility to delete the timer using
+ * envoy_dynamic_module_callback_network_filter_config_timer_delete when it is no longer needed. A
+ * module should delete its timers no later than
+ * envoy_dynamic_module_on_network_filter_config_destroy.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_network_filter_config_timer_module_ptr
+envoy_dynamic_module_callback_network_filter_config_timer_new(
+    envoy_dynamic_module_type_network_filter_config_envoy_ptr filter_config_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_config_timer_enable enables the timer with a given
+ * delay. If the timer is already enabled, it is reset to the new delay. Once the filter
+ * configuration has been destroyed this has no effect: the timer stays disarmed and
+ * envoy_dynamic_module_callback_network_filter_config_timer_enabled returns false.
+ *
+ * This must be called on the main thread.
+ *
+ * @param timer_ptr is the pointer to the timer created by
+ * envoy_dynamic_module_callback_network_filter_config_timer_new.
+ * @param delay_milliseconds is the delay in milliseconds before the timer fires. Delays longer than
+ * 365 days are clamped to 365 days.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_network_filter_config_timer_enable(
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr,
+    uint64_t delay_milliseconds);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_config_timer_disable disables the timer without
+ * destroying it. The timer can be re-enabled later using
+ * envoy_dynamic_module_callback_network_filter_config_timer_enable.
+ *
+ * This must be called on the main thread.
+ *
+ * @param timer_ptr is the pointer to the timer created by
+ * envoy_dynamic_module_callback_network_filter_config_timer_new.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_network_filter_config_timer_disable(
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_config_timer_enabled checks whether the timer is
+ * currently armed.
+ *
+ * This must be called on the main thread.
+ *
+ * @param timer_ptr is the pointer to the timer created by
+ * envoy_dynamic_module_callback_network_filter_config_timer_new.
+ * @return true if the timer is currently enabled, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_config_timer_enabled(
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_config_timer_delete deletes a timer created by
+ * envoy_dynamic_module_callback_network_filter_config_timer_new. The timer is automatically
+ * disabled before deletion.
+ *
+ * The underlying Envoy timer is removed from the main thread dispatcher's timer list in its
+ * destructor. A filter configuration can be released by a worker thread, which then runs the
+ * module's configuration destroy hook, so this may be called from a worker thread: the deletion is
+ * then posted to the main thread dispatcher. From the moment a worker thread calls this, the timer
+ * can't be armed, and a fire that hasn't started yet never calls
+ * envoy_dynamic_module_on_network_filter_config_timer_fired, even while that deletion is still
+ * pending. A fire already under way on the main thread finishes, so it may still call that hook
+ * once after a worker thread's call to this returns. Do not call it from a thread that Envoy did
+ * not create.
+ *
+ * If the module calls this from inside envoy_dynamic_module_on_network_filter_config_timer_fired
+ * for that same timer, the deletion is deferred until that hook returns, so the timer pointer the
+ * hook received stays usable until then.
+ *
+ * @param timer_ptr is the pointer to the timer created by
+ * envoy_dynamic_module_callback_network_filter_config_timer_new.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_network_filter_config_timer_delete(
+    envoy_dynamic_module_type_network_filter_config_timer_module_ptr timer_ptr);
 
 // --------------------- Network Filter Callbacks - Load Shed Points ---------------
 
@@ -13307,6 +13890,12 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_locality(
  * instance (i.e., per worker thread) and can be used to attach per-host state for load balancing
  * decisions such as moving averages or request tracking.
  *
+ * The value stays with the host rather than its position, so it follows the host when a membership
+ * update moves the host to another index. A membership update that removes the host drops the value
+ * without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ * such as by host address, to free it. A host added later starts with no value, even one that was
+ * removed before, and a host that moves to another priority may lose its value.
+ *
  * The data is only valid for the lifetime of the load balancer instance. It is not shared across
  * worker threads. Callers are responsible for managing the memory pointed to by the stored value
  * if it represents a pointer.
@@ -14657,16 +15246,16 @@ void envoy_dynamic_module_on_lb_config_http_callout_done(
     envoy_dynamic_module_type_envoy_buffer* body_chunks, size_t body_chunks_size);
 
 /**
- * envoy_dynamic_module_on_lb_config_timer is called on the main thread when the periodic timer
- * fires. If the module does not implement this,
- * envoy_dynamic_module_callback_lb_config_enable_timer does nothing.
+ * envoy_dynamic_module_on_lb_config_timer_fired is called on the main thread when the periodic
+ * timer fires. If the module does not implement this,
+ * envoy_dynamic_module_callback_lb_config_timer_enable does nothing.
  *
  * Runs on the main thread concurrently with workers; shared config state must be synchronized.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
  */
-void envoy_dynamic_module_on_lb_config_timer(
+void envoy_dynamic_module_on_lb_config_timer_fired(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr);
 
@@ -14867,6 +15456,12 @@ bool envoy_dynamic_module_callback_lb_get_host_locality(
  * identified by priority and index within all hosts. This data is stored per load balancer instance
  * (i.e., per worker thread) and can be used to attach per-host state for load balancing decisions
  * such as moving averages or request tracking.
+ *
+ * The value stays with the host rather than its position, so it follows the host when a membership
+ * update moves the host to another index. A membership update that removes the host drops the value
+ * without freeing what it points to, so a module that stores a pointer keeps its own record of it,
+ * such as by host address, to free it. A host added later starts with no value, even one that was
+ * removed before, and a host that moves to another priority may lose its value.
  *
  * The data is only valid for the lifetime of the load balancer instance. It is not shared across
  * worker threads. Callers are responsible for managing the memory pointed to by the stored value
@@ -15400,11 +15995,11 @@ envoy_dynamic_module_callback_lb_config_http_callout(
     envoy_dynamic_module_type_module_buffer body, uint64_t timeout_milliseconds);
 
 /**
- * envoy_dynamic_module_callback_lb_config_enable_timer is called by the module to arm a periodic
- * timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer and re-arms
- * until disable. In C, this is a no-op when the module does not implement
- * envoy_dynamic_module_on_lb_config_timer. Rust SDK modules always export this symbol. Must be
- * called on the main thread. Off the main thread a debug build aborts, and other builds do
+ * envoy_dynamic_module_callback_lb_config_timer_enable is called by the module to arm a periodic
+ * timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer_fired and
+ * re-arms until disable. In C, this is a no-op when the module does not implement
+ * envoy_dynamic_module_on_lb_config_timer_fired. Rust SDK modules always export this symbol. Must
+ * be called on the main thread. Off the main thread a debug build aborts, and other builds do
  * nothing. An interval of 0 re-arms at 0 and runs on every main-thread event loop iteration.
  *
  * Envoy stops the timer on its own only when it destroys the load balancer configuration, after
@@ -15415,19 +16010,19 @@ envoy_dynamic_module_callback_lb_config_http_callout(
  * @param interval_milliseconds is the timer interval in milliseconds.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-void envoy_dynamic_module_callback_lb_config_enable_timer(
+void envoy_dynamic_module_callback_lb_config_timer_enable(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     uint64_t interval_milliseconds);
 
 /**
- * envoy_dynamic_module_callback_lb_config_disable_timer is called by the module to stop the timer
+ * envoy_dynamic_module_callback_lb_config_timer_disable is called by the module to stop the timer
  * on the main thread. This is a no-op when the timer is not armed. Must be called on the main
  * thread. Off the main thread a debug build aborts, and other builds do nothing.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-void envoy_dynamic_module_callback_lb_config_disable_timer(
+void envoy_dynamic_module_callback_lb_config_timer_disable(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 /**
@@ -15915,7 +16510,9 @@ int envoy_dynamic_module_on_cert_validator_get_ssl_verify_mode(
  * envoy_dynamic_module_on_cert_validator_update_digest is called to contribute to the session
  * context hash. The module should provide bytes that uniquely identify its validation configuration
  * so that configuration changes invalidate existing TLS sessions. Envoy reads the buffer
- * immediately after this event hook returns, so it must remain valid until then.
+ * immediately after this event hook returns, so it must remain valid until then. Envoy currently
+ * never resumes a downstream session with this validator, so the digest has no effect on
+ * resumption.
  *
  * @param config_module_ptr is the pointer to the in-module cert validator configuration.
  * @param out_data is a pointer to a buffer that the module should fill with the digest data.
@@ -18878,9 +19475,7 @@ typedef const void* envoy_dynamic_module_type_stat_sink_config_module_ptr;
  * envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr is an opaque handle to the metric
  * snapshot for a single flush. It is passed to the snapshot read-back callbacks.
  *
- * OWNERSHIP: Envoy owns the pointer. Valid only during the flush event hook. A handle returned by
- * envoy_dynamic_module_callback_stat_sink_snapshot_retain is instead valid until the module passes
- * it to envoy_dynamic_module_callback_stat_sink_snapshot_release.
+ * OWNERSHIP: Envoy owns the pointer. Valid only during the flush event hook.
  */
 typedef void* envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr;
 
@@ -18935,8 +19530,7 @@ void envoy_dynamic_module_on_stat_sink_config_destroy(
  * The module can iterate over counters, gauges, and text readouts via the snapshot callbacks.
  *
  * This is called on the main thread during the periodic stats flush. Implementations must not
- * block. A module that needs the snapshot after this call returns, for example to format it off
- * the main thread, keeps it with envoy_dynamic_module_callback_stat_sink_snapshot_retain.
+ * block.
  *
  * @param config_module_ptr is the pointer to the in-module configuration object.
  * @param snapshot_envoy_ptr is the opaque snapshot handle. Valid only during this call.
@@ -18979,52 +19573,6 @@ void envoy_dynamic_module_on_stat_sink_config_scheduled(
 // =============================================================================
 // Stats Sink Callbacks
 // =============================================================================
-
-/**
- * envoy_dynamic_module_callback_stat_sink_snapshot_retain keeps the snapshot readable after the
- * flush event hook returns, so a module can read and format it off the main thread.
- *
- * Envoy takes a reference on every stat in the snapshot and copies their values: counter values and
- * deltas, gauge values, text readout values, and histogram sample counts, sums, and buckets. The
- * snapshot callbacks on the returned handle report those copied values, so every read reflects the
- * time of this call. Stat names and tags are read on demand from the referenced stats.
- *
- * The returned handle may be read and released on any thread, but by one thread at a time. The
- * module must release it with envoy_dynamic_module_callback_stat_sink_snapshot_release, and must
- * do so before envoy_dynamic_module_on_stat_sink_config_destroy returns. A stat stays in the
- * store while a handle references it, even after its scope is removed or it is evicted, so it
- * keeps appearing in later flush snapshots and a stat created again under its name gets it back
- * with its value. A handle still held when the next flush starts keeps such stats in that flush,
- * and retaining every flush before releasing the previous one keeps them indefinitely.
- *
- * With the handle passed to envoy_dynamic_module_on_stat_sink_flush, this must be called on the
- * main thread during that hook. With a retained handle that has not been released, it may be called
- * on any thread, by the thread currently reading that handle. The new handle then reports the
- * values that handle copied, so they date from the first retain rather than from this call. Its
- * cost is linear in the number of stats but does no name decoding.
- *
- * @param snapshot_envoy_ptr is the handle passed to envoy_dynamic_module_on_stat_sink_flush, or a
- *        handle previously returned by this callback and not yet released.
- * @return a new snapshot handle that every snapshot callback accepts. The module owns its lifetime
- *         and must release it as described above.
- */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr
-envoy_dynamic_module_callback_stat_sink_snapshot_retain(
-    envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr);
-
-/**
- * envoy_dynamic_module_callback_stat_sink_snapshot_release drops a snapshot handle returned by
- * envoy_dynamic_module_callback_stat_sink_snapshot_retain, along with its stat references. It may
- * be called on any thread. The handle must not be used afterwards.
- *
- * @param retained_snapshot_envoy_ptr is a handle returned by
- *        envoy_dynamic_module_callback_stat_sink_snapshot_retain. It must not be the handle passed
- *        to envoy_dynamic_module_on_stat_sink_flush.
- */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-void envoy_dynamic_module_callback_stat_sink_snapshot_release(
-    envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr retained_snapshot_envoy_ptr);
 
 /**
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_count returns the number of
@@ -19206,9 +19754,6 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_bucket(
  * can use the raw name returned by envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram
  * to associate those observations with an owned copy of this name and its tags. No tag extraction
  * or histogram statistics computation is performed by these callbacks.
- *
- * They also accept a handle returned by envoy_dynamic_module_callback_stat_sink_snapshot_retain,
- * on which they are valid until the handle is released.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
