@@ -1,5 +1,7 @@
 load(
     "//bazel:envoy_build_system.bzl",
+    "envoy_benchmark_test",
+    "envoy_cc_benchmark_binary",
     "envoy_cc_test",
     "envoy_cc_test_library",
     "envoy_package",
@@ -47,6 +49,27 @@ envoy_cc_test(
         "//source/common/matcher:prefix_map_matcher_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
+)
+
+envoy_cc_benchmark_binary(
+    name = "match_tree_speed_test",
+    srcs = ["match_tree_speed_test.cc"],
+    rbe_pool = {"gcc": {"build": "linux_x64_small"}},
+    deps = [
+        ":test_utility_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/matcher:exact_map_matcher_lib",
+        "//source/common/matcher:field_matcher_lib",
+        "//source/common/matcher:list_matcher_lib",
+        "//source/common/matcher:prefix_map_matcher_lib",
+        "@abseil-cpp//absl/strings",
+        "@benchmark",
+    ],
+)
+
+envoy_benchmark_test(
+    name = "match_tree_speed_test_benchmark_test",
+    benchmark_binary = "match_tree_speed_test",
 )
 
 envoy_cc_test(
