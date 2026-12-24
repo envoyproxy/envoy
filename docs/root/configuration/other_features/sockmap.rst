@@ -55,7 +55,13 @@ Compiling the object requires ``clang`` and the ``libbpf`` development headers o
 :ref:`bpf_program_path
 <envoy_v3_api_field_extensions.network.socket_interface.sockmap.v3.Sockmap.bpf_program_path>` at the
 resulting object, or at a custom build that exports the ``envoy_sockops`` and ``envoy_sk_msg``
-programs and the ``envoy_sockhash`` map under those names with a matching key layout.
+programs and the ``envoy_sockhash`` map under those names with a matching key layout. Before it
+loads the object, Envoy checks each map it writes and refuses an object that differs with a
+warning, so every socket uses the standard datapath. When Envoy registers sockets from user space,
+``envoy_sockhash`` must be a ``BPF_MAP_TYPE_SOCKHASH`` with a 20-byte key and a 4-byte value. When
+``accelerated_ports`` is set, ``envoy_accel_ports`` must be a ``BPF_MAP_TYPE_ARRAY`` with a 4-byte
+key, an 8-byte value and at least 1024 entries, and ``envoy_accel_filter`` a ``BPF_MAP_TYPE_ARRAY``
+with a 4-byte key, a 4-byte value and at least one entry.
 
 Example configuration
 ---------------------
