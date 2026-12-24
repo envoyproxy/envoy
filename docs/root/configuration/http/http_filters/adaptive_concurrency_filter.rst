@@ -35,6 +35,14 @@ for 5 consecutive sampling windows. The length of this minRTT calculation window
 depending on the number of requests the filter is configured to aggregate to represent the expected
 latency of an upstream.
 
+The window ends once ``request_count`` requests have completed, so ``request_count`` should be several
+times ``min_concurrency``. If the two values are close, the window can end while the slower requests are
+still outstanding. The measured percentile is then too low, and the filter may block requests to an
+upstream that is not overloaded. The effect grows with the variance of the upstream's latency. A larger
+``request_count`` makes the measurement window longer. If the upstream has rare, very slow requests, a
+larger ``request_count`` may not be enough on its own; raising ``min_concurrency_limit`` towards the
+upstream's normal concurrency also helps.
+
 A configurable *jitter* value is used to randomly delay the start of the minRTT calculation window
 by some amount of time. This is not necessary and can be disabled; however, it is recommended to
 prevent all hosts in a cluster from being in a minRTT calculation window (and having a concurrency
@@ -138,7 +146,7 @@ The above configuration can be understood as follows:
 * The calculated concurrency limit will not be reduced below 25.
 * Recalculate the minRTT every 60s and add a jitter (random delay) of 0s-6s to the start of the
   minRTT recalculation. The delay is dictated by the jitter value.
-* Pin concurrency to 50 while calculating minRTT, collect 50 request samples, and use the p90 to
+* Pin concurrency to 50 while calculating minRTT, collect 500 request samples, and use the p90 to
   summarize them.
 * The filter is enabled by default.
 
