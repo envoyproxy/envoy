@@ -90,7 +90,7 @@ private:
       head_ = parent_;
     }
 
-    // Takes the next unvisited item from the back of the run if lifo, otherwise from the front.
+    // Takes the next unvisited item from the back of the run if LIFO, otherwise from the front.
     ItemType* take(bool lifo) {
       ASSERT(!done_);
       ItemType* item = *(lifo ? back_ : front_);
