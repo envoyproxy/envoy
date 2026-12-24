@@ -79,7 +79,7 @@ class FilterConfig : public Router::RouteSpecificFilterConfig,
 public:
   FilterConfig(const envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit& config,
                Server::Configuration::CommonFactoryContext& context, Stats::Scope& scope,
-               absl::Status& creation_status, const bool per_route = false);
+               absl::Status& creation_status);
   ~FilterConfig() override {
     // Ensure that the rate limiter and the share provider manager are destroyed on the main
     // thread. The rate limiter owns a fill timer created on that thread. The share provider

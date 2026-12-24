@@ -36,6 +36,25 @@ protected:
     initialize();
   }
 
+  void initializePerRouteFilter(const std::string& filter_config) {
+    envoy::extensions::filters::network::http_connection_manager::v3::HttpFilter filter;
+    TestUtility::loadFromYaml(filter_config, filter);
+    config_helper_.addConfigModifier(
+        [filter](
+            envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+                hcm) {
+          auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+          (*route->mutable_typed_per_filter_config())[filter.name()] = filter.typed_config();
+        });
+    // The filter-level config is disabled, so only the route's config applies.
+    initializeFilter(R"EOF(
+name: envoy.filters.http.local_ratelimit
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+  stat_prefix: http_local_rate_limiter
+)EOF");
+  }
+
   void initializeFilterWithRds(const std::string& filter_config,
                                const std::string& route_config_name,
                                const std::string& initial_route_config) {
@@ -238,21 +257,7 @@ protected:
   // Charges response usage at completion from the filter-level or per-route configuration.
   void testStreamDoneUsageLimitsSubsequentRequests(bool per_route) {
     if (per_route) {
-      envoy::extensions::filters::network::http_connection_manager::v3::HttpFilter filter;
-      TestUtility::loadFromYaml(std::string(stream_done_filter_config_), filter);
-      config_helper_.addConfigModifier(
-          [filter](envoy::extensions::filters::network::http_connection_manager::v3::
-                       HttpConnectionManager& hcm) {
-            auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
-            (*route->mutable_typed_per_filter_config())[filter.name()] = filter.typed_config();
-          });
-      // The filter-level config is disabled, so only the route's config applies.
-      initializeFilter(R"EOF(
-name: envoy.filters.http.local_ratelimit
-typed_config:
-  "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-  stat_prefix: http_local_rate_limiter
-)EOF");
+      initializePerRouteFilter(std::string(stream_done_filter_config_));
     } else {
       initializeFilter(std::string(stream_done_filter_config_));
     }
@@ -309,6 +314,37 @@ typed_config:
     apply_on_stream_done: true
     hits_addend:
       format: "%RESP(x-usage)%"
+)EOF";
+
+  static constexpr absl::string_view cidr_exemption_filter_config_ =
+      R"EOF(
+name: envoy.filters.http.local_ratelimit
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+  stat_prefix: http_local_rate_limiter
+  filter_enabled:
+    default_value:
+      numerator: 100
+  filter_enforced:
+    default_value:
+      numerator: 100
+  descriptors:
+  - entries:
+    - key: remote_address_match
+      value: untrusted
+    token_bucket:
+      max_tokens: 1
+      tokens_per_fill: 1
+      fill_interval: 1000s
+  rate_limits:
+  - actions:
+    - remote_address_match:
+        descriptor_value: untrusted
+        address_matcher:
+          ranges:
+          - address_prefix: 10.0.0.0
+            prefix_len: 8
+          invert_match: true
 )EOF";
 
   static constexpr absl::string_view filter_config_ =
@@ -590,6 +626,28 @@ TEST_P(LocalRateLimitFilterIntegrationTest, StreamDoneUsageLimitsSubsequentReque
 
 TEST_P(LocalRateLimitFilterIntegrationTest, PerRouteStreamDoneUsageLimitsSubsequentRequests) {
   testStreamDoneUsageLimitsSubsequentRequests(/*per_route=*/true);
+}
+
+TEST_P(LocalRateLimitFilterIntegrationTest, PerRouteCidrExemptionWithoutDefaultTokenBucket) {
+  initializePerRouteFilter(std::string(cidr_exemption_filter_config_));
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const auto send_request = [this](const std::string& client_address, bool allowed) {
+    auto headers = default_request_headers_;
+    headers.setForwardedFor(client_address);
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    if (allowed) {
+      waitForNextUpstreamRequest();
+      upstream_request_->encodeHeaders(default_response_headers_, true);
+    }
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ(allowed ? "200" : "429", response->headers().getStatusValue());
+  };
+
+  send_request("192.0.2.1", true);
+  send_request("192.0.2.1", false);
+  send_request("10.1.2.3", true);
+  send_request("10.1.2.3", true);
 }
 
 TEST_P(LocalRateLimitFilterIntegrationTest, DynamicDesciptorsBasicTest) {

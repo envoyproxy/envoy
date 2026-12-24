@@ -108,10 +108,13 @@ stat_prefix: test
   TestUtility::loadFromYaml(config_yaml, *proto_config);
 
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  EXPECT_THAT(factory.createRouteSpecificFilterConfig(*proto_config, context,
-                                                      ProtobufMessage::getNullValidationVisitor()),
-              HasStatus(absl::StatusCode::kInvalidArgument,
-                        "local rate limit token bucket must be set for per filter configs"));
+  const auto route_config =
+      factory
+          .createRouteSpecificFilterConfig(*proto_config, context,
+                                           ProtobufMessage::getNullValidationVisitor())
+          .value();
+  const auto* config = dynamic_cast<const FilterConfig*>(route_config.get());
+  EXPECT_TRUE(config->requestAllowed({}).allowed);
 }
 
 TEST(Factory, FillTimerTooLow) {

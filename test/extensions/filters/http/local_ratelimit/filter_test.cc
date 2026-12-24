@@ -100,9 +100,8 @@ class FilterTest : public testing::Test, public Event::TestUsingSimulatedTime {
 public:
   FilterTest() = default;
 
-  void setupPerRoute(const std::string& yaml, const bool enabled = true, const bool enforced = true,
-                     const bool per_route = false, const bool has_enabled = true,
-                     const bool has_enforced = true) {
+  void setup(const std::string& yaml, const bool enabled = true, const bool enforced = true,
+             const bool has_enabled = true, const bool has_enforced = true) {
     if (has_enabled) {
       EXPECT_CALL(
           factory_context_.runtime_loader_.snapshot_,
@@ -130,16 +129,13 @@ public:
     TestUtility::loadFromYaml(yaml, config);
     absl::Status creation_status = absl::OkStatus();
     config_ = std::make_shared<FilterConfig>(config, factory_context_, *stats_.rootScope(),
-                                             creation_status, per_route);
+                                             creation_status);
     ASSERT_TRUE(creation_status.ok()) << creation_status.message();
     filter_ = std::make_shared<Filter>(config_);
     filter_->setDecoderFilterCallbacks(decoder_callbacks_);
 
     filter_2_ = std::make_shared<Filter>(config_);
     filter_2_->setDecoderFilterCallbacks(decoder_callbacks_2_);
-  }
-  void setup(const std::string& yaml, const bool enabled = true, const bool enforced = true) {
-    setupPerRoute(yaml, enabled, enforced);
   }
 
   void expectRemaining(uint64_t remaining) {
@@ -202,7 +198,7 @@ TEST_F(FilterTest, Disabled) {
 }
 
 TEST_F(FilterTest, NoEnforced) {
-  setupPerRoute(std::string(simple_config_yaml_without_enforce), true, false, false, true, false);
+  setup(std::string(simple_config_yaml_without_enforce), true, false, true, false);
   auto headers = Http::TestRequestHeaderMapImpl();
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
   EXPECT_EQ(1U, findCounter("test.http_local_rate_limit.enabled"));
@@ -630,7 +626,7 @@ public:
   DescriptorFilterTest() = default;
 
   void setUpTest(const std::string& yaml) {
-    setupPerRoute(yaml, true, true, true);
+    setup(yaml);
     decoder_callbacks_.route_->route_entry_.rate_limit_policy_.rate_limit_policy_entry_.clear();
     decoder_callbacks_.route_->route_entry_.rate_limit_policy_.rate_limit_policy_entry_
         .emplace_back(route_rate_limit_);
@@ -653,7 +649,7 @@ public:
 };
 
 TEST_F(DescriptorFilterTest, NoRouteEntry) {
-  setupPerRoute(fmt::format(descriptor_config_yaml, "1", "\"OFF\"", "1", "0"), true, true, true);
+  setup(fmt::format(descriptor_config_yaml, "1", "\"OFF\"", "1", "0"));
 
   auto headers = Http::TestRequestHeaderMapImpl();
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -1725,6 +1721,7 @@ public:
     bool per_connection{};
     // Adds an apply_on_stream_done rate limit charging the x-cost response header.
     bool stream_done{};
+    bool default_token_bucket{true};
   };
 
   void setUpTest(const Level& filter_level, const Level& vh_level, const Level& route_level) {
@@ -1741,9 +1738,9 @@ public:
     ON_CALL(decoder_callbacks_, dispatcher()).WillByDefault(ReturnRef(dispatcher_));
     ON_CALL(decoder_callbacks_2_, dispatcher()).WillByDefault(ReturnRef(dispatcher_));
 
-    config_ = makeConfig("filter-key", filter_level, false);
-    vh_config_ = makeConfig("vh-key", vh_level, true);
-    route_config_ = makeConfig("route-key", route_level, true);
+    config_ = makeConfig("filter-key", filter_level);
+    vh_config_ = makeConfig("vh-key", vh_level);
+    route_config_ = makeConfig("route-key", route_level);
     filter_ = std::make_shared<Filter>(config_);
     filter_->setDecoderFilterCallbacks(decoder_callbacks_);
     filter_2_ = std::make_shared<Filter>(config_);
@@ -1755,8 +1752,7 @@ public:
     }
   }
 
-  std::shared_ptr<FilterConfig> makeConfig(absl::string_view key, const Level& level,
-                                           bool per_route) {
+  std::shared_ptr<FilterConfig> makeConfig(absl::string_view key, const Level& level) {
     envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit config;
     TestUtility::loadFromYaml(fmt::format(override_option_level_yaml, key), config);
     config.set_rate_limits_override_option(level.option);
@@ -1764,6 +1760,9 @@ public:
     config.mutable_descriptors(0)->set_shadow_mode(level.shadow_mode);
     if (!level.rate_limits) {
       config.clear_rate_limits();
+    }
+    if (!level.default_token_bucket) {
+      config.clear_token_bucket();
     }
     config.set_local_rate_limit_per_downstream_connection(level.per_connection);
     if (level.stream_done) {
@@ -1773,8 +1772,8 @@ public:
       completion_limit->mutable_hits_addend()->set_format("%RESP(x-cost)%");
     }
     absl::Status creation_status = absl::OkStatus();
-    auto filter_config = std::make_shared<FilterConfig>(
-        config, factory_context_, *stats_.rootScope(), creation_status, per_route);
+    auto filter_config = std::make_shared<FilterConfig>(config, factory_context_,
+                                                        *stats_.rootScope(), creation_status);
     EXPECT_TRUE(creation_status.ok()) << creation_status.message();
     return filter_config;
   }
@@ -1794,6 +1793,31 @@ TEST_F(RateLimitsOverrideOptionFilterTest, UnspecifiedUsesMostSpecificOnly) {
   setUpTest({.max_tokens = 1}, {.max_tokens = 1}, {});
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, sendTwoRequests());
   EXPECT_EQ(0U, findCounter("test.http_local_rate_limit.rate_limited"));
+}
+
+TEST_F(RateLimitsOverrideOptionFilterTest, NoDefaultTokenBucketEnforcesMatchedDescriptor) {
+  setUpTest({}, {}, {.max_tokens = 1, .default_token_bucket = false});
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, sendTwoRequests());
+  EXPECT_EQ(1U, findCounter("test.http_local_rate_limit.rate_limited"));
+}
+
+TEST_F(RateLimitsOverrideOptionFilterTest, NoDefaultTokenBucketAllowsUnmatchedRequests) {
+  setUpTest({}, {},
+            {.option = MostSpecificOnly,
+             .max_tokens = 1,
+             .rate_limits = false,
+             .default_token_bucket = false});
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, sendTwoRequests());
+  EXPECT_EQ(2U, findCounter("test.http_local_rate_limit.ok"));
+  EXPECT_EQ(0U, findCounter("test.http_local_rate_limit.rate_limited"));
+}
+
+TEST_F(RateLimitsOverrideOptionFilterTest, AllLevelsReportsBucketOfLessSpecificLevel) {
+  setUpTest({}, {.max_tokens = 5},
+            {.option = AllLevels, .rate_limits = false, .default_token_bucket = false});
+  Http::TestRequestHeaderMapImpl request_headers;
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  expectRemaining(4);
 }
 
 TEST_F(RateLimitsOverrideOptionFilterTest, UnspecifiedFallsBackToLegacyRouteRateLimits) {

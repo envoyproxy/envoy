@@ -104,7 +104,7 @@ The route specific configuration:
 
 
 Note that if this filter is configured as globally disabled and there are no virtual host or route level
-token buckets, no rate limiting will be applied.
+token buckets or descriptors, no rate limiting will be applied.
 
 .. _config_http_filters_local_rate_limit_descriptors:
 
@@ -120,7 +120,8 @@ the filter config descriptor list. The local descriptor's token bucket
 settings are then used to decide if the request should be rate limited or not
 depending on whether the local descriptor's entries match the rate limit
 actions descriptor entries. If there is no matching descriptor entries,
-the default token bucket is used. All the matched local descriptors will be
+the default token bucket is used if it is configured, otherwise the request is allowed.
+All the matched local descriptors will be
 sorted by tokens per second and try to consume tokens in order, in most cases
 if one of them is limited, the remaining descriptors will not consume their tokens.
 However, in some cases, it may not work, for example, we have two descriptors

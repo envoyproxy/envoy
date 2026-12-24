@@ -31,7 +31,7 @@ const std::string& PerConnectionRateLimiter::key() {
 FilterConfig::FilterConfig(
     const envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit& config,
     Server::Configuration::CommonFactoryContext& context, Stats::Scope& scope,
-    absl::Status& creation_status, const bool per_route)
+    absl::Status& creation_status)
     : dispatcher_(context.mainThreadDispatcher()), status_(toErrorCode(config.status().code())),
       stats_(generateStats(config.stat_prefix(), scope)),
       fill_interval_(std::chrono::milliseconds(
@@ -82,17 +82,6 @@ FilterConfig::FilterConfig(
       Envoy::Router::HeaderParser::configure(config.request_headers_to_add_when_not_enforced());
   SET_AND_RETURN_IF_NOT_OK(request_headers_parser_or.status(), creation_status);
   request_headers_parser_ = std::move(request_headers_parser_or.value());
-
-  // Note: no token bucket is fine for the global config, which would be the case for enabling
-  //       the filter globally but disabled and then applying limits at the virtual host or
-  //       route level. At the virtual or route level, it makes no sense to have an no token
-  //       bucket so we return an error. If there's no token bucket configured globally or
-  //       at the vhost/route level, no rate limiting is applied.
-  if (per_route && !config.has_token_bucket()) {
-    creation_status = absl::InvalidArgumentError(
-        "local rate limit token bucket must be set for per filter configs");
-    return;
-  }
 
   // TODO(wbpcode): support the per connection rate limiting with the rate limits override option
   // after the per connection limiter is fixed to be keyed by the config that creates it.
@@ -441,8 +430,10 @@ Filter::requestAllowedByConfigs(const Http::RequestHeaderMap& headers) {
       return level_result;
     }
 
-    // Keep the result of the most specific level, or the first shadow mode rejection.
-    if (!result.has_value() || (result->allowed && !level_result.allowed)) {
+    // Keep the result of the most specific level that used a token bucket, or the first shadow mode
+    // rejection.
+    if (!result.has_value() ||
+        (result->allowed && (!level_result.allowed || result->token_bucket_context == nullptr))) {
       result = std::move(level_result);
     }
   }

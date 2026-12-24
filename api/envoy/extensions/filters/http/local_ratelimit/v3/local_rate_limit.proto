@@ -37,15 +37,13 @@ message LocalRateLimit {
   //   If this is set to < 400, 429 will be used instead.
   type.v3.HttpStatus status = 2;
 
-  // The token bucket configuration to use for rate limiting requests that are processed by this
-  // filter. Each request processed by the filter consumes a single token. If the token is available,
-  // the request will be allowed. If no tokens are available, the request will receive the configured
-  // rate limit status.
+  // The default token bucket configuration to use for rate limiting requests that are processed by
+  // this filter. Each request that uses this bucket consumes a single token. If the token is
+  // available, the request will be allowed. If no tokens are available, the request will receive the
+  // configured rate limit status.
   //
   // .. note::
-  //   It's fine for the token bucket to be unset for the global configuration since the rate limit
-  //   can be applied at a the virtual host or route level. Thus, the token bucket must be set
-  //   for the per route configuration otherwise the config will be rejected.
+  //   If unset, requests that match none of the ``descriptors`` are allowed.
   //
   // .. note::
   //   When using per route configuration, the bucket becomes unique to that route.
@@ -179,7 +177,7 @@ message LocalRateLimit {
   // Specifies if default token bucket should be always consumed.
   // If set to false, default token bucket will only be consumed when there is
   // no matching descriptor. If set to true, default token bucket will always
-  // be consumed. Default is true.
+  // be consumed. Default is true. This has no effect if ``token_bucket`` is unset.
   google.protobuf.BoolValue always_consume_default_token_bucket = 14;
 
   // Specifies whether a ``RESOURCE_EXHAUSTED`` gRPC code must be returned instead

@@ -33,8 +33,7 @@ LocalRateLimitFilterConfig::createRouteSpecificFilterConfigTyped(
     Server::Configuration::ServerFactoryContext& context, ProtobufMessage::ValidationVisitor&) {
   absl::Status creation_status = absl::OkStatus();
   auto filter_config =
-      std::make_shared<const FilterConfig>(proto_config, context, context.scope(), creation_status,
-                                           /*per_route=*/true);
+      std::make_shared<const FilterConfig>(proto_config, context, context.scope(), creation_status);
   RETURN_IF_NOT_OK_REF(creation_status);
   return filter_config;
 }
