@@ -19445,6 +19445,159 @@ void envoy_dynamic_module_callback_transport_socket_add_wire_bytes(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     uint64_t bytes_received, uint64_t bytes_sent);
 
+/**
+ * envoy_dynamic_module_callback_transport_socket_get_server_name_override gets the server name that
+ * the caller of an upstream connection asked the transport socket to use, such as the SNI that
+ * tcp_proxy takes from the envoy.network.upstream_server_name filter state or that the router sets
+ * for auto_sni. This corresponds to Network::TransportSocketOptions::serverNameOverride. It is not
+ * the server name a downstream client requested. Envoy does not validate the name, so a module
+ * refuses a name it cannot send rather than truncating it. An absent override does not mean the
+ * module sends no server name. The module then uses the name it is configured with. This ABI does
+ * not expose the host's name.
+ *
+ * The TLS option callbacks, this one and the size and array pairs below, read the options Envoy
+ * created the upstream socket with. The socket holds them until it is destroyed and they do not
+ * change, so a returned buffer stays valid until
+ * envoy_dynamic_module_on_transport_socket_destroy is called, and a size read before an array call
+ * stays right. They may be called from any hook of the socket, starting with
+ * envoy_dynamic_module_on_transport_socket_new, on the thread that runs the socket. A downstream
+ * socket and an upstream socket created without options have none.
+ *
+ * Envoy keys the connection pool on these fields, as it does for the TLS transport socket. Envoy
+ * does not run the module's handshake, so the module owns applying and enforcing them.
+ *
+ * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
+ * @param result is set to the server name. It points into memory Envoy owns.
+ * @return true if the socket has a server name override, false if it has none or result is null.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_transport_socket_get_server_name_override(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size gets
+ * the number of subject alternative names the caller asked the socket to verify the peer
+ * certificate against, such as those tcp_proxy takes from the
+ * envoy.network.upstream_subject_alt_names filter state or that the router sets for
+ * auto_san_validation. This corresponds to
+ * Network::TransportSocketOptions::verifySubjectAltNameListOverride. See
+ * envoy_dynamic_module_callback_transport_socket_get_server_name_override for the lifetime and
+ * threading of the TLS option callbacks.
+ *
+ * A module that terminates TLS or otherwise authenticates the peer, and gets a non-empty list,
+ * requires the peer to present a certificate that chains to a trust anchor the module is
+ * configured with and whose subject alternative names include at least one entry, in addition to
+ * the module's own configured validation. The list constrains names only, so a module with no trust
+ * anchor fails the handshake rather than matching names on a certificate it did not verify. Only an
+ * explicit setting of the module that accepts untrusted certificates may skip this. A module that
+ * cannot apply the list fails the handshake. The list applies to a resumed session too, so a module
+ * that resumes sessions verifies the peer again on resumption or never resumes a session across
+ * different server names or lists. An empty list means no override. A module that sets
+ * implements_secure_transport and does not apply a non-empty list leaves the connection without the
+ * verification the caller asked for, including the auto_san_validation that the dynamic forward
+ * proxy cluster turns on by default, so such a module applies the list or fails the handshake. A
+ * module that never authenticates the peer, such as a plain byte transform, may ignore the list.
+ *
+ * Each entry is a name to find among the certificate's subject alternative names, never a pattern.
+ * A DNS name of the certificate matches an entry without regard to case, and may carry one asterisk
+ * in its left-most label, which may stand for part of that label. Every other name type of the
+ * certificate is compared byte for byte with the text form Envoy gives it, with an IP address as
+ * dotted or colon text. Envoy does not validate the entries, which are bytes and may be empty. A
+ * module never matches an empty entry, and refuses the handshake on an entry it cannot compare in
+ * full, such as one holding a NUL byte, rather than truncating it.
+ *
+ * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
+ * @return the number of names, or 0 if the socket has none.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+size_t envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override gets the
+ * subject alternative names the caller asked the socket to verify the peer certificate against.
+ * The module first calls
+ * envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size to size
+ * the array.
+ *
+ * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
+ * @param result_array is an array owned by the module, with at least as many entries as the size
+ * callback returned. Envoy sets each entry to point into memory Envoy owns.
+ * @return true if the array was filled, false if the socket has no names or result_array is null.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer* result_array);
+
+/**
+ * envoy_dynamic_module_callback_transport_socket_get_alpn_override_size gets the number of
+ * application protocols the caller asked the socket to offer in place of any it is configured
+ * with, such as those tcp_proxy takes from the envoy.network.application_protocols filter state.
+ * This corresponds to Network::TransportSocketOptions::applicationProtocolListOverride. See
+ * envoy_dynamic_module_callback_transport_socket_get_server_name_override for the lifetime and
+ * threading of the TLS option callbacks.
+ *
+ * Envoy does not validate the entries. A module refuses the connection on an empty entry or an
+ * entry longer than 255 bytes, rather than writing a length that does not fit an ALPN protocol
+ * name's one length byte.
+ *
+ * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
+ * @return the number of protocols, or 0 if the socket has none.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+size_t envoy_dynamic_module_callback_transport_socket_get_alpn_override_size(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_transport_socket_get_alpn_override gets the application protocols
+ * the caller asked the socket to offer in place of any it is configured with. The module first
+ * calls envoy_dynamic_module_callback_transport_socket_get_alpn_override_size to size the array.
+ *
+ * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
+ * @param result_array is an array owned by the module, with at least as many entries as the size
+ * callback returned. Envoy sets each entry to point into memory Envoy owns.
+ * @return true if the array was filled, false if the socket has no protocols or result_array is
+ * null.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_transport_socket_get_alpn_override(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer* result_array);
+
+/**
+ * envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size gets the number of
+ * application protocols the socket offers when neither the caller nor its own configuration names
+ * any. An HTTP connection pool sets them to the protocols it speaks, such as h2. This corresponds
+ * to Network::TransportSocketOptions::applicationProtocolFallback. See
+ * envoy_dynamic_module_callback_transport_socket_get_server_name_override for the lifetime and
+ * threading of the TLS option callbacks. Envoy does not validate the entries, as described for
+ * envoy_dynamic_module_callback_transport_socket_get_alpn_override_size.
+ *
+ * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
+ * @return the number of protocols, or 0 if the socket has none.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+size_t envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_transport_socket_get_alpn_fallback gets the application protocols
+ * the socket offers when neither the caller nor its own configuration names any. The module first
+ * calls envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size to size the array.
+ *
+ * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
+ * @param result_array is an array owned by the module, with at least as many entries as the size
+ * callback returned. Envoy sets each entry to point into memory Envoy owns.
+ * @return true if the array was filled, false if the socket has no protocols or result_array is
+ * null.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_transport_socket_get_alpn_fallback(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer* result_array);
+
 // =============================================================================
 // ============================== Stats Sink ===================================
 // =============================================================================

@@ -2202,6 +2202,22 @@ WEAK_STUB(TransportSocketGetUpstreamConnectionId,
                                                                                     nullptr))
 WEAK_STUB(TransportSocketAddWireBytes,
           envoy_dynamic_module_callback_transport_socket_add_wire_bytes(nullptr, 0, 0))
+WEAK_STUB(TransportSocketGetServerNameOverride,
+          envoy_dynamic_module_callback_transport_socket_get_server_name_override(nullptr, nullptr))
+WEAK_STUB(TransportSocketGetVerifySubjectAltNamesOverrideSize,
+          envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size(
+              nullptr))
+WEAK_STUB(TransportSocketGetVerifySubjectAltNamesOverride,
+          envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override(
+              nullptr, nullptr))
+WEAK_STUB(TransportSocketGetAlpnOverrideSize,
+          envoy_dynamic_module_callback_transport_socket_get_alpn_override_size(nullptr))
+WEAK_STUB(TransportSocketGetAlpnOverride,
+          envoy_dynamic_module_callback_transport_socket_get_alpn_override(nullptr, nullptr))
+WEAK_STUB(TransportSocketGetAlpnFallbackSize,
+          envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size(nullptr))
+WEAK_STUB(TransportSocketGetAlpnFallback,
+          envoy_dynamic_module_callback_transport_socket_get_alpn_fallback(nullptr, nullptr))
 
 WEAK_STUB(StatSinkSnapshotGetCounterCount,
           envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_count(nullptr))

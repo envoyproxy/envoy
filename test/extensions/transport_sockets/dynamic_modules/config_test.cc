@@ -5,6 +5,7 @@
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/network/io_socket_error_impl.h"
+#include "source/common/network/transport_socket_options_impl.h"
 #include "source/common/network/utility.h"
 #include "source/extensions/transport_sockets/dynamic_modules/config.h"
 #include "source/extensions/transport_sockets/dynamic_modules/transport_socket.h"
@@ -96,6 +97,72 @@ extern "C" envoy_dynamic_module_type_transport_socket_io_result
 stubTransportSocketDoWrite(envoy_dynamic_module_type_transport_socket_envoy_ptr,
                            envoy_dynamic_module_type_transport_socket_module_ptr socket, bool) {
   return *static_cast<const envoy_dynamic_module_type_transport_socket_io_result*>(socket);
+}
+
+// Stands in for a module that reads the SNI override as soon as Envoy creates its socket. Its
+// factory config points to the string where it records what it read.
+extern "C" envoy_dynamic_module_type_transport_socket_module_ptr
+newServerNameReadingTransportSocket(
+    envoy_dynamic_module_type_transport_socket_factory_config_module_ptr config,
+    envoy_dynamic_module_type_transport_socket_envoy_ptr envoy_ptr) {
+  envoy_dynamic_module_type_envoy_buffer server_name{nullptr, 0};
+  if (envoy_dynamic_module_callback_transport_socket_get_server_name_override(envoy_ptr,
+                                                                              &server_name)) {
+    static_cast<std::string*>(const_cast<void*>(config))
+        ->assign(server_name.ptr, server_name.length);
+  }
+  return config;
+}
+
+using TlsOptionListSize = size_t (*)(envoy_dynamic_module_type_transport_socket_envoy_ptr);
+using TlsOptionListFill = bool (*)(envoy_dynamic_module_type_transport_socket_envoy_ptr,
+                                   envoy_dynamic_module_type_envoy_buffer*);
+
+// The size and fill callbacks of one list option.
+struct TlsOptionList {
+  TlsOptionListSize size;
+  TlsOptionListFill fill;
+};
+
+// The list options, in the order of the TransportSocketOptions accessors.
+constexpr TlsOptionList kTlsOptionLists[] = {
+    {envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size,
+     envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override},
+    {envoy_dynamic_module_callback_transport_socket_get_alpn_override_size,
+     envoy_dynamic_module_callback_transport_socket_get_alpn_override},
+    {envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size,
+     envoy_dynamic_module_callback_transport_socket_get_alpn_fallback},
+};
+
+// Reads a list option the way a module does, sizing the array first, and checks that each buffer
+// points into the matching string of `expected` rather than into a copy.
+void expectTlsOptionList(DynamicModuleTransportSocket* envoy_ptr, const TlsOptionList& list,
+                         const std::vector<std::string>& expected) {
+  ASSERT_EQ(expected.size(), list.size(envoy_ptr));
+  std::vector<envoy_dynamic_module_type_envoy_buffer> buffers(expected.size(), {nullptr, 0});
+  ASSERT_TRUE(list.fill(envoy_ptr, buffers.data()));
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(expected[i], absl::string_view(buffers[i].ptr, buffers[i].length));
+    EXPECT_EQ(expected[i].data(), buffers[i].ptr);
+  }
+}
+
+// Expects every TLS option callback to report nothing and to leave its out value untouched.
+void expectNoTlsOptions(DynamicModuleTransportSocket* envoy_ptr) {
+  static constexpr absl::string_view untouched = "untouched";
+  const envoy_dynamic_module_type_envoy_buffer sentinel{untouched.data(), untouched.size()};
+  envoy_dynamic_module_type_envoy_buffer server_name = sentinel;
+  EXPECT_FALSE(envoy_dynamic_module_callback_transport_socket_get_server_name_override(
+      envoy_ptr, &server_name));
+  EXPECT_EQ(sentinel.ptr, server_name.ptr);
+  EXPECT_EQ(sentinel.length, server_name.length);
+  for (const auto& [size, fill] : kTlsOptionLists) {
+    EXPECT_EQ(0, size(envoy_ptr));
+    envoy_dynamic_module_type_envoy_buffer entry = sentinel;
+    EXPECT_FALSE(fill(envoy_ptr, &entry));
+    EXPECT_EQ(sentinel.ptr, entry.ptr);
+    EXPECT_EQ(sentinel.length, entry.length);
+  }
 }
 
 // State of a stand-in module that tries to splice from inside its own read or write.
@@ -288,12 +355,13 @@ public:
 
   // Creates an upstream passthrough socket without callbacks, a peer that a downstream socket can
   // splice with.
-  Network::TransportSocketPtr createUpstreamSocket() {
+  Network::TransportSocketPtr
+  createUpstreamSocket(Network::TransportSocketOptionsConstSharedPtr options = nullptr) {
     auto factory_or_error = upstream_factory_.createTransportSocketFactory(
         buildProtoConfig(kReferenceModule, "passthrough"), context_);
     EXPECT_OK(factory_or_error);
     upstream_factory_ptr_ = std::move(factory_or_error.value());
-    return upstream_factory_ptr_->createTransportSocket(nullptr, nullptr);
+    return upstream_factory_ptr_->createTransportSocket(std::move(options), nullptr);
   }
 
   std::unique_ptr<DynamicModuleTransportSocket>
@@ -305,7 +373,7 @@ public:
     config->on_set_callbacks_ = setStubTransportSocketCallbacks;
     config->on_do_read_ = stubTransportSocketDoRead;
     config->on_do_write_ = stubTransportSocketDoWrite;
-    return std::make_unique<DynamicModuleTransportSocket>(config);
+    return std::make_unique<DynamicModuleTransportSocket>(config, nullptr);
   }
 
   NiceMock<Server::Configuration::MockTransportSocketFactoryContext> context_;
@@ -539,8 +607,9 @@ TEST_F(DynamicModuleTransportSocketTest, NullInModuleSocketDegradesSafely) {
   config->on_new_ = returnNullTransportSocket;
 
   std::unique_ptr<DynamicModuleTransportSocket> socket;
-  EXPECT_LOG_CONTAINS("error", "dynamic module failed to create transport socket",
-                      { socket = std::make_unique<DynamicModuleTransportSocket>(config); });
+  EXPECT_LOG_CONTAINS("error", "dynamic module failed to create transport socket", {
+    socket = std::make_unique<DynamicModuleTransportSocket>(config, nullptr);
+  });
   socket->setTransportSocketCallbacks(callbacks_);
 
   EXPECT_EQ("", socket->protocol());
@@ -1008,7 +1077,7 @@ TEST_F(DynamicModuleTransportSocketTest, StartSpliceRejectsPendingBytes) {
   config->on_set_callbacks_ = setStubTransportSocketCallbacks;
   config->on_do_read_ = spliceFromDoRead;
   config->on_do_write_ = spliceFromDoWrite;
-  DynamicModuleTransportSocket self(config);
+  DynamicModuleTransportSocket self(config, nullptr);
   self.setTransportSocketCallbacks(callbacks_);
   auto peer_socket = createUpstreamSocket();
   peer_socket->setTransportSocketCallbacks(callbacks_);
@@ -1063,6 +1132,149 @@ TEST_F(DynamicModuleTransportSocketTest, IsInertOnceSpliced) {
   envoy_dynamic_module_callback_transport_socket_set_is_readable(envoy_ptr);
   envoy_dynamic_module_callback_transport_socket_set_is_writable(envoy_ptr);
   envoy_dynamic_module_callback_transport_socket_flush_write_buffer(envoy_ptr);
+}
+
+// The upstream factory hands the connection's TLS options to the socket, and each callback reads
+// its own field. Every field has its own values and list length, so a callback that reads another
+// field fails. The socket has no callbacks yet, which the options do not need.
+TEST_F(DynamicModuleTransportSocketTest, UpstreamSocketReadsTlsOptions) {
+  auto options = std::make_shared<const Network::TransportSocketOptionsImpl>(
+      "backend.example.com",
+      std::vector<std::string>{"spiffe://cluster.local/ns/a/sa/b", "backend.example.com"},
+      std::vector<std::string>{"h2", "http/1.1", "custom-proto"},
+      std::vector<std::string>{"fallback-proto"});
+  auto socket = createUpstreamSocket(options);
+  auto* envoy_ptr = static_cast<DynamicModuleTransportSocket*>(socket.get());
+
+  envoy_dynamic_module_type_envoy_buffer server_name{nullptr, 0};
+  ASSERT_TRUE(envoy_dynamic_module_callback_transport_socket_get_server_name_override(
+      envoy_ptr, &server_name));
+  EXPECT_EQ("backend.example.com", absl::string_view(server_name.ptr, server_name.length));
+  EXPECT_EQ(options->serverNameOverride()->data(), server_name.ptr);
+
+  const std::vector<const std::vector<std::string>*> expected = {
+      &options->verifySubjectAltNameListOverride(), &options->applicationProtocolListOverride(),
+      &options->applicationProtocolFallback()};
+  ASSERT_EQ(expected.size(), std::size(kTlsOptionLists));
+  for (size_t i = 0; i < expected.size(); ++i) {
+    SCOPED_TRACE(i);
+    expectTlsOptionList(envoy_ptr, kTlsOptionLists[i], *expected[i]);
+  }
+  // A list does not change, so a second read returns the same entries.
+  expectTlsOptionList(envoy_ptr, kTlsOptionLists[0], options->verifySubjectAltNameListOverride());
+}
+
+// The HTTP connection pool wraps the caller's options to add its ALPN fallback, and the callbacks
+// read every field through that wrapper.
+TEST_F(DynamicModuleTransportSocketTest, UpstreamSocketReadsAlpnDecoratedTlsOptions) {
+  auto inner = std::make_shared<const Network::TransportSocketOptionsImpl>(
+      "backend.example.com", std::vector<std::string>{"spiffe://cluster.local/ns/a/sa/b"},
+      std::vector<std::string>{"custom-proto", "http/1.1"});
+  auto options = std::make_shared<const Network::AlpnDecoratingTransportSocketOptions>(
+      std::vector<std::string>{"h2", "http/1.1", "fallback-proto"}, inner);
+  auto socket = createUpstreamSocket(options);
+  auto* envoy_ptr = static_cast<DynamicModuleTransportSocket*>(socket.get());
+
+  envoy_dynamic_module_type_envoy_buffer server_name{nullptr, 0};
+  ASSERT_TRUE(envoy_dynamic_module_callback_transport_socket_get_server_name_override(
+      envoy_ptr, &server_name));
+  EXPECT_EQ("backend.example.com", absl::string_view(server_name.ptr, server_name.length));
+  EXPECT_EQ(inner->serverNameOverride()->data(), server_name.ptr);
+  expectTlsOptionList(envoy_ptr, kTlsOptionLists[0], inner->verifySubjectAltNameListOverride());
+  expectTlsOptionList(envoy_ptr, kTlsOptionLists[1], inner->applicationProtocolListOverride());
+  expectTlsOptionList(envoy_ptr, kTlsOptionLists[2], options->applicationProtocolFallback());
+}
+
+// The upstream factory's pool key changes with each of the four fields and is the same for equal
+// options.
+TEST_F(DynamicModuleTransportSocketTest, UpstreamFactoryHashKeyCoversTlsOptions) {
+  auto factory_or_error = upstream_factory_.createTransportSocketFactory(
+      buildProtoConfig(kReferenceModule, "passthrough"), context_);
+  ASSERT_OK(factory_or_error);
+  const Network::UpstreamTransportSocketFactory& factory = *factory_or_error.value();
+  const auto key = [&factory](std::string server_name, std::vector<std::string> sans,
+                              std::vector<std::string> alpn, std::vector<std::string> fallback) {
+    std::vector<uint8_t> hash_key;
+    factory.hashKey(hash_key,
+                    std::make_shared<const Network::TransportSocketOptionsImpl>(
+                        server_name, std::move(sans), std::move(alpn), std::move(fallback)));
+    return hash_key;
+  };
+  const std::vector<uint8_t> base =
+      key("backend.example.com", {"spiffe://cluster.local/ns/a/sa/b"}, {"h2"}, {"http/1.1"});
+  EXPECT_EQ(base,
+            key("backend.example.com", {"spiffe://cluster.local/ns/a/sa/b"}, {"h2"}, {"http/1.1"}));
+  EXPECT_NE(base,
+            key("other.example.com", {"spiffe://cluster.local/ns/a/sa/b"}, {"h2"}, {"http/1.1"}));
+  EXPECT_NE(base,
+            key("backend.example.com", {"spiffe://cluster.local/ns/c/sa/d"}, {"h2"}, {"http/1.1"}));
+  EXPECT_NE(base, key("backend.example.com", {"spiffe://cluster.local/ns/a/sa/b"}, {"custom-proto"},
+                      {"http/1.1"}));
+  EXPECT_NE(base, key("backend.example.com", {"spiffe://cluster.local/ns/a/sa/b"}, {"h2"},
+                      {"fallback-proto"}));
+}
+
+// The options are in place before the module's on_new runs, so the module can read them there.
+TEST_F(DynamicModuleTransportSocketTest, TlsOptionsAreReadableInOnNew) {
+  std::string seen_server_name;
+  auto config = std::make_shared<DynamicModuleTransportSocketConfig>(false, nullptr);
+  config->is_upstream_ = true;
+  config->in_module_config_ = &seen_server_name;
+  config->on_new_ = newServerNameReadingTransportSocket;
+  config->on_destroy_ = destroyStubTransportSocket;
+  DynamicModuleTransportSocket socket(
+      config, std::make_shared<const Network::TransportSocketOptionsImpl>("backend.example.com"));
+  EXPECT_EQ("backend.example.com", seen_server_name);
+}
+
+// The socket holds the options until it is destroyed, so the buffers stay valid after the caller
+// drops its reference, and it releases them with the socket.
+TEST_F(DynamicModuleTransportSocketTest, UpstreamSocketHoldsTlsOptionsUntilDestroyed) {
+  auto options = std::make_shared<const Network::TransportSocketOptionsImpl>("backend.example.com");
+  std::weak_ptr<const Network::TransportSocketOptions> weak_options = options;
+  auto socket = createUpstreamSocket(std::move(options));
+  EXPECT_FALSE(weak_options.expired());
+
+  envoy_dynamic_module_type_envoy_buffer server_name{nullptr, 0};
+  ASSERT_TRUE(envoy_dynamic_module_callback_transport_socket_get_server_name_override(
+      static_cast<DynamicModuleTransportSocket*>(socket.get()), &server_name));
+  EXPECT_EQ("backend.example.com", absl::string_view(server_name.ptr, server_name.length));
+
+  socket.reset();
+  EXPECT_TRUE(weak_options.expired());
+}
+
+// An upstream socket created without options, as tcp_proxy does when no filter state sets them,
+// reports none.
+TEST_F(DynamicModuleTransportSocketTest, UpstreamSocketWithoutTlsOptions) {
+  auto socket = createUpstreamSocket();
+  expectNoTlsOptions(static_cast<DynamicModuleTransportSocket*>(socket.get()));
+}
+
+// Options that carry none of the four fields report none, rather than an empty value.
+TEST_F(DynamicModuleTransportSocketTest, UpstreamSocketWithEmptyTlsOptions) {
+  auto socket = createUpstreamSocket(std::make_shared<const Network::TransportSocketOptionsImpl>());
+  expectNoTlsOptions(static_cast<DynamicModuleTransportSocket*>(socket.get()));
+}
+
+// A downstream socket has no TLS options.
+TEST_F(DynamicModuleTransportSocketTest, DownstreamSocketHasNoTlsOptions) {
+  auto socket = createSocket("passthrough");
+  expectNoTlsOptions(static_cast<DynamicModuleTransportSocket*>(socket.get()));
+}
+
+// A null out pointer is rejected even when the field is set.
+TEST_F(DynamicModuleTransportSocketTest, TlsOptionCallbacksRejectNullOutPointers) {
+  auto socket = createUpstreamSocket(std::make_shared<const Network::TransportSocketOptionsImpl>(
+      "backend.example.com", std::vector<std::string>{"san"}, std::vector<std::string>{"h2"},
+      std::vector<std::string>{"http/1.1"}));
+  auto* envoy_ptr = static_cast<DynamicModuleTransportSocket*>(socket.get());
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_transport_socket_get_server_name_override(envoy_ptr, nullptr));
+  for (const auto& [size, fill] : kTlsOptionLists) {
+    EXPECT_EQ(1, size(envoy_ptr));
+    EXPECT_FALSE(fill(envoy_ptr, nullptr));
+  }
 }
 } // namespace
 } // namespace DynamicModules
