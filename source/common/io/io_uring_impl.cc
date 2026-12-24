@@ -17,6 +17,10 @@ constexpr uint16_t ProvidedBufferGroupId = 0;
 // empty.
 constexpr uint32_t SqPollIdleMs = 100;
 
+// The most consecutive receive completions one batched read callback carries. This matches the
+// 16 times growth limit of a readv read, so a batch is never larger than the largest readv.
+constexpr unsigned MaxBatchedReceives = 16;
+
 // Rounds the configured ring size up to the next power of two, as required by the provided buffer
 // ring, capped so the number of provided buffers stays bounded.
 uint32_t providedBufferCount(uint32_t io_uring_size) {
@@ -263,10 +267,12 @@ void IoUringImpl::prepareCompletion(unsigned index, unsigned count, unsigned& ba
                        ? static_cast<int32_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT)
                        : -1);
   // Only delay delivery if the next completion has data for this same persistent receive. An
-  // intervening callback may change the state of this connection or its peer.
+  // intervening callback may change the state of this connection or its peer. A run also ends
+  // after `MaxBatchedReceives` completions, so one callback carries a bounded number of buffers.
   const bool hold = enable_receive_batching_ && req->type() == Request::RequestType::Read &&
                     cqe->res > 0 && req->moreCompletions() && index + 1 < count &&
-                    cqes_[index + 1]->user_data == cqe->user_data && cqes_[index + 1]->res > 0;
+                    cqes_[index + 1]->user_data == cqe->user_data && cqes_[index + 1]->res > 0 &&
+                    batched_run + 1 < MaxBatchedReceives;
   req->setMoreReadsInBatch(hold);
   batched_run = hold ? batched_run + 1 : 0;
 }

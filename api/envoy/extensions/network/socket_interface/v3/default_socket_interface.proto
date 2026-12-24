@@ -104,8 +104,9 @@ message IoUringOptions {
       [(validate.rules).uint32 = {lte: 4096 gte: 128}];
 
   // Accumulate consecutive positive completions for the same persistent receive into one
-  // connection read callback. A batch stops at any intervening completion or the end of
-  // the current CQ snapshot, without waiting for additional traffic.
+  // connection read callback. A batch stops at any intervening completion, after 16 receives,
+  // or at the end of the current CQ snapshot, without waiting for additional traffic. 16 receives
+  // match the largest ``readv`` read, 16 times ``read_buffer_size``.
   // Requires ``enable_multishot_receive``. If omitted, defaults to false.
   bool enable_receive_batching = 9;
 }

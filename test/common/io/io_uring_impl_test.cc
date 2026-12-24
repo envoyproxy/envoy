@@ -234,6 +234,19 @@ TEST_F(IoUringReceiveBatchTest, SameRequestErrorAfterDataEndsBatch) {
   }
 }
 
+TEST_F(IoUringReceiveBatchTest, RunEndsAfterSixteenReceives) {
+  int data_a = 0;
+  TestRequest request_a(data_a);
+  std::vector<io_uring_cqe> cqes(34, readBatchCqe(&request_a, 64));
+  std::vector<bool> expected(34, true);
+  // Each callback carries at most 16 receives, so the 16th and 32nd end a run. The last entry
+  // ends the snapshot.
+  expected[15] = false;
+  expected[31] = false;
+  expected[33] = false;
+  EXPECT_EQ(expected, process(cqes));
+}
+
 TEST_F(IoUringReceiveBatchTest, BatchBoundaryFlushesAndMetadataDoesNotCarryIntoNextBatch) {
   int data_a = 0;
   int data_b = 0;
