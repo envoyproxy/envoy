@@ -330,6 +330,8 @@ test_program(name = "matcher_lifecycle_counter")
 
 test_program(name = "cert_validator_no_op")
 
+test_program(name = "cert_validator_accept_once")
+
 test_program(name = "cert_validator_fail")
 
 test_program(name = "cert_validator_config_new_fail")

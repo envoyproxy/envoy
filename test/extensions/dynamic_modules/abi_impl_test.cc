@@ -703,9 +703,9 @@ TEST(CommonAbiImplTest, GetRuntimeBeforeServerContextReturnsDefault) {
   EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
 }
 
-// Verifies that calling off the main thread is legal and simply yields the default. The server
-// context is a thread local singleton installed only on the main thread, so a worker thread finds
-// no context; unlike the main-thread-only callbacks this must not trip an ENVOY_BUG.
+// Verifies that calling from a thread Envoy does not manage is legal and simply yields the default.
+// Such a thread has neither the main thread's server context nor a worker's registered runtime;
+// unlike the main-thread-only callbacks this must not trip an ENVOY_BUG.
 TEST(CommonAbiImplTest, GetRuntimeOffMainThreadReturnsDefaultWithoutEnvoyBug) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
   EXPECT_CALL(context.runtime_loader_.snapshot_, getBoolean(testing::_, testing::_)).Times(0);
@@ -1388,6 +1388,16 @@ WEAK_STUB(NetworkFilterDrainReadBuffer,
           envoy_dynamic_module_callback_network_filter_drain_read_buffer(nullptr, 0))
 WEAK_STUB(NetworkFilterDrainWriteBuffer,
           envoy_dynamic_module_callback_network_filter_drain_write_buffer(nullptr, 0))
+WEAK_STUB(NetworkFilterTakeReadBufferFrontSlice,
+          envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(nullptr,
+                                                                                    nullptr,
+                                                                                    nullptr))
+WEAK_STUB(NetworkFilterTakeWriteBufferFrontSlice,
+          envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(nullptr,
+                                                                                     nullptr,
+                                                                                     nullptr))
+WEAK_STUB(NetworkFilterBufferSliceDelete,
+          envoy_dynamic_module_callback_network_filter_buffer_slice_delete(nullptr))
 WEAK_STUB(NetworkFilterPrependReadBuffer,
           envoy_dynamic_module_callback_network_filter_prepend_read_buffer(nullptr, {nullptr, 0}))
 WEAK_STUB(NetworkFilterAppendReadBuffer,

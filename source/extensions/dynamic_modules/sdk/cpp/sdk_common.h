@@ -16,11 +16,11 @@ namespace DynamicModules {
  * the `layered_runtime` bootstrap option, including RTDS layers and values set through the admin
  * `/runtime_modify` endpoint.
  *
- * NOTE: Envoy reaches the runtime through a server context that only exists on the main thread.
- * That is why these methods live on the config handles, which are used while a config is being
- * built on the main thread, and not on the per-request or per-stream handles, which run on worker
- * threads where the runtime is not reachable. Read the values you need while building your config
- * and cache them there.
+ * These methods live on the config handles, and a handle kept from config creation may also call
+ * them on Envoy's worker threads, such as from a stream hook, to read a value that RTDS changes
+ * while the config is in use. A thread the module starts itself always gets the default.
+ * Each read costs about what Envoy's own per-request runtime reads cost, so cache a value that
+ * need not follow RTDS when the config is built.
  */
 class CommonHandle {
 public:

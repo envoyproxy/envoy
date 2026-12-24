@@ -1,9 +1,36 @@
 #include "source/extensions/network/socket_interface/sockmap/bpf_datapath.h"
 
+#include <string>
+#include <vector>
+
 #include "envoy/common/platform.h"
+
+#include "source/common/common/fmt.h"
+
+#include "absl/strings/str_join.h"
 
 namespace Envoy {
 namespace Network {
+namespace {
+
+constexpr char SockhashName[] = "envoy_sockhash";
+constexpr char AccelPortsName[] = "envoy_accel_ports";
+constexpr char AccelFilterName[] = "envoy_accel_filter";
+
+// Adds what is wrong with one map, if anything, to `problems`.
+void checkMap(absl::string_view name, const BpfMapLayout& expected,
+              const std::optional<BpfMapLayout>& actual, std::vector<std::string>& problems) {
+  if (!actual.has_value()) {
+    problems.push_back(fmt::format("eBPF map {} is missing", name));
+    return;
+  }
+  const absl::Status status = checkMapLayout(name, expected, *actual);
+  if (!status.ok()) {
+    problems.emplace_back(status.message());
+  }
+}
+
+} // namespace
 
 bool buildSockKey(const Address::Instance& local, const Address::Instance& peer, SockKey& out) {
   const Address::Ip* local_ip = local.ip();
@@ -28,6 +55,37 @@ bool buildSockKey(const Address::Instance& local, const Address::Instance& peer,
   return true;
 }
 
+absl::Status checkMapLayout(absl::string_view map_name, const BpfMapLayout& expected,
+                            const BpfMapLayout& actual) {
+  if (actual.type == expected.type && actual.key_size == expected.key_size &&
+      actual.value_size == expected.value_size && actual.max_entries >= expected.max_entries) {
+    return absl::OkStatus();
+  }
+  return absl::InvalidArgumentError(
+      fmt::format("eBPF map {} has type {}, key size {}, value size {} and max_entries {}, Envoy "
+                  "needs type {}, key size {}, value size {} and max_entries of at least {}",
+                  map_name, actual.type, actual.key_size, actual.value_size, actual.max_entries,
+                  expected.type, expected.key_size, expected.value_size, expected.max_entries));
+}
+
+absl::Status checkObjectLayout(const BpfDatapathConfig& config,
+                               const std::optional<BpfMapLayout>& sockhash,
+                               const std::optional<BpfMapLayout>& ports,
+                               const std::optional<BpfMapLayout>& filter) {
+  std::vector<std::string> problems;
+  if (config.register_user_space_sockets) {
+    checkMap(SockhashName, SockhashLayout, sockhash, problems);
+  }
+  if (!config.accelerated_ports.empty()) {
+    checkMap(AccelPortsName, AccelPortsLayout, ports, problems);
+    checkMap(AccelFilterName, AccelFilterLayout, filter, problems);
+  }
+  if (problems.empty()) {
+    return absl::OkStatus();
+  }
+  return absl::InvalidArgumentError(absl::StrJoin(problems, "; "));
+}
+
 } // namespace Network
 } // namespace Envoy
 
@@ -48,14 +106,20 @@ namespace Envoy {
 namespace Network {
 namespace {
 
-constexpr char SockhashName[] = "envoy_sockhash";
 constexpr char SockOpsName[] = "envoy_sockops";
 constexpr char SkMsgName[] = "envoy_sk_msg";
-constexpr char AccelPortsName[] = "envoy_accel_ports";
-constexpr char AccelFilterName[] = "envoy_accel_filter";
-// Number of 64-bit words in the `envoy_accel_ports` bitmap, one bit per TCP port (0-65535). Must
-// stay in sync with `ENVOY_PORT_BITMAP_WORDS` in `bpf/sockmap_kern.c`.
-constexpr uint32_t AccelBitmapWords = 1024;
+
+static_assert(BpfMapTypeArray == BPF_MAP_TYPE_ARRAY);
+static_assert(BpfMapTypeSockhash == BPF_MAP_TYPE_SOCKHASH);
+
+// Returns the layout libbpf parsed for a map before load, or nothing when the object lacks it.
+std::optional<BpfMapLayout> mapLayout(const struct bpf_map* map) {
+  if (map == nullptr) {
+    return std::nullopt;
+  }
+  return BpfMapLayout{static_cast<uint32_t>(bpf_map__type(map)), bpf_map__key_size(map),
+                      bpf_map__value_size(map), bpf_map__max_entries(map)};
+}
 
 // Loads the `sock_ops` and `sk_msg` programs through libbpf, attaches the `sk_msg` verdict to the
 // sockhash and, when configured, the `sock_ops` program to a cgroup. Every registration is best
@@ -87,6 +151,9 @@ public:
       return;
     }
     int value = fd;
+    // The loader checked the sockhash against these types.
+    static_assert(sizeof(key) == SockhashLayout.key_size &&
+                  sizeof(value) == SockhashLayout.value_size);
     if (bpf_map_update_elem(sockhash_fd_, &key, &value, BPF_ANY) != 0) {
       ENVOY_LOG(debug, "sockmap could not register fd {}: {}", fd, errorDetails(errno));
     }
@@ -129,6 +196,22 @@ BpfDatapathSharedPtr LibbpfDatapath::create(const BpfDatapathConfig& config) {
     return nullptr;
   }
 
+  // Refuse before load an object whose maps differ from what user space writes, since it would
+  // load and attach and then fail as `checkObjectLayout` describes. With `accelerated_ports` set,
+  // an object without the allowlist maps is refused too, since it cannot scope registration.
+  struct bpf_map* ports_map = bpf_object__find_map_by_name(obj, AccelPortsName);
+  struct bpf_map* filter_map = bpf_object__find_map_by_name(obj, AccelFilterName);
+  const absl::Status layout =
+      checkObjectLayout(config, mapLayout(map), mapLayout(ports_map), mapLayout(filter_map));
+  if (!layout.ok()) {
+    ENVOY_LOG_MISC(warn,
+                   "sockmap eBPF object {} does not match the maps Envoy writes, every socket uses "
+                   "the standard datapath: {}",
+                   config.bpf_program_path, layout.message());
+    bpf_object__close(obj);
+    return nullptr;
+  }
+
   // A zero would make the kernel reject the sockhash. The proto enforces a minimum of one, so this
   // only guards a config built directly, keeping the placeholder rather than zeroing the map.
   if (config.sockhash_max_entries > 0) {
@@ -146,46 +229,44 @@ BpfDatapathSharedPtr LibbpfDatapath::create(const BpfDatapathConfig& config) {
   // connection in the cgroup on the standard datapath. An empty list keeps the default of
   // registering every connection.
   if (!config.accelerated_ports.empty()) {
-    struct bpf_map* ports_map = bpf_object__find_map_by_name(obj, AccelPortsName);
-    struct bpf_map* filter_map = bpf_object__find_map_by_name(obj, AccelFilterName);
-    if (ports_map == nullptr || filter_map == nullptr) {
-      ENVOY_LOG_MISC(warn, "sockmap accelerated_ports set but the allowlist maps are missing, "
-                           "registering all same-host hops in the cgroup");
+    // Set one bit per port covered by the ranges. The map is zero-initialized on load, so only the
+    // non-zero words are pushed.
+    std::array<uint64_t, AccelBitmapWords> bitmap{};
+    for (const PortRange& range : config.accelerated_ports) {
+      for (uint32_t port = range.start; port < range.end; ++port) {
+        bitmap[port >> 6] |= uint64_t{1} << (port & 63);
+      }
+    }
+    const int ports_fd = bpf_map__fd(ports_map);
+    bool populated = true;
+    for (uint32_t word = 0; word < AccelBitmapWords; ++word) {
+      if (bitmap[word] == 0) {
+        continue;
+      }
+      // The loader checked the bitmap map against these types.
+      static_assert(sizeof(word) == AccelPortsLayout.key_size &&
+                    sizeof(bitmap[word]) == AccelPortsLayout.value_size);
+      if (bpf_map_update_elem(ports_fd, &word, &bitmap[word], BPF_ANY) != 0) {
+        populated = false;
+        break;
+      }
+    }
+    // Enable the filter only after the whole bitmap is written. A partial bitmap would silently
+    // drop application hops, so on failure the filter stays off and every same-host connection is
+    // registered.
+    const uint32_t zero = 0;
+    const uint32_t enabled = 1;
+    static_assert(sizeof(zero) == AccelFilterLayout.key_size &&
+                  sizeof(enabled) == AccelFilterLayout.value_size);
+    const int filter_fd = bpf_map__fd(filter_map);
+    if (populated && bpf_map_update_elem(filter_fd, &zero, &enabled, BPF_ANY) == 0) {
+      ENVOY_LOG_MISC(info, "sockmap acceleration scoped to {} proxy port range(s)",
+                     config.accelerated_ports.size());
     } else {
-      // Set one bit per port covered by the ranges. The map is zero-initialized on load, so only
-      // the non-zero words are pushed.
-      std::array<uint64_t, AccelBitmapWords> bitmap{};
-      for (const PortRange& range : config.accelerated_ports) {
-        for (uint32_t port = range.start; port < range.end; ++port) {
-          bitmap[port >> 6] |= uint64_t{1} << (port & 63);
-        }
-      }
-      const int ports_fd = bpf_map__fd(ports_map);
-      bool populated = true;
-      for (uint32_t word = 0; word < AccelBitmapWords; ++word) {
-        if (bitmap[word] == 0) {
-          continue;
-        }
-        if (bpf_map_update_elem(ports_fd, &word, &bitmap[word], BPF_ANY) != 0) {
-          populated = false;
-          break;
-        }
-      }
-      // Enable the filter only after the whole bitmap is written. A partial bitmap would silently
-      // drop application hops, so on failure the filter stays off and every same-host connection is
-      // registered.
-      const uint32_t zero = 0;
-      const uint32_t enabled = 1;
-      const int filter_fd = bpf_map__fd(filter_map);
-      if (populated && bpf_map_update_elem(filter_fd, &zero, &enabled, BPF_ANY) == 0) {
-        ENVOY_LOG_MISC(info, "sockmap acceleration scoped to {} proxy port range(s)",
-                       config.accelerated_ports.size());
-      } else {
-        ENVOY_LOG_MISC(warn,
-                       "sockmap could not populate the accelerated_ports allowlist, "
-                       "registering all same-host hops in the cgroup: {}",
-                       errorDetails(errno));
-      }
+      ENVOY_LOG_MISC(warn,
+                     "sockmap could not populate the accelerated_ports allowlist, "
+                     "registering all same-host hops in the cgroup: {}",
+                     errorDetails(errno));
     }
   }
 
