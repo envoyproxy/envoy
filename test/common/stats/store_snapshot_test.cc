@@ -1,13 +1,14 @@
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/stats/allocator.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/common/stats/null_counter.h"
@@ -510,26 +511,24 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
 }
 
 // Releasing more than the default chunk size of potential last references splits deletion across
-// multiple event-loop iterations, allowing newly ready I/O events and timers to run between chunks.
+// multiple event-loop iterations, allowing the loop to poll and run ready timers between chunks.
 TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunksLargeRelease) {
+  class PollObserver : public Event::Evwatch::Observer {
+  public:
+    explicit PollObserver(std::function<size_t()> count_fn) : count_fn_(std::move(count_fn)) {}
+    void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {}
+    void onCheck(MonotonicTime) override { counts_at_poll_.push_back(count_fn_()); }
+    const std::vector<size_t>& countsAtPoll() const { return counts_at_poll_; }
+
+  private:
+    std::function<size_t()> count_fn_;
+    std::vector<size_t> counts_at_poll_;
+  };
+
+  PollObserver poll_observer([this]() { return counterNames().size(); });
   Api::ApiPtr api = Api::createApiForTest();
   Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
-  Api::OsSysCalls& os_sys_calls = Api::OsSysCallsSingleton::get();
-
-  os_fd_t fds[2]{INVALID_SOCKET, INVALID_SOCKET};
-#ifdef WIN32
-  ASSERT_EQ(0, os_sys_calls.socketpair(AF_INET, SOCK_STREAM, 0, fds).return_value_);
-#else
-  ASSERT_EQ(0, os_sys_calls.socketpair(AF_UNIX, SOCK_DGRAM, 0, fds).return_value_);
-#endif
-  struct FdCloser {
-    Api::OsSysCalls& syscalls;
-    os_fd_t (&pair)[2];
-    ~FdCloser() {
-      syscalls.close(pair[0]);
-      syscalls.close(pair[1]);
-    }
-  } fd_closer{os_sys_calls, fds};
+  dispatcher->registerEvwatchObserver(poll_observer);
 
   constexpr size_t kNumCounters = 2500;
   ScopeSharedPtr scope = store_.createScope("bulk");
@@ -540,21 +539,8 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunksLargeRelease) {
   scope.reset();
 
   size_t remaining_after_chunk1 = 0;
-  bool io_ran = false;
-  size_t remaining_at_io = 0;
   bool timer_ran = false;
   size_t remaining_at_timer = 0;
-
-  Event::FileEventPtr file_event;
-  file_event = dispatcher->createFileEvent(
-      fds[0],
-      [&](uint32_t) {
-        io_ran = true;
-        remaining_at_io = counterNames().size();
-        file_event.reset();
-        return absl::OkStatus();
-      },
-      Event::PlatformDefaultTriggerType, Event::FileReadyType::Read);
 
   Event::TimerPtr interleaved_timer = dispatcher->createTimer([&]() {
     timer_ran = true;
@@ -562,33 +548,31 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunksLargeRelease) {
   });
 
   // Start the release from inside the running event loop so chunk continuations compete with
-  // subsequent I/O polls and timers just as in production.
+  // subsequent poll cycles and timers just as in production.
   Event::TimerPtr trigger_timer = dispatcher->createTimer([&]() {
     EXPECT_EQ(kNumCounters, snapshot.releaseOnMainThread(*dispatcher));
     EXPECT_THAT(snapshot.stats(), IsEmpty());
 
     // Runs in the same post-callback batch immediately after chunk 1 (which releases 1000
-    // counters), making an fd readable and enabling a 0ms timer. If chunk 2 were chained via
-    // `post()`, chunks 2 and 3 would run in the same iteration before the event loop polls fds
-    // or fires expired timers, leaving 0 counters for both callbacks.
+    // counters), enabling a 0ms timer. If chunk 2 were chained via `post()`, chunks 2 and 3 would
+    // run in the same iteration before the event loop polls again or fires expired timers, leaving
+    // 0 counters for the timer and no poll cycles between chunks.
     dispatcher->post([&]() {
       remaining_after_chunk1 = counterNames().size();
-      const char byte = 1;
-      ASSERT_EQ(1, os_sys_calls.write(fds[1], &byte, sizeof(byte)).return_value_);
       interleaved_timer->enableTimer(std::chrono::milliseconds(0));
     });
   });
   trigger_timer->enableTimer(std::chrono::milliseconds(0));
 
   dispatcher->run(Event::Dispatcher::RunType::Block);
+  dispatcher->unregisterEvwatchObserver(poll_observer);
 
   EXPECT_EQ(1500, remaining_after_chunk1);
-  EXPECT_TRUE(io_ran);
-  // Libevent polls fds before running next-iteration callbacks, so the ready fd runs strictly
-  // between chunk 1 (1500 remaining) and chunk 2 (500 remaining).
-  EXPECT_EQ(1500, remaining_at_io);
+  // Iteration 1 polls with all 2500 counters before `trigger_timer` starts chunk 1; iterations 2
+  // and 3 each poll between chunks with 1500 and 500 counters remaining.
+  EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(2500, 1500, 500));
   EXPECT_TRUE(timer_ran);
-  // The 0ms timer runs on the same iteration as chunk 2, strictly before chunk 3 finishes.
+  // The 0ms timer runs on iteration 2 alongside chunk 2, strictly before chunk 3 finishes.
   EXPECT_GE(remaining_at_timer, 500U);
   EXPECT_LE(remaining_at_timer, 1500U);
   EXPECT_THAT(counterNames(), IsEmpty());
