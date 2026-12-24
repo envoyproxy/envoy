@@ -448,13 +448,14 @@ void DnsClusterImpl::ResolveTarget::startResolve() {
           const ParsedDnsResponse parsed = parseDnsResponse(response);
           absl::Status update_status = absl::OkStatus();
           if (holdHostsOnEmptyResponse(parsed)) {
-            ENVOY_LOG(debug,
-                      "DNS response for {} has no addresses, keeping {} hosts for up to {} ms more",
-                      dns_address_, hosts_.size(),
-                      std::chrono::duration_cast<std::chrono::milliseconds>(
-                          parent_.empty_response_hold_time_ -
-                          (time_source_.monotonicTime() - *first_empty_response_))
-                          .count());
+            ENVOY_LOG(
+                debug,
+                "DNS response for {} has no addresses, keeping {} hosts; the hold ends in {} ms",
+                dns_address_, hosts_.size(),
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    parent_.empty_response_hold_time_ -
+                    (time_source_.monotonicTime() - *first_empty_response_))
+                    .count());
             parent_.info_->configUpdateStats().update_empty_.inc();
           } else {
             update_status = parent_.all_addresses_in_single_endpoint_

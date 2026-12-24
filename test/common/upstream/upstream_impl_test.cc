@@ -8496,7 +8496,7 @@ TEST_P(StrictDnsClusterImplParamTest, WarnEmptyResponseHoldTimeWhereIgnored) {
   Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
                                                              false);
 
-  // Strict DNS takes the field with the new implementation. Logical DNS ignores it, and the older
+  // Strict DNS takes the field with the new implementation. Logical DNS ignores it, the older
   // implementation ignores it for both, and the warning names the reason.
   for (const bool logical : {false, true}) {
     const std::string yaml = fmt::format(yaml_template, logical, "empty_response_hold_time: 30s");
@@ -8957,8 +8957,7 @@ TEST_F(DnsEmptyResponseHoldTest, LogicalDnsIgnoresHold) {
 
   for (int i = 0; i < 2; ++i) {
     simTime().advanceTimeWait(std::chrono::seconds(31));
-    // A failure reschedules by the failure backoff, below 1s and then below 2s, rather than at the
-    // 5s refresh rate.
+    // A failure reschedules by the failure backoff rather than at the 5s refresh rate.
     EXPECT_CALL(*resolvers_[0]->timer_,
                 enableTimer(testing::Lt(std::chrono::milliseconds(1000 << i)), _));
     resolvers_[0]->dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
