@@ -12,6 +12,7 @@
 #include "test/mocks/server/mocks.h"
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
@@ -66,6 +67,35 @@ public:
     return AssertionSuccess();
   }
 
+  // Builds a client for the given token endpoint URI, dispatches an access token request, and
+  // returns the value of the ":scheme" pseudo-header on the outgoing request (empty if unset).
+  std::string schemeForTokenEndpointUri(const std::string& token_endpoint_uri) {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+    envoy::config::core::v3::HttpUri uri;
+    uri.set_cluster("auth");
+    uri.set_uri(token_endpoint_uri);
+    uri.mutable_timeout()->set_seconds(1);
+    std::shared_ptr<OAuth2Client> client =
+        std::make_shared<OAuth2ClientImpl>(cm_, uri, nullptr, 0s);
+    client->setDecoderFilterCallbacks(decoder_callbacks);
+
+    std::string scheme;
+    EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
+        .WillOnce(
+            Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                       const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+              scheme = std::string(message->headers().getSchemeValue());
+              callbacks_.push_back(&cb);
+              return &request_;
+            }));
+
+    // The request is left in flight; the client cancels it when destroyed at scope exit.
+    EXPECT_CALL(request_, cancel());
+    client->setCallbacks(*mock_callbacks_);
+    client->asyncGetAccessToken("a", "b", "c", "d", "e");
+    return scheme;
+  }
+
   NiceMock<Upstream::MockClusterManager> cm_;
   std::shared_ptr<MockCallbacks> mock_callbacks_;
   Http::MockAsyncClientRequest request_;
@@ -113,6 +143,36 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenSuccess) {
   Http::MockAsyncClientRequest request(&cm_.thread_local_cluster_.async_client_);
   ASSERT_TRUE(popPendingCallback(
       [&](auto* callback) { callback->onSuccess(request, std::move(mock_response)); }));
+}
+
+// The token endpoint request carries ":scheme https" when the configured URI is https.
+TEST_F(OAuth2ClientTest, SchemeHeaderSetFromHttpsUri) {
+  EXPECT_LOG_CONTAINS("debug", "Dispatching OAuth request for access token.", {
+    EXPECT_EQ("https", schemeForTokenEndpointUri("https://auth.com/oauth/token"));
+  });
+}
+
+// The token endpoint request carries ":scheme http" when the configured URI is http.
+TEST_F(OAuth2ClientTest, SchemeHeaderSetFromHttpUri) {
+  EXPECT_LOG_CONTAINS("debug", "Dispatching OAuth request for access token.", {
+    EXPECT_EQ("http", schemeForTokenEndpointUri("http://auth.com/oauth/token"));
+  });
+}
+
+// A scheme-less configured URI leaves ":scheme" unset, preserving behavior for existing configs.
+TEST_F(OAuth2ClientTest, SchemeHeaderNotSetForSchemelessUri) {
+  EXPECT_LOG_CONTAINS("debug", "Dispatching OAuth request for access token.",
+                      { EXPECT_EQ("", schemeForTokenEndpointUri("auth.com/oauth/token")); });
+}
+
+// With the runtime guard disabled, ":scheme" is left unset even for an https URI.
+TEST_F(OAuth2ClientTest, SchemeHeaderNotSetWhenRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.oauth2_use_scheme_from_token_endpoint_uri", "false"}});
+  EXPECT_LOG_CONTAINS("debug", "Dispatching OAuth request for access token.", {
+    EXPECT_EQ("", schemeForTokenEndpointUri("https://auth.com/oauth/token"));
+  });
 }
 
 TEST_F(OAuth2ClientTest, RequestAccessTokenMissingExpiresIn) {
@@ -602,7 +662,13 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenNetworkErrorAllowFailedContinu
   }));
 }
 
-TEST_F(OAuth2ClientTest, RequestAccessTokenPrivateKeyJwtHasClientAssertion) {
+class OAuth2ClientAssertionTest : public OAuth2ClientTest,
+                                  public testing::WithParamInterface<AuthType> {};
+
+INSTANTIATE_TEST_SUITE_P(AuthTypes, OAuth2ClientAssertionTest,
+                         testing::Values(AuthType::PrivateKeyJwt, AuthType::ClientAssertion));
+
+TEST_P(OAuth2ClientAssertionTest, RequestAccessTokenHasClientAssertion) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
       .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
@@ -612,20 +678,19 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenPrivateKeyJwtHasClientAssertion) {
         EXPECT_THAT(body, HasSubstr("client_id=client_id"));
         EXPECT_THAT(body, HasSubstr("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-"
                                     "assertion-type%3Ajwt-bearer"));
-        EXPECT_THAT(body, HasSubstr("client_assertion=test_jwt_assertion"));
+        EXPECT_THAT(body, HasSubstr("client_assertion=test.jwt.assertion%2B%2F%3D"));
         EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
         callbacks_.push_back(&cb);
         return &request_;
       });
 
   client_->setCallbacks(*mock_callbacks_);
-  // For PrivateKeyJwt, the "secret" parameter holds the pre-built JWT assertion.
-  client_->asyncGetAccessToken("auth_code", "client_id", "test_jwt_assertion", "cb", "verifier",
-                               AuthType::PrivateKeyJwt);
+  client_->asyncGetAccessToken("auth_code", "client_id", "test.jwt.assertion+/=", "cb", "verifier",
+                               GetParam());
   EXPECT_EQ(1, callbacks_.size());
 }
 
-TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenPrivateKeyJwtHasClientAssertion) {
+TEST_P(OAuth2ClientAssertionTest, RequestRefreshAccessTokenHasClientAssertion) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
       .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
@@ -635,15 +700,14 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenPrivateKeyJwtHasClientAssertio
         EXPECT_THAT(body, HasSubstr("client_id=client_id"));
         EXPECT_THAT(body, HasSubstr("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-"
                                     "assertion-type%3Ajwt-bearer"));
-        EXPECT_THAT(body, HasSubstr("client_assertion=test_jwt_assertion"));
+        EXPECT_THAT(body, HasSubstr("client_assertion=test.jwt.assertion%2B%2F%3D"));
         EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
         callbacks_.push_back(&cb);
         return &request_;
       });
 
   client_->setCallbacks(*mock_callbacks_);
-  client_->asyncRefreshAccessToken("refresh", "client_id", "test_jwt_assertion",
-                                   AuthType::PrivateKeyJwt);
+  client_->asyncRefreshAccessToken("refresh", "client_id", "test.jwt.assertion+/=", GetParam());
   EXPECT_EQ(1, callbacks_.size());
 }
 

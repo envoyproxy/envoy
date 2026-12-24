@@ -58,13 +58,16 @@ public:
 private:
   friend class IoUringImplTestPeer;
 
-  void processCompletionBatch(unsigned count, const CompletionCb& completion_cb);
+  // Surfaces the metadata of the completion at `index` on its request, looking ahead at the next
+  // completion to decide whether to hold it for receive batching. `batched_run` counts the
+  // completions held so far in the current run. Reads the queue entries but never releases them.
+  void prepareCompletion(unsigned index, unsigned count, unsigned& batched_run);
 
   // Logs a warning when the completion queue has overflowed. The kernel parks the extra completions
   // in a backlog and flushes them on the next submission, so they are reaped on a later pass.
   void checkCqOverflow();
 
-  struct io_uring ring_{};
+  struct io_uring ring_ {};
   std::vector<struct io_uring_cqe*> cqes_;
   const bool enable_receive_batching_;
   os_fd_t event_fd_{INVALID_SOCKET};

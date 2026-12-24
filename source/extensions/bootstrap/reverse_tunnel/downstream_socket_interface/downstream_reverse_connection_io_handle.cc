@@ -4,10 +4,10 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
+#include "source/common/router/string_accessor_impl.h"
+#include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator_extension.h"
-
-#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -29,14 +29,12 @@ DownstreamReverseConnectionIOHandle::DownstreamReverseConnectionIOHandle(
   if (parent_ != nullptr) {
     connection_info_ = parent_->connectionInfo();
     parent_->registerChildIoHandle(*this);
-    auto* extension = parent_->getDownstreamExtension();
-    if (extension != nullptr) {
-      if (auto* local_registry = extension->getLocalRegistry(); local_registry != nullptr) {
-        local_registry_ = local_registry->weak_from_this();
-        ASSERT(!local_registry_.expired(),
-               "DownstreamSocketThreadLocal must be owned by a shared_ptr");
-        local_registry->registerIoHandle(this);
-      }
+    auto* local_registry = parent_->getDownstreamExtension().getLocalRegistry();
+    if (local_registry != nullptr) {
+      local_registry_ = local_registry->weak_from_this();
+      ASSERT(!local_registry_.expired(),
+             "DownstreamSocketThreadLocal must be owned by a shared_ptr");
+      local_registry->registerIoHandle(this);
     }
   }
 }
@@ -172,6 +170,18 @@ void DownstreamReverseConnectionIOHandle::markTunnelDrainingAndDialReplacement()
 }
 
 std::string DownstreamReverseConnectionIOHandle::connectionInfo() const { return connection_info_; }
+
+void DownstreamReverseConnectionIOHandle::mergeStateInto(envoy::config::core::v3::Metadata&,
+                                                         StreamInfo::FilterState& filter_state) {
+  if (connection_key_.empty() ||
+      filter_state.hasDataWithName(
+          ReverseConnectionUtility::FILTER_STATE_INITIATOR_CONNECTION_ID)) {
+    return;
+  }
+  filter_state.setData(ReverseConnectionUtility::FILTER_STATE_INITIATOR_CONNECTION_ID,
+                       std::make_shared<Router::StringAccessorImpl>(connection_key_),
+                       StreamInfo::FilterState::LifeSpan::Connection);
+}
 
 } // namespace ReverseConnection
 } // namespace Bootstrap

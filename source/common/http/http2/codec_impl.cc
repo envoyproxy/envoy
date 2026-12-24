@@ -1488,16 +1488,26 @@ int ConnectionImpl::onInvalidFrame(int32_t stream_id, int error_code) {
   return ERR_CALLBACK_FAILURE;
 }
 
-int ConnectionImpl::onBeforeFrameSend(int32_t /*stream_id*/, size_t /*length*/, uint8_t type,
+int ConnectionImpl::onBeforeFrameSend(int32_t stream_id, size_t /*length*/, uint8_t type,
                                       uint8_t flags) {
   ENVOY_CONN_LOG(trace, "about to send frame type={}, flags={}", connection_,
                  static_cast<uint64_t>(type), static_cast<uint64_t>(flags));
   ASSERT(!is_outbound_flood_monitored_control_frame_);
-  // Flag flood monitored outbound control frames.
-  is_outbound_flood_monitored_control_frame_ =
-      ((type == OGHTTP2_PING_FRAME_TYPE || type == OGHTTP2_SETTINGS_FRAME_TYPE) &&
-       flags & FLAG_ACK) ||
-      type == OGHTTP2_RST_STREAM_FRAME_TYPE;
+
+  if (type == OGHTTP2_RST_STREAM_FRAME_TYPE) {
+    // both adapters keep the stream through the send callback for a locally initiated reset
+    const StreamImpl* stream =
+        exclude_local_resets_from_control_flood_ ? getStreamUnchecked(stream_id) : nullptr;
+    // keep codec-generated resets and response validation errors subject to the control limit
+    is_outbound_flood_monitored_control_frame_ =
+        stream == nullptr || stream->reset_reason_ != StreamResetReason::LocalReset ||
+        stream->reset_due_to_messaging_error_;
+  } else {
+    is_outbound_flood_monitored_control_frame_ =
+        (type == OGHTTP2_PING_FRAME_TYPE || type == OGHTTP2_SETTINGS_FRAME_TYPE) &&
+        flags & FLAG_ACK;
+  }
+
   return 0;
 }
 
@@ -2478,6 +2488,8 @@ ClientConnectionImpl::ClientConnectionImpl(
       PROTOBUF_GET_WRAPPED_OR_DEFAULT(http2_options, max_metadata_size, 1024 * 1024);
   idle_session_requires_ping_interval_ = std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(
       http2_options.connection_keepalive(), connection_idle_interval, 0));
+  exclude_local_resets_from_control_flood_ = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.http2_exclude_upstream_local_resets_from_control_flood");
 }
 
 RequestEncoder& ClientConnectionImpl::newStream(ResponseDecoder& decoder) {

@@ -232,6 +232,7 @@ public:
 
   MOCK_METHOD(OptRef<const Router::Route>, route, (const Router::RouteCallback&));
   MOCK_METHOD(Router::RouteConstSharedPtr, routeSharedPtr, (const Router::RouteCallback&));
+  MOCK_METHOD(Router::RouteConstSharedPtr, findRoute, (const RequestHeaderMap&), (const, override));
   MOCK_METHOD(void, setRoute, (Router::RouteConstSharedPtr));
   MOCK_METHOD(void, requestRouteConfigUpdate, (Http::RouteConfigUpdatedCallbackSharedPtr));
   MOCK_METHOD(void, clearRouteCache, ());
@@ -252,6 +253,7 @@ public:
   MOCK_METHOD(StreamInfo::StreamInfo&, downstreamStreamInfo, ());
   MOCK_METHOD(StreamInfo::StreamInfo&, localReplyStreamInfo, ());
   MOCK_METHOD(OptRef<WebTransportSession>, downstreamWebTransportSession, ());
+  MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, upstreamClusterInfo, (), (const));
   MOCK_METHOD(OptRef<Router::GenericUpstream>, upstream, ());
   MOCK_METHOD(void, dumpState, (std::ostream & os, int indent_level), (const));
   MOCK_METHOD(bool, pausedForConnect, (), (const));
@@ -311,6 +313,7 @@ public:
   MOCK_METHOD(void, removeDownstreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
   MOCK_METHOD(void, addSidestreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
   MOCK_METHOD(void, removeSidestreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
+  MOCK_METHOD(bool, downstreamAboveHighWatermark, (), (const));
   MOCK_METHOD(void, addUpstreamWatermarkCallbacks, (UpstreamWatermarkCallbacks&));
   MOCK_METHOD(void, removeUpstreamWatermarkCallbacks, (UpstreamWatermarkCallbacks&));
   MOCK_METHOD(void, setBufferLimit, (uint64_t));

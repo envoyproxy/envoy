@@ -174,7 +174,7 @@ TEST_F(JsonWithExtBufParserTest, ReferenceResolvesAgainstTheOffloadedBody) {
   const std::string body =
       absl::StrCat(R"({"model":"gpt-4","messages":[{"content":")", prompt, R"("}]})");
 
-  // Offload as the BufferManager does -- verbatim from offset 0 -- which is what
+  // Offload as the IngestionBufferManager does -- verbatim from offset 0 -- which is what
   // makes the recorded offsets valid buffer offsets.
   buffer.write(std::make_unique<Buffer::OwnedImpl>(body), false,
                [](ExternalBufferStatus status) { EXPECT_EQ(status, ExternalBufferStatus::Ok); });
@@ -337,6 +337,20 @@ TEST_F(JsonWithExtBufParserTest, CallbacksNoOpOnceAnErrorIsRecorded) {
 
   EXPECT_THAT(parser.feed("{}", /*end_stream=*/true), HasStatusCode(absl::StatusCode::kInternal));
   EXPECT_TRUE(parser.takeDocument().json().is_null());
+}
+
+// Once an error is recorded, onKey/onNumber/onBoolean return it so the cursor stops.
+TEST_F(JsonWithExtBufParserTest, ValueCallbacksReturnTheRecordedError) {
+  JsonWithExtBufParser parser(config_);
+  // Record an error: a close with nothing open.
+  parser.onContainerClose(/*depth=*/1, /*token_end=*/0);
+
+  EXPECT_THAT(parser.onKey("k", /*depth=*/1, /*token_start=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onNumber("k", "7", /*depth=*/1, /*token_start=*/0, /*token_end=*/1),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onBoolean("k", true, /*depth=*/1, /*token_start=*/0, /*token_end=*/4),
+              HasStatusCode(absl::StatusCode::kInternal));
 }
 
 // Trailing bytes are rejected by the cursor, so a value can only follow the

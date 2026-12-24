@@ -973,12 +973,11 @@ private:
    * nullptr if cluster_map did not contain the same cluster or an error if
    * cluster load fails.
    */
-  absl::StatusOr<ClusterDataPtr> loadCluster(const envoy::config::cluster::v3::Cluster& cluster,
-                                             const uint64_t cluster_hash,
-                                             const uint64_t serialized_cluster_hash,
-                                             const std::string& version_info, bool added_via_api,
-                                             bool required_for_ads, ClusterMap& cluster_map,
-                                             bool avoid_cds_removal = false);
+  absl::StatusOr<ClusterDataPtr>
+  loadCluster(const envoy::config::cluster::v3::Cluster& cluster, const uint64_t cluster_hash,
+              const uint64_t serialized_cluster_hash, std::string serialized_cluster,
+              const std::string& version_info, bool added_via_api, bool required_for_ads,
+              ClusterMap& cluster_map, bool avoid_cds_removal = false);
   absl::Status onClusterInit(ClusterManagerCluster& cluster);
   void postThreadLocalHealthFailure(const HostSharedPtr& host);
   void updateClusterCounts();

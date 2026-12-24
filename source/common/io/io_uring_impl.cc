@@ -144,6 +144,7 @@ IoUringImpl::IoUringImpl(uint32_t io_uring_size, bool use_submission_queue_polli
   // pass keeps those read re-arms within the submission queue. A larger burst is reaped across
   // later passes, which the worker re-arms while hasReadyCompletions stays true.
   cqes_.resize(io_uring_size, nullptr);
+
   // Set up the provided buffer ring for `multishot` reads when requested. A failure here means the
   // running kernel lacks provided buffer ring support, in which case `multishot` reads stay
   // disabled and the readv-based read path is used instead.
@@ -220,8 +221,22 @@ void IoUringImpl::forEveryCompletion(const CompletionCb& completion_cb) {
 
   checkCqOverflow();
   unsigned count = io_uring_peek_batch_cqe(&ring_, cqes_.data(), cqes_.size());
-  processCompletionBatch(count, completion_cb);
-  io_uring_cq_advance(&ring_, count);
+  unsigned batched_run = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    struct io_uring_cqe* cqe = cqes_[i];
+    auto* req = reinterpret_cast<Request*>(cqe->user_data);
+    const int32_t result = cqe->res;
+    // Read this entry, and look ahead at the next one, before this entry is released.
+    prepareCompletion(i, count, batched_run);
+    // Release the entry before the callback runs. The callback may flush a full submission queue,
+    // which fails with `EBUSY` on some kernels while overflowed completions have no free entry.
+    // TODO(nezdolik): Handle a flush that still leaves the submission queue full. Only the entries
+    // reaped so far are free, so a large overflow backlog before Linux 6.2 can still fail it with
+    // `EBUSY`. With `SQPOLL`, submit does not wait for the kernel thread to consume the queue, so
+    // the retry can also find it full. Either way the prepare retry then asserts.
+    io_uring_cq_advance(&ring_, 1);
+    completion_cb(req, result, false);
+  }
 
   ENVOY_LOG(trace, "the num of injected completion is {}", injected_completions_.size());
   // TODO(soulxu): Add bound here to avoid too many completion to stuck the thread too
@@ -234,27 +249,26 @@ void IoUringImpl::forEveryCompletion(const CompletionCb& completion_cb) {
   }
 }
 
-void IoUringImpl::processCompletionBatch(unsigned count, const CompletionCb& completion_cb) {
-  for (unsigned i = 0; i < count; ++i) {
-    struct io_uring_cqe* cqe = cqes_[i];
-    auto* req = reinterpret_cast<Request*>(cqe->user_data);
-    if (req != nullptr) {
-      // Surface the `multishot` completion metadata so the read path can recycle the provided
-      // buffer and keep the request alive while the operation stays armed.
-      req->setMoreCompletions((cqe->flags & IORING_CQE_F_MORE) != 0);
-      // Only delay delivery if the next completion has data for this same persistent receive.
-      // An intervening callback may change the state of this connection or its peer.
-      const bool can_batch = enable_receive_batching_ &&
-                             req->type() == Request::RequestType::Read && cqe->res > 0 &&
-                             req->moreCompletions() && i + 1 < count;
-      req->setMoreReadsInBatch(can_batch && cqes_[i + 1]->user_data == cqe->user_data &&
-                               cqes_[i + 1]->res > 0);
-      req->setBufferId((cqe->flags & IORING_CQE_F_BUFFER)
-                           ? static_cast<int32_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT)
-                           : -1);
-    }
-    completion_cb(req, cqe->res, false);
+void IoUringImpl::prepareCompletion(unsigned index, unsigned count, unsigned& batched_run) {
+  const struct io_uring_cqe* cqe = cqes_[index];
+  auto* req = reinterpret_cast<Request*>(cqe->user_data);
+  if (req == nullptr) {
+    batched_run = 0;
+    return;
   }
+  // Surface the `multishot` completion metadata so the read path can recycle the provided
+  // buffer and keep the request alive while the operation stays armed.
+  req->setMoreCompletions((cqe->flags & IORING_CQE_F_MORE) != 0);
+  req->setBufferId((cqe->flags & IORING_CQE_F_BUFFER)
+                       ? static_cast<int32_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT)
+                       : -1);
+  // Only delay delivery if the next completion has data for this same persistent receive. An
+  // intervening callback may change the state of this connection or its peer.
+  const bool hold = enable_receive_batching_ && req->type() == Request::RequestType::Read &&
+                    cqe->res > 0 && req->moreCompletions() && index + 1 < count &&
+                    cqes_[index + 1]->user_data == cqe->user_data && cqes_[index + 1]->res > 0;
+  req->setMoreReadsInBatch(hold);
+  batched_run = hold ? batched_run + 1 : 0;
 }
 
 bool IoUringImpl::hasReadyCompletions() const {

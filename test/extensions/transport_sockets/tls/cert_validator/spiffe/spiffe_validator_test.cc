@@ -71,7 +71,10 @@ public:
 
     // Initialize SPIFFEValidator with mocked context and stats
     absl::Status creation_status = absl::OkStatus();
-    validator_ = std::make_unique<SPIFFEValidator>(config_.get(), stats_, factory_context_,
+    const auto message = TestUtility::anyConvert<
+        envoy::extensions::transport_sockets::tls::v3::SPIFFECertValidatorConfig>(
+        typed_conf.typed_config());
+    validator_ = std::make_unique<SPIFFEValidator>(config_.get(), message, stats_, factory_context_,
                                                    *store_.rootScope(), creation_status);
     return creation_status;
   }
@@ -126,7 +129,10 @@ public:
     }
 
     absl::Status creation_status = absl::OkStatus();
-    validator_ = std::make_unique<SPIFFEValidator>(config_.get(), stats_, factory_context_,
+    const auto message = TestUtility::anyConvert<
+        envoy::extensions::transport_sockets::tls::v3::SPIFFECertValidatorConfig>(
+        typed_conf.typed_config());
+    validator_ = std::make_unique<SPIFFEValidator>(config_.get(), message, stats_, factory_context_,
                                                    *store_.rootScope(), creation_status);
     return creation_status;
   }
@@ -145,8 +151,11 @@ public:
     envoy::config::core::v3::TypedExtensionConfig typed_conf;
     TestUtility::loadFromYaml(yaml, typed_conf);
     auto config = std::make_unique<TestCertificateValidationContextConfig>(typed_conf);
-    auto validator = std::make_unique<SPIFFEValidator>(config.get(), stats_, factory_context_,
-                                                       *store_.rootScope(), creation_status);
+    const auto message = TestUtility::anyConvert<
+        envoy::extensions::transport_sockets::tls::v3::SPIFFECertValidatorConfig>(
+        typed_conf.typed_config());
+    auto validator = std::make_unique<SPIFFEValidator>(
+        config.get(), message, stats_, factory_context_, *store_.rootScope(), creation_status);
     additional_configs_.push_back(std::move(config));
     return validator;
   }
@@ -311,6 +320,51 @@ TEST_F(TestSPIFFEValidator, TestInitializeSslContexts) {
   Stats::TestUtil::TestStore store;
   EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
             validator().initializeSslContexts({}, false, *store.rootScope()).value());
+}
+
+TEST_F(TestSPIFFEValidator, TestRequireClientCertificate) {
+  ASSERT_OK(initialize());
+  for (bool require_client_certificate : {false, true}) {
+    SSLContextPtr ctx = SSL_CTX_new(TLS_method());
+    const int verify_mode =
+        validator().initializeSslContexts({}, false, *store().rootScope()).value();
+    SSL_CTX_set_verify(ctx.get(), verify_mode, nullptr);
+    ASSERT_OK(validator().addClientValidationContext(ctx.get(), require_client_certificate));
+    EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+              SSL_CTX_get_verify_mode(ctx.get()));
+  }
+}
+
+TEST_F(TestSPIFFEValidator, TestOptionalClientCertificate) {
+  for (bool allow_optional_client_certificate : {false, true}) {
+    for (bool suppress_client_ca_list : {false, true}) {
+      setSuppressClientCaList(suppress_client_ca_list);
+      ASSERT_OK(
+          initialize(TestEnvironment::substitute(fmt::format(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  allow_optional_client_certificate: {}
+  trust_domains:
+    - name: lyft.com
+      trust_bundle:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ca_cert.pem"
+  )EOF",
+                                                             allow_optional_client_certificate))));
+      for (bool require_client_certificate : {false, true}) {
+        SSLContextPtr ctx = SSL_CTX_new(TLS_method());
+        const int verify_mode =
+            validator().initializeSslContexts({}, false, *store().rootScope()).value();
+        EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, verify_mode);
+        SSL_CTX_set_verify(ctx.get(), verify_mode, nullptr);
+        ASSERT_OK(validator().addClientValidationContext(ctx.get(), require_client_certificate));
+        const int expected = allow_optional_client_certificate && !require_client_certificate
+                                 ? SSL_VERIFY_PEER
+                                 : SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        EXPECT_EQ(expected, SSL_CTX_get_verify_mode(ctx.get()));
+      }
+    }
+  }
 }
 
 TEST_F(TestSPIFFEValidator, TestGetTrustBundleStore) {
@@ -1228,6 +1282,271 @@ typed_config:
 
   EXPECT_NE(digest_suppressed, digest_not_suppressed)
       << "Session ID digests must differ when suppress_client_ca_list differs";
+}
+
+TEST_F(TestSPIFFEValidator, OptionalClientCertificateSessionIdDiffers) {
+  const std::string yaml = TestEnvironment::substitute(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  trust_domains:
+    - name: lyft.com
+      trust_bundle:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+  )EOF");
+  ASSERT_OK(initialize(yaml));
+  const auto original_digest = computeSpiffeSessionIdDigest(validator());
+  ASSERT_OK(initialize(yaml + "\n  allow_optional_client_certificate: false\n"));
+  EXPECT_EQ(original_digest, computeSpiffeSessionIdDigest(validator()));
+  ASSERT_OK(initialize(yaml + "\n  allow_optional_client_certificate: true\n"));
+  bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_OK(validator().addClientValidationContext(ctx.get(), false));
+  const auto optional_digest = computeSpiffeSessionIdDigest(validator());
+  EXPECT_NE(original_digest, optional_digest);
+  ASSERT_OK(validator().addClientValidationContext(ctx.get(), true));
+  EXPECT_NE(optional_digest, computeSpiffeSessionIdDigest(validator()));
+  setSuppressClientCaList(true);
+  ASSERT_OK(initialize(yaml));
+  EXPECT_NE(optional_digest, computeSpiffeSessionIdDigest(validator()));
+}
+
+namespace {
+
+// Returns a SPIFFE validator config with a single trust domain.
+std::string singleTrustDomainConfig(absl::string_view name, absl::string_view workload_trust_domain,
+                                    absl::string_view trust_bundle_file) {
+  return TestEnvironment::substitute(fmt::format(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  trust_domains:
+    - name: "{}"
+      workload_trust_domain: "{}"
+      trust_bundle:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/{}"
+  )EOF",
+                                                 name, workload_trust_domain, trust_bundle_file));
+}
+
+} // namespace
+
+// The session ID digest must cover which trust domain and workload each trust bundle applies to,
+// and the whole bundle including any CRLs, since all of them affect which peers are accepted.
+TEST_F(TestSPIFFEValidator, SessionIdDigestCoversTrustDomains) {
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "ca_cert.pem")));
+  const auto digest = computeSpiffeSessionIdDigest(validator());
+
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "ca_cert.pem")));
+  EXPECT_EQ(digest, computeSpiffeSessionIdDigest(validator()));
+
+  // The same bundle for a different trust domain.
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.org", "", "ca_cert.pem")));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+
+  // The same bundle for a specific workload trust domain.
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "mydomain.org", "ca_cert.pem")));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+
+  // The same CA with a CRL added to the bundle.
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "ca_cert_with_crl.pem")));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+}
+
+// The session ID digest must cover the whole trust bundle map, including which trust domain each
+// bundle applies to.
+TEST_F(TestSPIFFEValidator, SessionIdDigestCoversTrustBundleMap) {
+  const auto config = [this](const nlohmann::json& trust_bundles) {
+    return fmt::format(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  trust_bundles:
+    inline_string: "{}"
+  )EOF",
+                       escapeJson(trust_bundles.dump()));
+  };
+  nlohmann::json trust_bundles =
+      nlohmann::json::parse(TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+          "{{ test_rundir }}/test/common/tls/test_data/trust_bundles.json")));
+
+  ASSERT_OK(initialize(config(trust_bundles)));
+  const auto digest = computeSpiffeSessionIdDigest(validator());
+
+  // The same bundle for a different trust domain.
+  nlohmann::json& trust_domains = trust_bundles["trust_domains"];
+  ASSERT_TRUE(trust_domains.contains("lyft.com"));
+  nlohmann::json lyft_bundle = trust_domains["lyft.com"];
+  trust_domains.erase("lyft.com");
+  trust_domains["lyft.org"] = std::move(lyft_bundle);
+  ASSERT_OK(initialize(config(trust_bundles)));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+}
+
+TEST_F(TestSPIFFEValidator, SessionIdDigestCoversAllowExpiredCertificate) {
+  const std::string config = singleTrustDomainConfig("example.com", "", "ca_cert.pem");
+  ASSERT_OK(initialize(config));
+  const auto digest = computeSpiffeSessionIdDigest(validator());
+
+  setAllowExpiredCertificate(true);
+  ASSERT_OK(initialize(config));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+}
+
+// The session ID digest covers `allow_optional_client_certificate` itself, so that it doesn't
+// depend on `addClientValidationContext()` having been called.
+TEST_F(TestSPIFFEValidator, SessionIdDigestCoversAllowOptionalClientCertificate) {
+  const std::string config = singleTrustDomainConfig("example.com", "", "ca_cert.pem");
+  ASSERT_OK(initialize(config));
+  const auto digest = computeSpiffeSessionIdDigest(validator());
+
+  ASSERT_OK(initialize(config + "\n  allow_optional_client_certificate: true\n"));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+}
+
+// The session ID digest covers every trust domain, not only the last one, and a later trust domain
+// without a workload trust domain doesn't enable session resumption again.
+TEST_F(TestSPIFFEValidator, SessionIdDigestCoversEveryTrustDomain) {
+  const auto config = [](absl::string_view first_trust_bundle_file) {
+    return TestEnvironment::substitute(fmt::format(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  trust_domains:
+    - name: example.com
+      workload_trust_domain: mydomain.org
+      trust_bundle:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/{}"
+    - name: example.org
+      trust_bundle:
+        filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/ca_cert.pem"
+  )EOF",
+                                                   first_trust_bundle_file));
+  };
+
+  ASSERT_OK(initialize(config("ca_cert.pem")));
+  const auto digest = computeSpiffeSessionIdDigest(validator());
+  EXPECT_FALSE(validator().supportsSessionResumption());
+
+  // Only the bundle of the first trust domain changes.
+  ASSERT_OK(initialize(config("intermediate_ca_cert.pem")));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+  EXPECT_FALSE(validator().supportsSessionResumption());
+}
+
+TEST_F(TestSPIFFEValidator, SessionIdDigestCoversSanMatchers) {
+  const std::string config = singleTrustDomainConfig("example.com", "", "ca_cert.pem");
+  ASSERT_OK(initialize(config));
+  const auto digest_without_matcher = computeSpiffeSessionIdDigest(validator());
+
+  envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher matcher;
+  matcher.set_san_type(envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher::URI);
+  matcher.mutable_matcher()->set_exact("spiffe://example.com/a");
+  addSanMatcher(matcher);
+  ASSERT_OK(initialize(config));
+  const auto digest_with_matcher_a = computeSpiffeSessionIdDigest(validator());
+
+  setSanMatchers({});
+  matcher.mutable_matcher()->set_exact("spiffe://example.com/b");
+  addSanMatcher(matcher);
+  ASSERT_OK(initialize(config));
+  const auto digest_with_matcher_b = computeSpiffeSessionIdDigest(validator());
+
+  EXPECT_NE(digest_without_matcher, digest_with_matcher_a);
+  EXPECT_NE(digest_with_matcher_a, digest_with_matcher_b);
+}
+
+// With the runtime guard disabled, only the CA certificates, `suppress_client_ca_list` and, if
+// `allow_optional_client_certificate` is set, whether a client certificate is required are hashed.
+TEST_F(TestSPIFFEValidator, SessionIdDigestWithClientValidationRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_session_context_id_covers_client_validation", "false"}});
+
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "ca_cert.pem")));
+  const auto digest = computeSpiffeSessionIdDigest(validator());
+
+  // The same bundle for a different trust domain.
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.org", "", "ca_cert.pem")));
+  EXPECT_EQ(digest, computeSpiffeSessionIdDigest(validator()));
+
+  // The same CA with a CRL added to the bundle.
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "ca_cert_with_crl.pem")));
+  EXPECT_EQ(digest, computeSpiffeSessionIdDigest(validator()));
+
+  // A different CA.
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "intermediate_ca_cert.pem")));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+
+  // Optional client certificates.
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "ca_cert.pem") +
+                       "\n  allow_optional_client_certificate: true\n"));
+  bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_OK(validator().addClientValidationContext(ctx.get(), false));
+  const auto optional_digest = computeSpiffeSessionIdDigest(validator());
+  EXPECT_NE(digest, optional_digest);
+  ASSERT_OK(validator().addClientValidationContext(ctx.get(), true));
+  EXPECT_NE(optional_digest, computeSpiffeSessionIdDigest(validator()));
+
+  setSuppressClientCaList(true);
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "ca_cert.pem")));
+  EXPECT_NE(digest, computeSpiffeSessionIdDigest(validator()));
+}
+
+// Sessions can't be resumed if the trust bundle is selected per connection by workload trust
+// domain, since the session ID context doesn't reflect it.
+TEST_F(TestSPIFFEValidator, SessionResumptionWithWorkloadTrustDomain) {
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "", "ca_cert.pem")));
+  EXPECT_TRUE(validator().supportsSessionResumption());
+
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "mydomain.org", "ca_cert.pem")));
+  EXPECT_FALSE(validator().supportsSessionResumption());
+}
+
+// Sessions can't be resumed if the trust bundle map is reloaded when its file is modified, since
+// the session ID context doesn't reflect the update.
+TEST_F(TestSPIFFEValidator, SessionResumptionWithTrustBundleMap) {
+  const std::string trust_bundles =
+      escapeJson(compactJson(TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+          "{{ test_rundir }}/test/common/tls/test_data/trust_bundles.json"))));
+  ASSERT_OK(initialize(fmt::format(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  trust_bundles:
+    inline_string: "{}"
+  )EOF",
+                                   trust_bundles)));
+  EXPECT_TRUE(validator().supportsSessionResumption());
+
+  ASSERT_OK(initialize(TestEnvironment::substitute(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  trust_bundles:
+    filename: "{{ test_rundir }}/test/common/tls/test_data/trust_bundles.json"
+  )EOF"),
+                       "trust_bundles.json"));
+  EXPECT_FALSE(validator().supportsSessionResumption());
+}
+
+TEST_F(TestSPIFFEValidator, SessionResumptionWithDynamicTrustRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.spiffe_validator_disable_resumption_for_dynamic_trust",
+        "false"}});
+
+  ASSERT_OK(initialize(singleTrustDomainConfig("example.com", "mydomain.org", "ca_cert.pem")));
+  EXPECT_TRUE(validator().supportsSessionResumption());
+
+  ASSERT_OK(initialize(TestEnvironment::substitute(R"EOF(
+name: envoy.tls.cert_validator.spiffe
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig
+  trust_bundles:
+    filename: "{{ test_rundir }}/test/common/tls/test_data/trust_bundles.json"
+  )EOF"),
+                       "trust_bundles.json"));
+  EXPECT_TRUE(validator().supportsSessionResumption());
 }
 
 TEST_F(TestSPIFFEValidator, InvalidTrustBundleMapConfig) {

@@ -1,6 +1,8 @@
 #include "source/extensions/tracers/opentelemetry/opentelemetry_tracer_impl.h"
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 #include <string>
 
 #include "envoy/common/exception.h"
@@ -10,6 +12,7 @@
 #include "source/common/common/empty_string.h"
 #include "source/common/common/logger.h"
 #include "source/common/config/utility.h"
+#include "source/common/grpc/common.h"
 #include "source/common/http/http_service_headers.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/common/tracing/tracer_config_impl.h"
@@ -159,12 +162,14 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
   }
 
   std::shared_ptr<Grpc::AsyncClientFactory> grpc_client_factory;
+  std::optional<std::chrono::milliseconds> grpc_timeout;
   if (opentelemetry_config.has_grpc_service()) {
     auto factory_or_error =
         factory_context.clusterManager().grpcAsyncClientManager().factoryForGrpcService(
             opentelemetry_config.grpc_service(), factory_context.scope(), true);
     THROW_IF_NOT_OK_REF(factory_or_error.status());
     grpc_client_factory = std::move(factory_or_error.value());
+    grpc_timeout = Grpc::Common::getGrpcTimeout(opentelemetry_config.grpc_service());
   }
 
   OpenTelemetryTraceExporterFactory* custom_exporter_factory = nullptr;
@@ -222,7 +227,8 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
   // Create the tracer in Thread Local Storage.
   tls_slot_ptr_->set([http_service, max_cache_size, set_instrumentation_scope, &factory_context,
                       this, resource_ptr, sampler, headers_applicator, grpc_client_factory,
-                      custom_exporter_factory, shared_unpacked_config, worker_factory_context,
+                      grpc_timeout, custom_exporter_factory, shared_unpacked_config,
+                      worker_factory_context,
                       outgoing_trace_context](Event::Dispatcher& dispatcher) {
     OpenTelemetryTraceExporterPtr exporter;
     if (grpc_client_factory != nullptr) {
@@ -230,7 +236,8 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
       if (async_client_or_error.ok()) {
         Grpc::RawAsyncClientSharedPtr async_client_shared_ptr =
             std::move(async_client_or_error.value());
-        exporter = std::make_unique<OpenTelemetryGrpcTraceExporter>(async_client_shared_ptr);
+        exporter =
+            std::make_unique<OpenTelemetryGrpcTraceExporter>(async_client_shared_ptr, grpc_timeout);
       } else {
         ENVOY_LOG(error, "Failed to create gRPC async client for OpenTelemetry tracer: {}",
                   async_client_or_error.status());

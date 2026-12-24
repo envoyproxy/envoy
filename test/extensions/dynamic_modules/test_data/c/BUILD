@@ -88,6 +88,8 @@ test_program(name = "no_http_filter_response_body")
 
 test_program(name = "no_http_filter_response_trailers")
 
+test_program(name = "http_disabled_hooks")
+
 test_program(name = "program_global")
 
 test_program(name = "program_child")
@@ -327,6 +329,8 @@ test_program(name = "matcher_string_input_missing_get")
 test_program(name = "matcher_lifecycle_counter")
 
 test_program(name = "cert_validator_no_op")
+
+test_program(name = "cert_validator_accept_once")
 
 test_program(name = "cert_validator_fail")
 

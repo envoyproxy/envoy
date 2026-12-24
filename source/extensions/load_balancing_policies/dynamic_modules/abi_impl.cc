@@ -998,23 +998,23 @@ envoy_dynamic_module_callback_lb_config_http_callout(
                                  timeout_milliseconds);
 }
 
-void envoy_dynamic_module_callback_lb_config_enable_timer(
+void envoy_dynamic_module_callback_lb_config_timer_enable(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     uint64_t interval_milliseconds) {
   if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
     IS_ENVOY_BUG(
-        "envoy_dynamic_module_callback_lb_config_enable_timer must be called on the main thread");
+        "envoy_dynamic_module_callback_lb_config_timer_enable must be called on the main thread");
     return;
   }
   auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
   config->enableTimer(interval_milliseconds);
 }
 
-void envoy_dynamic_module_callback_lb_config_disable_timer(
+void envoy_dynamic_module_callback_lb_config_timer_disable(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr) {
   if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
     IS_ENVOY_BUG(
-        "envoy_dynamic_module_callback_lb_config_disable_timer must be called on the main thread");
+        "envoy_dynamic_module_callback_lb_config_timer_disable must be called on the main thread");
     return;
   }
   auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
