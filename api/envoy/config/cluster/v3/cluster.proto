@@ -281,6 +281,19 @@ message Cluster {
     //     already strictly healthy), so total healthy capacity never exceeds the priority's
     //     eligible advertised size. Freshly removed healthy hosts are preferred over previously
     //     retained hosts when enforcing this cap.
+    //   * When :ref:`locality weighted load balancing
+    //     <arch_overview_load_balancing_locality_weighted_lb>` is active for a priority, advertised
+    //     endpoints in localities with an omitted :ref:`load_balancing_weight
+    //     <envoy_v3_api_field_config.endpoint.v3.LocalityLbEndpoints.load_balancing_weight>`
+    //     (assigned no load) are ignored when evaluating warming state and
+    //     ``healthy_panic_threshold`` (since locality-weighted load balancing does not route
+    //     traffic to them), and removed hosts whose locality has no configured weight both before
+    //     and after the update are not retained. Localities with retained
+    //     ``PENDING_DYNAMIC_REMOVAL`` hosts whose updated ``load_balancing_weight`` is omitted
+    //     preserve their previous non-zero locality weight for the entire duration that those hosts
+    //     remain retained (scaling combined per-priority weights proportionally within
+    //     ``UINT32_MAX`` when needed), so traffic continues to be served from the retained locality
+    //     until warm-up reaches ``healthy_panic_threshold`` or completes.
     //   * This option cannot be combined with :ref:`close_connections_on_host_set_change
     //     <envoy_v3_api_field_config.cluster.v3.Cluster.CommonLbConfig.close_connections_on_host_set_change>`.
     bool graceful_host_removal = 3 [(xds.annotations.v3.field_status).work_in_progress = true];
