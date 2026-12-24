@@ -599,6 +599,7 @@ TEST_F(ClusterTest, CoalescedInPlaceAddressChangeOntoAddressOfQueuedRemovalAndAd
       cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0");
   ASSERT_NE(nullptr, holder);
   EXPECT_EQ("host3:0", holder->hostname());
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0"));
   EXPECT_EQ(1, cluster_->prioritySet().crossPriorityHostMap()->size());
 }
 

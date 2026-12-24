@@ -5687,7 +5687,7 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, FindCrossPriorityHostDoesNotPubl
   EXPECT_EQ(nullptr, priority_set_.findCrossPriorityHost("127.0.0.1:82"));
   if (!GetParam()) {
     // The flat backing publishes the add and the removal on the next crossPriorityHostMap() call,
-    // so the priority set still holds the earlier snapshot.
+    // so the priority set still holds the earlier snapshot, which is unchanged.
     EXPECT_EQ(published_refs, published.use_count());
     EXPECT_EQ(holder, published->findHost("127.0.0.1:80"));
     EXPECT_EQ(nullptr, published->findHost("127.0.0.1:81"));
