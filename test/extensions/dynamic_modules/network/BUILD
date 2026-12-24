@@ -4,6 +4,8 @@ load(
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_benchmark_test",
+    "envoy_extension_cc_benchmark_binary",
     "envoy_extension_cc_dyn_module_test",
     "envoy_extension_cc_test",
 )
@@ -127,6 +129,35 @@ envoy_extension_cc_test(
         "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/config/overload/v3:pkg_cc_proto",
     ],
+)
+
+envoy_extension_cc_benchmark_binary(
+    name = "abi_impl_speed_test",
+    srcs = ["abi_impl_speed_test.cc"],
+    data = [
+        "//test/extensions/dynamic_modules/test_data/c:network_no_op",
+    ],
+    extension_names = ["envoy.filters.network.dynamic_modules"],
+    rbe_pool = {"build": "linux_x64_small"},
+    deps = [
+        "//bazel:cpp_runfiles",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//source/extensions/filters/network/dynamic_modules:config",
+        "//source/extensions/filters/network/dynamic_modules:filter_lib",
+        "//test/extensions/dynamic_modules:util",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/network:network_mocks",
+        "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/test_common:environment_lib",
+        "@benchmark",
+    ],
+)
+
+envoy_extension_benchmark_test(
+    name = "abi_impl_speed_test_benchmark_test",
+    benchmark_binary = "abi_impl_speed_test",
+    extension_names = ["envoy.filters.network.dynamic_modules"],
 )
 
 # Not a dynamic module test: those link the weak ABI stubs, which define every callback a second

@@ -4804,12 +4804,16 @@ pub type envoy_dynamic_module_type_network_filter_config_timer_module_ptr = *mut
  OWNERSHIP: The allocation is done by Envoy but the module owns the slice from the moment it is
  taken. It is created by envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice
  or envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice and must be
- destroyed exactly once by envoy_dynamic_module_callback_network_filter_buffer_slice_delete. Since
- its lifecycle is owned/managed by the module, this has _module_ptr suffix.
+ destroyed exactly once by envoy_dynamic_module_callback_network_filter_buffer_slice_delete,
+ unless envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice or
+ envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice returns true for it, which
+ hands it back to Envoy. Since its lifecycle is owned/managed by the module, this has _module_ptr
+ suffix.
 
  THREADING: The slice holds no reference to the filter, the connection or the buffer it came from,
- so it may outlive them, and it may be read, written and deleted on any thread. The module must
- keep a write or the delete from racing another use of the same slice.*/
+ so it may outlive them, and it may be read, written and deleted on any thread. A hand-back runs
+ on the worker thread of the connection the slice is handed to. The module must keep a write, the
+ delete or a hand-back from racing another use of the same slice.*/
 pub type envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr = *mut ::std::os::raw::c_void;
 /** envoy_dynamic_module_type_network_filter_buffer_slice_data gives the bytes of a slice the module
  took as an envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr. It corresponds to
@@ -4817,7 +4821,7 @@ pub type envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr = *mut
  not null and length is not zero.
 
  OWNERSHIP: The module owns the bytes with the slice. It may read and write them until it deletes
- the slice, and must not use them afterwards.*/
+ the slice or a hand-back returns true for it, and must not use them afterwards.*/
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct envoy_dynamic_module_type_network_filter_buffer_slice_data {
@@ -4955,7 +4959,8 @@ unsafe extern "C" {
  Continue means further filters should be invoked, StopIteration means further filters are not
  invoked yet. They start when the module calls
  envoy_dynamic_module_callback_network_filter_continue_reading or
- envoy_dynamic_module_callback_network_filter_inject_read_data, or returns Continue from
+ envoy_dynamic_module_callback_network_filter_inject_read_data, hands a slice back with
+ envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice, or returns Continue from
  envoy_dynamic_module_on_network_filter_read. They also start when an earlier filter continues
  with an empty buffer, for example after it consumed all the data, since the read hook is not
  called for an empty buffer before the end of the stream.
@@ -5453,8 +5458,10 @@ unsafe extern "C" {
     /** envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice is called by the module
  to take ownership of the first slice of the read buffer. The slice's bytes leave the buffer, as a
  drain of the same length would, and the module owns them until it calls
- envoy_dynamic_module_callback_network_filter_buffer_slice_delete. A module that takes the whole
- buffer calls this until it returns false.
+ envoy_dynamic_module_callback_network_filter_buffer_slice_delete, or until
+ envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice or
+ envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice returns true for the
+ slice. A module that takes the whole buffer calls this until it returns false.
 
  A slice with its own storage, such as one the default socket or TLS reads into, moves to the
  module without a copy. A slice backed by a buffer fragment, whoever allocated it, is copied into
@@ -5462,8 +5469,12 @@ unsafe extern "C" {
  fragment added by another filter and a read the io_uring socket hands over as a fragment. Envoy
  sets the slice boundaries, and the slice a take hands over is the first chunk that
  envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks reports, so a module knows
- its length before the take. Handing the bytes back to Envoy through a write, an inject or an
- append copies them.
+ its length before the take. Handing the slice on with
+ envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice or
+ envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice may skip the copy, and
+ any other callback, such as envoy_dynamic_module_callback_network_filter_write,
+ envoy_dynamic_module_callback_network_filter_inject_read_data,
+ envoy_dynamic_module_callback_network_filter_inject_write_data or an append, copies the bytes.
 
  After a take only the data out parameter refers to the taken bytes. A chunk that
  envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks returned over them must not
@@ -5505,7 +5516,9 @@ unsafe extern "C" {
  codec that wrote the bytes counts them as sent, such as for its flood protection, while the
  module still holds them. Kept write slices never reach the connection's write buffer either, so
  its high watermark does not pause the writer, and a module that keeps them stops taking once it
- holds its budget, or closes the connection.
+ holds its budget, or closes the connection. Handing a slice on with
+ envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice or
+ envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice may skip the copy.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @param slice is set to the taken slice when this returns true.
@@ -5522,9 +5535,12 @@ unsafe extern "C" {
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_network_filter_buffer_slice_delete is called by the module to free
  a slice it took with envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice or
- envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice. It may be called on
- any thread, after the filter and its connection are gone. The slice's bytes must not be used
- afterwards.
+ envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice and still owns. It
+ may be called on any thread, after the filter and its connection are gone. The slice's bytes must
+ not be used afterwards. A slice that
+ envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice or
+ envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice returned true for belongs
+ to Envoy and must not be deleted.
 
  @param slice is the slice to free. A null slice is ignored.*/
     pub fn envoy_dynamic_module_callback_network_filter_buffer_slice_delete(
@@ -5627,6 +5643,94 @@ unsafe extern "C" {
         data: envoy_dynamic_module_type_module_buffer,
         end_stream: bool,
     );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice is called by the module to
+ hand a slice it took back to Envoy and inject bytes [offset, offset + length) of it into the read
+ filter chain after this filter, as envoy_dynamic_module_callback_network_filter_inject_read_data
+ does with its data. A slice from either take may go to either hand-back.
+
+ It must be called on the connection's worker thread. It is valid in any hook of the filter from
+ envoy_dynamic_module_on_network_filter_new_connection on, while the connection is open, and never
+ from envoy_dynamic_module_on_network_filter_destroy. A call outside that window, such as from
+ envoy_dynamic_module_on_network_filter_new or once the connection is no longer open, returns
+ false and leaves the slice with the module. A module that hands back in
+ envoy_dynamic_module_on_network_filter_read what it took there returns StopIteration, since the
+ bytes already went on to the later filters.
+
+ Only the ownership contract is fixed. True means Envoy took the slice and will free it, and the
+ bytes outside the range are freed with it. The slice handle and the data the take reported must
+ not be used afterwards. True does not mean a later filter consumed the range, since, as with
+ envoy_dynamic_module_callback_network_filter_inject_read_data, the bytes no filter keeps are
+ dropped when this returns. That includes a later filter that has not started yet, which starts
+ on this call and drops the range if it stops at its start, as the TCP proxy can until its
+ upstream connects. False means nothing changed and the module still owns the slice.
+
+ How Envoy injects the range is current behavior that may change. It may lend the range to its
+ buffers without a copy and free the slice once they release the bytes, which may be after this
+ returns and after the filter is gone. It may copy the range instead and free the slice before
+ this returns. Today it lends a range of at least 4 KiB that is also at least a quarter of the
+ slice's bytes, and copies any other. A later take of a lent range, by this or another filter,
+ copies it. The saving ends at the next connection's write buffer, since a TLS
+ transport socket may still copy the bytes when it writes them.
+
+ A lent range keeps the slice's whole allocation alive while Envoy holds it. A buffer's watermarks
+ count only the range, and a stream's memory account counts none of it. Today, for a 16 KiB socket
+ or TLS read slab the allocation is at most four times the range. A slice that was partly drained
+ before the take, such as the rest of a block a codec added at once, has more allocation behind it
+ than its bytes and can pin more, which the module cannot see. A module that bounds its memory
+ closely injects a copy with envoy_dynamic_module_callback_network_filter_inject_read_data
+ instead.
+
+ A length of zero injects no bytes, so the call can carry end_stream alone, and Envoy still takes
+ and frees the slice.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @param slice is a slice the module took and still owns.
+ @param offset is where the range starts in the slice's bytes.
+ @param length is the length of the range.
+ @param end_stream is true if this is the last data.
+ @return true if Envoy took the slice, which the module must not use or delete afterwards. It
+ returns false, and the module still owns the slice, if the slice is null, if the range is not
+ inside the slice's bytes, if the read filter callbacks are not set, or if the call is outside the
+ window above.*/
+    pub fn envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        slice: envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+        offset: usize,
+        length: usize,
+        end_stream: bool,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice is called by the module to
+ hand a slice it took back to Envoy and inject bytes [offset, offset + length) of it into the
+ write filter chain after this filter, as
+ envoy_dynamic_module_callback_network_filter_inject_write_data does with its data. It is valid in
+ the same window and has the same ownership contract as
+ envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice, and Envoy may lend or copy
+ the range by the same rules, so a lent range reaches the connection's write buffer without a
+ copy. A module that takes the whole write buffer in envoy_dynamic_module_on_network_filter_write
+ and hands it back there returns StopIteration.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @param slice is a slice the module took and still owns.
+ @param offset is where the range starts in the slice's bytes.
+ @param length is the length of the range.
+ @param end_stream is true if this is the last data.
+ @return true if Envoy took the slice, which the module must not use or delete afterwards. It
+ returns false, and the module still owns the slice, if the slice is null, if the range is not
+ inside the slice's bytes, if the write filter callbacks are not set, or if the call is outside
+ the window above.*/
+    pub fn envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        slice: envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+        offset: usize,
+        length: usize,
+        end_stream: bool,
+    ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
