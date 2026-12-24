@@ -608,7 +608,7 @@ public:
         {Http::Headers::get().Cookie.get(),
          absl::StrCat(cookie_names.bearer_token_, "=" + TEST_ENCRYPTED_ACCESS_TOKEN)},
         {Http::Headers::get().Cookie.get(),
-         absl::StrCat(cookie_names.oauth_hmac_, "=oMh0+qk68Y4ya4JGQqT+Ja1Y1X58Sc8iATRxPPPG5Yc=")},
+         absl::StrCat(cookie_names.oauth_hmac_, "=EdMV7Fj5VNspixOtsVekbkCwvWnrC2F2/0cbHNFRbJU=")},
     };
 
     auto cookie_validator =
@@ -3711,7 +3711,7 @@ TEST_F(OAuth2Test, CookieValidatorWithCookieDomain) {
       {Http::Headers::get().Cookie.get(),
        absl::StrCat(cookie_names.bearer_token_, "=", TEST_ENCRYPTED_ACCESS_TOKEN)},
       {Http::Headers::get().Cookie.get(),
-       absl::StrCat(cookie_names.oauth_hmac_, "=PHLtlCLTIjfuAocmHmW8QzM3YSTRF6L+E3o6a1+TiS4=")},
+       absl::StrCat(cookie_names.oauth_hmac_, "=nqgujs+2rw+IcOnC2mDZgTndr3G/I9eMq26/CbfJUao=")},
   };
 
   auto cookie_validator =
@@ -3743,7 +3743,7 @@ TEST_F(OAuth2Test, CookieValidatorSame) {
       {Http::Headers::get().Cookie.get(),
        absl::StrCat(cookie_names.bearer_token_, "=", TEST_ENCRYPTED_ACCESS_TOKEN)},
       {Http::Headers::get().Cookie.get(),
-       absl::StrCat(cookie_names.oauth_hmac_, "=eYef0itomg0CAjYygAfCLwmS2s1DaiL+N1Ql5V48o4o=")},
+       absl::StrCat(cookie_names.oauth_hmac_, "=bWQ2QttH8VKDksIaYg0kudCPkoZ9BqCKUvx0aSTvcCQ=")},
   };
 
   auto cookie_validator = std::make_shared<OAuth2CookieValidator>(test_time_, cookie_names, "");
@@ -3774,7 +3774,7 @@ TEST_F(OAuth2Test, CookieValidatorSame) {
       {Http::Headers::get().Cookie.get(),
        absl::StrCat(cookie_names.bearer_token_, "=", TEST_ENCRYPTED_ACCESS_TOKEN)},
       {Http::Headers::get().Cookie.get(),
-       absl::StrCat(cookie_names.oauth_hmac_, "=VSTrKslW8ZNUqwgP+6Ocm1+7+NcF8GG/e1dqKsq14rc=")},
+       absl::StrCat(cookie_names.oauth_hmac_, "=3/I18yOJD0PiJmlGqfO1wInIDffOz8RY704MMWrJzn8=")},
   };
 
   cookie_validator->setParams(request_headers_second, TEST_HMAC_SECRET);
@@ -3799,7 +3799,7 @@ TEST_F(OAuth2Test, CookieValidatorInvalidExpiresAt) {
       {Http::Headers::get().Cookie.get(), "OauthExpires=notanumber"},
       {Http::Headers::get().Cookie.get(), "BearerToken=" + TEST_ENCRYPTED_ACCESS_TOKEN},
       {Http::Headers::get().Cookie.get(), "OauthHMAC="
-                                          "042KfjoL8OTsm8r4l6IO5dlxjzkaTDSyCaAibGI00bM="},
+                                          "UjLCRQKSj5llcqKuQQATG9+LMG9wcUnJz/601fhhAGM="},
   };
 
   auto cookie_validator = std::make_shared<OAuth2CookieValidator>(
@@ -5017,7 +5017,7 @@ TEST_F(OAuth2Test, CookieValidatorInTransition) {
       {Http::Headers::get().Cookie.get(), "BearerToken=" + TEST_ENCRYPTED_ACCESS_TOKEN},
       {Http::Headers::get().Cookie.get(), "IdToken=" + TEST_ENCRYPTED_ID_TOKEN},
       {Http::Headers::get().Cookie.get(), "RefreshToken=" + TEST_ENCRYPTED_REFRESH_TOKEN},
-      {Http::Headers::get().Cookie.get(), "OauthHMAC=eK7Kw2VqlnZJiz93KTnZqUar3ajNAe+ubmosGFkyL4I="},
+      {Http::Headers::get().Cookie.get(), "OauthHMAC=Jvzj+SS8kwDus4SKNosPLJO2In7ImLds+PH6HxM3hkw="},
   };
 
   auto cookie_validator = std::make_shared<OAuth2CookieValidator>(
@@ -5038,7 +5038,7 @@ TEST_F(OAuth2Test, CookieValidatorInTransition) {
       {Http::Headers::get().Cookie.get(), "RefreshToken=" + TEST_ENCRYPTED_REFRESH_TOKEN},
       {Http::Headers::get().Cookie.get(),
        "OauthHMAC="
-       "NzhhZWNhYzM2NTZhOTY3NjQ5OGIzZjc3MjkzOWQ5YTk0NmFiZGRhOGNkMDFlZmFlNmU2YTJjMTg1OTMyMmY4Mg=="},
+       "MjZmY2UzZjkyNGJjOTMwMGVlYjM4NDhhMzY4YjBmMmM5M2I2MjI3ZWM4OThiNzZjZjhmMWZhMWYxMzM3ODY0Yw=="},
   };
   cookie_validator->setParams(request_headers_hexbase64, "mock-secret");
 
