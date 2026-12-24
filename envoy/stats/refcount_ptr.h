@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <type_traits>
 #include <utility>
 
 #include "envoy/common/pure.h"
@@ -64,6 +65,14 @@ public:
   // DerivedClass* must be assignable to BaseClass* without explicit casts.
   template <class DerivedClass>
   RefcountPtr(const RefcountPtr<DerivedClass>& src) : RefcountPtr(src.get()) {}
+
+  // Move-constructor for up-casting reference-counted pointers without modifying the refcount.
+  template <class DerivedClass, std::enable_if_t<!std::is_same_v<DerivedClass, T> &&
+                                                     std::is_convertible_v<DerivedClass*, T*>,
+                                                 int> = 0>
+  RefcountPtr(RefcountPtr<DerivedClass>&& src) noexcept : ptr_(src.ptr_) {
+    src.ptr_ = nullptr;
+  }
 
   // Move-construction is used by absl::flat_hash_map during resizes.
   RefcountPtr(RefcountPtr&& src) noexcept : ptr_(src.ptr_) { src.ptr_ = nullptr; }
@@ -133,6 +142,7 @@ public:
   }
 
 private:
+  template <class U> friend class RefcountPtr;
   // The classes that own stats. Histograms are owned by ThreadLocalStoreImpl
   // rather than the Allocator.
   friend class Allocator;

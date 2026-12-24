@@ -21,6 +21,7 @@
 #include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/stats/mocks.h"
+#include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
@@ -279,7 +280,8 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadPostsLastReferencesOnce) {
 
   NiceMock<Event::MockDispatcher> dispatcher;
   std::vector<Event::PostCb> posted;
-  EXPECT_CALL(dispatcher, post(_)).Times(4).WillRepeatedly([&posted](Event::PostCb cb) {
+  // All four stat types coalesce onto the dispatcher's shared release queue, issuing one post.
+  EXPECT_CALL(dispatcher, post(_)).WillOnce([&posted](Event::PostCb cb) {
     posted.push_back(std::move(cb));
   });
   // The second snapshot also holds the scope's stats, so the first one's references are not last.
@@ -293,10 +295,10 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadPostsLastReferencesOnce) {
   EXPECT_EQ(1, second_gauge.releaseOnMainThread(dispatcher));
   EXPECT_EQ(1, second_hist.releaseOnMainThread(dispatcher));
   EXPECT_EQ(1, second_text.releaseOnMainThread(dispatcher));
-  ASSERT_EQ(4, posted.size());
+  ASSERT_EQ(1, posted.size());
   EXPECT_THAT(counterNames(), UnorderedElementsAre("root", "scope.counter"));
 
-  // While the scope's stats wait in the posts, new snapshots still list them, but releasing those
+  // While the scope's stats wait in the queue, new snapshots still list them, but releasing those
   // snapshots posts nothing more.
   StatSnapshot<Counter> third_counter(store_);
   StatSnapshot<Gauge> third_gauge(store_);
@@ -308,7 +310,7 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadPostsLastReferencesOnce) {
   EXPECT_EQ(0, third_hist.releaseOnMainThread(dispatcher));
   EXPECT_EQ(0, third_text.releaseOnMainThread(dispatcher));
 
-  // Running the posts releases the scope's stats.
+  // Running the post releases all four of the scope's stats.
   for (Event::PostCb& cb : posted) {
     cb();
   }
@@ -578,38 +580,110 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunksLargeRelease) {
   EXPECT_THAT(counterNames(), IsEmpty());
 }
 
-// Destroying a real dispatcher mid-drain frees remaining held stats via `Evwatch::Observer`
-// teardown without leaking the pending continuation.
-TEST_F(StoreSnapshotTest, ReleaseOnMainThreadDispatcherDestroyedMidDrain) {
+// Concurrent snapshot releases targeting the same dispatcher coalesce into one queue and share a
+// single per-iteration chunk budget across snapshots and stat types.
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadSharesBudgetAcrossSnapshots) {
+  class PollObserver : public Event::Evwatch::Observer {
+  public:
+    explicit PollObserver(std::function<size_t()> count_fn) : count_fn_(std::move(count_fn)) {}
+    void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {}
+    void onCheck(MonotonicTime) override { counts_at_poll_.push_back(count_fn_()); }
+    const std::vector<size_t>& countsAtPoll() const { return counts_at_poll_; }
+
+  private:
+    std::function<size_t()> count_fn_;
+    std::vector<size_t> counts_at_poll_;
+  };
+
+  auto live_count = [this]() {
+    size_t count = 0;
+    store_.forEachCounter(nullptr, [&count](Counter&) { ++count; });
+    store_.forEachGauge(nullptr, [&count](Gauge&) { ++count; });
+    return count;
+  };
+  PollObserver poll_observer(live_count);
   Api::ApiPtr api = Api::createApiForTest();
   Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+  dispatcher->registerEvwatchObserver(poll_observer);
 
-  ScopeSharedPtr scope = store_.createScope("teardown");
+  ScopeSharedPtr scope_a = store_.createScope("a");
+  ScopeSharedPtr scope_b = store_.createScope("b");
+  for (size_t i = 0; i < 3; ++i) {
+    scope_a->counterFromString(absl::StrCat("c", i));
+    scope_b->gaugeFromString(absl::StrCat("g", i), Gauge::ImportMode::Accumulate);
+  }
+  StatSnapshot<Counter> counter_snapshot(store_);
+  StatSnapshot<Gauge> gauge_snapshot(store_);
+  scope_a.reset();
+  scope_b.reset();
+
+  Event::TimerPtr trigger_timer = dispatcher->createTimer([&]() {
+    EXPECT_EQ(3, counter_snapshot.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+    EXPECT_EQ(3, gauge_snapshot.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+  });
+  trigger_timer->enableTimer(std::chrono::milliseconds(0));
+
+  dispatcher->run(Event::Dispatcher::RunType::Block);
+  dispatcher->unregisterEvwatchObserver(poll_observer);
+
+  // With a shared per-iteration budget of 2 across both snapshots, 6 stats drain as 6 -> 4 -> 2 ->
+  // 0 across 3 iterations rather than releasing 4 stats in iteration 1.
+  EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(6, 4, 2));
+  EXPECT_EQ(0, live_count());
+}
+
+// Destroying a real dispatcher mid-drain after shutting down store threading frees remaining
+// counters and histograms via `Evwatch::Observer` teardown without posting back to the closing
+// dispatcher or leaking the pending continuation.
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadDispatcherDestroyedMidDrain) {
+  Api::ApiPtr api = Api::createApiForTest();
+  NiceMock<ThreadLocal::MockInstance> tls;
+  Allocator alloc(symbol_table_);
+  ThreadLocalStoreImpl store(alloc);
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+  store.initializeThreading(*dispatcher, tls);
+
+  ScopeSharedPtr scope = store.createScope("teardown");
   for (size_t i = 0; i < 5; ++i) {
     scope->counterFromString(absl::StrCat("c", i));
+    scope->histogramFromString(absl::StrCat("h", i), Histogram::Unit::Unspecified);
   }
-  StatSnapshot<Counter> snapshot(store_);
+  StatSnapshot<Counter> counter_snapshot(store);
+  StatSnapshot<ParentHistogram> histogram_snapshot(store);
   scope.reset();
+
+  auto remaining_stats = [&store]() {
+    size_t count = 0;
+    store.forEachCounter(nullptr, [&count](Counter&) { ++count; });
+    store.forEachHistogram(nullptr, [&count](ParentHistogram&) { ++count; });
+    return count;
+  };
 
   size_t remaining_after_chunk1 = 0;
   Event::TimerPtr trigger_timer = dispatcher->createTimer([&]() {
-    EXPECT_EQ(5, snapshot.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+    EXPECT_EQ(5, counter_snapshot.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+    EXPECT_EQ(5, histogram_snapshot.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
     dispatcher->post([&]() {
-      remaining_after_chunk1 = counterNames().size();
+      remaining_after_chunk1 = remaining_stats();
       dispatcher->exit();
     });
   });
   trigger_timer->enableTimer(std::chrono::milliseconds(0));
 
   dispatcher->run(Event::Dispatcher::RunType::Block);
-  EXPECT_EQ(3, remaining_after_chunk1);
-  EXPECT_EQ(3, counterNames().size());
+  EXPECT_EQ(8, remaining_after_chunk1);
+  EXPECT_EQ(8, remaining_stats());
 
-  // Destroying the dispatcher while the next-iteration continuation is still pending must release
-  // the remaining stats cleanly.
+  // Shut down store threading before destroying the dispatcher, matching server shutdown order, so
+  // pending histogram destructors do not post back to a dispatcher being torn down.
+  tls.shutdownGlobalThreading();
+  store.shutdownThreading();
+  tls.shutdownThread();
   trigger_timer.reset();
   dispatcher.reset();
-  EXPECT_THAT(counterNames(), IsEmpty());
+  EXPECT_EQ(0, remaining_stats());
+  EXPECT_THAT(TestUtil::counters(store), IsEmpty());
+  EXPECT_THAT(TestUtil::histograms(store), IsEmpty());
 }
 
 // Verifies chunk boundary counts (exact multiples do not schedule an empty trailing continuation),

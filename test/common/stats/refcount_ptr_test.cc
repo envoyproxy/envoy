@@ -153,6 +153,37 @@ TEST(RefcountPtr, ResetIfNotLast) {
   EXPECT_TRUE(copy.resetIfNotLast()); // A null pointer is already empty.
 }
 
+TEST(RefcountPtr, MoveUpcast) {
+  struct CountingBase : public RefcountInterface {
+    void incRefCount() override {
+      ++inc_calls;
+      helper.incRefCount();
+    }
+    bool decRefCount() override {
+      ++dec_calls;
+      return helper.decRefCount();
+    }
+    uint32_t use_count() const override { return helper.use_count(); }
+
+    RefcountHelper helper;
+    uint32_t inc_calls{0};
+    uint32_t dec_calls{0};
+  };
+  struct CountingDerived : public CountingBase {};
+
+  auto derived = RefcountPtr<CountingDerived>::make();
+  EXPECT_EQ(1, derived.use_count());
+  EXPECT_EQ(1, derived->inc_calls);
+  EXPECT_EQ(0, derived->dec_calls);
+
+  RefcountPtr<CountingBase> base(std::move(derived));
+  EXPECT_EQ(nullptr, derived); // NOLINT(bugprone-use-after-move)
+  ASSERT_NE(nullptr, base);
+  EXPECT_EQ(1, base.use_count());
+  EXPECT_EQ(1, base->inc_calls);
+  EXPECT_EQ(0, base->dec_calls);
+}
+
 TEST(RefcountPtr, DefaultDecRefCountIfNotLastReturnsFalse) {
   auto shared = RefcountPtr<DefaultRefcountString>::make("Hello");
   RefcountPtr<DefaultRefcountString> copy(shared);

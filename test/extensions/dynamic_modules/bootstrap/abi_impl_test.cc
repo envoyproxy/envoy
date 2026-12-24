@@ -1516,6 +1516,47 @@ TEST_F(BootstrapAbiImplTest, IterateFromInitialThreadWhileMainThreadIsSpawned) {
   EXPECT_THAT(counter_names(), testing::ElementsAre("root.counter"));
 }
 
+// With multiple embedded Envoy instances, `MainThread::isMainThread()` is true on any instance's
+// main thread. Iterating an extension's stats must still hand off potentially last references to
+// that extension's owning dispatcher rather than destroying them inline on the calling thread.
+TEST_F(BootstrapAbiImplTest, IterateFromAnotherMainThreadPostsLastReferences) {
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator alloc(symbol_table);
+  Stats::ThreadLocalStoreImpl store(alloc);
+  store.rootScope()->counterFromString("root.counter");
+  Stats::ScopeSharedPtr scope = store.createScope("scope.");
+  scope->counterFromString("counter");
+  auto extension = newNoOpExtension(store);
+  auto counter_names = [&store]() {
+    std::vector<std::string> names;
+    store.forEachCounter(nullptr,
+                         [&names](Stats::Counter& counter) { names.push_back(counter.name()); });
+    return names;
+  };
+
+  Thread::MainThread other_instance_main_thread;
+  ASSERT_TRUE(Thread::MainThread::isMainThread());
+
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&posted](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  auto drop_scope_on_first =
+      [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+         void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    auto* scope_ptr = static_cast<Stats::ScopeSharedPtr*>(user_data);
+    scope_ptr->reset();
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+      static_cast<void*>(extension.get()), drop_scope_on_first, &scope);
+
+  ASSERT_NE(nullptr, posted);
+  EXPECT_THAT(counter_names(), testing::UnorderedElementsAre("root.counter", "scope.counter"));
+  posted();
+  EXPECT_THAT(counter_names(), testing::ElementsAre("root.counter"));
+}
+
 // -----------------------------------------------------------------------------
 // Stats Definition and Update Tests
 // -----------------------------------------------------------------------------

@@ -56,27 +56,23 @@ absl::string_view serializeMetricName(const Envoy::Stats::Metric& metric,
 // than deadlocking on the non-recursive allocator lock. A nested iteration serializes names into
 // its own buffer, leaving the outer callback's name intact.
 //
-// A module may iterate on any thread. Off the main thread, the snapshot may hold the last
-// references to stats whose scopes were removed during the iteration. Those are released on the
-// main thread, and the rest right here, so the main thread does no work for stats that stay alive.
+// A module may iterate on any thread. On exit, each snapshot reference that is not the last one to
+// its stat is dropped right here, and any potentially last references are posted to the
+// extension's owning main-thread dispatcher, so the main thread does no work for stats that stay
+// alive.
 template <class StatType, class IteratorFn>
 void iterateStats(DynamicModuleBootstrapExtension& extension, IteratorFn iterator_fn,
                   void* user_data) {
   Envoy::Stats::StatSnapshot<StatType> snapshot(extension.statsStore());
-  // Release off-main snapshots on scope exit, including if a callback unwinds. When Envoy runs
-  // embedded on a spawned thread, `TestThread::isTestThread()` still returns true on the host
-  // process's initial OS thread; prefer `isMainThread()` whenever a `MainThread` is active so only
-  // Envoy's main thread destroys last references directly.
+  // Release snapshots on scope exit, including if a callback unwinds. Always hand off via the
+  // extension's owning main-thread dispatcher so non-last references are dropped locally while
+  // potentially last references are destroyed on this instance's main thread (even when called
+  // from another embedded Envoy instance's main thread).
   struct SnapshotReleaseGuard {
     Envoy::Stats::StatSnapshot<StatType>& snapshot;
     DynamicModuleBootstrapExtension& extension;
     ~SnapshotReleaseGuard() {
-      const bool on_main_thread = Envoy::Thread::MainThread::isMainThreadActive()
-                                      ? Envoy::Thread::MainThread::isMainThread()
-                                      : Envoy::Thread::MainThread::isMainOrTestThread();
-      if (!on_main_thread) {
-        snapshot.releaseOnMainThread(extension.getExtensionConfig().main_thread_dispatcher_);
-      }
+      snapshot.releaseOnMainThread(extension.getExtensionConfig().main_thread_dispatcher_);
     }
   } release_guard{snapshot, extension};
   std::vector<char> name_buffer;

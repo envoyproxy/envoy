@@ -211,7 +211,10 @@ envoy_cc_library(
         "//envoy/stats:stats_interface",
         "//envoy/stats:store_interface",
         "//source/common/common:assert_lib",
+        "//source/common/common:thread_annotations",
         "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/synchronization",
     ],
 )
 

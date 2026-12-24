@@ -30,10 +30,15 @@ template <class StatType> class RangeView {
 public:
   class Iterator {
   public:
+    // NOLINTNEXTLINE(readability-identifier-naming)
     using iterator_category = std::random_access_iterator_tag;
+    // NOLINTNEXTLINE(readability-identifier-naming)
     using value_type = StatType;
+    // NOLINTNEXTLINE(readability-identifier-naming)
     using difference_type = std::ptrdiff_t;
+    // NOLINTNEXTLINE(readability-identifier-naming)
     using pointer = const StatType*;
+    // NOLINTNEXTLINE(readability-identifier-naming)
     using reference = const StatType&;
 
     Iterator() = default;
@@ -107,11 +112,17 @@ public:
     const RefcountPtr<StatType>* stat_{nullptr};
   };
 
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using value_type = StatType;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using const_reference = const StatType&;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using size_type = size_t;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using difference_type = std::ptrdiff_t;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using iterator = Iterator;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using const_iterator = Iterator;
 
   /**
@@ -190,19 +201,24 @@ public:
    * Stats are released on the main thread, so those references are posted to
    * `main_thread_dispatcher`.
    *
-   * Each main-thread callback releases at most `chunk_size` references and schedules any remainder
-   * for the next event-loop iteration, bounding single-iteration main-thread work and allowing the
-   * dispatcher to touch the watchdog and process ready I/O and timers between chunks.
+   * Concurrent releases targeting the same `main_thread_dispatcher` coalesce into a single
+   * per-dispatcher queue and share a per-iteration `chunk_size` budget across snapshots and stat
+   * types. Each main-thread callback releases at most `chunk_size` references and schedules any
+   * remainder for the next event-loop iteration, bounding single-iteration main-thread work and
+   * allowing the dispatcher to touch the watchdog and process ready I/O and timers between chunks.
    *
    * For stats that implement `decRefCountIfNotLast()` (including `Allocator`-allocated stats,
    * `ParentHistogramImpl`, and `RefcountHelper`-backed stats), the main thread does work only for
    * stats that are being destroyed, rather than for every reference. A stat waits in at most one
-   * such post at a time: while it waits, the post holds a reference, so no other holder's
-   * reference to it is the last one. However often snapshots are released, the pending posts hold
+   * such queue entry at a time: while it waits, the queue holds a reference, so no other holder's
+   * reference to it is the last one. However often snapshots are released, the pending queue holds
    * at most one reference to each stat.
    *
-   * The `Store` (and its `Allocator` and `SymbolTable`) must outlive `main_thread_dispatcher`, or
-   * all pending release callbacks must execute or be destroyed before the store is destroyed.
+   * If the `Store` initialized threading against `main_thread_dispatcher`, call
+   * `Store::shutdownThreading()` before destroying `main_thread_dispatcher` so pending histogram
+   * releases do not post back to a dispatcher being torn down. The `Store` (and its `Allocator`
+   * and `SymbolTable`) must outlive `main_thread_dispatcher`, or all pending release callbacks
+   * must execute or be destroyed before the store is destroyed.
    *
    * @param main_thread_dispatcher the dispatcher of the main thread.
    * @param chunk_size maximum references released per event-loop iteration; must be > 0.
