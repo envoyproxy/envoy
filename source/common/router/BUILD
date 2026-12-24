@@ -32,6 +32,17 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "route_index_lib",
+    srcs = ["route_index.cc"],
+    hdrs = ["route_index.h"],
+    deps = [
+        "//source/common/common:radix_tree_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_library(
     name = "config_lib",
     srcs = ["config_impl.cc"],
     hdrs = ["config_impl.h"],

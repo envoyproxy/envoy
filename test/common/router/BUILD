@@ -873,6 +873,14 @@ envoy_proto_library(
     ],
 )
 
+envoy_cc_test(
+    name = "route_index_test",
+    srcs = ["route_index_test.cc"],
+    deps = [
+        "//source/common/router:route_index_lib",
+    ],
+)
+
 envoy_cc_benchmark_binary(
     name = "config_impl_speed_test",
     srcs = ["config_impl_speed_test.cc"],
