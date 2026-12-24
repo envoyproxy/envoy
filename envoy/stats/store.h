@@ -104,9 +104,11 @@ public:
    * main thread. Passes that evict no metrics do not advance the generation.
    *
    * Thread-local consumers can compare this value before using cached metric pointers and discard
-   * their cache when it changes. Holding stats across dispatcher callbacks requires a
-   * `ScopeSharedPtr` or a snapshot such as `StatSnapshot`, `StoreSnapshot`, or `ScopeSnapshot`.
-   * Generations are local to each thread and must not be compared across threads.
+   * their cache when it changes. Across dispatcher callbacks, holding a `ScopeSharedPtr` keeps
+   * stats alive only for non-evictable scopes; holding evictable stats across callbacks requires a
+   * snapshot such as `StatSnapshot`, `StoreSnapshot`, or `ScopeSnapshot` (or re-checking
+   * `evictionGeneration()` and looking up the stat again on change). Generations are local to each
+   * thread and must not be compared across threads.
    *
    * @return uint64_t the generation, or zero for stores without eviction notifications and before
    * threading is initialized. After threading shuts down it returns the maximum uint64_t value, so

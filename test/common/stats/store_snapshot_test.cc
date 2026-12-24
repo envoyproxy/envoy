@@ -22,7 +22,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
-#include "absl/synchronization/notification.h"
+#include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -372,10 +372,36 @@ TEST_F(StoreSnapshotTest, StatSnapshotMoveAndEmptyRelease) {
   EXPECT_EQ(0, assigned.releaseOnMainThread(dispatcher));
 }
 
-// Worker threads repeatedly take snapshots of all stat types and release them via
-// `releaseOnMainThread()` while the main thread creates and destroys scopes and drains a real
-// dispatcher. Exercises concurrent `forEach*()`, `resetIfNotLast()`, and main-thread posts under
-// TSAN and ASAN.
+// Reusable barrier synchronizing worker threads and the main thread across test rounds.
+class RoundBarrier {
+public:
+  explicit RoundBarrier(uint32_t count) : count_(count) {}
+
+  void arriveAndWait() {
+    absl::MutexLock lock(mutex_);
+    const uint64_t gen = generation_;
+    if (++arrived_ == count_) {
+      arrived_ = 0;
+      ++generation_;
+    } else {
+      auto advanced = [this, gen]()
+                          ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) { return generation_ != gen; };
+      mutex_.Await(absl::Condition(&advanced));
+    }
+  }
+
+private:
+  const uint32_t count_;
+  absl::Mutex mutex_;
+  uint32_t arrived_ ABSL_GUARDED_BY(mutex_){0};
+  uint64_t generation_ ABSL_GUARDED_BY(mutex_){0};
+};
+
+// Worker threads take snapshots of all stat types while temporary scopes are live, wait for the
+// main thread to remove each temporary scope so only the worker snapshots hold its stats, and then
+// race `releaseOnMainThread()` concurrently while the main thread drains a real dispatcher.
+// Guarantees concurrent `forEach*()`, `resetIfNotLast()`, and chunked main-thread posts run on
+// every round under TSAN and ASAN.
 TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
   Api::ApiPtr api = Api::createApiForTest();
   Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
@@ -386,14 +412,23 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
   store_.rootScope()->textReadoutFromString("root.t");
   store_.rootScope()->histogramFromString("root.h", Histogram::Unit::Unspecified);
 
-  std::atomic<bool> done{false};
-  absl::Notification go;
-  std::vector<Thread::ThreadPtr> workers;
   constexpr uint32_t kWorkers = 4;
+  constexpr uint32_t kRounds = 40;
+  constexpr uint32_t kStatsPerScope = 4;
+  RoundBarrier barrier(kWorkers + 1);
+  std::atomic<size_t> worker_rounds{0};
+  std::atomic<size_t> posted_counters{0};
+  std::atomic<size_t> posted_gauges{0};
+  std::atomic<size_t> posted_histograms{0};
+  std::atomic<size_t> posted_text_readouts{0};
+
+  std::vector<Thread::ThreadPtr> workers;
   for (uint32_t i = 0; i < kWorkers; ++i) {
     workers.push_back(thread_factory.createThread([&]() {
-      go.WaitForNotification();
-      while (!done.load(std::memory_order_relaxed)) {
+      for (uint32_t round = 0; round < kRounds; ++round) {
+        // Wait for the main thread to create this round's temporary scope.
+        barrier.arriveAndWait();
+
         StatSnapshot<Counter> counters(store_);
         StatSnapshot<Gauge> gauges(store_);
         StatSnapshot<ParentHistogram> histograms(store_);
@@ -402,7 +437,7 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
           EXPECT_LE(c.value(), 1U);
         }
         for (const Gauge& g : gauges.stats()) {
-          EXPECT_LT(g.value(), 100U);
+          EXPECT_LT(g.value(), kRounds);
         }
         for (const ParentHistogram& h : histograms.stats()) {
           EXPECT_EQ(Histogram::Unit::Unspecified, h.unit());
@@ -410,33 +445,61 @@ TEST_F(StoreSnapshotTest, ThreadedReleaseOnMainThread) {
         for (const TextReadout& t : text_readouts.stats()) {
           EXPECT_LE(t.value().size(), 1U);
         }
-        counters.releaseOnMainThread(*dispatcher, /*chunk_size=*/2);
-        gauges.releaseOnMainThread(*dispatcher, /*chunk_size=*/2);
-        histograms.releaseOnMainThread(*dispatcher, /*chunk_size=*/2);
-        text_readouts.releaseOnMainThread(*dispatcher, /*chunk_size=*/2);
+
+        // Hold snapshots until the main thread has dropped the temporary scope.
+        barrier.arriveAndWait();
+        barrier.arriveAndWait();
+
+        posted_counters.fetch_add(counters.releaseOnMainThread(*dispatcher, /*chunk_size=*/2),
+                                  std::memory_order_relaxed);
+        posted_gauges.fetch_add(gauges.releaseOnMainThread(*dispatcher, /*chunk_size=*/2),
+                                std::memory_order_relaxed);
+        posted_histograms.fetch_add(histograms.releaseOnMainThread(*dispatcher, /*chunk_size=*/2),
+                                    std::memory_order_relaxed);
+        posted_text_readouts.fetch_add(
+            text_readouts.releaseOnMainThread(*dispatcher, /*chunk_size=*/2),
+            std::memory_order_relaxed);
+        worker_rounds.fetch_add(1, std::memory_order_relaxed);
+
+        // Wait for all workers to finish releasing before starting the next round.
+        barrier.arriveAndWait();
       }
     }));
   }
 
-  go.Notify();
-  for (uint32_t iter = 0; iter < 100; ++iter) {
-    ScopeSharedPtr scope = store_.createScope(absl::StrCat("iter.", iter));
-    for (uint32_t j = 0; j < 4; ++j) {
+  for (uint32_t round = 0; round < kRounds; ++round) {
+    ScopeSharedPtr scope = store_.createScope(absl::StrCat("iter.", round));
+    for (uint32_t j = 0; j < kStatsPerScope; ++j) {
       scope->counterFromString(absl::StrCat("c", j)).inc();
-      scope->gaugeFromString(absl::StrCat("g", j), Gauge::ImportMode::Accumulate).set(iter);
+      scope->gaugeFromString(absl::StrCat("g", j), Gauge::ImportMode::Accumulate).set(round);
       scope->textReadoutFromString(absl::StrCat("t", j)).set("v");
       scope->histogramFromString(absl::StrCat("h", j), Histogram::Unit::Unspecified);
     }
-    scope.reset();
+    // Let workers snapshot concurrently while any remaining posts from the previous round run.
+    barrier.arriveAndWait();
     dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+
+    // Wait until every worker holds its snapshots, then remove the scope and release them to race.
+    barrier.arriveAndWait();
+    scope.reset();
+    barrier.arriveAndWait();
+    dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+
+    barrier.arriveAndWait();
   }
-  done.store(true, std::memory_order_relaxed);
   for (Thread::ThreadPtr& worker : workers) {
     worker->join();
   }
   // Drain all posted final releases before `store_` and `alloc_` are destroyed.
   dispatcher->run(Event::Dispatcher::RunType::NonBlock);
 
+  EXPECT_EQ(kWorkers * kRounds, worker_rounds.load());
+  // Every temporary stat had its scope dropped while held only by the worker snapshots, so at
+  // least one worker must have posted each one to the main thread.
+  EXPECT_GE(posted_counters.load(), kRounds * kStatsPerScope);
+  EXPECT_GE(posted_gauges.load(), kRounds * kStatsPerScope);
+  EXPECT_GE(posted_histograms.load(), kRounds * kStatsPerScope);
+  EXPECT_GE(posted_text_readouts.load(), kRounds * kStatsPerScope);
   EXPECT_THAT(counterNames(), ElementsAre("root.c"));
   EXPECT_EQ(1, TestUtil::gauges(store_).size());
   EXPECT_EQ(1, TestUtil::histograms(store_).size());
