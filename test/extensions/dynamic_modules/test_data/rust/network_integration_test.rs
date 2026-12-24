@@ -45,6 +45,14 @@ fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkF
     "timer" => Some(Box::new(TimerFilterConfig::new(envoy_filter_config))),
     "config_timer" => Some(Box::new(ConfigTimerFilterConfig::new(envoy_filter_config))),
     "owned_slices" => Some(Box::new(OwnedSlicesFilterConfig::new(envoy_filter_config))),
+    "slice_handback" => Some(Box::new(SliceHandBackFilterConfig::new(
+      envoy_filter_config,
+      false,
+    ))),
+    "slice_handback_deferred" => Some(Box::new(SliceHandBackFilterConfig::new(
+      envoy_filter_config,
+      true,
+    ))),
     _ => panic!("unknown filter name: {name}"),
   }
 }
@@ -646,6 +654,166 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for OwnedSlicesFilter {
 }
 
 // =============================================================================
+// Slice Hand-Back Test Filter
+// =============================================================================
+
+// Takes every slice of each read and each write and hands it back to Envoy, the last one with the
+// end of stream. Per direction it counts the bytes it hands back and the slices of at least 4 KiB,
+// which are the ones Envoy lends without a copy today when the whole slice goes back. With
+// `defer_reads` it keeps the slices of a read and hands them back in the next read, before that
+// read's own, so a slice crosses from one hook to a later one, and it counts the reads it kept.
+struct SliceHandBackFilterConfig {
+  read: HandBackCounters,
+  write: HandBackCounters,
+  reads_kept: EnvoyCounterId,
+  defer_reads: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HandBackCounters {
+  bytes: EnvoyCounterId,
+  long_slices: EnvoyCounterId,
+}
+
+impl HandBackCounters {
+  fn new<EC: EnvoyNetworkFilterConfig>(config: &mut EC, direction: &str) -> Self {
+    Self {
+      bytes: config
+        .define_counter(&format!("slice_handback_{direction}_bytes"))
+        .unwrap(),
+      long_slices: config
+        .define_counter(&format!("slice_handback_{direction}_long_slices"))
+        .unwrap(),
+    }
+  }
+}
+
+impl SliceHandBackFilterConfig {
+  fn new<EC: EnvoyNetworkFilterConfig>(config: &mut EC, defer_reads: bool) -> Self {
+    Self {
+      read: HandBackCounters::new(config, "read"),
+      write: HandBackCounters::new(config, "write"),
+      reads_kept: config.define_counter("slice_handback_reads_kept").unwrap(),
+      defer_reads,
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for SliceHandBackFilterConfig {
+  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+    Box::new(SliceHandBackFilter {
+      read: self.read,
+      write: self.write,
+      reads_kept: self.reads_kept,
+      defer_reads: self.defer_reads,
+      kept: std::cell::RefCell::new(Vec::new()),
+    })
+  }
+}
+
+struct SliceHandBackFilter {
+  read: HandBackCounters,
+  write: HandBackCounters,
+  reads_kept: EnvoyCounterId,
+  defer_reads: bool,
+  // Hooks take a shared reference, so the kept slices use interior mutability.
+  kept: std::cell::RefCell<Vec<EnvoyBufferSlice>>,
+}
+
+// The length from which Envoy lends a whole slice handed back today.
+const LONG_SLICE_LENGTH: usize = 4096;
+
+type TakeSlice<ENF> = fn(&mut ENF) -> Option<EnvoyBufferSlice>;
+type InjectSlice<ENF> =
+  fn(&mut ENF, EnvoyBufferSlice, std::ops::Range<usize>, bool) -> Result<(), EnvoyBufferSlice>;
+
+fn take_all<ENF: EnvoyNetworkFilter>(
+  envoy_filter: &mut ENF,
+  take: TakeSlice<ENF>,
+) -> Vec<EnvoyBufferSlice> {
+  let mut slices = Vec::new();
+  while let Some(slice) = take(envoy_filter) {
+    slices.push(slice);
+  }
+  slices
+}
+
+// Counts `slices` in `counters` and hands them back through `inject`, the last one with the end of
+// stream. With no slice to carry it, the filter lets the end of stream pass on its own.
+fn hand_back_slices<ENF: EnvoyNetworkFilter>(
+  envoy_filter: &mut ENF,
+  slices: Vec<EnvoyBufferSlice>,
+  inject: InjectSlice<ENF>,
+  counters: HandBackCounters,
+  end_stream: bool,
+) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+  if slices.is_empty() && end_stream {
+    return abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue;
+  }
+  // The counters move before the injects, which can run the rest of the chain and its stats.
+  let bytes: usize = slices.iter().map(|slice| slice.len()).sum();
+  let long_slices = slices
+    .iter()
+    .filter(|slice| slice.len() >= LONG_SLICE_LENGTH)
+    .count();
+  let _ = envoy_filter.increment_counter(counters.bytes, bytes as u64);
+  let _ = envoy_filter.increment_counter(counters.long_slices, long_slices as u64);
+  let count = slices.len();
+  for (index, slice) in slices.into_iter().enumerate() {
+    let length = slice.len();
+    let last = end_stream && index + 1 == count;
+    assert!(inject(envoy_filter, slice, 0 .. length, last).is_ok());
+  }
+  abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for SliceHandBackFilter {
+  fn on_read(
+    &self,
+    envoy_filter: &mut ENF,
+    _data_length: usize,
+    end_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+    let taken = take_all(envoy_filter, ENF::take_read_buffer_front_slice);
+    let slices = if self.defer_reads {
+      let mut slices = std::mem::take(&mut *self.kept.borrow_mut());
+      if end_stream {
+        slices.extend(taken);
+      } else if !taken.is_empty() {
+        let _ = envoy_filter.increment_counter(self.reads_kept, 1);
+        *self.kept.borrow_mut() = taken;
+      }
+      slices
+    } else {
+      taken
+    };
+    hand_back_slices(
+      envoy_filter,
+      slices,
+      ENF::inject_read_buffer_slice,
+      self.read,
+      end_stream,
+    )
+  }
+
+  fn on_write(
+    &self,
+    envoy_filter: &mut ENF,
+    _data_length: usize,
+    end_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+    let taken = take_all(envoy_filter, ENF::take_write_buffer_front_slice);
+    hand_back_slices(
+      envoy_filter,
+      taken,
+      ENF::inject_write_buffer_slice,
+      self.write,
+      end_stream,
+    )
+  }
+}
+
+// =============================================================================
 // Timer Test Filter
 // =============================================================================
 
@@ -911,6 +1079,162 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for AccessLogReporterFilter {
       abi::envoy_dynamic_module_type_response_flag::DownstreamConnectionTermination
     ));
     assert!(envoy_filter.add_custom_flag("reporter"));
+  }
+}
+
+// As with `owned_slices_filter_tests` below, which first guarded the link, a module's own tests
+// link the mock SDK without Envoy, so an `EnvoyBufferSlice::new_for_test` slice that a mocked take
+// returns and a mocked hand-back drops must reach no Envoy callback, or this fails to link.
+#[cfg(test)]
+mod slice_handback_filter_tests {
+  use super::*;
+
+  fn filter() -> SliceHandBackFilter {
+    SliceHandBackFilter {
+      read: HandBackCounters {
+        bytes: EnvoyCounterId(0),
+        long_slices: EnvoyCounterId(1),
+      },
+      write: HandBackCounters {
+        bytes: EnvoyCounterId(2),
+        long_slices: EnvoyCounterId(3),
+      },
+      reads_kept: EnvoyCounterId(4),
+      defer_reads: false,
+      kept: std::cell::RefCell::new(Vec::new()),
+    }
+  }
+
+  fn expect_counters(
+    envoy_filter: &mut MockEnvoyNetworkFilter,
+    bytes: (usize, u64),
+    long_slices: (usize, u64),
+  ) {
+    envoy_filter
+      .expect_increment_counter()
+      .withf(move |id, value| *id == EnvoyCounterId(bytes.0) && *value == bytes.1)
+      .times(1)
+      .returning(|_, _| Ok(()));
+    envoy_filter
+      .expect_increment_counter()
+      .withf(move |id, value| *id == EnvoyCounterId(long_slices.0) && *value == long_slices.1)
+      .times(1)
+      .returning(|_, _| Ok(()));
+  }
+
+  #[test]
+  fn on_read_hands_back_every_slice_with_the_end_of_stream_on_the_last() {
+    let mut envoy_filter = MockEnvoyNetworkFilter::new();
+    let mut slices = vec![
+      EnvoyBufferSlice::new_for_test(vec![b's'; LONG_SLICE_LENGTH]),
+      EnvoyBufferSlice::new_for_test(b"first".to_vec()),
+    ];
+    envoy_filter
+      .expect_take_read_buffer_front_slice()
+      .times(3)
+      .returning(move || slices.pop());
+    envoy_filter
+      .expect_inject_read_buffer_slice()
+      .withf(|slice, range, end_stream| &**slice == b"first" && *range == (0 .. 5) && !end_stream)
+      .times(1)
+      .returning(|_, _, _| Ok(()));
+    envoy_filter
+      .expect_inject_read_buffer_slice()
+      .withf(|slice, range, end_stream| {
+        slice.len() == LONG_SLICE_LENGTH && *range == (0 .. LONG_SLICE_LENGTH) && *end_stream
+      })
+      .times(1)
+      .returning(|_, _, _| Ok(()));
+    expect_counters(&mut envoy_filter, (0, 4101), (1, 1));
+    assert_eq!(
+      filter().on_read(&mut envoy_filter, 4101, true),
+      abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+    );
+  }
+
+  #[test]
+  fn on_write_hands_back_every_slice_through_the_write_chain() {
+    let mut envoy_filter = MockEnvoyNetworkFilter::new();
+    let mut slices = vec![EnvoyBufferSlice::new_for_test(b"response".to_vec())];
+    envoy_filter
+      .expect_take_write_buffer_front_slice()
+      .times(2)
+      .returning(move || slices.pop());
+    envoy_filter
+      .expect_inject_write_buffer_slice()
+      .withf(|slice, range, end_stream| {
+        &**slice == b"response" && *range == (0 .. 8) && !end_stream
+      })
+      .times(1)
+      .returning(|_, _, _| Ok(()));
+    expect_counters(&mut envoy_filter, (2, 8), (3, 0));
+    assert_eq!(
+      filter().on_write(&mut envoy_filter, 8, false),
+      abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+    );
+  }
+
+  #[test]
+  fn deferred_reads_hand_back_a_kept_read_in_the_next_one() {
+    let mut envoy_filter = MockEnvoyNetworkFilter::new();
+    let mut slices = vec![
+      EnvoyBufferSlice::new_for_test(b"second".to_vec()),
+      EnvoyBufferSlice::new_for_test(b"first".to_vec()),
+    ];
+    let mut takes = 0;
+    envoy_filter
+      .expect_take_read_buffer_front_slice()
+      .times(4)
+      .returning(move || {
+        // Each read holds one slice, so the second take of each read finds none.
+        takes += 1;
+        if takes % 2 == 1 {
+          slices.pop()
+        } else {
+          None
+        }
+      });
+    envoy_filter
+      .expect_increment_counter()
+      .returning(|_, _| Ok(()));
+    let filter = SliceHandBackFilter {
+      defer_reads: true,
+      ..filter()
+    };
+    // The first read is kept, so nothing goes on yet.
+    assert_eq!(
+      filter.on_read(&mut envoy_filter, 5, false),
+      abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+    );
+    assert_eq!(filter.kept.borrow().len(), 1);
+    envoy_filter
+      .expect_inject_read_buffer_slice()
+      .withf(|slice, range, end_stream| &**slice == b"first" && *range == (0 .. 5) && !end_stream)
+      .times(1)
+      .returning(|_, _, _| Ok(()));
+    envoy_filter
+      .expect_inject_read_buffer_slice()
+      .withf(|slice, range, end_stream| &**slice == b"second" && *range == (0 .. 6) && *end_stream)
+      .times(1)
+      .returning(|_, _, _| Ok(()));
+    assert_eq!(
+      filter.on_read(&mut envoy_filter, 6, true),
+      abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+    );
+    assert!(filter.kept.borrow().is_empty());
+  }
+
+  #[test]
+  fn lets_a_bare_end_of_stream_pass() {
+    let mut envoy_filter = MockEnvoyNetworkFilter::new();
+    envoy_filter
+      .expect_take_write_buffer_front_slice()
+      .times(1)
+      .returning(|| None);
+    assert_eq!(
+      filter().on_write(&mut envoy_filter, 0, true),
+      abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+    );
   }
 }
 

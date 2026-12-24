@@ -165,6 +165,93 @@ TEST_P(DynamicModulesNetworkIntegrationTest, OwnedReadBufferSlices) {
   tcp_client->close();
 }
 
+namespace {
+
+// Bytes that differ from one position to the next, so a lost, repeated or reordered range shows.
+std::string numberedPayload(absl::string_view prefix, size_t size) {
+  std::string payload(prefix);
+  for (size_t i = 0; payload.size() < size; ++i) {
+    absl::StrAppend(&payload, i, ",");
+  }
+  payload.resize(size);
+  return payload;
+}
+
+} // namespace
+
+// The filter takes every slice of each read and each write and hands it back to Envoy, the last one
+// with the end of stream. A short write and then a long one go each way. Each side receives exactly
+// the bytes the other sent, then the half close, the filter handed back every byte, and in each
+// direction at least one slice was long enough for Envoy to lend it.
+TEST_P(DynamicModulesNetworkIntegrationTest, SliceHandBack) {
+  initializeFilter("slice_handback", "network_integration_test",
+                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->connected());
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  const std::string request = numberedPayload("request ", 64 * 1024);
+  ASSERT_TRUE(tcp_client->write(request.substr(0, 8), false));
+  // The short write reaches the filter as a read of its own before the long one is sent.
+  test_server_->waitForCounter("dynamicmodulescustom.slice_handback_read_bytes", testing::Eq(8));
+  ASSERT_TRUE(tcp_client->write(request.substr(8), true));
+  std::string received;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(request.size(), &received));
+  EXPECT_EQ(request, received);
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+  EXPECT_EQ(request.size(),
+            test_server_->counter("dynamicmodulescustom.slice_handback_read_bytes")->value());
+  EXPECT_LT(0,
+            test_server_->counter("dynamicmodulescustom.slice_handback_read_long_slices")->value());
+
+  const std::string response = numberedPayload("response ", 64 * 1024);
+  ASSERT_TRUE(fake_upstream_connection->write(response.substr(0, 9)));
+  test_server_->waitForCounter("dynamicmodulescustom.slice_handback_write_bytes", testing::Eq(9));
+  ASSERT_TRUE(fake_upstream_connection->write(response.substr(9), true));
+  tcp_client->waitForData(response);
+  tcp_client->waitForHalfClose();
+  EXPECT_EQ(response, tcp_client->data());
+  EXPECT_EQ(response.size(),
+            test_server_->counter("dynamicmodulescustom.slice_handback_write_bytes")->value());
+  EXPECT_LT(
+      0, test_server_->counter("dynamicmodulescustom.slice_handback_write_long_slices")->value());
+  tcp_client->close();
+}
+
+// The filter keeps the slices of each read and hands them back in the next read, before that
+// read's own, so a slice taken in one on_read goes back from a later one. The short write is kept
+// until the long one arrives, and the upstream receives exactly the bytes the client sent, then the
+// half close.
+TEST_P(DynamicModulesNetworkIntegrationTest, SliceHandBackFromALaterRead) {
+  initializeFilter("slice_handback_deferred", "network_integration_test",
+                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->connected());
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  const std::string request = numberedPayload("request ", 64 * 1024);
+  ASSERT_TRUE(tcp_client->write(request.substr(0, 8), false));
+  test_server_->waitForCounter("dynamicmodulescustom.slice_handback_reads_kept", testing::Eq(1));
+  EXPECT_EQ(0, test_server_->counter("dynamicmodulescustom.slice_handback_read_bytes")->value());
+  ASSERT_TRUE(tcp_client->write(request.substr(8), true));
+  std::string received;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(request.size(), &received));
+  EXPECT_EQ(request, received);
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+  EXPECT_EQ(request.size(),
+            test_server_->counter("dynamicmodulescustom.slice_handback_read_bytes")->value());
+  EXPECT_LT(0,
+            test_server_->counter("dynamicmodulescustom.slice_handback_read_long_slices")->value());
+
+  ASSERT_TRUE(fake_upstream_connection->write("", true));
+  tcp_client->waitForHalfClose();
+  tcp_client->close();
+}
+
 TEST_P(DynamicModulesNetworkIntegrationTest, PassThrough) {
   initializeCFilter("passthrough");
 

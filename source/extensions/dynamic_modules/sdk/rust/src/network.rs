@@ -334,8 +334,10 @@ pub trait EnvoyNetworkFilter {
   /// without a copy. A slice backed by a buffer fragment, such as an external fragment or a read
   /// from the io_uring socket, is copied into a new slice first. Envoy chooses where one slice ends
   /// and the next begins, and the slice a take returns is the first chunk
-  /// [`EnvoyNetworkFilter::get_read_buffer_chunks`] reports. Handing the bytes back to Envoy, such
-  /// as with [`EnvoyNetworkFilter::write`], copies them.
+  /// [`EnvoyNetworkFilter::get_read_buffer_chunks`] reports. Handing the slice on with
+  /// [`EnvoyNetworkFilter::inject_read_buffer_slice`] may skip the copy, and handing the bytes back
+  /// any other way, such as with [`EnvoyNetworkFilter::write`] or
+  /// [`EnvoyNetworkFilter::inject_read_data`], copies them.
   ///
   /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and neither the
   /// connection's buffer limit nor a stream's memory account counts what the filter keeps, so
@@ -356,7 +358,8 @@ pub trait EnvoyNetworkFilter {
   /// them as sent, such as for its flood protection, while the filter still holds them. Kept write
   /// slices never reach the connection's write buffer either, so its high watermark does not pause
   /// the writer, and a filter that keeps them stops taking once it holds its budget, or closes the
-  /// connection.
+  /// connection. Handing a slice on with [`EnvoyNetworkFilter::inject_write_buffer_slice`] may skip
+  /// the copy.
   fn take_write_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;
 
   /// Prepend data to the beginning of the read buffer.
@@ -379,6 +382,52 @@ pub trait EnvoyNetworkFilter {
 
   /// Inject data into the write filter chain (after this filter).
   fn inject_write_data(&mut self, data: &[u8], end_stream: bool);
+
+  /// Hand a slice the filter took back to Envoy and inject its `range` into the read filter chain
+  /// after this filter, as [`EnvoyNetworkFilter::inject_read_data`] does with its data. A slice
+  /// from either take may go to either hand-back. Call it on the connection's worker thread, in
+  /// any hook of the filter from [`NetworkFilter::on_new_connection`] on, while the connection is
+  /// open. A call outside that window, such as from [`NetworkFilterConfig::new_network_filter`] or
+  /// after the connection closed, returns the slice as `Err`, so the filter still owns it. A filter
+  /// that hands back in [`NetworkFilter::on_read`] what it took there returns `StopIteration`,
+  /// since the bytes already went on to the later filters.
+  ///
+  /// `Ok` means Envoy took the slice and will free it, with the bytes outside `range`. It does not
+  /// mean a later filter consumed the range, since, as with
+  /// [`EnvoyNetworkFilter::inject_read_data`], bytes no filter keeps are dropped. `Err` gives the
+  /// slice back unchanged, when `range` is not inside it or Envoy refuses it, such as before the
+  /// read filter callbacks are set.
+  ///
+  /// Envoy may lend the range to its buffers without a copy and free the slice once they release
+  /// the bytes, after this returns. It may copy a short range, or a small part of a large slice,
+  /// and free the slice at once. Which ranges it lends may change. A lent range is not mutable, so
+  /// a later take of it copies it. A lent range keeps the slice's whole allocation alive while
+  /// Envoy holds it, a buffer's watermarks count only the range, and a stream's memory account
+  /// counts none of it. For a 16 KiB socket or TLS read slab the allocation is at most four times
+  /// the range, but a slice that was partly drained before the take can pin more, which the filter
+  /// cannot see. A filter that bounds its memory closely injects a copy instead. The saving ends at
+  /// the next connection's write buffer, since a TLS transport socket may still copy the bytes when
+  /// it writes them. An empty range injects no bytes and still frees the slice.
+  ///
+  /// A slice built with `EnvoyBufferSlice::new_for_test` has no Envoy slice behind it, so its
+  /// range is copied through [`EnvoyNetworkFilter::inject_read_data`].
+  fn inject_read_buffer_slice(
+    &mut self,
+    slice: EnvoyBufferSlice,
+    range: std::ops::Range<usize>,
+    end_stream: bool,
+  ) -> Result<(), EnvoyBufferSlice>;
+
+  /// Hand a slice the filter took back to Envoy and inject its `range` into the write filter chain
+  /// after this filter, as [`EnvoyNetworkFilter::inject_read_buffer_slice`] does for the read
+  /// filter chain. A lent range reaches the connection's write buffer without a copy. A filter that
+  /// hands back in [`NetworkFilter::on_write`] what it took there returns `StopIteration`.
+  fn inject_write_buffer_slice(
+    &mut self,
+    slice: EnvoyBufferSlice,
+    range: std::ops::Range<usize>,
+    end_stream: bool,
+  ) -> Result<(), EnvoyBufferSlice>;
 
   /// Continue reading after returning StopIteration.
   fn continue_reading(&mut self);
@@ -1466,7 +1515,10 @@ impl EnvoyNetworkFilterConfig for EnvoyNetworkFilterConfigImpl {
 /// A slice of bytes taken out of a network filter's read or write buffer with
 /// [`EnvoyNetworkFilter::take_read_buffer_front_slice`] or
 /// [`EnvoyNetworkFilter::take_write_buffer_front_slice`]. Envoy allocated it, and the module owns
-/// it, so dropping it returns the memory to Envoy.
+/// it, so dropping it returns the memory to Envoy. Passing it to
+/// [`EnvoyNetworkFilter::inject_read_buffer_slice`] or
+/// [`EnvoyNetworkFilter::inject_write_buffer_slice`] hands it back to Envoy instead, unless the
+/// call returns it as `Err`.
 ///
 /// It refers to nothing else of Envoy's, so it can outlive the filter and its connection, and it
 /// can be sent to and dropped on any thread.
@@ -1535,6 +1587,35 @@ impl EnvoyBufferSlice {
       length: bytes.len(),
       release: release_test_slice,
     }
+  }
+
+  /// Gives `range` of this slice to `inject_slice`, which returns true once Envoy owns the slice,
+  /// and returns the slice if `range` is not inside it or `inject_slice` returns false. A slice
+  /// built with `new_for_test` has nothing for Envoy to take, so `inject_copy` gets its range and
+  /// the slice is dropped.
+  fn hand_back(
+    self,
+    range: std::ops::Range<usize>,
+    inject_slice: impl FnOnce(
+      abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+      usize,
+      usize,
+    ) -> bool,
+    inject_copy: impl FnOnce(&[u8]),
+  ) -> Result<(), Self> {
+    if self.get(range.clone()).is_none() {
+      return Err(self);
+    }
+    if self.raw.is_null() {
+      inject_copy(&self[range]);
+      return Ok(());
+    }
+    if !inject_slice(self.raw, range.start, range.len()) {
+      return Err(self);
+    }
+    // Envoy owns the slice now and frees it, so dropping this value would free it twice.
+    std::mem::forget(self);
+    Ok(())
   }
 }
 
@@ -1742,6 +1823,42 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
         self.raw, buffer, end_stream,
       );
     }
+  }
+
+  fn inject_read_buffer_slice(
+    &mut self,
+    slice: EnvoyBufferSlice,
+    range: std::ops::Range<usize>,
+    end_stream: bool,
+  ) -> Result<(), EnvoyBufferSlice> {
+    let filter = self.raw;
+    slice.hand_back(
+      range,
+      |raw, offset, length| unsafe {
+        abi::envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+          filter, raw, offset, length, end_stream,
+        )
+      },
+      |bytes| self.inject_read_data(bytes, end_stream),
+    )
+  }
+
+  fn inject_write_buffer_slice(
+    &mut self,
+    slice: EnvoyBufferSlice,
+    range: std::ops::Range<usize>,
+    end_stream: bool,
+  ) -> Result<(), EnvoyBufferSlice> {
+    let filter = self.raw;
+    slice.hand_back(
+      range,
+      |raw, offset, length| unsafe {
+        abi::envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+          filter, raw, offset, length, end_stream,
+        )
+      },
+      |bytes| self.inject_write_data(bytes, end_stream),
+    )
   }
 
   fn continue_reading(&mut self) {

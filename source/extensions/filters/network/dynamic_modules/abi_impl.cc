@@ -178,6 +178,68 @@ bool takeFrontSlice(Buffer::Instance* buffer,
   return true;
 }
 
+// A hand-back lends a range only when it is at least this long and at least a quarter of the
+// slice's bytes, and copies it otherwise. A lent range keeps its slice's whole allocation alive,
+// yet it never coalesces with its neighbors, no memory account is charged for it, and a watermark
+// counts only its bytes, so a short range would pin far more memory than Envoy counts. For a 16 KiB
+// socket or TLS read slab a lent range pins at most four times its length. A slice that was partly
+// drained before the take has more allocation behind it than its bytes, and can pin more.
+constexpr size_t MinBufferSliceHandBackLength = 4096;
+
+// Lends a range of a slice the module handed back to a buffer without a copy. The buffer calls
+// done() once, when it releases the range, which may be after the filter is gone, and done() frees
+// the slice with the fragment. The slice refers to nothing else, so that is safe on any thread.
+class HandedBackSliceFragment : public Buffer::BufferFragment {
+public:
+  HandedBackSliceFragment(Buffer::SliceDataPtr slice, absl::Span<const uint8_t> range)
+      : slice_(std::move(slice)), range_(range) {}
+
+  // Buffer::BufferFragment
+  const void* data() const override { return range_.data(); }
+  size_t size() const override { return range_.size(); }
+  void done() override { delete this; }
+
+private:
+  const Buffer::SliceDataPtr slice_;
+  const absl::Span<const uint8_t> range_;
+};
+
+// Adds bytes [offset, offset + length) of a slice the module took to `buffer` and takes ownership
+// of the slice, whose bytes outside the range are freed with it. It returns false, and leaves the
+// slice with the module, when the slice is null or the range is not inside it, so a bad call loses
+// no bytes.
+bool addHandedBackSlice(Buffer::Instance& buffer,
+                        envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice,
+                        size_t offset, size_t length) {
+  if (slice == nullptr) {
+    return false;
+  }
+  auto* slice_data = static_cast<Buffer::SliceData*>(slice);
+  const absl::Span<const uint8_t> bytes = slice_data->getImmutableData();
+  if (offset > bytes.size() || length > bytes.size() - offset) {
+    return false;
+  }
+  Buffer::SliceDataPtr owned(slice_data);
+  const absl::Span<const uint8_t> range = bytes.subspan(offset, length);
+  // A quarter rounded up, so a range is lent only when it is at least a quarter of the bytes.
+  if (length >= std::max(MinBufferSliceHandBackLength, (bytes.size() + 3) / 4)) {
+    buffer.addBufferFragment(*new HandedBackSliceFragment(std::move(owned), range));
+  } else {
+    buffer.add(range.data(), range.size());
+  }
+  return true;
+}
+
+// A hand-back runs the rest of the filter chain, which holds this filter only once the filter has
+// passed the new connection to the module, and runs no filter once the connection is no longer
+// open. A filter that is being destroyed is refused before its connection is read, since the
+// connection may be going away by then. Outside that window a hand-back returns false, so the slice
+// stays with the module.
+bool acceptsHandBack(DynamicModuleNetworkFilter& filter) {
+  return !filter.isDestroyed() && filter.newConnectionPassedToModule() &&
+         filter.connection().state() == Network::Connection::State::Open;
+}
+
 } // namespace
 
 extern "C" {
@@ -381,6 +443,34 @@ void envoy_dynamic_module_callback_network_filter_inject_write_data(
     buffer.add(data.ptr, data.length);
   }
   filter->writeCallbacks()->injectWriteDataToFilterChain(buffer, end_stream);
+}
+
+bool envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice, size_t offset,
+    size_t length, bool end_stream) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  Buffer::OwnedImpl buffer;
+  if (filter->readCallbacks() == nullptr || !acceptsHandBack(*filter) ||
+      !addHandedBackSlice(buffer, slice, offset, length)) {
+    return false;
+  }
+  filter->readCallbacks()->injectReadDataToFilterChain(buffer, end_stream);
+  return true;
+}
+
+bool envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice, size_t offset,
+    size_t length, bool end_stream) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  Buffer::OwnedImpl buffer;
+  if (filter->writeCallbacks() == nullptr || !acceptsHandBack(*filter) ||
+      !addHandedBackSlice(buffer, slice, offset, length)) {
+    return false;
+  }
+  filter->writeCallbacks()->injectWriteDataToFilterChain(buffer, end_stream);
+  return true;
 }
 
 void envoy_dynamic_module_callback_network_filter_continue_reading(
