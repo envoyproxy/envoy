@@ -117,6 +117,24 @@ stat_prefix: test
   EXPECT_TRUE(config->requestAllowed({}).allowed);
 }
 
+TEST(Factory, PerRouteConfigPerConnectionNoTokenBucket) {
+  const std::string config_yaml = R"(
+stat_prefix: test
+local_rate_limit_per_downstream_connection: true
+  )";
+
+  LocalRateLimitFilterConfig factory;
+  ProtobufTypes::MessagePtr proto_config = factory.createEmptyRouteConfigProto();
+  TestUtility::loadFromYaml(config_yaml, *proto_config);
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  EXPECT_THAT(factory.createRouteSpecificFilterConfig(*proto_config, context,
+                                                      ProtobufMessage::getNullValidationVisitor()),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        "local rate limit token bucket must be set for per route configs when "
+                        "local_rate_limit_per_downstream_connection is set to true"));
+}
+
 TEST(Factory, FillTimerTooLow) {
   const std::string config_yaml = R"(
 stat_prefix: test

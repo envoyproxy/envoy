@@ -43,7 +43,8 @@ message LocalRateLimit {
   // configured rate limit status.
   //
   // .. note::
-  //   If unset, requests that match none of the ``descriptors`` are allowed.
+  //   If unset, requests that match none of the ``descriptors`` are allowed. It must be set in the
+  //   per route configuration if ``local_rate_limit_per_downstream_connection`` is true.
   //
   // .. note::
   //   When using per route configuration, the bucket becomes unique to that route.
