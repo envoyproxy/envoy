@@ -29,7 +29,8 @@ DnsClusterFactory::createClusterWithConfig(
 
   RETURN_IF_NOT_OK(dns_resolver_or_error.status());
 
-  // TODO(agrawroh): Apply empty_response_hold_time to logical DNS too if its users need it.
+  // TODO(agrawroh): Apply empty_response_hold_time to logical DNS too if its users need it. A
+  // logical DNS cluster that sets it ignores it today, so that change needs a runtime guard.
   if (proto_config.has_empty_response_hold_time() &&
       (proto_config.all_addresses_in_single_endpoint() ||
        !Runtime::runtimeFeatureEnabled(
@@ -362,8 +363,8 @@ absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDn
 }
 
 bool DnsClusterImpl::ResolveTarget::holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) {
-  if (parent_.empty_response_hold_time_.count() == 0 || parent_.all_addresses_in_single_endpoint_ ||
-      !parsed.address_list.empty() || hosts_.empty()) {
+  if (parent_.empty_response_hold_time_.count() == 0 || !parsed.address_list.empty() ||
+      hosts_.empty()) {
     return false;
   }
   const MonotonicTime now = time_source_.monotonicTime();

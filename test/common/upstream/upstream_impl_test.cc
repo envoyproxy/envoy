@@ -8655,15 +8655,14 @@ protected:
                                       TestUtility::makeDnsResponse(addresses));
   }
 
-  // Sends a resolution that takes the failure path. The first failure after a success reschedules
-  // below the 1s failure refresh rate, rather than at the 5s refresh rate.
-  void respondAsFailure(Network::DnsResolver::ResolutionStatus status) {
+  // Sends a failed resolution. The first failure after a success reschedules below the 1s failure
+  // refresh rate, rather than at the 5s refresh rate.
+  void fail() {
     EXPECT_CALL(*resolvers_[0]->timer_,
                 enableTimer(testing::Lt(std::chrono::milliseconds(1000)), _));
-    resolvers_[0]->dns_callback_(status, "", TestUtility::makeDnsResponse({}));
+    resolvers_[0]->dns_callback_(Network::DnsResolver::ResolutionStatus::Failure, "",
+                                 TestUtility::makeDnsResponse({}));
   }
-
-  void fail() { respondAsFailure(Network::DnsResolver::ResolutionStatus::Failure); }
 
   const HostVector& hosts() { return cluster_->prioritySet().hostSetsPerPriority()[0]->hosts(); }
   size_t hostCount() { return hosts().size(); }
@@ -8954,9 +8953,10 @@ TEST_F(DnsEmptyResponseHoldTest, LogicalDnsIgnoresHold) {
 
   for (int i = 0; i < 2; ++i) {
     simTime().advanceTimeWait(std::chrono::seconds(31));
-    // A failure reschedules by the failure backoff rather than at the 5s refresh rate.
+    // A failure reschedules by the failure backoff, below 1s and then below 2s, rather than at the
+    // 5s refresh rate.
     EXPECT_CALL(*resolvers_[0]->timer_,
-                enableTimer(testing::Ne(std::chrono::milliseconds(5000)), _));
+                enableTimer(testing::Lt(std::chrono::milliseconds(2000)), _));
     resolvers_[0]->dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
                                  TestUtility::makeDnsResponse({}));
   }

@@ -34,7 +34,7 @@ from the result Envoy assumes it no longer exists and will drain traffic from an
 connection pools. Consequently, if a successful DNS resolution returns 0 hosts, Envoy will assume
 that the cluster does not have any hosts, unless the DNS cluster extension's
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
-keeps the endpoint's current hosts for a bounded time, as
+keeps the endpoint's current hosts for the hold, as
 :ref:`DNS answers with no addresses <arch_overview_service_discovery_dns_empty_response_hold>`
 describes. Note that Envoy never synchronously resolves DNS in the forwarding path. At the expense
 of eventual consistency, there is never a worry of blocking on a long running DNS query.
@@ -200,10 +200,10 @@ addresses. The hold starts with the first such resolution while the endpoint has
 at least one such resolution whatever the refresh rate or the TTL. Until the hold has passed, each
 such resolution keeps the hosts and counts *update_success* and *update_empty*, so a rising
 *update_empty* shows a hold in progress. The first such resolution that completes after the hold
-removes the hosts, by the host removal rules below, so they stay for at least the hold and until
-the next resolution after it, and longer while resolutions fail. A resolution that returns
-addresses ends the hold, so the next one with no addresses starts a new hold. A resolution that
-fails keeps the hosts whether or not the field is set, and neither starts nor ends the hold.
+removes the hosts, by the host removal rules described below, so they stay for at least the hold
+and until the next resolution after it, and longer while resolutions fail. A resolution that
+returns addresses ends the hold, so the next one with no addresses starts a new hold. A resolution
+that fails keeps the hosts whether or not the field is set, and neither starts nor ends the hold.
 
 A resolver that reports an NXDOMAIN or a NODATA answer as completed, as c-ares does, gives a
 resolution with no addresses. One that reports it as a failure, as getaddrinfo and Hickory do, gives

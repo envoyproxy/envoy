@@ -90,8 +90,8 @@ private:
     TimeSource& time_source_;
     HostVector hosts_;
     // When the first response with no addresses since the last one with addresses arrived while
-    // there were hosts, which starts empty_response_hold_time. It is set only while the hold is
-    // configured.
+    // there were hosts, which starts empty_response_hold_time. It is set only for strict DNS with
+    // the hold configured, and a response with addresses clears it.
     std::optional<MonotonicTime> first_empty_response_;
 
     // Host map for current resolve target. When we have multiple resolve targets, multiple targets
