@@ -34,7 +34,6 @@ namespace {
 class PeakEwmaTestPeer;
 } // namespace
 
-class PeakEwmaLoadBalancerFactory;
 class PeakEwmaLoadBalancer;
 class Cost;
 
@@ -57,10 +56,35 @@ private:
 };
 
 /**
+ * @return the per-host RTT ring size that the config asks for.
+ */
+size_t maxSamplesPerHost(const Config& config);
+
+/**
+ * Attaches PeakEwmaHostLbPolicyData to every host of the cluster's main thread priority set, and
+ * to each host a later update adds. Every worker shares the same Host objects and
+ * HostDescription::addLbPolicyData is not thread safe, so the data is attached on the main thread
+ * before the cluster manager hands a host to the workers.
+ */
+class PeakEwmaHostDataAttacher {
+public:
+  PeakEwmaHostDataAttacher(const Upstream::PrioritySet& priority_set, size_t max_samples);
+
+  void initialize();
+
+private:
+  void attachToHosts(const Upstream::HostVector& hosts);
+
+  const Upstream::PrioritySet& priority_set_;
+  const size_t max_samples_;
+  ::Envoy::Common::CallbackHandlePtr priority_update_cb_;
+};
+
+/**
  * Peak EWMA Load Balancer Implementation.
  *
  * Uses host-attached atomic ring buffers for RTT sample storage. Worker threads
- * record RTT samples directly into host objects. Main thread periodically processes
+ * record RTT samples directly into host objects. Each worker's chooseHost() processes
  * these samples to update EWMA values. Load balancing uses Power of Two Choices
  * algorithm with latency-aware cost function.
  *
@@ -85,8 +109,7 @@ public:
 private:
   friend struct GlobalHostStats;
 
-  // Host management - attach atomic data structures to each host.
-  void addPeakEwmaLbPolicyDataToHosts(const Upstream::HostVector& hosts);
+  // Host data lookup. The thread aware load balancer attaches the data on the main thread.
   PeakEwmaHostLbPolicyData* getPeakEwmaData(Upstream::HostConstSharedPtr host);
 
   // Inline aggregation - processes host-attached sample data.
@@ -121,12 +144,11 @@ private:
   absl::flat_hash_map<Upstream::HostConstSharedPtr, std::unique_ptr<GlobalHostStats>>
       all_host_stats_;
 
-  // Priority set callback for adding atomic data to new hosts.
+  // Priority set callback that drops the stats of removed hosts.
   ::Envoy::Common::CallbackHandlePtr priority_update_cb_;
 
   // EWMA calculation constants.
-  const int64_t tau_nanos_;  // Decay time in nanoseconds.
-  const size_t max_samples_; // Configurable ring buffer size per host.
+  const int64_t tau_nanos_; // Decay time in nanoseconds.
 };
 
 } // namespace PeakEwma
