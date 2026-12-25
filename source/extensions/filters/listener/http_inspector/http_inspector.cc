@@ -128,9 +128,8 @@ ParseState Filter::parseHttpHeader(absl::string_view data) {
         if (Runtime::runtimeFeatureEnabled(
                 "envoy.reloadable_features.http_inspector_fast_fail_non_sp_whitespace")) {
           // RFC 9112 §3: request-line = method SP request-target SP HTTP-version CRLF
-          // The method must not be empty (bad > 0) and must be separated from the
-          // request-target by a single SP (' ', 0x20). Other whitespace like \t, \f, \v
-          // is invalid.
+          // The method must not be empty (bad > 0) and must be followed by SP (' ',
+          // 0x20), not other whitespace like \t, \f, \v.
           if (bad == 0 || prefix[bad] != ' ') {
             return ParseState::Error;
           }
@@ -143,7 +142,7 @@ ParseState Filter::parseHttpHeader(absl::string_view data) {
             if (c == '\r' || c == '\n') {
               break;
             }
-            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
+            if (absl::ascii_iscntrl(c)) {
               return ParseState::Error;
             }
           }

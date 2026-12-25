@@ -508,6 +508,25 @@ TEST_P(HttpInspectorTest, FastFailNonSpWhitespaceGuardDisabled) {
   testHttpInspectMultipleReadsNotFound(header);
 }
 
+TEST_P(HttpInspectorTest, TabMethodSeparatorGuardDisabled) {
+  if (parser_impl_ != Http1ParserImpl::BalsaParser) {
+    return;
+  }
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.http_inspector_fast_fail_non_sp_whitespace", "false"}});
+  testHttpInspectFound("GET\t/ HTTP/1.1\r\n", Http::Utility::AlpnNames::get().Http11);
+}
+
+TEST_P(HttpInspectorTest, LdapBindWithSpaceLengthAndBinaryBodyGuardDisabled) {
+  if (parser_impl_ != Http1ParserImpl::BalsaParser) {
+    return;
+  }
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.http_inspector_fast_fail_non_sp_whitespace", "false"}});
+  const absl::string_view header("\x30\x20\x02\x01\x01\x60\x1b\x02\x01\x03\x04\x00\n", 13);
+  testHttpInspectMultipleReadsNotFound(header);
+}
+
 TEST_P(HttpInspectorTest, InvalidHttpRequestLine) {
   const absl::string_view header = "BAD /anything HTTP/1.1\r\n";
   if (parser_impl_ == Http1ParserImpl::BalsaParser) {
