@@ -116,6 +116,41 @@ application connection becomes ready, including HBONE CONNECT establishment.
 Connection-latency dashboards can therefore show larger values after enabling
 CONNECT wait.
 
+Draining peers
+--------------
+
+An HBONE peer that is going away, such as a ztunnel serving a terminating pod, can keep
+accepting CONNECT while marking its CONNECT responses with ``x-istio-draining: true``.
+With ``discard_draining_tunnels`` set on the application cluster's pool adapter, an HTTP
+caller does not use such a tunnel when it can go elsewhere:
+
+* If the route can still retry a connection failure, the accepted tunnel is closed before
+  any request bytes are written to it. The attempt is reported as a connection failure,
+  so the router retries and its host predicates can select another endpoint. This consumes
+  one of the route's retries and reports an outlier connection failure for the endpoint.
+* If no retry is available, including when the route has no ``connect-failure`` retry
+  policy, the draining tunnel is used. A draining peer still serves accepted streams.
+
+The header is tunnel metadata. It is read only from the CONNECT response, on the HBONE
+origination listener, and is never added to or read from application requests or
+responses. Reading it requires ``propagate_response_headers`` in that listener's TCP proxy
+``tunneling_config``. Without it, or without ``discard_draining_tunnels``, the header has
+no effect.
+
+Whether a retry is available is estimated from the route's retry policy, the attempt
+count, whether a downstream response has started and the request buffer limit. The
+estimate keeps the tunnel when in doubt. It does not see a request's
+``x-envoy-max-retries`` override, retry budgets, the retry circuit breaker or hedging. A
+lower override or an exhausted budget can therefore turn a request that the draining
+tunnel would have served into a connection failure.
+
+Access logs identify a discarded tunnel with ``istio_hbone_peer_draining`` in the upstream
+transport failure reason. When a draining peer rejects CONNECT with 500--599, that detail
+is appended to the tunnel's failure reason. The retry behavior above is unchanged: 5xx
+stays transient and 4xx stays permanent.
+
+Raw TCP callers always use the accepted tunnel.
+
 Double HBONE
 ------------
 
@@ -146,6 +181,8 @@ A graceful outer HTTP/2 GOAWAY stops new streams on that connection while accept
 CONNECT streams can continue. It does not invalidate those streams or prevent an
 existing application connection from carrying another request. A CONNECT rejection
 before readiness follows the retry behavior above, including when caused by peer draining.
+A GOAWAY is not itself treated as a draining signal for the endpoint; only the CONNECT
+response header is.
 
 The scope is HBONE origination. This extension does not add termination, PROXY
 protocol, or application TLS wrapping of the service transport. Existing metadata
