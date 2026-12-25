@@ -15,13 +15,14 @@ constexpr static uint32_t NULL_COMPACT_BYTES_LENGTH = 0;
 /**
  * Helper method for deserializers that get the length of data, and then copy the given bytes into a
  * local buffer. Templated as there are length and byte type differences.
+ * The length is provided by the peer, so the buffer grows with the data that has been received.
  * Impl note: This method modifies (sets up) most of Deserializer's fields.
  * @param data bytes to deserialize.
  * @param length_deserializer payload length deserializer.
  * @param length_consumed_marker marker telling whether length has been extracted from
- * length_deserializer, and underlying buffer has been initialized.
+ * length_deserializer.
  * @param required remaining bytes to consume.
- * @param data_buffer buffer with capacity for 'required' bytes.
+ * @param data_buffer buffer that receives the bytes.
  * @param ready marker telling whether this deserialized has finished processing.
  * @param null_value_length value marking null values.
  * @param allow_null_value whether null value if allowed.
@@ -41,12 +42,8 @@ uint32_t feedBytesIntoBuffers(absl::string_view& data, DeserializerType& length_
 
   if (!length_consumed_marker) {
     // Length buffer is ready, but we have not yet processed the result.
-    // We need to extract the real data length and initialize buffer for it.
+    // We need to extract the real data length.
     required = length_deserializer.get();
-
-    if (required >= 0) {
-      data_buffer = std::vector<ByteType>(required);
-    }
 
     if (required == null_value_length) {
       if (allow_null_value) {
@@ -73,9 +70,8 @@ uint32_t feedBytesIntoBuffers(absl::string_view& data, DeserializerType& length_
   }
 
   const uint32_t data_consumed = std::min<uint32_t>(required, data.size());
-  const uint32_t written = data_buffer.size() - required;
   if (data_consumed > 0) {
-    memcpy(data_buffer.data() + written, data.data(), data_consumed); // NOLINT(safe-memcpy)
+    data_buffer.insert(data_buffer.end(), data.data(), data.data() + data_consumed);
     required -= data_consumed;
     data = {data.data() + data_consumed, data.size() - data_consumed};
   }
@@ -116,9 +112,9 @@ uint32_t NullableBytesDeserializer::feed(absl::string_view& data) {
  * @param data bytes to deserialize.
  * @param length_deserializer payload length deserializer.
  * @param length_consumed_marker marker telling whether length has been extracted from
- * length_deserializer, and underlying buffer has been initialized.
+ * length_deserializer.
  * @param required remaining bytes to consume.
- * @param data_buffer buffer with capacity for 'required' bytes.
+ * @param data_buffer buffer that receives the bytes.
  * @param ready marker telling whether this deserialized has finished processing.
  * @param null_value_length value marking null values.
  * @param allow_null_value whether null value if allowed.
@@ -139,7 +135,7 @@ feedCompactBytesIntoBuffers(absl::string_view& data, VarUInt32Deserializer& leng
 
   if (!length_consumed_marker) {
     // Length buffer is ready, but we have not yet processed the result.
-    // We need to extract the real data length and initialize buffer for it.
+    // We need to extract the real data length.
     required = length_deserializer.get();
 
     if (null_value_length == required) {
@@ -154,7 +150,6 @@ feedCompactBytesIntoBuffers(absl::string_view& data, VarUInt32Deserializer& leng
     } else {
       // Compact data types carry data length + 1 (0 is used to mark 'null' in nullable types).
       required--;
-      data_buffer = std::vector<ByteType>(required);
     }
 
     length_consumed_marker = true;
@@ -167,9 +162,8 @@ feedCompactBytesIntoBuffers(absl::string_view& data, VarUInt32Deserializer& leng
   }
 
   const uint32_t data_consumed = std::min<uint32_t>(required, data.size());
-  const uint32_t written = data_buffer.size() - required;
   if (data_consumed > 0) {
-    memcpy(data_buffer.data() + written, data.data(), data_consumed); // NOLINT(safe-memcpy)
+    data_buffer.insert(data_buffer.end(), data.data(), data.data() + data_consumed);
     required -= data_consumed;
     data = {data.data() + data_consumed, data.size() - data_consumed};
   }
