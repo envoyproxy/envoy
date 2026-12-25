@@ -452,6 +452,48 @@ TEST_F(JsonRpcFieldExtractorTest, EmptyKeyObjectKeepsParentObject) {
                                                                 "param1", "value1")))));
 }
 
+// An empty key inside an object is a key like any other, so a later value under it replaces an
+// earlier object or list (last key wins), as a last-key-wins upstream reads it.
+TEST_F(JsonRpcFieldExtractorTest, EmptyKeyValueReplacesEarlierContainer) {
+  ExtractorTestJsonRpcParserConfig config;
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+  extractor.list_supported = true;
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.RenderString("method", "method1");
+  extractor.StartObject("params");
+  extractor.StartObject("param1");
+  extractor.StartObject("");
+  extractor.RenderString("role", "admin");
+  extractor.EndObject();
+  extractor.RenderNull("");
+  extractor.EndObject();
+  extractor.StartObject("param2");
+  extractor.StartList("");
+  extractor.RenderString("", "admin");
+  extractor.EndList();
+  extractor.RenderString("", "user");
+  extractor.EndObject();
+  extractor.EndObject();
+  extractor.RenderInt32("id", 1);
+  extractor.EndObject();
+
+  EXPECT_TRUE(extractor.isValidJsonRpc());
+  EXPECT_THAT(
+      metadata.fields(),
+      UnorderedElementsAre(
+          IsStructString("jsonrpc", "2.0"), IsStructString("method", "method1"),
+          IsStructNumber("id", 1),
+          IsStructStruct(
+              "params",
+              UnorderedElementsAre(
+                  IsStructStruct("param1",
+                                 UnorderedElementsAre(IsStructNull("", Protobuf::NULL_VALUE))),
+                  IsStructStruct("param2", UnorderedElementsAre(IsStructString("", "user")))))));
+}
+
 TEST_F(JsonRpcFieldExtractorTest, DottedKeyIsNotANestedPath) {
   ExtractorTestJsonRpcParserConfig config;
   Protobuf::Struct metadata;

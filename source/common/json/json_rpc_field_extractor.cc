@@ -223,10 +223,11 @@ void JsonRpcFieldExtractor::storeField(absl::string_view name, const Protobuf::V
     return;
   }
   // Store in nested structure in temp storage. The value is stored under its own key name, so a
-  // key that contains a "." (such as "x.id") is not mistaken for a nested path ("id").
+  // key that contains a "." (such as "x.id") is not mistaken for a nested path ("id"). An empty key
+  // is a key like any other, so a later value replaces an earlier object or list under it.
   if (context_stack_.top().is_list()) {
     *context_stack_.top().list_ptr->add_values() = value;
-  } else if (context_stack_.top().struct_ptr && !name.empty()) {
+  } else if (context_stack_.top().struct_ptr) {
     (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)] = value;
   }
 }
