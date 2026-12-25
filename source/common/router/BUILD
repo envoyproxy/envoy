@@ -38,7 +38,9 @@ envoy_cc_library(
     deps = [
         "//source/common/common:radix_tree_lib",
         "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
     ],
 )
 

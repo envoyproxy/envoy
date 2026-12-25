@@ -2130,14 +2130,28 @@ VirtualHostMatchResult VirtualHostImpl::getRouteFromRoutes(
   const RouteSpecifierSpan config_specifiers =
       shared_virtual_host_->globalRouteConfig().routeSpecifiers();
 
-  std::vector<uint32_t> candidates;
+  RouteIndex::Candidates candidates;
   if (index != nullptr) {
     candidates = index->candidates(route_match_context.sanitizedPathWithoutQuery());
+    // The linear scan is cheaper per route, so use it if the index cannot rule out much.
+    if (candidates.size() > routes.size() / 2) {
+      index = nullptr;
+    }
   }
-  const size_t count = index != nullptr ? candidates.size() : routes.size();
 
-  for (size_t i = 0; i < count; ++i) {
-    const auto route = routes.begin() + (index != nullptr ? candidates[i] : i);
+  for (uint32_t i = 0;; ++i) {
+    // Without an index, every route is a candidate.
+    uint32_t position = i;
+    if (index != nullptr) {
+      const std::optional<uint32_t> candidate = candidates.next();
+      if (!candidate.has_value()) {
+        break;
+      }
+      position = *candidate;
+    } else if (i >= routes.size()) {
+      break;
+    }
+    const auto route = routes.begin() + position;
     if (!headers.Path() && !(*route)->supportsPathlessHeaders()) {
       continue;
     }
