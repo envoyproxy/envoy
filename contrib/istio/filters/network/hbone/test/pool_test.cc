@@ -263,6 +263,47 @@ TEST_F(HboneHttpPoolTest, DrainingTunnelIsDiscardedWhenRetryIsAvailable) {
   run();
 }
 
+// An HTTP/2 application connection carries many requests over one tunnel, and the
+// draining mark stays on that connection. Each request decides for itself: one on its
+// last attempt uses the tunnel, a later one that can retry is discarded, and the
+// discard resets only its own stream.
+TEST_F(HboneHttpPoolTest, DrainingHttp2TunnelIsDecidedPerRequest) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  StrictMock<Network::MockConnection> connection;
+  EXPECT_CALL(connection, connectionInfoProvider()).Times(2);
+
+  expectRetryState(2, 1);
+  std::unique_ptr<Router::GenericUpstream> active;
+  EXPECT_CALL(callbacks_, onPoolReady(_, host_, _, _, testing::Optional(Http::Protocol::Http2)))
+      .WillOnce([&active](std::unique_ptr<Router::GenericUpstream>&& upstream, auto&&...) {
+        active = std::move(upstream);
+      });
+  adapter_callbacks_->onPoolReady(std::make_unique<StrictMock<MockHttpUpstream>>(), host_,
+                                  connection.connectionInfoProvider(), upstream_info_,
+                                  Http::Protocol::Http2);
+  ASSERT_NE(nullptr, active);
+
+  // A second request reaches the same connection through its own pool adapter.
+  pool_.reset();
+  inner_factory_.pool_ = std::make_unique<StrictMock<Router::MockGenericConnPool>>();
+  inner_ = static_cast<StrictMock<Router::MockGenericConnPool>*>(inner_factory_.pool_.get());
+  EXPECT_CALL(*inner_, cancelAnyPendingStream()).WillRepeatedly(Return(false));
+  adapter_callbacks_ = nullptr;
+  initialize();
+  expectRetryState(1, 1);
+  auto discarded = std::make_unique<StrictMock<MockHttpUpstream>>();
+  EXPECT_CALL(*discarded, resetStream());
+  EXPECT_CALL(callbacks_,
+              onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                            PeerDrainingReason, host_));
+  adapter_callbacks_->onPoolReady(std::move(discarded), host_, connection.connectionInfoProvider(),
+                                  upstream_info_, Http::Protocol::Http2);
+  // The strict mock verifies that the first request's stream was not touched.
+  run();
+}
+
 TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedOnLastAttempt) {
   config_.set_discard_draining_tunnels(true);
   initialize();

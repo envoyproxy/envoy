@@ -145,6 +145,22 @@ estimate keeps the tunnel when in doubt. It does not see a request's
 lower override or an exhausted budget can therefore turn a request that the draining
 tunnel would have served into a connection failure.
 
+The draining mark belongs to the tunnel, so it applies to every request that reaches that
+application connection. With HTTP/2 application traffic, discarding a request resets only
+its own stream; the connection stays in the pool and other streams on it continue. Each
+later request that selects the draining endpoint is discarded and retried in the same way,
+or uses the tunnel on its last attempt. The connection is deliberately not retired: a new
+connection to the same peer would receive the same draining response after an extra CONNECT.
+The mark is never cleared, because draining is assumed to be one-way: a peer that has
+announced it does not return to service on that connection. In Kubernetes, for example, a
+pod's deletion cannot be undone once it has started.
+
+Keeping the connection is correct, but a draining endpoint can still be selected, which is a
+known limitation: Envoy has no way to steer a request's first attempt away from an endpoint
+whose peer is known to be draining.
+Each request sent to it costs one of the route's retries, until the endpoint leaves the
+cluster's endpoints or is ejected by outlier detection.
+
 Access logs identify a discarded tunnel with ``istio_hbone_peer_draining`` in the upstream
 transport failure reason. When a draining peer rejects CONNECT with 500--599, that detail
 is appended to the tunnel's failure reason, for example
