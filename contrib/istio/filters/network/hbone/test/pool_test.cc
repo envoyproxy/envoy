@@ -641,6 +641,8 @@ TEST_F(HboneTunnelPoolTest, AcceptedConnectResponseWithoutHeaderIsNotDraining) {
   closeAcceptedTunnel();
 }
 
+// The label is diagnostic only. The tunnel pool has no discard setting, so it is
+// recorded whether or not the application cluster opts in to discarding.
 TEST_F(HboneTunnelPoolTest, TransientFailureFromDrainingPeerStaysTransient) {
   initialize();
   connectResponse("503", true);

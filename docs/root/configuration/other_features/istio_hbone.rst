@@ -134,8 +134,9 @@ caller does not use such a tunnel when it can go elsewhere:
 The header is tunnel metadata. It is read only from the CONNECT response, on the HBONE
 origination listener, and is never added to or read from application requests or
 responses. Reading it requires ``propagate_response_headers`` in that listener's TCP proxy
-``tunneling_config``. Without it, or without ``discard_draining_tunnels``, the header has
-no effect.
+``tunneling_config``. Without it, the header is not seen at all. Without
+``discard_draining_tunnels``, the header does not change which tunnel a request uses; only
+the failure diagnostic described below still applies.
 
 Whether a retry is available is estimated from the route's retry policy, the attempt
 count, whether a downstream response has started and the request buffer limit. The
@@ -146,8 +147,11 @@ tunnel would have served into a connection failure.
 
 Access logs identify a discarded tunnel with ``istio_hbone_peer_draining`` in the upstream
 transport failure reason. When a draining peer rejects CONNECT with 500--599, that detail
-is appended to the tunnel's failure reason. The retry behavior above is unchanged: 5xx
-stays transient and 4xx stays permanent.
+is appended to the tunnel's failure reason, for example
+``tunnel_response:503,istio_hbone_peer_draining``. This diagnostic is recorded by the HBONE
+cluster's adapter whenever the CONNECT response headers are propagated, and does not depend
+on ``discard_draining_tunnels``, which is set on the application cluster. The retry behavior
+above is unchanged: 5xx stays transient and 4xx stays permanent.
 
 Raw TCP callers always use the accepted tunnel.
 
