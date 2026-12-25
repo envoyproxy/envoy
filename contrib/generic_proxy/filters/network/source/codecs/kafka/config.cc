@@ -1,5 +1,6 @@
 #include "contrib/generic_proxy/filters/network/source/codecs/kafka/config.h"
 
+#include "source/common/common/thread.h"
 #include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
@@ -23,7 +24,15 @@ void KafkaServerCodec::decode(Envoy::Buffer::Instance& buffer, bool) {
     request_callbacks_->callbacks_.onDecodingFailure();
     return;
   }
-  request_decoder_->onData(request_buffer_);
+  // The Kafka decoders report invalid data with exceptions.
+  TRY_NEEDS_AUDIT { request_decoder_->onData(request_buffer_); }
+  END_TRY catch (const EnvoyException& e) {
+    ENVOY_LOG(debug, "Kafka codec: invalid request: {}", e.what());
+    request_decoder_->reset();
+    request_buffer_.drain(request_buffer_.length());
+    request_callbacks_->callbacks_.onDecodingFailure(e.what());
+    return;
+  }
   // All data has been consumed, so we can drain the buffer.
   request_buffer_.drain(request_buffer_.length());
 }
@@ -70,7 +79,15 @@ void KafkaClientCodec::decode(Envoy::Buffer::Instance& buffer, bool) {
     response_callbacks_->callbacks_.onDecodingFailure();
     return;
   }
-  response_decoder_->onData(response_buffer_);
+  // The Kafka decoders report invalid data with exceptions.
+  TRY_NEEDS_AUDIT { response_decoder_->onData(response_buffer_); }
+  END_TRY catch (const EnvoyException& e) {
+    ENVOY_LOG(debug, "Kafka codec: invalid response: {}", e.what());
+    response_decoder_->reset();
+    response_buffer_.drain(response_buffer_.length());
+    response_callbacks_->callbacks_.onDecodingFailure(e.what());
+    return;
+  }
   // All data has been consumed, so we can drain the buffer.
   response_buffer_.drain(response_buffer_.length());
 }
