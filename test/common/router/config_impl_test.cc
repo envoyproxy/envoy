@@ -5127,10 +5127,16 @@ TEST_F(RouteMatcherTest, RouteIndexMatchesLinearScan) {
     }
     return path;
   };
-  const auto matched_cluster = [](const TestConfigImpl& config,
-                                  const Http::RequestHeaderMap& headers) -> std::string {
-    const auto result = config.route(headers, 0);
+  const auto matched_cluster = [this](const ConfigImpl& config,
+                                      const Http::RequestHeaderMap& headers) -> std::string {
+    const auto result = config.route(headers, stream_info_, 0);
     return result.route == nullptr ? "no route" : result.route->routeEntry()->clusterName();
+  };
+
+  // TestConfigImpl would write a fuzz corpus file for every request, so use ConfigImpl.
+  const auto create_config = [this](const envoy::config::route::v3::RouteConfiguration& config) {
+    return ConfigImpl::create(config, factory_context_, ProtobufMessage::getNullValidationVisitor(),
+                              factory_context_.initManager(), false);
   };
 
   for (int table = 0; table < 100; ++table) {
@@ -5165,16 +5171,16 @@ TEST_F(RouteMatcherTest, RouteIndexMatchesLinearScan) {
     }
 
     mergeValues({{"envoy.reloadable_features.route_index", "true"}});
-    const TestConfigImpl indexed(route_config, factory_context_, false, creation_status_);
-    ASSERT_TRUE(creation_status_.ok()) << creation_status_;
+    const auto indexed = create_config(route_config);
+    ASSERT_TRUE(indexed.ok()) << indexed.status();
     mergeValues({{"envoy.reloadable_features.route_index", "false"}});
-    const TestConfigImpl scanned(route_config, factory_context_, false, creation_status_);
-    ASSERT_TRUE(creation_status_.ok()) << creation_status_;
+    const auto scanned = create_config(route_config);
+    ASSERT_TRUE(scanned.ok()) << scanned.status();
 
     for (int request = 0; request < 100; ++request) {
       auto headers = genHeaders("www.lyft.com", random_path(), "GET");
       headers.addCopy(Http::LowerCaseString("x-tenant"), random.random() % 2 == 0 ? "a" : "b");
-      ASSERT_EQ(matched_cluster(scanned, headers), matched_cluster(indexed, headers))
+      ASSERT_EQ(matched_cluster(**scanned, headers), matched_cluster(**indexed, headers))
           << headers << route_config.DebugString();
     }
   }
