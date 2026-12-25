@@ -582,7 +582,7 @@ private:
   SslRequirements ssl_requirements_;
 
   absl::InlinedVector<RouteEntryImplBaseConstSharedPtr, 2> routes_;
-  // Narrows down which of routes_ can match a path. Null if the matcher tree is used.
+  // Narrows down which of routes_ can match a path. Null if there is no index.
   std::unique_ptr<RouteIndex> route_index_;
   Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> matcher_;
 };

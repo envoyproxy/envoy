@@ -2092,22 +2092,29 @@ VirtualHostImpl::VirtualHostImpl(const envoy::config::route::v3::VirtualHost& vi
     }
   } else {
     routes_.reserve(virtual_host.routes().size());
-    route_index_ = std::make_unique<RouteIndex>();
+    // A small table is as fast to scan, so do not spend memory on an index for it.
+    constexpr int MinRoutesForIndex = 8;
+    if (virtual_host.routes().size() >= MinRoutesForIndex &&
+        Runtime::runtimeFeatureEnabled("envoy.reloadable_features.route_index")) {
+      route_index_ = std::make_unique<RouteIndex>();
+    }
     for (const auto& route : virtual_host.routes()) {
       auto route_or_error = RouteCreator::createAndValidateRoute(
           route, shared_virtual_host_, factory_context, validator, init_manager, validate_clusters,
           build_context);
       SET_AND_RETURN_IF_NOT_OK(route_or_error.status(), creation_status);
 
-      const uint32_t position = routes_.size();
-      const auto& match = route.match();
-      const bool case_sensitive = PROTOBUF_GET_WRAPPED_OR_DEFAULT(match, case_sensitive, true);
-      if (case_sensitive && match.has_prefix()) {
-        route_index_->addPrefix(match.prefix(), position);
-      } else if (case_sensitive && match.has_path()) {
-        route_index_->addExact(match.path(), position);
-      } else {
-        route_index_->addAlwaysCheck(position);
+      if (route_index_ != nullptr) {
+        const uint32_t position = routes_.size();
+        const auto& match = route.match();
+        const bool case_sensitive = PROTOBUF_GET_WRAPPED_OR_DEFAULT(match, case_sensitive, true);
+        if (case_sensitive && match.has_prefix()) {
+          route_index_->addPrefix(match.prefix(), position);
+        } else if (case_sensitive && match.has_path()) {
+          route_index_->addExact(match.path(), position);
+        } else {
+          route_index_->addAlwaysCheck(position);
+        }
       }
       routes_.emplace_back(route_or_error.value());
     }

@@ -39,6 +39,7 @@
 #include "test/test_common/printers.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_random_generator.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
@@ -5111,6 +5112,72 @@ virtual_hosts:
   EXPECT_EQ(
       "www2",
       config.route(genHeaders("www.lyft.com", "/foo", "GET"), 43)->routeEntry()->clusterName());
+}
+
+// The route index must pick the same route as the linear scan, for random tables of mixed routes.
+TEST_F(RouteMatcherTest, RouteIndexMatchesLinearScan) {
+  TestRandomGenerator random;
+  // Few distinct segments, so that many routes overlap.
+  const auto random_path = [&random]() {
+    const std::vector<std::string> segments = {"/a", "/b", "/ab", "/A"};
+    std::string path;
+    const uint64_t length = 1 + random.random() % 4;
+    for (uint64_t i = 0; i < length; ++i) {
+      path += segments[random.random() % segments.size()];
+    }
+    return path;
+  };
+  const auto matched_cluster = [](const TestConfigImpl& config,
+                                  const Http::RequestHeaderMap& headers) -> std::string {
+    const auto result = config.route(headers, 0);
+    return result.route == nullptr ? "no route" : result.route->routeEntry()->clusterName();
+  };
+
+  for (int table = 0; table < 100; ++table) {
+    envoy::config::route::v3::RouteConfiguration route_config;
+    auto* virtual_host = route_config.add_virtual_hosts();
+    virtual_host->set_name("default");
+    virtual_host->add_domains("*");
+    for (int i = 0; i < 40; ++i) {
+      auto* route = virtual_host->add_routes();
+      route->mutable_route()->set_cluster(absl::StrCat("cluster_", i));
+      auto* match = route->mutable_match();
+      // Mostly prefix and path routes, so that the index is used and not the fallback.
+      const uint64_t type = random.random() % 20;
+      if (type < 9) {
+        match->set_prefix(random_path());
+      } else if (type < 17) {
+        match->set_path(random_path());
+      } else if (type < 18) {
+        match->set_path_separated_prefix(random_path());
+      } else if (type < 19) {
+        match->mutable_safe_regex()->set_regex(absl::StrCat(random_path(), ".*"));
+      } else {
+        match->set_prefix(random_path());
+        match->mutable_case_sensitive()->set_value(false);
+      }
+      // Some routes match the path and then fail on a header.
+      if (random.random() % 3 == 0) {
+        auto* header = match->add_headers();
+        header->set_name("x-tenant");
+        header->mutable_string_match()->set_exact(random.random() % 2 == 0 ? "a" : "b");
+      }
+    }
+
+    mergeValues({{"envoy.reloadable_features.route_index", "true"}});
+    const TestConfigImpl indexed(route_config, factory_context_, false, creation_status_);
+    ASSERT_TRUE(creation_status_.ok()) << creation_status_;
+    mergeValues({{"envoy.reloadable_features.route_index", "false"}});
+    const TestConfigImpl scanned(route_config, factory_context_, false, creation_status_);
+    ASSERT_TRUE(creation_status_.ok()) << creation_status_;
+
+    for (int request = 0; request < 100; ++request) {
+      auto headers = genHeaders("www.lyft.com", random_path(), "GET");
+      headers.addCopy(Http::LowerCaseString("x-tenant"), random.random() % 2 == 0 ? "a" : "b");
+      ASSERT_EQ(matched_cluster(scanned, headers), matched_cluster(indexed, headers))
+          << headers << route_config.DebugString();
+    }
+  }
 }
 
 // Prefix, exact path and path separated prefix routes compare the path before their other
