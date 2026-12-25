@@ -68,7 +68,8 @@ uint16_t SSL_get_curve_id(const SSL *ssl) {
     //case ossl_NID_MLKEM768: return 513;
     //case ossl_NID_MLKEM1024: return 514;
     //case ossl_NID_SecP256r1MLKEM768: return 4587;
-    //case ossl_NID_X25519MLKEM768: return 4588;
+    // OpenSSL has no NID for this group and returns TLSEXT_nid_unknown | group ID instead.
+    case ossl_TLSEXT_nid_unknown | SSL_GROUP_X25519_MLKEM768: return SSL_GROUP_X25519_MLKEM768;
     //case ossl_NID_SecP384r1MLKEM1024: return 4589;
     //case ossl_NID_X25519Kyber768Draft00: return 25497;
     //case ossl_NID_SecP256r1Kyber768Draft00: return 25498;
