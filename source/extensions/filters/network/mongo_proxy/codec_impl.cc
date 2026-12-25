@@ -1,5 +1,6 @@
 #include "source/extensions/filters/network/mongo_proxy/codec_impl.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -9,9 +10,14 @@
 #include "envoy/buffer/buffer.h"
 #include "envoy/common/exception.h"
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/fmt.h"
+#include "source/common/common/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/filters/network/mongo_proxy/bson_impl.h"
+
+#include "absl/strings/str_cat.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -341,6 +347,99 @@ bool CommandReplyMessageImpl::operator==(const CommandReplyMessage& rhs) const {
 
   return true;
 }
+
+void MsgMessageImpl::fromBuffer(uint32_t message_length, Buffer::Instance& data) {
+  ENVOY_LOG(trace, "decoding msg message");
+  // Do not read beyond the end of the message.
+  Buffer::OwnedImpl message;
+  message.move(data, message_length);
+
+  flags_ = static_cast<uint32_t>(Bson::BufferHelper::removeInt32(message));
+  const uint64_t checksum_length = flags_ & Flags::ChecksumPresent ? Int32Length : 0;
+  if (message.length() < checksum_length) {
+    throw EnvoyException("invalid msg message");
+  }
+
+  while (message.length() > checksum_length) {
+    const uint8_t kind = Bson::BufferHelper::removeByte(message);
+    const int32_t section_length = Bson::BufferHelper::peekInt32(message);
+    if (section_length < static_cast<int32_t>(Int32Length) ||
+        static_cast<uint64_t>(section_length) > message.length() - checksum_length) {
+      throw EnvoyException("invalid msg section length");
+    }
+    Buffer::OwnedImpl section;
+    section.move(message, section_length);
+
+    switch (kind) {
+    case 0:
+      if (body_ != nullptr) {
+        throw EnvoyException("more than one body in msg message");
+      }
+      body_ = Bson::DocumentImpl::create(section, max_bson_depth_);
+      break;
+    case 1: {
+      section.drain(Int32Length);
+      DocumentSequence& sequence = document_sequences_.emplace_back();
+      sequence.identifier_ = Bson::BufferHelper::removeCString(section);
+      while (section.length() > 0) {
+        sequence.documents_.emplace_back(Bson::DocumentImpl::create(section, max_bson_depth_));
+      }
+      break;
+    }
+    default:
+      throw EnvoyException(fmt::format("invalid msg section kind {}", kind));
+    }
+  }
+
+  if (body_ == nullptr) {
+    throw EnvoyException("no body in msg message");
+  }
+
+  ENVOY_LOG(trace, "{}", toString(true));
+}
+
+std::string MsgMessageImpl::toString(bool full) const {
+  std::string sequences;
+  for (const DocumentSequence& sequence : document_sequences_) {
+    absl::StrAppend(&sequences, sequences.empty() ? "" : ", ", "\"",
+                    StringUtil::escape(sequence.identifier_), "\": ",
+                    full ? documentListToString(sequence.documents_)
+                         : std::to_string(sequence.documents_.size()));
+  }
+
+  return fmt::format(
+      R"EOF({{"opcode": "OP_MSG", "id": {}, "response_to": {}, "flags": "{:#x}", "body": {}, )EOF"
+      R"EOF("sequences": {{{}}}}})EOF",
+      request_id_, response_to_, flags_,
+      full ? body_->toString() : std::to_string(body_->values().size()), sequences);
+}
+
+bool MsgMessageImpl::operator==(const MsgMessage& rhs) const {
+  if (!(requestId() == rhs.requestId() && responseTo() == rhs.responseTo() &&
+        flags() == rhs.flags() && !body() == !rhs.body() &&
+        documentSequences().size() == rhs.documentSequences().size())) {
+    return false;
+  }
+
+  if (body() && !(*body() == *rhs.body())) {
+    return false;
+  }
+
+  for (auto i = documentSequences().begin(), j = rhs.documentSequences().begin();
+       i != documentSequences().end(); i++, j++) {
+    if (i->identifier_ != j->identifier_ ||
+        !std::equal(i->documents_.begin(), i->documents_.end(), j->documents_.begin(),
+                    j->documents_.end(),
+                    [](const Bson::DocumentSharedPtr& a, const Bson::DocumentSharedPtr& b) {
+                      return *a == *b;
+                    })) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 bool DecoderImpl::decode(Buffer::Instance& data) {
   // See if we have enough data for the message length.
   ENVOY_LOG(trace, "decoding {} bytes", data.length());
@@ -423,6 +522,17 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
         new CommandReplyMessageImpl(request_id, response_to, max_bson_depth_));
     message->fromBuffer(message_length, data);
     callbacks_.decodeCommandReply(std::move(message));
+    break;
+  }
+
+  case Message::OpCode::Msg: {
+    if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.mongo_proxy_decode_op_msg")) {
+      throw EnvoyException(fmt::format("invalid mongo op {}", static_cast<int32_t>(op_code)));
+    }
+    std::unique_ptr<MsgMessageImpl> message(
+        new MsgMessageImpl(request_id, response_to, max_bson_depth_));
+    message->fromBuffer(message_length, data);
+    callbacks_.decodeMsg(std::move(message));
     break;
   }
 
@@ -581,6 +691,39 @@ void EncoderImpl::encodeCommandReply(const CommandReplyMessage& message) {
     document->encode(output_);
   }
 }
+void EncoderImpl::encodeMsg(const MsgMessage& message) {
+  if (!message.body()) {
+    throw EnvoyException("invalid msg message");
+  }
+
+  // https://www.mongodb.com/docs/manual/reference/mongodb-wire-protocol/#op_msg
+  Buffer::OwnedImpl sections;
+  const uint8_t body_kind = 0;
+  sections.add(&body_kind, sizeof(body_kind));
+  message.body()->encode(sections);
+  for (const MsgMessage::DocumentSequence& sequence : message.documentSequences()) {
+    Buffer::OwnedImpl documents;
+    Bson::BufferHelper::writeCString(documents, sequence.identifier_);
+    for (const Bson::DocumentSharedPtr& document : sequence.documents_) {
+      document->encode(documents);
+    }
+
+    const uint8_t sequence_kind = 1;
+    sections.add(&sequence_kind, sizeof(sequence_kind));
+    Bson::BufferHelper::writeInt32(sections, Message::Int32Length + documents.length());
+    sections.move(documents);
+  }
+  if (message.flags() & MsgMessage::Flags::ChecksumPresent) {
+    // The checksum is not verified by the decoder, so do not calculate it.
+    Bson::BufferHelper::writeInt32(sections, 0);
+  }
+
+  encodeCommonHeader(Message::MessageHeaderSize + Message::Int32Length + sections.length(), message,
+                     Message::OpCode::Msg);
+  Bson::BufferHelper::writeInt32(output_, message.flags());
+  output_.move(sections);
+}
+
 } // namespace MongoProxy
 } // namespace NetworkFilters
 } // namespace Extensions

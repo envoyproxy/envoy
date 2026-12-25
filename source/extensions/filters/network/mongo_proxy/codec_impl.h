@@ -270,6 +270,35 @@ private:
   std::list<Bson::DocumentSharedPtr> output_docs_;
 };
 
+// OP_MSG message.
+class MsgMessageImpl : public MessageImpl, public MsgMessage, Logger::Loggable<Logger::Id::mongo> {
+public:
+  using MessageImpl::MessageImpl;
+
+  // MessageImpl.
+  void fromBuffer(uint32_t message_length, Buffer::Instance& data) override;
+  std::string toString(bool full) const override;
+
+  // MsgMessage.
+  bool operator==(const MsgMessage& rhs) const override;
+  bool operator==(const MsgMessageImpl& rhs) const {
+    return operator==(static_cast<const MsgMessage&>(rhs));
+  }
+  uint32_t flags() const override { return flags_; }
+  void flags(uint32_t flags) override { flags_ = flags; }
+  const Bson::Document* body() const override { return body_.get(); }
+  void body(Bson::DocumentSharedPtr&& body) override { body_ = std::move(body); }
+  const std::list<DocumentSequence>& documentSequences() const override {
+    return document_sequences_;
+  }
+  std::list<DocumentSequence>& documentSequences() override { return document_sequences_; }
+
+private:
+  uint32_t flags_{};
+  Bson::DocumentSharedPtr body_;
+  std::list<DocumentSequence> document_sequences_;
+};
+
 class DecoderImpl : public Decoder, Logger::Loggable<Logger::Id::mongo> {
 public:
   DecoderImpl(DecoderCallbacks& callbacks, uint32_t max_bson_depth)
@@ -297,6 +326,7 @@ public:
   void encodeReply(const ReplyMessage& message) override;
   void encodeCommand(const CommandMessage& message) override;
   void encodeCommandReply(const CommandReplyMessage& message) override;
+  void encodeMsg(const MsgMessage& message) override;
 
 private:
   void encodeCommonHeader(int32_t total_size, const Message& message, Message::OpCode op);

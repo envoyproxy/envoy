@@ -101,6 +101,7 @@ public:
   void decodeReply(ReplyMessagePtr&& message) override;
   void decodeCommand(CommandMessagePtr&& message) override;
   void decodeCommandReply(CommandReplyMessagePtr&& message) override;
+  void decodeMsg(MsgMessagePtr&& message) override;
 
   // Network::ConnectionCallbacks
   void onEvent(Network::ConnectionEvent event) override;
@@ -113,7 +114,7 @@ public:
     }
   }
 
-  void setDynamicMetadata(std::string operation, std::string resource);
+  void setDynamicMetadata(const Operations& operations);
 
 private:
   struct ActiveQuery {

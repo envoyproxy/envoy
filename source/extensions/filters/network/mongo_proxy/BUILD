@@ -48,8 +48,12 @@ envoy_cc_library(
         ":bson_lib",
         ":codec_interface",
         "//envoy/buffer:buffer_interface",
+        "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",
         "//source/common/common:minimal_logger_lib",
+        "//source/common/common:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -106,6 +110,8 @@ envoy_cc_library(
     deps = [
         ":codec_interface",
         "//source/common/json:json_loader_lib",
+        "//source/common/singleton:const_singleton",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
