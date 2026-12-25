@@ -760,6 +760,53 @@ TEST_F(GlobalClientTest, TestDuplicateTokenBucket) {
   EXPECT_FALSE(token_bucket->cached_action);
 }
 
+// A token bucket assignment that only has a different fill interval replaces the cached token
+// bucket.
+TEST_F(GlobalClientTest, TestTokenBucketWithNewFillInterval) {
+  mock_stream_client->expectStreamCreation(1);
+  mock_stream_client->expectTimerCreations(reporting_interval_, action_ttl, 3);
+
+  RateLimitQuotaUsageReports expected_reports = buildReports(
+      std::vector<ReportData>{{/*allowed=*/1, /*denied=*/0, /*bucket_id=*/sample_bucket_id_}});
+  EXPECT_CALL(
+      mock_stream_client->stream_,
+      sendMessageRaw_(Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(expected_reports), false));
+
+  cb_ptr_->expectBuckets({sample_id_hash_});
+  global_client_->createBucket(
+      /*bucket_id=*/sample_bucket_id_,
+      /*id=*/sample_id_hash_,
+      /*default_bucket_action=*/default_allow_action,
+      /*fallback_action=*/nullptr,
+      /*fallback_ttl=*/std::chrono::milliseconds::zero(),
+      /*initial_request_allowed=*/true);
+  cb_ptr_->waitForExpectedBuckets();
+
+  BucketAction token_bucket_action =
+      buildTokenBucketAction(sample_bucket_id_, 300, 60, std::chrono::seconds(12));
+  auto* fill_interval = token_bucket_action.mutable_quota_assignment_action()
+                            ->mutable_rate_limit_strategy()
+                            ->mutable_token_bucket()
+                            ->mutable_fill_interval();
+  auto send_and_get_fill_rate = [&]() {
+    RateLimitQuotaResponsePtr response = RateLimitQuotaResponsePtr();
+    response->add_bucket_action()->CopyFrom(token_bucket_action);
+    global_client_->onReceiveMessage(std::move(response));
+    waitForNotification(cb_ptr_->response_processed);
+    return getBucket(*buckets_tls_, sample_id_hash_)->token_bucket_limiter->fillRate();
+  };
+
+  EXPECT_DOUBLE_EQ(send_and_get_fill_rate(), 5);
+
+  fill_interval->set_seconds(120);
+  EXPECT_DOUBLE_EQ(send_and_get_fill_rate(), 0.5);
+
+  // An interval shorter than one second.
+  fill_interval->set_seconds(0);
+  fill_interval->set_nanos(500000000);
+  EXPECT_DOUBLE_EQ(send_and_get_fill_rate(), 120);
+}
+
 // Expect assignments that don't match to any cached buckets to be dropped from
 // assignments without damaging the envoy.
 TEST_F(GlobalClientTest, TestResponseProcessingForNonExistentBucket) {
