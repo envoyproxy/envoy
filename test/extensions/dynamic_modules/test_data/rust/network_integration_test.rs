@@ -43,6 +43,8 @@ fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkF
       envoy_filter_config,
     ))),
     "timer" => Some(Box::new(TimerFilterConfig::new(envoy_filter_config))),
+    "config_timer" => Some(Box::new(ConfigTimerFilterConfig::new(envoy_filter_config))),
+    "owned_slices" => Some(Box::new(OwnedSlicesFilterConfig::new(envoy_filter_config))),
     _ => panic!("unknown filter name: {name}"),
   }
 }
@@ -581,6 +583,69 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for WriteBufferDrainedFilter {
 }
 
 // =============================================================================
+// Owned Slices Test Filter
+// =============================================================================
+
+// Takes ownership of each read slice instead of copying it, upper-cases its bytes in place and
+// keeps the slices across reads. At end of stream it returns the bytes to the read buffer and frees
+// the slices on another thread, so the upstream gets the whole stream upper-cased in one write. A
+// real filter bounds what it keeps, since the connection's buffer limit no longer does.
+struct OwnedSlicesFilterConfig {
+  owned_slices_taken: EnvoyCounterId,
+  owned_bytes_taken: EnvoyCounterId,
+}
+
+impl OwnedSlicesFilterConfig {
+  fn new<EC: EnvoyNetworkFilterConfig>(config: &mut EC) -> Self {
+    Self {
+      owned_slices_taken: config.define_counter("owned_slices_taken").unwrap(),
+      owned_bytes_taken: config.define_counter("owned_bytes_taken").unwrap(),
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for OwnedSlicesFilterConfig {
+  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+    Box::new(OwnedSlicesFilter {
+      owned_slices_taken: self.owned_slices_taken,
+      owned_bytes_taken: self.owned_bytes_taken,
+      held: std::cell::RefCell::new(Vec::new()),
+    })
+  }
+}
+
+struct OwnedSlicesFilter {
+  owned_slices_taken: EnvoyCounterId,
+  owned_bytes_taken: EnvoyCounterId,
+  held: std::cell::RefCell<Vec<EnvoyBufferSlice>>,
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for OwnedSlicesFilter {
+  fn on_read(
+    &self,
+    envoy_filter: &mut ENF,
+    _data_length: usize,
+    end_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+    while let Some(mut slice) = envoy_filter.take_read_buffer_front_slice() {
+      slice.make_ascii_uppercase();
+      let _ = envoy_filter.increment_counter(self.owned_slices_taken, 1);
+      let _ = envoy_filter.increment_counter(self.owned_bytes_taken, slice.len() as u64);
+      self.held.borrow_mut().push(slice);
+    }
+    if !end_stream {
+      return abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration;
+    }
+    let held = std::mem::take(&mut *self.held.borrow_mut());
+    for slice in &held {
+      envoy_filter.append_read_buffer(slice);
+    }
+    std::thread::spawn(move || drop(held)).join().unwrap();
+    abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+  }
+}
+
+// =============================================================================
 // Timer Test Filter
 // =============================================================================
 
@@ -642,6 +707,83 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TimerFilter {
     }
   }
 }
+
+// =============================================================================
+// Config Timer Test Filter
+// =============================================================================
+
+// Creates a config timer on the main thread when the config is created and re-arms it on every
+// fire. On the third fire, it drops the owning handle from inside the hook right after re-arming
+// it for 10ms, so the timer must stop even though it is armed. In the same hook it arms a second
+// timer for 100ms, which would fire after the first timer had it survived. Each timer's fires are
+// recorded in its own gauge, through the config handle the hook receives, before anything else, so
+// a fourth fire of the first timer shows up in its gauge.
+struct ConfigTimerFilterConfig {
+  fires_gauge: EnvoyGaugeId,
+  second_fires_gauge: EnvoyGaugeId,
+  fires: AtomicU32,
+  second_fires: AtomicU32,
+  timer: std::sync::Mutex<Option<Box<dyn EnvoyNetworkFilterConfigTimer>>>,
+  second_timer: std::sync::Mutex<Option<Box<dyn EnvoyNetworkFilterConfigTimer>>>,
+}
+
+impl ConfigTimerFilterConfig {
+  fn new<EC: EnvoyNetworkFilterConfig>(config: &mut EC) -> Self {
+    let timer = config.new_timer();
+    timer.enable(std::time::Duration::from_millis(10));
+    Self {
+      fires_gauge: config.define_gauge("config_timer_fires").unwrap(),
+      second_fires_gauge: config.define_gauge("config_timer_second_fires").unwrap(),
+      fires: AtomicU32::new(0),
+      second_fires: AtomicU32::new(0),
+      timer: std::sync::Mutex::new(Some(timer)),
+      second_timer: std::sync::Mutex::new(None),
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for ConfigTimerFilterConfig {
+  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+    Box::new(ConfigTimerFilter)
+  }
+
+  fn on_config_timer_fired(
+    &self,
+    envoy_config: &mut EnvoyNetworkFilterConfigImpl,
+    timer: &dyn EnvoyNetworkFilterConfigTimer,
+  ) {
+    let mut second = self.second_timer.lock().unwrap();
+    if second.as_ref().is_some_and(|t| t.id() == timer.id()) {
+      let fires = self.second_fires.fetch_add(1, Ordering::SeqCst) + 1;
+      envoy_config
+        .set_gauge(self.second_fires_gauge, u64::from(fires))
+        .unwrap();
+      *second = None;
+      return;
+    }
+    let fires = self.fires.fetch_add(1, Ordering::SeqCst) + 1;
+    envoy_config
+      .set_gauge(self.fires_gauge, u64::from(fires))
+      .unwrap();
+    let mut owned = self.timer.lock().unwrap();
+    let Some(owned_timer) = owned.as_ref() else {
+      return;
+    };
+    assert_eq!(timer.id(), owned_timer.id());
+    timer.enable(std::time::Duration::from_millis(10));
+    if fires >= 3 {
+      // Dropping the owning handle here is safe: Envoy defers the deletion until this returns.
+      *owned = None;
+      let next = envoy_config.new_timer();
+      next.enable(std::time::Duration::from_millis(100));
+      *second = Some(next);
+    }
+  }
+}
+
+struct ConfigTimerFilter;
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for ConfigTimerFilter {}
 
 // =============================================================================
 // Load Shed Point Test Filter
@@ -769,5 +911,39 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for AccessLogReporterFilter {
       abi::envoy_dynamic_module_type_response_flag::DownstreamConnectionTermination
     ));
     assert!(envoy_filter.add_custom_flag("reporter"));
+  }
+}
+
+// A module's own tests link the mock SDK without Envoy, so dropping a slice built with
+// `EnvoyBufferSlice::new_for_test` must not reach the Envoy delete callback, or this fails to link.
+#[cfg(test)]
+mod owned_slices_filter_tests {
+  use super::*;
+
+  #[test]
+  fn upper_cases_the_slices_and_returns_them_at_end_of_stream() {
+    let mut envoy_filter = MockEnvoyNetworkFilter::new();
+    let mut slices = vec![EnvoyBufferSlice::new_for_test(b"ab".to_vec())];
+    envoy_filter
+      .expect_take_read_buffer_front_slice()
+      .times(2)
+      .returning(move || slices.pop());
+    envoy_filter
+      .expect_increment_counter()
+      .returning(|_, _| Ok(()));
+    envoy_filter
+      .expect_append_read_buffer()
+      .withf(|data| data == b"AB")
+      .times(1)
+      .return_const(());
+    let filter = OwnedSlicesFilter {
+      owned_slices_taken: EnvoyCounterId(0),
+      owned_bytes_taken: EnvoyCounterId(1),
+      held: std::cell::RefCell::new(Vec::new()),
+    };
+    assert_eq!(
+      filter.on_read(&mut envoy_filter, 2, true),
+      abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+    );
   }
 }

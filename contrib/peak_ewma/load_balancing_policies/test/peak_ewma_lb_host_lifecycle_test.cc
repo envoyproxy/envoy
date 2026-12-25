@@ -50,6 +50,11 @@ protected:
   }
 
   void createLoadBalancer() {
+    // The thread aware load balancer attaches host data on the main thread before any worker
+    // load balancer exists.
+    host_data_attacher_ =
+        std::make_unique<PeakEwmaHostDataAttacher>(priority_set_, maxSamplesPerHost(config_));
+    host_data_attacher_->initialize();
     lb_ = std::make_unique<PeakEwmaLoadBalancer>(priority_set_, nullptr, *stats_, runtime_, random_,
                                                  50, *cluster_info_, time_source_, config_);
   }
@@ -67,6 +72,7 @@ protected:
   NiceMock<MockTimeSystem> time_source_;
 
   std::vector<Upstream::HostSharedPtr> hosts_;
+  std::unique_ptr<PeakEwmaHostDataAttacher> host_data_attacher_;
   std::unique_ptr<PeakEwmaLoadBalancer> lb_;
   envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma config_;
 };
@@ -145,7 +151,7 @@ TEST_F(PeakEwmaHostLifecycleTest, DestructorDoesNotCrash) {
 // Coverage tests
 // ============================================================================
 
-// Coverage: hosts added via priority update callback get policy data attached.
+// Coverage: hosts added via the main thread priority update callback get policy data attached.
 TEST_F(PeakEwmaHostLifecycleTest, HostAddedViaCallbackGetsPolicyData) {
   createLoadBalancer();
 

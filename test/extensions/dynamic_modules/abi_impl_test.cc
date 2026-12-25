@@ -703,9 +703,9 @@ TEST(CommonAbiImplTest, GetRuntimeBeforeServerContextReturnsDefault) {
   EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
 }
 
-// Verifies that calling off the main thread is legal and simply yields the default. The server
-// context is a thread local singleton installed only on the main thread, so a worker thread finds
-// no context; unlike the main-thread-only callbacks this must not trip an ENVOY_BUG.
+// Verifies that calling from a thread Envoy does not manage is legal and simply yields the default.
+// Such a thread has neither the main thread's server context nor a worker's registered runtime;
+// unlike the main-thread-only callbacks this must not trip an ENVOY_BUG.
 TEST(CommonAbiImplTest, GetRuntimeOffMainThreadReturnsDefaultWithoutEnvoyBug) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
   EXPECT_CALL(context.runtime_loader_.snapshot_, getBoolean(testing::_, testing::_)).Times(0);
@@ -1312,6 +1312,16 @@ WEAK_STUB(NetworkFilterEnableHalfClose,
           envoy_dynamic_module_callback_network_filter_enable_half_close(nullptr, false))
 WEAK_STUB(NetworkFilterSetBufferLimits,
           envoy_dynamic_module_callback_network_filter_set_buffer_limits(nullptr, 0))
+WEAK_STUB(NetworkFilterConfigTimerNew,
+          envoy_dynamic_module_callback_network_filter_config_timer_new(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerEnable,
+          envoy_dynamic_module_callback_network_filter_config_timer_enable(nullptr, 0))
+WEAK_STUB(NetworkFilterConfigTimerDisable,
+          envoy_dynamic_module_callback_network_filter_config_timer_disable(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerEnabled,
+          envoy_dynamic_module_callback_network_filter_config_timer_enabled(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerDelete,
+          envoy_dynamic_module_callback_network_filter_config_timer_delete(nullptr))
 WEAK_STUB(NetworkFilterTimerNew, envoy_dynamic_module_callback_network_filter_timer_new(nullptr))
 WEAK_STUB(NetworkFilterTimerEnable,
           envoy_dynamic_module_callback_network_filter_timer_enable(nullptr, 0))
@@ -1378,6 +1388,16 @@ WEAK_STUB(NetworkFilterDrainReadBuffer,
           envoy_dynamic_module_callback_network_filter_drain_read_buffer(nullptr, 0))
 WEAK_STUB(NetworkFilterDrainWriteBuffer,
           envoy_dynamic_module_callback_network_filter_drain_write_buffer(nullptr, 0))
+WEAK_STUB(NetworkFilterTakeReadBufferFrontSlice,
+          envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(nullptr,
+                                                                                    nullptr,
+                                                                                    nullptr))
+WEAK_STUB(NetworkFilterTakeWriteBufferFrontSlice,
+          envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(nullptr,
+                                                                                     nullptr,
+                                                                                     nullptr))
+WEAK_STUB(NetworkFilterBufferSliceDelete,
+          envoy_dynamic_module_callback_network_filter_buffer_slice_delete(nullptr))
 WEAK_STUB(NetworkFilterPrependReadBuffer,
           envoy_dynamic_module_callback_network_filter_prepend_read_buffer(nullptr, {nullptr, 0}))
 WEAK_STUB(NetworkFilterAppendReadBuffer,
@@ -2300,6 +2320,9 @@ WEAK_STUB(HttpFilterConfigGetLoadShedPoint,
                                                                                {nullptr, 0}))
 WEAK_STUB(HttpFilterConfigDisableHooks,
           envoy_dynamic_module_callback_http_filter_config_disable_hooks(nullptr, 0))
+WEAK_STUB(HttpFilterConfigSetRejectionMessage,
+          envoy_dynamic_module_callback_http_filter_config_set_rejection_message(nullptr,
+                                                                                 {nullptr, 0}))
 WEAK_STUB(HttpGetHeader, envoy_dynamic_module_callback_http_get_header(
                              nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader,
                              {nullptr, 0}, nullptr, 0, nullptr))

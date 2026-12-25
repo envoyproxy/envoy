@@ -157,6 +157,7 @@ RUNTIME_GUARD(envoy_reloadable_features_http1_allow_query_method);
 RUNTIME_GUARD(envoy_reloadable_features_http1_skip_delayed_close_on_idle_drain);
 RUNTIME_GUARD(envoy_reloadable_features_http1_synthesize_websocket_key);
 RUNTIME_GUARD(envoy_reloadable_features_http2_discard_host_header);
+RUNTIME_GUARD(envoy_reloadable_features_http2_exclude_upstream_local_resets_from_control_flood);
 RUNTIME_GUARD(envoy_reloadable_features_http2_fix_goaway_loadshed_point);
 RUNTIME_GUARD(envoy_reloadable_features_http2_flood_protection_active_streams);
 RUNTIME_GUARD(envoy_reloadable_features_http2_include_cookies_in_limits);
@@ -178,6 +179,7 @@ RUNTIME_GUARD(envoy_reloadable_features_incremental_health_transition);
 // transport failure reason to the client side connection and surface them through HTTP/1 and
 // HTTP/2 client codecs and the router on connection resets.
 RUNTIME_GUARD(envoy_reloadable_features_internal_listener_propagate_close_details);
+RUNTIME_GUARD(envoy_reloadable_features_ja3_filter_grease_supported_groups);
 RUNTIME_GUARD(envoy_reloadable_features_ja4_alpn_hex_conversion_fix);
 RUNTIME_GUARD(envoy_reloadable_features_ja4_filter_grease_signature_algorithms);
 RUNTIME_GUARD(envoy_reloadable_features_json_formatter_omit_empty_values);
@@ -197,6 +199,11 @@ RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_local_cluster_preserve_o
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_shadow_mode_no_short_circuit);
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_zero_cost_probe);
 RUNTIME_GUARD(envoy_reloadable_features_match_headers_individually);
+// When enabled, which is the default, HttpRequestQueryParamMatchInput returns AllDataAvailable
+// (NoData()) instead of NotAvailable when request headers are present without a :path header
+// (for example, HTTP/1 CONNECT requests), allowing matcher evaluation to continue to subsequent
+// rules and on_no_match. Disable to restore the previous NotAvailable behavior.
+RUNTIME_GUARD(envoy_reloadable_features_matching_query_params_input_missing_path);
 RUNTIME_GUARD(envoy_reloadable_features_metadata_formatter_only_truncate_string);
 RUNTIME_GUARD(envoy_reloadable_features_mobile_use_network_observer_registry);
 RUNTIME_GUARD(envoy_reloadable_features_network_ext_proc_enforce_processing_mode);
@@ -219,6 +226,16 @@ RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_no_recreate_stream);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_require_route_match);
 RUNTIME_GUARD(envoy_reloadable_features_orca_accept_unpadded_base64);
 RUNTIME_GUARD(envoy_reloadable_features_orca_weight_manager_use_named_metrics_first);
+// When enabled, outlier detection counts the streams that one upstream connection close resets with
+// ConnectionTermination as one locally originated failure instead of one per stream. Disabled by
+// default because success rate and failure percentage detection then lose the failures of the
+// other streams, which count only as connect successes in split mode, and in split mode the connect
+// success of any later stream to the host resets the consecutive count.
+// TODO(#50203): replace the skipped reports with one that each detector counts in its own way,
+// so that success rate and failure percentage detection count every stream a lost connection
+// resets and in split mode a host whose every connection closes while carrying streams still
+// reaches a consecutive local origin failure threshold above 1, then flip to true.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_outlier_detection_count_connection_termination_once);
 RUNTIME_GUARD(envoy_reloadable_features_p384_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_pqc_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_preserve_downstream_keepalive);
@@ -251,6 +268,7 @@ RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
 // re-serialization behavior.
 RUNTIME_GUARD(envoy_reloadable_features_rds_reuse_serialized_route_config);
 RUNTIME_GUARD(envoy_reloadable_features_re2_use_latin1_mode);
+RUNTIME_GUARD(envoy_reloadable_features_release_idle_draining_filter_chains);
 // Reports ECONNABORTED as a connection reset. On TLS sockets this takes effect only while
 // ssl_socket_report_connection_reset is also true.
 RUNTIME_GUARD(envoy_reloadable_features_report_connection_aborted_as_reset);
@@ -509,6 +527,10 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
 // TODO(ggreenway): flip to true once the order of key preference is configurable and QUIC passes
 // the ClientHello to certificate selection. See https://github.com/envoyproxy/envoy/issues/49895.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_key_preference);
+
+// When enabled, Envoy Mobile restarts the DNS cache when the default network becomes available
+// again.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_mobile_restart_dns_cache_on_network_available);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT

@@ -482,6 +482,98 @@ TEST_F(ChainWriterTest, ReusesSchedulableCallbackAcrossBudgetYieldsAndWatermarkP
   EXPECT_EQ(created_schedulable_cbs, 2);
 }
 
+// Once a bridge is detached or has reported an unrecoverable error, ChainWriter::inject() stops
+// emitting and returns CancelledError whether the error occurs before inject(), during yield(),
+// mid-chunk, or while waiting on a watermark or budget callback.
+TEST_F(ChainWriterTest, InjectReturnsCancelledWhenBridgeDetachedOrFailed) {
+  // 1) Already detached before inject().
+  {
+    FakeBridge detached_bridge(*dispatcher_);
+    ChainWriter writer(detached_bridge);
+    detached_bridge.detachFromFilterChain();
+    absl::Status status = absl::UnknownError("pending");
+    Buffer::OwnedImpl data("hello");
+    Coroutine::DetachedHandle handle = Coroutine::launch(
+        writer.inject(data), executor_, [&status](absl::Status s) { status = std::move(s); },
+        Coroutine::StartMode::Inline);
+    drain();
+    EXPECT_THAT(status, HasStatusCode(absl::StatusCode::kCancelled));
+    EXPECT_EQ(detached_bridge.inject_calls_, 0);
+  }
+
+  // 2) Unrecoverable error fires while inject() is suspended in Coroutine::yield().
+  {
+    FakeBridge failing_bridge(*dispatcher_);
+    ChainWriter writer(failing_bridge);
+    absl::Status status = absl::UnknownError("pending");
+    Buffer::OwnedImpl data("hello");
+    Coroutine::DetachedHandle handle = Coroutine::launch(
+        writer.inject(data), executor_, [&status](absl::Status s) { status = std::move(s); },
+        Coroutine::StartMode::Inline);
+    failing_bridge.notifyUnrecoverableError();
+    drain();
+    EXPECT_THAT(status, HasStatusCode(absl::StatusCode::kCancelled));
+    EXPECT_EQ(failing_bridge.inject_calls_, 0);
+  }
+
+  // 3) Unrecoverable error fires after the first chunk while more chunks remain.
+  {
+    FakeBridge mid_fail_bridge(*dispatcher_);
+    ChainWriter writer(mid_fail_bridge);
+    mid_fail_bridge.on_inject_ = [&mid_fail_bridge]() {
+      mid_fail_bridge.notifyUnrecoverableError();
+    };
+    absl::Status status = absl::UnknownError("pending");
+    Buffer::OwnedImpl data(std::string(2 * ChainWriter::WriteChunkSize, 'a'));
+    Coroutine::DetachedHandle handle = Coroutine::launch(
+        writer.inject(data), executor_, [&status](absl::Status s) { status = std::move(s); },
+        Coroutine::StartMode::Inline);
+    drain();
+    EXPECT_THAT(status, HasStatusCode(absl::StatusCode::kCancelled));
+    EXPECT_EQ(mid_fail_bridge.inject_calls_, 1);
+  }
+
+  // 4) Bridge fails while suspended on next-iteration injection budget refill.
+  {
+    FakeBridge budget_fail_bridge(*dispatcher_);
+    ChainWriter writer(budget_fail_bridge);
+    absl::Status status = absl::UnknownError("pending");
+    // 9 chunks exhaust the 8-chunk budget on the first iteration and schedule budget_cb_.
+    budget_fail_bridge.on_inject_ = [&]() {
+      if (budget_fail_bridge.inject_calls_ == 8) {
+        dispatcher_->post([&budget_fail_bridge]() { budget_fail_bridge.detachFromFilterChain(); });
+      }
+    };
+    Buffer::OwnedImpl data(std::string(9 * ChainWriter::WriteChunkSize, 'b'));
+    Coroutine::DetachedHandle handle = Coroutine::launch(
+        writer.inject(data), executor_, [&status](absl::Status s) { status = std::move(s); },
+        Coroutine::StartMode::Inline);
+    drain();
+    EXPECT_THAT(status, HasStatusCode(absl::StatusCode::kCancelled));
+    EXPECT_EQ(budget_fail_bridge.inject_calls_, 8);
+  }
+
+  // 5) Bridge fails / detaches while parked on write high watermark in FilterChainWritable.
+  {
+    FakeBridge watermark_fail_bridge(*dispatcher_);
+    ChainWriter writer(watermark_fail_bridge);
+    watermark_fail_bridge.raiseWriteWatermark();
+    absl::Status status = absl::UnknownError("pending");
+    Buffer::OwnedImpl data("hello");
+    Coroutine::DetachedHandle handle = Coroutine::launch(
+        writer.inject(data), executor_, [&status](absl::Status s) { status = std::move(s); },
+        Coroutine::StartMode::Inline);
+    drain();
+    EXPECT_EQ(status.code(), absl::StatusCode::kUnknown);
+    EXPECT_EQ(watermark_fail_bridge.inject_calls_, 0);
+
+    watermark_fail_bridge.notifyUnrecoverableError();
+    drain();
+    EXPECT_THAT(status, HasStatusCode(absl::StatusCode::kCancelled));
+    EXPECT_EQ(watermark_fail_bridge.inject_calls_, 0);
+  }
+}
+
 } // namespace
 } // namespace AiProtocolManager
 } // namespace HttpFilters

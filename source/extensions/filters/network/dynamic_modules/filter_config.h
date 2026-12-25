@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <optional>
 
@@ -34,6 +35,8 @@ using OnNetworkFilterHttpCalloutDoneType =
 using OnNetworkFilterScheduledType = decltype(&envoy_dynamic_module_on_network_filter_scheduled);
 using OnNetworkFilterConfigScheduledType =
     decltype(&envoy_dynamic_module_on_network_filter_config_scheduled);
+using OnNetworkFilterConfigTimerFiredType =
+    decltype(&envoy_dynamic_module_on_network_filter_config_timer_fired);
 using OnNetworkFilterAboveWriteBufferHighWatermarkType =
     decltype(&envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark);
 using OnNetworkFilterBelowWriteBufferLowWatermarkType =
@@ -107,6 +110,8 @@ public:
   // Optional: modules that don't need scheduling don't need to implement this.
   OnNetworkFilterScheduledType on_network_filter_scheduled_ = nullptr;
   OnNetworkFilterConfigScheduledType on_network_filter_config_scheduled_ = nullptr;
+  // Optional: only modules that create config timers need it.
+  OnNetworkFilterConfigTimerFiredType on_network_filter_config_timer_fired_ = nullptr;
   // Optional: modules that don't need watermark notifications don't need to implement these.
   OnNetworkFilterAboveWriteBufferHighWatermarkType
       on_network_filter_above_write_buffer_high_watermark_ = nullptr;
@@ -182,6 +187,63 @@ private:
  */
 using DynamicModuleNetworkFilterConfigScheduler =
     DynamicModuleScheduler<DynamicModuleNetworkFilterConfig>;
+
+/**
+ * Wraps an Envoy timer created by a module through
+ * envoy_dynamic_module_callback_network_filter_config_timer_new and deleted through
+ * envoy_dynamic_module_callback_network_filter_config_timer_delete.
+ *
+ * The timer runs on the main thread. It only holds a weak reference to the config, so it never
+ * extends the config's lifetime, and its fired callback does nothing once the config is gone.
+ */
+class DynamicModuleNetworkFilterConfigTimer {
+public:
+  DynamicModuleNetworkFilterConfigTimer(std::weak_ptr<DynamicModuleNetworkFilterConfig> config,
+                                        Event::Dispatcher& main_thread_dispatcher)
+      : config_(std::move(config)), main_thread_dispatcher_(main_thread_dispatcher) {}
+
+  // Separated from construction so the timer callback can capture a stable pointer to this object.
+  void setTimer(Event::TimerPtr timer) { timer_ = std::move(timer); }
+
+  // The underlying Envoy timer. Empty when the timer was requested off the main thread.
+  OptRef<Event::Timer> timer() { return makeOptRefFromPtr(timer_.get()); }
+
+  bool configExpired() const { return config_.expired(); }
+  Event::Dispatcher& mainThreadDispatcher() { return main_thread_dispatcher_; }
+
+  // Set by a worker thread that deletes the timer, before it hands the deletion to the main thread.
+  // From then on the timer neither fires nor arms, though it is destroyed only later.
+  void markDeletedOffMainThread() { deleted_off_main_thread_.store(true); }
+  // True once the timer stops firing and arming: its config is gone or a worker deleted it.
+  bool inactive() const { return configExpired() || deleted_off_main_thread_.load(); }
+
+  // Marks the timer as running the module's fired hook, so a delete the hook requests is deferred.
+  void beginFiring() { firing_ = true; }
+  // Ends the fired hook. Returns true if the module deleted the timer meanwhile, in which case the
+  // caller must free it.
+  bool endFiring() {
+    firing_ = false;
+    return delete_pending_;
+  }
+  // Called when the module deletes the timer. Returns true if the caller must free it now, or false
+  // if the deletion is deferred until the fired hook returns, since the module may keep using the
+  // timer reference it was given there. Main thread only.
+  bool requestDelete() {
+    if (firing_) {
+      delete_pending_ = true;
+      return false;
+    }
+    return true;
+  }
+
+private:
+  std::weak_ptr<DynamicModuleNetworkFilterConfig> config_;
+  Event::Dispatcher& main_thread_dispatcher_;
+  Event::TimerPtr timer_;
+  bool firing_ = false;
+  bool delete_pending_ = false;
+  std::atomic<bool> deleted_off_main_thread_{false};
+};
 
 /**
  * Creates a new DynamicModuleNetworkFilterConfig for given configuration.

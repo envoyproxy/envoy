@@ -14,6 +14,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
+#include "source/extensions/dynamic_modules/worker_runtime.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
@@ -50,17 +51,21 @@ void logToDynamicModulesLogger(envoy_dynamic_module_type_log_level level,
   logger.log(source_location, spdlog_level, "{}", message_view);
 }
 
-// Resolve the runtime snapshot for the calling thread, or nullptr when the server context is not
-// installed on this thread. Unlike the main-thread-only callbacks below this does not fail closed:
-// the server context is a thread local singleton that only exists on the main thread, so a call
-// from a worker thread legitimately finds no context and must fall back to the caller's default
-// rather than trip an ENVOY_BUG on every lookup.
+// Resolve the runtime snapshot for the calling thread, or nullptr when no runtime is reachable from
+// it. The server context is a thread local singleton that only exists on the main thread, so a
+// worker reads the runtime the module loader registered for its thread instead. A thread Envoy does
+// not manage has neither, and unlike the main-thread-only callbacks below this does not fail
+// closed: the caller's default is returned rather than an ENVOY_BUG tripped on every lookup.
 Envoy::OptRef<const Envoy::Runtime::Snapshot> currentRuntimeSnapshot() {
   auto context = Envoy::Server::Configuration::ServerFactoryContextInstance::getExisting();
-  if (context == nullptr) {
-    return {};
+  if (context != nullptr) {
+    return context->runtime().snapshot();
   }
-  return context->runtime().snapshot();
+  if (const Envoy::Runtime::Loader* runtime = Envoy::Extensions::DynamicModules::workerRuntime();
+      runtime != nullptr) {
+    return runtime->snapshot();
+  }
+  return {};
 }
 
 } // namespace
@@ -1290,6 +1295,19 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_drain_read_buffer, 
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_drain_write_buffer, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr, size_t)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr,
+          envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr*,
+          envoy_dynamic_module_type_network_filter_buffer_slice_data*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr,
+          envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr*,
+          envoy_dynamic_module_type_network_filter_buffer_slice_data*)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_buffer_slice_delete,
+               envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_prepend_read_buffer, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr,
           envoy_dynamic_module_type_module_buffer)
@@ -1649,6 +1667,22 @@ WEAK_STUB(envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr,
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_scheduler_delete,
                envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr)
+
+WEAK_STUB(envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+          envoy_dynamic_module_callback_network_filter_config_timer_new, nullptr,
+          envoy_dynamic_module_type_network_filter_config_envoy_ptr)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_timer_enable,
+               envoy_dynamic_module_type_network_filter_config_timer_module_ptr, uint64_t)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_timer_disable,
+               envoy_dynamic_module_type_network_filter_config_timer_module_ptr)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_config_timer_enabled, false,
+          envoy_dynamic_module_type_network_filter_config_timer_module_ptr)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_timer_delete,
+               envoy_dynamic_module_type_network_filter_config_timer_module_ptr)
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_scheduler_commit,
                envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr, uint64_t)
@@ -3916,6 +3950,10 @@ WEAK_STUB(envoy_dynamic_module_type_load_shed_point_envoy_ptr,
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_disable_hooks, false,
           envoy_dynamic_module_type_http_filter_config_envoy_ptr, uint64_t)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_set_rejection_message, false,
+          envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+          envoy_dynamic_module_type_module_buffer)
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_listener_filter_set_detected_transport_protocol,
                envoy_dynamic_module_type_listener_filter_envoy_ptr,

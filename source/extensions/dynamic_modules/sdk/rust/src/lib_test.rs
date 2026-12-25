@@ -2130,6 +2130,204 @@ fn test_envoy_dynamic_module_on_network_filter_config_destroy() {
   assert!(DROPPED.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+// Recorded state of the network filter config timer stubs. The timer pointer is a fixed address
+// that the stubs never dereference.
+static MOCK_CONFIG_TIMER_DELAY_MS: std::sync::atomic::AtomicU64 =
+  std::sync::atomic::AtomicU64::new(0);
+static MOCK_CONFIG_TIMER_ENABLED: AtomicBool = AtomicBool::new(false);
+static MOCK_CONFIG_TIMER_DELETED: AtomicBool = AtomicBool::new(false);
+static MOCK_CONFIG_TIMER_BYTE: u8 = 0;
+static CONFIG_TIMER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn reset_config_timer_mocks() {
+  MOCK_CONFIG_TIMER_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+  MOCK_CONFIG_TIMER_ENABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  MOCK_CONFIG_TIMER_DELETED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_config_timer_new(
+  _filter_config_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_config_envoy_ptr,
+) -> abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr {
+  &MOCK_CONFIG_TIMER_BYTE as *const u8 as *mut std::ffi::c_void
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_config_timer_enable(
+  _timer_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+  delay_milliseconds: u64,
+) {
+  MOCK_CONFIG_TIMER_DELAY_MS.store(delay_milliseconds, std::sync::atomic::Ordering::SeqCst);
+  MOCK_CONFIG_TIMER_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_config_timer_disable(
+  _timer_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+) {
+  MOCK_CONFIG_TIMER_ENABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_config_timer_enabled(
+  _timer_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+) -> bool {
+  MOCK_CONFIG_TIMER_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_config_timer_delete(
+  _timer_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+) {
+  MOCK_CONFIG_TIMER_DELETED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn test_network_filter_config_new_timer_enable_disable_drop() {
+  let _guard = CONFIG_TIMER_TEST_LOCK
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  reset_config_timer_mocks();
+  let config = EnvoyNetworkFilterConfigImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let timer = config.new_timer();
+  assert_ne!(timer.id(), 0);
+  assert!(!timer.enabled());
+  timer.enable(std::time::Duration::from_millis(250));
+  assert!(timer.enabled());
+  assert_eq!(
+    MOCK_CONFIG_TIMER_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    250
+  );
+  timer.disable();
+  assert!(!timer.enabled());
+  assert!(!MOCK_CONFIG_TIMER_DELETED.load(std::sync::atomic::Ordering::SeqCst));
+  drop(timer);
+  assert!(MOCK_CONFIG_TIMER_DELETED.load(std::sync::atomic::Ordering::SeqCst));
+  reset_config_timer_mocks();
+}
+
+#[test]
+fn test_network_filter_config_timer_enable_saturates_huge_delay() {
+  let _guard = CONFIG_TIMER_TEST_LOCK
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  reset_config_timer_mocks();
+  let config = EnvoyNetworkFilterConfigImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let timer = config.new_timer();
+  timer.enable(std::time::Duration::from_secs(u64::MAX));
+  assert_eq!(
+    MOCK_CONFIG_TIMER_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    u64::MAX
+  );
+  drop(timer);
+  reset_config_timer_mocks();
+}
+
+#[test]
+fn test_network_filter_config_timer_fired_callback() {
+  let _guard = CONFIG_TIMER_TEST_LOCK
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  reset_config_timer_mocks();
+  static FIRED_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+  static FIRED_CONFIG_ENVOY_PTR: AtomicUsize = AtomicUsize::new(0);
+  struct TestNetworkFilterConfig;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TestNetworkFilterConfig {
+    fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+      Box::new(TestNetworkFilter)
+    }
+
+    fn on_config_timer_fired(
+      &self,
+      envoy_config: &mut EnvoyNetworkFilterConfigImpl,
+      timer: &dyn EnvoyNetworkFilterConfigTimer,
+    ) {
+      FIRED_CONFIG_ENVOY_PTR.store(
+        envoy_config.raw as usize,
+        std::sync::atomic::Ordering::SeqCst,
+      );
+      FIRED_TIMER_ID.store(timer.id(), std::sync::atomic::Ordering::SeqCst);
+      // Re-arming through the non-owning reference keeps the timer periodic.
+      timer.enable(std::time::Duration::from_millis(40));
+    }
+  }
+  struct TestNetworkFilter;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {}
+
+  let new_fn: NewNetworkFilterConfigFunction<EnvoyNetworkFilterConfigImpl, EnvoyNetworkFilterImpl> =
+    |_, _, _| Some(Box::new(TestNetworkFilterConfig));
+  let config_ptr = network::init_network_filter_config(
+    &mut EnvoyNetworkFilterConfigImpl {
+      raw: std::ptr::null_mut(),
+    },
+    "test_name",
+    b"test_config",
+    &new_fn,
+  );
+  let timer_ptr = &MOCK_CONFIG_TIMER_BYTE as *const u8 as *mut std::ffi::c_void;
+  let config_envoy_ptr = 0x1234usize as *mut std::ffi::c_void;
+  envoy_dynamic_module_on_network_filter_config_timer_fired(
+    config_envoy_ptr,
+    config_ptr,
+    timer_ptr,
+  );
+  assert_eq!(
+    FIRED_TIMER_ID.load(std::sync::atomic::Ordering::SeqCst),
+    timer_ptr as usize
+  );
+  // The hook gets the Envoy config handle, so it can emit metrics or create timers.
+  assert_eq!(
+    FIRED_CONFIG_ENVOY_PTR.load(std::sync::atomic::Ordering::SeqCst),
+    config_envoy_ptr as usize
+  );
+  assert!(MOCK_CONFIG_TIMER_ENABLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert_eq!(
+    MOCK_CONFIG_TIMER_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    40
+  );
+  // The non-owning reference must not delete the timer.
+  assert!(!MOCK_CONFIG_TIMER_DELETED.load(std::sync::atomic::Ordering::SeqCst));
+  unsafe {
+    envoy_dynamic_module_on_network_filter_config_destroy(config_ptr);
+  }
+  reset_config_timer_mocks();
+}
+
+#[test]
+fn test_network_filter_config_timer_fired_default_is_noop() {
+  struct TestNetworkFilterConfig;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TestNetworkFilterConfig {
+    fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+      Box::new(TestNetworkFilter)
+    }
+  }
+  struct TestNetworkFilter;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {}
+
+  let new_fn: NewNetworkFilterConfigFunction<EnvoyNetworkFilterConfigImpl, EnvoyNetworkFilterImpl> =
+    |_, _, _| Some(Box::new(TestNetworkFilterConfig));
+  let config_ptr = network::init_network_filter_config(
+    &mut EnvoyNetworkFilterConfigImpl {
+      raw: std::ptr::null_mut(),
+    },
+    "test_name",
+    b"test_config",
+    &new_fn,
+  );
+  envoy_dynamic_module_on_network_filter_config_timer_fired(
+    std::ptr::null_mut(),
+    config_ptr,
+    std::ptr::null_mut(),
+  );
+  unsafe {
+    envoy_dynamic_module_on_network_filter_config_destroy(config_ptr);
+  }
+}
+
 #[test]
 fn test_envoy_dynamic_module_on_network_filter_new_destroy() {
   static DROPPED: AtomicBool = AtomicBool::new(false);
@@ -4220,6 +4418,185 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_enable_write_buff
   }
   MOCK_WRITE_BUFFER_DRAINED_EVENTS_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
   true
+}
+
+// The buffer slice stubs hand out each queued slice as a boxed `Vec<u8>`, from one queue per
+// buffer, and record the bytes of every slice they free. A test may free a slice on another
+// thread, so the record is process-wide, and each test looks only for bytes no other test uses.
+thread_local! {
+  static MOCK_READ_BUFFER_SLICES: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>> =
+    const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+  static MOCK_WRITE_BUFFER_SLICES: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>> =
+    const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+static MOCK_DELETED_BUFFER_SLICES: std::sync::Mutex<Vec<Vec<u8>>> =
+  std::sync::Mutex::new(Vec::new());
+// No test deletes a null slice on purpose, so a count above zero means a slice that Envoy did not
+// hand over reached the delete.
+static MOCK_NULL_BUFFER_SLICE_DELETES: std::sync::atomic::AtomicUsize =
+  std::sync::atomic::AtomicUsize::new(0);
+
+fn mock_buffer_slices_deleted(bytes: &[u8]) -> usize {
+  MOCK_DELETED_BUFFER_SLICES
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .iter()
+    .filter(|deleted| deleted.as_slice() == bytes)
+    .count()
+}
+
+fn mock_take_front_slice(
+  queue: &'static std::thread::LocalKey<std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>>,
+  slice_out: *mut abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+  data: *mut abi::envoy_dynamic_module_type_network_filter_buffer_slice_data,
+) -> bool {
+  let Some(bytes) = queue.with(|slices| slices.borrow_mut().pop_front()) else {
+    return false;
+  };
+  let mut slice = Box::new(bytes);
+  unsafe {
+    (*data).ptr = slice.as_mut_ptr() as *mut _;
+    (*data).length = slice.len();
+  }
+  unsafe {
+    *slice_out =
+      Box::into_raw(slice) as abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr;
+  }
+  true
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  slice: *mut abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+  data: *mut abi::envoy_dynamic_module_type_network_filter_buffer_slice_data,
+) -> bool {
+  mock_take_front_slice(&MOCK_READ_BUFFER_SLICES, slice, data)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  slice: *mut abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+  data: *mut abi::envoy_dynamic_module_type_network_filter_buffer_slice_data,
+) -> bool {
+  mock_take_front_slice(&MOCK_WRITE_BUFFER_SLICES, slice, data)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_buffer_slice_delete(
+  slice: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+) {
+  // Envoy ignores a null slice, and so does the mock.
+  if slice.is_null() {
+    MOCK_NULL_BUFFER_SLICE_DELETES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    return;
+  }
+  let slice = unsafe { Box::from_raw(slice as *mut Vec<u8>) };
+  MOCK_DELETED_BUFFER_SLICES
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .push(*slice);
+}
+
+#[test]
+fn test_take_read_buffer_front_slice() {
+  MOCK_READ_BUFFER_SLICES.with(|slices| {
+    let mut slices = slices.borrow_mut();
+    slices.push_back(b"owned-slice-first".to_vec());
+    slices.push_back(b"owned-slice-second".to_vec());
+  });
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+
+  // The write buffer's queue is untouched, so a take that reached the wrong buffer fails here.
+  MOCK_WRITE_BUFFER_SLICES.with(|slices| slices.borrow_mut().push_back(b"not-read".to_vec()));
+  let mut first = filter.take_read_buffer_front_slice().unwrap();
+  assert_eq!(&*first, b"owned-slice-first");
+  first[0] = b'O';
+  assert_eq!(first.as_ref(), b"Owned-slice-first");
+  let second = filter.take_read_buffer_front_slice().unwrap();
+  assert_eq!(&*second, b"owned-slice-second");
+  assert!(filter.take_read_buffer_front_slice().is_none());
+  assert_eq!(
+    MOCK_WRITE_BUFFER_SLICES.with(|slices| slices.borrow_mut().pop_front()),
+    Some(b"not-read".to_vec())
+  );
+
+  drop(first);
+  assert_eq!(mock_buffer_slices_deleted(b"Owned-slice-first"), 1);
+  assert_eq!(mock_buffer_slices_deleted(b"owned-slice-second"), 0);
+
+  // The slice moves to another thread and is freed there, once.
+  std::thread::spawn(move || drop(second)).join().unwrap();
+  assert_eq!(mock_buffer_slices_deleted(b"owned-slice-second"), 1);
+}
+
+#[test]
+fn test_take_write_buffer_front_slice() {
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  assert!(filter.take_write_buffer_front_slice().is_none());
+
+  MOCK_WRITE_BUFFER_SLICES.with(|slices| slices.borrow_mut().push_back(b"owned-write".to_vec()));
+  MOCK_READ_BUFFER_SLICES.with(|slices| slices.borrow_mut().push_back(b"not-written".to_vec()));
+  let slice = filter.take_write_buffer_front_slice().unwrap();
+  assert_eq!(
+    MOCK_READ_BUFFER_SLICES.with(|slices| slices.borrow_mut().pop_front()),
+    Some(b"not-written".to_vec())
+  );
+  assert_eq!(&*slice, b"owned-write");
+  assert_eq!(format!("{slice:?}"), "EnvoyBufferSlice { length: 11 }");
+  drop(slice);
+  assert_eq!(mock_buffer_slices_deleted(b"owned-write"), 1);
+}
+
+#[test]
+fn test_buffer_slice_with_no_bytes() {
+  // Envoy never hands over an empty slice, but one with a null pointer must still not reach
+  // `from_raw_parts`.
+  let raw = Box::into_raw(Box::new(b"".to_vec()))
+    as abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr;
+  // SAFETY: `raw` is a boxed `Vec<u8>` the mock delete frees, and `data` describes no bytes.
+  let mut slice = unsafe {
+    EnvoyBufferSlice::from_raw(
+      raw,
+      abi::envoy_dynamic_module_type_network_filter_buffer_slice_data {
+        ptr: std::ptr::null_mut(),
+        length: 0,
+      },
+    )
+  }
+  .unwrap();
+  assert!(slice.is_empty());
+  assert!(slice.as_mut().is_empty());
+}
+
+#[test]
+fn test_buffer_slice_for_test_owns_its_bytes() {
+  let mut envoy_filter = MockEnvoyNetworkFilter::new();
+  envoy_filter
+    .expect_take_read_buffer_front_slice()
+    .times(1)
+    .returning(|| Some(EnvoyBufferSlice::new_for_test(b"mocked".to_vec())));
+  let mut slice = envoy_filter.take_read_buffer_front_slice().unwrap();
+  slice.make_ascii_uppercase();
+  assert_eq!(&*slice, b"MOCKED");
+  // Dropping it frees the test bytes and never reaches the Envoy delete, which would get the null
+  // slice the test value carries.
+  drop(slice);
+  assert_eq!(
+    MOCK_NULL_BUFFER_SLICE_DELETES.load(std::sync::atomic::Ordering::SeqCst),
+    0
+  );
+}
+
+#[test]
+fn test_buffer_slice_is_send_and_sync() {
+  fn assert_send_sync<T: Send + Sync + 'static>() {}
+  assert_send_sync::<EnvoyBufferSlice>();
 }
 
 // =============================================================================
@@ -18654,6 +19031,28 @@ pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_disable_hooks
   hooks != u64::MAX
 }
 
+// The calls the HTTP filter config set rejection message stub received on this test's thread.
+thread_local! {
+  static HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS: std::cell::RefCell<Vec<(usize, String)>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Accepts any message but one, so the test sees both results pass through.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+  filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+  rejection_message: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  let message = module_buffer_to_string(rejection_message);
+  let recorded = message != "late";
+  HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS.with(|calls| {
+    calls
+      .borrow_mut()
+      .push((filter_config_envoy_ptr as usize, message));
+  });
+  recorded
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
   filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
@@ -18718,6 +19117,24 @@ fn test_http_filter_config_disable_hooks() {
     *HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS.lock().unwrap(),
     vec![(0x5eed, 0x3f), (0x5eed, u64::MAX)]
   );
+}
+
+// The SDK passes the message and the result through as they are.
+#[test]
+fn test_http_filter_config_set_rejection_message() {
+  let raw_ptr = 0x5eed as abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr;
+  let mut config = EnvoyHttpFilterConfigImpl { raw_ptr };
+  assert!(config.set_rejection_message("invalid directive at line 3"));
+  assert!(!config.set_rejection_message("late"));
+  HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS.with(|calls| {
+    assert_eq!(
+      *calls.borrow(),
+      vec![
+        (0x5eed, "invalid directive at line 3".to_string()),
+        (0x5eed, "late".to_string()),
+      ]
+    );
+  });
 }
 
 #[test]

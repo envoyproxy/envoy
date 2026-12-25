@@ -129,7 +129,8 @@ Alternatively the trace context can be manually propagated by the service:
   :ref:`config_http_conn_man_headers_x-b3-flags`). The :ref:`config_http_conn_man_headers_x-b3-sampled`
   header can also be supplied by an external client to either enable or disable tracing for a particular
   request. In addition, the single :ref:`config_http_conn_man_headers_b3` header propagation format is
-  supported, which is a more compressed format.
+  supported, which is a more compressed format. In both formats, use only hexadecimal digits for
+  trace, span, and parent span IDs. Omit the ``0x`` prefix.
 
   The Zipkin tracer can optionally be configured to support both B3 and W3C trace context formats
   for improved interoperability. This is controlled by the

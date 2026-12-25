@@ -60,6 +60,7 @@ envoy_cc_library(
         "//envoy/runtime:runtime_interface",
         "//envoy/server/overload:thread_local_overload_state",
         "//source/common/common:interval_value",
+        "@abseil-cpp//absl/container:flat_hash_set",
     ],
 )
 

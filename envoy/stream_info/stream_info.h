@@ -1185,6 +1185,36 @@ public:
   virtual void setShouldSchemeMatchUpstream(bool should_match_upstream) PURE;
 
   /**
+   * Checked by the router filter when deciding whether to buffer and replay the request body in
+   * FilterManager::decodingBuffer() for retries and internal redirects.
+   * @return bool true if a downstream or upstream HTTP filter owns request body buffering across
+   * retries and the router should skip buffering and replaying the request body.
+   */
+  virtual bool shouldDisableRequestBodyBuffering() const { return false; }
+
+  /**
+   * Called by a downstream or upstream HTTP filter during request header decoding (before
+   * Router::Filter::decodeData() runs on Attempt 1) to opt out of router-managed request body
+   * buffering for retries and internal redirects.
+   *
+   * When enabled:
+   * - The router does not buffer request body chunks in FilterManager::decodingBuffer() for
+   *   retries or internal redirects, and retries do not replay decodingBuffer().
+   * - Retries are only initiated after downstream end-of-stream has been observed (mid-upload
+   *   upstream failures fail closed without retrying).
+   * - Internal redirects are skipped if any request body bytes were received without router
+   *   buffering (requests without a body can still redirect).
+   *
+   * Warning: if this is enabled and a target cluster on retry (including any cluster selected via
+   * RetryPolicy::refreshClusterOnRetry()) does not have an upstream HTTP filter that replays the
+   * request body (via addDecodedData() or injectDecodedDataToFilterChain()), the request body will
+   * be silently dropped on retry.
+   *
+   * @param disable true to disable router request body buffering for this stream.
+   */
+  virtual void setShouldDisableRequestBodyBuffering(bool) {}
+
+  /**
    * Checked by streams after finishing serving the request.
    * @return bool true if the connection should be drained once this stream has
    * finished sending and receiving.

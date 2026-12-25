@@ -97,6 +97,17 @@ pub trait EnvoyNetworkFilterConfig {
   /// of the filter bypasses the overload manager. Filters of a filter chain that FCDS delivers do
   /// not see the bypass and get the load shed point.
   fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
+
+  /// Create a timer on the main thread. The timer is created disarmed; call
+  /// [`EnvoyNetworkFilterConfigTimer::enable`] to arm it. When it fires,
+  /// [`NetworkFilterConfig::on_config_timer_fired`] is called on the main thread as long as the
+  /// filter configuration is still alive.
+  ///
+  /// This must only be called on the main thread, e.g. while the filter configuration is being
+  /// created or from [`NetworkFilterConfig::on_config_timer_fired`]. Dropping the returned handle
+  /// destroys the timer. See [`EnvoyNetworkFilterConfigTimer`] for the threads it may be dropped
+  /// on.
+  fn new_timer(&self) -> Box<dyn EnvoyNetworkFilterConfigTimer>;
 }
 
 /// The trait that represents the configuration for an Envoy network filter configuration.
@@ -119,6 +130,24 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
   ///
   /// See [`EnvoyNetworkFilterConfig::new_config_scheduler`] for more details on how to use this.
   fn on_config_scheduled(&self, _event_id: u64) {}
+
+  /// This is called on the main thread when a timer created by
+  /// [`EnvoyNetworkFilterConfig::new_timer`] fires.
+  ///
+  /// * `envoy_config` can be used to interact with the underlying Envoy filter config object, for
+  ///   example to emit the metrics defined on it or to create another timer.
+  /// * `timer` is a non-owning reference to the timer that fired.
+  ///
+  /// The timer is one-shot: re-arm it with [`EnvoyNetworkFilterConfigTimer::enable`] for periodic
+  /// behavior, or stop it with [`EnvoyNetworkFilterConfigTimer::disable`]. Use
+  /// [`EnvoyNetworkFilterConfigTimer::id`] to tell which timer fired when the config owns several.
+  /// The default implementation does nothing.
+  fn on_config_timer_fired(
+    &self,
+    _envoy_config: &mut EnvoyNetworkFilterConfigImpl,
+    _timer: &dyn EnvoyNetworkFilterConfigTimer,
+  ) {
+  }
 }
 
 /// The trait that corresponds to an Envoy network filter for each TCP connection
@@ -288,8 +317,7 @@ pub trait EnvoyNetworkFilter {
   /// of the connection.
   fn get_read_buffer_chunks<'a>(&'a mut self) -> (Vec<EnvoyBuffer<'a>>, usize);
 
-  /// Get the write buffer chunks. This is valid after the first on_write callback for the lifetime
-  /// of the connection.
+  /// Get the write buffer chunks. This is valid only during [`NetworkFilter::on_write`].
   fn get_write_buffer_chunks<'a>(&'a mut self) -> (Vec<EnvoyBuffer<'a>>, usize);
 
   /// Drain bytes from the beginning of the read buffer.
@@ -297,6 +325,39 @@ pub trait EnvoyNetworkFilter {
 
   /// Drain bytes from the beginning of the write buffer.
   fn drain_write_buffer(&mut self, length: usize);
+
+  /// Take ownership of the first slice of the read buffer. The bytes leave the buffer, as a drain
+  /// of the same length would, and the returned [`EnvoyBufferSlice`] owns them until it is
+  /// dropped. Call this until it returns `None` to take the whole buffer.
+  ///
+  /// A slice with its own storage, such as one the default socket or TLS reads into, moves
+  /// without a copy. A slice backed by a buffer fragment, such as an external fragment or a read
+  /// from the io_uring socket, is copied into a new slice first. Envoy chooses where one slice ends
+  /// and the next begins, and the slice a take returns is the first chunk
+  /// [`EnvoyNetworkFilter::get_read_buffer_chunks`] reports. Handing the bytes back to Envoy, such
+  /// as with [`EnvoyNetworkFilter::write`], copies them.
+  ///
+  /// Taking bytes lowers the buffer as a drain does, so it can re-enable reading, and neither the
+  /// connection's buffer limit nor a stream's memory account counts what the filter keeps, so
+  /// bound it. A filter that keeps read slices can call [`EnvoyNetworkFilter::read_disable`] until
+  /// it drops some. A slice keeps the whole allocation behind it, which is 16 KiB for a socket or
+  /// TLS read even of one byte, whole 4 KiB pages for a copied fragment, and can be far larger than
+  /// its bytes when a filter or a codec added them in one block that was partly drained since. The
+  /// filter sees only the bytes, so a filter that bounds its memory closely copies the bytes it
+  /// keeps out and drops the slices.
+  ///
+  /// This is valid wherever [`EnvoyNetworkFilter::get_read_buffer_chunks`] is.
+  fn take_read_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;
+
+  /// Take ownership of the first slice of the write buffer, as
+  /// [`EnvoyNetworkFilter::take_read_buffer_front_slice`] does for the read buffer. The write
+  /// buffer exists only during [`NetworkFilter::on_write`], so this returns `None` outside it. A
+  /// take runs the slice's drain trackers as a drain does, so the codec that wrote the bytes counts
+  /// them as sent, such as for its flood protection, while the filter still holds them. Kept write
+  /// slices never reach the connection's write buffer either, so its high watermark does not pause
+  /// the writer, and a filter that keeps them stops taking once it holds its budget, or closes the
+  /// connection.
+  fn take_write_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice>;
 
   /// Prepend data to the beginning of the read buffer.
   fn prepend_read_buffer(&mut self, data: &[u8]);
@@ -948,6 +1009,104 @@ fn saturating_millis(delay: std::time::Duration) -> u64 {
   u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Owning implementation of [`EnvoyNetworkFilterConfigTimer`]. Calls `config_timer_delete` on
+/// drop.
+struct EnvoyNetworkFilterConfigTimerImpl {
+  raw_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+}
+
+// SAFETY: The raw pointer is only used to call the Envoy callbacks, which are main thread only
+// except for the delete, which Envoy posts to the main thread when called from a worker.
+unsafe impl Send for EnvoyNetworkFilterConfigTimerImpl {}
+unsafe impl Sync for EnvoyNetworkFilterConfigTimerImpl {}
+
+impl Drop for EnvoyNetworkFilterConfigTimerImpl {
+  fn drop(&mut self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_delete(self.raw_ptr);
+    }
+  }
+}
+
+impl EnvoyNetworkFilterConfigTimer for EnvoyNetworkFilterConfigTimerImpl {
+  fn id(&self) -> usize {
+    self.raw_ptr as usize
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_enable(
+        self.raw_ptr,
+        saturating_millis(delay),
+      );
+    }
+  }
+
+  fn disable(&self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_disable(self.raw_ptr);
+    }
+  }
+
+  fn enabled(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_network_filter_config_timer_enabled(self.raw_ptr) }
+  }
+}
+
+/// Non-owning reference to a config timer, used in the
+/// [`NetworkFilterConfig::on_config_timer_fired`] callback. Does NOT call `config_timer_delete` on
+/// drop.
+struct EnvoyNetworkFilterConfigTimerRef {
+  raw_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+}
+
+// SAFETY: The reference is only used on the main thread inside the fired hook.
+unsafe impl Send for EnvoyNetworkFilterConfigTimerRef {}
+unsafe impl Sync for EnvoyNetworkFilterConfigTimerRef {}
+
+impl EnvoyNetworkFilterConfigTimer for EnvoyNetworkFilterConfigTimerRef {
+  fn id(&self) -> usize {
+    self.raw_ptr as usize
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_enable(
+        self.raw_ptr,
+        saturating_millis(delay),
+      );
+    }
+  }
+
+  fn disable(&self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_timer_disable(self.raw_ptr);
+    }
+  }
+
+  fn enabled(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_network_filter_config_timer_enabled(self.raw_ptr) }
+  }
+}
+
+impl EnvoyNetworkFilterConfigTimer for Box<dyn EnvoyNetworkFilterConfigTimer> {
+  fn id(&self) -> usize {
+    (**self).id()
+  }
+
+  fn enable(&self, delay: std::time::Duration) {
+    (**self).enable(delay);
+  }
+
+  fn disable(&self) {
+    (**self).disable();
+  }
+
+  fn enabled(&self) -> bool {
+    (**self).enabled()
+  }
+}
+
 /// Owning implementation of [`EnvoyNetworkFilterTimer`]. Calls `timer_delete` on drop.
 struct EnvoyNetworkFilterTimerImpl {
   raw_ptr: abi::envoy_dynamic_module_type_network_filter_timer_module_ptr,
@@ -1041,6 +1200,45 @@ impl EnvoyNetworkFilterScheduler for Box<dyn EnvoyNetworkFilterScheduler> {
   fn commit(&self, event_id: u64) {
     (**self).commit(event_id);
   }
+}
+
+/// A timer handle on the main thread event loop, created via
+/// [`EnvoyNetworkFilterConfig::new_timer`].
+///
+/// The timer fires by calling [`NetworkFilterConfig::on_config_timer_fired`]. `enable`, `disable`
+/// and `enabled` must be called on the main thread, e.g. from that hook. The handle is `Send +
+/// Sync` only so it can be stored in a [`NetworkFilterConfig`], which worker threads share. Calling
+/// these methods from a worker thread, e.g. in [`NetworkFilterConfig::new_network_filter`], is an
+/// Envoy bug: it aborts debug builds and does nothing in release builds.
+///
+/// Dropping the owning handle destroys the underlying Envoy timer. Drop it only on a thread Envoy
+/// created, the main thread or a worker thread. From a worker thread, Envoy posts the destruction
+/// to the main thread. A fire that hasn't started when the handle is dropped never reaches the
+/// hook, even before that destruction runs, while one already under way may still call it once.
+/// Never drop it on a thread the module spawned, since that thread can outlive Envoy's main thread
+/// dispatcher.
+///
+/// The non-owning reference passed to [`NetworkFilterConfig::on_config_timer_fired`] does not
+/// destroy the timer. If the config drops the owning handle from inside that hook, Envoy defers the
+/// destruction until the hook returns, so the reference stays usable until then. Each timer has a
+/// unique [`id`](EnvoyNetworkFilterConfigTimer::id) stable for its lifetime.
+#[cfg_attr(any(test, feature = "mock"), automock)]
+pub trait EnvoyNetworkFilterConfigTimer: Send + Sync {
+  /// Returns a unique opaque identifier for this timer, stable for its lifetime. Lets a config with
+  /// multiple timers identify which one fired in [`NetworkFilterConfig::on_config_timer_fired`].
+  fn id(&self) -> usize;
+
+  /// Enable the timer with the given delay. If already enabled, it is reset to the new delay. A
+  /// delay beyond what fits in `u64` milliseconds saturates, and Envoy clamps delays longer than
+  /// 365 days. Once the filter configuration has been destroyed this has no effect.
+  fn enable(&self, delay: std::time::Duration);
+
+  /// Disable the timer without destroying it. It can be re-enabled later.
+  fn disable(&self);
+
+  /// Check whether the timer is currently armed. It is always `false` once the filter
+  /// configuration has been destroyed.
+  fn enabled(&self) -> bool;
 }
 
 /// This represents a thread-safe object that can be used to schedule a generic event to the
@@ -1249,6 +1447,12 @@ impl EnvoyNetworkFilterConfig for EnvoyNetworkFilterConfigImpl {
     }
   }
 
+  fn new_timer(&self) -> Box<dyn EnvoyNetworkFilterConfigTimer> {
+    let raw_ptr =
+      unsafe { abi::envoy_dynamic_module_callback_network_filter_config_timer_new(self.raw) };
+    Box::new(EnvoyNetworkFilterConfigTimerImpl { raw_ptr })
+  }
+
   fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
     new_load_shed_point(unsafe {
       abi::envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
@@ -1256,6 +1460,134 @@ impl EnvoyNetworkFilterConfig for EnvoyNetworkFilterConfigImpl {
         str_to_module_buffer(name),
       )
     })
+  }
+}
+
+/// A slice of bytes taken out of a network filter's read or write buffer with
+/// [`EnvoyNetworkFilter::take_read_buffer_front_slice`] or
+/// [`EnvoyNetworkFilter::take_write_buffer_front_slice`]. Envoy allocated it, and the module owns
+/// it, so dropping it returns the memory to Envoy.
+///
+/// It refers to nothing else of Envoy's, so it can outlive the filter and its connection, and it
+/// can be sent to and dropped on any thread.
+pub struct EnvoyBufferSlice {
+  raw: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+  data: *mut u8,
+  length: usize,
+  // Chosen where the slice is built, so only a slice from Envoy names the Envoy delete symbol and
+  // a module's tests that build one with `new_for_test` link without Envoy.
+  release: unsafe fn(&mut EnvoyBufferSlice),
+}
+
+/// Frees a slice Envoy handed over.
+///
+/// # Safety
+/// `slice.raw` is a slice Envoy returned from a take callback that nothing has deleted yet.
+unsafe fn release_envoy_slice(slice: &mut EnvoyBufferSlice) {
+  unsafe { abi::envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice.raw) }
+}
+
+/// Frees the bytes `EnvoyBufferSlice::new_for_test` leaked.
+///
+/// # Safety
+/// `slice.data` and `slice.length` describe the boxed slice `new_for_test` leaked.
+#[cfg(any(test, feature = "mock"))]
+unsafe fn release_test_slice(slice: &mut EnvoyBufferSlice) {
+  drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(slice.data, slice.length)) });
+}
+
+// SAFETY: Envoy hands over a slice whose drain trackers have run and whose memory account has been
+// credited, so the slice is plain heap memory that only this value refers to, and
+// `envoy_dynamic_module_callback_network_filter_buffer_slice_delete` may run on any thread.
+unsafe impl Send for EnvoyBufferSlice {}
+// SAFETY: A shared reference only reads the bytes, which nothing else writes.
+unsafe impl Sync for EnvoyBufferSlice {}
+
+impl EnvoyBufferSlice {
+  /// Wraps a slice Envoy returned from a take callback, or returns `None` for a null slice.
+  ///
+  /// # Safety
+  /// A non-null `raw` is a slice a take callback returned that nothing has deleted yet, and `data`
+  /// describes that slice's bytes. The returned value deletes `raw` when it is dropped.
+  pub(crate) unsafe fn from_raw(
+    raw: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+    data: abi::envoy_dynamic_module_type_network_filter_buffer_slice_data,
+  ) -> Option<Self> {
+    if raw.is_null() {
+      return None;
+    }
+    Some(Self {
+      raw,
+      data: data.ptr as *mut u8,
+      length: data.length,
+      release: release_envoy_slice,
+    })
+  }
+
+  /// Builds a slice that owns `bytes` instead of Envoy memory, so a test can return one from a
+  /// mocked [`EnvoyNetworkFilter::take_read_buffer_front_slice`]. Dropping it frees `bytes`.
+  #[cfg(any(test, feature = "mock"))]
+  pub fn new_for_test(bytes: Vec<u8>) -> Self {
+    let bytes = Box::into_raw(bytes.into_boxed_slice());
+    Self {
+      raw: std::ptr::null_mut(),
+      data: bytes as *mut u8,
+      length: bytes.len(),
+      release: release_test_slice,
+    }
+  }
+}
+
+impl std::ops::Deref for EnvoyBufferSlice {
+  type Target = [u8];
+
+  fn deref(&self) -> &[u8] {
+    // Not `ffi_helpers::slice_from_raw_or_empty`, which logs through Envoy, so a module's tests
+    // that read a `new_for_test` slice would fail to link without Envoy.
+    if self.data.is_null() || self.length == 0 {
+      return &[];
+    }
+    // SAFETY: `length` bytes at `data` stay alive until `release` runs in `drop`, whether Envoy or
+    // `new_for_test` allocated them.
+    unsafe { std::slice::from_raw_parts(self.data, self.length) }
+  }
+}
+
+impl std::ops::DerefMut for EnvoyBufferSlice {
+  fn deref_mut(&mut self) -> &mut [u8] {
+    if self.data.is_null() || self.length == 0 {
+      return &mut [];
+    }
+    // SAFETY: The bytes stay alive as `Deref` states. They are writable and nothing but this value
+    // refers to them, as the `Send` impl states, and `&mut self` makes this the only reference.
+    unsafe { std::slice::from_raw_parts_mut(self.data, self.length) }
+  }
+}
+
+impl AsRef<[u8]> for EnvoyBufferSlice {
+  fn as_ref(&self) -> &[u8] {
+    self
+  }
+}
+
+impl AsMut<[u8]> for EnvoyBufferSlice {
+  fn as_mut(&mut self) -> &mut [u8] {
+    self
+  }
+}
+
+impl std::fmt::Debug for EnvoyBufferSlice {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("EnvoyBufferSlice")
+      .field("length", &self.length)
+      .finish()
+  }
+}
+
+impl Drop for EnvoyBufferSlice {
+  fn drop(&mut self) {
+    // SAFETY: `release` matches how this slice was built, and drop runs it exactly once.
+    unsafe { (self.release)(self) }
   }
 }
 
@@ -1300,6 +1632,42 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
     unsafe {
       abi::envoy_dynamic_module_callback_network_filter_drain_write_buffer(self.raw, length);
     }
+  }
+
+  fn take_read_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice> {
+    let mut raw = std::ptr::null_mut();
+    let mut data = abi::envoy_dynamic_module_type_network_filter_buffer_slice_data {
+      ptr: std::ptr::null_mut(),
+      length: 0,
+    };
+    let taken = unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+        self.raw, &mut raw, &mut data,
+      )
+    };
+    if !taken {
+      return None;
+    }
+    // SAFETY: The take returned true, so `raw` is a slice nothing has deleted and `data` its bytes.
+    unsafe { EnvoyBufferSlice::from_raw(raw, data) }
+  }
+
+  fn take_write_buffer_front_slice(&mut self) -> Option<EnvoyBufferSlice> {
+    let mut raw = std::ptr::null_mut();
+    let mut data = abi::envoy_dynamic_module_type_network_filter_buffer_slice_data {
+      ptr: std::ptr::null_mut(),
+      length: 0,
+    };
+    let taken = unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+        self.raw, &mut raw, &mut data,
+      )
+    };
+    if !taken {
+      return None;
+    }
+    // SAFETY: The take returned true, so `raw` is a slice nothing has deleted and `data` its bytes.
+    unsafe { EnvoyBufferSlice::from_raw(raw, data) }
   }
 
   fn prepend_read_buffer(&mut self, data: &[u8]) {
@@ -2620,6 +2988,26 @@ ffi_export! {
       unsafe { &**raw }
     };
     filter_config.on_config_scheduled(event_id);
+  }
+}
+
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_config_timer_fired(
+    filter_config_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_config_envoy_ptr,
+    filter_config_module_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
+    timer_ptr: abi::envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+  ) {
+    let filter_config = {
+      let raw =
+        filter_config_module_ptr as *const *const dyn NetworkFilterConfig<EnvoyNetworkFilterImpl>;
+      unsafe { &**raw }
+    };
+    // Non-owning reference so the config can re-arm the timer it already owns.
+    let timer_ref = EnvoyNetworkFilterConfigTimerRef { raw_ptr: timer_ptr };
+    filter_config.on_config_timer_fired(
+      &mut EnvoyNetworkFilterConfigImpl::new(filter_config_envoy_ptr),
+      &timer_ref,
+    );
   }
 }
 

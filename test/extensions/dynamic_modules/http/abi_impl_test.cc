@@ -17,9 +17,11 @@
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/registry/registry.h"
 
+#include "source/common/memory/stats.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stats/allocator.h"
+#include "source/common/stats/isolated_store_impl.h"
 #include "source/common/stats/thread_local_store.h"
 #include "source/common/thread_local/thread_local_impl.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
@@ -4537,6 +4539,100 @@ TEST(ABIImpl, Stats) {
   EXPECT_EQ(result, envoy_dynamic_module_type_metrics_result_Frozen);
 }
 
+// A labeled record encodes its label values for that call alone, so recording the same labels many
+// times on one filter does not grow the heap once the metrics exist. The second label value is too
+// long for the per thread child cache, so every record resolves its child through the stats store.
+TEST(ABIImpl, LabeledStatsDoNotGrowWithRecords) {
+  Stats::IsolatedStoreImpl stats_store;
+  Stats::Scope& stats_scope = *stats_store.rootScope();
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto filter_config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  DynamicModuleHttpFilter filter{filter_config, stats_scope.symbolTable(), 0};
+
+  const std::string first_label{"first_label"};
+  const std::string second_label{"second_label"};
+  std::vector<envoy_dynamic_module_type_module_buffer> label_names = {
+      {const_cast<char*>(first_label.data()), first_label.size()},
+      {const_cast<char*>(second_label.data()), second_label.size()},
+  };
+  const std::string counter_name{"labeled_counter"};
+  const std::string gauge_name{"labeled_gauge"};
+  const std::string histogram_name{"labeled_histogram"};
+  size_t counter_id;
+  size_t gauge_id;
+  size_t histogram_id;
+  ASSERT_EQ(envoy_dynamic_module_callback_http_filter_config_define_counter(
+                filter_config.get(), {counter_name.data(), counter_name.size()}, label_names.data(),
+                label_names.size(), &counter_id),
+            envoy_dynamic_module_type_metrics_result_Success);
+  ASSERT_EQ(envoy_dynamic_module_callback_http_filter_config_define_gauge(
+                filter_config.get(), {gauge_name.data(), gauge_name.size()}, label_names.data(),
+                label_names.size(), &gauge_id),
+            envoy_dynamic_module_type_metrics_result_Success);
+  ASSERT_EQ(envoy_dynamic_module_callback_http_filter_config_define_histogram(
+                filter_config.get(), {histogram_name.data(), histogram_name.size()},
+                label_names.data(), label_names.size(), &histogram_id),
+            envoy_dynamic_module_type_metrics_result_Success);
+
+  const std::string first_value{"first_value"};
+  const std::string second_value(ThreadLocalMetricVecCache::MaxKeyLength, 'v');
+  std::vector<envoy_dynamic_module_type_module_buffer> label_values = {
+      {const_cast<char*>(first_value.data()), first_value.size()},
+      {const_cast<char*>(second_value.data()), second_value.size()},
+  };
+  ASSERT_NE(filter_config->metricVecCache(), nullptr);
+  char key_buffer[ThreadLocalMetricVecCache::MaxKeyLength];
+  ASSERT_TRUE(ThreadLocalMetricVecCache::makeKey(counter_id, label_values.data(),
+                                                 label_values.size(), key_buffer)
+                  .empty());
+  const auto record = [&]() {
+    EXPECT_EQ(envoy_dynamic_module_callback_http_filter_increment_counter(
+                  &filter, counter_id, label_values.data(), label_values.size(), 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(envoy_dynamic_module_callback_http_filter_increment_gauge(
+                  &filter, gauge_id, label_values.data(), label_values.size(), 2),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(envoy_dynamic_module_callback_http_filter_decrement_gauge(
+                  &filter, gauge_id, label_values.data(), label_values.size(), 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(envoy_dynamic_module_callback_http_filter_set_gauge(
+                  &filter, gauge_id, label_values.data(), label_values.size(), 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+    EXPECT_EQ(envoy_dynamic_module_callback_http_filter_record_histogram_value(
+                  &filter, histogram_id, label_values.data(), label_values.size(), 1),
+              envoy_dynamic_module_type_metrics_result_Success);
+  };
+
+  // The first records create the metrics, which the scope keeps.
+  for (int i = 0; i < 100; ++i) {
+    record();
+  }
+  const size_t before = Memory::Stats::totalCurrentlyAllocated();
+  for (int i = 0; i < 10000; ++i) {
+    record();
+  }
+  const size_t after = Memory::Stats::totalCurrentlyAllocated();
+  // A filter that kept each record's encoded label values would hold about 100000 of them here. The
+  // bound is checked only where the heap can be measured, as for MemoryTest.
+  const size_t growth = after > before ? after - before : 0;
+  ENVOY_LOG_MISC(info, "heap growth over the measured records: {} bytes", growth);
+  if (Memory::TestUtil::MemoryTest::mode() != Memory::TestUtil::MemoryTest::Mode::Disabled) {
+    EXPECT_LT(growth, 64 * 1024);
+  }
+
+  // Every record reached the one labeled counter.
+  size_t labeled_counters = 0;
+  for (const Stats::CounterSharedPtr& counter : stats_store.counters()) {
+    if (counter->name().find(counter_name) != std::string::npos) {
+      ++labeled_counters;
+      EXPECT_EQ(10100, counter->value());
+      EXPECT_EQ(2, counter->tags().size());
+    }
+  }
+  EXPECT_EQ(1, labeled_counters);
+}
+
 // Metrics can also be emitted directly from the filter config context (e.g. from a scheduled
 // background task), without a per-stream filter. This mirrors the per-stream Stats test above but
 // uses the envoy_dynamic_module_callback_http_filter_config_* emission callbacks.
@@ -5017,9 +5113,9 @@ TEST(ABIImpl, CachedLabeledMetricsMatchStoreResolvedMetrics) {
 }
 
 // After the first record of a tuple, later records of it on any stream of the thread reuse the
-// cached child and retain no heap bytes, where the uncached path interns every label value into the
-// stream's pool on every call. `EXPECT_MEMORY_EQ` reads the allocator's heap counter, so a build
-// without allocator stats, such as a sanitizer build, compares nothing.
+// cached child and retain no heap bytes, where the uncached path interns every label value and
+// builds the tagged name on every call. `EXPECT_MEMORY_EQ` reads the allocator's heap counter, so a
+// build without allocator stats, such as a sanitizer build, compares nothing.
 TEST(ABIImpl, RepeatedLabelTupleReusesOneCachedChild) {
   Stats::TestUtil::TestStore stats_store;
   Stats::TestUtil::TestScope stats_scope{"", stats_store};
