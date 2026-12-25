@@ -1014,7 +1014,7 @@ TEST_F(EnvoyAsyncClientImplTest, SetAndRemoveWatermarkCallbacks) {
   EXPECT_CALL(http_stream, setWatermarkCallbacks(testing::Ref(watermark_callbacks)));
   grpc_stream.setWatermarkCallbacks(watermark_callbacks);
 
-  EXPECT_CALL(http_stream, removeWatermarkCallbacks()).Times(1);
+  EXPECT_CALL(http_stream, removeWatermarkCallbacks());
   grpc_stream.removeWatermarkCallbacks();
   // Calling removeWatermarkCallbacks() again is a no-op.
   grpc_stream.removeWatermarkCallbacks();
@@ -1046,7 +1046,7 @@ TEST_F(EnvoyAsyncClientImplTest, SetWatermarkCallbacksRemovedOnWaitForRemoteClos
     EXPECT_CALL(http_stream, setWatermarkCallbacks(testing::Ref(watermark_callbacks)));
     grpc_stream.setWatermarkCallbacks(watermark_callbacks);
 
-    EXPECT_CALL(http_stream, removeWatermarkCallbacks()).Times(1);
+    EXPECT_CALL(http_stream, removeWatermarkCallbacks());
     grpc_stream.waitForRemoteCloseAndDelete();
   }
 
@@ -1056,6 +1056,27 @@ TEST_F(EnvoyAsyncClientImplTest, SetWatermarkCallbacksRemovedOnWaitForRemoteClos
       std::make_unique<Http::TestResponseTrailerMapImpl>(Http::TestResponseTrailerMapImpl{
           {"grpc-status", "0"},
       }));
+}
+
+// Verify that watermark callbacks registered via setWatermarkCallbacks() after stream creation are
+// unregistered when resetStream() cleans up the stream.
+TEST_F(EnvoyAsyncClientImplTest, SetWatermarkCallbacksRemovedOnResetStream) {
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  EXPECT_CALL(http_client_, start(_, _)).WillOnce(Return(&http_stream));
+  EXPECT_CALL(http_stream, sendHeaders(_, _));
+
+  auto grpc_stream =
+      grpc_client_->start(*method_descriptor_, grpc_callbacks, Http::AsyncClient::StreamOptions());
+  ASSERT_NE(grpc_stream, nullptr);
+
+  testing::StrictMock<Http::MockSidestreamWatermarkCallbacks> watermark_callbacks;
+  EXPECT_CALL(http_stream, setWatermarkCallbacks(testing::Ref(watermark_callbacks)));
+  grpc_stream.setWatermarkCallbacks(watermark_callbacks);
+
+  EXPECT_CALL(http_stream, removeWatermarkCallbacks());
+  EXPECT_CALL(http_stream, reset());
+  grpc_stream.resetStream();
 }
 
 } // namespace
