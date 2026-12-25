@@ -22,28 +22,43 @@ namespace Envoy {
 namespace Http {
 
 void MultiStream::multicastHeaders(RequestHeaderMap& headers, bool end_stream) {
+  const std::weak_ptr<bool> alive = alive_;
   for (CallbacksFacade& facade : callbacks_facades_) {
     if (!facade.is_idle_) {
       facade.stream_->sendHeaders(headers, end_stream);
+      if (alive.expired()) {
+        // A stream callback released this MultiStream, which reset the remaining streams.
+        return;
+      }
     }
   }
 }
 
 void MultiStream::multicastData(Buffer::Instance& data, bool end_stream) {
+  // Count the streams to send to before sending: a stream can complete synchronously in sendData()
+  // and decrement active_streams_.
+  const size_t streams_to_send =
+      std::count_if(callbacks_facades_.begin(), callbacks_facades_.end(),
+                    [](const CallbacksFacade& facade) { return !facade.is_idle_; });
   // Make a copy of data to workaround the sendData call moving slices out of the buffer.
   // We only need to do it, if there is more than 1 stream.
   Buffer::OwnedImpl copy;
-  if (active_streams_ > 1) {
+  if (streams_to_send > 1) {
     copy.add(data);
   }
-  uint32_t streams_done = 0;
+  const std::weak_ptr<bool> alive = alive_;
+  size_t streams_done = 0;
   for (CallbacksFacade& facade : callbacks_facades_) {
     if (!facade.is_idle_) {
       facade.stream_->sendData(data, end_stream);
+      if (alive.expired()) {
+        // A stream callback released this MultiStream, which reset the remaining streams.
+        return;
+      }
       ++streams_done;
       if (data.length() == 0) {
         // Avoid copy on the last call to sendData
-        if (streams_done < active_streams_ - 1) {
+        if (streams_done + 1 < streams_to_send) {
           data.add(copy);
         } else {
           data.move(copy);
@@ -54,17 +69,27 @@ void MultiStream::multicastData(Buffer::Instance& data, bool end_stream) {
 }
 
 void MultiStream::multicastTrailers(RequestTrailerMap& trailers) {
+  const std::weak_ptr<bool> alive = alive_;
   for (CallbacksFacade& facade : callbacks_facades_) {
     if (!facade.is_idle_) {
       facade.stream_->sendTrailers(trailers);
+      if (alive.expired()) {
+        // A stream callback released this MultiStream, which reset the remaining streams.
+        return;
+      }
     }
   }
 }
 
 void MultiStream::multicastReset() {
+  const std::weak_ptr<bool> alive = alive_;
   for (CallbacksFacade& facade : callbacks_facades_) {
     if (!facade.is_idle_) {
       facade.stream_->reset();
+      if (alive.expired()) {
+        // A stream callback released this MultiStream, which reset the remaining streams.
+        return;
+      }
       facade.is_idle_ = true;
     }
   }
@@ -94,19 +119,29 @@ void MultiStream::CallbacksFacade::onTrailers(ResponseTrailerMapPtr&& trailers) 
 }
 
 void MultiStream::CallbacksFacade::onComplete() {
+  if (is_idle_) {
+    return;
+  }
   is_idle_ = true;
+  // Update the MultiStream before calling the callbacks: they may release the MultiStream, which
+  // destroys this facade.
+  multistream_.maybeSwitchToIdle();
   if (auto callbacks = callbacks_.lock()) {
     callbacks->onComplete();
   }
-  multistream_.maybeSwitchToIdle();
 }
 
 void MultiStream::CallbacksFacade::onReset() {
+  if (is_idle_) {
+    return;
+  }
   is_idle_ = true;
+  // Update the MultiStream before calling the callbacks: they may release the MultiStream, which
+  // destroys this facade.
+  multistream_.maybeSwitchToIdle();
   if (auto callbacks = callbacks_.lock()) {
     callbacks->onReset();
   }
-  multistream_.maybeSwitchToIdle();
 }
 
 MultiStream::~MultiStream() { multicastReset(); }

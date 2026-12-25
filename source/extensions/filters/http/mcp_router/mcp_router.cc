@@ -112,13 +112,16 @@ McpRouterFilter::McpRouterFilter(McpRouterConfigSharedPtr config)
 McpRouterFilter::~McpRouterFilter() = default;
 
 void McpRouterFilter::onDestroy() {
+  // Drop the stream callbacks first. Releasing multistream_ resets the backend streams that are
+  // still open, and those resets must not run the completion callbacks: they would send a response
+  // on the downstream stream that is being destroyed.
+  stream_callbacks_.clear();
+  aggregation_callback_ = nullptr;
+  single_backend_callback_ = nullptr;
   if (multistream_) {
     multistream_.reset(); // This will reset all streams
   }
-  stream_callbacks_.clear();
   upstream_headers_.clear();
-  aggregation_callback_ = nullptr;
-  single_backend_callback_ = nullptr;
 }
 
 absl::StatusOr<envoy::extensions::clusters::mcp_multicluster::v3::ClusterConfig>
@@ -2206,6 +2209,13 @@ void McpRouterFilter::lazyInitSingleBackend(const McpBackendConfig& backend,
   auto stream_it = multistream_->begin();
   if (stream_it != multistream_->end()) {
     (*stream_it)->sendHeaders(*upstream_headers_.back(), false);
+    // sendHeaders() can complete the request synchronously, e.g. with a local reply when the
+    // cluster has no healthy host. The completion callback then may release multistream_ (and
+    // invalidate stream_it), or replace it with the stream of the next request. Both clear
+    // stream_callbacks_, so only send the body if this request's callbacks are still there.
+    if (stream_callbacks_.empty() || stream_callbacks_.back() != stream_cb) {
+      return;
+    }
     Buffer::OwnedImpl body(init_body);
     (*stream_it)->sendData(body, true);
   }
