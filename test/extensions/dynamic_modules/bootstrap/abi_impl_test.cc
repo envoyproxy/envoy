@@ -146,11 +146,16 @@ protected:
 
   // Creates an extension of the bootstrap_no_op module that reads stats from `store`.
   std::unique_ptr<DynamicModuleBootstrapExtension> newNoOpExtension(Stats::Store& store) {
+    return newNoOpExtension(store, dispatcher_);
+  }
+
+  std::unique_ptr<DynamicModuleBootstrapExtension> newNoOpExtension(Stats::Store& store,
+                                                                    Event::Dispatcher& dispatcher) {
     auto dynamic_module = Extensions::DynamicModules::newDynamicModule(
         testDataDir() + "/libbootstrap_no_op.so", false);
     EXPECT_OK(dynamic_module);
     auto config = newDynamicModuleBootstrapExtensionConfig(
-        "test", "config", DefaultMetricsNamespace, std::move(dynamic_module.value()), dispatcher_,
+        "test", "config", DefaultMetricsNamespace, std::move(dynamic_module.value()), dispatcher,
         context_, store);
     EXPECT_OK(config);
     auto extension = std::make_unique<DynamicModuleBootstrapExtension>(config.value());
@@ -1382,13 +1387,15 @@ TEST_F(BootstrapAbiImplTest, IterateOffMainThreadPostsLastReferences) {
   Stats::SymbolTableImpl symbol_table;
   Stats::Allocator alloc(symbol_table);
   Stats::ThreadLocalStoreImpl store(alloc);
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
   store.rootScope()->counterFromString("root.counter");
   store.rootScope()->gaugeFromString("root.gauge", Stats::Gauge::ImportMode::Accumulate);
   Stats::ScopeSharedPtr counter_scope = store.createScope("scope.");
   counter_scope->counterFromString("counter");
   Stats::ScopeSharedPtr gauge_scope = store.createScope("gscope.");
   gauge_scope->gaugeFromString("gauge", Stats::Gauge::ImportMode::Accumulate);
-  auto extension = newNoOpExtension(store);
+  auto extension = newNoOpExtension(store, *dispatcher);
   auto counter_names = [&store]() {
     std::vector<std::string> names;
     store.forEachCounter(nullptr,
@@ -1420,10 +1427,6 @@ TEST_F(BootstrapAbiImplTest, IterateOffMainThreadPostsLastReferences) {
 
   {
     Iteration iteration;
-    Event::PostCb posted;
-    EXPECT_CALL(dispatcher_, post(_)).WillOnce([&posted](Event::PostCb cb) {
-      posted = std::move(cb);
-    });
     std::thread thread([&]() {
       envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
           static_cast<void*>(extension.get()), on_stat, &iteration);
@@ -1434,18 +1437,13 @@ TEST_F(BootstrapAbiImplTest, IterateOffMainThreadPostsLastReferences) {
     thread.join();
 
     EXPECT_EQ(2, iteration.seen);
-    ASSERT_NE(nullptr, posted);
     EXPECT_THAT(counter_names(), testing::UnorderedElementsAre("root.counter", "scope.counter"));
-    posted();
+    dispatcher->run(Event::Dispatcher::RunType::NonBlock);
     EXPECT_THAT(counter_names(), testing::ElementsAre("root.counter"));
   }
 
   {
     Iteration iteration;
-    Event::PostCb posted;
-    EXPECT_CALL(dispatcher_, post(_)).WillOnce([&posted](Event::PostCb cb) {
-      posted = std::move(cb);
-    });
     std::thread thread([&]() {
       envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
           static_cast<void*>(extension.get()), on_stat, &iteration);
@@ -1456,9 +1454,8 @@ TEST_F(BootstrapAbiImplTest, IterateOffMainThreadPostsLastReferences) {
     thread.join();
 
     EXPECT_EQ(2, iteration.seen);
-    ASSERT_NE(nullptr, posted);
     EXPECT_THAT(gauge_names(), testing::UnorderedElementsAre("root.gauge", "gscope.gauge"));
-    posted();
+    dispatcher->run(Event::Dispatcher::RunType::NonBlock);
     EXPECT_THAT(gauge_names(), testing::ElementsAre("root.gauge"));
   }
 }
@@ -1470,10 +1467,12 @@ TEST_F(BootstrapAbiImplTest, IterateFromInitialThreadWhileMainThreadIsSpawned) {
   Stats::SymbolTableImpl symbol_table;
   Stats::Allocator alloc(symbol_table);
   Stats::ThreadLocalStoreImpl store(alloc);
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
   store.rootScope()->counterFromString("root.counter");
   Stats::ScopeSharedPtr scope = store.createScope("scope.");
   scope->counterFromString("counter");
-  auto extension = newNoOpExtension(store);
+  auto extension = newNoOpExtension(store, *dispatcher);
   auto counter_names = [&store]() {
     std::vector<std::string> names;
     store.forEachCounter(nullptr,
@@ -1493,10 +1492,6 @@ TEST_F(BootstrapAbiImplTest, IterateFromInitialThreadWhileMainThreadIsSpawned) {
   ASSERT_TRUE(Thread::MainThread::isMainThreadActive());
   ASSERT_FALSE(Thread::MainThread::isMainThread());
 
-  Event::PostCb posted;
-  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&posted](Event::PostCb cb) {
-    posted = std::move(cb);
-  });
   auto drop_scope_on_first =
       [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
          void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
@@ -1510,9 +1505,8 @@ TEST_F(BootstrapAbiImplTest, IterateFromInitialThreadWhileMainThreadIsSpawned) {
   test_done.Notify();
   envoy_main_thread.join();
 
-  ASSERT_NE(nullptr, posted);
   EXPECT_THAT(counter_names(), testing::UnorderedElementsAre("root.counter", "scope.counter"));
-  posted();
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_THAT(counter_names(), testing::ElementsAre("root.counter"));
 }
 
@@ -1523,10 +1517,12 @@ TEST_F(BootstrapAbiImplTest, IterateFromAnotherMainThreadPostsLastReferences) {
   Stats::SymbolTableImpl symbol_table;
   Stats::Allocator alloc(symbol_table);
   Stats::ThreadLocalStoreImpl store(alloc);
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
   store.rootScope()->counterFromString("root.counter");
   Stats::ScopeSharedPtr scope = store.createScope("scope.");
   scope->counterFromString("counter");
-  auto extension = newNoOpExtension(store);
+  auto extension = newNoOpExtension(store, *dispatcher);
   auto counter_names = [&store]() {
     std::vector<std::string> names;
     store.forEachCounter(nullptr,
@@ -1537,10 +1533,6 @@ TEST_F(BootstrapAbiImplTest, IterateFromAnotherMainThreadPostsLastReferences) {
   Thread::MainThread other_instance_main_thread;
   ASSERT_TRUE(Thread::MainThread::isMainThread());
 
-  Event::PostCb posted;
-  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&posted](Event::PostCb cb) {
-    posted = std::move(cb);
-  });
   auto drop_scope_on_first =
       [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
          void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
@@ -1551,9 +1543,8 @@ TEST_F(BootstrapAbiImplTest, IterateFromAnotherMainThreadPostsLastReferences) {
   envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
       static_cast<void*>(extension.get()), drop_scope_on_first, &scope);
 
-  ASSERT_NE(nullptr, posted);
   EXPECT_THAT(counter_names(), testing::UnorderedElementsAre("root.counter", "scope.counter"));
-  posted();
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_THAT(counter_names(), testing::ElementsAre("root.counter"));
 }
 

@@ -1,12 +1,12 @@
 #include "source/common/stats/store_snapshot.h"
 
 #include <algorithm>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <utility>
 
 #include "envoy/common/time.h"
-#include "envoy/event/deferred_deletable.h"
 #include "envoy/event/evwatch.h"
 #include "envoy/event/schedulable_cb.h"
 
@@ -52,36 +52,48 @@ struct ReleaseQueueRegistry {
       queues_ ABSL_GUARDED_BY(mutex_);
 };
 
-// Per-dispatcher queue that drains pending stat references on the main thread, one chunk per
-// event-loop iteration, via a `SchedulableCallback` scheduled for the next iteration so the event
-// loop polls ready I/O and fires expired timers between chunks. Registers as an `Evwatch::Observer`
-// while draining across iterations so dispatcher teardown mid-drain cancels the callback and
-// releases any remaining stats before libevent teardown.
+// Per-dispatcher queue that drains pending stat references oldest-first on the main thread, one
+// chunk per event-loop iteration, via a `SchedulableCallback` scheduled for the next iteration so
+// the event loop polls ready I/O and fires expired timers between chunks. Registers as an
+// `Evwatch::Observer` to preserve the consumed per-iteration budget until the next poll
+// (`onPrepare`) even if the queue empties mid-iteration, and so dispatcher teardown (`onClose`)
+// cancels the callback and releases any remaining stats before libevent teardown.
 class ReleaseQueue : public Event::Evwatch::Observer,
                      public std::enable_shared_from_this<ReleaseQueue> {
 public:
   static void enqueue(Event::Dispatcher& dispatcher, std::vector<RefcountPtr<Metric>>&& stats,
                       size_t chunk_size) {
-    std::shared_ptr<ReleaseQueue> new_queue;
+    ASSERT(!stats.empty());
+    // Declared outside the registry lock scope so that if dispatcher teardown drops the last other
+    // owner after `weak_ptr::lock()` succeeds, `~ReleaseQueue()` runs after `registry.mutex_` is
+    // released rather than deadlocking on the same non-reentrant mutex.
+    std::shared_ptr<ReleaseQueue> queue;
+    bool need_post = false;
     {
       ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
       absl::MutexLock reg_lock(registry.mutex_);
       if (auto it = registry.queues_.find(&dispatcher); it != registry.queues_.end()) {
-        if (std::shared_ptr<ReleaseQueue> existing = it->second.lock()) {
-          absl::MutexLock queue_lock(existing->mutex_);
-          existing->pending_.reserve(existing->pending_.size() + stats.size());
-          for (RefcountPtr<Metric>& stat : stats) {
-            existing->pending_.push_back(std::move(stat));
-          }
-          existing->chunk_size_ = std::min(existing->chunk_size_, chunk_size);
-          return;
-        }
+        queue = it->second.lock();
       }
-      new_queue =
-          std::shared_ptr<ReleaseQueue>(new ReleaseQueue(dispatcher, std::move(stats), chunk_size));
-      registry.queues_[&dispatcher] = new_queue;
+      if (queue != nullptr) {
+        absl::MutexLock queue_lock(queue->mutex_);
+        queue->pending_count_ += stats.size();
+        queue->pending_.push_back(std::move(stats));
+        queue->chunk_size_ = std::min(queue->chunk_size_, chunk_size);
+        if (!queue->drain_scheduled_) {
+          queue->drain_scheduled_ = true;
+          need_post = true;
+        }
+      } else {
+        queue = std::shared_ptr<ReleaseQueue>(
+            new ReleaseQueue(dispatcher, std::move(stats), chunk_size));
+        registry.queues_[&dispatcher] = queue;
+        need_post = true;
+      }
     }
-    dispatcher.post([queue = std::move(new_queue)]() { queue->onPost(); });
+    if (need_post) {
+      dispatcher.post([queue = std::move(queue)]() { queue->onPost(); });
+    }
   }
 
   ~ReleaseQueue() override {
@@ -93,119 +105,168 @@ public:
     }
   }
 
-  void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {}
+  void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {
+    auto keep_alive = shared_from_this();
+    drained_this_iteration_ = 0;
+    if (retire(/*require_unscheduled=*/true)) {
+      observer_registered_ = false;
+      auto observer_ref = std::move(observer_keep_alive_);
+      cb_.reset();
+      dispatcher_.unregisterEvwatchObserver(*this);
+    }
+  }
+
   void onCheck(MonotonicTime) override {}
 
   void onClose() override {
-    std::vector<RefcountPtr<Metric>> to_clear;
+    std::deque<std::vector<RefcountPtr<Metric>>> to_clear;
     {
       ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
       absl::MutexLock reg_lock(registry.mutex_);
       absl::MutexLock queue_lock(mutex_);
       to_clear.swap(pending_);
-      auto it = registry.queues_.find(&dispatcher_);
-      if (it != registry.queues_.end() && it->second.lock().get() == this) {
-        registry.queues_.erase(it);
-      }
+      front_offset_ = 0;
+      pending_count_ = 0;
+      drain_scheduled_ = false;
+      eraseSelfFromRegistryLocked(registry);
     }
+    observer_registered_ = false;
     auto keep_alive = std::move(observer_keep_alive_);
     cb_.reset();
     to_clear.clear();
   }
 
 private:
-  // Defers destruction of `cb_` and this queue until after `onNextIteration()` returns so `cb_` is
-  // never destroyed while its callback frame is active.
-  struct DeferredCleanup : public Event::DeferredDeletable {
-    DeferredCleanup(std::shared_ptr<ReleaseQueue> queue, Event::SchedulableCallbackPtr cb)
-        : queue_(std::move(queue)), cb_(std::move(cb)) {}
-    std::shared_ptr<ReleaseQueue> queue_;
-    Event::SchedulableCallbackPtr cb_;
-  };
-
   ReleaseQueue(Event::Dispatcher& dispatcher, std::vector<RefcountPtr<Metric>>&& stats,
                size_t chunk_size)
-      : dispatcher_(dispatcher), pending_(std::move(stats)), chunk_size_(chunk_size) {}
+      : dispatcher_(dispatcher), pending_count_(stats.size()), chunk_size_(chunk_size) {
+    pending_.push_back(std::move(stats));
+  }
+
+  void eraseSelfFromRegistryLocked(ReleaseQueueRegistry& registry)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(registry.mutex_) {
+    auto it = registry.queues_.find(&dispatcher_);
+    if (it != registry.queues_.end() && !it->second.owner_before(weak_from_this()) &&
+        !weak_from_this().owner_before(it->second)) {
+      registry.queues_.erase(it);
+    }
+  }
 
   void onPost() {
     auto keep_alive = shared_from_this();
-    drainOneChunk();
-    if (!retireIfEmpty()) {
-      scheduleNextIteration();
-    }
+    drain();
   }
 
   void onNextIteration() {
     auto keep_alive = shared_from_this();
-    drainOneChunk();
-    if (retireIfEmpty()) {
-      auto observer_ref = std::move(observer_keep_alive_);
-      auto cb = std::move(cb_);
-      dispatcher_.unregisterEvwatchObserver(*this);
-      dispatcher_.deferredDelete(
-          std::make_unique<DeferredCleanup>(std::move(observer_ref), std::move(cb)));
+    // `cb_` is only scheduled for the next event-loop iteration while `drain_scheduled_` is true,
+    // so no `onPost()` can run before it in that iteration. Resetting here also keeps mock
+    // dispatchers that invoke `cb_` without calling `onPrepare()` working.
+    drained_this_iteration_ = 0;
+    drain();
+  }
+
+  void drain() {
+    drainAvailableBudget();
+    ensureObserverRegistered();
+    bool idle = false;
+    {
+      absl::MutexLock queue_lock(mutex_);
+      if (pending_.empty()) {
+        drain_scheduled_ = false;
+        idle = true;
+      }
+    }
+    if (idle) {
       return;
     }
-    cb_->scheduleCallbackNextIteration();
+    scheduleNextIteration();
+  }
+
+  void ensureObserverRegistered() {
+    if (!observer_registered_) {
+      observer_keep_alive_ = shared_from_this();
+      observer_registered_ = true;
+      dispatcher_.registerEvwatchObserver(*this);
+    }
   }
 
   void scheduleNextIteration() {
-    cb_ = dispatcher_.createSchedulableCallback([this]() { onNextIteration(); });
     if (cb_ == nullptr) {
-      drainSync();
-      return;
+      cb_ = dispatcher_.createSchedulableCallback([this]() { onNextIteration(); });
+      if (cb_ == nullptr) {
+        drainSync();
+        return;
+      }
     }
-    observer_keep_alive_ = shared_from_this();
-    dispatcher_.registerEvwatchObserver(*this);
     cb_->scheduleCallbackNextIteration();
   }
 
   void drainSync() {
     do {
-      std::vector<RefcountPtr<Metric>> batch;
+      std::deque<std::vector<RefcountPtr<Metric>>> to_clear;
       {
         absl::MutexLock queue_lock(mutex_);
-        batch.swap(pending_);
+        to_clear.swap(pending_);
+        front_offset_ = 0;
+        pending_count_ = 0;
       }
-      batch.clear();
-    } while (!retireIfEmpty());
+      to_clear.clear();
+    } while (!retire(/*require_unscheduled=*/false));
+    observer_registered_ = false;
+    auto observer_ref = std::move(observer_keep_alive_);
+    dispatcher_.unregisterEvwatchObserver(*this);
   }
 
-  void drainOneChunk() {
+  void drainAvailableBudget() {
     std::vector<RefcountPtr<Metric>> batch;
     {
       absl::MutexLock queue_lock(mutex_);
-      const size_t count = std::min(pending_.size(), chunk_size_);
-      const size_t new_size = pending_.size() - count;
+      const size_t budget =
+          chunk_size_ > drained_this_iteration_ ? chunk_size_ - drained_this_iteration_ : 0;
+      const size_t count = std::min(pending_count_, budget);
       batch.reserve(count);
-      for (size_t i = new_size; i < pending_.size(); ++i) {
-        batch.push_back(std::move(pending_[i]));
+      while (batch.size() < count) {
+        std::vector<RefcountPtr<Metric>>& front = pending_.front();
+        const size_t avail = front.size() - front_offset_;
+        const size_t take = std::min(avail, count - batch.size());
+        for (size_t i = 0; i < take; ++i) {
+          batch.push_back(std::move(front[front_offset_++]));
+        }
+        if (front_offset_ == front.size()) {
+          pending_.pop_front();
+          front_offset_ = 0;
+        }
       }
-      pending_.erase(pending_.begin() + new_size, pending_.end());
+      pending_count_ -= count;
     }
+    drained_this_iteration_ += batch.size();
     batch.clear();
   }
 
-  bool retireIfEmpty() {
+  bool retire(bool require_unscheduled) {
     ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
     absl::MutexLock reg_lock(registry.mutex_);
     absl::MutexLock queue_lock(mutex_);
-    if (!pending_.empty()) {
+    if (!pending_.empty() || (require_unscheduled && drain_scheduled_)) {
       return false;
     }
-    auto it = registry.queues_.find(&dispatcher_);
-    if (it != registry.queues_.end() && it->second.lock().get() == this) {
-      registry.queues_.erase(it);
-    }
+    drain_scheduled_ = false;
+    eraseSelfFromRegistryLocked(registry);
     return true;
   }
 
   Event::Dispatcher& dispatcher_;
   absl::Mutex mutex_;
-  std::vector<RefcountPtr<Metric>> pending_ ABSL_GUARDED_BY(mutex_);
+  std::deque<std::vector<RefcountPtr<Metric>>> pending_ ABSL_GUARDED_BY(mutex_);
+  size_t front_offset_ ABSL_GUARDED_BY(mutex_){0};
+  size_t pending_count_ ABSL_GUARDED_BY(mutex_){0};
   size_t chunk_size_ ABSL_GUARDED_BY(mutex_);
+  bool drain_scheduled_ ABSL_GUARDED_BY(mutex_){true};
 
   // Main-thread-only state.
+  size_t drained_this_iteration_{0};
+  bool observer_registered_{false};
   Event::SchedulableCallbackPtr cb_;
   std::shared_ptr<ReleaseQueue> observer_keep_alive_;
 };

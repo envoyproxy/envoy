@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -258,10 +259,14 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadPostsLastReferencesOnce) {
 
   NiceMock<Event::MockDispatcher> dispatcher;
   std::vector<Event::PostCb> posted;
+  Event::Evwatch::Observer* observer = nullptr;
   // All four stat types coalesce onto the dispatcher's shared release queue, issuing one post.
   EXPECT_CALL(dispatcher, post(_)).WillOnce([&posted](Event::PostCb cb) {
     posted.push_back(std::move(cb));
   });
+  EXPECT_CALL(dispatcher, registerEvwatchObserver(_))
+      .WillOnce([&observer](Event::Evwatch::Observer& obs) { observer = &obs; });
+  EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_));
   // The second snapshot also holds the scope's stats, so the first one's references are not last.
   EXPECT_EQ(0, first_counter.releaseOnMainThread(dispatcher));
   EXPECT_EQ(0, first_gauge.releaseOnMainThread(dispatcher));
@@ -296,6 +301,11 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadPostsLastReferencesOnce) {
   EXPECT_EQ(1, TestUtil::gauges(store_).size());
   EXPECT_EQ(1, TestUtil::histograms(store_).size());
   EXPECT_EQ(1, TestUtil::textReadouts(store_).size());
+
+  // The queue stays registered as an Evwatch observer to preserve the iteration budget until the
+  // next poll (`onPrepare`), when it retires cleanly.
+  ASSERT_NE(nullptr, observer);
+  observer->onPrepare(MonotonicTime{}, std::nullopt);
 }
 
 // `RefcountHelper`-backed stats (Null*Impl and mocks) implement `decRefCountIfNotLast()`, so
@@ -670,9 +680,226 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadDispatcherDestroyedMidDrain) {
   EXPECT_THAT(TestUtil::histograms(store), IsEmpty());
 }
 
+// Retiring an empty queue mid-iteration does not discard the budget already consumed in that
+// event-loop iteration: a subsequent disjoint release arriving in the same iteration respects both
+// exhausted and partially consumed budgets until the next poll (`onPrepare`).
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadPreservesBudgetAfterQueueDrains) {
+  class PollObserver : public Event::Evwatch::Observer {
+  public:
+    explicit PollObserver(std::function<size_t()> count_fn) : count_fn_(std::move(count_fn)) {}
+    void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {}
+    void onCheck(MonotonicTime) override { counts_at_poll_.push_back(count_fn_()); }
+    const std::vector<size_t>& countsAtPoll() const { return counts_at_poll_; }
+
+  private:
+    std::function<size_t()> count_fn_;
+    std::vector<size_t> counts_at_poll_;
+  };
+
+  // Exhausted budget: snapshot A drains a full chunk (2 of 2) and empties the queue, then disjoint
+  // snapshot B (3 counters) arrives later in the same iteration and must defer all 3 counters to
+  // subsequent iterations (polling 2 -> 3 -> 1).
+  {
+    PollObserver poll_observer([this]() { return counterNames().size(); });
+    Api::ApiPtr api = Api::createApiForTest();
+    Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+    dispatcher->registerEvwatchObserver(poll_observer);
+
+    ScopeSharedPtr scope_a = store_.createScope("a");
+    scope_a->counterFromString("c0");
+    scope_a->counterFromString("c1");
+    StatSnapshot<Counter> snapshot_a(store_);
+    scope_a.reset();
+
+    size_t remaining_after_second_post = 0;
+    Event::TimerPtr trigger_timer = dispatcher->createTimer([&]() {
+      EXPECT_EQ(2, snapshot_a.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+      // Runs in the same iteration right after `snapshot_a`'s `onPost()` empties the queue.
+      dispatcher->post([&]() {
+        EXPECT_THAT(counterNames(), IsEmpty());
+        ScopeSharedPtr scope_b = store_.createScope("b");
+        for (size_t i = 0; i < 3; ++i) {
+          scope_b->counterFromString(absl::StrCat("c", i));
+        }
+        StatSnapshot<Counter> snapshot_b(store_);
+        scope_b.reset();
+        EXPECT_EQ(3, snapshot_b.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+        dispatcher->post([&]() { remaining_after_second_post = counterNames().size(); });
+      });
+    });
+    trigger_timer->enableTimer(std::chrono::milliseconds(0));
+
+    dispatcher->run(Event::Dispatcher::RunType::Block);
+    dispatcher->unregisterEvwatchObserver(poll_observer);
+
+    EXPECT_EQ(3, remaining_after_second_post);
+    EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(2, 3, 1));
+    EXPECT_THAT(counterNames(), IsEmpty());
+  }
+
+  // Partially consumed budget: snapshot C drains 1 of 2 and empties the queue, then disjoint
+  // snapshot D (3 counters) arrives in the same iteration and can drain only the remaining budget
+  // of 1 before yielding (polling 1 -> 2). A subsequent idle poll retires the queue so a later
+  // release gets a fresh full budget.
+  {
+    PollObserver poll_observer([this]() { return counterNames().size(); });
+    Api::ApiPtr api = Api::createApiForTest();
+    Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+    dispatcher->registerEvwatchObserver(poll_observer);
+
+    ScopeSharedPtr scope_c = store_.createScope("c");
+    scope_c->counterFromString("c0");
+    StatSnapshot<Counter> snapshot_c(store_);
+    scope_c.reset();
+
+    Event::TimerPtr trigger_timer = dispatcher->createTimer([&]() {
+      EXPECT_EQ(1, snapshot_c.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+      dispatcher->post([&]() {
+        EXPECT_THAT(counterNames(), IsEmpty());
+        ScopeSharedPtr scope_d = store_.createScope("d");
+        for (size_t i = 0; i < 3; ++i) {
+          scope_d->counterFromString(absl::StrCat("c", i));
+        }
+        StatSnapshot<Counter> snapshot_d(store_);
+        scope_d.reset();
+        EXPECT_EQ(3, snapshot_d.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+      });
+    });
+    trigger_timer->enableTimer(std::chrono::milliseconds(0));
+
+    dispatcher->run(Event::Dispatcher::RunType::Block);
+    EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(1, 2));
+    EXPECT_THAT(counterNames(), IsEmpty());
+
+    // A subsequent poll (`onPrepare`) retires the idle queue and resets the iteration budget so a
+    // later release gets a fresh full budget in one iteration.
+    Event::TimerPtr after_idle_timer = dispatcher->createTimer([&]() {
+      ScopeSharedPtr scope_e = store_.createScope("e");
+      scope_e->counterFromString("c0");
+      scope_e->counterFromString("c1");
+      StatSnapshot<Counter> snapshot_e(store_);
+      scope_e.reset();
+      EXPECT_EQ(2, snapshot_e.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+    });
+    after_idle_timer->enableTimer(std::chrono::milliseconds(0));
+
+    dispatcher->run(Event::Dispatcher::RunType::Block);
+    dispatcher->unregisterEvwatchObserver(poll_observer);
+
+    EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(1, 2, 0));
+    EXPECT_THAT(counterNames(), IsEmpty());
+  }
+}
+
+// Pending references drain oldest-first so sustained full-chunk arrivals on every event-loop
+// iteration cannot starve earlier evicted stats, and many small coalesced releases drain in order.
+TEST_F(StoreSnapshotTest, ReleaseOnMainThreadDrainsOldestFirstUnderSustainedArrivals) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+
+  auto enqueue_wave = [this, &dispatcher](size_t wave, size_t count, size_t chunk_size) {
+    ScopeSharedPtr scope = store_.createScope(absl::StrCat("w", wave));
+    for (size_t i = 0; i < count; ++i) {
+      scope->counterFromString(absl::StrCat("c", i));
+    }
+    StatSnapshot<Counter> snapshot(store_);
+    scope.reset();
+    EXPECT_EQ(count, snapshot.releaseOnMainThread(*dispatcher, chunk_size));
+  };
+
+  class ArrivalObserver : public Event::Evwatch::Observer {
+  public:
+    ArrivalObserver(std::function<std::vector<std::string>()> names_fn,
+                    std::function<void(size_t)> enqueue_fn)
+        : names_fn_(std::move(names_fn)), enqueue_fn_(std::move(enqueue_fn)) {}
+    void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {}
+    void onCheck(MonotonicTime) override {
+      ++poll_;
+      if (poll_ == 1) {
+        return;
+      }
+      // Snapshot the live counters before this iteration's drain runs, then arrive with a full
+      // chunk of new evicted stats on waves 2..4.
+      std::vector<std::string> names = names_fn_();
+      std::sort(names.begin(), names.end());
+      names_before_drain_.push_back(std::move(names));
+      if (poll_ <= 4) {
+        enqueue_fn_(poll_);
+      }
+    }
+    const std::vector<std::vector<std::string>>& namesBeforeDrain() const {
+      return names_before_drain_;
+    }
+
+  private:
+    std::function<std::vector<std::string>()> names_fn_;
+    std::function<void(size_t)> enqueue_fn_;
+    size_t poll_{0};
+    std::vector<std::vector<std::string>> names_before_drain_;
+  };
+
+  ArrivalObserver arrival_observer(
+      [this]() { return counterNames(); },
+      [&enqueue_wave](size_t wave) { enqueue_wave(wave, /*count=*/2, /*chunk_size=*/2); });
+  dispatcher->registerEvwatchObserver(arrival_observer);
+
+  Event::TimerPtr trigger_timer = dispatcher->createTimer([&]() {
+    // Enqueue wave 0 and wave 1 before `onPost()` runs; iteration 1 drains wave 0, leaving wave 1.
+    enqueue_wave(/*wave=*/0, /*count=*/2, /*chunk_size=*/2);
+    enqueue_wave(/*wave=*/1, /*count=*/2, /*chunk_size=*/2);
+  });
+  trigger_timer->enableTimer(std::chrono::milliseconds(0));
+
+  dispatcher->run(Event::Dispatcher::RunType::Block);
+  dispatcher->unregisterEvwatchObserver(arrival_observer);
+
+  // Even though a full chunk of new stats arrives before every drain on iterations 2..4, each
+  // iteration drains the oldest wave first so no wave is starved.
+  EXPECT_THAT(arrival_observer.namesBeforeDrain(),
+              ElementsAre(ElementsAre("w1.c0", "w1.c1"), ElementsAre("w2.c0", "w2.c1"),
+                          ElementsAre("w3.c0", "w3.c1"), ElementsAre("w4.c0", "w4.c1")));
+  EXPECT_THAT(counterNames(), IsEmpty());
+
+  // Many small disjoint releases coalesced before a drain also drain in FIFO order across chunks.
+  std::vector<std::vector<std::string>> small_batch_remaining;
+  class SnapshotObserver : public Event::Evwatch::Observer {
+  public:
+    SnapshotObserver(std::function<std::vector<std::string>()> names_fn,
+                     std::vector<std::vector<std::string>>& out)
+        : names_fn_(std::move(names_fn)), out_(out) {}
+    void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {}
+    void onCheck(MonotonicTime) override {
+      std::vector<std::string> names = names_fn_();
+      if (!names.empty()) {
+        std::sort(names.begin(), names.end());
+        out_.push_back(std::move(names));
+      }
+    }
+
+  private:
+    std::function<std::vector<std::string>()> names_fn_;
+    std::vector<std::vector<std::string>>& out_;
+  };
+
+  SnapshotObserver snapshot_observer([this]() { return counterNames(); }, small_batch_remaining);
+  dispatcher->registerEvwatchObserver(snapshot_observer);
+  Event::TimerPtr small_trigger = dispatcher->createTimer([&]() {
+    for (size_t i = 0; i < 6; ++i) {
+      enqueue_wave(i, /*count=*/1, /*chunk_size=*/2);
+    }
+  });
+  small_trigger->enableTimer(std::chrono::milliseconds(0));
+  dispatcher->run(Event::Dispatcher::RunType::Block);
+  dispatcher->unregisterEvwatchObserver(snapshot_observer);
+
+  EXPECT_THAT(small_batch_remaining, ElementsAre(ElementsAre("w2.c0", "w3.c0", "w4.c0", "w5.c0"),
+                                                 ElementsAre("w4.c0", "w5.c0")));
+  EXPECT_THAT(counterNames(), IsEmpty());
+}
+
 // Verifies chunk boundary counts (exact multiples do not schedule an empty trailing continuation),
 // confirms that pending next-iteration continuations still coalesce subsequent off-main snapshot
-// releases, and checks mid-drain `onClose()` cleanup.
+// releases, and checks `onPrepare()` retirement and mid-drain `onClose()` cleanup.
 TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
   NiceMock<Event::MockDispatcher> dispatcher;
   std::vector<Event::PostCb> posted;
@@ -680,7 +907,8 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     posted.push_back(std::move(cb));
   });
 
-  // Exact multiple of chunk_size (4 counters, chunk_size = 2): 1 post + 1 next-iteration callback.
+  // Exact multiple of chunk_size (4 counters, chunk_size = 2): 1 post + 1 next-iteration callback,
+  // followed by `onPrepare()` retiring the idle queue.
   {
     ScopeSharedPtr scope = store_.createScope("exact");
     for (size_t i = 0; i < 4; ++i) {
@@ -693,10 +921,10 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
 
     testing::MockFunction<void()> destroy_cb;
     auto* schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher, &destroy_cb);
+    Event::Evwatch::Observer* observer = nullptr;
     EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration());
-    EXPECT_CALL(dispatcher, registerEvwatchObserver(_));
-    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_));
-    EXPECT_CALL(dispatcher, deferredDelete_(_));
+    EXPECT_CALL(dispatcher, registerEvwatchObserver(_))
+        .WillOnce([&observer](Event::Evwatch::Observer& obs) { observer = &obs; });
 
     Event::PostCb chunk1 = std::move(posted.back());
     posted.pop_back();
@@ -704,12 +932,20 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     EXPECT_EQ(2, counterNames().size());
     EXPECT_THAT(posted, IsEmpty());
     EXPECT_TRUE(schedulable_cb->enabled());
+    ASSERT_NE(nullptr, observer);
+
+    // An `onPrepare()` while the continuation is still pending resets the iteration budget without
+    // unregistering the observer or destroying the callback.
+    observer->onPrepare(MonotonicTime{}, std::nullopt);
+    EXPECT_TRUE(schedulable_cb->enabled());
 
     schedulable_cb->invokeCallback();
     EXPECT_THAT(counterNames(), IsEmpty());
     EXPECT_FALSE(schedulable_cb->enabled());
+
+    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_));
     EXPECT_CALL(destroy_cb, Call());
-    dispatcher.clearDeferredDeleteList();
+    observer->onPrepare(MonotonicTime{}, std::nullopt);
   }
 
   // Non-multiple (5 counters, chunk_size = 2): 1 post + 2 next-iteration callbacks
@@ -727,10 +963,10 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
 
     testing::MockFunction<void()> destroy_cb;
     auto* schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher, &destroy_cb);
+    Event::Evwatch::Observer* observer = nullptr;
     EXPECT_CALL(*schedulable_cb, scheduleCallbackNextIteration()).Times(2);
-    EXPECT_CALL(dispatcher, registerEvwatchObserver(_));
-    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_));
-    EXPECT_CALL(dispatcher, deferredDelete_(_));
+    EXPECT_CALL(dispatcher, registerEvwatchObserver(_))
+        .WillOnce([&observer](Event::Evwatch::Observer& obs) { observer = &obs; });
 
     Event::PostCb chunk1 = std::move(posted.back());
     posted.pop_back();
@@ -738,6 +974,7 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     EXPECT_EQ(3, counterNames().size());
     EXPECT_THAT(posted, IsEmpty());
     EXPECT_TRUE(schedulable_cb->enabled());
+    ASSERT_NE(nullptr, observer);
 
     StatSnapshot<Counter> overlapping(store_);
     EXPECT_EQ(3, overlapping.stats().size());
@@ -751,8 +988,10 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
     schedulable_cb->invokeCallback();
     EXPECT_THAT(counterNames(), IsEmpty());
     EXPECT_FALSE(schedulable_cb->enabled());
+
+    EXPECT_CALL(dispatcher, unregisterEvwatchObserver(_));
     EXPECT_CALL(destroy_cb, Call());
-    dispatcher.clearDeferredDeleteList();
+    observer->onPrepare(MonotonicTime{}, std::nullopt);
   }
 
   // Invoking `onClose()` mid-drain (as during dispatcher teardown) cancels the callback and frees

@@ -126,9 +126,11 @@ public:
    * `main_thread_dispatcher`.
    *
    * Concurrent releases targeting the same `main_thread_dispatcher` coalesce into a single
-   * per-dispatcher queue and share a per-iteration `chunk_size` budget across snapshots and stat
-   * types. Each main-thread callback releases at most `chunk_size` references and schedules any
-   * remainder for the next event-loop iteration, bounding single-iteration main-thread work and
+   * per-dispatcher queue, drain oldest-first, and share a per-iteration `chunk_size` budget across
+   * snapshots and stat types. The consumed budget is preserved for the remainder of the current
+   * event-loop iteration via an `Event::Evwatch::Observer` (resetting before the next poll) so
+   * sequential releases in the same iteration cannot exceed `chunk_size`. Any remainder is
+   * scheduled for the next event-loop iteration, bounding single-iteration main-thread work and
    * allowing the dispatcher to touch the watchdog and process ready I/O and timers between chunks.
    *
    * For stats that implement `decRefCountIfNotLast()` (including `Allocator`-allocated stats,
