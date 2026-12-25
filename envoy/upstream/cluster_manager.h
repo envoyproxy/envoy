@@ -15,6 +15,7 @@
 #include "envoy/config/core/v3/protocol.pb.h"
 #include "envoy/config/eds_resources_cache.h"
 #include "envoy/config/grpc_mux.h"
+#include "envoy/config/on_demand_discovery.h"
 #include "envoy/config/subscription_factory.h"
 #include "envoy/grpc/async_client_manager.h"
 #include "envoy/http/conn_pool.h"
@@ -95,21 +96,7 @@ using ClusterUpdateCallbacksHandlePtr = std::unique_ptr<ClusterUpdateCallbacksHa
 /**
  * Status enum for the result of an attempted cluster discovery.
  */
-enum class ClusterDiscoveryStatus {
-  /**
-   * The discovery process timed out. This means that we haven't yet received any reply from
-   * on-demand CDS about it.
-   */
-  Timeout,
-  /**
-   * The discovery process has concluded and on-demand CDS has no such cluster.
-   */
-  Missing,
-  /**
-   * Cluster found and currently available through ClusterManager.
-   */
-  Available,
-};
+using ClusterDiscoveryStatus = Config::OnDemandDiscoveryStatus;
 
 /**
  * ClusterDiscoveryCallback is a callback called at the end of the on-demand cluster discovery

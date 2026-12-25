@@ -101,7 +101,9 @@ public:
   MOCK_METHOD(void, setRoute, (Router::RouteConstSharedPtr));
   MOCK_METHOD(void, clearRouteCache, ());
   MOCK_METHOD(std::optional<Router::ConfigConstSharedPtr>, routeConfig, ());
-  MOCK_METHOD(void, requestRouteConfigUpdate, (Http::RouteConfigUpdatedCallbackSharedPtr));
+  MOCK_METHOD(Common::CallbackHandlePtr, requestRouteConfigUpdate,
+              (Http::RouteConfigUpdatedCallbackSharedPtr,
+               std::optional<std::chrono::milliseconds>));
   MOCK_METHOD(Tracing::Span&, activeSpan, ());
   MOCK_METHOD(void, onResponseDataTooLarge, ());
   MOCK_METHOD(void, onRequestDataTooLarge, ());
@@ -234,7 +236,9 @@ public:
   MOCK_METHOD(Router::RouteConstSharedPtr, routeSharedPtr, (const Router::RouteCallback&));
   MOCK_METHOD(Router::RouteConstSharedPtr, findRoute, (const RequestHeaderMap&), (const, override));
   MOCK_METHOD(void, setRoute, (Router::RouteConstSharedPtr));
-  MOCK_METHOD(void, requestRouteConfigUpdate, (Http::RouteConfigUpdatedCallbackSharedPtr));
+  MOCK_METHOD(Common::CallbackHandlePtr, requestRouteConfigUpdate,
+              (Http::RouteConfigUpdatedCallbackSharedPtr,
+               std::optional<std::chrono::milliseconds>));
   MOCK_METHOD(void, clearRouteCache, ());
   MOCK_METHOD(void, refreshRouteConfigSnapshot, ());
   MOCK_METHOD(void, refreshRouteCluster, ());

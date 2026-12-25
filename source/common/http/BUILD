@@ -364,6 +364,7 @@ envoy_cc_library(
         "route_config_update_requster.h",
     ],
     deps = [
+        "//envoy/common:callback",
         "//envoy/router:rds_interface",
         "//source/common/router:scoped_rds_lib",
     ],
@@ -394,6 +395,7 @@ envoy_cc_library(
         ":utility_lib",
         "//envoy/access_log:access_log_interface",
         "//envoy/buffer:buffer_interface",
+        "//envoy/common:callback",
         "//envoy/common:scope_tracker_interface",
         "//envoy/common:time_interface",
         "//envoy/event:deferred_deletable",

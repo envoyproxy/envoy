@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "envoy/access_log/access_log.h"
+#include "envoy/common/callback.h"
 #include "envoy/common/optref.h"
 #include "envoy/common/random_generator.h"
 #include "envoy/common/scope_tracker.h"
@@ -335,8 +336,9 @@ private:
     void refreshRouteConfigSnapshot() override;
     void refreshRouteCluster() override;
     void recreateClusterInfo() override;
-    void requestRouteConfigUpdate(
-        Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) override;
+    Common::CallbackHandlePtr
+    requestRouteConfigUpdate(Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                             std::optional<std::chrono::milliseconds> timeout) override;
     void enableHalfClose() override { state_.half_close_enabled_ = true; }
 
     void setVirtualHostRoute(Router::VirtualHostRoute route);

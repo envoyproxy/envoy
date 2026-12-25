@@ -4,6 +4,7 @@
 #include "source/extensions/filters/http/on_demand/on_demand_update.h"
 
 #include "test/common/stats/stat_test_utility.h"
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/upstream/mocks.h"
@@ -102,14 +103,14 @@ TEST_F(OnDemandFilterTest, TestDecodeHeadersWhenRouteIsNotAvailableAndOdCdsIsEna
   setupWithCds();
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
 }
 
 TEST_F(OnDemandFilterTest, TestDecodeHeadersWhenRouteIsNotAvailable) {
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
 }
 
@@ -120,9 +121,12 @@ TEST_F(OnDemandFilterTest, TestDecodeHeadersRouteConfigUpdateCompletesSynchronou
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
   // Invoke the route config update callback synchronously, before requestRouteConfigUpdate()
   // returns, i.e. while decode_headers_active_ is still true.
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_))
-      .WillOnce(
-          [](Http::RouteConfigUpdatedCallbackSharedPtr callback) -> void { (*callback)(true); });
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _))
+      .WillOnce([](Http::RouteConfigUpdatedCallbackSharedPtr callback,
+                   std::optional<std::chrono::milliseconds>) -> Envoy::Common::CallbackHandlePtr {
+        (*callback)(true);
+        return nullptr;
+      });
   // continueDecoding() must not be called from within decodeHeaders().
   EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
   filter_->decodeHeaders(headers, true);
@@ -138,7 +142,7 @@ TEST_F(OnDemandFilterTest, DecodeTrailersReturnsStopIterationWhilePaused) {
   Http::TestRequestTrailerMapImpl trailers;
   Buffer::OwnedImpl buffer;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
   EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
   EXPECT_EQ(Http::FilterTrailersStatus::StopIteration, filter_->decodeTrailers(trailers));
@@ -316,7 +320,7 @@ TEST_F(OnDemandFilterTest, NoRecreateStreamVhdsResolutionTriggersOnDemandCds) {
 
   // Initial decodeHeaders: route missing -> VHDS requested, StopIteration. CDS is
   // not reached yet because the route is still unknown.
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
 
   // VHDS resolves the host to a route whose target cluster is absent. The filter
@@ -339,7 +343,7 @@ TEST_F(OnDemandFilterTest, NoRecreateStreamVhdsResolutionTriggersOnDemandCds) {
 TEST_F(OnDemandFilterTest, OnRouteConfigUpdateCompletionNoMatchingRouteContinuesDecoding) {
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
 
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, refreshRouteConfigSnapshot());
@@ -357,7 +361,7 @@ TEST_F(OnDemandFilterTest, OnRouteConfigUpdateCompletionNoMatchingRouteDoesNotRe
       {{"envoy.reloadable_features.on_demand_vhds_no_recreate_stream", "false"}});
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
 
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, refreshRouteConfigSnapshot());
@@ -376,7 +380,7 @@ TEST_F(OnDemandFilterTest, OnRouteConfigUpdateCompletionNoMatchingRouteRouteMatc
       {{"envoy.reloadable_features.on_demand_vhds_require_route_match", "false"}});
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_)).Times(2);
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _)).Times(2);
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
 
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, refreshRouteConfigSnapshot());
@@ -395,7 +399,7 @@ TEST_F(OnDemandFilterTest,
        {"envoy.reloadable_features.on_demand_vhds_require_route_match", "false"}});
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
 
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, refreshRouteConfigSnapshot()).Times(0);
@@ -476,6 +480,22 @@ public:
     setupWithConfig(std::move(config));
   }
 
+  // Config built from the proto, as the factory does, with a route discovery timeout (if any).
+  void setupWithRouteDiscoveryTimeout(std::optional<int> timeout_ms) {
+    envoy::extensions::filters::http::on_demand::v3::OnDemand proto_config;
+    if (timeout_ms.has_value()) {
+      proto_config.mutable_route_discovery_timeout()->set_nanos(*timeout_ms * 1000000);
+    }
+    absl::Status status = absl::OkStatus();
+    auto config = std::make_shared<OnDemandFilterConfig>(proto_config, cm_, visitor_, status,
+                                                         *store_.rootScope(), "http.test.");
+    ASSERT_THAT(status, IsOk());
+    setupWithConfig(std::move(config));
+  }
+
+  NiceMock<Upstream::MockClusterManager> cm_;
+  ProtobufMessage::StrictValidationVisitorImpl visitor_;
+
   uint64_t counter(absl::string_view name) {
     return store_.counter(absl::StrCat(Prefix, name)).value();
   }
@@ -505,13 +525,32 @@ public:
     return !absl::holds_alternative<absl::monostate>(field(name));
   }
 
+  // The request handle, which records its destruction.
+  class TrackedHandle : public Envoy::Common::CallbackHandle {
+  public:
+    explicit TrackedHandle(bool* destroyed) : destroyed_(destroyed) {}
+    ~TrackedHandle() override { *destroyed_ = true; }
+
+  private:
+    bool* destroyed_;
+  };
+  bool handle_destroyed_{false};
+
+  // The timeout the filter asked the route config update with.
+  std::optional<std::chrono::milliseconds> requested_timeout_;
+
   // Starts a route discovery and returns the filter's callback.
   Http::RouteConfigUpdatedCallbackSharedPtr startRouteDiscovery() {
     Http::RouteConfigUpdatedCallbackSharedPtr callback;
     Http::TestRequestHeaderMapImpl headers{{":authority", "foo.example.com"}};
     EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_))
-        .WillOnce(SaveArg<0>(&callback));
+    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _))
+        .WillOnce([this, &callback](Http::RouteConfigUpdatedCallbackSharedPtr cb,
+                                    std::optional<std::chrono::milliseconds> timeout) {
+          callback = std::move(cb);
+          requested_timeout_ = timeout;
+          return std::make_unique<TrackedHandle>(&handle_destroyed_);
+        });
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
     EXPECT_EQ(1UL, counter("route_discovery_requested"));
     EXPECT_EQ(1UL, pending("route_discovery_pending"));
@@ -583,9 +622,13 @@ TEST_F(OnDemandFilterStatsTest, SynchronousRouteUpdateCompletionIsNotADiscovery)
   setupWithStats(false);
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_))
-      .WillOnce(Invoke(
-          [](Http::RouteConfigUpdatedCallbackSharedPtr callback) -> void { (*callback)(false); }));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _))
+      .WillOnce(
+          Invoke([](Http::RouteConfigUpdatedCallbackSharedPtr callback,
+                    std::optional<std::chrono::milliseconds>) -> Envoy::Common::CallbackHandlePtr {
+            (*callback)(false);
+            return nullptr;
+          }));
   filter_->decodeHeaders(headers, true);
   EXPECT_EQ(0UL, counter("route_discovery_requested"));
   EXPECT_EQ(0UL, counter("route_discovery_found"));
@@ -655,6 +698,112 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryRecordsVirtualHost) {
   (*callback)(true);
   expectField("vhost", "foo_routes/foo.example.com");
   expectField("host", "foo.example.com");
+}
+
+// The timeout is handed to the route config provider, which shares it between requests.
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryTimeoutIsRequested) {
+  setupWithRouteDiscoveryTimeout(50);
+  auto callback = startRouteDiscovery();
+  EXPECT_EQ(std::chrono::milliseconds(50), requested_timeout_);
+}
+
+// A timed out discovery resumes the request as if no route was found, and says why.
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryTimeout) {
+  setupWithRouteDiscoveryTimeout(50);
+  auto callback = startRouteDiscovery();
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  // Plain "no route": no stream recreation or route refresh.
+  EXPECT_CALL(decoder_callbacks_, recreateStream(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, refreshRouteConfigSnapshot()).Times(0);
+  (*callback)(Http::RouteConfigUpdateResult::timedOut());
+
+  EXPECT_EQ(1UL, counter("route_discovery_timeout"));
+  EXPECT_EQ(0UL, counter("route_discovery_found"));
+  EXPECT_EQ(0UL, counter("route_discovery_not_found"));
+  EXPECT_EQ(0UL, counter("route_discovery_cancelled"));
+  EXPECT_EQ(0UL, pending("route_discovery_pending"));
+  // Only found discoveries are timed.
+  EXPECT_TRUE(durations("route_discovery_duration").empty());
+  expectField("route_status", "timeout");
+  EXPECT_TRUE(hasField("route_discovery_duration_us"));
+
+  // Ending the stream afterwards is not a cancellation.
+  filter_->onStreamComplete();
+  filter_->onDestroy();
+  EXPECT_EQ(1UL, counter("route_discovery_timeout"));
+  EXPECT_EQ(0UL, counter("route_discovery_cancelled"));
+  EXPECT_EQ(0UL, pending("route_discovery_pending"));
+  expectField("route_status", "timeout");
+}
+
+// An answer is not a timeout, whether the virtual host was found or not.
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryAnsweredInTimeIsNotATimeout) {
+  setupWithRouteDiscoveryTimeout(50);
+  auto callback = startRouteDiscovery();
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  (*callback)(true);
+  EXPECT_EQ(1UL, counter("route_discovery_found"));
+  EXPECT_EQ(0UL, counter("route_discovery_timeout"));
+  expectField("route_status", "found");
+}
+
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryNotFoundInTimeIsNotATimeout) {
+  setupWithRouteDiscoveryTimeout(50);
+  auto callback = startRouteDiscovery();
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  (*callback)(false);
+  EXPECT_EQ(1UL, counter("route_discovery_not_found"));
+  EXPECT_EQ(0UL, counter("route_discovery_timeout"));
+  expectField("route_status", "not_found");
+}
+
+// The stream ending while waiting is a cancellation, not a timeout.
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryCancelledIsNotATimeout) {
+  setupWithRouteDiscoveryTimeout(50);
+  startRouteDiscovery();
+  filter_->onStreamComplete();
+  EXPECT_EQ(1UL, counter("route_discovery_cancelled"));
+  EXPECT_EQ(0UL, counter("route_discovery_timeout"));
+  expectField("route_status", "cancelled");
+}
+
+// Without a configured timeout a request waits for the answer.
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryWithoutTimeoutIsUnbounded) {
+  setupWithRouteDiscoveryTimeout(std::nullopt);
+  auto callback = startRouteDiscovery();
+  EXPECT_EQ(std::nullopt, requested_timeout_);
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  (*callback)(true);
+  EXPECT_EQ(1UL, counter("route_discovery_found"));
+  EXPECT_EQ(0UL, counter("route_discovery_timeout"));
+}
+
+// The filter holds the request handle while it waits, and drops it when it stops.
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryHandleIsHeldWhileWaiting) {
+  setupWithStats(false);
+  auto callback = startRouteDiscovery();
+  EXPECT_FALSE(handle_destroyed_);
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  (*callback)(true);
+  EXPECT_TRUE(handle_destroyed_);
+}
+
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryHandleIsDroppedWhenTheStreamCompletes) {
+  setupWithStats(false);
+  startRouteDiscovery();
+  EXPECT_FALSE(handle_destroyed_);
+  filter_->onStreamComplete();
+  EXPECT_TRUE(handle_destroyed_);
+}
+
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryHandleIsDroppedWhenTheFilterIsDestroyed) {
+  setupWithStats(false);
+  startRouteDiscovery();
+  EXPECT_FALSE(handle_destroyed_);
+  filter_->onDestroy();
+  EXPECT_TRUE(handle_destroyed_);
 }
 
 TEST_F(OnDemandFilterStatsTest, ClusterDiscoveryAvailable) {
@@ -744,6 +893,36 @@ TEST(OnDemandConfigTest, Basic) {
   absl::Status status4 = absl::OkStatus();
   OnDemandFilterConfig config4(config, cm, visitor, status4);
   EXPECT_THAT(status4, IsOk());
+}
+
+// The timeout belongs to the filter config: a per-route config does not change it.
+TEST(OnDemandConfigTest, RouteDiscoveryTimeout) {
+  NiceMock<Upstream::MockClusterManager> cm;
+  ProtobufMessage::StrictValidationVisitorImpl visitor;
+  envoy::extensions::filters::http::on_demand::v3::OnDemand proto_config;
+
+  absl::Status unset_status = absl::OkStatus();
+  OnDemandFilterConfig unset(proto_config, cm, visitor, unset_status);
+  EXPECT_THAT(unset_status, IsOk());
+  EXPECT_FALSE(unset.routeDiscoveryTimeout().has_value());
+
+  proto_config.mutable_route_discovery_timeout()->set_seconds(2);
+  absl::Status set_status = absl::OkStatus();
+  OnDemandFilterConfig set(proto_config, cm, visitor, set_status);
+  EXPECT_THAT(set_status, IsOk());
+  EXPECT_EQ(std::chrono::milliseconds(2000), set.routeDiscoveryTimeout());
+
+  envoy::extensions::filters::http::on_demand::v3::PerRouteConfig per_route_proto;
+  absl::Status per_route_status = absl::OkStatus();
+  OnDemandFilterConfig per_route(per_route_proto, cm, visitor, per_route_status);
+  EXPECT_FALSE(per_route.routeDiscoveryTimeout().has_value());
+
+  // A non-positive timeout is rejected by the API validation.
+  envoy::extensions::filters::http::on_demand::v3::OnDemand zero;
+  zero.mutable_route_discovery_timeout()->set_seconds(0);
+  EXPECT_THROW(TestUtility::validate(zero), ProtoValidationException);
+  zero.mutable_route_discovery_timeout()->set_nanos(1000000);
+  EXPECT_NO_THROW(TestUtility::validate(zero));
 }
 
 } // namespace OnDemand

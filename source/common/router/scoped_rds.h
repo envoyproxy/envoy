@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/common/callback.h"
@@ -15,6 +17,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/config/config_provider_impl.h"
+#include "source/common/config/on_demand_request_queue.h"
 #include "source/common/config/resource_type_helper.h"
 #include "source/common/init/manager_impl.h"
 #include "source/common/router/rds_impl.h"
@@ -24,6 +27,8 @@
 
 namespace Envoy {
 namespace Router {
+
+using RouteConfigRequestQueue = Envoy::Config::OnDemandRequestQueue<Http::RouteConfigUpdateResult>;
 
 // Scoped routing configuration utilities.
 namespace ScopedRoutesConfigProviderUtil {
@@ -129,11 +134,14 @@ public:
 
   const ScopedRouteMap& scopedRouteMap() const { return scoped_route_map_; }
 
-  void
+  // Destroying the returned handle withdraws the request. Requests in flight together share the
+  // first one's `timeout`.
+  Common::CallbackHandlePtr
   onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
                     Event::Dispatcher& thread_local_dispatcher,
                     Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
-                    std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription);
+                    std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription,
+                    std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
 private:
   // A helper class that takes care of the life cycle management of a RDS route provider and the
@@ -162,7 +170,12 @@ private:
     }
     ConfigConstSharedPtr routeConfig() { return route_provider_->configCast(); }
 
-    void addOnDemandUpdateCallback(std::function<void()> callback);
+    // Callbacks queued together share the first one's `timeout`, then run timed out. Destroying
+    // the handle of `registration` withdraws the request.
+    void addOnDemandUpdateCallback(Event::Dispatcher& worker,
+                                   RouteConfigRequestQueue::Callback callback,
+                                   RouteConfigRequestQueue::RegistrationSharedPtr registration,
+                                   std::optional<std::chrono::milliseconds> timeout);
 
     // Runs all the callback from worker thread to continue filter chain.
     void runOnDemandUpdateCallback();
@@ -170,7 +183,7 @@ private:
     // Drops any queued callbacks without invoking them. Used when the owning
     // subscription is destroyed (at which point no active streams remain and
     // worker dispatchers may already have been destroyed during shutdown).
-    void clearOnDemandUpdateCallbacks() { on_demand_update_callbacks_.clear(); }
+    void clearOnDemandUpdateCallbacks() { on_demand_requests_.clear(); }
 
     // Hands the callbacks still waiting for a route configuration over to the
     // helper that replaces this one for the same scope, so that a scope update
@@ -178,6 +191,8 @@ private:
     // callbacks run right away if the new helper already has a route
     // configuration, otherwise when its RDS update arrives.
     void transferOnDemandUpdateCallbacksTo(RdsRouteConfigProviderHelper& successor);
+
+    bool hasOnDemandRequests() const { return !on_demand_requests_.empty(); }
 
     // If route provider has not been initialized, initialize it.
     void maybeInitRdsConfigProvider();
@@ -202,7 +217,7 @@ private:
     // destructs, the handle is deleted as well.
     Common::CallbackHandlePtr rds_update_callback_handle_;
     Common::CallbackHandlePtr rds_removal_callback_handle_;
-    std::vector<std::function<void()>> on_demand_update_callbacks_;
+    RouteConfigRequestQueue on_demand_requests_;
   };
 
   using RdsRouteConfigProviderHelperPtr = std::unique_ptr<RdsRouteConfigProviderHelper>;
@@ -282,12 +297,14 @@ public:
   ScopedRdsConfigSubscription& subscription() const {
     return *static_cast<ScopedRdsConfigSubscription*>(subscription_.get());
   }
-  void onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
-                         Event::Dispatcher& thread_local_dispatcher,
-                         Http::RouteConfigUpdatedCallback&& route_config_updated_cb) const {
-    subscription().onDemandRdsUpdate(
+  Common::CallbackHandlePtr
+  onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
+                    Event::Dispatcher& thread_local_dispatcher,
+                    Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
+                    std::optional<std::chrono::milliseconds> timeout = std::nullopt) const {
+    return subscription().onDemandRdsUpdate(
         std::move(scope_key), thread_local_dispatcher, std::move(route_config_updated_cb),
-        std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase>(subscription_));
+        std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase>(subscription_), timeout);
   }
 };
 

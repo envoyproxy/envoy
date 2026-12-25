@@ -1,5 +1,6 @@
 #pragma once
 
+#include "envoy/common/callback.h"
 #include "envoy/http/filter.h"
 
 #include "source/common/router/rds_impl.h"
@@ -23,18 +24,19 @@ public:
             dynamic_cast<Router::ScopedRdsConfigProvider*>(scoped_route_config_provider)),
         scope_key_builder_(scope_key_builder) {}
 
-  void requestRouteConfigUpdate(RouteCache& route_cache,
-                                Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
-                                std::optional<Router::ConfigConstSharedPtr> route_config,
-                                Event::Dispatcher& dispatcher,
-                                RequestHeaderMap& request_headers) override;
-  void
+  Common::CallbackHandlePtr requestRouteConfigUpdate(
+      RouteCache& route_cache, Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+      std::optional<Router::ConfigConstSharedPtr> route_config, Event::Dispatcher& dispatcher,
+      RequestHeaderMap& request_headers, std::optional<std::chrono::milliseconds> timeout) override;
+  Common::CallbackHandlePtr
   requestVhdsUpdate(const std::string& host_header, Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) override;
-  void
+                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                    std::optional<std::chrono::milliseconds> timeout) override;
+  Common::CallbackHandlePtr
   requestSrdsUpdate(RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
                     Event::Dispatcher& thread_local_dispatcher,
-                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) override;
+                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                    std::optional<std::chrono::milliseconds> timeout) override;
 
 private:
   Router::RouteConfigProvider* route_config_provider_;

@@ -53,6 +53,7 @@ counts as found when the virtual host (or scoped route configuration) was delive
   route_discovery_requested, Counter, Total on-demand route discoveries started.
   route_discovery_found, Counter, Route discoveries that completed with the route configuration available.
   route_discovery_not_found, Counter, Route discoveries that completed without the route configuration becoming available.
+  route_discovery_timeout, Counter, Route discoveries that did not complete within the configured ``route_discovery_timeout``.
   route_discovery_cancelled, Counter, Route discoveries abandoned because the stream was destroyed before they completed.
   route_discovery_pending, Gauge, Route discoveries currently in flight.
   route_discovery_duration, Histogram, Time from request to completion of successful (found) route discoveries in milliseconds.
@@ -64,12 +65,49 @@ counts as found when the virtual host (or scoped route configuration) was delive
   cluster_discovery_pending, Gauge, Cluster discoveries currently in flight.
   cluster_discovery_duration, Histogram, Time from request to completion of successful (available) cluster discoveries in milliseconds.
 
-The duration histograms only record successful discoveries. A timed out cluster discovery always lasts
+The duration histograms only record successful discoveries. A timed out discovery always lasts
 about the configured timeout, so including it would make the high percentiles meaningless; use the
 ``timeout`` and ``missing`` counters, for example ``cluster_discovery_timeout`` over
-``cluster_discovery_requested``, to track failures. Route discovery has no timeout, so while the control
-plane is not answering, requests keep waiting and are not recorded in the histogram until the route is
-found; ``route_discovery_pending`` and ``route_discovery_cancelled`` are the signals to watch then.
+``cluster_discovery_requested``, to track failures. Route discovery only has a timeout if
+:ref:`route_discovery_timeout <envoy_v3_api_field_extensions.filters.http.on_demand.v3.OnDemand.route_discovery_timeout>`
+is set. Without it, while the control plane is not answering, requests keep waiting and are not
+recorded in the histogram until the route is found; ``route_discovery_pending`` and
+``route_discovery_cancelled`` are the signals to watch then.
+
+.. _config_http_filters_on_demand_route_discovery_timeout:
+
+Route discovery timeout
+-----------------------
+
+By default a request waits for on-demand VHDS or S/RDS discovery until the management server answers or the
+downstream gives up. Setting
+:ref:`route_discovery_timeout <envoy_v3_api_field_extensions.filters.http.on_demand.v3.OnDemand.route_discovery_timeout>`
+bounds the wait, the same way :ref:`timeout <envoy_v3_api_field_extensions.filters.http.on_demand.v3.OnDemandCds.timeout>`
+does for on-demand CDS. When it expires the request is resumed as if the route was not found, so the router
+replies with a ``404`` and the ``NR`` response flag, exactly as for a virtual host that does not exist. If the listener has
+a catch-all virtual host, the request is routed there instead, again as it would for a route that was not found.
+
+Requests for the same virtual host (or scope) that wait at the same time share the timeout, as they do for
+on-demand CDS: it starts with the first of them and the others wait for what remains of it, so they all resume
+together. A request that comes after it expired waits for a whole new timeout. For that reason a request that
+joins a discovery may wait less than the configured timeout, which the ``route_discovery_duration_us`` field
+reports.
+
+The discovery itself is not cancelled and the subscription to the virtual host is kept, so a late answer from the
+management server is still applied and serves the requests that come after it. A retry of a timed out request
+does not send a new request to the management server, it waits for the answer to the original one.
+
+Because the response code and flags are the ones of a missing route, the timeout is only visible in the
+``route_discovery_timeout`` counter and in the ``route_status`` field (``timeout``) and
+``route_discovery_duration_us`` field of the filter state below, which an access log can use to tell
+timed out requests from genuinely unknown hosts:
+
+.. code-block:: none
+
+  %RESPONSE_CODE% %FILTER_STATE(envoy.filters.http.on_demand.discovery:FIELD:route_status)%
+
+The timeout is configured on the filter and can not be overridden per route, because the route is not known
+while it is being discovered.
 
 .. _config_http_filters_on_demand_filter_state:
 
@@ -89,7 +127,7 @@ exist for requests that did not wait, and the access log prints ``-`` for them.
   host, "The ``:authority`` of the request that waited for route discovery."
   vhost, "The name of the virtual host that was discovered. Only set once a route of the request resolved. For VHDS it has the form ``<route configuration name>/<domain>``, so it also identifies the route configuration."
   cluster, "The cluster that on-demand CDS was asked for."
-  route_status, "``pending``, ``found``, ``not_found`` or ``cancelled``."
+  route_status, "``pending``, ``found``, ``not_found``, ``timeout`` or ``cancelled``."
   cluster_status, "``pending``, ``available``, ``missing``, ``timeout`` or ``cancelled``."
   route_discovery_duration_us, "Microseconds the route discovery took. Set once it finished, whatever the outcome."
   cluster_discovery_duration_us, "Microseconds the cluster discovery took. Set once it finished, whatever the outcome."

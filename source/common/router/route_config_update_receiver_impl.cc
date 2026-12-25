@@ -1,5 +1,6 @@
 #include "source/common/router/route_config_update_receiver_impl.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>
@@ -290,27 +291,41 @@ absl::StatusOr<VhdsSubscriptionPtr> RouteConfigUpdateReceiverImpl::createVhdsSub
 }
 
 void RouteConfigUpdateReceiverImpl::notifyCallback(
-    const ConfigImpl& config, const std::string& alias, Event::Dispatcher& thread_local_dispatcher,
-    std::weak_ptr<Http::RouteConfigUpdatedCallback> cb) {
-  const bool host_exists = config.virtualHostExists(VhdsSubscription::aliasToDomainName(alias));
-  thread_local_dispatcher.post([cb, host_exists] {
+    Event::Dispatcher& thread_local_dispatcher, std::weak_ptr<Http::RouteConfigUpdatedCallback> cb,
+    Http::RouteConfigUpdateResult result,
+    RouteConfigRequestQueue::RegistrationSharedPtr registration) {
+  thread_local_dispatcher.post([cb, result, registration = std::move(registration)] {
+    if (registration->cancelled_) {
+      return;
+    }
     if (auto callback = cb.lock()) {
-      (*callback)(host_exists);
+      (*callback)(result);
     }
   });
 }
 
-void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
+bool RouteConfigUpdateReceiverImpl::virtualHostExists(const std::string& alias) const {
+  const auto config = std::static_pointer_cast<const ConfigImpl>(parsedConfiguration());
+  return config->virtualHostExists(VhdsSubscription::aliasToDomainName(alias));
+}
+
+Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
     const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-    std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) {
+    std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
+    std::optional<std::chrono::milliseconds> timeout) {
   // The RouteConfigUpdateReceiverImpl instance can go away before the dispatcher has a chance to
   // execute the callback. still_alive shared_ptr will be deallocated when the current instance of
   // the RouteConfigUpdateReceiverImpl is deallocated; we rely on a weak_ptr to still_alive flag to
   // determine if the RouteConfigUpdateReceiverImpl instance is still valid.
+  // The handle's withdraw post comes after the request's, so the request is queued by then.
+  auto registration = std::make_shared<RouteConfigRequestQueue::Registration>();
+  auto handle =
+      RouteConfigRequestQueue::createHandle(factory_context_.mainThreadDispatcher(), registration);
   factory_context_.mainThreadDispatcher().post(
       [this, maybe_still_alive = std::weak_ptr<bool>(still_alive_), for_domain,
-       &thread_local_dispatcher, route_config_updated_cb]() -> void {
+       &thread_local_dispatcher, route_config_updated_cb, timeout, registration]() -> void {
         if (!maybe_still_alive.lock()) {
+          registration->done_ = true;
           return;
         }
         const std::string& route_config_name = !base_.warming_state_.route_config_name_.empty()
@@ -324,18 +339,27 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
           // reflects that answer, so the request can be answered locally. The delta subscription
           // to the alias is persistent: if the virtual host appears or changes later, the server
           // pushes an update on its own.
-          const auto config = std::static_pointer_cast<const ConfigImpl>(parsedConfiguration());
-          notifyCallback(*config, alias, thread_local_dispatcher, route_config_updated_cb);
+          // Never queued, so nothing to withdraw.
+          registration->done_ = true;
+          notifyCallback(thread_local_dispatcher, route_config_updated_cb, virtualHostExists(alias),
+                         std::move(registration));
           return;
         }
         updateOnDemand(alias);
-        config_update_callbacks_.push_back(
-            {alias, thread_local_dispatcher, route_config_updated_cb});
+        on_demand_requests_.add(
+            alias, &thread_local_dispatcher,
+            [route_config_updated_cb](Http::RouteConfigUpdateResult result) {
+              if (auto callback = route_config_updated_cb.lock()) {
+                (*callback)(result);
+              }
+            },
+            std::move(registration), timeout);
       });
+  return handle;
 }
 
 void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {
-  if (config_update_callbacks_.empty()) {
+  if (on_demand_requests_.empty()) {
     return;
   }
 
@@ -348,24 +372,15 @@ void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {
     return;
   }
 
-  const auto config = std::static_pointer_cast<const ConfigImpl>(parsedConfiguration());
-  // Notifies connections that RouteConfiguration update has been propagated.
-  // Callbacks processing is performed in FIFO order. The callback is skipped if alias used in
-  // the VHDS update request do not match the aliases in the update response
-  for (auto it = config_update_callbacks_.begin(); it != config_update_callbacks_.end();) {
-    // A callback is answered by this update if the update carries its alias, or by any earlier
-    // published update that did: the callback was then queued while that update was still
-    // warming, or the update that carried the alias was superseded before it was published and
-    // this update is the one delivering its merged result.
-    const bool answered =
-        aliases.contains(it->alias_) || (check_answered_ids && vhdsResourceIdAnswered(it->alias_));
-    if (answered) {
-      notifyCallback(*config, it->alias_, it->thread_local_dispatcher_, it->cb_);
-      it = config_update_callbacks_.erase(it);
-    } else {
-      it++;
-    }
-  }
+  // Answered by this update if it carries the alias, or an earlier published one did (the request
+  // queued while it warmed, or it was superseded before publishing). The others keep waiting.
+  on_demand_requests_.resolveIf(
+      [&](const std::string& alias) -> std::optional<Http::RouteConfigUpdateResult> {
+        if (aliases.contains(alias) || (check_answered_ids && vhdsResourceIdAnswered(alias))) {
+          return virtualHostExists(alias);
+        }
+        return std::nullopt;
+      });
 }
 
 } // namespace Router

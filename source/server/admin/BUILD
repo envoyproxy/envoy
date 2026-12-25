@@ -54,6 +54,7 @@ envoy_cc_library(
         ":server_info_handler_lib",
         ":stats_handler_lib",
         ":utils_lib",
+        "//envoy/common:callback",
         "//envoy/http:filter_interface",
         "//envoy/network:filter_interface",
         "//envoy/network:listen_socket_interface",

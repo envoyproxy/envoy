@@ -1,7 +1,10 @@
 #pragma once
 
+#include <chrono>
 #include <memory>
+#include <optional>
 
+#include "envoy/common/callback.h"
 #include "envoy/config/route/v3/route.pb.h"
 #include "envoy/http/filter.h"
 #include "envoy/rds/route_config_provider.h"
@@ -27,11 +30,15 @@ public:
    * @param for_domain supplies the domain name that virtual hosts must match on
    * @param thread_local_dispatcher thread-local dispatcher
    * @param route_config_updated_cb callback to be called when the configuration update has been
-   * propagated to worker threads
+   * propagated to worker threads, or timed out
+   * @param timeout how long the request may wait, if bounded; shared by requests in flight together
+   * @return a handle, which may be null, that withdraws the request when destroyed.
    */
-  virtual void requestVirtualHostsUpdate(
-      const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-      std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) PURE;
+  virtual Common::CallbackHandlePtr
+  requestVirtualHostsUpdate(const std::string& for_domain,
+                            Event::Dispatcher& thread_local_dispatcher,
+                            std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
+                            std::optional<std::chrono::milliseconds> timeout) PURE;
 };
 
 using RouteConfigProviderPtr = std::unique_ptr<RouteConfigProvider>;

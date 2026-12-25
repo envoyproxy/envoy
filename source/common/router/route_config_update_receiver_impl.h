@@ -3,6 +3,7 @@
 #include <list>
 #include <string>
 
+#include "envoy/common/callback.h"
 #include "envoy/config/route/v3/route.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/rds/config_traits.h"
@@ -12,6 +13,7 @@
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
 #include "source/common/common/logger.h"
+#include "source/common/config/on_demand_request_queue.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/rds/route_config_update_receiver_impl.h"
 #include "source/common/router/config_impl.h"
@@ -21,6 +23,8 @@
 
 namespace Envoy {
 namespace Router {
+
+using RouteConfigRequestQueue = Envoy::Config::OnDemandRequestQueue<Http::RouteConfigUpdateResult>;
 
 class ConfigTraitsImpl : public Rds::ConfigTraits {
 public:
@@ -36,12 +40,6 @@ private:
   ProtobufMessage::ValidationVisitor& validator_;
 };
 
-struct UpdateOnDemandCallback {
-  const std::string alias_;
-  Event::Dispatcher& thread_local_dispatcher_;
-  std::weak_ptr<Http::RouteConfigUpdatedCallback> cb_;
-};
-
 class RouteConfigUpdateReceiverImpl : public RouteConfigUpdateReceiver,
                                       public VhdsConfigUpdateReceiver {
 public:
@@ -50,7 +48,9 @@ public:
                                 const std::string& stat_prefix, bool from_rds)
       : config_traits_(factory_context.messageValidationContext().dynamicValidationVisitor()),
         base_(config_traits_, proto_traits, factory_context), factory_context_(factory_context),
-        stat_prefix_(stat_prefix), from_rds_(from_rds) {}
+        stat_prefix_(stat_prefix), from_rds_(from_rds),
+        on_demand_requests_(factory_context.mainThreadDispatcher(),
+                            Http::RouteConfigUpdateResult::timedOut()) {}
   ~RouteConfigUpdateReceiverImpl() override {
     base_.warmer_.setObserver({});
     base_.warmer_.abortWarming();
@@ -103,15 +103,20 @@ public:
     const auto it = requested_vhds_resource_ids_.find(resource_id);
     return it != requested_vhds_resource_ids_.end() ? it->second : false;
   }
-  void requestVirtualHostsUpdate(
-      const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
-      std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) override;
+  Common::CallbackHandlePtr
+  requestVirtualHostsUpdate(const std::string& for_domain,
+                            Event::Dispatcher& thread_local_dispatcher,
+                            std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
+                            std::optional<std::chrono::milliseconds> timeout) override;
   void onVhdsConfigPublished() override;
 
 private:
-  static void notifyCallback(const ConfigImpl& config, const std::string& alias,
-                             Event::Dispatcher& thread_local_dispatcher,
-                             std::weak_ptr<Http::RouteConfigUpdatedCallback> cb);
+  // Posts the result to the request's worker, if it is still waiting.
+  static void notifyCallback(Event::Dispatcher& thread_local_dispatcher,
+                             std::weak_ptr<Http::RouteConfigUpdatedCallback> cb,
+                             Http::RouteConfigUpdateResult result,
+                             RouteConfigRequestQueue::RegistrationSharedPtr registration);
+  bool virtualHostExists(const std::string& alias) const;
 
   const Protobuf::Any& latestRouteConfigurationAny() const {
     return base_.warming_state_.route_config_any_.has_value()
@@ -146,7 +151,8 @@ private:
   // The resource IDs explicitly requested on demand from the current subscription, and whether
   // the server has answered each of them in a published update.
   absl::flat_hash_map<std::string, bool> requested_vhds_resource_ids_;
-  std::list<UpdateOnDemandCallback> config_update_callbacks_;
+  // Waiting requests, by alias.
+  RouteConfigRequestQueue on_demand_requests_;
   // A flag used to determine if this instance of RouteConfigUpdateReceiverImpl hasn't been
   // deallocated. Please also see a comment in requestVirtualHostsUpdate() method implementation.
   std::shared_ptr<bool> still_alive_{std::make_shared<bool>(true)};
