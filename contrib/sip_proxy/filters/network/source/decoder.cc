@@ -1,5 +1,7 @@
 #include "contrib/sip_proxy/filters/network/source/decoder.h"
 
+#include <algorithm>
+
 namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
@@ -127,12 +129,8 @@ int Decoder::reassemble(Buffer::Instance& data) {
       }
       remaining_data.copyOut(content_length_start + strlen("Content-Length:"), value_len, len);
 
-      clen = std::atoi(len);
-
-      // atoi return value >= 0, could not < 0
-      // if (clen < static_cast<size_t>(0)) {
-      //   break;
-      // }
+      // Like a value that is not a number, a negative value is treated as 0.
+      clen = std::max(std::atoi(len), 0);
 
       full_msg_len = content_pos + clen;
     }
@@ -162,6 +160,14 @@ FilterStatus Decoder::onDataReady(Buffer::Instance& data) {
   metadata_ = std::make_shared<MessageMetadata>(data.toString());
 
   decode();
+
+  // The transaction is identified by the branch parameter of the first Via header, which is
+  // mandatory, see RFC 3261 section 8.1.1.7.
+  if (!metadata_->transactionId().has_value()) {
+    ENVOY_LOG(debug, "ignoring SIP message without a transaction id");
+    complete();
+    return FilterStatus::StopIteration;
+  }
 
   request_ = std::make_unique<ActiveRequest>(callbacks_.newDecoderEventHandler(metadata_));
   state_machine_ = std::make_unique<DecoderStateMachine>(metadata_, request_->handler_);
@@ -506,10 +512,10 @@ int Decoder::decode() {
 
   while (!msg.empty()) {
     std::string::size_type crlf = msg.find("\r\n");
-    // After message reassemble, this condition could not be true
-    // if (crlf == absl::string_view::npos) {
-    //   break;
-    // }
+    // The header section can end with "\n\r\n", so the message body can get here.
+    if (crlf == absl::string_view::npos) {
+      break;
+    }
 
     if (current_header_ == HeaderType::TopLine) {
       // Sip Request Line
