@@ -1,7 +1,6 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -159,16 +158,12 @@ TEST_F(StoreSnapshotTest, ScopeSnapshotHoldsAcceptedStats) {
   EXPECT_THAT(TestUtil::histograms(store_), IsEmpty());
 }
 
-// Iterating a `RangeView` yields references, never owning pointers, and satisfies random-access
-// iterator requirements.
+// Iterating a `RangeView` yields references, never owning pointers.
 static_assert(
     std::is_same_v<decltype(*std::declval<RangeView<Counter>::Iterator>()), const Counter&>);
-static_assert(std::random_access_iterator<RangeView<Counter>::Iterator>);
-static_assert(std::is_same_v<RangeView<Counter>::value_type, Counter>);
-static_assert(std::is_same_v<RangeView<Counter>::const_reference, const Counter&>);
 
 // A `RangeView` presents the stats of a vector of references in place, taking no references of its
-// own, and supports random-access iteration.
+// own.
 TEST_F(StoreSnapshotTest, RangeViewPresentsStatsInPlace) {
   store_.rootScope()->counterFromString("a");
   store_.rootScope()->counterFromString("b");
@@ -182,30 +177,12 @@ TEST_F(StoreSnapshotTest, RangeViewPresentsStatsInPlace) {
   EXPECT_EQ(2, view.size());
   EXPECT_EQ(counters[0].get(), &view.front());
   EXPECT_EQ(counters[1].get(), &view[1]);
-  EXPECT_EQ(counters[0]->name(), view.begin()->name());
 
   std::vector<const Counter*> visited;
   for (const Counter& counter : view) {
     visited.push_back(&counter);
   }
   EXPECT_THAT(visited, ElementsAre(counters[0].get(), counters[1].get()));
-  RangeView<Counter>::Iterator iter = view.begin();
-  EXPECT_EQ(2, std::distance(view.begin(), view.end()));
-  EXPECT_EQ(2, view.end() - view.begin());
-  EXPECT_LT(view.begin(), view.end());
-  EXPECT_LE(view.begin(), view.begin());
-  EXPECT_GT(view.end(), view.begin());
-  EXPECT_GE(view.end(), view.end());
-  EXPECT_EQ(counters[1].get(), &iter[1]);
-  EXPECT_EQ(counters[1].get(), &*(iter + 1));
-  EXPECT_EQ(counters[1].get(), &*(1 + iter));
-  EXPECT_EQ(counters[0].get(), &*iter++);
-  EXPECT_EQ(counters[1].get(), &*iter);
-  EXPECT_EQ(counters[0].get(), &*(iter - 1));
-  EXPECT_EQ(view.end(), ++iter);
-  EXPECT_EQ(counters[1].get(), &*--iter);
-  EXPECT_EQ(counters[1].get(), &*iter--);
-  EXPECT_EQ(view.begin(), iter);
 
   EXPECT_TRUE(RangeView<Counter>().empty());
   EXPECT_EQ(RangeView<Counter>().begin(), RangeView<Counter>().end());

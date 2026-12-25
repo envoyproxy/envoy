@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <functional>
-#include <iterator>
 #include <vector>
 
 #include "envoy/event/dispatcher.h"
@@ -30,80 +29,18 @@ template <class StatType> class RangeView {
 public:
   class Iterator {
   public:
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using iterator_category = std::random_access_iterator_tag;
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using value_type = StatType;
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using difference_type = std::ptrdiff_t;
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using pointer = const StatType*;
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using reference = const StatType&;
-
-    Iterator() = default;
-
-    reference operator*() const {
+    const StatType& operator*() const {
       ASSERT(stat_ != nullptr && *stat_ != nullptr);
       return **stat_;
-    }
-    pointer operator->() const {
-      ASSERT(stat_ != nullptr && *stat_ != nullptr);
-      return stat_->get();
-    }
-    reference operator[](difference_type n) const {
-      ASSERT(stat_ != nullptr && stat_[n] != nullptr);
-      return *stat_[n];
     }
     Iterator& operator++() {
       ++stat_;
       return *this;
     }
-    Iterator operator++(int) {
-      Iterator prev = *this;
-      ++stat_;
-      return prev;
-    }
-    Iterator& operator--() {
-      --stat_;
-      return *this;
-    }
-    Iterator operator--(int) {
-      Iterator prev = *this;
-      --stat_;
-      return prev;
-    }
-    Iterator& operator+=(difference_type n) {
-      stat_ += n;
-      return *this;
-    }
-    Iterator& operator-=(difference_type n) {
-      stat_ -= n;
-      return *this;
-    }
-    friend Iterator operator+(Iterator it, difference_type n) {
-      it += n;
-      return it;
-    }
-    friend Iterator operator+(difference_type n, Iterator it) {
-      it += n;
-      return it;
-    }
-    friend Iterator operator-(Iterator it, difference_type n) {
-      it -= n;
-      return it;
-    }
-    friend difference_type operator-(const Iterator& a, const Iterator& b) {
-      return a.stat_ - b.stat_;
-    }
     bool operator==(const Iterator& other) const { return stat_ == other.stat_; }
 #if __cplusplus < 202002L
     bool operator!=(const Iterator& other) const { return stat_ != other.stat_; }
 #endif
-    bool operator<(const Iterator& other) const { return stat_ < other.stat_; }
-    bool operator<=(const Iterator& other) const { return stat_ <= other.stat_; }
-    bool operator>(const Iterator& other) const { return stat_ > other.stat_; }
-    bool operator>=(const Iterator& other) const { return stat_ >= other.stat_; }
 
   private:
     friend class RangeView;
@@ -111,19 +48,6 @@ public:
 
     const RefcountPtr<StatType>* stat_{nullptr};
   };
-
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  using value_type = StatType;
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  using const_reference = const StatType&;
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  using size_type = size_t;
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  using difference_type = std::ptrdiff_t;
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  using iterator = Iterator;
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  using const_iterator = Iterator;
 
   /**
    * Constructs an empty view.
