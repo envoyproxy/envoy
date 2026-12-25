@@ -1,5 +1,6 @@
 #include "contrib/rocketmq_proxy/filters/network/source/codec.h"
 
+#include <memory>
 #include <string>
 
 #include "source/common/common/assert.h"
@@ -13,6 +14,20 @@ namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
 namespace RocketmqProxy {
+
+namespace {
+
+// Decodes the custom header of a frame. Returns nullptr if it is missing or invalid.
+CommandCustomHeaderPtr decodeCustomHeader(std::unique_ptr<CommandCustomHeader> header,
+                                          const Protobuf::Struct& header_struct) {
+  const auto ext_fields = header_struct.fields().find("extFields");
+  if (ext_fields == header_struct.fields().end() || !header->decode(ext_fields->second)) {
+    return nullptr;
+  }
+  return header.release();
+}
+
+} // namespace
 
 RemotingCommandPtr Decoder::decode(Buffer::Instance& buffer, bool& underflow, bool& has_error,
                                    int request_code) {
@@ -248,65 +263,28 @@ std::string Decoder::decodeMsgId(Buffer::Instance& buffer, int32_t cursor) {
 }
 
 CommandCustomHeaderPtr Decoder::decodeExtHeader(RequestCode code, Protobuf::Struct& header_struct) {
-  const auto& filed_value_pair = header_struct.fields();
   switch (code) {
   case RequestCode::SendMessage: {
-    ASSERT(filed_value_pair.contains("extFields"));
-    const auto& ext_fields = filed_value_pair.at("extFields");
-    auto send_msg_ext_header = new SendMessageRequestHeader();
-    send_msg_ext_header->version_ = SendMessageRequestVersion::V1;
-    send_msg_ext_header->decode(ext_fields);
-    return send_msg_ext_header;
+    auto header = std::make_unique<SendMessageRequestHeader>();
+    header->version_ = SendMessageRequestVersion::V1;
+    return decodeCustomHeader(std::move(header), header_struct);
   }
   case RequestCode::SendMessageV2: {
-    ASSERT(filed_value_pair.contains("extFields"));
-    const auto& ext_fields = filed_value_pair.at("extFields");
-    auto send_msg_ext_header = new SendMessageRequestHeader();
-    send_msg_ext_header->version_ = SendMessageRequestVersion::V2;
-    send_msg_ext_header->decode(ext_fields);
-    return send_msg_ext_header;
+    auto header = std::make_unique<SendMessageRequestHeader>();
+    header->version_ = SendMessageRequestVersion::V2;
+    return decodeCustomHeader(std::move(header), header_struct);
   }
-
-  case RequestCode::GetRouteInfoByTopic: {
-    ASSERT(filed_value_pair.contains("extFields"));
-    const auto& ext_fields = filed_value_pair.at("extFields");
-    auto get_route_info_request_header = new GetRouteInfoRequestHeader();
-    get_route_info_request_header->decode(ext_fields);
-    return get_route_info_request_header;
-  }
-
-  case RequestCode::UnregisterClient: {
-    ASSERT(filed_value_pair.contains("extFields"));
-    const auto& ext_fields = filed_value_pair.at("extFields");
-    auto unregister_client_request_header = new UnregisterClientRequestHeader();
-    unregister_client_request_header->decode(ext_fields);
-    return unregister_client_request_header;
-  }
-
-  case RequestCode::GetConsumerListByGroup: {
-    ASSERT(filed_value_pair.contains("extFields"));
-    const auto& ext_fields = filed_value_pair.at("extFields");
-    auto get_consumer_list_by_group_request_header = new GetConsumerListByGroupRequestHeader();
-    get_consumer_list_by_group_request_header->decode(ext_fields);
-    return get_consumer_list_by_group_request_header;
-  }
-
-  case RequestCode::PopMessage: {
-    ASSERT(filed_value_pair.contains("extFields"));
-    const auto& ext_fields = filed_value_pair.at("extFields");
-    auto pop_message_request_header = new PopMessageRequestHeader();
-    pop_message_request_header->decode(ext_fields);
-    return pop_message_request_header;
-  }
-
-  case RequestCode::AckMessage: {
-    ASSERT(filed_value_pair.contains("extFields"));
-    const auto& ext_fields = filed_value_pair.at("extFields");
-    auto ack_message_request_header = new AckMessageRequestHeader();
-    ack_message_request_header->decode(ext_fields);
-    return ack_message_request_header;
-  }
-
+  case RequestCode::GetRouteInfoByTopic:
+    return decodeCustomHeader(std::make_unique<GetRouteInfoRequestHeader>(), header_struct);
+  case RequestCode::UnregisterClient:
+    return decodeCustomHeader(std::make_unique<UnregisterClientRequestHeader>(), header_struct);
+  case RequestCode::GetConsumerListByGroup:
+    return decodeCustomHeader(std::make_unique<GetConsumerListByGroupRequestHeader>(),
+                              header_struct);
+  case RequestCode::PopMessage:
+    return decodeCustomHeader(std::make_unique<PopMessageRequestHeader>(), header_struct);
+  case RequestCode::AckMessage:
+    return decodeCustomHeader(std::make_unique<AckMessageRequestHeader>(), header_struct);
   case RequestCode::HeartBeat: {
     // Heartbeat does not have an extended header.
     return nullptr;
@@ -326,24 +304,12 @@ CommandCustomHeaderPtr Decoder::decodeResponseExtHeader(ResponseCode response_co
       response_code != ResponseCode::ReplicaNotAvailable) {
     return nullptr;
   }
-  const auto& filed_value_pair = header_struct.fields();
   switch (request_code) {
   case RequestCode::SendMessage:
-  case RequestCode::SendMessageV2: {
-    auto send_message_response_header = new SendMessageResponseHeader();
-    ASSERT(filed_value_pair.contains("extFields"));
-    auto& ext_fields = filed_value_pair.at("extFields");
-    send_message_response_header->decode(ext_fields);
-    return send_message_response_header;
-  }
-
-  case RequestCode::PopMessage: {
-    auto pop_message_response_header = new PopMessageResponseHeader();
-    ASSERT(filed_value_pair.contains("extFields"));
-    const auto& ext_fields = filed_value_pair.at("extFields");
-    pop_message_response_header->decode(ext_fields);
-    return pop_message_response_header;
-  }
+  case RequestCode::SendMessageV2:
+    return decodeCustomHeader(std::make_unique<SendMessageResponseHeader>(), header_struct);
+  case RequestCode::PopMessage:
+    return decodeCustomHeader(std::make_unique<PopMessageResponseHeader>(), header_struct);
   default:
     return nullptr;
   }
