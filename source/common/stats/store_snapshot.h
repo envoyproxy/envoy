@@ -19,6 +19,11 @@ namespace Envoy {
 namespace Stats {
 
 /**
+ * Creates a `SnapshotReleaseRegistry` for a store that supports off-main-thread snapshot release.
+ */
+SnapshotReleaseRegistrySharedPtr createSnapshotReleaseRegistry();
+
+/**
  * A read-only view of stats held in a vector of non-null `RefcountPtr`s, such as the stats of a
  * `StatSnapshot`, presenting each stat as `const StatType&`. The view holds no references of its
  * own, so the vector must outlive it without being modified or reallocated, and it exposes no
@@ -125,13 +130,14 @@ public:
    * Stats are released on the main thread, so those references are posted to
    * `main_thread_dispatcher`.
    *
-   * Concurrent releases targeting the same `main_thread_dispatcher` coalesce into a single
-   * per-dispatcher queue, drain oldest-first, and share a per-iteration `chunk_size` budget across
-   * snapshots and stat types. The consumed budget is preserved for the remainder of the current
-   * event-loop iteration via an `Event::Evwatch::Observer` (resetting before the next poll) so
-   * sequential releases in the same iteration cannot exceed `chunk_size`. Any remainder is
-   * scheduled for the next event-loop iteration, bounding single-iteration main-thread work and
-   * allowing the dispatcher to touch the watchdog and process ready I/O and timers between chunks.
+   * Concurrent releases from the same store targeting the same `main_thread_dispatcher` coalesce
+   * into a single per-dispatcher queue owned by the store's `SnapshotReleaseRegistry`, drain
+   * oldest-first, and share a per-iteration `chunk_size` budget across snapshots and stat types.
+   * The consumed budget is preserved for the remainder of the current event-loop iteration via an
+   * `Event::Evwatch::Observer` (resetting before the next poll) so sequential releases in the same
+   * iteration cannot exceed `chunk_size`. Any remainder is scheduled for the next event-loop
+   * iteration, bounding single-iteration main-thread work and allowing the dispatcher to touch the
+   * watchdog and process ready I/O and timers between chunks.
    *
    * For stats that implement `decRefCountIfNotLast()` (including `Allocator`-allocated stats,
    * `ParentHistogramImpl`, and `RefcountHelper`-backed stats), the main thread does work only for
@@ -155,6 +161,7 @@ public:
 
 private:
   std::vector<RefcountPtr<StatType>> holds_;
+  SnapshotReleaseRegistrySharedPtr release_registry_;
 };
 
 /**

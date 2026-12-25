@@ -363,6 +363,9 @@ public:
     UNREFERENCED_PARAMETER(sink_predicates);
   }
   OptRef<SinkPredicates> sinkPredicates() override { return OptRef<SinkPredicates>{}; }
+  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override {
+    return store_.snapshotReleaseRegistry();
+  }
   void deliverHistogramToSinks(const Histogram& histogram, uint64_t value) override {
     Thread::LockGuard lock(lock_);
     store_.deliverHistogramToSinks(histogram, value);

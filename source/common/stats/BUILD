@@ -294,6 +294,7 @@ envoy_cc_library(
         ":null_text_readout_lib",
         ":stats_lib",
         ":stats_matcher_lib",
+        ":store_snapshot_lib",
         ":tag_producer_lib",
         ":tag_utility_lib",
         "//envoy/stats:stats_matcher_interface",

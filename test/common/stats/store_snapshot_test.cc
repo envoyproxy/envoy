@@ -1056,6 +1056,70 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
   }
 }
 
+// Each `ThreadLocalStoreImpl` owns its own `SnapshotReleaseRegistry`, while stores without one
+// (such as `IsolatedStoreImpl` or a custom `Store` returning nullptr) still release cleanly.
+TEST_F(StoreSnapshotTest, StoreOwnedReleaseRegistryIsolatesStoresAndHandlesNullRegistry) {
+  Allocator second_alloc(symbol_table_);
+  ThreadLocalStoreImpl second_store(second_alloc);
+  EXPECT_NE(nullptr, store_.snapshotReleaseRegistry());
+  EXPECT_NE(nullptr, second_store.snapshotReleaseRegistry());
+  EXPECT_NE(store_.snapshotReleaseRegistry(), second_store.snapshotReleaseRegistry());
+
+  IsolatedStoreImpl isolated_store(symbol_table_);
+  EXPECT_EQ(nullptr, isolated_store.snapshotReleaseRegistry());
+
+  // A custom `Store` that inherits the default null `snapshotReleaseRegistry()` still drains
+  // safely in chunks via a fallback registry without leaking.
+  class NullRegistryStore : public IsolatedStoreImpl {
+  public:
+    NullRegistryStore(SymbolTable& symbol_table, const Store& delegate)
+        : IsolatedStoreImpl(symbol_table), delegate_(delegate) {}
+    void forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const override {
+      delegate_.forEachCounter(std::move(f_size), std::move(f_stat));
+    }
+
+  private:
+    const Store& delegate_;
+  };
+
+  class PollObserver : public Event::Evwatch::Observer {
+  public:
+    explicit PollObserver(std::function<size_t()> count_fn) : count_fn_(std::move(count_fn)) {}
+    void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {}
+    void onCheck(MonotonicTime) override { counts_at_poll_.push_back(count_fn_()); }
+    const std::vector<size_t>& countsAtPoll() const { return counts_at_poll_; }
+
+  private:
+    std::function<size_t()> count_fn_;
+    std::vector<size_t> counts_at_poll_;
+  };
+
+  NullRegistryStore null_registry_store(symbol_table_, store_);
+  ASSERT_EQ(nullptr, null_registry_store.snapshotReleaseRegistry());
+
+  ScopeSharedPtr scope = store_.createScope("fallback");
+  for (size_t i = 0; i < 3; ++i) {
+    scope->counterFromString(absl::StrCat("c", i));
+  }
+  StatSnapshot<Counter> snapshot(null_registry_store);
+  scope.reset();
+
+  PollObserver poll_observer([this]() { return counterNames().size(); });
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+  dispatcher->registerEvwatchObserver(poll_observer);
+
+  Event::TimerPtr trigger_timer = dispatcher->createTimer(
+      [&]() { EXPECT_EQ(3, snapshot.releaseOnMainThread(*dispatcher, /*chunk_size=*/2)); });
+  trigger_timer->enableTimer(std::chrono::milliseconds(0));
+
+  dispatcher->run(Event::Dispatcher::RunType::Block);
+  dispatcher->unregisterEvwatchObserver(poll_observer);
+
+  EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(3, 1));
+  EXPECT_THAT(counterNames(), IsEmpty());
+}
+
 } // namespace
 } // namespace Stats
 } // namespace Envoy

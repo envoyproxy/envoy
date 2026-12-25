@@ -192,6 +192,9 @@ public:
 
   void evictUnused() override;
   uint64_t evictionGeneration() const override;
+  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override {
+    return snapshot_release_registry_;
+  }
 
   // Stats::StoreRoot
   void addSink(Sink& sink) override { timer_sinks_.push_back(sink); }
@@ -677,6 +680,7 @@ private:
   CounterSharedPtr counters_overflow_;
   CounterSharedPtr gauges_overflow_;
   CounterSharedPtr histograms_overflow_;
+  SnapshotReleaseRegistrySharedPtr snapshot_release_registry_;
 };
 
 using ThreadLocalStoreImplPtr = std::unique_ptr<ThreadLocalStoreImpl>;

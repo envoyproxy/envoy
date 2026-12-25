@@ -38,13 +38,30 @@ void forEachStat(const Store& store, SizeFn size_fn, StatFn<TextReadout> stat_fn
 class ReleaseQueue;
 
 // Tracks active per-dispatcher release queues using weak pointers so concurrent snapshot releases
-// targeting the same dispatcher coalesce into one queue and share a per-iteration chunk budget,
-// while completed or destroyed dispatchers leave no strong references behind.
+// from the same store targeting the same dispatcher coalesce into one queue and share a
+// per-iteration chunk budget, while completed or destroyed dispatchers leave no strong references
+// behind.
 // Lock order everywhere: `ReleaseQueueRegistry::mutex_` before `ReleaseQueue::mutex_`.
-struct ReleaseQueueRegistry {
-  static ReleaseQueueRegistry& get() {
-    static auto* instance = new ReleaseQueueRegistry();
-    return *instance;
+class ReleaseQueueRegistry : public SnapshotReleaseRegistry,
+                             public std::enable_shared_from_this<ReleaseQueueRegistry> {
+public:
+  void enqueue(Event::Dispatcher& dispatcher, std::vector<RefcountPtr<Metric>>&& stats,
+               size_t chunk_size) override;
+
+  void eraseIfExpired(Event::Dispatcher& dispatcher) {
+    absl::MutexLock reg_lock(mutex_);
+    auto it = queues_.find(&dispatcher);
+    if (it != queues_.end() && it->second.expired()) {
+      queues_.erase(it);
+    }
+  }
+
+  void eraseIfSameLocked(Event::Dispatcher& dispatcher, const std::weak_ptr<ReleaseQueue>& self)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    auto it = queues_.find(&dispatcher);
+    if (it != queues_.end() && !it->second.owner_before(self) && !self.owner_before(it->second)) {
+      queues_.erase(it);
+    }
   }
 
   absl::Mutex mutex_;
@@ -61,48 +78,29 @@ struct ReleaseQueueRegistry {
 class ReleaseQueue : public Event::Evwatch::Observer,
                      public std::enable_shared_from_this<ReleaseQueue> {
 public:
-  static void enqueue(Event::Dispatcher& dispatcher, std::vector<RefcountPtr<Metric>>&& stats,
-                      size_t chunk_size) {
-    ASSERT(!stats.empty());
-    // Declared outside the registry lock scope so that if dispatcher teardown drops the last other
-    // owner after `weak_ptr::lock()` succeeds, `~ReleaseQueue()` runs after `registry.mutex_` is
-    // released rather than deadlocking on the same non-reentrant mutex.
-    std::shared_ptr<ReleaseQueue> queue;
-    bool need_post = false;
-    {
-      ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
-      absl::MutexLock reg_lock(registry.mutex_);
-      if (auto it = registry.queues_.find(&dispatcher); it != registry.queues_.end()) {
-        queue = it->second.lock();
-      }
-      if (queue != nullptr) {
-        absl::MutexLock queue_lock(queue->mutex_);
-        queue->pending_count_ += stats.size();
-        queue->pending_.push_back(std::move(stats));
-        queue->chunk_size_ = std::min(queue->chunk_size_, chunk_size);
-        if (!queue->drain_scheduled_) {
-          queue->drain_scheduled_ = true;
-          need_post = true;
-        }
-      } else {
-        queue = std::shared_ptr<ReleaseQueue>(
-            new ReleaseQueue(dispatcher, std::move(stats), chunk_size));
-        registry.queues_[&dispatcher] = queue;
-        need_post = true;
-      }
-    }
-    if (need_post) {
-      dispatcher.post([queue = std::move(queue)]() { queue->onPost(); });
+  ReleaseQueue(std::shared_ptr<ReleaseQueueRegistry> registry, Event::Dispatcher& dispatcher,
+               std::vector<RefcountPtr<Metric>>&& stats, size_t chunk_size)
+      : registry_(std::move(registry)), dispatcher_(dispatcher), pending_count_(stats.size()),
+        chunk_size_(chunk_size) {
+    pending_.push_back(std::move(stats));
+  }
+
+  ~ReleaseQueue() override { registry_->eraseIfExpired(dispatcher_); }
+
+  void append(std::vector<RefcountPtr<Metric>>&& stats, size_t chunk_size, bool& need_post) {
+    absl::MutexLock queue_lock(mutex_);
+    pending_count_ += stats.size();
+    pending_.push_back(std::move(stats));
+    chunk_size_ = std::min(chunk_size_, chunk_size);
+    if (!drain_scheduled_) {
+      drain_scheduled_ = true;
+      need_post = true;
     }
   }
 
-  ~ReleaseQueue() override {
-    ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
-    absl::MutexLock reg_lock(registry.mutex_);
-    auto it = registry.queues_.find(&dispatcher_);
-    if (it != registry.queues_.end() && it->second.expired()) {
-      registry.queues_.erase(it);
-    }
+  void onPost() {
+    auto keep_alive = shared_from_this();
+    drain();
   }
 
   void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {
@@ -121,14 +119,13 @@ public:
   void onClose() override {
     std::deque<std::vector<RefcountPtr<Metric>>> to_clear;
     {
-      ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
-      absl::MutexLock reg_lock(registry.mutex_);
+      absl::MutexLock reg_lock(registry_->mutex_);
       absl::MutexLock queue_lock(mutex_);
       to_clear.swap(pending_);
       front_offset_ = 0;
       pending_count_ = 0;
       drain_scheduled_ = false;
-      eraseSelfFromRegistryLocked(registry);
+      registry_->eraseIfSameLocked(dispatcher_, weak_from_this());
     }
     observer_registered_ = false;
     auto keep_alive = std::move(observer_keep_alive_);
@@ -137,26 +134,6 @@ public:
   }
 
 private:
-  ReleaseQueue(Event::Dispatcher& dispatcher, std::vector<RefcountPtr<Metric>>&& stats,
-               size_t chunk_size)
-      : dispatcher_(dispatcher), pending_count_(stats.size()), chunk_size_(chunk_size) {
-    pending_.push_back(std::move(stats));
-  }
-
-  void eraseSelfFromRegistryLocked(ReleaseQueueRegistry& registry)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(registry.mutex_) {
-    auto it = registry.queues_.find(&dispatcher_);
-    if (it != registry.queues_.end() && !it->second.owner_before(weak_from_this()) &&
-        !weak_from_this().owner_before(it->second)) {
-      registry.queues_.erase(it);
-    }
-  }
-
-  void onPost() {
-    auto keep_alive = shared_from_this();
-    drain();
-  }
-
   void onNextIteration() {
     auto keep_alive = shared_from_this();
     // `cb_` is only scheduled for the next event-loop iteration while `drain_scheduled_` is true,
@@ -245,17 +222,17 @@ private:
   }
 
   bool retire(bool require_unscheduled) {
-    ReleaseQueueRegistry& registry = ReleaseQueueRegistry::get();
-    absl::MutexLock reg_lock(registry.mutex_);
+    absl::MutexLock reg_lock(registry_->mutex_);
     absl::MutexLock queue_lock(mutex_);
     if (!pending_.empty() || (require_unscheduled && drain_scheduled_)) {
       return false;
     }
     drain_scheduled_ = false;
-    eraseSelfFromRegistryLocked(registry);
+    registry_->eraseIfSameLocked(dispatcher_, weak_from_this());
     return true;
   }
 
+  std::shared_ptr<ReleaseQueueRegistry> registry_;
   Event::Dispatcher& dispatcher_;
   absl::Mutex mutex_;
   std::deque<std::vector<RefcountPtr<Metric>>> pending_ ABSL_GUARDED_BY(mutex_);
@@ -271,9 +248,42 @@ private:
   std::shared_ptr<ReleaseQueue> observer_keep_alive_;
 };
 
+void ReleaseQueueRegistry::enqueue(Event::Dispatcher& dispatcher,
+                                   std::vector<RefcountPtr<Metric>>&& stats, size_t chunk_size) {
+  ASSERT(!stats.empty());
+  // Declared outside the registry lock scope so that if dispatcher teardown drops the last other
+  // owner after `weak_ptr::lock()` succeeds, `~ReleaseQueue()` runs after `mutex_` is released
+  // rather than deadlocking on the same non-reentrant mutex.
+  std::shared_ptr<ReleaseQueue> queue;
+  bool need_post = false;
+  {
+    absl::MutexLock reg_lock(mutex_);
+    if (auto it = queues_.find(&dispatcher); it != queues_.end()) {
+      queue = it->second.lock();
+    }
+    if (queue != nullptr) {
+      queue->append(std::move(stats), chunk_size, need_post);
+    } else {
+      queue = std::make_shared<ReleaseQueue>(shared_from_this(), dispatcher, std::move(stats),
+                                             chunk_size);
+      queues_[&dispatcher] = queue;
+      need_post = true;
+    }
+  }
+  if (need_post) {
+    dispatcher.post([queue = std::move(queue)]() { queue->onPost(); });
+  }
+}
+
 } // namespace
 
-template <class StatType> StatSnapshot<StatType>::StatSnapshot(const Store& store) {
+SnapshotReleaseRegistrySharedPtr createSnapshotReleaseRegistry() {
+  return std::make_shared<ReleaseQueueRegistry>();
+}
+
+template <class StatType>
+StatSnapshot<StatType>::StatSnapshot(const Store& store)
+    : release_registry_(store.snapshotReleaseRegistry()) {
   // Each forEach*() holds the store's lock for its stat type while it runs, so every stat it visits
   // is alive, and the reference taken here keeps it alive after the lock is released. Only the
   // references are taken under the lock; callers read names and values afterwards.
@@ -296,7 +306,9 @@ size_t StatSnapshot<StatType>::releaseOnMainThread(Event::Dispatcher& main_threa
   holds_.clear();
   const size_t num_posted = maybe_last.size();
   if (num_posted > 0) {
-    ReleaseQueue::enqueue(main_thread_dispatcher, std::move(maybe_last), effective_chunk_size);
+    SnapshotReleaseRegistrySharedPtr registry =
+        release_registry_ != nullptr ? release_registry_ : createSnapshotReleaseRegistry();
+    registry->enqueue(main_thread_dispatcher, std::move(maybe_last), effective_chunk_size);
   }
   return num_posted;
 }
