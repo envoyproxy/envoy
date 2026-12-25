@@ -753,6 +753,66 @@ TEST_P(InternalListenerConnectTerminationIntegrationTest,
   cleanupUpstreamAndDownstream();
 }
 
+// Regression test for https://github.com/envoyproxy/envoy/issues/50215:
+// When the origin sends more data than the client's HTTP/2 stream window and gracefully closes
+// first while the client delays reading (pending WINDOW_UPDATE), Envoy must defer the clean
+// NO_ERROR reset until all buffered bytes and END_STREAM have been delivered to the client.
+TEST_P(InternalListenerConnectTerminationIntegrationTest,
+       LargeResponseUpstreamClosePendingWindowUpdateDoesNotLoseData) {
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "CONNECT"}, {":authority", "foo.lyft.com:80"}});
+  request_encoder_ = &encoder_decoder.first;
+  IntegrationStreamDecoderPtr response = std::move(encoder_decoder.second);
+  response->waitForHeaders();
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  codec_client_->sendData(*request_encoder_,
+                          "GET / HTTP/1.1\r\nHost: foo.lyft.com\r\nConnection: close\r\n\r\n",
+                          /*end_stream=*/false);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+  // Pause client reads so the client withholds WINDOW_UPDATE while the origin sends a payload
+  // larger than the HTTP/2 stream window and closes the connection immediately.
+  request_encoder_->getStream().readDisable(true);
+
+  const std::string payload(2 * 1024 * 1024, 'x');
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"},
+                                      {"content-length", std::to_string(payload.size())}},
+      false);
+  upstream_request_->encodeData(payload, true);
+
+  // Wait until the internal listener connection has fully closed (meaning the upstream finished
+  // and triggered the clean reset on the outer HTTP/2 CONNECT stream while data is still buffered
+  // waiting on WINDOW_UPDATE).
+  test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
+                             Eq(0));
+  test_server_->waitForGauge("cluster.cluster_internal.upstream_cx_active", Eq(0));
+
+  // Resume client reads so WINDOW_UPDATE frames flow and the buffered tail drains completely.
+  request_encoder_->getStream().readDisable(false);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_THAT(response->body(), testing::EndsWith(payload));
+
+  // The stream closes with a clean NO_ERROR reset (not INTERNAL_ERROR) because the client request
+  // half remained open.
+  Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+  while (!response->reset() && bound.withinBound()) {
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+  ASSERT_TRUE(response->reset());
+  EXPECT_EQ(Http::StreamResetReason::RemoteResetNoError, response->resetReason());
+
+  EXPECT_THAT(waitForAccessLog(access_log_name_), Eq("200 - Normal"));
+  cleanupUpstreamAndDownstream();
+}
+
 // End-to-end topology: outer HTTP router -> internal TCP proxy -> CONNECT -> HTTP application.
 class InternalTunnelResponseStateIntegrationTest : public Event::TestUsingSimulatedTime,
                                                    public testing::Test,

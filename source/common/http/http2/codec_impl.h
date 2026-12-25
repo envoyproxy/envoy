@@ -166,7 +166,14 @@ public:
   Protocol protocol() override { return Protocol::Http2; }
   void shutdownNotice() override;
   Status protocolErrorForTest(); // Used in tests to simulate errors.
-  bool wantsToWrite() override { return adapter_->want_write(); }
+  bool wantsToWrite() override {
+    if (adapter_->want_write()) {
+      return true;
+    }
+    return std::any_of(
+        pending_deferred_reset_streams_.begin(), pending_deferred_reset_streams_.end(),
+        [](const auto& entry) { return !entry.second->isDeferredResetWaitingForFlush(); });
+  }
   // Propagate network connection watermark events to each stream on the connection.
   void onUnderlyingConnectionAboveWriteBufferHighWatermark() override {
     // Snapshot the streams before invoking callbacks. A callback may encode on its stream and
@@ -342,6 +349,12 @@ protected:
     // sendPendingFrames so pending outbound frames have one final chance to be flushed. If we
     // submit a reset, nghttp2 will cancel outbound frames that have not yet been sent.
     virtual bool useDeferredReset() const PURE;
+    // Returns true if a clean (RemoteResetNoError) reset should wait across flow-control window
+    // updates until local END_STREAM is actually sent on the wire.
+    bool shouldDeferResetUntilFlush(StreamResetReason reason) const;
+    // Returns true if this stream currently has a deferred RemoteResetNoError reset still waiting
+    // for local END_STREAM to be sent.
+    bool isDeferredResetWaitingForFlush() const;
     virtual StreamDecoder* decoder() PURE;
     virtual HeaderMap& headers() PURE;
     virtual void allocTrailers() PURE;
@@ -513,7 +526,7 @@ protected:
       // 1) Buffers become overrun
       // 2) The stream ends up getting reset
       // Both of these can end up changing as a result of processing buffered data.
-      return !buffersOverrun() && !reset_reason_.has_value();
+      return !buffersOverrun() && !reset_reason_.has_value() && !deferred_reset_.has_value();
     }
 
     // Avoid inversion in the case where we saw trailers, acquiring the
