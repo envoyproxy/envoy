@@ -19,13 +19,15 @@ namespace {
 // may need to be configurable in the future.
 constexpr uint64_t CopyThreshold = 512;
 
-// A read-sized slice whose data occupies less than 1/SparseSliceDenominator of its capacity
-// is copied into the destination buffer instead of being moved as-is when buffers are
-// merged. Without this, a body buffered from many small reads retains one mostly-empty
-// slice per read (for example 512 bytes of data in a 16KiB slice), so the memory held is
-// bounded by the number of reads rather than by the size of the body. The capacity floor
-// keeps this to slices allocated for socket reads; smaller slices retain at most a few KiB
-// of slack and keep their existing move semantics, including memory account attribution.
+// A large slice whose data occupies less than 1/SparseSliceDenominator of its capacity is
+// copied into the destination buffer instead of being moved as-is when buffers are merged.
+// Without this, a body buffered from many small reads retains one mostly-empty slice per
+// read (for example 512 bytes of data in a 16KiB slice), so retained capacity can reach
+// ~32x the data size; with it, the worst case for such slices is ~4x. The capacity floor
+// limits this to slices at least as large as a default read slice -- typically socket
+// reads, though any owned slice that large qualifies (for example a large add() that was
+// later drained). Smaller slices keep their existing move semantics, including memory
+// account attribution, and can retain up to nearly 12KiB of slack.
 // See https://github.com/envoyproxy/envoy/issues/50268.
 constexpr uint64_t SparseSliceDenominator = 4;
 } // namespace
@@ -338,20 +340,23 @@ void OwnedImpl::coalesceOrAddSlice(Slice&& other_slice) {
   // 1. The `other_slice` can be coalesced. Immutable slices can not be safely coalesced because
   // their destructors can be arbitrary global side effects.
   // 2. There are existing slices;
-  // 3. Either the content length is under the CopyThreshold, or the slice is sparse
-  // (read-sized, with data occupying less than 1/SparseSliceDenominator of its capacity),
-  // in which case retaining the slice would hold far more memory than the data it contains.
+  // 3. There is enough unused space in the existing last slice to accommodate it;
+  // 4. Either the content length is under the CopyThreshold, or the slice is sparse
+  // (at least read-sized, with data occupying less than 1/SparseSliceDenominator of its
+  // capacity) and the runtime guard is enabled, in which case retaining the slice would
+  // hold far more memory than the data it contains. The guard is read last so that moves
+  // which cannot use it do not pay the lookup.
   // Keeping the non-empty requirement preserves zero-copy pass-through moves into an empty
-  // destination; subsequent small reads pack into the first slice's remaining space, so
-  // buffered memory stays bounded by at most one extra tail slice.
-  // 4. There is enough unused space in the existing last slice to accommodate it.
-  const bool sparse_slice =
-      slice_size > 0 && other_slice.capacity() >= Slice::default_slice_size_ &&
-      slice_size * SparseSliceDenominator < other_slice.capacity() &&
-      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.buffer_coalesce_sparse_slices");
+  // destination; subsequent small reads pack into the first slice's remaining space. Slices
+  // at or above the sparse cut (for example 4KiB in a 16KiB slice) still retain up to
+  // ~SparseSliceDenominator times their data size.
   if (other_slice.canCoalesce() && !slices_.empty() &&
-      (slice_size < CopyThreshold || sparse_slice) &&
-      slices_.back().reservableSize() >= slice_size) {
+      slices_.back().reservableSize() >= slice_size &&
+      (slice_size < CopyThreshold ||
+       (other_slice.capacity() >= Slice::default_slice_size_ &&
+        slice_size * SparseSliceDenominator < other_slice.capacity() &&
+        ENVOY_RUNTIME_FEATURE_ENABLED(
+            "envoy.reloadable_features.buffer_coalesce_sparse_slices")))) {
     // Copy content of the `other_slice`. The `move` methods which call this method effectively
     // drain the source buffer.
     addImpl(other_slice.data(), slice_size);

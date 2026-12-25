@@ -298,6 +298,43 @@ static void bufferMovePartial(benchmark::State& state) {
 }
 BENCHMARK(bufferMovePartial)->Arg(1)->Arg(4096)->Arg(16384)->Arg(65536);
 
+// Test moving a slice committed through a read reservation (so it has read-sized capacity)
+// into an empty or a non-empty destination. This exercises the sparse-slice coalescing
+// path in coalesceOrAddSlice, which the string-built slices in bufferMove never reach:
+// below CopyThreshold the data already copied, between CopyThreshold and a quarter of the
+// slice capacity it now copies into a non-empty destination instead of moving ownership,
+// and at a quarter full it still moves as-is. Setup is excluded from the timing.
+static void bufferMoveSparseReadSlice(benchmark::State& state) {
+  const uint64_t size = state.range(0);
+  const bool into_empty = state.range(1) != 0;
+  for (auto _ : state) {
+    UNREFERENCED_PARAMETER(_);
+    state.PauseTiming();
+    Buffer::OwnedImpl destination;
+    if (!into_empty) {
+      auto reservation = destination.reserveForRead();
+      std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 1024, 'a');
+      reservation.commit(1024);
+    }
+    Buffer::OwnedImpl read_buffer;
+    auto reservation = read_buffer.reserveForRead();
+    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), size, 'x');
+    reservation.commit(size);
+    state.ResumeTiming();
+    destination.move(read_buffer);
+    benchmark::DoNotOptimize(destination.length());
+  }
+}
+BENCHMARK(bufferMoveSparseReadSlice)
+    ->Args({256, 1})
+    ->Args({256, 0})
+    ->Args({1024, 1})
+    ->Args({1024, 0})
+    ->Args({4095, 1})
+    ->Args({4095, 0})
+    ->Args({4096, 1})
+    ->Args({4096, 0});
+
 // Test the reserve+commit cycle, for the special case where the reserved space is
 // fully used (and therefore the commit size equals the reservation size).
 static void bufferReserveCommit(benchmark::State& state) {

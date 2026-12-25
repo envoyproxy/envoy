@@ -623,20 +623,36 @@ TEST_F(OwnedImplTest, MoveSparseSlicesCoalesces) {
 }
 
 TEST_F(OwnedImplTest, MoveDenseSliceTransfersOwnership) {
-  // A slice that is at least a quarter full is moved as-is, without copying.
-  Buffer::OwnedImpl read_buffer;
-  {
-    auto reservation = read_buffer.reserveForRead();
-    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 8192, 'x');
-    reservation.commit(8192);
-  }
-  expectSlices({{8192, 8192, 16384}}, read_buffer);
-
+  // A read slice that is at least a quarter full is moved as-is even when the destination's last
+  // slice has room for it, while one byte less is copied. The first slice moves into the empty
+  // destination as-is, giving the later slices a destination tail with room.
   Buffer::OwnedImpl buffer;
-  buffer.move(read_buffer);
-  EXPECT_EQ(8192, buffer.length());
-  expectSlices({{8192, 8192, 16384}}, buffer);
-  EXPECT_EQ(std::string(8192, 'x'), buffer.toString());
+  for (const uint64_t size : {1024, 4095, 4096}) {
+    Buffer::OwnedImpl read_buffer;
+    auto reservation = read_buffer.reserveForRead();
+    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), size, 'x');
+    reservation.commit(size);
+    buffer.move(read_buffer);
+  }
+  EXPECT_EQ(1024 + 4095 + 4096, buffer.length());
+  expectSlices({{5119, 11265, 16384}, {4096, 12288, 16384}}, buffer);
+  EXPECT_EQ(std::string(1024 + 4095 + 4096, 'x'), buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveSliceBelowCapacityFloorTransfersOwnership) {
+  // A slice below the read-sized capacity floor keeps its move semantics even when it is
+  // sparse and the destination's last slice has room for it.
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+  expectSlices({{1024, 3072, 4096}}, buffer);
+
+  Buffer::OwnedImpl source;
+  source.add(std::string(600, 'x'));
+  expectSlices({{600, 3496, 4096}}, source);
+
+  buffer.move(source);
+  EXPECT_EQ(1624, buffer.length());
+  expectSlices({{1024, 3072, 4096}, {600, 3496, 4096}}, buffer);
 }
 
 // Fills `buffer` with one sparse read slice: 1KiB of data in a 16KiB slice.
