@@ -100,7 +100,10 @@ protected:
 
   void expectRetryState(uint32_t attempt, uint32_t retries,
                         uint32_t retry_on = Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE,
-                        bool response_started = false, uint64_t buffer_limit = 0) {
+                        bool response_started = false, uint64_t buffer_limit = 0,
+                        uint64_t route_buffer_limit = std::numeric_limits<uint64_t>::max()) {
+    EXPECT_CALL(downstream_.route_->route_entry_, requestBodyBufferLimit())
+        .WillRepeatedly(Return(route_buffer_limit));
     downstream_.route_->route_entry_.retry_policy_->num_retries_ = retries;
     downstream_.route_->route_entry_.retry_policy_->retry_on_ = retry_on;
     EXPECT_CALL(router_, downstreamResponseStarted()).WillRepeatedly(Return(response_started));
@@ -298,6 +301,34 @@ TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRequestExceedsRetryBuffer) {
   info_.addBytesReceived(8);
   expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE, false, 4);
   expectTunnelUsed();
+}
+
+// The route's limit is the one the router buffers against, even when the stream allows more.
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRequestExceedsRouteRetryBuffer) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  info_.addBytesReceived(8);
+  expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE, false, 16, 4);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsDiscardedWithinRouteRetryBuffer) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  info_.addBytesReceived(8);
+  expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE, false, 4, 16);
+  auto upstream = std::make_unique<StrictMock<MockHttpUpstream>>();
+  EXPECT_CALL(*upstream, resetStream());
+  StrictMock<Network::MockConnection> connection;
+  EXPECT_CALL(connection, connectionInfoProvider());
+  EXPECT_CALL(callbacks_,
+              onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                            PeerDrainingReason, host_));
+  adapter_callbacks_->onPoolReady(std::move(upstream), host_, connection.connectionInfoProvider(),
+                                  upstream_info_, Http::Protocol::Http11);
+  run();
 }
 
 TEST_F(HboneHttpPoolTest, HealthyTunnelIsUsedWithOptIn) {

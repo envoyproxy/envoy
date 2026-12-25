@@ -182,6 +182,12 @@ value:
                             ->mutable_routes(0)
                             ->mutable_route();
           route->set_cluster("service");
+          if (route_buffer_limit_ != 0) {
+            hcm.mutable_route_config()
+                ->mutable_virtual_hosts(0)
+                ->mutable_request_body_buffer_limit()
+                ->set_value(route_buffer_limit_);
+          }
           if (retry_) {
             auto* retry = route->mutable_retry_policy();
             retry->set_retry_on(retry_on_);
@@ -302,6 +308,7 @@ value:
   bool tcp_early_data_{false};
   bool nested_{false};
   uint32_t tunnel_attempts_{1};
+  uint64_t route_buffer_limit_{0};
   std::string retry_on_{"connect-failure"};
   std::string peer_metadata_listener_;
   std::vector<FakeStreamPtr> completed_streams_;
@@ -759,6 +766,22 @@ TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedOnLastAttempt) {
   acceptAndRespond(*upstream_request_, *response, false, true);
   EXPECT_EQ(0, first->bodyLength());
   test_server_->waitForCounter("cluster.service.upstream_rq_retry", Eq(1));
+}
+
+// The route's body limit is below the stream's. Once the body exceeds it the router
+// has given up on retries, so the draining tunnel must carry the request.
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWhenBodyExceedsRouteBufferLimit) {
+  retry_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  route_buffer_limit_ = 4;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  test_server_->waitForCounter("cluster.service.retry_or_shadow_abandoned", Eq(1));
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
 }
 
 TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWithoutOptIn) {

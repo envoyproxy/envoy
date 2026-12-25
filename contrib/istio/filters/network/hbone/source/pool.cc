@@ -1,5 +1,7 @@
 #include "contrib/istio/filters/network/hbone/source/pool.h"
 
+#include <limits>
+
 #include "envoy/router/router_filter_interface.h"
 #include "envoy/stream_info/bool_accessor.h"
 
@@ -134,9 +136,16 @@ private:
         router_.attemptCount() > policy->numRetries()) {
       return false;
     }
-    // The router abandons retries once the request body exceeds its buffer limit.
-    const uint64_t limit = downstream_.bufferLimit();
-    return limit == 0 || downstream_.streamInfo().bytesReceived() <= limit;
+    // The router abandons retries once the request body exceeds its buffer limit. As in
+    // the router, the route's limit takes precedence over the stream's.
+    uint64_t limit = entry->requestBodyBufferLimit();
+    if (limit == std::numeric_limits<uint64_t>::max()) {
+      limit = downstream_.bufferLimit();
+      if (limit == 0) {
+        return true;
+      }
+    }
+    return downstream_.streamInfo().bytesReceived() <= limit;
   }
 
   Router::GenericConnPoolPtr inner_;
