@@ -271,7 +271,7 @@ TEST_P(AdminInstanceTest, Help) {
   /memory/tcmalloc: print TCMalloc stats
   /peak_heap_dump: dump peak Envoy heap (if supported)
   /quitquitquit (POST): exit the server
-  /ready: print server state, return 200 if LIVE, otherwise return 503
+  /ready: print readiness, return 200 if ready, otherwise return 503
   /reopen_logs (POST): reopen access logs
   /reset_counters (POST): reset all counters to zero
   /runtime: print runtime values

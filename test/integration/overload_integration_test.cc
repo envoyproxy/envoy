@@ -1,5 +1,6 @@
 #include <unordered_map>
 
+#include "envoy/admin/v3/server_info.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/overload/v3/overload.pb.h"
 
@@ -118,7 +119,13 @@ TEST_P(OverloadIntegrationTest, ReadinessFailsAndRecoversWhenOverloaded) {
   updateResource(0.9);
   test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(1));
   expectAdminStatus("/ready", "503");
-  expectAdminStatus("/server_info", "200");
+  auto server_info_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/server_info", "", Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(server_info_response->complete());
+  EXPECT_EQ("200", server_info_response->headers().getStatusValue());
+  envoy::admin::v3::ServerInfo server_info;
+  TestUtility::loadFromJson(server_info_response->body(), server_info);
+  EXPECT_EQ(envoy::admin::v3::ServerInfo::LIVE, server_info.state());
   EXPECT_EQ(1, test_server_->gauge("server.live")->value());
 
   codec_client_ = makeHttpConnection(lookupPort("http"));

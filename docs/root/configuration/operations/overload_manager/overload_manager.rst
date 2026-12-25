@@ -279,17 +279,10 @@ A failure set with ``/healthcheck/fail`` remains in effect after the action reco
 ``/healthcheck/ok`` does not override a saturated readiness action. If the action is not
 configured, readiness behavior is unchanged.
 
-For example, to fail readiness when the configured fixed heap monitor reports a pressure of at
-least 0.9:
+For example, to fail readiness when heap usage reaches 90% of a configured 2 GiB limit:
 
-.. code-block:: yaml
-
-  actions:
-  - name: "envoy.overload_actions.fail_readiness"
-    triggers:
-    - name: "envoy.resource_monitors.fixed_heap"
-      threshold:
-        value: 0.9
+.. yamlinclude:: _include/fail_readiness_overload.yaml
+    :path: overload_manager
 
 Use ``/ready`` for readiness probes rather than liveness probes when configuring this action.
 Removing overloaded instances from traffic rotation can increase the load on the remaining
