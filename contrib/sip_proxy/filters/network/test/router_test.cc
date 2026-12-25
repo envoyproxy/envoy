@@ -383,6 +383,32 @@ TEST_F(SipRouterTest, SessionAffinity) {
   destroyRouter();
 }
 
+// Without a Route header, the "ep" parameter of the request line is used.
+TEST_F(SipRouterTest, SessionAffinityWithoutRouteHeader) {
+  const std::string sip_protocol_options_yaml = R"EOF(
+        session_affinity: true
+        registration_affinity: true
+)EOF";
+  initializeTrans(sip_protocol_options_yaml);
+  initializeRouter();
+  initializeTransaction();
+
+  metadata_ = std::make_shared<MessageMetadata>();
+  metadata_->setMethodType(MethodType::Invite);
+  metadata_->setMsgType(MsgType::Request);
+  metadata_->setTransactionId("<branch=cluster>");
+  metadata_->addMsgHeader(HeaderType::TopLine,
+                          "INVITE sip:User.0000@scscf-internal.cncs.svc.cluster.local;ep=10.0.0.1 "
+                          "SIP/2.0");
+  metadata_->addMsgHeader(HeaderType::From, "User.0001@10.0.0.1:5060");
+  metadata_->resetAffinityIteration();
+
+  startRequest();
+  EXPECT_EQ("10.0.0.1", metadata_->destination());
+  EXPECT_CALL(callbacks_, transactionId()).WillRepeatedly(Return("test"));
+  destroyRouter();
+}
+
 TEST_F(SipRouterTest, SendAnotherMsgInConnectedUpstreamRequest) {
   initializeTrans();
   initializeRouter();
