@@ -60,6 +60,18 @@ unchanged, and values outside 1-65535 are ignored.
 .. yamlinclude:: _include/original-dst-local-port.yaml
     :path: static_resources.listeners[name=listener_0].listener_filters
 
+.. note::
+
+  The new port also applies to filter chain matching on :ref:`destination_port
+  <envoy_v3_api_field_config.listener.v3.FilterChainMatch.destination_port>`. An :ref:`original
+  destination cluster <arch_overview_service_discovery_types_original_destination>` that uses the
+  connection's destination address connects to the new port, unless :ref:`upstream_port_override
+  <envoy_v3_api_field_config.cluster.v3.Cluster.OriginalDstLbConfig.upstream_port_override>` is set.
+
+  The filter state object is not carried over when ``use_original_dst`` hands the connection off to
+  another listener, so an original destination filter on that listener can restore the original
+  port. To keep the new port, set the object on that listener as well.
+
 Internal listeners
 ------------------
 
