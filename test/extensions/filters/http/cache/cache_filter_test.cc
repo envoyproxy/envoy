@@ -476,6 +476,35 @@ TEST_F(CacheFilterTest, CacheHitWithBody) {
   }
 }
 
+// The cache uses the request headers to insert a response that has a vary header.
+TEST_F(CacheFilterTest, CacheHitWithVaryHeader) {
+  const Http::LowerCaseString user_id{"x-user-id"};
+  config_.add_allowed_vary_headers()->set_exact(user_id.get());
+  request_headers_.setHost("CacheHitWithVaryHeader");
+  request_headers_.setCopy(user_id, "11111");
+  response_headers_.setCopy(Http::CustomHeaders::get().Vary, user_id.get());
+  const std::string body = "abc";
+
+  populateCommonCacheEntry(0, makeFilter(simple_cache_), body);
+  waitBeforeSecondRequest();
+  {
+    // The second request has the same header value.
+    CacheFilterSharedPtr filter = makeFilter(simple_cache_);
+
+    testDecodeRequestHitWithBody(filter, body);
+
+    filter->onStreamComplete();
+    EXPECT_THAT(lookupStatus(), IsOkAndHolds(LookupStatus::CacheHit));
+  }
+  {
+    // The third request has another header value.
+    request_headers_.setCopy(user_id, "22222");
+    CacheFilterSharedPtr filter = makeFilter(simple_cache_);
+
+    testDecodeRequestMiss(1, filter);
+  }
+}
+
 TEST_F(CacheFilterTest, WatermarkEventsAreSentIfCacheBlocksStreamAndLimitExceeded) {
   request_headers_.setHost("CacheHitWithBody");
   const std::string body1 = "abcde";
