@@ -21,6 +21,7 @@ void DecoderImpl::parseMessage(Buffer::Instance& message, uint8_t seq, uint32_t 
     // Expect Server Challenge packet
     ServerGreeting greeting;
     greeting.decode(message, seq, len);
+    server_capabilities_ = greeting.getServerCap();
     session_.setState(MySQLSession::State::ChallengeReq);
     callbacks_.onServerGreeting(greeting);
     break;
@@ -29,6 +30,9 @@ void DecoderImpl::parseMessage(Buffer::Instance& message, uint8_t seq, uint32_t 
     // Process Client Handshake Response
     ClientLogin client_login{};
     client_login.decode(message, seq, len);
+    // A capability is only in effect if both sides support it.
+    has_query_attributes_ =
+        (server_capabilities_ & client_login.getClientCap() & CLIENT_QUERY_ATTRIBUTES) != 0;
 
     if (len == SSL_CONNECTION_REQUEST_PACKET_SIZE && client_login.isSSLRequest()) {
       session_.setState(MySQLSession::State::SslPt);
@@ -151,6 +155,7 @@ void DecoderImpl::parseMessage(Buffer::Instance& message, uint8_t seq, uint32_t 
   // Process Command
   case MySQLSession::State::Req: {
     Command command{};
+    command.setHasQueryAttributes(has_query_attributes_);
     command.decode(message, seq, len);
     session_.setState(MySQLSession::State::ReqResp);
     callbacks_.onCommand(command);

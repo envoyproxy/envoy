@@ -798,6 +798,120 @@ TEST_F(MySQLCommandTest, MySQLTest46) {
                                        {{table, {"select"}}});
 }
 
+class MySQLQueryAttributesTest : public testing::Test {
+public:
+  // Decodes a COM_QUERY whose text is preceded by the given query attributes.
+  static DecodeStatus decode(const std::string& attributes, Command& command) {
+    Buffer::OwnedImpl buffer;
+    BufferHelper::addUint8(buffer, static_cast<uint8_t>(Command::Cmd::Query));
+    BufferHelper::addString(buffer, attributes);
+    BufferHelper::addString(buffer, QUERY);
+    const uint32_t len = buffer.length();
+    // The next message in the buffer must not be touched.
+    BufferHelper::addString(buffer, NEXT_MESSAGE);
+    command.setHasQueryAttributes(true);
+    const DecodeStatus status = command.decode(buffer, 0, len);
+    EXPECT_EQ(NEXT_MESSAGE, buffer.toString());
+    return status;
+  }
+
+  static void addParameter(Buffer::Instance& buffer, uint16_t type, const std::string& name) {
+    BufferHelper::addUint16(buffer, type);
+    BufferHelper::addLengthEncodedInteger(buffer, name.size());
+    BufferHelper::addString(buffer, name);
+  }
+
+  static inline const std::string QUERY = "UPDATE catalog SET price = 0";
+  static inline const std::string NEXT_MESSAGE = "next message";
+};
+
+TEST_F(MySQLQueryAttributesTest, NoParameters) {
+  Command command{};
+  EXPECT_EQ(DecodeStatus::Success, decode(std::string("\x00\x01", 2), command));
+  EXPECT_TRUE(command.isQuery());
+  EXPECT_EQ(QUERY, command.getData());
+}
+
+TEST_F(MySQLQueryAttributesTest, AllValueLengths) {
+  constexpr uint16_t MYSQL_TYPE_DATETIME = 12;
+  constexpr uint16_t MYSQL_TYPE_STRING = 254;
+  constexpr uint16_t UNSIGNED_FLAG = 0x8000;
+
+  Buffer::OwnedImpl attributes;
+  BufferHelper::addLengthEncodedInteger(attributes, 13);
+  BufferHelper::addLengthEncodedInteger(attributes, 1);
+  // The tenth and the last parameter are NULL, so they have no value.
+  BufferHelper::addUint8(attributes, 0x00);
+  BufferHelper::addUint8(attributes, 0x12);
+  BufferHelper::addUint8(attributes, 1);
+  addParameter(attributes, MYSQL_TYPE_NULL, "null");
+  addParameter(attributes, MYSQL_TYPE_TINY, "tiny");
+  addParameter(attributes, MYSQL_TYPE_SHORT, "short");
+  addParameter(attributes, MYSQL_TYPE_YEAR, "year");
+  addParameter(attributes, MYSQL_TYPE_LONG | UNSIGNED_FLAG, "long");
+  addParameter(attributes, MYSQL_TYPE_INT24, "int24");
+  addParameter(attributes, MYSQL_TYPE_FLOAT, "float");
+  addParameter(attributes, MYSQL_TYPE_LONGLONG, "longlong");
+  addParameter(attributes, MYSQL_TYPE_DOUBLE, "double");
+  addParameter(attributes, MYSQL_TYPE_LONGLONG, "null longlong");
+  addParameter(attributes, MYSQL_TYPE_DATETIME, "datetime");
+  addParameter(attributes, MYSQL_TYPE_STRING, "");
+  addParameter(attributes, MYSQL_TYPE_STRING, "null string");
+  // The fixed length values, from TINY to DOUBLE.
+  BufferHelper::addString(attributes, std::string(1 + 2 * 2 + 3 * 4 + 2 * 8, 'v'));
+  BufferHelper::addLengthEncodedInteger(attributes, 4);
+  BufferHelper::addString(attributes, "date");
+  BufferHelper::addLengthEncodedInteger(attributes, 300);
+  BufferHelper::addString(attributes, std::string(300, 's'));
+
+  Command command{};
+  EXPECT_EQ(DecodeStatus::Success, decode(attributes.toString(), command));
+  EXPECT_EQ(QUERY, command.getData());
+}
+
+TEST_F(MySQLQueryAttributesTest, Malformed) {
+  const std::string long_value = "\xfd\xff\xff\xff";
+  const std::vector<std::string> malformed = {
+      // The number of parameters is not a length-encoded integer.
+      std::string("\xff", 1),
+      // The number of parameter sets is not a length-encoded integer.
+      std::string("\x00\xff", 2),
+      // More parameters than bytes.
+      long_value + std::string("\x01", 1),
+      // The bind flag is not set.
+      std::string("\x01\x01\x00\x00", 4),
+      // The parameter name is longer than the message.
+      std::string("\x01\x01\x00\x01\xfe\x00", 6) + long_value,
+      // The value length is not a length-encoded integer.
+      std::string("\x01\x01\x00\x01\xfe\x00\x00\xff", 8),
+      // The value is longer than the message.
+      std::string("\x01\x01\x00\x01\xfe\x00\x00", 7) + long_value,
+  };
+  for (const std::string& attributes : malformed) {
+    Command command{};
+    EXPECT_EQ(DecodeStatus::Failure, decode(attributes, command));
+    // It is still reported as a query, with the payload as it was received.
+    EXPECT_TRUE(command.isQuery());
+    EXPECT_EQ(attributes + QUERY, command.getData());
+  }
+}
+
+// The text of a prepared statement is never preceded by query attributes.
+TEST_F(MySQLQueryAttributesTest, PreparedStatement) {
+  Command encoded{};
+  encoded.setCmd(Command::Cmd::StmtPrepare);
+  encoded.setData(QUERY);
+  Buffer::OwnedImpl buffer;
+  encoded.encode(buffer);
+
+  Command command{};
+  command.setHasQueryAttributes(true);
+  EXPECT_EQ(DecodeStatus::Success, command.decode(buffer, 0, buffer.length()));
+  EXPECT_EQ(Command::Cmd::StmtPrepare, command.getCmd());
+  EXPECT_TRUE(command.isQuery());
+  EXPECT_EQ(QUERY, command.getData());
+}
+
 } // namespace MySQLProxy
 } // namespace NetworkFilters
 } // namespace Extensions

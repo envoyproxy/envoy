@@ -1787,6 +1787,67 @@ TEST_F(MySQLFilterTest, MySqlNoSslLoginThenQuery) {
 }
 
 /**
+ * Clients of MySQL 8.0 put query attributes in front of the text of a query. They are only there if
+ * both sides announced the capability.
+ */
+TEST_F(MySQLFilterTest, MySqlQueryAttributes) {
+  struct TestCase {
+    bool server_capability;
+    bool client_capability;
+    std::string attributes;
+  };
+  for (const TestCase& test_case : std::vector<TestCase>{
+           {true, true, std::string("\x00\x01", 2)}, {true, false, ""}, {false, true, ""}}) {
+    initialize();
+    EXPECT_CALL(filter_callbacks_.connection_.stream_info_, setDynamicMetadata(_, _))
+        .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+          const auto it = metadata.fields().find("catalog");
+          ASSERT_NE(metadata.fields().end(), it);
+          ASSERT_EQ(1, it->second.list_value().values_size());
+          EXPECT_EQ("update", it->second.list_value().values(0).string_value());
+        });
+
+    ServerGreeting greeting;
+    greeting.setProtocol(MYSQL_PROTOCOL_10);
+    greeting.setVersion(getVersion());
+    greeting.setThreadId(MYSQL_THREAD_ID);
+    greeting.setAuthPluginData(getAuthPluginData20());
+    greeting.setServerCap(CLIENT_PLUGIN_AUTH | CLIENT_SECURE_CONNECTION |
+                          (test_case.server_capability ? CLIENT_QUERY_ATTRIBUTES : 0));
+    greeting.setServerCharset(MYSQL_SERVER_LANGUAGE);
+    greeting.setServerStatus(MYSQL_SERVER_STATUS);
+    greeting.setAuthPluginName(getAuthPluginName());
+    Buffer::OwnedImpl greeting_data;
+    greeting.encode(greeting_data);
+    BufferHelper::encodeHdr(greeting_data, GREETING_SEQ_NUM);
+    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(greeting_data, false));
+
+    ClientLogin login;
+    login.setClientCap(CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION |
+                       (test_case.client_capability ? CLIENT_QUERY_ATTRIBUTES : 0));
+    login.setMaxPacket(MYSQL_MAX_PACKET);
+    login.setCharset(MYSQL_CHARSET);
+    login.setUsername("user1");
+    login.setAuthResp(getAuthResp20());
+    Buffer::OwnedImpl login_data;
+    login.encode(login_data);
+    BufferHelper::encodeHdr(login_data, CHALLENGE_SEQ_NUM);
+    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(login_data, false));
+
+    Buffer::OwnedImpl login_response_data(encodeClientLoginResp(MYSQL_RESP_OK));
+    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(login_response_data, false));
+
+    const uint64_t queries_parsed = config_->stats().queries_parsed_.value();
+    Buffer::OwnedImpl query_data(
+        encodeRawPacket("\x03" + test_case.attributes + "UPDATE catalog SET price = 0", 0));
+    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(query_data, false));
+    EXPECT_EQ(queries_parsed + 1, config_->stats().queries_parsed_.value());
+    EXPECT_EQ(0UL, config_->stats().queries_parse_error_.value());
+    testing::Mock::VerifyAndClearExpectations(&filter_callbacks_.connection_.stream_info_);
+  }
+}
+
+/**
  * SSL REQUIRE mode: client that does NOT send SSL request gets rejected.
  */
 TEST_F(MySQLFilterTest, MySqlSslRequireRejectsNonSslClient) {
