@@ -1,7 +1,7 @@
 #include "source/common/stats/store_snapshot.h"
 
 #include <algorithm>
-#include <deque>
+#include <list>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -69,6 +69,12 @@ public:
       queues_ ABSL_GUARDED_BY(mutex_);
 };
 
+// Maximum number of `RefcountPtr` entries stored in a single pending block so reclaiming drained
+// blocks stays bounded even when a single snapshot contains millions of evicted stats.
+constexpr size_t kMaxPendingBlockSize = 1024;
+
+using PendingBlocks = std::list<std::vector<RefcountPtr<Metric>>>;
+
 // Per-dispatcher queue that drains pending stat references oldest-first on the main thread, one
 // chunk per event-loop iteration, via a `SchedulableCallback` scheduled for the next iteration so
 // the event loop polls ready I/O and fires expired timers between chunks. Registers as an
@@ -79,18 +85,16 @@ class ReleaseQueue : public Event::Evwatch::Observer,
                      public std::enable_shared_from_this<ReleaseQueue> {
 public:
   ReleaseQueue(std::shared_ptr<ReleaseQueueRegistry> registry, Event::Dispatcher& dispatcher,
-               std::vector<RefcountPtr<Metric>>&& stats, size_t chunk_size)
-      : registry_(std::move(registry)), dispatcher_(dispatcher), pending_count_(stats.size()),
-        chunk_size_(chunk_size) {
-    pending_.push_back(std::move(stats));
-  }
+               PendingBlocks&& blocks, size_t count, size_t chunk_size)
+      : registry_(std::move(registry)), dispatcher_(dispatcher), pending_(std::move(blocks)),
+        pending_count_(count), chunk_size_(chunk_size) {}
 
   ~ReleaseQueue() override { registry_->eraseIfExpired(dispatcher_); }
 
-  void append(std::vector<RefcountPtr<Metric>>&& stats, size_t chunk_size, bool& need_post) {
+  void append(PendingBlocks&& blocks, size_t count, size_t chunk_size, bool& need_post) {
     absl::MutexLock queue_lock(mutex_);
-    pending_count_ += stats.size();
-    pending_.push_back(std::move(stats));
+    pending_count_ += count;
+    pending_.splice(pending_.end(), blocks);
     chunk_size_ = std::min(chunk_size_, chunk_size);
     if (!drain_scheduled_) {
       drain_scheduled_ = true;
@@ -117,7 +121,7 @@ public:
   void onCheck(MonotonicTime) override {}
 
   void onClose() override {
-    std::deque<std::vector<RefcountPtr<Metric>>> to_clear;
+    PendingBlocks to_clear;
     {
       absl::MutexLock reg_lock(registry_->mutex_);
       absl::MutexLock queue_lock(mutex_);
@@ -181,7 +185,7 @@ private:
 
   void drainSync() {
     do {
-      std::deque<std::vector<RefcountPtr<Metric>>> to_clear;
+      PendingBlocks to_clear;
       {
         absl::MutexLock queue_lock(mutex_);
         to_clear.swap(pending_);
@@ -197,6 +201,7 @@ private:
 
   void drainAvailableBudget() {
     std::vector<RefcountPtr<Metric>> batch;
+    PendingBlocks drained_blocks;
     {
       absl::MutexLock queue_lock(mutex_);
       const size_t budget =
@@ -211,13 +216,14 @@ private:
           batch.push_back(std::move(front[front_offset_++]));
         }
         if (front_offset_ == front.size()) {
-          pending_.pop_front();
+          drained_blocks.splice(drained_blocks.end(), pending_, pending_.begin());
           front_offset_ = 0;
         }
       }
       pending_count_ -= count;
     }
     drained_this_iteration_ += batch.size();
+    drained_blocks.clear();
     batch.clear();
   }
 
@@ -235,7 +241,7 @@ private:
   std::shared_ptr<ReleaseQueueRegistry> registry_;
   Event::Dispatcher& dispatcher_;
   absl::Mutex mutex_;
-  std::deque<std::vector<RefcountPtr<Metric>>> pending_ ABSL_GUARDED_BY(mutex_);
+  PendingBlocks pending_ ABSL_GUARDED_BY(mutex_);
   size_t front_offset_ ABSL_GUARDED_BY(mutex_){0};
   size_t pending_count_ ABSL_GUARDED_BY(mutex_){0};
   size_t chunk_size_ ABSL_GUARDED_BY(mutex_);
@@ -251,6 +257,25 @@ private:
 void ReleaseQueueRegistry::enqueue(Event::Dispatcher& dispatcher,
                                    std::vector<RefcountPtr<Metric>>&& stats, size_t chunk_size) {
   ASSERT(!stats.empty());
+  const size_t total_stats = stats.size();
+  // Slice large snapshots into bounded blocks before taking any lock so splicing into `pending_` is
+  // O(1) under lock and reclaiming drained blocks stays O(chunk_size) per main-thread iteration.
+  PendingBlocks blocks;
+  if (total_stats <= kMaxPendingBlockSize) {
+    blocks.push_back(std::move(stats));
+  } else {
+    for (size_t offset = 0; offset < total_stats; offset += kMaxPendingBlockSize) {
+      const size_t block_size = std::min(kMaxPendingBlockSize, total_stats - offset);
+      std::vector<RefcountPtr<Metric>> block;
+      block.reserve(block_size);
+      for (size_t i = 0; i < block_size; ++i) {
+        block.push_back(std::move(stats[offset + i]));
+      }
+      blocks.push_back(std::move(block));
+    }
+    stats.clear();
+  }
+
   // Declared outside the registry lock scope so that if dispatcher teardown drops the last other
   // owner after `weak_ptr::lock()` succeeds, `~ReleaseQueue()` runs after `mutex_` is released
   // rather than deadlocking on the same non-reentrant mutex.
@@ -262,10 +287,10 @@ void ReleaseQueueRegistry::enqueue(Event::Dispatcher& dispatcher,
       queue = it->second.lock();
     }
     if (queue != nullptr) {
-      queue->append(std::move(stats), chunk_size, need_post);
+      queue->append(std::move(blocks), total_stats, chunk_size, need_post);
     } else {
-      queue = std::make_shared<ReleaseQueue>(shared_from_this(), dispatcher, std::move(stats),
-                                             chunk_size);
+      queue = std::make_shared<ReleaseQueue>(shared_from_this(), dispatcher, std::move(blocks),
+                                             total_stats, chunk_size);
       queues_[&dispatcher] = queue;
       need_post = true;
     }

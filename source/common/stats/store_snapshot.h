@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <iterator>
 #include <vector>
 
 #include "envoy/event/dispatcher.h"
@@ -34,13 +35,32 @@ template <class StatType> class RangeView {
 public:
   class Iterator {
   public:
-    const StatType& operator*() const {
+    // NOLINTNEXTLINE(readability-identifier-naming)
+    using iterator_category = std::forward_iterator_tag;
+    // NOLINTNEXTLINE(readability-identifier-naming)
+    using value_type = StatType;
+    // NOLINTNEXTLINE(readability-identifier-naming)
+    using difference_type = std::ptrdiff_t;
+    // NOLINTNEXTLINE(readability-identifier-naming)
+    using pointer = const StatType*;
+    // NOLINTNEXTLINE(readability-identifier-naming)
+    using reference = const StatType&;
+
+    Iterator() = default;
+
+    reference operator*() const {
       ASSERT(stat_ != nullptr && *stat_ != nullptr);
       return **stat_;
     }
+    pointer operator->() const { return &**this; }
     Iterator& operator++() {
       ++stat_;
       return *this;
+    }
+    Iterator operator++(int) {
+      Iterator prev = *this;
+      ++stat_;
+      return prev;
     }
     bool operator==(const Iterator& other) const { return stat_ == other.stat_; }
 #if __cplusplus < 202002L

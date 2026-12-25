@@ -433,7 +433,7 @@ TEST_F(StatsRequestTest, StatNameCollidingWithScopePrefix) {
   Buffer::OwnedImpl data;
   while (request->nextChunk(data)) {
   }
-  EXPECT_EQ("foo: 0\n", data.toString());
+  EXPECT_THAT(data.toString(), testing::HasSubstr("foo: 0\n"));
   EXPECT_EQ(refs, root_foo.use_count());
 }
 

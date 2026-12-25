@@ -2461,9 +2461,11 @@ TEST_F(StatsThreadLocalStoreTest, RemoveRejectedStats) {
   Gauge& gauge = scope_.gaugeFromString("g1", Gauge::ImportMode::Accumulate);
   Histogram& histogram = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
   TextReadout& textReadout = scope_.textReadoutFromString("t1");
-  const std::vector<CounterSharedPtr> counters = TestUtil::counters(*store_);
-  ASSERT_EQ(1, counters.size()); // "c1".
-  EXPECT_EQ(&counter, counters[0].get());
+  {
+    const std::vector<CounterSharedPtr> counters = TestUtil::counters(*store_);
+    ASSERT_EQ(1, counters.size()); // "c1".
+    EXPECT_EQ(&counter, counters[0].get());
+  }
   ASSERT_EQ(1, TestUtil::gauges(*store_).size());
   EXPECT_EQ("g1", TestUtil::gauges(*store_)[0]->name());
   ASSERT_EQ(1, TestUtil::histograms(*store_).size());
