@@ -57,6 +57,7 @@ envoy_cc_library(
         ":per_filter_config_lib",
         ":retry_policy_lib",
         ":retry_state_lib",
+        ":route_index_lib",
         ":route_specifier_lib",
         ":router_ratelimit_lib",
         ":tls_context_match_criteria_lib",
