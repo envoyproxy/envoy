@@ -42,7 +42,7 @@ public:
   JsonRpcFieldExtractor* RenderBytes(absl::string_view name, absl::string_view value) override;
 
   /**
-   * @return true once the root object has closed. Later events are ignored.
+   * @return true once the root has closed. Later events are ignored.
    */
   bool isParsingComplete() const { return parsing_complete_; }
 
@@ -102,8 +102,15 @@ protected:
   bool has_result_{false};
   bool has_error_{false};
 
-  // Set once the root object closes
+  // Set once the root closes
   bool parsing_complete_{false};
+
+  // Set when the root is a list (such as a batch) instead of an object. Its contents are skipped
+  // and the message is not a valid request.
+  bool root_is_list_{false};
+
+  // Set once finalizeExtraction has run, so the fields are copied only once.
+  bool finalized_{false};
 
   // Validation state
   std::vector<std::string> missing_required_fields_;

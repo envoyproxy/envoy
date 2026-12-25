@@ -180,7 +180,10 @@ Http::FilterDataStatus A2aFilter::decodeData(Buffer::Instance& data, bool end_st
     return finishBody();
   }
 
-  return Http::FilterDataStatus::StopIterationAndWatermark;
+  // Buffer instead of applying backpressure. The filter waits for the end of the stream, so with
+  // max_request_body_size set to 0 a body past the stream's buffer limit gets a 413 instead of
+  // being held back until a timeout.
+  return Http::FilterDataStatus::StopIterationAndBuffer;
 }
 
 Http::FilterTrailersStatus A2aFilter::decodeTrailers(Http::RequestTrailerMap&) {

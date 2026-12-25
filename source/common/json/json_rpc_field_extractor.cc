@@ -60,7 +60,12 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::EndObject() {
 }
 
 JsonRpcFieldExtractor* JsonRpcFieldExtractor::StartList(absl::string_view name) {
-  if (!lists_supported()) {
+  if (depth_ == 0 && array_depth_ == 0 && !parsing_complete_) {
+    // The root is a list, such as a batch, not a single request. Skip what it contains, so an
+    // object inside it is not taken for the root.
+    root_is_list_ = true;
+  }
+  if (!lists_supported() || root_is_list_) {
     array_depth_++;
     return this;
   }
@@ -85,9 +90,14 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::StartList(absl::string_view name) 
 }
 
 JsonRpcFieldExtractor* JsonRpcFieldExtractor::EndList() {
-  if (!lists_supported()) {
+  if (!lists_supported() || root_is_list_) {
     if (array_depth_ > 0) {
       array_depth_--;
+    }
+    if (root_is_list_ && array_depth_ == 0 && !parsing_complete_) {
+      // The root list has closed. No more fields can follow it.
+      finalizeExtraction();
+      parsing_complete_ = true;
     }
     return this;
   }
@@ -222,6 +232,19 @@ void JsonRpcFieldExtractor::storeField(absl::string_view name, const Protobuf::V
 }
 
 void JsonRpcFieldExtractor::finalizeExtraction() {
+  // It runs when the root closes and again when the parse finishes. Copy the fields only once.
+  if (finalized_) {
+    return;
+  }
+  finalized_ = true;
+
+  // A root that is not an object, such as a batch list, is not a single valid request.
+  if (root_is_list_) {
+    ENVOY_LOG(debug, "not a valid {} message: the root is not an object", protocolName());
+    is_valid_jsonrpc_ = false;
+    return;
+  }
+
   // Valid JSON-RPC message must have jsonrpc and either:
   // - method (for requests)
   // - result or error (for responses)

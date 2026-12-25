@@ -48,6 +48,9 @@ protected:
   absl::string_view jsonRpcField() const override { return "jsonrpc"; }
   absl::string_view methodField() const override { return "method"; }
   bool lists_supported() const override { return list_supported; }
+
+public:
+  size_t missingRequiredFieldCount() const { return missing_required_fields_.size(); }
 };
 
 class JsonRpcFieldExtractorTest : public testing::Test {};
@@ -556,6 +559,63 @@ TEST_F(JsonRpcFieldExtractorTest, InvalidJsonRpcResponseMissingResultAndError) {
   extractor.finalizeExtraction();
 
   EXPECT_FALSE(extractor.isValidJsonRpc());
+}
+
+// A root that is a list, such as a batch, is not a single request. An object inside it is not taken
+// for the root, so a valid first element does not make the message valid.
+TEST_F(JsonRpcFieldExtractorTest, RootListIsNotValid) {
+  for (const bool list_supported : {true, false}) {
+    ExtractorTestJsonRpcParserConfig config;
+    Protobuf::Struct metadata;
+    TestJsonRpcFieldExtractor extractor(metadata, config);
+    extractor.list_supported = list_supported;
+
+    extractor.StartList("");
+    extractor.StartObject("");
+    extractor.RenderString("jsonrpc", "2.0");
+    extractor.RenderString("method", "method1");
+    extractor.RenderInt32("id", 1);
+    extractor.EndObject();
+    EXPECT_FALSE(extractor.isParsingComplete());
+    extractor.StartObject("");
+    extractor.RenderString("jsonrpc", "2.0");
+    extractor.RenderString("method", "method2");
+    extractor.EndObject();
+    extractor.EndList();
+
+    EXPECT_TRUE(extractor.isParsingComplete());
+    EXPECT_FALSE(extractor.isValidJsonRpc());
+    EXPECT_TRUE(metadata.fields().empty());
+
+    // Finishing the parse does not change the result.
+    extractor.finalizeExtraction();
+    EXPECT_FALSE(extractor.isValidJsonRpc());
+    EXPECT_TRUE(metadata.fields().empty());
+  }
+}
+
+// finalizeExtraction runs when the root closes and again when the parse finishes. The fields are
+// copied, and the missing required fields recorded, only once.
+TEST_F(JsonRpcFieldExtractorTest, FinalizeExtractionRunsOnce) {
+  ExtractorTestJsonRpcParserConfig config;
+  Protobuf::Struct metadata;
+  TestJsonRpcFieldExtractor extractor(metadata, config);
+
+  extractor.StartObject("");
+  extractor.RenderString("jsonrpc", "2.0");
+  extractor.RenderString("method", "method1");
+  extractor.StartObject("params");
+  extractor.RenderString("param1", "value1");
+  extractor.EndObject();
+  extractor.EndObject();
+
+  EXPECT_TRUE(extractor.isParsingComplete());
+  EXPECT_EQ(1u, extractor.missingRequiredFieldCount());
+  const std::string before = metadata.DebugString();
+
+  extractor.finalizeExtraction();
+  EXPECT_EQ(1u, extractor.missingRequiredFieldCount());
+  EXPECT_EQ(before, metadata.DebugString());
 }
 
 } // namespace

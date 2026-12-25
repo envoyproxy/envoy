@@ -177,7 +177,7 @@ TEST_F(A2aFilterTest, DecodeDataPartialJson) {
   const std::string part1 = R"({ "jsonrpc": "2.0", )";
   Buffer::OwnedImpl buffer1(part1);
 
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer1, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(buffer1, false));
 
   const std::string part2 = R"("method": "message/send", "id": "1", "params": {}})";
   Buffer::OwnedImpl buffer2(part2);
@@ -220,7 +220,7 @@ TEST_F(A2aFilterTest, DecodeDataBodyTooLargePartial) {
 
   const std::string part1 = R"({ "jsonrpc": "2.0")"; // 17 bytes
   Buffer::OwnedImpl buffer1(part1);
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer1, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(buffer1, false));
 
   const std::string part2 = R"(, "method": "foo" })"; // Exceeds limit total
   Buffer::OwnedImpl buffer2(part2);
@@ -264,8 +264,8 @@ TEST_F(A2aFilterTest, DecodeDataResumesParsing) {
   const std::string part1 = R"({ "jsonrpc": "2.0", )";
   Buffer::OwnedImpl buffer1(part1);
 
-  // Expect StopIterationAndWatermark to buffer data
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer1, false));
+  // Expect StopIterationAndBuffer to buffer data
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(buffer1, false));
 
   // Chunk 2 - separate buffer
   const std::string part2 = R"("method": "message/send", "id": "1", "params": {}})";
@@ -306,7 +306,7 @@ TEST_F(A2aFilterTest, ParsingAlreadyComplete) {
   const std::string json =
       R"({ "jsonrpc": "2.0", "method": "tasks/pushNotificationConfig/delete", "id": "1", "params": {"id": "t1", "pushNotificationConfigId": "c1"} })";
   Buffer::OwnedImpl buffer(json);
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(buffer, false));
 
   Buffer::OwnedImpl empty;
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(empty, true)); // Complete
@@ -406,7 +406,7 @@ TEST_F(A2aFilterTest, RepeatedMethodInLaterChunkIsParsed) {
 
   Buffer::OwnedImpl first(R"({"jsonrpc":"2.0","id":4,"method":"tasks/get",)"
                           R"("params":{"id":"task-1","historyLength":1,"metadata":{}},"x":1)");
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(first, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(first, false));
 
   Buffer::OwnedImpl second(
       R"(,"method":"tasks/pushNotificationConfig/set","params":{"taskId":)"
@@ -623,7 +623,7 @@ TEST_F(A2aFilterTest, TrailingBytesInLaterChunkAreRejected) {
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
   Buffer::OwnedImpl first(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get"})");
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(first, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(first, false));
 
   Buffer::OwnedImpl second("garbage");
   EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
@@ -680,7 +680,7 @@ TEST_F(A2aFilterTest, RootObjectEndingAtLimit) {
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
     Buffer::OwnedImpl first(json);
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(first, false));
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(first, false));
 
     Buffer::OwnedImpl second(more_bytes ? " " : "");
     if (more_bytes) {
@@ -708,6 +708,20 @@ TEST_F(A2aFilterTest, EmptyArrayBodyIsRejectedInRejectMode) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
   Buffer::OwnedImpl buffer("[]");
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             "request must be a valid JSON-RPC 2.0 message for A2A", _, _, _));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+}
+
+// A batch is a root list, not a single request, so REJECT mode rejects it even when its first
+// element is a valid request.
+TEST_F(A2aFilterTest, BatchBodyIsRejectedInRejectMode) {
+  setRejectMode();
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "application/json"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+  Buffer::OwnedImpl buffer(
+      R"([{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t1"}}])");
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Http::Code::BadRequest,
                              "request must be a valid JSON-RPC 2.0 message for A2A", _, _, _));
@@ -755,7 +769,7 @@ TEST_F(A2aFilterTest, UnfinishedBodyAtLimitIsRejectedWhenMoreBytesArrive) {
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
   Buffer::OwnedImpl first(json);
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(first, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(first, false));
 
   Buffer::OwnedImpl second("}");
   EXPECT_CALL(decoder_callbacks_,
@@ -772,7 +786,7 @@ TEST_F(A2aFilterTest, BodyEndingWithTrailersSetsMetadata) {
 
   Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t1"},)"
                            R"("method":"tasks/cancel"})");
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(buffer, false));
 
   Protobuf::Struct captured;
   EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillOnce(Return("a2a_filter"));
@@ -796,8 +810,7 @@ TEST_F(A2aFilterTest, InvalidBodyEndingWithTrailers) {
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
     Buffer::OwnedImpl buffer(R"({"jsonrpc":"1.0","id":1,"method":"tasks/get"})");
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark,
-              filter_->decodeData(buffer, false));
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(buffer, false));
 
     EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
     Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "1"}};
@@ -825,8 +838,7 @@ TEST_F(A2aFilterTest, UnfinishedBodyEndingWithTrailersIsRejected) {
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
     Buffer::OwnedImpl buffer(R"({"jsonrpc":"2.0","id":1,"method":"tasks/get")");
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark,
-              filter_->decodeData(buffer, false));
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(buffer, false));
 
     const uint64_t invalid_json_before = config_->stats().invalid_json_.value();
     EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
