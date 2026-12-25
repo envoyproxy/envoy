@@ -11,6 +11,8 @@
 #include "source/common/common/safe_memcpy.h"
 #include "source/common/common/utility.h"
 
+#include "absl/types/span.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
@@ -129,6 +131,16 @@ std::string BufferHelper::removeBinary(Buffer::Instance& data) {
   return ret;
 }
 
+std::string BufferHelper::removeRaw(Buffer::Instance& data, uint64_t length) {
+  if (length > data.length()) {
+    throw EnvoyException("invalid buffer size");
+  }
+
+  std::string ret(reinterpret_cast<char*>(data.linearize(length)), length);
+  data.drain(length);
+  return ret;
+}
+
 void BufferHelper::writeCString(Buffer::Instance& data, const std::string& value) {
   data.add(value.c_str(), value.size() + 1);
 }
@@ -207,6 +219,16 @@ int32_t FieldImpl::byteSize() const {
   case Type::Int32: {
     return total + 4;
   }
+
+  case Type::Undefined:
+  case Type::DbPointer:
+  case Type::JavaScript:
+  case Type::JavaScriptWithScope:
+  case Type::Decimal128:
+  case Type::MaxKey:
+  case Type::MinKey: {
+    return total + value_.string_value_.size();
+  }
   }
 
   return 0; // for gcc
@@ -217,6 +239,22 @@ void FieldImpl::checkType(Type type) const {
     throw EnvoyException("invalid BSON field type cast");
   }
 }
+
+bool FieldImpl::isRaw(Type type) {
+  switch (type) {
+  case Type::Undefined:
+  case Type::DbPointer:
+  case Type::JavaScript:
+  case Type::JavaScriptWithScope:
+  case Type::Decimal128:
+  case Type::MaxKey:
+  case Type::MinKey:
+    return true;
+  default:
+    return false;
+  }
+}
+
 void FieldImpl::encode(Buffer::Instance& output) const {
   output.add(&type_, sizeof(type_));
   BufferHelper::writeCString(output, key_);
@@ -266,6 +304,16 @@ void FieldImpl::encode(Buffer::Instance& output) const {
 
   case Type::Int32:
     return BufferHelper::writeInt32(output, value_.int32_value_);
+
+  case Type::Undefined:
+  case Type::DbPointer:
+  case Type::JavaScript:
+  case Type::JavaScriptWithScope:
+  case Type::Decimal128:
+  case Type::MaxKey:
+  case Type::MinKey: {
+    return output.add(value_.string_value_);
+  }
   }
 }
 
@@ -330,6 +378,16 @@ bool FieldImpl::operator==(const Field& rhs) const {
   case Type::Int64: {
     return asInt64() == rhs.asInt64();
   }
+
+  case Type::Undefined:
+  case Type::DbPointer:
+  case Type::JavaScript:
+  case Type::JavaScriptWithScope:
+  case Type::Decimal128:
+  case Type::MaxKey:
+  case Type::MinKey: {
+    return asRaw() == rhs.asRaw();
+  }
   }
 
   return false; // for gcc
@@ -377,6 +435,18 @@ std::string FieldImpl::toString() const {
   case Type::Timestamp:
   case Type::Int64: {
     return std::to_string(value_.int64_value_);
+  }
+
+  case Type::Undefined:
+  case Type::DbPointer:
+  case Type::JavaScript:
+  case Type::JavaScriptWithScope:
+  case Type::Decimal128:
+  case Type::MaxKey:
+  case Type::MinKey: {
+    return fmt::format("\"{}\"", Hex::encode(absl::MakeConstSpan(
+                                     reinterpret_cast<const uint8_t*>(value_.string_value_.data()),
+                                     value_.string_value_.size())));
   }
   }
 
@@ -513,6 +583,41 @@ void DocumentImpl::fromBuffer(Buffer::Instance& data, uint32_t max_depth, uint32
       const int64_t value = BufferHelper::removeInt64(data);
       ENVOY_LOG(trace, "BSON int64: {}", value);
       addInt64(key, value);
+      break;
+    }
+
+    // The filter does not use the values of the remaining types. Only find out how long they are.
+    case Field::Type::Undefined:
+    case Field::Type::MaxKey:
+    case Field::Type::MinKey: {
+      addRaw(key, static_cast<Field::Type>(element_type), "");
+      break;
+    }
+
+    case Field::Type::Decimal128: {
+      addRaw(key, Field::Type::Decimal128, BufferHelper::removeRaw(data, 16));
+      break;
+    }
+
+    case Field::Type::JavaScript:
+    case Field::Type::DbPointer: {
+      // A string, which is followed by an object ID in a DBPointer.
+      uint64_t length = sizeof(int32_t);
+      length += static_cast<uint32_t>(BufferHelper::peekInt32(data));
+      if (static_cast<Field::Type>(element_type) == Field::Type::DbPointer) {
+        length += sizeof(Field::ObjectId);
+      }
+      addRaw(key, static_cast<Field::Type>(element_type), BufferHelper::removeRaw(data, length));
+      break;
+    }
+
+    case Field::Type::JavaScriptWithScope: {
+      // The length includes itself.
+      const uint32_t length = static_cast<uint32_t>(BufferHelper::peekInt32(data));
+      if (length < sizeof(int32_t)) {
+        throw EnvoyException("invalid BSON code length");
+      }
+      addRaw(key, Field::Type::JavaScriptWithScope, BufferHelper::removeRaw(data, length));
       break;
     }
 

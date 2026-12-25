@@ -31,6 +31,7 @@ public:
   static int64_t removeInt64(Buffer::Instance& data);
   static std::string removeString(Buffer::Instance& data);
   static std::string removeBinary(Buffer::Instance& data);
+  static std::string removeRaw(Buffer::Instance& data, uint64_t length);
   static void writeCString(Buffer::Instance& data, const std::string& value);
   static void writeInt32(Buffer::Instance& data, int32_t value);
   static void writeInt64(Buffer::Instance& data, int64_t value);
@@ -143,6 +144,13 @@ public:
     return value_.int64_value_;
   }
 
+  const std::string& asRaw() const override {
+    if (!isRaw(type_)) {
+      throw EnvoyException("invalid BSON field type cast");
+    }
+    return value_.string_value_;
+  }
+
   int32_t byteSize() const override;
   void encode(Buffer::Instance& output) const override;
   const std::string& key() const override { return key_; }
@@ -152,6 +160,7 @@ public:
 
 private:
   void checkType(Type type) const;
+  static bool isRaw(Type type);
 
   /**
    * All of the possible variadic values that a field can be.
@@ -253,6 +262,11 @@ public:
 
   DocumentSharedPtr addInt64(const std::string& key, int64_t value) override {
     fields_.emplace_back(new FieldImpl(Field::Type::Int64, key, value));
+    return shared_from_this();
+  }
+
+  DocumentSharedPtr addRaw(const std::string& key, Field::Type type, std::string&& value) override {
+    fields_.emplace_back(new FieldImpl(type, key, std::move(value)));
     return shared_from_this();
   }
 
