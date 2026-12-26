@@ -9,6 +9,7 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -47,6 +48,10 @@ public:
     config_helper_.prependFilter(filter_config);
     initialize();
   }
+
+  void expectBodyEndingWithTrailersReachesUpstream(absl::string_view traffic_mode);
+  void expectBodyEndingWithTrailersRejected(absl::string_view traffic_mode,
+                                            const std::string& body);
 };
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, A2aFilterIntegrationTest,
@@ -469,6 +474,163 @@ TEST_P(A2aFilterIntegrationTest, ChunkedValidA2aPostRequest) {
   EXPECT_TRUE(upstream_request_->complete());
   EXPECT_EQ(part1 + part2, upstream_request_->body().toString());
   EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+IntegrationStreamDecoderPtr sendBodyThenTrailers(IntegrationCodecClient& client,
+                                                 const std::string& body) {
+  auto encoder_decoder =
+      client.startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                         {":path", "/"},
+                                                         {":scheme", "http"},
+                                                         {":authority", "host"},
+                                                         {"content-type", "application/json"}});
+  if (!body.empty()) {
+    client.sendData(encoder_decoder.first, body, false);
+  }
+  client.sendTrailers(encoder_decoder.first, Http::TestRequestTrailerMapImpl{{"x-trailer", "1"}});
+  return std::move(encoder_decoder.second);
+}
+
+std::string a2aConfig(absl::string_view traffic_mode, absl::string_view extra = "") {
+  return absl::StrCat(R"EOF(
+    name: envoy.filters.http.a2a
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.a2a.v3.A2a
+      traffic_mode: )EOF",
+                      traffic_mode, "\n", extra);
+}
+
+constexpr absl::string_view TasksGetBody =
+    R"({"jsonrpc":"2.0","id":"1","method":"tasks/get","params":{"id":"t1"}})";
+
+// A valid body that ends with trailers is finished when the trailers arrive. The held body and the
+// trailers both reach the upstream.
+void A2aFilterIntegrationTest::expectBodyEndingWithTrailersReachesUpstream(
+    absl::string_view traffic_mode) {
+  // An HTTP/2 upstream, so the trailers are forwarded.
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+  initializeFilter(a2aConfig(traffic_mode));
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = sendBodyThenTrailers(*codec_client_, std::string(TasksGetBody));
+
+  waitForNextUpstreamRequest();
+  EXPECT_EQ(TasksGetBody, upstream_request_->body().toString());
+  ASSERT_NE(nullptr, upstream_request_->trailers());
+  EXPECT_EQ("1", upstream_request_->trailers()
+                     ->get(Http::LowerCaseString("x-trailer"))[0]
+                     ->value()
+                     .getStringView());
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+// An empty or unfinished body that ends with trailers is not valid JSON, so it gets a 400.
+void A2aFilterIntegrationTest::expectBodyEndingWithTrailersRejected(absl::string_view traffic_mode,
+                                                                    const std::string& body) {
+  initializeFilter(a2aConfig(traffic_mode));
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = sendBodyThenTrailers(*codec_client_, body);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_FALSE(upstream_request_);
+  EXPECT_EQ("400", response->headers().getStatusValue());
+}
+
+TEST_P(A2aFilterIntegrationTest, PassThroughBodyEndingWithTrailersReachesUpstream) {
+  expectBodyEndingWithTrailersReachesUpstream("PASS_THROUGH");
+}
+
+TEST_P(A2aFilterIntegrationTest, RejectModeBodyEndingWithTrailersReachesUpstream) {
+  expectBodyEndingWithTrailersReachesUpstream("REJECT");
+}
+
+TEST_P(A2aFilterIntegrationTest, PassThroughEmptyBodyEndingWithTrailersRejected) {
+  expectBodyEndingWithTrailersRejected("PASS_THROUGH", "");
+}
+
+TEST_P(A2aFilterIntegrationTest, RejectModeEmptyBodyEndingWithTrailersRejected) {
+  expectBodyEndingWithTrailersRejected("REJECT", "");
+}
+
+TEST_P(A2aFilterIntegrationTest, PassThroughUnfinishedBodyEndingWithTrailersRejected) {
+  expectBodyEndingWithTrailersRejected("PASS_THROUGH", R"({"jsonrpc":"2.0","method":)");
+}
+
+TEST_P(A2aFilterIntegrationTest, RejectModeUnfinishedBodyEndingWithTrailersRejected) {
+  expectBodyEndingWithTrailersRejected("REJECT", R"({"jsonrpc":"2.0","method":)");
+}
+
+// A body that ends with trailers gets the REJECT check like one that ends with a data frame.
+TEST_P(A2aFilterIntegrationTest, RejectModeInvalidJsonRpcEndingWithTrailersRejected) {
+  expectBodyEndingWithTrailersRejected("REJECT",
+                                       R"({"jsonrpc":"1.0","id":"1","method":"tasks/get"})");
+}
+
+// A batch is a root list, not a single request, so REJECT mode rejects it even when its first
+// element is a valid request.
+TEST_P(A2aFilterIntegrationTest, RejectModeRejectsBatch) {
+  initializeFilter(a2aConfig("REJECT"));
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/json"}},
+      absl::StrCat("[", TasksGetBody, "]"));
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_FALSE(upstream_request_);
+  EXPECT_EQ("400", response->headers().getStatusValue());
+}
+
+// A body that ends exactly at max_request_body_size is accepted.
+TEST_P(A2aFilterIntegrationTest, BodyAtLimitAccepted) {
+  initializeFilter(a2aConfig("PASS_THROUGH", absl::StrCat("      max_request_body_size: { value: ",
+                                                          TasksGetBody.size(), " }\n")));
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/json"}},
+      std::string(TasksGetBody));
+
+  waitForNextUpstreamRequest();
+  EXPECT_EQ(TasksGetBody, upstream_request_->body().toString());
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+// With max_request_body_size set to 0, a body that grows past the stream's buffer limit before the
+// stream ends gets a 413 instead of being held back until a timeout.
+TEST_P(A2aFilterIntegrationTest, NoBodySizeLimitBodyPastBufferLimitRejected) {
+  config_helper_.setBufferLimits(1024, 1024);
+  initializeFilter(a2aConfig("PASS_THROUGH", "      max_request_body_size: { value: 0 }\n"));
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/json"}});
+  auto response = std::move(encoder_decoder.second);
+  // The start of a body larger than the stream's buffer limit, with the rest still to come. For an
+  // HTTP/2 downstream that limit is never below the initial stream window of 64KiB.
+  codec_client_->sendData(encoder_decoder.first,
+                          absl::StrCat(R"({"jsonrpc":"2.0","id":"1","method":"tasks/get",)",
+                                       R"("params":{"id":")", std::string(128 * 1024, 'a')),
+                          false);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_FALSE(upstream_request_);
+  EXPECT_EQ("413", response->headers().getStatusValue());
 }
 
 } // namespace

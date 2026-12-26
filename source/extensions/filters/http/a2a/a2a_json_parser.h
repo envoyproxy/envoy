@@ -62,7 +62,7 @@ protected:
 };
 
 /**
- * A2A JSON field extractor with early stopping optimization
+ * A2A JSON field extractor for streaming JSON parsing.
  */
 class A2aFieldExtractor : public Json::JsonRpcFieldExtractor {
 public:
@@ -70,10 +70,6 @@ public:
 
 protected:
   bool lists_supported() const override { return true; }
-  bool isNotification(const std::string& /*method*/) const override {
-    // A2A does not have notifications in JSON-RPC sense.
-    return false;
-  }
   absl::string_view protocolName() const override { return "A2A"; }
   absl::string_view jsonRpcVersion() const override { return A2aConstants::JSONRPC_VERSION; }
   absl::string_view jsonRpcField() const override { return A2aConstants::JSONRPC_FIELD; }
@@ -97,7 +93,8 @@ public:
   // Check if this is a valid A2A request
   bool isValidA2aRequest() const { return extractor_ && extractor_->isValidJsonRpc(); }
 
-  bool isAllFieldsCollected() const { return all_fields_collected_; }
+  // Check if parsing is complete (the root JSON object has closed)
+  bool isParsingComplete() const { return extractor_ && extractor_->isParsingComplete(); }
 
   // Get the method string
   std::string getMethod() const;
@@ -118,7 +115,6 @@ private:
   std::unique_ptr<A2aFieldExtractor> extractor_;
   std::unique_ptr<ProtobufUtil::converter::JsonStreamParser> stream_parser_;
   bool parsing_started_{false};
-  bool all_fields_collected_{false};
 };
 
 } // namespace A2a
