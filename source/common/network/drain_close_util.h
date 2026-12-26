@@ -12,6 +12,19 @@ namespace Envoy {
 namespace Network {
 
 /**
+ * The ramp factor of shouldDrainClose() for a connection that decides at the end of each exchange,
+ * as the HTTP connection manager does at the end of each response. The chance of a drain close
+ * ramps over the first half of the drain time, rounded up to whole seconds, and is one after it.
+ */
+inline constexpr double ExchangeDrainCloseRampFactor = 0.5;
+
+/**
+ * The window start factor of proactiveDrainDelay() for a connection that closes when it is still
+ * idle at the delay, as the HTTP connection manager does.
+ */
+inline constexpr double ProactiveDrainWindowStartFactor = 2.0 / 3.0;
+
+/**
  * @param connection supplies the connection whose owning listener is queried.
  * @return the drain type of the listener that owns @param connection, or DEFAULT if the connection
  *         has no listener info. The latter is the case for connections that were not accepted by a

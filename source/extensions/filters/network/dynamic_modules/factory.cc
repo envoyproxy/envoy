@@ -78,6 +78,12 @@ DynamicModuleNetworkFilterConfigFactory::createFilterFactoryFromProtoTyped(
   filter_config.value()->flush_access_log_on_start_ =
       proto_config.access_log_options().flush_access_log_on_start();
   filter_config.value()->random_generator_ = server_context.api().randomGenerator();
+  filter_config.value()->server_context_ = server_context;
+  filter_config.value()->drain_decision_ = context.drainDecision();
+  filter_config.value()->drain_close_scope_ =
+      context.direction() == envoy::config::core::v3::TrafficDirection::INBOUND
+          ? Network::DrainDirection::InboundOnly
+          : Network::DrainDirection::All;
 
   // When the runtime guard is enabled, register the metrics namespace as a custom stat namespace.
   // This causes the namespace prefix to be stripped from prometheus output and no envoy_ prefix

@@ -174,13 +174,14 @@ pub trait NetworkFilterConfig<ENF: EnvoyNetworkFilter>: Sync {
 /// trampolines log panics and return `StopIteration` for status hooks; they do not close the
 /// connection. The opt-in [`CatchUnwind`](crate::CatchUnwind) wrapper also poisons the filter and
 /// closes the connection for panics during status hooks, [`NetworkFilter::on_http_callout_done`],
-/// [`NetworkFilter::on_scheduled`], [`NetworkFilter::on_timer_fired`] and
-/// [`NetworkFilter::on_write_buffer_drained`], including panics caught by a nested hook while any
-/// of these callbacks runs. Panics in watermark hooks or [`NetworkFilter::on_event`] while the
-/// connection is open schedule a close through the wrapper's own [`NetworkFilter::on_scheduled`]
-/// hook, so the connection closes even if no later data-path hook runs. Panic closes use `Abort`
-/// and discard buffered output rather than waiting for the peer to drain it. An enclosing callback
-/// that closes the connection, or a connection-close event, cancels the pending close.
+/// [`NetworkFilter::on_scheduled`], [`NetworkFilter::on_timer_fired`],
+/// [`NetworkFilter::on_write_buffer_drained`] and [`NetworkFilter::on_drain_started`], including
+/// panics caught by a nested hook while any of these callbacks runs. Panics in watermark hooks or
+/// [`NetworkFilter::on_event`] while the connection is open schedule a close through the wrapper's
+/// own [`NetworkFilter::on_scheduled`] hook, so the connection closes even if no later data-path
+/// hook runs. Panic closes use `Abort` and discard buffered output rather than waiting for the peer
+/// to drain it. An enclosing callback that closes the connection, or a connection-close event,
+/// cancels the pending close.
 pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// This is called when a new TCP connection is established.
   ///
@@ -297,6 +298,27 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// read filter ahead of it stops iteration on the read that ends the stream, it can still be
   /// called once just before the connection closes.
   fn on_write_buffer_drained(&self, _envoy_filter: &mut ENF) {}
+
+  /// This is called once after the connection is first notified that it is draining, because the
+  /// server, its listener or its filter chain started a drain. The connection stays open and
+  /// usable. A filter that frames its own protocol can stop taking new work on the connection. It
+  /// can also arm a timer from [`EnvoyNetworkFilter::new_timer`] for the delay
+  /// [`EnvoyNetworkFilter::get_proactive_drain_delay`] returns, and close the connection when the
+  /// timer fires if it is idle, as the HTTP connection manager does, so idle connections close
+  /// spread over the end of the drain window rather than all at its end.
+  ///
+  /// Envoy delivers it on the worker thread from its event loop, so it never runs inside another
+  /// callback of this filter, and never before [`NetworkFilter::on_new_connection`]. A connection
+  /// accepted after its listener started draining gets it too. A later drain of the same
+  /// connection doesn't call it again. It isn't called if the connection is closing or closed by
+  /// the time it is delivered.
+  ///
+  /// It is called only while the runtime feature
+  /// `envoy.reloadable_features.use_connection_event_drain` is on, the default, which the filter
+  /// reads once when it is created. A server that fails its health checks doesn't call it. In
+  /// both cases [`EnvoyNetworkFilter::should_drain_close`] can still return true, so a filter
+  /// calls it at the end of each exchange whether or not it saw this event.
+  fn on_drain_started(&self, _envoy_filter: &mut ENF) {}
 
   /// This is called when a timer created by [`EnvoyNetworkFilter::new_timer`] fires. It runs on the
   /// connection's worker thread.
@@ -866,6 +888,42 @@ pub trait EnvoyNetworkFilter {
   /// [`EnvoyNetworkFilter::get_connection_write_buffer_length`] after enabling. Returns false if
   /// the connection doesn't report its write buffer, such as a QUIC connection, or has closed.
   fn enable_write_buffer_drained_events(&mut self) -> bool;
+  /// Whether Envoy's drain of the connection means the filter should close it now. This is the
+  /// HTTP connection manager's drain decision, which a filter asks at the end of each exchange as
+  /// the HTTP connection manager does at the end of each response. The HTTP connection manager's
+  /// keep-alive disabling under overload is not part of it. Envoy doesn't close the connection,
+  /// so a filter that gets true closes it, for example with
+  /// [`EnvoyNetworkFilter::close_with_details`] and a reason such as `drain_close`, which tells a
+  /// drain close apart from other closes in the access logs.
+  ///
+  /// It is true at once under the immediate drain strategy. Under the gradual strategy the chance
+  /// of true rises from zero to one over the first half of the server's drain time, rounded up to
+  /// whole seconds, and is one after it. Every call within the ramp draws a new random number, so
+  /// call it once at each point where the filter could close, such as the end of a response,
+  /// rather than polling it. It is also true while the server fails its health checks, if the
+  /// listener's drain type is `DEFAULT`, though that calls no
+  /// [`NetworkFilter::on_drain_started`]. With the runtime feature
+  /// `envoy.reloadable_features.use_connection_event_drain` off, it comes from the drain manager
+  /// of the connection's filter chain instead.
+  fn should_drain_close(&self) -> bool;
+  /// How long to wait before closing the connection proactively if it is still idle, for the drain
+  /// the connection was notified of. It is the delay the HTTP connection manager arms its own
+  /// proactive drain timer for, picked at random so it ends between two thirds of the server's
+  /// drain time and the drain time less `grace_period`, measured from the start of the drain. A
+  /// filter calls it from [`NetworkFilter::on_drain_started`], arms a timer from
+  /// [`EnvoyNetworkFilter::new_timer`] for it, and closes the connection when the timer fires if
+  /// no exchange is in progress. If one is, it closes the connection at the end of that exchange
+  /// without asking [`EnvoyNetworkFilter::should_drain_close`], as the HTTP connection manager
+  /// starts its drain sequence then. Each call draws a new random number.
+  ///
+  /// None if the filter should not close the connection proactively. That is the case when the
+  /// connection was not notified of a drain, when the runtime feature
+  /// `envoy.reloadable_features.use_connection_event_drain` is off, when it is called after the
+  /// window opened, and when the drain time leaves no window after `grace_period`.
+  fn get_proactive_drain_delay(
+    &self,
+    grace_period: std::time::Duration,
+  ) -> Option<std::time::Duration>;
 
   /// Create a new implementation of the [`EnvoyNetworkFilterScheduler`] trait.
   ///
@@ -2733,6 +2791,22 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
       abi::envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(self.raw)
     }
   }
+  fn should_drain_close(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_network_filter_should_drain_close(self.raw) }
+  }
+  fn get_proactive_drain_delay(
+    &self,
+    grace_period: std::time::Duration,
+  ) -> Option<std::time::Duration> {
+    let grace_period_ms = u64::try_from(grace_period.as_millis()).unwrap_or(u64::MAX);
+    let delay_ms = unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms(
+        self.raw,
+        grace_period_ms,
+      )
+    };
+    (delay_ms > 0).then(|| std::time::Duration::from_millis(delay_ms))
+  }
 
   fn new_scheduler(&self) -> impl EnvoyNetworkFilterScheduler + 'static {
     unsafe {
@@ -3062,5 +3136,18 @@ ffi_export! {
     let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &*filter };
     filter.on_write_buffer_drained(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
+  }
+}
+
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_drain_started(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+  ) {
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
+    let filter = unsafe { &*filter };
+    filter.on_drain_started(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
   }
 }

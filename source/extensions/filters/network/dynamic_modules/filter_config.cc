@@ -105,6 +105,9 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
   // Optional: only modules that create timers need it.
   auto on_timer_fired = dynamic_module->getFunctionPointer<OnNetworkFilterTimerFiredType>(
       "envoy_dynamic_module_on_network_filter_timer_fired");
+  // Optional, since only modules that act on a connection drain need it.
+  auto on_drain_started = dynamic_module->getFunctionPointer<OnNetworkFilterDrainStartedType>(
+      "envoy_dynamic_module_on_network_filter_drain_started");
   // Optional: only modules that create config timers need it.
   auto on_config_timer_fired =
       dynamic_module->getFunctionPointer<OnNetworkFilterConfigTimerFiredType>(
@@ -140,6 +143,8 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
   config->on_network_filter_write_buffer_drained_ =
       on_write_buffer_drained.ok() ? on_write_buffer_drained.value() : nullptr;
   config->on_network_filter_timer_fired_ = on_timer_fired.ok() ? on_timer_fired.value() : nullptr;
+  config->on_network_filter_drain_started_ =
+      on_drain_started.ok() ? on_drain_started.value() : nullptr;
 
   // Create the in-module configuration.
   envoy_dynamic_module_type_envoy_buffer name_buffer = {const_cast<char*>(filter_name.data()),

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <string>
 
@@ -12,6 +13,7 @@
 #include "envoy/network/filter.h"
 
 #include "source/common/common/logger.h"
+#include "source/common/network/drain_close_util.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/dynamic_modules/scheduler.h"
 #include "source/extensions/filters/network/dynamic_modules/filter_config.h"
@@ -53,6 +55,24 @@ public:
   void onEvent(Network::ConnectionEvent event) override;
   void onAboveWriteBufferHighWatermark() override;
   void onBelowWriteBufferLowWatermark() override;
+  // Records the first drain and schedules the module's drain started event, since the connection
+  // can call this while it registers this filter or while the listener iterates its connections.
+  void onDrain(Network::ConnectionDrainEvent drain_event) override;
+
+  /**
+   * Returns whether the connection should now be drain-closed at the end of an exchange, decided
+   * as the HTTP connection manager decides it at the end of a response.
+   * A gradual drain draws a random number on every call.
+   */
+  bool shouldDrainClose();
+
+  /**
+   * Returns how long the filter waits before it closes its idle connection proactively, picked at
+   * random in the last third of the drain window less the grace period, as the HTTP connection
+   * manager picks it. Zero if the connection was not notified of a drain or should not be closed
+   * proactively.
+   */
+  std::chrono::milliseconds proactiveDrainDelay(std::chrono::milliseconds grace_period);
 
   /**
    * Starts calling the module's write buffer drained event after writes to the transport socket
@@ -293,6 +313,12 @@ private:
    */
   void deliverWriteBufferDrained();
 
+  /**
+   * Posts the module's drain started event to the worker's dispatcher. The posted call holds the
+   * filter weakly and calls the module only if the connection is still open.
+   */
+  void postDrainStarted();
+
   const DynamicModuleNetworkFilterConfigSharedPtr config_;
   envoy_dynamic_module_type_network_filter_module_ptr in_module_filter_ = nullptr;
 
@@ -321,6 +347,18 @@ private:
   // downstream bytes meter when its callbacks are set, and the stream info asserts that no other
   // downstream bytes meter exists.
   bool new_connection_passed_to_module_ = false;
+
+  // The first drain the connection was notified of. Later ones are ignored, as the connection
+  // itself ignores them, so the drain keeps its first start time and strategy. It stays empty
+  // while the runtime feature is off.
+  std::optional<Network::ConnectionDrainEvent> drain_event_;
+  // The drain type of the listener that accepted the connection, read when the read filter
+  // callbacks are set. It decides whether a failing health check drain-closes the connection.
+  envoy::config::listener::v3::Listener::DrainType drain_type_{
+      envoy::config::listener::v3::Listener::DEFAULT};
+  // Latched when the filter is created, as the HTTP connection manager latches it. See
+  // shouldDrainClose().
+  const bool use_connection_event_drain_;
 
   Event::TimerPtr access_log_flush_timer_;
 

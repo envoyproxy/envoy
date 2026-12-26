@@ -105,13 +105,6 @@ namespace {
 // carried by an 'envoy.http_conn_manager_prefix' tag.
 constexpr absl::string_view HttpBaseStatPrefix = "http";
 
-// Fraction of the drain time over which the probability of drain-closing on a response ramps up
-// to one. Every response sent later in the drain sequence drains the connection.
-constexpr double DrainCloseRampFactor = 0.5;
-// Fraction of the drain time after which the connections that are still not draining start to
-// be drained proactively, see ConnectionManagerImpl::onDrain().
-constexpr double ProactiveDrainWindowStart = 2.0 / 3.0;
-
 std::string httpFlatStatPrefix(absl::string_view stat_prefix) {
   return absl::StrCat(HttpBaseStatPrefix, ".", stat_prefix, ".");
 }
@@ -793,8 +786,9 @@ void ConnectionManagerImpl::onDrain(Network::ConnectionDrainEvent drain_event) {
   // connection like it. Arrange for the connection to drain itself in the last part of the drain
   // window instead, early enough for the drain sequence (drainTimeout()) to complete. A connection
   // accepted after that part of the window has begun is not drained proactively.
-  const std::chrono::milliseconds delay = Network::proactiveDrainDelay(
-      server_context_, drain_event, config_->drainTimeout(), ProactiveDrainWindowStart);
+  const std::chrono::milliseconds delay =
+      Network::proactiveDrainDelay(server_context_, drain_event, config_->drainTimeout(),
+                                   Network::ProactiveDrainWindowStartFactor);
   if (delay.count() == 0) {
     return;
   }
@@ -809,7 +803,7 @@ bool ConnectionManagerImpl::shouldDrainClose(Network::DrainDirection scope) {
   }
 
   return Network::shouldDrainClose(server_context_, drain_type_, connection_drain_event_,
-                                   DrainCloseRampFactor);
+                                   Network::ExchangeDrainCloseRampFactor);
 }
 
 void ConnectionManagerImpl::doConnectionClose(

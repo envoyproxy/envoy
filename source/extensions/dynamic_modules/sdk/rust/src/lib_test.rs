@@ -4314,6 +4314,9 @@ thread_local! {
   static MOCK_READ_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
   static MOCK_BUFFER_LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
   static MOCK_ABOVE_HIGH_WATERMARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static MOCK_SHOULD_DRAIN_CLOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static MOCK_PROACTIVE_DRAIN_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+  static MOCK_PROACTIVE_DRAIN_GRACE_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn set_mock_connection_state(state: abi::envoy_dynamic_module_type_network_connection_state) {
@@ -4326,6 +4329,9 @@ fn reset_mock_connection_state() {
   MOCK_READ_ENABLED.set(true);
   MOCK_BUFFER_LIMIT.set(0);
   MOCK_ABOVE_HIGH_WATERMARK.set(false);
+  MOCK_SHOULD_DRAIN_CLOSE.set(false);
+  MOCK_PROACTIVE_DRAIN_DELAY_MS.set(0);
+  MOCK_PROACTIVE_DRAIN_GRACE_MS.set(0);
 }
 
 #[no_mangle]
@@ -4396,6 +4402,20 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_above_high_waterm
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> bool {
   MOCK_ABOVE_HIGH_WATERMARK.get()
+}
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_should_drain_close(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+) -> bool {
+  MOCK_SHOULD_DRAIN_CLOSE.get()
+}
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  grace_period_ms: u64,
+) -> u64 {
+  MOCK_PROACTIVE_DRAIN_GRACE_MS.set(grace_period_ms);
+  MOCK_PROACTIVE_DRAIN_DELAY_MS.get()
 }
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
@@ -4737,6 +4757,43 @@ fn test_above_high_watermark() {
 }
 
 #[test]
+fn test_should_drain_close() {
+  reset_mock_connection_state();
+  let filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  assert!(!filter.should_drain_close());
+  MOCK_SHOULD_DRAIN_CLOSE.set(true);
+  assert!(filter.should_drain_close());
+  reset_mock_connection_state();
+  assert!(!filter.should_drain_close());
+}
+
+#[test]
+fn test_get_proactive_drain_delay() {
+  reset_mock_connection_state();
+  let filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  // Zero means the filter should not close the connection proactively.
+  assert_eq!(
+    filter.get_proactive_drain_delay(std::time::Duration::from_millis(500)),
+    None
+  );
+  assert_eq!(MOCK_PROACTIVE_DRAIN_GRACE_MS.get(), 500);
+  MOCK_PROACTIVE_DRAIN_DELAY_MS.set(2500);
+  assert_eq!(
+    filter.get_proactive_drain_delay(std::time::Duration::ZERO),
+    Some(std::time::Duration::from_millis(2500))
+  );
+  assert_eq!(MOCK_PROACTIVE_DRAIN_GRACE_MS.get(), 0);
+  // A grace period beyond what milliseconds in a u64 can hold saturates.
+  filter.get_proactive_drain_delay(std::time::Duration::MAX);
+  assert_eq!(MOCK_PROACTIVE_DRAIN_GRACE_MS.get(), u64::MAX);
+  reset_mock_connection_state();
+}
+
+#[test]
 fn test_connection_write_buffer_length() {
   let _guard = lock_write_buffer_mocks();
   reset_write_buffer_mocks();
@@ -4982,6 +5039,60 @@ fn test_network_filter_write_buffer_drained_callback() {
   envoy_dynamic_module_on_network_filter_write_buffer_drained(std::ptr::null_mut(), filter);
   envoy_dynamic_module_on_network_filter_destroy(filter);
   assert!(ON_WRITE_BUFFER_DRAINED_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn test_network_filter_drain_started_callback() {
+  struct TestNetworkFilterConfig;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TestNetworkFilterConfig {
+    fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+      Box::new(TestNetworkFilter)
+    }
+  }
+  static ON_DRAIN_STARTED_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+  struct TestNetworkFilter;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {
+    fn on_drain_started(&self, _envoy_filter: &mut ENF) {
+      ON_DRAIN_STARTED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+  let mut filter_config = TestNetworkFilterConfig;
+  let filter = network::envoy_dynamic_module_on_network_filter_new_impl(
+    &mut EnvoyNetworkFilterImpl {
+      raw: std::ptr::null_mut(),
+    },
+    &mut filter_config,
+  );
+  envoy_dynamic_module_on_network_filter_drain_started(std::ptr::null_mut(), filter);
+  envoy_dynamic_module_on_network_filter_destroy(filter);
+  assert_eq!(
+    ON_DRAIN_STARTED_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+    1
+  );
+}
+
+// A filter that doesn't implement the hook gets the default, which does nothing, so the export is
+// safe to call for every Rust module.
+#[test]
+fn test_network_filter_drain_started_default() {
+  struct TestNetworkFilterConfig;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for TestNetworkFilterConfig {
+    fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+      Box::new(TestNetworkFilter)
+    }
+  }
+  struct TestNetworkFilter;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {}
+  let mut filter_config = TestNetworkFilterConfig;
+  let filter = network::envoy_dynamic_module_on_network_filter_new_impl(
+    &mut EnvoyNetworkFilterImpl {
+      raw: std::ptr::null_mut(),
+    },
+    &mut filter_config,
+  );
+  envoy_dynamic_module_on_network_filter_drain_started(std::ptr::null_mut(), filter);
+  envoy_dynamic_module_on_network_filter_destroy(filter);
 }
 
 #[test]
@@ -8948,6 +9059,54 @@ fn test_catch_unwind_network_write_buffer_drained() {
   assert!(NETWORK_CLOSE_CALLED.get());
   NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
   assert_eq!(DRAINED_CALLS.with(std::cell::Cell::get), 1);
+}
+
+#[test]
+fn test_catch_unwind_network_drain_started() {
+  thread_local! {
+    static DRAIN_STARTED_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+  }
+  struct DrainFilter {
+    panic: bool,
+  }
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for DrainFilter {
+    fn on_drain_started(&self, envoy_filter: &mut ENF) {
+      DRAIN_STARTED_CALLS.with(|calls| calls.set(calls.get() + 1));
+      if self.panic {
+        panic!("intentional panic in on_drain_started");
+      }
+      if envoy_filter.should_drain_close() {
+        envoy_filter
+          .close(abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite);
+      }
+    }
+  }
+
+  reset_mock_connection_state();
+  let mut envoy_filter = network::EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+
+  // The wrapper passes the event on to the filter it wraps, which closes only when told to.
+  DRAIN_STARTED_CALLS.with(|calls| calls.set(0));
+  NETWORK_CLOSE_CALLED.set(false);
+  let wrapper = CatchUnwind::new(DrainFilter { panic: false });
+  NetworkFilter::on_drain_started(&wrapper, &mut envoy_filter);
+  assert!(!NETWORK_CLOSE_CALLED.get());
+  MOCK_SHOULD_DRAIN_CLOSE.set(true);
+  NetworkFilter::on_drain_started(&wrapper, &mut envoy_filter);
+  assert!(NETWORK_CLOSE_CALLED.get());
+  assert_eq!(DRAIN_STARTED_CALLS.with(std::cell::Cell::get), 2);
+  reset_mock_connection_state();
+
+  // A panic in the event is caught and closes the connection, and the filter isn't called again.
+  DRAIN_STARTED_CALLS.with(|calls| calls.set(0));
+  NETWORK_CLOSE_CALLED.set(false);
+  let wrapper = CatchUnwind::new(DrainFilter { panic: true });
+  NetworkFilter::on_drain_started(&wrapper, &mut envoy_filter);
+  assert!(NETWORK_CLOSE_CALLED.get());
+  NetworkFilter::on_drain_started(&wrapper, &mut envoy_filter);
+  assert_eq!(DRAIN_STARTED_CALLS.with(std::cell::Cell::get), 1);
 }
 
 #[test]

@@ -5173,6 +5173,44 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_on_network_filter_drain_started is called once after the connection is first
+ notified that it is draining, because the server, its listener or its filter chain started a
+ drain. The connection stays open and usable. A module that frames its own protocol can use it to
+ stop taking new work on the connection. It can also arm one of its network filter timers for the
+ delay that envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms returns, and
+ close the connection when the timer fires if the connection is idle, as the HTTP connection
+ manager does, so idle connections close spread over the end of the drain window rather than all
+ at its end.
+
+ It is delivered on the connection's worker thread from the dispatcher, after the notification
+ returns, so it never runs inside another event hook of the same filter. It never runs before
+ envoy_dynamic_module_on_network_filter_new_connection. A connection accepted after its listener
+ started draining is notified when it is accepted, so it gets the event too. A later drain of the
+ same connection raises no second event, and the connection keeps the first drain's start time and
+ strategy. The event is not raised if the connection is closing or closed by the time it is
+ delivered.
+
+ The event is raised only while the runtime feature
+ envoy.reloadable_features.use_connection_event_drain is on, the default, as the HTTP connection
+ manager acts on the notification only then. The filter reads the runtime feature once, when it
+ is created. A server that fails its health checks raises no event. In both cases
+ envoy_dynamic_module_callback_network_filter_should_drain_close can still return true, so a
+ module calls it at the end of each exchange whether or not it saw the event.
+
+ This is optional. Envoy schedules nothing for a module that does not export this symbol. A
+ module built on the Rust SDK always exports it.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
+ corresponding network filter.
+ @param filter_module_ptr is the pointer to the in-module network filter created by
+ envoy_dynamic_module_on_network_filter_new.*/
+    pub fn envoy_dynamic_module_on_network_filter_drain_started(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        filter_module_ptr: envoy_dynamic_module_type_network_filter_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_on_network_filter_timer_fired is called when a timer created by
  envoy_dynamic_module_callback_network_filter_timer_new fires. It runs on the connection's worker
  thread, so it can safely touch the filter's state without synchronization.
@@ -6768,6 +6806,72 @@ unsafe extern "C" {
     pub fn envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_should_drain_close is called by the module to ask
+ whether Envoy's drain of the connection means it should close now. It returns the HTTP connection
+ manager's drain decision, which a module asks at the end of each exchange as the HTTP connection
+ manager does at the end of each response. The HTTP connection manager's keep-alive disabling
+ under overload is not part of it. Envoy does not close the connection itself, so a module that
+ gets true closes it, for example with
+ envoy_dynamic_module_callback_network_filter_close_with_details and a reason such as
+ drain_close, which tells a drain close apart from other closes in the access logs.
+
+ With the runtime feature envoy.reloadable_features.use_connection_event_drain on, the default,
+ the decision follows the drain the connection was notified of, which
+ envoy_dynamic_module_on_network_filter_drain_started reports. It is true at once under the
+ immediate drain strategy. Under the gradual strategy the chance of true rises linearly from zero
+ to one over the first half of the server's drain time, rounded up to whole seconds and counted
+ in whole seconds since the drain started, and it is always true after that. Every call within
+ the ramp draws a new random number, so a module calls it once at each point where it could
+ close, such as the end of a response, rather than polling it. It is also true while the server
+ fails its health checks, if the listener's drain type is DEFAULT, though that raises no drain
+ event. With the runtime feature off, the decision comes from the drain manager of the
+ connection's filter chain, as it does for the HTTP connection manager. The filter reads the
+ runtime feature once, when it is created.
+
+ Call it on the connection's worker thread, from within a network filter callback.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @return true if the connection should close now. False if it should stay open, and always false
+ from envoy_dynamic_module_on_network_filter_destroy.*/
+    pub fn envoy_dynamic_module_callback_network_filter_should_drain_close(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms is called by the module
+ to get how long to wait before it closes the connection proactively if it is still idle, for the
+ drain the connection was notified of. It returns the delay the HTTP connection manager arms its
+ own proactive drain timer for. The delay is picked at random so that it ends in the window from
+ two thirds of the server's drain time to the drain time less grace_period_ms, measured from the
+ start of the drain, which spreads the idle connections of a draining listener over that window.
+
+ A module calls it from envoy_dynamic_module_on_network_filter_drain_started, arms one of its
+ network filter timers for the delay, and closes the connection when the timer fires if no
+ exchange is in progress, for example with
+ envoy_dynamic_module_callback_network_filter_close_with_details and a reason such as drain_close.
+ If an exchange is in progress when the timer fires, the module closes the connection at the end
+ of that exchange without asking envoy_dynamic_module_callback_network_filter_should_drain_close,
+ as the HTTP connection manager starts its drain sequence then. Each call draws a new random
+ number.
+
+ Call it on the connection's worker thread, from within a network filter callback.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ @param grace_period_ms is the time the module needs before the end of the drain window to close
+ the connection gracefully.
+ @return the delay in milliseconds from now, or 0 if the module should not close the connection
+ proactively. It is 0 when the connection was not notified of a drain, when the runtime feature
+ envoy.reloadable_features.use_connection_event_drain is off, when it is called after the
+ window opened, when the drain time leaves no window after the grace period, and when it is called
+ from envoy_dynamic_module_on_network_filter_destroy.*/
+    pub fn envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms(
+        filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
+        grace_period_ms: u64,
+    ) -> u64;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
