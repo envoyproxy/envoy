@@ -116,6 +116,37 @@ TEST_F(LuaBufferWrapperTest, Methods) {
   EXPECT_OK(start("callMe"));
 }
 
+// setBytes() on the whole body sets the content-length to the new length. On a chunk it must not,
+// because the content-length covers the whole body.
+TEST_F(LuaBufferWrapperTest, SetBytesContentLength) {
+  const std::string SCRIPT{R"EOF(
+    function callMe(object)
+      object:setBytes("hello")
+      testPrint(object:length())
+    end
+  )EOF"};
+
+  const struct {
+    bool is_chunk;
+    std::string data;
+    std::string expected_content_length;
+  } cases[] = {
+      {false, "hello world", "5"},
+      {true, "hello world", ""},
+      // The length of the body does not change.
+      {true, "world", "100"},
+  };
+  for (const auto& test_case : cases) {
+    setup(SCRIPT);
+    Buffer::OwnedImpl data(test_case.data);
+    Http::TestRequestHeaderMapImpl headers{{"content-length", "100"}};
+    BufferWrapper::create(coroutine_->luaState(), headers, data, test_case.is_chunk);
+    EXPECT_CALL(printer_, testPrint("5"));
+    EXPECT_OK(start("callMe"));
+    EXPECT_EQ(test_case.expected_content_length, headers.getContentLengthValue());
+  }
+}
+
 // Invalid params for the buffer wrapper getBytes() call.
 TEST_F(LuaBufferWrapperTest, GetBytesInvalidParams) {
   const std::string SCRIPT{R"EOF(
