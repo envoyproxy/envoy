@@ -256,6 +256,7 @@ envoy_extension_cc_test(
         "//test/extensions/filters/http/wasm/test_data:headers_cpp.wasm",
         "//test/extensions/filters/http/wasm/test_data:headers_cpp_source.wasm",
         "//test/extensions/filters/http/wasm/test_data:panic_cpp.wasm",
+        "//test/extensions/filters/http/wasm/test_data:side_call_cpp.wasm",
     ]) + envoy_select_wasm_rust_tests([
         "//test/extensions/filters/http/wasm/test_data:deferred_data_rust.wasm",
     ]),
@@ -268,6 +269,7 @@ envoy_extension_cc_test(
         "tsan": {"link": "linux_x64_small"},
         "asan": {"link": "linux_x64_small"},
     },
+    shard_count = 3,
     tags = ["skip_on_windows"],
     deps = [
         ":wasm_test_filters_proto_cc_proto",

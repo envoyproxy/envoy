@@ -301,6 +301,7 @@ protected:
     void onSuccess(const Http::AsyncClient::Request&,
                    Envoy::Http::ResponseMessagePtr&& response) override {
       request_ = nullptr;
+      succeeded_ = true;
       context_->onHttpCallSuccess(token_, std::move(response));
     }
     void onFailure(const Http::AsyncClient::Request&,
@@ -315,20 +316,25 @@ protected:
     Context* context_;
     uint32_t token_;
     Http::AsyncClient::Request* request_;
+    // Set once onSuccess() has been called, including when send() calls it inline.
+    bool succeeded_{false};
   };
 
   struct GrpcCallClientHandler : public Grpc::RawAsyncRequestCallbacks {
     // Grpc::AsyncRequestCallbacks
     void onCreateInitialMetadata(Http::RequestHeaderMap& initial_metadata) override {
+      request_sent_ = true;
       context_->onGrpcCreateInitialMetadata(token_, initial_metadata);
     }
     void onSuccessRaw(::Envoy::Buffer::InstancePtr&& response, Tracing::Span& /* span */) override {
       request_ = nullptr;
+      completed_ = true;
       context_->onGrpcReceiveWrapper(token_, std::move(response));
     }
     void onFailure(Grpc::Status::GrpcStatus status, const std::string& message,
                    Tracing::Span& /* span */) override {
       request_ = nullptr;
+      completed_ = true;
       context_->onGrpcCloseWrapper(token_, status, message);
     }
 
@@ -336,11 +342,18 @@ protected:
     uint32_t token_;
     Grpc::RawAsyncClientSharedPtr client_;
     Grpc::AsyncRequest* request_;
+    // Set once the request headers are about to be sent, i.e. the cluster exists and the stream was
+    // created.
+    bool request_sent_{false};
+    // Set once onSuccessRaw() or onFailure() has been called, including when sendRaw() calls it
+    // inline.
+    bool completed_{false};
   };
 
   struct GrpcStreamClientHandler : public Grpc::RawAsyncStreamCallbacks {
     // Grpc::AsyncStreamCallbacks
     void onCreateInitialMetadata(Http::RequestHeaderMap& initial_metadata) override {
+      request_sent_ = true;
       context_->onGrpcCreateInitialMetadata(token_, initial_metadata);
     }
     void onReceiveInitialMetadata(Http::ResponseHeaderMapPtr&& metadata) override {
@@ -363,6 +376,9 @@ protected:
     uint32_t token_;
     Grpc::RawAsyncClientSharedPtr client_;
     Grpc::RawAsyncStream* stream_;
+    // Set once the request headers are about to be sent, i.e. the cluster exists and the stream was
+    // created.
+    bool request_sent_ = false;
     bool local_closed_ = false;
     bool remote_closed_ = false;
   };
