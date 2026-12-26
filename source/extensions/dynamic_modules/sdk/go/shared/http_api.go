@@ -172,6 +172,10 @@ func (p *EmptyHttpFilter) OnLocalReply(responseCode uint32, details UnsafeEnvoyB
 // The implementation of this interface should be thread-safe and hold the parsed configuration.
 type HttpFilterFactory interface {
 	// Create creates a HttpFilter instance.
+	//
+	// Returning nil causes filter creation to fail, and Envoy answers the request with a 500. A
+	// factory that wants a stream to pass through returns &EmptyHttpFilter{} instead. A typed nil
+	// pointer is not nil as an HttpFilter, so return the untyped nil.
 	Create(handle HttpFilterHandle) HttpFilter
 
 	// OnDestroy is called when the factory is being destroyed. This is a good place to clean up any

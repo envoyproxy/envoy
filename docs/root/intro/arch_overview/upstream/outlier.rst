@@ -50,6 +50,32 @@ In that mode locally originated errors are tracked by separate counters than ext
 the outlier detector may be configured to react to locally originated errors and ignore externally originated errors
 or vice-versa.
 
+When an upstream connection closes while it carries several requests, as an HTTP/2 or HTTP/3
+connection can, the close resets every request and the :ref:`http router <config_http_filters_router>`
+reports one locally originated error per request. With the runtime guard
+``envoy.reloadable_features.outlier_detection_count_connection_termination_once``, which is disabled
+by default, the router reports one error for the lost connection instead, and the other requests the
+close resets report no error for the reset. Those that had already received their response headers
+are still reported with their response code. When ``split_external_local_origin_errors`` is false,
+a lost connection adds one to the consecutive 5xx and gateway failure counts instead of one per
+request, and no detector sees the other requests the close reset before their response headers.
+When ``split_external_local_origin_errors`` is true, each of those requests already reported a
+successful connect when it got its upstream stream, so the locally originated success rate and
+failure percentage detectors count them as successes, and the connect success of any later request
+to the host resets the consecutive count, so
+:ref:`outlier_detection.consecutive_local_origin_failure<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_local_origin_failure>`
+reaches a threshold above 1 from lost connections only when several connections to the host close
+before another request gets an upstream stream.
+
+With the runtime guard enabled, only the requests that a close resets as a connection termination
+count once, and every other reset reason is unchanged. On HTTP/2 a close after Envoy rejects the
+upstream's data resets its requests as protocol errors. On HTTP/3 a close that Envoy makes with
+``QUIC_HTTP_FRAME_ERROR`` resets them as protocol errors and a close with ``QUIC_HANDSHAKE_FAILED``
+or ``QUIC_HANDSHAKE_TIMEOUT`` resets them as connection failures, while most other HTTP/3 closes,
+a peer's ``QUIC_HTTP_FRAME_ERROR`` included, reset them as connection terminations. The streams that
+an HTTP/2 upstream refuses after a GOAWAY are reset as refused streams, so each still reports one
+error.
+
 It is important to understand that a cluster may be shared among several filter chains. If one filter chain
 ejects a host based on its outlier detection type, other filter chains will be also affected even though their
 outlier detection type would not have ejected that host.

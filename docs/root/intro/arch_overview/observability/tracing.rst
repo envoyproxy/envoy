@@ -37,6 +37,10 @@ initiated:
 * By an internal service via the :ref:`config_http_conn_man_headers_x-envoy-force-trace`
   header.
 * By :ref:`random sampling <arch_overview_tracing_sampling>`.
+* By a sampled parent span context, such as a ``traceparent`` header, when the OpenTelemetry tracer
+  sets :ref:`honor_parent_sampling_decision
+  <envoy_v3_api_field_config.trace.v3.OpenTelemetryConfig.honor_parent_sampling_decision>` and
+  random sampling did not select the request.
 
 .. _arch_overview_tracing_sampling:
 
@@ -129,7 +133,8 @@ Alternatively the trace context can be manually propagated by the service:
   :ref:`config_http_conn_man_headers_x-b3-flags`). The :ref:`config_http_conn_man_headers_x-b3-sampled`
   header can also be supplied by an external client to either enable or disable tracing for a particular
   request. In addition, the single :ref:`config_http_conn_man_headers_b3` header propagation format is
-  supported, which is a more compressed format.
+  supported, which is a more compressed format. In both formats, use only hexadecimal digits for
+  trace, span, and parent span IDs. Omit the ``0x`` prefix.
 
   The Zipkin tracer can optionally be configured to support both B3 and W3C trace context formats
   for improved interoperability. This is controlled by the

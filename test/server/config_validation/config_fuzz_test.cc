@@ -40,6 +40,9 @@ DEFINE_PROTO_FUZZER(const envoy::config::bootstrap::v3::Bootstrap& input) {
     }
   }
   testing::NiceMock<MockOptions> options;
+  // Envoy validates a config only in validate mode, and code that loads during validation, such as
+  // an admin access log, acts on the mode before the validation server has a runtime.
+  ON_CALL(options, mode()).WillByDefault(testing::Return(Mode::Validate));
   TestComponentFactory component_factory;
   ABSL_ATTRIBUTE_UNUSED Filesystem::ScopedUseMemfiles use_memfiles{true};
 

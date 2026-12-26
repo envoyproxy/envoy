@@ -15,6 +15,8 @@
 #include "test/integration/http_integration.h"
 #include "test/test_common/logging.h"
 
+#include "absl/synchronization/notification.h"
+
 namespace Envoy {
 
 namespace {
@@ -177,6 +179,55 @@ filter_config:
   // Whether initializeFilter adds cluster_1, a copy of cluster_0 on a second upstream.
   bool add_cluster_1_ = false;
 
+  // Runs a Go filter whose Create stores shared data and then fails or succeeds as filter_name
+  // says, behind a reader filter that reports on the response what that Create left under its key.
+  // A local reply runs every encoder filter, so the reader sees the 500 of a failed Create too.
+  void runGoCreateSharedDataTest(const std::string& filter_name, absl::string_view status,
+                                 absl::string_view key, absl::string_view data) {
+#ifdef __APPLE__
+    if (GetParam() == "go") {
+      GTEST_SKIP() << "Go module deadlocks server teardown on macOS, see #46905";
+    }
+#endif
+    if (GetParam() != "go") {
+      GTEST_SKIP() << "the shared data filters are only in the go test module";
+    }
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+          route->clear_route();
+          route->mutable_direct_response()->set_status(200);
+        });
+    config_helper_.prependFilter(fmt::format(R"EOF(
+name: envoy.extensions.filters.http.dynamic_modules.create_data
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+  dynamic_module_config:
+    name: http_integration_test
+  filter_name: {}
+)EOF",
+                                             filter_name));
+    initializeFilter("failed_create_data_reader");
+
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    auto response = codec_client_->makeHeaderOnlyRequest(
+        Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                       {":path", "/test/long/url"},
+                                       {":scheme", "http"},
+                                       {":authority", "host"}});
+    ASSERT_TRUE(response->waitForEndStream());
+
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ(status, response->headers().Status()->value().getStringView());
+    const auto key_header = response->headers().get(Http::LowerCaseString("create-data-key"));
+    ASSERT_EQ(1U, key_header.size());
+    EXPECT_EQ(key, key_header[0]->value().getStringView());
+    const auto data_header = response->headers().get(Http::LowerCaseString("create-data"));
+    ASSERT_EQ(1U, data_header.size());
+    EXPECT_EQ(data, data_header[0]->value().getStringView());
+  }
+
   void runHeaderCallbacksTest(bool upstream_filter) {
     initializeFilter("header_callbacks", "dog:cat", "",
                      "type.googleapis.com/google.protobuf.StringValue", upstream_filter);
@@ -311,6 +362,49 @@ TEST_P(DynamicModulesIntegrationTest, GoHttpFilterConstructorPanicFailsClosed) {
 
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("500", response->headers().Status()->value().getStringView());
+}
+
+TEST_P(DynamicModulesIntegrationTest, GoHttpFilterFactoryReturningNilFailsClosed) {
+  // A Go filter factory whose Create returns nil must fail the request with a 500, as a nil Go
+  // network filter closes its connection, instead of letting the request through unfiltered.
+#ifdef __APPLE__
+  if (GetParam() == "go") {
+    GTEST_SKIP() << "Go module deadlocks server teardown on macOS, see #46905";
+  }
+#endif
+  if (GetParam() != "go") {
+    GTEST_SKIP() << "the filter_new_nil filter is only in the go test module";
+  }
+  initializeFilter("filter_new_nil");
+
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "GET"}, {":path", "/test/long/url"}, {":scheme", "http"}, {":authority", "host"}};
+  IntegrationStreamDecoderPtr response;
+  // The SDK's warning is what ties the 500 to the nil filter rather than to another failure.
+  EXPECT_LOG_CONTAINS("warn", "http filter factory returned no filter", {
+    response = codec_client_->makeHeaderOnlyRequest(request_headers);
+    ASSERT_TRUE(response->waitForEndStream());
+  });
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("500", response->headers().Status()->value().getStringView());
+}
+
+TEST_P(DynamicModulesIntegrationTest, GoHttpFilterCreateSharedDataReachesTheStream) {
+  // The control for the two cases below: data a successful Create stores stays under its key.
+  runGoCreateSharedDataTest("filter_new_set_data", "200", "set", "present");
+}
+
+TEST_P(DynamicModulesIntegrationTest, GoHttpFilterFactoryReturningNilReleasesItsSharedData) {
+  // A Create that stores shared data and returns nil must release the data and blank its key,
+  // since a key left in the stream's metadata would name the address of released data.
+  runGoCreateSharedDataTest("filter_new_nil_set_data", "500", "blank", "absent");
+}
+
+TEST_P(DynamicModulesIntegrationTest, GoHttpFilterConstructorPanicReleasesItsSharedData) {
+  // A Create that stores shared data and then panics must release and blank it the same way.
+  runGoCreateSharedDataTest("filter_new_panic_set_data", "500", "blank", "absent");
 }
 
 TEST_P(DynamicModulesIntegrationTest, HttpFilterConstructorExceptionFailsClosed) {
@@ -2039,9 +2133,9 @@ TEST_P(DynamicModulesIntegrationTest, ListMetadataCallbacks) {
 
 // Reads every runtime type through the module's SDK and confirms both paths: a key present in the
 // static runtime layer yields its configured value, and an absent key yields the default the module
-// passed in. The module reads these while its config is being created, which is the only place the
-// runtime is reachable, so this also pins that config creation runs where the server context is
-// installed.
+// passed in. The module reads these while its config is being created on the main thread, and the
+// Go module also reads them again from its response hook on the worker thread, which must see the
+// same runtime rather than the defaults.
 TEST_P(DynamicModulesIntegrationTest, RuntimeValues) {
   config_helper_.addRuntimeOverride("test.runtime_bool", "true");
   config_helper_.addRuntimeOverride("test.runtime_int", "42");
@@ -2076,6 +2170,30 @@ TEST_P(DynamicModulesIntegrationTest, RuntimeValues) {
   EXPECT_EQ("true", header("x-runtime-missing-bool"));
   EXPECT_EQ("1234", header("x-runtime-missing-int"));
   EXPECT_EQ("2.5", header("x-runtime-missing-number"));
+
+  if (GetParam() == "go") {
+    // Read on the worker thread that runs the stream: the configured value, not the default.
+    EXPECT_EQ("42", header("x-worker-runtime-int"));
+    EXPECT_EQ("1234", header("x-worker-runtime-missing-int"));
+
+    // A change through the admin layer reaches the worker on the next stream, so the read is live
+    // rather than a copy taken when the runtime was first registered. The change is made on the
+    // main thread, as an admin request would make it, so this also runs in a build without admin.
+    absl::Notification modified;
+    test_server_->server().dispatcher().post([&] {
+      const absl::Status status =
+          test_server_->server().runtime().mergeValues({{"test.runtime_int", "43"}});
+      EXPECT_TRUE(status.ok()) << status;
+      modified.Notify();
+    });
+    modified.WaitForNotification();
+    // The merge only posts the new snapshot to each worker, so wait for the workers to run it.
+    test_server_->waitForWorkerThreads();
+    response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
+    EXPECT_EQ("43", header("x-worker-runtime-int"));
+    // The value read at config creation stays cached.
+    EXPECT_EQ("42", header("x-runtime-int"));
+  }
 }
 
 class DynamicModulesLoadShedPointIntegrationTest : public BaseOverloadIntegrationTest,

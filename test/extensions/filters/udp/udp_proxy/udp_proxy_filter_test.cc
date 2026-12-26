@@ -41,10 +41,12 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using testing::AllOf;
 using testing::AtLeast;
 using testing::ByMove;
 using testing::DoAll;
 using testing::DoDefault;
+using testing::Field;
 using testing::InSequence;
 using testing::Return;
 using testing::ReturnNew;
@@ -730,6 +732,9 @@ INSTANTIATE_TEST_SUITE_P(Errors, UdpProxyUpstreamWriterFallbackTest,
                                          SOCKET_ERROR_MSG_SIZE, EIO));
 
 TEST_F(UdpProxyUpstreamWriterTest, TransparentSourceAddressIsPreserved) {
+  if (!isTransparentSocketOptionsSupported()) {
+    GTEST_SKIP();
+  }
   auto config = writerConfig();
   config.set_use_original_src_ip(true);
   EXPECT_CALL(os_sys_calls_, supportsIpTransparent(_));
@@ -754,6 +759,9 @@ TEST_F(UdpProxyUpstreamWriterTest, TransparentSourceAddressIsPreserved) {
 }
 
 TEST_F(UdpProxyUpstreamWriterTest, TransparentIpv6SourceAddressIsPreserved) {
+  if (!isTransparentSocketOptionsSupported()) {
+    GTEST_SKIP();
+  }
   // Address construction may probe IPv6 support once per process.
   EXPECT_CALL(os_sys_calls_, socket(AF_INET6, SOCK_STREAM, 0))
       .Times(testing::AtMost(1))
@@ -804,6 +812,9 @@ TEST_F(UdpProxyUpstreamWriterTest, TransparentPipeHostFailsWithoutCreatingWriter
 }
 
 TEST_F(UdpProxyUpstreamWriterTest, TransparentBindFailureDoesNotCreateWriterOrRetry) {
+  if (!isTransparentSocketOptionsSupported()) {
+    GTEST_SKIP();
+  }
   auto config = writerConfig();
   config.set_use_original_src_ip(true);
   EXPECT_CALL(os_sys_calls_, supportsIpTransparent(_));
@@ -3306,6 +3317,18 @@ TEST_F(TunnelingConnectionPoolImplTest, InvalidPool) {
 TEST_F(TunnelingConnectionPoolImplTest, OnNewStream) {
   setup();
   EXPECT_CALL(cluster_.conn_pool_, newStream(_, _, _));
+  createNewStream();
+}
+
+// An HTTP/3 upstream pool hits an ENVOY_BUG unless the stream is allowed to use HTTP/3.
+TEST_F(TunnelingConnectionPoolImplTest, NewStreamAllowsHttp3) {
+  setup();
+  EXPECT_CALL(
+      cluster_.conn_pool_,
+      newStream(_, _,
+                AllOf(Field(&Http::ConnectionPool::Instance::StreamOptions::can_use_http3_, true),
+                      Field(&Http::ConnectionPool::Instance::StreamOptions::can_send_early_data_,
+                            false))));
   createNewStream();
 }
 
