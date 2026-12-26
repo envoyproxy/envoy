@@ -19,6 +19,10 @@ using QueryParamsVector = std::vector<std::pair<std::string, std::string>>;
 class QueryParamsMulti {
 private:
   absl::btree_map<std::string, std::vector<std::string>> data_;
+  // Set when the keys and values were percent-decoded at parse time, in which case
+  // toString() re-encodes them so that decoded structural characters ('&', '=', '#',
+  // '%', ...) cannot re-enter the serialized query string as delimiters.
+  bool decoded_{false};
 
 public:
   void remove(absl::string_view key);
