@@ -1,6 +1,8 @@
 #include "envoy/admin/v3/certs.pb.h"
 #include "envoy/admin/v3/memory.pb.h"
+#include "envoy/server/overload/overload_manager.h"
 
+#include "source/common/common/interval_value.h"
 #include "source/common/tls/context_config_impl.h"
 
 #include "test/common/tls/test_data/ca_cert_info.h"
@@ -13,6 +15,7 @@ using testing::Ge;
 using testing::HasSubstr;
 using testing::Property;
 using testing::Return;
+using testing::ReturnRef;
 
 namespace Envoy {
 namespace Server {
@@ -165,6 +168,53 @@ TEST_P(AdminInstanceTest, GetReadyRequest) {
             admin_.request("/ready", "GET", response_headers, body));
   EXPECT_EQ(body, "INITIALIZING\n");
   EXPECT_THAT(std::string(response_headers.getContentTypeValue()), HasSubstr("text/plain"));
+}
+
+TEST_P(AdminInstanceTest, GetReadyRequestWithOverload) {
+  testing::StrictMock<Init::MockManager> init_manager;
+  ON_CALL(server_, initManager()).WillByDefault(ReturnRef(init_manager));
+
+  struct TestCase {
+    Init::Manager::State init_state;
+    bool health_check_failed;
+    OverloadActionState overload_state;
+    Http::Code expected_code;
+    const char* expected_body;
+  };
+
+  const TestCase test_cases[] = {
+      {Init::Manager::State::Initialized, false, OverloadActionState::inactive(), Http::Code::OK,
+       "LIVE\n"},
+      {Init::Manager::State::Initialized, false, OverloadActionState(UnitFloat(0.5)),
+       Http::Code::OK, "LIVE\n"},
+      {Init::Manager::State::Initialized, false, OverloadActionState::saturated(),
+       Http::Code::ServiceUnavailable, "OVERLOADED\n"},
+      {Init::Manager::State::Initialized, true, OverloadActionState::inactive(),
+       Http::Code::ServiceUnavailable, "DRAINING\n"},
+      {Init::Manager::State::Initialized, true, OverloadActionState::saturated(),
+       Http::Code::ServiceUnavailable, "DRAINING\n"},
+      {Init::Manager::State::Uninitialized, false, OverloadActionState::saturated(),
+       Http::Code::ServiceUnavailable, "PRE_INITIALIZING\n"},
+      {Init::Manager::State::Initializing, false, OverloadActionState::saturated(),
+       Http::Code::ServiceUnavailable, "INITIALIZING\n"},
+  };
+
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(testing::Message() << "init_state=" << static_cast<int>(test_case.init_state)
+                                    << ", health_check_failed=" << test_case.health_check_failed
+                                    << ", overload=" << test_case.overload_state.value().value());
+    EXPECT_CALL(init_manager, state()).WillOnce(Return(test_case.init_state));
+    ON_CALL(server_, healthCheckFailed()).WillByDefault(Return(test_case.health_check_failed));
+    ON_CALL(server_.overload_manager_.overload_state_,
+            getState(OverloadActionNames::get().FailReadiness))
+        .WillByDefault(ReturnRef(test_case.overload_state));
+
+    Http::TestResponseHeaderMapImpl response_headers;
+    std::string body;
+    EXPECT_EQ(test_case.expected_code, admin_.request("/ready", "GET", response_headers, body));
+    EXPECT_EQ(test_case.expected_body, body);
+    EXPECT_THAT(std::string(response_headers.getContentTypeValue()), HasSubstr("text/plain"));
+  }
 }
 
 TEST_P(AdminInstanceTest, GetRequest) {

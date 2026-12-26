@@ -29,7 +29,7 @@ refuse new requests, and at 95% close new TCP connections:
 
 Listeners with :ref:`bypass_overload_manager
 <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` set bypass the overload
-actions.
+actions that apply to their connections or requests.
 
 .. _config_overload_manager_resource_monitors:
 
@@ -227,6 +227,9 @@ Overload actions
     - Refuses new HTTP requests, in proportion to its state, with a ``503`` and the body
       ``envoy overloaded``. Envoy does this once it has the request headers, before it creates the
       request's filter chain.
+  * - ``envoy.overload_actions.fail_readiness``
+    - Makes the admin :ref:`/ready endpoint <operations_admin_interface_ready>` return ``503``
+      when saturated. See :ref:`below <config_overload_manager_fail_readiness>`.
   * - ``envoy.overload_actions.disable_http_keepalive``
     - Drains downstream HTTP connections, in proportion to its state: on each response, Envoy
       starts to drain the connection, with that probability. HTTP/2 and HTTP/3 connections get a
@@ -256,6 +259,35 @@ by the ``envoy.load_shed_points.http_connection_manager_decode_headers`` load sh
 :ref:`x-envoy-local-overloaded <config_http_conn_man_headers_x-envoy-local-overloaded>` header.
 Responses to requests shed by the router (``envoy.load_shed_points.http_downstream_filter_check``)
 do not.
+
+.. _config_overload_manager_fail_readiness:
+
+Failing readiness
+^^^^^^^^^^^^^^^^^
+
+``envoy.overload_actions.fail_readiness`` makes the admin :ref:`/ready endpoint
+<operations_admin_interface_ready>` return ``503`` with the body ``OVERLOADED`` when the action
+is saturated and the server would otherwise be ready. When the action is no longer saturated,
+the endpoint returns its usual response based on initialization and health check state.
+With a :ref:`scaled trigger <envoy_v3_api_msg_config.overload.v3.ScaledTrigger>`, this action
+causes readiness to fail only when fully saturated, not during partial scaling.
+
+The action only affects ``/ready``. It does not change the server's health check state, drain
+connections, or stop the process. This action does not affect other admin endpoints, and
+``/server_info`` continues to report the server's initialization and health check state.
+A failure set with ``/healthcheck/fail`` remains in effect after the action recovers, and
+``/healthcheck/ok`` does not override a saturated readiness action. If the action is not
+configured, readiness behavior is unchanged.
+
+For example, to fail readiness when heap usage reaches 90% of a configured 2 GiB limit:
+
+.. yamlinclude:: _include/fail_readiness_overload.yaml
+    :path: overload_manager
+
+Use ``/ready`` for readiness probes rather than liveness probes when configuring this action.
+Removing overloaded instances from traffic rotation can increase the load on the remaining
+instances, and readiness changes take time to propagate through external routing systems.
+Other overload actions can still be used to protect Envoy during that delay.
 
 .. _config_overload_manager_shrink_heap:
 

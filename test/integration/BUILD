@@ -2510,11 +2510,13 @@ envoy_cc_test(
         ":base_overload_integration_test_lib",
         ":downstream_connection_tracker_lib",
         ":http_protocol_integration_lib",
+        ":utility_lib",
         "//source/extensions/filters/network/tcp_proxy:config",
         "//test/common/config:dummy_config_proto_cc_proto",
         "//test/integration/filters:block_filter_lib",
         "//test/test_common:simulated_time_system_lib",
         "//test/test_common:test_runtime_lib",
+        "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/overload/v3:pkg_cc_proto",
     ] + envoy_select_enable_http3([
