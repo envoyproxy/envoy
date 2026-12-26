@@ -131,7 +131,8 @@ pub trait ListenerFilterConfig<ELF: EnvoyListenerFilter>: Sync {
 /// [`CatchUnwind`](crate::CatchUnwind) wrapper also poisons the filter and closes the socket for
 /// panics during [`ListenerFilter::on_accept`], [`ListenerFilter::on_data`],
 /// [`ListenerFilter::on_http_callout_done`] and [`ListenerFilter::on_scheduled`], including panics
-/// caught by a nested hook while any of these callbacks runs.
+/// caught by a nested hook while any of these callbacks runs. It schedules the close for a panic in
+/// [`ListenerFilter::max_read_bytes`] outside of them.
 pub trait ListenerFilter<ELF: EnvoyListenerFilter> {
   /// This is called when a new connection is accepted on the listener.
   ///
