@@ -49,6 +49,10 @@ std::optional<absl::string_view> firstHeaderValue(const Http::RequestHeaderMap& 
   return values[0]->value().getStringView();
 }
 
+size_t headerCount(const Http::RequestHeaderMap& headers, absl::string_view name) {
+  return headers.get(Http::LowerCaseString(name)).size();
+}
+
 std::optional<std::string> decodeMcpHeaderValue(absl::string_view value) {
   const absl::string_view prefix = McpConstants::MCP_BASE64_PREFIX;
   const absl::string_view suffix = McpConstants::MCP_BASE64_SUFFIX;
@@ -119,6 +123,10 @@ nlohmann::json parseUnambiguousJson(absl::string_view body) {
 
 void verifyAcceptedNewSpecRequest(const McpFilterConfig& config,
                                   const Http::RequestHeaderMap& headers, absl::string_view body) {
+  // A repeated attribute header is ambiguous and must never be accepted.
+  FUZZ_ASSERT(headerCount(headers, McpConstants::MCP_METHOD_HEADER) == 1);
+  FUZZ_ASSERT(headerCount(headers, McpConstants::MCP_NAME_HEADER) <= 1);
+
   const nlohmann::json json = parseUnambiguousJson(body);
   const nlohmann::json* method = findJsonPath(json, {McpConstants::METHOD_FIELD});
   if (method == nullptr || !method->is_string()) {

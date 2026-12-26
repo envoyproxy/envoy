@@ -3239,6 +3239,163 @@ TEST_F(McpFilterTest, NewSpecRejectsInvalidBase64NameHeader) {
   EXPECT_EQ(1u, config_->stats().header_mismatch_.value());
 }
 
+TEST_F(McpFilterTest, HeadersAttributeSourceDecodesBase64NonAsciiName) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH);
+  proto_config.set_attribute_source(envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS);
+
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  // The Base64 payload is the UTF-8 encoding of a three character non-ASCII name.
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"},
+                                         {"mcp-protocol-version", "2026-07-28"},
+                                         {"mcp-method", "tools/call"},
+                                         // SPELLCHECKER(off)
+                                         {"mcp-name", "=?base64?5pel5pys6Kqe?="}};
+  // SPELLCHECKER(on)
+
+  EXPECT_CALL(decoder_callbacks_, setBufferLimit(_)).Times(0);
+
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_EQ("tools/call", metadata.fields().at("method").string_value());
+
+        const auto& params = metadata.fields().at("params").struct_value();
+        EXPECT_EQ("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E",
+                  params.fields().at("name").string_value());
+      });
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  EXPECT_EQ(0u, config_->stats().header_mismatch_.value());
+}
+
+// A request whose Mcp-Method or Mcp-Name header is repeated or is not valid UTF-8.
+struct MalformedHeaderAttributeCase {
+  std::string test_name;
+  // The values of the Mcp-Method and Mcp-Name header lines, in order.
+  std::vector<std::string> methods;
+  std::vector<std::string> names;
+  std::string expected_error;
+};
+
+class McpFilterMalformedHeaderAttributeTest
+    : public McpFilterTest,
+      public testing::WithParamInterface<MalformedHeaderAttributeCase> {
+protected:
+  using McpProto = envoy::extensions::filters::http::mcp::v3::Mcp;
+
+  void setupFilter(McpProto::TrafficMode traffic_mode, McpProto::AttributeSource attribute_source) {
+    McpProto proto_config;
+    proto_config.set_traffic_mode(traffic_mode);
+    proto_config.set_attribute_source(attribute_source);
+
+    config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+    filter_ = std::make_unique<McpFilter>(config_);
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+  }
+
+  Http::TestRequestHeaderMapImpl requestHeaders() const {
+    Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                           {"content-type", "application/json"},
+                                           {"accept", "application/json"},
+                                           {"accept", "text/event-stream"},
+                                           {"mcp-protocol-version", "2026-07-28"}};
+    for (const std::string& method : GetParam().methods) {
+      headers.addCopy("mcp-method", method);
+    }
+    for (const std::string& name : GetParam().names) {
+      headers.addCopy("mcp-name", name);
+    }
+    return headers;
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    MalformedHeaderAttributes, McpFilterMalformedHeaderAttributeTest,
+    testing::Values(MalformedHeaderAttributeCase{"RepeatedMethod",
+                                                 {"tools/list", "tools/call"},
+                                                 {"header-tool"},
+                                                 "Repeated Mcp-Method header"},
+                    MalformedHeaderAttributeCase{"RepeatedIdenticalMethod",
+                                                 {"tools/call", "tools/call"},
+                                                 {"header-tool"},
+                                                 "Repeated Mcp-Method header"},
+                    MalformedHeaderAttributeCase{"RepeatedName",
+                                                 {"tools/call"},
+                                                 {"header-tool", "body-tool"},
+                                                 "Repeated Mcp-Name header"},
+                    MalformedHeaderAttributeCase{"RepeatedIdenticalName",
+                                                 {"tools/call"},
+                                                 {"body-tool", "body-tool"},
+                                                 "Repeated Mcp-Name header"},
+                    MalformedHeaderAttributeCase{"NonUtf8Method",
+                                                 {"tools/call\xff"},
+                                                 {"header-tool"},
+                                                 "Mcp-Method header is not valid UTF-8"},
+                    MalformedHeaderAttributeCase{"NonUtf8Name",
+                                                 {"tools/call"},
+                                                 {"header-tool\xff"},
+                                                 "Mcp-Name header is not valid UTF-8"},
+                    // The Base64 payload decodes to the single byte 0xFF.
+                    MalformedHeaderAttributeCase{"Base64NameDecodingToNonUtf8",
+                                                 {"tools/call"},
+                                                 {"=?base64?/w==?="},
+                                                 "Mcp-Name header is not valid UTF-8"}),
+    [](const testing::TestParamInfo<MalformedHeaderAttributeCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST_P(McpFilterMalformedHeaderAttributeTest, RejectModeRejectsRequest) {
+  setupFilter(McpProto::REJECT_NO_MCP, McpProto::BODY);
+
+  Http::TestRequestHeaderMapImpl headers = requestHeaders();
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             testing::AllOf(testing::HasSubstr("\"code\":-32020"),
+                                            testing::HasSubstr(GetParam().expected_error)),
+                             _, _, _));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  EXPECT_EQ(1u, config_->stats().header_mismatch_.value());
+}
+
+// The malformed header is not used, so the filter parses the body and takes the attributes from
+// it, even though attribute_source is HEADERS.
+TEST_P(McpFilterMalformedHeaderAttributeTest, HeadersAttributeSourceFallsBackToBody) {
+  setupFilter(McpProto::PASS_THROUGH, McpProto::HEADERS);
+
+  Http::TestRequestHeaderMapImpl headers = requestHeaders();
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, setBufferLimit(_));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl data(
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"body-tool"}})");
+
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_EQ("tools/call", metadata.fields().at("method").string_value());
+
+        const auto& params = metadata.fields().at("params").struct_value();
+        EXPECT_EQ("body-tool", params.fields().at("name").string_value());
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data, true));
+
+  EXPECT_NE(0u, config_->stats().header_mismatch_.value());
+}
+
 // Test per-route max body size override with smaller limit
 TEST_F(McpFilterTest, PerRouteMaxBodySizeSmallerLimit) {
   // Global config with 1024 bytes

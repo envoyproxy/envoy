@@ -104,6 +104,17 @@ std::optional<std::string> decodeMcpHeaderValue(absl::string_view value) {
   return decoded;
 }
 
+// Returns the value of a request header that must appear at most once: the value itself, an empty
+// value if the header is absent, or std::nullopt if the header is repeated.
+std::optional<absl::string_view> singleHeaderValue(const Http::RequestHeaderMap& headers,
+                                                   const Http::LowerCaseString& name) {
+  const auto values = headers.get(name);
+  if (values.size() > 1) {
+    return std::nullopt;
+  }
+  return values.empty() ? absl::string_view() : values[0]->value().getStringView();
+}
+
 void setNestedStringValue(Protobuf::Struct& metadata, absl::string_view path,
                           absl::string_view value) {
   const std::vector<absl::string_view> segments = absl::StrSplit(path, '.');
@@ -451,6 +462,36 @@ bool McpFilter::hasCompleteHeaderAttributes() const {
   return name_path.empty() || !header_name_.empty();
 }
 
+absl::Status McpFilter::readHeaderAttributes(const Http::RequestHeaderMap& headers) {
+  // A repeated header is ambiguous, because this filter and the MCP server may each act on a
+  // different line. A value that is not valid UTF-8 cannot equal the corresponding value in the
+  // request body, which MCP requires to be UTF-8 encoded. Neither kind of header is used.
+  const std::optional<absl::string_view> method = singleHeaderValue(headers, kMcpMethod);
+  if (!method.has_value()) {
+    return absl::InvalidArgumentError("Repeated Mcp-Method header");
+  }
+  if (!MessageUtil::isValidUtf8(*method)) {
+    return absl::InvalidArgumentError("Mcp-Method header is not valid UTF-8");
+  }
+  header_method_ = std::string(*method);
+
+  const std::optional<absl::string_view> name = singleHeaderValue(headers, kMcpName);
+  if (!name.has_value()) {
+    return absl::InvalidArgumentError("Repeated Mcp-Name header");
+  }
+  std::optional<std::string> decoded_name = decodeMcpHeaderValue(*name);
+  if (!decoded_name.has_value()) {
+    return absl::InvalidArgumentError("Invalid Base64-encoded Mcp-Name header");
+  }
+  // Checked after decoding, so that both a literal and a Base64-encoded value are covered.
+  if (!MessageUtil::isValidUtf8(*decoded_name)) {
+    return absl::InvalidArgumentError("Mcp-Name header is not valid UTF-8");
+  }
+  header_name_ = *std::move(decoded_name);
+
+  return absl::OkStatus();
+}
+
 const McpOverrideConfig* McpFilter::routeOverride() const {
   // TODO(mkbehr): We can latch the McpOverrideConfig in order to do fewer route lookups. The
   // McpOverrideConfig has lifetime equal to the route, so we'll need to take care not to keep a
@@ -509,23 +550,11 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
     is_json_post_request_ = true;
     ENVOY_LOG(debug, "valid MCP Post request");
     if (use_new_spec_semantics_) {
-      const auto method_headers = headers.get(kMcpMethod);
-      if (!method_headers.empty()) {
-        header_method_ = std::string(method_headers[0]->value().getStringView());
-      }
-
-      const auto name_headers = headers.get(kMcpName);
-      if (!name_headers.empty()) {
-        const absl::string_view name_value = name_headers[0]->value().getStringView();
-        const std::optional<std::string> decoded_name = decodeMcpHeaderValue(name_value);
-        if (!decoded_name.has_value()) {
-          config_->stats().header_mismatch_.inc();
-          if (shouldRejectRequest()) {
-            sendHeaderMismatchReply("Invalid Base64-encoded Mcp-Name header");
-            return Http::FilterHeadersStatus::StopIteration;
-          }
-        } else {
-          header_name_ = *std::move(decoded_name);
+      if (const absl::Status status = readHeaderAttributes(headers); !status.ok()) {
+        config_->stats().header_mismatch_.inc();
+        if (shouldRejectRequest()) {
+          sendHeaderMismatchReply(status.message());
+          return Http::FilterHeadersStatus::StopIteration;
         }
       }
 
