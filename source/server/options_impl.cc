@@ -88,6 +88,11 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
       " instance periodically during the draining period. This can potentially be an"
       " expensive operation; set this to true to reset all stats in child process.",
       cmd, false);
+  TCLAP::SwitchArg terminate_drained_parent(
+      "", "terminate-drained-parent",
+      "When hot restarting, terminate the parent once it has drained instead of waiting for"
+      " --parent-shutdown-time-s.",
+      cmd, false);
   TCLAP::ValueArg<std::string> base_id_path(
       "", "base-id-path", "Path to which the base ID is written", false, "", "string", cmd);
   TCLAP::ValueArg<uint32_t> concurrency("", "concurrency", "# of worker threads to run", false,
@@ -275,6 +280,7 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
   use_dynamic_base_id_ = use_dynamic_base_id.getValue();
   skip_hot_restart_on_no_parent_ = skip_hot_restart_on_no_parent.getValue();
   skip_hot_restart_parent_stats_ = skip_hot_restart_parent_stats.getValue();
+  terminate_drained_parent_ = terminate_drained_parent.getValue();
   base_id_path_ = base_id_path.getValue();
   restart_epoch_ = restart_epoch.getValue();
 
@@ -435,6 +441,7 @@ Server::CommandLineOptionsPtr OptionsImpl::toCommandLineOptions() const {
   command_line_options->set_use_dynamic_base_id(useDynamicBaseId());
   command_line_options->set_skip_hot_restart_on_no_parent(skipHotRestartOnNoParent());
   command_line_options->set_skip_hot_restart_parent_stats(skipHotRestartParentStats());
+  command_line_options->set_terminate_drained_parent(terminateDrainedParent());
   command_line_options->set_base_id_path(baseIdPath());
   command_line_options->set_concurrency(concurrency());
   command_line_options->set_config_path(configPath());

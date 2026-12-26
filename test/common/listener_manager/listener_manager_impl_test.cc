@@ -4446,6 +4446,39 @@ filter_chains:
   EXPECT_FALSE(addOrUpdateListener(parseListenerFromV3Yaml(listener_bar_yaml)));
 }
 
+// Validates that the stopListeners() completion runs once, after every listener has stopped.
+TEST_P(ListenerManagerImplTest, StopListenersCompletion) {
+  EXPECT_CALL(*worker_, start(_, _, _));
+  ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
+  const std::string listener_foo_yaml = R"EOF(
+name: foo
+address:
+  socket_address:
+    address: 127.0.0.1
+    port_value: 1234
+filter_chains:
+- filters: []
+  )EOF";
+  ListenerHandle* listener_foo = expectListenerCreate(true, true);
+  EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, default_bind_type, _, 0));
+  EXPECT_CALL(listener_foo->target_, initialize());
+  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(listener_foo_yaml)));
+  EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+  listener_foo->target_.ready();
+  worker_->callAddCompletion();
+
+  testing::MockFunction<void()> completion;
+  std::function<void()> worker_stopped;
+  EXPECT_CALL(*worker_, stopListener(_, _, _))
+      .WillOnce(
+          [&](auto&, auto&, std::function<void()> done) { worker_stopped = std::move(done); });
+  manager_->stopListeners(ListenerManager::StopListenersType::All, {}, completion.AsStdFunction());
+  EXPECT_CALL(completion, Call());
+  EXPECT_CALL(*listener_factory_.socket_, close());
+  worker_stopped();
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
 // Validate that stopping a warming listener, removes directly from warming listener list.
 TEST_P(ListenerManagerImplTest, StopWarmingListener) {
   InSequence s;

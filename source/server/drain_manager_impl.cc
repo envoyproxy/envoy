@@ -1,5 +1,6 @@
 #include "source/server/drain_manager_impl.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -225,10 +226,33 @@ void DrainManagerImpl::startParentShutdownSequence() {
     // Shut down the parent now. It should have already been draining.
     ENVOY_LOG(info, "shutting down parent after drain");
     server_.hotRestart().sendParentTerminateRequest();
+    parent_drain_status_timer_.reset();
   });
 
   parent_shutdown_timer_->enableTimer(std::chrono::duration_cast<std::chrono::milliseconds>(
       server_.options().parentShutdownTime()));
+
+  if (!server_.options().terminateDrainedParent()) {
+    return;
+  }
+  parent_drain_status_timer_ = server_.dispatcher().createTimer([this]() -> void {
+    const std::optional<bool> ready = server_.hotRestart().parentReadyToTerminate();
+    if (!ready.has_value()) {
+      return;
+    }
+    if (!ready.value()) {
+      parent_drain_status_timer_->enableTimer(
+          std::max(server_.statsConfig().flushInterval(), std::chrono::milliseconds(1000)));
+      return;
+    }
+    ENVOY_LOG(info, "shutting down drained parent");
+    // Merge the parent's final stats before it exits.
+    server_.hotRestart().mergeParentStatsIfAny(server_.stats());
+    server_.hotRestart().sendParentTerminateRequest();
+    parent_shutdown_timer_->disableTimer();
+  });
+  parent_drain_status_timer_->enableTimer(
+      std::max(server_.statsConfig().flushInterval(), std::chrono::milliseconds(1000)));
 }
 
 } // namespace Server

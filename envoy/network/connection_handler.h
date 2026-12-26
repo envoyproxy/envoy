@@ -48,6 +48,10 @@ public:
 // is isolated rather than cascading through all layers, mocks, etc.
 struct ExtraShutdownListenerOptions {
   OptRef<NonDispatchedUdpPacketHandler> non_dispatched_udp_packet_handler_;
+  // Hot restart parent only: report whether this UDP listener has drained.
+  bool check_hot_restart_drain_{false};
+  // Hot restart parent only: stop reading the UDP socket once the child reads it.
+  bool stop_udp_reading_{false};
 };
 
 /**

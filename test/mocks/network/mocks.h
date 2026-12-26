@@ -21,6 +21,7 @@
 
 #include "source/common/network/dns_resolver/dns_factory_util.h"
 #include "source/common/network/filter_manager_impl.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/socket_interface.h"
 #include "source/common/network/socket_interface_impl.h"
 #include "source/common/stats/isolated_store_impl.h"
@@ -490,6 +491,12 @@ public:
   MockUdpListenerConfig(uint32_t concurrency = 1);
   ~MockUdpListenerConfig() override;
 
+  std::shared_ptr<HotRestartDrainTracker> hotRestartDrainTracker() override {
+    return hot_restart_drain_tracker_;
+  }
+  const std::shared_ptr<HotRestartDrainTracker> hot_restart_drain_tracker_ =
+      std::make_shared<HotRestartDrainTracker>();
+
   MOCK_METHOD(ActiveUdpListenerFactory&, listenerFactory, ());
   MOCK_METHOD(UdpPacketWriterFactory&, packetWriterFactory, ());
   MOCK_METHOD(Envoy::Quic::QuicPacketWriterFactory*, quicPacketWriterFactory, ());
@@ -751,6 +758,7 @@ public:
 
   MOCK_METHOD(Network::FilterStatus, onData, (UdpRecvData&));
   MOCK_METHOD(Network::FilterStatus, onReceiveError, (Api::IoError::IoErrorCode));
+  MOCK_METHOD(bool, isDrained, (), (const));
 };
 
 class MockUdpListenerFilterManager : public UdpListenerFilterManager {

@@ -112,7 +112,10 @@ public:
   void initialize(Event::Dispatcher& dispatcher, Server::Instance& server) override;
   std::optional<AdminShutdownResponse> sendParentAdminShutdownRequest() override;
   void sendParentTerminateRequest() override;
-  ServerStatsFromParent mergeParentStatsIfAny(Stats::StoreRoot& stats_store) override;
+  std::optional<bool> parentReadyToTerminate() override {
+    return as_child_.parentReadyToTerminate();
+  }
+  ServerStatsFromParent mergeParentStatsIfAny(Stats::Store& stats_store) override;
   void shutdown() override;
   uint32_t baseId() override;
   std::string version() override;

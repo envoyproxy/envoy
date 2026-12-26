@@ -76,6 +76,7 @@ public:
   bool parentStopAcceptingRequested() const { return parent_stop_accepting_requested_.load(); }
   std::optional<HotRestart::AdminShutdownResponse> sendParentAdminShutdownRequest();
   void sendParentTerminateRequest();
+  std::optional<bool> parentReadyToTerminate();
   void mergeParentStats(Stats::Store& stats_store,
                         const envoy::HotRestartMessage::Reply::Stats& stats_proto);
 
@@ -119,6 +120,8 @@ private:
   bool parent_terminated_;
   // Set once the parent failed to answer a request in time; see onParentUnreachable().
   bool parent_unresponsive_{false};
+  // Set once the parent did not recognize a drain status request, as parents that predate it do.
+  bool parent_lacks_drain_status_{false};
   std::chrono::milliseconds parent_reply_timeout_{PARENT_REPLY_TIMEOUT};
   std::chrono::milliseconds parent_probe_interval_{PARENT_PROBE_INTERVAL};
   // The main dispatcher's time source, set by initialize(); waitForParentReply() measures with it.
