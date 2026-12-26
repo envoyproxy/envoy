@@ -1544,6 +1544,28 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "quic_upstream_tls_params_integration_test",
+    size = "large",
+    srcs = select({
+        "//bazel:disable_http3": [],
+        "//conditions:default": ["quic_upstream_tls_params_integration_test.cc"],
+    }),
+    data = ["//test/config/integration/certs"],
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
+    },
+    tags = [
+        "cpu:3",
+    ],
+    deps = envoy_select_enable_http3([
+        ":http_protocol_integration_lib",
+        "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
+    ]),
+)
+
+envoy_cc_test(
     name = "multiplexed_upstream_integration_test",
     size = "large",
     srcs = [
