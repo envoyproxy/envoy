@@ -225,6 +225,49 @@ TEST(KafkaCodecTest, KafkaServerCodecTest) {
   }
 }
 
+TEST(KafkaCodecTest, KafkaServerCodecInvalidRequest) {
+  NiceMock<GenericProxy::MockServerCodecCallbacks> callbacks;
+  NiceMock<Network::MockServerConnection> mock_connection;
+  ON_CALL(callbacks, connection())
+      .WillByDefault(testing::Return(makeOptRef<Network::Connection>(mock_connection)));
+  ON_CALL(mock_connection, bufferLimit()).WillByDefault(testing::Return(1024 * 1024));
+
+  KafkaServerCodec server_codec;
+  server_codec.setCodecCallbacks(callbacks);
+
+  Buffer::OwnedImpl buffer;
+  buffer.writeBEInt<int32_t>(10); // Request length.
+  buffer.writeBEInt<int16_t>(NetworkFilters::Kafka::FETCH_REQUEST_API_KEY);
+  buffer.writeBEInt<int16_t>(0);  // API version.
+  buffer.writeBEInt<int32_t>(3);  // Correlation id.
+  buffer.writeBEInt<int16_t>(-2); // Invalid length of the client id.
+
+  EXPECT_CALL(callbacks, onDecodingSuccess(_, _)).Times(0);
+  EXPECT_CALL(callbacks, onDecodingFailure(_));
+  server_codec.decode(buffer, false);
+  EXPECT_EQ(0, server_codec.request_buffer_.length());
+}
+
+TEST(KafkaCodecTest, KafkaClientCodecUnexpectedResponse) {
+  NiceMock<GenericProxy::MockClientCodecCallbacks> callbacks;
+  NiceMock<Network::MockClientConnection> mock_connection;
+  ON_CALL(callbacks, connection())
+      .WillByDefault(testing::Return(makeOptRef<Network::Connection>(mock_connection)));
+  ON_CALL(mock_connection, bufferLimit()).WillByDefault(testing::Return(1024 * 1024));
+
+  KafkaClientCodec client_codec;
+  client_codec.setCodecCallbacks(callbacks);
+
+  Buffer::OwnedImpl buffer;
+  buffer.writeBEInt<int32_t>(4);  // Response length.
+  buffer.writeBEInt<int32_t>(99); // Correlation id without a request.
+
+  EXPECT_CALL(callbacks, onDecodingSuccess(_, _)).Times(0);
+  EXPECT_CALL(callbacks, onDecodingFailure(_));
+  client_codec.decode(buffer, false);
+  EXPECT_EQ(0, client_codec.response_buffer_.length());
+}
+
 TEST(KafkaCodecTest, KafkaClientCodecTest) {
   NiceMock<GenericProxy::MockClientCodecCallbacks> callbacks;
   NiceMock<Network::MockClientConnection> mock_connection;
