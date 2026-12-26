@@ -175,6 +175,63 @@ runtime_enabled:
                    ->value());
 }
 
+// A runtime-disabled connection close must not underflow the counter.
+// onNewConnection() returns without counting when the filter is disabled, so
+// onEvent() must not decrement on close; otherwise connections_ would wrap
+// from 0 to 2^64-1 and wedge the listener permanently.
+TEST_F(ConnectionLimitFilterTest, RuntimeDisabledCloseNoUnderflow) {
+  initialize(R"EOF(
+stat_prefix: connection_limit_stats
+max_connections: 1
+delay: 0.2s
+runtime_enabled:
+  default_value: true
+  runtime_key: foo_key
+)EOF");
+
+  // Filter disabled: onNewConnection() returns without incrementing.
+  InSequence s;
+  Buffer::OwnedImpl buffer("test");
+  ActiveFilter active_filter(config_);
+  EXPECT_CALL(runtime_.snapshot_, getBoolean("foo_key", true)).WillOnce(Return(false));
+  EXPECT_EQ(Network::FilterStatus::Continue, active_filter.filter_.onNewConnection());
+  EXPECT_EQ(0, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+
+  // Close the connection. counted_ is false, so onEvent() must not decrement.
+  // Without the fix, decrementConnection() would ASSERT(connections_ > 0) and
+  // abort (debug) or wrap to 2^64-1 (release), wedging the listener.
+  active_filter.filter_.onEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ(0, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+}
+
+// A connection that passes incrementConnectionWithinLimit() is counted and
+// must be decremented on close even when the limit was reached.
+TEST_F(ConnectionLimitFilterTest, CountedConnectionCloseDecrements) {
+  initialize(R"EOF(
+stat_prefix: connection_limit_stats
+max_connections: 1
+delay: 0s
+)EOF");
+
+  InSequence s;
+  Buffer::OwnedImpl buffer("test");
+  ActiveFilter active_filter(config_);
+  EXPECT_EQ(Network::FilterStatus::Continue, active_filter.filter_.onNewConnection());
+  EXPECT_EQ(1, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+
+  // Close a counted connection: active_connections must return to 0.
+  active_filter.filter_.onEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ(0, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+}
+
 // Verify increment connection counter CAS edge case.
 TEST_F(ConnectionLimitFilterTest, IncrementCasEdgeCase) {
   initialize(R"EOF(
