@@ -491,8 +491,11 @@ Each chunk the iterator returns is a :ref:`buffer object <config_http_filters_lu
 
   local trailers = handle:trailers()
 
-Returns the stream's trailers. Before calling this method, the caller should call ``body()`` or
-``bodyChunks()`` to consume the body; otherwise, the trailers will not be available.
+Returns the stream's trailers. If the trailers have not arrived yet and the stream has not ended,
+this call suspends the script until they arrive or the stream ends. Headers and body data continue
+to stream without buffering while the script waits. If the script also needs the body, call
+``body()`` or ``bodyChunks()`` before ``trailers()``, because calling them after ``trailers()``
+raises an error when the stream had a body.
 May return nil if there are no trailers. The trailers may be modified before they are sent
 to the next filter.
 
