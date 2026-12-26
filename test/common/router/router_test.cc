@@ -32,10 +32,12 @@
 #include "source/common/network/upstream_subject_alt_names.h"
 #include "source/common/network/utility.h"
 #include "source/common/network/win32_redirect_records_option_impl.h"
+#include "source/common/protobuf/message_validator_impl.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/router/config_impl.h"
 #include "source/common/router/context_impl.h"
 #include "source/common/router/debug_config.h"
+#include "source/common/router/retry_policy_impl.h"
 #include "source/common/router/router.h"
 #include "source/common/stream_info/uint32_accessor_impl.h"
 #include "source/common/stream_info/utility.h"
@@ -11321,6 +11323,573 @@ TEST_F(RouterTest, DisableRequestBodyBufferingAllowsSyncResetRetryOnFinalDataChu
   EXPECT_CALL(encoder2, encodeData(_, _)).Times(0);
   router_->retry_state_->callback_();
 
+  EXPECT_CALL(encoder2.stream_, resetStream(_));
+  router_->onDestroy();
+}
+
+namespace {
+std::string getFirstHeaderValue(const Http::RequestHeaderMap& headers, absl::string_view key) {
+  const auto vals = headers.get(Http::LowerCaseString(key));
+  return vals.empty() ? "" : std::string(vals[0]->value().getStringView());
+}
+} // namespace
+
+TEST_F(RouterTest, RestoreRequestHeadersCrossClusterAndOptInMatrix) {
+  struct TestCase {
+    bool cross_cluster_retry;
+    bool restore_request_headers;
+    bool has_downstream_callbacks;
+  };
+  const std::vector<TestCase> cases = {
+      {/*cross_cluster_retry=*/false, /*restore_request_headers=*/false,
+       /*has_downstream_callbacks=*/true},
+      {/*cross_cluster_retry=*/true, /*restore_request_headers=*/false,
+       /*has_downstream_callbacks=*/true},
+      // Same-cluster opt-in must work without downstreamCallbacks() (e.g., async-client streams).
+      {/*cross_cluster_retry=*/false, /*restore_request_headers=*/true,
+       /*has_downstream_callbacks=*/false},
+      {/*cross_cluster_retry=*/true, /*restore_request_headers=*/true,
+       /*has_downstream_callbacks=*/true},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(absl::StrCat("cross_cluster=", tc.cross_cluster_retry,
+                              " restore=", tc.restore_request_headers,
+                              " downstream_cbs=", tc.has_downstream_callbacks));
+    router_->retry_enabled_ = true;
+    callbacks_.route_->route_entry_.retry_policy_->refresh_cluster_on_retry_ =
+        tc.cross_cluster_retry;
+    callbacks_.route_->route_entry_.retry_policy_->restore_request_headers_on_retry_ =
+        tc.restore_request_headers;
+    if (tc.has_downstream_callbacks) {
+      ON_CALL(callbacks_, downstreamCallbacks())
+          .WillByDefault(Return(
+              makeOptRef<Http::DownstreamStreamFilterCallbacks>(callbacks_.downstream_callbacks_)));
+    } else {
+      ON_CALL(callbacks_, downstreamCallbacks())
+          .WillByDefault(Return(OptRef<Http::DownstreamStreamFilterCallbacks>{}));
+    }
+
+    int finalize_calls = 0;
+    EXPECT_CALL(callbacks_.route_->route_entry_, finalizeRequestHeaders(_, _, _, _))
+        .Times(tc.restore_request_headers ? 2 : 1)
+        .WillRepeatedly([&](Http::RequestHeaderMap& req_headers, const Formatter::Context&,
+                            const StreamInfo::StreamInfo&, bool) {
+          finalize_calls++;
+          req_headers.setCopy(Http::LowerCaseString("x-finalized-attempt"),
+                              std::to_string(finalize_calls));
+        });
+
+    if (tc.cross_cluster_retry && tc.has_downstream_callbacks) {
+      EXPECT_CALL(callbacks_.downstream_callbacks_, refreshRouteCluster()).WillOnce([&]() {
+        if (tc.restore_request_headers) {
+          EXPECT_EQ("/v1/original", router_->downstreamHeaders()->getPathValue());
+        } else {
+          EXPECT_EQ("/v1/attempt1-mutated", router_->downstreamHeaders()->getPathValue());
+        }
+      });
+    } else {
+      EXPECT_CALL(callbacks_.downstream_callbacks_, refreshRouteCluster()).Times(0);
+    }
+
+    NiceMock<Http::MockRequestEncoder> encoder1;
+    Http::ResponseDecoder* response_decoder = nullptr;
+    EXPECT_CALL(
+        cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+        putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+    expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+    expectResponseTimerCreate();
+
+    Http::TestRequestHeaderMapImpl headers{
+        {":path", "/v1/original"}, {"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+    HttpTestUtility::addDefaultHeaders(headers);
+    headers.setPath("/v1/original");
+
+    EXPECT_CALL(encoder1, encodeHeaders(_, true))
+        .WillOnce([&](const Http::RequestHeaderMap& attempt1_headers, bool) -> Http::Status {
+          EXPECT_EQ("1", getFirstHeaderValue(attempt1_headers, "x-finalized-attempt"));
+          router_->downstreamHeaders()->setPath("/v1/attempt1-mutated");
+          router_->downstreamHeaders()->setCopy(Http::LowerCaseString("x-attempt1-only"), "leaked");
+          return Http::okStatus();
+        });
+
+    router_->decodeHeaders(headers, true);
+
+    router_->retry_state_->expectHeadersRetry();
+    Http::ResponseHeaderMapPtr response_headers1(
+        new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+                putResult(_, std::optional<uint64_t>(503)));
+    response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+    NiceMock<Http::MockRequestEncoder> encoder2;
+    EXPECT_CALL(
+        cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+        putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+    expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
+    EXPECT_CALL(encoder2, encodeHeaders(_, true))
+        .WillOnce([&](const Http::RequestHeaderMap& retry_headers, bool) -> Http::Status {
+          if (tc.restore_request_headers) {
+            EXPECT_EQ("/v1/original", retry_headers.getPathValue());
+            EXPECT_EQ("2", getFirstHeaderValue(retry_headers, "x-finalized-attempt"));
+            EXPECT_TRUE(retry_headers.get(Http::LowerCaseString("x-attempt1-only")).empty());
+          } else {
+            EXPECT_EQ("/v1/attempt1-mutated", retry_headers.getPathValue());
+            EXPECT_EQ("1", getFirstHeaderValue(retry_headers, "x-finalized-attempt"));
+            EXPECT_EQ("leaked", getFirstHeaderValue(retry_headers, "x-attempt1-only"));
+          }
+          return Http::okStatus();
+        });
+    router_->retry_state_->callback_();
+
+    EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+        .WillOnce(Return(RetryStatus::No));
+    Http::ResponseHeaderMapPtr response_headers2(
+        new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+                putResult(_, std::optional<uint64_t>(200)));
+    response_decoder->decodeHeaders(std::move(response_headers2), true);
+    router_->onDestroy();
+    recreateFilter();
+  }
+}
+
+TEST_F(RouterTest, RestoreRequestHeadersOrderingPreservesOnRetryAttemptAutoSniHashAndTraceContext) {
+  setIncludeAttemptCountInRequest(true);
+  router_->retry_enabled_ = true;
+  ON_CALL(*callbacks_.route_->virtual_host_, includeIsTimeoutRetryHeader())
+      .WillByDefault(Return(true));
+  callbacks_.route_->route_entry_.retry_policy_->refresh_cluster_on_retry_ = true;
+  callbacks_.route_->route_entry_.retry_policy_->restore_request_headers_on_retry_ = true;
+
+  envoy::config::core::v3::UpstreamHttpProtocolOptions upstream_options;
+  upstream_options.set_auto_sni(true);
+  upstream_options.set_auto_san_validation(true);
+  cm_.thread_local_cluster_.cluster_.info_->upstream_http_protocol_options_ = upstream_options;
+
+  NiceMock<Upstream::MockThreadLocalCluster> retry_cluster;
+  retry_cluster.cluster_.info_->name_ = "retry_cluster";
+  retry_cluster.lb_.host_->cluster_.name_ = "retry_cluster";
+  retry_cluster.conn_pool_.host_->cluster_.name_ = "retry_cluster";
+  retry_cluster.cluster_.info_->upstream_http_protocol_options_ = upstream_options;
+
+  std::vector<std::string> events;
+  EXPECT_CALL(callbacks_.route_->route_entry_, finalizeRequestHeaders(_, _, _, _))
+      .WillOnce([&](Http::RequestHeaderMap& req_headers, const Formatter::Context&,
+                    const StreamInfo::StreamInfo&, bool) {
+        events.push_back("finalize-1");
+        EXPECT_EQ("1", req_headers.getEnvoyAttemptCountValue());
+        req_headers.setHost("cluster-a.example.com");
+      })
+      .WillOnce([&](Http::RequestHeaderMap& req_headers, const Formatter::Context&,
+                    const StreamInfo::StreamInfo&, bool) {
+        events.push_back("finalize-2");
+        // Per-attempt router headers and onRetryAttempt mutations are visible before finalization.
+        EXPECT_EQ("2", req_headers.getEnvoyAttemptCountValue());
+        EXPECT_EQ("false", req_headers.getEnvoyIsTimeoutRetryValue());
+        EXPECT_FALSE(req_headers.getEnvoyExpectedRequestTimeoutMsValue().empty());
+        EXPECT_EQ("backend-b", getFirstHeaderValue(req_headers, "x-retry-candidate"));
+        req_headers.setHost("cluster-b.example.com");
+        req_headers.setCopy(Http::LowerCaseString("x-hash-target"),
+                            absl::StrCat("attempt-", req_headers.getEnvoyAttemptCountValue()));
+      });
+
+  EXPECT_CALL(span_, injectContext(_, _))
+      .WillOnce([&](Tracing::TraceContext& trace_context, const Tracing::UpstreamContext&) {
+        events.push_back("inject-1");
+        trace_context.set("x-trace-id", "trace-attempt-1");
+      })
+      .WillOnce([&](Tracing::TraceContext& trace_context, const Tracing::UpstreamContext&) {
+        events.push_back("inject-2");
+        trace_context.set("x-trace-id", "trace-attempt-2");
+      });
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{":path", "/v1/chat"},
+                                         {":authority", "original.example.com"},
+                                         {"x-envoy-retry-on", "5xx"},
+                                         {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setPath("/v1/chat");
+  headers.setHost("original.example.com");
+
+  EXPECT_CALL(encoder1, encodeHeaders(_, true))
+      .WillOnce([&](const Http::RequestHeaderMap& attempt1_headers, bool) -> Http::Status {
+        EXPECT_EQ("cluster-a.example.com", attempt1_headers.getHostValue());
+        EXPECT_EQ("trace-attempt-1", getFirstHeaderValue(attempt1_headers, "x-trace-id"));
+        // Simulate Attempt 1 upstream filter mutations.
+        router_->downstreamHeaders()->setPath("/v1/provider-a/chat");
+        router_->downstreamHeaders()->setCopy(Http::LowerCaseString("x-attempt1-secret"), "secret");
+        return Http::okStatus();
+      });
+
+  router_->decodeHeaders(headers, true);
+
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(503)));
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  EXPECT_CALL(*router_->retry_state_, onRetryAttempt(_, Ref(callbacks_.stream_info_)))
+      .WillOnce([&](Http::RequestHeaderMap& request_headers, StreamInfo::StreamInfo& stream_info) {
+        events.push_back("onRetryAttempt");
+        // Option 2 save point: pre-modification snapshot has no stale Attempt 1 count or edits.
+        EXPECT_EQ(2, stream_info.attemptCount().value());
+        EXPECT_TRUE(request_headers.getEnvoyAttemptCountValue().empty());
+        EXPECT_EQ("/v1/chat", request_headers.getPathValue());
+        EXPECT_EQ("original.example.com", request_headers.getHostValue());
+        EXPECT_TRUE(request_headers.get(Http::LowerCaseString("x-attempt1-secret")).empty());
+        EXPECT_TRUE(request_headers.get(Http::LowerCaseString("x-trace-id")).empty());
+        request_headers.setCopy(Http::LowerCaseString("x-retry-candidate"), "backend-b");
+      });
+
+  EXPECT_CALL(callbacks_.downstream_callbacks_, refreshRouteCluster()).WillOnce([&]() {
+    events.push_back("refreshRouteCluster");
+    EXPECT_EQ("backend-b", getFirstHeaderValue(*router_->downstreamHeaders(), "x-retry-candidate"));
+    EXPECT_EQ("/v1/chat", router_->downstreamHeaders()->getPathValue());
+    callbacks_.route_->route_entry_.cluster_name_ = "retry_cluster";
+  });
+  EXPECT_CALL(cm_, getThreadLocalCluster(absl::string_view("retry_cluster")))
+      .WillOnce(Return(&retry_cluster));
+  EXPECT_CALL(retry_cluster, chooseHost(_))
+      .WillOnce([&](Upstream::LoadBalancerContext* lb_context) -> Upstream::HostSelectionResponse {
+        events.push_back("chooseHost-2");
+        // Both auto_sni/auto_san_validation and hash LB see Attempt 2's finalized headers.
+        EXPECT_EQ("cluster-b.example.com", router_->downstreamHeaders()->getHostValue());
+        EXPECT_EQ("attempt-2", getFirstHeaderValue(*router_->downstreamHeaders(), "x-hash-target"));
+        auto verify_transport = [](const Network::TransportSocketOptionsConstSharedPtr& opts) {
+          ASSERT_NE(nullptr, opts);
+          EXPECT_EQ("cluster-b.example.com", opts->serverNameOverride().value_or(""));
+          EXPECT_THAT(opts->verifySubjectAltNameListOverride(),
+                      testing::ElementsAre("cluster-b.example.com"));
+        };
+        verify_transport(lb_context->upstreamTransportSocketOptions());
+        return Upstream::HostSelectionResponse{retry_cluster.lb_.host_};
+      });
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  EXPECT_CALL(
+      retry_cluster.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+  EXPECT_CALL(retry_cluster.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, retry_cluster.conn_pool_.host_, upstream_stream_info_,
+                              Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder2, encodeHeaders(_, true))
+      .WillOnce([&](const Http::RequestHeaderMap& retry_headers, bool) -> Http::Status {
+        EXPECT_EQ("/v1/chat", retry_headers.getPathValue());
+        EXPECT_EQ("cluster-b.example.com", retry_headers.getHostValue());
+        EXPECT_EQ("backend-b", getFirstHeaderValue(retry_headers, "x-retry-candidate"));
+        EXPECT_EQ("attempt-2", getFirstHeaderValue(retry_headers, "x-hash-target"));
+        EXPECT_EQ("2", retry_headers.getEnvoyAttemptCountValue());
+        EXPECT_EQ("false", retry_headers.getEnvoyIsTimeoutRetryValue());
+        EXPECT_EQ("trace-attempt-2", getFirstHeaderValue(retry_headers, "x-trace-id"));
+        EXPECT_TRUE(retry_headers.get(Http::LowerCaseString("x-attempt1-secret")).empty());
+        return Http::okStatus();
+      });
+
+  router_->retry_state_->callback_();
+  EXPECT_THAT(events, testing::ElementsAre("finalize-1", "inject-1", "onRetryAttempt",
+                                           "refreshRouteCluster", "finalize-2", "chooseHost-2",
+                                           "inject-2"));
+
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  Http::ResponseHeaderMapPtr response_headers2(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  EXPECT_CALL(retry_cluster.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  response_decoder->decodeHeaders(std::move(response_headers2), true);
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, RestoreRequestHeadersStripsConsumedControlHeadersOnRetry) {
+  ON_CALL(runtime_.snapshot_, featureEnabled("upstream.use_retry", 100))
+      .WillByDefault(Return(true));
+
+  envoy::config::route::v3::RetryPolicy proto_policy;
+  proto_policy.set_retry_on("5xx");
+  proto_policy.mutable_num_retries()->set_value(1);
+  proto_policy.set_restore_request_headers_on_retry(true);
+  auto policy_or_error = RetryPolicyImpl::create(
+      proto_policy, ProtobufMessage::getNullValidationVisitor(), factory_context_);
+  ASSERT_TRUE(policy_or_error.ok());
+  RetryPolicyConstSharedPtr policy_ptr = std::move(*policy_or_error);
+  ON_CALL(callbacks_.route_->route_entry_, retryPolicy()).WillByDefault(ReturnRef(policy_ptr));
+
+  // Simulate request_headers_to_add re-adding consumed control headers and
+  // request_headers_to_remove removing x-envoy-expected-rq-timeout-ms.
+  EXPECT_CALL(callbacks_.route_->route_entry_, finalizeRequestHeaders(_, _, _, _))
+      .Times(2)
+      .WillRepeatedly([](Http::RequestHeaderMap& req_headers, const Formatter::Context&,
+                         const StreamInfo::StreamInfo&, bool) {
+        req_headers.setEnvoyRetryOn("5xx");
+        req_headers.setCopy(Http::Headers::get().EnvoyUpstreamStreamDurationMs, "5000");
+        req_headers.removeEnvoyExpectedRequestTimeoutMs();
+      });
+
+  ProdFilter prod_filter(config_, config_->default_stats_);
+  prod_filter.setDecoderFilterCallbacks(callbacks_);
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  EXPECT_CALL(callbacks_, removeDownstreamWatermarkCallbacks(_)).Times(2);
+  EXPECT_CALL(callbacks_, addDownstreamWatermarkCallbacks(_)).Times(2);
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}))
+      .Times(2);
+
+  Http::TestRequestHeaderMapImpl headers{{":path", "/v1/control-headers"},
+                                         {"x-envoy-internal", "true"},
+                                         {"x-envoy-retry-on", "5xx"},
+                                         {"x-envoy-retry-grpc-on", "unavailable"},
+                                         {"x-envoy-max-retries", "2"},
+                                         {"x-envoy-hedge-on-per-try-timeout", "false"},
+                                         {"x-envoy-retriable-header-names", "x-retry-me"},
+                                         {"x-envoy-retriable-status-codes", "503"},
+                                         {"x-envoy-upstream-stream-duration-ms", "5000"},
+                                         {"x-envoy-upstream-rq-timeout-alt-response", "1"},
+                                         {"x-envoy-upstream-rq-timeout-ms", "10000"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "2000"},
+                                         {"x-envoy-upstream-alt-stat-name", "custom_stat"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setPath("/v1/control-headers");
+
+  auto verify_no_control_headers_leaked = [](const Http::RequestHeaderMap& out_headers) {
+    EXPECT_EQ(nullptr, out_headers.EnvoyRetryOn());
+    EXPECT_EQ(nullptr, out_headers.EnvoyRetryGrpcOn());
+    EXPECT_EQ(nullptr, out_headers.EnvoyMaxRetries());
+    EXPECT_EQ(nullptr, out_headers.EnvoyHedgeOnPerTryTimeout());
+    EXPECT_EQ(nullptr, out_headers.EnvoyRetriableHeaderNames());
+    EXPECT_EQ(nullptr, out_headers.EnvoyRetriableStatusCodes());
+    EXPECT_EQ(nullptr, out_headers.EnvoyUpstreamStreamDurationMs());
+    EXPECT_EQ(nullptr, out_headers.EnvoyUpstreamRequestTimeoutAltResponse());
+    EXPECT_EQ(nullptr, out_headers.EnvoyUpstreamRequestTimeoutMs());
+    EXPECT_EQ(nullptr, out_headers.EnvoyUpstreamRequestPerTryTimeoutMs());
+    EXPECT_EQ(nullptr, out_headers.EnvoyUpstreamAltStatName());
+    EXPECT_EQ(nullptr, out_headers.EnvoyExpectedRequestTimeoutMs());
+  };
+
+  EXPECT_CALL(encoder1, encodeHeaders(_, true))
+      .WillOnce([&](const Http::RequestHeaderMap& attempt1_headers, bool) -> Http::Status {
+        verify_no_control_headers_leaked(attempt1_headers);
+        return Http::okStatus();
+      });
+
+  Event::MockTimer* per_try_timer1 = new NiceMock<Event::MockTimer>(&callbacks_.dispatcher_);
+  Event::MockTimer* stream_duration_timer1 =
+      new NiceMock<Event::MockTimer>(&callbacks_.dispatcher_);
+  Event::MockTimer* response_timer = new NiceMock<Event::MockTimer>(&callbacks_.dispatcher_);
+  EXPECT_CALL(*per_try_timer1, enableTimer(_, _));
+  EXPECT_CALL(*stream_duration_timer1, enableTimer(_, _));
+  EXPECT_CALL(*response_timer, enableTimer(_, _));
+  prod_filter.decodeHeaders(headers, true);
+
+  Event::MockTimer* backoff_timer = new NiceMock<Event::MockTimer>(&callbacks_.dispatcher_);
+  EXPECT_CALL(*backoff_timer, enableTimer(_, _));
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(503)));
+  ASSERT_NE(nullptr, response_decoder);
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  Event::MockTimer* per_try_timer2 = new NiceMock<Event::MockTimer>(&callbacks_.dispatcher_);
+  Event::MockTimer* stream_duration_timer2 =
+      new NiceMock<Event::MockTimer>(&callbacks_.dispatcher_);
+  EXPECT_CALL(*per_try_timer2, enableTimer(_, _));
+  EXPECT_CALL(*stream_duration_timer2, enableTimer(_, _));
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
+  EXPECT_CALL(encoder2, encodeHeaders(_, true))
+      .WillOnce([&](const Http::RequestHeaderMap& retry_headers, bool) -> Http::Status {
+        verify_no_control_headers_leaked(retry_headers);
+        return Http::okStatus();
+      });
+  backoff_timer->invokeCallback();
+
+  Http::ResponseHeaderMapPtr response_headers2(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, true));
+  response_decoder->decodeHeaders(std::move(response_headers2), true);
+  prod_filter.onDestroy();
+}
+
+TEST_F(RouterTest, RestoreRequestHeadersRollsBackAutoHostRewrite) {
+  router_->retry_enabled_ = true;
+  callbacks_.route_->route_entry_.retry_policy_->restore_request_headers_on_retry_ = true;
+  ON_CALL(callbacks_.route_->route_entry_, autoHostRewrite()).WillByDefault(Return(true));
+  ON_CALL(callbacks_.route_->route_entry_, appendXfh()).WillByDefault(Return(true));
+
+  auto host1 = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  ON_CALL(*host1, hostname())
+      .WillByDefault(testing::ReturnRefOfCopy(std::string("host1.internal")));
+  auto host2 = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  ON_CALL(*host2, hostname())
+      .WillByDefault(testing::ReturnRefOfCopy(std::string("host2.internal")));
+
+  EXPECT_CALL(callbacks_.route_->route_entry_, finalizeRequestHeaders(_, _, _, _))
+      .WillOnce([](Http::RequestHeaderMap& req_headers, const Formatter::Context&,
+                   const StreamInfo::StreamInfo&, bool) {
+        EXPECT_EQ("original.example.com", req_headers.getHostValue());
+        EXPECT_EQ(nullptr, req_headers.ForwardedHost());
+      })
+      .WillOnce([](Http::RequestHeaderMap& req_headers, const Formatter::Context&,
+                   const StreamInfo::StreamInfo&, bool) {
+        // Attempt 1 auto_host_rewrite and x-forwarded-host are rolled back before Attempt 2.
+        EXPECT_EQ("original.example.com", req_headers.getHostValue());
+        EXPECT_EQ(nullptr, req_headers.ForwardedHost());
+      });
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder1, host1, upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{":authority", "original.example.com"},
+                                         {"x-envoy-retry-on", "5xx"},
+                                         {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setHost("original.example.com");
+
+  EXPECT_CALL(encoder1, encodeHeaders(_, true))
+      .WillOnce([](const Http::RequestHeaderMap& attempt1_headers, bool) -> Http::Status {
+        EXPECT_EQ("host1.internal", attempt1_headers.getHostValue());
+        EXPECT_EQ("original.example.com", attempt1_headers.getForwardedHostValue());
+        return Http::okStatus();
+      });
+  router_->decodeHeaders(headers, true);
+
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, host2, upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder2, encodeHeaders(_, true))
+      .WillOnce([](const Http::RequestHeaderMap& retry_headers, bool) -> Http::Status {
+        EXPECT_EQ("host2.internal", retry_headers.getHostValue());
+        EXPECT_EQ("original.example.com", retry_headers.getForwardedHostValue());
+        return Http::okStatus();
+      });
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  Http::ResponseHeaderMapPtr response_headers2(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers2), true);
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, RestoreRequestHeadersSkippedWhenHedgeOnPerTryTimeoutEnabled) {
+  enableHedgeOnPerTryTimeout();
+  router_->retry_enabled_ = true;
+  callbacks_.route_->route_entry_.retry_policy_->restore_request_headers_on_retry_ = true;
+
+  // Hedging excludes request header restoration so Attempt 1's live header map is not cleared.
+  EXPECT_CALL(callbacks_.route_->route_entry_, finalizeRequestHeaders(_, _, _, _));
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder1 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder1 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder1, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
+                        std::optional<uint64_t>(std::nullopt)))
+      .Times(2);
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{":path", "/v1/original"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "5"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setPath("/v1/original");
+
+  const Http::RequestHeaderMap* attempt1_map = nullptr;
+  EXPECT_CALL(encoder1, encodeHeaders(_, true))
+      .WillOnce([&](const Http::RequestHeaderMap& req_headers, bool) -> Http::Status {
+        attempt1_map = &req_headers;
+        router_->downstreamHeaders()->setPath("/v1/hedge-attempt-1");
+        return Http::okStatus();
+      });
+
+  router_->decodeHeaders(headers, true);
+  ASSERT_EQ(&headers, attempt1_map);
+
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
+  router_->retry_state_->expectHedgedPerTryTimeoutRetry();
+  per_try_timeout_->invokeCallback();
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  Http::ResponseDecoder* response_decoder2 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder2 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder2, encodeHeaders(_, true))
+      .WillOnce([&](const Http::RequestHeaderMap& req_headers, bool) -> Http::Status {
+        EXPECT_EQ(attempt1_map, &req_headers);
+        EXPECT_EQ("/v1/hedge-attempt-1", req_headers.getPathValue());
+        return Http::okStatus();
+      });
+  expectPerTryTimerCreate();
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(encoder1.stream_, resetStream(_));
   EXPECT_CALL(encoder2.stream_, resetStream(_));
   router_->onDestroy();
 }

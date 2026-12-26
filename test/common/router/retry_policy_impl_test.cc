@@ -78,6 +78,7 @@ retry_on: "5xx,connect-failure"
 num_retries: 3
 per_try_timeout: 0.25s
 refresh_cluster_on_retry: true
+restore_request_headers_on_retry: true
 )EOF",
                             retry_policy_proto);
 
@@ -98,6 +99,8 @@ refresh_cluster_on_retry: true
   EXPECT_EQ(RetryPolicy::RETRY_ON_5XX | RetryPolicy::RETRY_ON_CONNECT_FAILURE,
             (*policy_or_error)->retryOn());
   EXPECT_TRUE((*policy_or_error)->refreshClusterOnRetry());
+  EXPECT_TRUE((*policy_or_error)->restoreRequestHeadersOnRetry());
+  EXPECT_FALSE(RetryPolicyImpl::DefaultRetryPolicy->restoreRequestHeadersOnRetry());
 }
 
 TEST_F(RetryPolicyFactoryTest, DefaultFactoryReturnsErrorOnInvalidBackoffIntervals) {
