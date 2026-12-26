@@ -10,7 +10,7 @@ sphinxcontrib-qthelp>=1.0.7
 sphinxcontrib-serializinghtml>=1.1.10
 sphinx-copybutton>=0.5.2
 sphinxext-rediraffe>=0.3.0
-sphinx-rtd-theme>=3.0.2
+sphinx-rtd-theme>=3.1.1
 sphinx-tabs>=3.5.0
 
 # Shared dependencies (also in main workspace)
