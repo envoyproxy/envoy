@@ -268,6 +268,86 @@ TEST_P(VhdsWaitForWarmOnInitFalseIntegrationTest,
   ASSERT_TRUE(codec_client_->waitForDisconnect());
 }
 
+class VhdsInitialPlaceholderSubscriptionIntegrationTest : public VhdsIntegrationTest {
+public:
+  VhdsInitialPlaceholderSubscriptionIntegrationTest() {
+    config_helper_.addRuntimeOverride(
+        "envoy.reloadable_features.vhds_initial_placeholder_subscription", "true");
+    useRdsWithVhosts();
+    initial_vhds_subscribe_ = {"my_route/-"};
+  }
+
+  // Brings the server up to the initial VHDS request, answers it with `added` plus the removal of
+  // the placeholder, and waits for the listener to serve.
+  void initializeWithPlaceholderRemoval(
+      const std::vector<envoy::config::route::v3::VirtualHost>& added) {
+    config_helper_.prependFilter(R"EOF(
+    name: envoy.filters.http.on_demand
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.on_demand.v3.OnDemand
+    )EOF");
+    initializeUpToInitialVhdsRequest();
+    EXPECT_FALSE(workersStarted());
+
+    sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+        Config::TestTypeUrl::get().VirtualHost, added, {"my_route/-"}, "1", vhds_stream_.get());
+    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                             vhds_stream_.get()));
+    waitForListenerToServe();
+  }
+
+  void expectOnDemandVirtualHostIsServed() {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(
+        Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                       {":path", "/"},
+                                       {":scheme", "http"},
+                                       {":authority", "vhost.first"}});
+
+    // Only the on-demand name is added; the placeholder stays subscribed.
+    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                             {vhdsRequestResourceName("vhost.first")}, {},
+                                             vhds_stream_.get()));
+    sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+        Config::TestTypeUrl::get().VirtualHost, {buildVirtualHost2()}, {}, "2", vhds_stream_.get(),
+        {"my_route/vhost.first"});
+    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                             vhds_stream_.get()));
+
+    waitForNextUpstreamRequest(1);
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    cleanupUpstreamAndDownstream();
+    ASSERT_TRUE(codec_client_->waitForDisconnect());
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, VhdsInitialPlaceholderSubscriptionIntegrationTest,
+                         VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
+
+TEST_P(VhdsInitialPlaceholderSubscriptionIntegrationTest,
+       PlaceholderRemovalWarmsSubscriptionAndOnDemandWorks) {
+  initializeWithPlaceholderRemoval({});
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1, "/rdsone", "vhost.rds.first");
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  expectOnDemandVirtualHostIsServed();
+}
+
+TEST_P(VhdsInitialPlaceholderSubscriptionIntegrationTest,
+       UnsolicitedVirtualHostsWithPlaceholderRemovalAreAccepted) {
+  initializeWithPlaceholderRemoval({buildVirtualHost()});
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1, "/", "sni.lyft.com");
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  expectOnDemandVirtualHostIsServed();
+}
+
 // An inline route configuration that uses VHDS, in a listener that arrives over LDS after the
 // server is already live. This is deliberately a separate fixture from VhdsIntegrationTest, whose
 // listener comes from the bootstrap and is therefore built while the server is still initializing.
