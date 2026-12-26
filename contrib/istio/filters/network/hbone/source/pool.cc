@@ -7,6 +7,7 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/config/utility.h"
+#include "source/common/router/router.h"
 #include "source/common/tcp_proxy/tcp_proxy.h"
 #include "source/common/tcp_proxy/upstream.h"
 
@@ -118,9 +119,9 @@ public:
 
 private:
   // An estimate: the router does not expose its retry state. A wrong "yes" fails a request
-  // that the draining tunnel could have served, so every check errs towards "no".
-  // x-envoy-max-retries above the route's count is not seen and keeps the tunnel. A lower
-  // override, retry budgets, the retry circuit breaker and hedging are not seen either.
+  // that the draining tunnel could have served, so every check errs towards "no". Not seen:
+  // an x-envoy-max-retries override, which the router removes from the request before this
+  // pool runs, and hedging. A lower override can therefore still discard a usable tunnel.
   bool retryAvailable() {
     if (router_.downstreamResponseStarted()) {
       return false;
@@ -134,6 +135,20 @@ private:
     if (policy == nullptr ||
         (policy->retryOn() & Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE) == 0 ||
         router_.attemptCount() > policy->numRetries()) {
+      return false;
+    }
+    // The router disables retries for a request that matches none of these. It matched
+    // before rewriting the request, so the match is not repeated here.
+    if (!policy->retriableRequestHeaders().empty()) {
+      return false;
+    }
+    // The retry circuit breaker and the retry budget.
+    const auto cluster = router_.cluster();
+    if (cluster == nullptr || !cluster->resourceManager(entry->priority()).retries().canCreate()) {
+      return false;
+    }
+    // The router samples this key per retry. Any value that can refuse one keeps the tunnel.
+    if (router_.config().runtime_.snapshot().getInteger("upstream.use_retry", 100) < 100) {
       return false;
     }
     // The router abandons retries once the request body exceeds its buffer limit. As in

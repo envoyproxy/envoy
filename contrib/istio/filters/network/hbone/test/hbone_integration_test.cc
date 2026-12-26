@@ -73,6 +73,9 @@ public:
       service_pool.set_discard_draining_tunnels(discard_draining_);
       ASSERT_TRUE(
           service->mutable_upstream_config()->mutable_typed_config()->PackFrom(service_pool));
+      if (retry_breaker_open_) {
+        service->mutable_circuit_breakers()->add_thresholds()->mutable_max_retries()->set_value(0);
+      }
       if (outlier_detection_) {
         for (auto& cluster : *resources->mutable_clusters()) {
           auto* outlier = cluster.mutable_outlier_detection();
@@ -196,6 +199,11 @@ value:
               retry->add_retriable_status_codes(429);
             }
             retry->mutable_num_retries()->set_value(1);
+            if (retry_get_only_) {
+              auto* matcher = retry->add_retriable_request_headers();
+              matcher->set_name(":method");
+              matcher->mutable_string_match()->set_exact("GET");
+            }
             retry->set_host_selection_retry_max_attempts(3);
             auto* predicate = retry->add_retry_host_predicate();
             predicate->set_name("envoy.retry_host_predicates.previous_hosts");
@@ -309,6 +317,8 @@ value:
   bool nested_{false};
   uint32_t tunnel_attempts_{1};
   uint64_t route_buffer_limit_{0};
+  bool retry_get_only_{false};
+  bool retry_breaker_open_{false};
   std::string retry_on_{"connect-failure"};
   std::string peer_metadata_listener_;
   std::vector<FakeStreamPtr> completed_streams_;
@@ -782,6 +792,36 @@ TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWhenBodyExceedsRouteBufferL
   test_server_->waitForCounter("cluster.service.retry_or_shadow_abandoned", Eq(1));
   acceptAndRespond(*upstream_request_, *response, false, true);
   EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
+}
+
+// The route retries only GET. The router will not retry this POST, so the draining
+// tunnel must carry it.
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWhenRequestIsNotRetriable) {
+  retry_ = true;
+  retry_get_only_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
+}
+
+// The cluster's retry circuit breaker admits no retries.
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWhenRetryBreakerIsOpen) {
+  retry_ = true;
+  retry_breaker_open_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry_overflow")->value());
 }
 
 TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWithoutOptIn) {

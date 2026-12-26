@@ -138,12 +138,24 @@ responses. Reading it requires ``propagate_response_headers`` in that listener's
 ``discard_draining_tunnels``, the header does not change which tunnel a request uses; only
 the failure diagnostic described below still applies.
 
-Whether a retry is available is estimated from the route's retry policy, the attempt
-count, whether a downstream response has started and the request buffer limit. The
-estimate keeps the tunnel when in doubt. It does not see a request's
-``x-envoy-max-retries`` override, retry budgets, the retry circuit breaker or hedging. A
-lower override or an exhausted budget can therefore turn a request that the draining
-tunnel would have served into a connection failure.
+Whether a retry is available is an estimate, because the router does not expose its retry
+state to the adapter. The tunnel is discarded only when all of these hold:
+
+* The route's retry policy includes ``connect-failure`` and the attempt count is within its
+  ``num_retries``.
+* The route does not set ``retriable_request_headers``. The adapter does not repeat that
+  match, so such routes always use the tunnel.
+* The cluster's retry circuit breaker and retry budget admit another retry.
+* Retries have not been limited at runtime: the ``upstream.use_retry`` runtime key, which
+  defaults to 100, is not set to a lower value.
+* No downstream response has started, and the request body is within the router's retry
+  buffer limit.
+
+The estimate has known gaps. It does not see a request's ``x-envoy-max-retries`` override,
+which the router removes before the adapter runs, and it does not account for hedging. A
+request that lowers its retries below the route's count, for example to 0, can therefore have
+a draining tunnel discarded and fail with a connection failure that the tunnel would have
+avoided.
 
 The draining mark belongs to the tunnel, so it applies to every request that reaches that
 application connection. With HTTP/2 application traffic, discarding a request resets only

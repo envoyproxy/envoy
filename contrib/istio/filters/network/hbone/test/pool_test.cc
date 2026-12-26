@@ -110,6 +110,8 @@ protected:
     EXPECT_CALL(router_, attemptCount()).WillRepeatedly(Return(attempt));
     EXPECT_CALL(downstream_, route()).Times(testing::AnyNumber());
     EXPECT_CALL(downstream_, bufferLimit()).WillRepeatedly(Return(buffer_limit));
+    EXPECT_CALL(router_, cluster()).Times(testing::AnyNumber());
+    EXPECT_CALL(router_, config()).Times(testing::AnyNumber());
   }
 
   void expectTunnelUsed() {
@@ -341,6 +343,47 @@ TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRequestExceedsRetryBuffer) {
   acceptedTunnel(true);
   info_.addBytesReceived(8);
   expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE, false, 4);
+  expectTunnelUsed();
+}
+
+// The router disables retries for requests that match none of the route's retriable
+// request headers. The adapter does not repeat the match and keeps the tunnel.
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRouteLimitsRetriableRequests) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  // The matcher is never evaluated.
+  downstream_.route_->route_entry_.retry_policy_->retriable_request_headers_.push_back(nullptr);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRetryCircuitBreakerIsOpen) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  router_.cluster_info_->resetResourceManager(1, 1, 1, 0, 1);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRetryBudgetIsExhausted) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  router_.cluster_info_->resetResourceManagerWithRetryBudget(1, 1, 1, 1, 1, 0.0, 20000, 0);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRuntimeCanDisableRetries) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  EXPECT_CALL(router_.context_.server_factory_context_.runtime_loader_.snapshot_,
+              getInteger("upstream.use_retry", 100))
+      .WillRepeatedly(Return(99));
   expectTunnelUsed();
 }
 
