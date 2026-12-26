@@ -78,8 +78,8 @@ TEST_F(SyncAiFilterTest, ContinueAndMutate) {
 
   absl::Status status;
   bool completed = false;
-  manager.startRequest(std::move(doc), &writer_, /*payload_reader=*/nullptr, *dispatcher_,
-                       stream_info_, [&status, &completed](absl::Status s) {
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
+                       [&status, &completed](absl::Status s) {
                          status = std::move(s);
                          completed = true;
                        });
@@ -115,7 +115,7 @@ TEST_F(SyncAiFilterTest, LocalReply) {
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, /*payload_reader=*/nullptr, *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;
@@ -155,7 +155,7 @@ TEST_F(SyncAiFilterTest, ErrorStatusTriggersLocalReply) {
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, /*payload_reader=*/nullptr, *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;

@@ -54,7 +54,9 @@ envoy_extension_cc_test(
     srcs = ["json_with_ext_buf_test.cc"],
     extension_names = ["envoy.filters.http.ai_protocol_manager"],
     deps = [
+        "//source/common/buffer:buffer_lib",
         "//source/extensions/filters/http/ai_protocol_manager:json_with_ext_buf_lib",
+        "//source/extensions/filters/http/ai_protocol_manager:payload_reader_lib",
         "//test/test_common:status_utility_lib",
     ],
 )

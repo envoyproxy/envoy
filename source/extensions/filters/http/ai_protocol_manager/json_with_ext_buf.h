@@ -5,6 +5,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
+
 #include "absl/status/statusor.h"
 #include "nlohmann/json.hpp"
 
@@ -24,8 +26,8 @@ namespace AiProtocolManager {
 //
 // A reference locates its bytes by offset into the request body. The body is
 // what the IngestionBufferManager offloads into an ExternalBuffer, verbatim and from
-// offset 0, so those offsets are equally valid against that buffer. Resolving
-// them against it is a later change; nothing here holds a buffer.
+// offset 0, so those offsets are equally valid against that buffer, and
+// `payloadReader()` carries the shared reader over it.
 //
 // Typed request/response wrappers adopt a parsed document by move and add field
 // accessors on top. The DOM is held by composition rather than by deriving from
@@ -57,11 +59,15 @@ public:
 
   JsonWithExtBuf() = default;
 
-  // Move-only: silently copying a large DOM would defeat the point.
+  // Move-only: silently copying a large DOM would defeat the point. Use clone()
+  // when an independent DOM copy sharing the same payloadReader() is needed.
   JsonWithExtBuf(JsonWithExtBuf&&) = default;
   JsonWithExtBuf& operator=(JsonWithExtBuf&&) = default;
   JsonWithExtBuf(const JsonWithExtBuf&) = delete;
   JsonWithExtBuf& operator=(const JsonWithExtBuf&) = delete;
+
+  // Deep-copies the JSON DOM while sharing the bound payloadReader() handle.
+  [[nodiscard]] JsonWithExtBuf clone() const;
 
   // Builds a DOM node referencing `ref`.
   static nlohmann::json makeExternalRef(const ExternalRef& ref);
@@ -77,8 +83,12 @@ public:
   nlohmann::json& json() { return json_; }
   void setJson(nlohmann::json json) { json_ = std::move(json); }
 
+  const PayloadReaderSharedPtr& payloadReader() const { return payload_reader_; }
+  void setPayloadReader(PayloadReaderSharedPtr reader) { payload_reader_ = std::move(reader); }
+
 private:
   nlohmann::json json_;
+  PayloadReaderSharedPtr payload_reader_;
 };
 
 } // namespace AiProtocolManager

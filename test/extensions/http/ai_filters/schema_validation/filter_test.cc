@@ -88,7 +88,7 @@ public:
 
     // Core hands the request the path and the binding; counted to show the filters share one read.
     manager.startRequest(
-        std::move(doc), &writer_, /*payload_reader=*/nullptr, *dispatcher_, stream_info_,
+        std::move(doc), &writer_, *dispatcher_, stream_info_,
         [this](absl::Status status) { status_ = std::move(status); }, &request_headers_,
         [this](Http::Code code, std::string details) {
           reply_code_ = code;

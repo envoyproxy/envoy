@@ -30,18 +30,19 @@ class RequestFilterManager::AsyncState
       public Logger::Loggable<Logger::Id::ai_protocol_manager> {
 public:
   AsyncState(std::vector<AiFilterSharedPtr> filters, JsonWithExtBuf payload_index,
-             ChainWriter* writer, PayloadReader* payload_reader, Event::Dispatcher& dispatcher,
+             ChainWriter* writer, Event::Dispatcher& dispatcher,
              StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
              Http::RequestHeaderMap* request_headers, LocalReplyFn local_reply_fn,
              bool always_serialize, LLMProtocol request_protocol,
              AiRequest::BindingMatcher binding_matcher)
       : TaskGroup(dispatcher), filters_(std::move(filters)),
-        payload_index_(std::move(payload_index)), pipeline_(filters_.size()),
-        http_filter_chain_writer_(writer), payload_reader_(payload_reader),
-        stream_info_(stream_info), on_complete_(std::move(on_complete)),
-        request_headers_(request_headers), local_reply_fn_(std::move(local_reply_fn)),
-        always_serialize_(always_serialize), request_protocol_(request_protocol),
-        binding_matcher_(std::move(binding_matcher)), filter_handoff_status_(filters_.size()) {}
+        payload_index_(std::move(payload_index)),
+        received_payload_reader_(payload_index_.payloadReader()), pipeline_(filters_.size()),
+        http_filter_chain_writer_(writer), stream_info_(stream_info),
+        on_complete_(std::move(on_complete)), request_headers_(request_headers),
+        local_reply_fn_(std::move(local_reply_fn)), always_serialize_(always_serialize),
+        request_protocol_(request_protocol), binding_matcher_(std::move(binding_matcher)),
+        filter_handoff_status_(filters_.size()) {}
 
   ~AsyncState() override { cancel(); }
 
@@ -69,6 +70,7 @@ public:
     local_reply_fn_ = nullptr;
     cancelHandles();
     final_req_.reset();
+    received_payload_reader_.reset();
     pipeline_.closeAndDrain();
   }
 
@@ -179,6 +181,8 @@ private:
     }
 
     auto self = shared_from_this();
+    final_req_.reset();
+    received_payload_reader_.reset();
     markTerminated();
     if (OnCompleteFn on_complete = std::move(on_complete_)) {
       on_complete(absl::OkStatus());
@@ -188,28 +192,37 @@ private:
 
   // Computes serialized byte offsets for the post-filter request document, publishes the updated
   // index to filter state, updates Content-Length if present, and streams the serialized JSON
-  // (splicing any offloaded string ranges from `payload_reader_`) into `http_filter_chain_writer_`.
+  // (splicing any offloaded string ranges from `request.payloadReader()`) into
+  // `http_filter_chain_writer_`.
   Coroutine::Task<absl::Status> serializeFinalRequest() {
-    ASSIGN_OR_CO_RETURN(
-        Serializer::SerializedOffsets serialized_offsets,
-        co_await Serializer::calculateSerializedOffsets(final_req_->request_index()));
+    JsonWithExtBuf request = final_req_->takeRequest();
+    if (request.payloadReader() == nullptr && received_payload_reader_ != nullptr) {
+      request.setPayloadReader(received_payload_reader_);
+    }
+    ASSIGN_OR_CO_RETURN(Serializer::SerializedOffsets serialized_offsets,
+                        co_await Serializer::calculateSerializedOffsets(request));
     publishPayloadIndex(std::move(serialized_offsets.doc));
     setContentLength(serialized_offsets.total_size);
     ASSIGN_OR_CO_RETURN(std::ignore,
-                        co_await Serializer::serialize(final_req_->request_index(),
-                                                       http_filter_chain_writer_, payload_reader_));
+                        co_await Serializer::serialize(request, http_filter_chain_writer_));
     co_return absl::OkStatus();
   }
 
-  // Forwards the original request body verbatim from `payload_reader_` into
+  // Forwards the original request body verbatim from `received_payload_reader_` into
   // `http_filter_chain_writer_` without re-serializing. Because the body bytes are unchanged, the
   // request's own index already has valid external reference offsets and is published directly to
   // filter state before streaming.
   Coroutine::Task<absl::Status> forwardReceivedBody() {
-    const uint64_t length = payload_reader_->length();
-    publishPayloadIndex(final_req_->takeRequestIndex());
+    if (received_payload_reader_ == nullptr) {
+      co_return absl::InternalError("no payload reader holds the received request body");
+    }
+    const uint64_t length = received_payload_reader_->length();
+    JsonWithExtBuf request = final_req_->takeRequest();
+    request.setPayloadReader(nullptr);
+    publishPayloadIndex(std::move(request));
     setContentLength(length);
-    co_return co_await streamPayload(*payload_reader_, 0, length, *http_filter_chain_writer_);
+    PayloadReaderSharedPtr reader = received_payload_reader_;
+    co_return co_await streamPayload(*reader, 0, length, *http_filter_chain_writer_);
   }
 
   // Names the API a filter detected, which makes the request an AI call to whatever reads the key.
@@ -318,9 +331,13 @@ private:
 
   std::vector<AiFilterSharedPtr> filters_;
   JsonWithExtBuf payload_index_;
+  // Retained separately from `payload_index_` before handing ownership to the filter chain:
+  // filters may replace the AiRequest with a fresh JsonWithExtBuf, so we keep the original reader
+  // to preserve verbatim forwarding when `always_serialize_` is false and to reattach it for copied
+  // external references on a replacement document whose `payloadReader()` is unset.
+  PayloadReaderSharedPtr received_payload_reader_;
   FilterPipeline<AiRequestPtr> pipeline_;
   ChainWriter* http_filter_chain_writer_{nullptr};
-  PayloadReader* payload_reader_{nullptr};
   StreamInfo::StreamInfo& stream_info_;
   OnCompleteFn on_complete_;
   Http::RequestHeaderMap* request_headers_{nullptr};
@@ -334,14 +351,13 @@ private:
 
 RequestFilterManager::RequestFilterManager(
     std::vector<AiFilterSharedPtr> filters, JsonWithExtBuf payload_index, ChainWriter* writer,
-    PayloadReader* payload_reader, Event::Dispatcher& dispatcher,
-    StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
+    Event::Dispatcher& dispatcher, StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
     Http::RequestHeaderMap* request_headers, LocalReplyFn local_reply_fn, bool always_serialize,
     LLMProtocol request_protocol, AiRequest::BindingMatcher binding_matcher)
     : async_state_(std::make_shared<AsyncState>(
-          std::move(filters), std::move(payload_index), writer, payload_reader, dispatcher,
-          stream_info, std::move(on_complete), request_headers, std::move(local_reply_fn),
-          always_serialize, request_protocol, std::move(binding_matcher))) {}
+          std::move(filters), std::move(payload_index), writer, dispatcher, stream_info,
+          std::move(on_complete), request_headers, std::move(local_reply_fn), always_serialize,
+          request_protocol, std::move(binding_matcher))) {}
 
 RequestFilterManager::~RequestFilterManager() { cancel(); }
 

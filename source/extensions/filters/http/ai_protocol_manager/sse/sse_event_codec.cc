@@ -456,7 +456,7 @@ Coroutine::Task<absl::Status> SseEventSerializer::serialize(SseEvent& event, Cha
       // Serializer emits compact JSON, so the payload cannot contain a raw newline that would
       // break framing, and ExternalRef bytes stream straight out of the buffer.
       absl::StatusOr<JsonWithExtBuf> serialized =
-          co_await Serializer::serialize(event.json(), &out, event.payload_reader());
+          co_await Serializer::serialize(event.json(), &out);
       CO_RETURN_IF_ERROR(serialized.status());
       if (event.termination() != SseEvent::Termination::None) {
         CO_RETURN_IF_ERROR(co_await writeOut(out, "\n"));
