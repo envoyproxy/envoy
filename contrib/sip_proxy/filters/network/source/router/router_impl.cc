@@ -148,14 +148,11 @@ QueryStatus Router::handleCustomizedAffinity(const std::string& header, const st
   QueryStatus ret = QueryStatus::Stop;
 
   auto handle_no_query = [&]() {
-    auto header_type = HeaderType::Route;
+    auto header_type = header.empty() ? HeaderType::Route : HeaderTypes::get().str2Header(header);
 
-    if (metadata->header(HeaderType::Route).empty()) {
+    // If the header is Route, and the value is empty, then use the top-uri
+    if (header_type == HeaderType::Route && metadata->header(HeaderType::Route).empty()) {
       header_type = HeaderType::TopLine;
-    }
-
-    if (!header.empty()) {
-      header_type = HeaderTypes::get().str2Header(header);
     }
 
     metadata->parseHeader(header_type);

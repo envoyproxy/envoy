@@ -166,7 +166,9 @@ public:
   absl::string_view getDomainFromHeaderParameter(HeaderType type, const std::string& parameter);
 
   void parseHeader(HeaderType type, unsigned short index = 0) {
-    return headers_[type][index].parseHeader();
+    if (index < headers_[type].size()) {
+      headers_[type][index].parseHeader();
+    }
   }
 
   // TODO how to combine the interface of header and listHeader?
@@ -181,7 +183,7 @@ public:
 
   TraContextMap& traContext() {
     if (tra_context_map_.empty()) {
-      auto fromHeader = listHeader(HeaderType::From).front().text();
+      auto fromHeader = header(HeaderType::From).text();
       tra_context_map_.emplace(std::make_pair("method_type", methodStr[methodType()]));
       tra_context_map_.emplace(std::make_pair("from_header", fromHeader));
     }
