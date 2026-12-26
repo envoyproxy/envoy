@@ -274,6 +274,7 @@ RUNTIME_GUARD(envoy_reloadable_features_release_idle_draining_filter_chains);
 RUNTIME_GUARD(envoy_reloadable_features_report_connection_aborted_as_reset);
 RUNTIME_GUARD(envoy_reloadable_features_report_load_for_non_zero_stats);
 RUNTIME_GUARD(envoy_reloadable_features_response_headers_to_remove_on_1xx);
+RUNTIME_GUARD(envoy_reloadable_features_response_timeout_phase_details);
 // On a cluster update, reuse the previous version's transport socket factory for each named
 // transport_socket_matches entry whose transport_socket config is unchanged. Disable to build a
 // new factory for every entry.
