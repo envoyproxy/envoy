@@ -22,7 +22,7 @@ public:
       const envoy::extensions::rbac::matchers::upstream_ip_port::v3::UpstreamIpPortMatcher& proto);
 
   // Matcher interface.
-  bool matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+  bool matches(OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                const StreamInfo::StreamInfo&) const override;
 
 private:
@@ -37,6 +37,9 @@ class UpstreamIpPortMatcherFactory
           envoy::extensions::rbac::matchers::upstream_ip_port::v3::UpstreamIpPortMatcher> {
 public:
   std::string name() const override { return "envoy.rbac.matchers.upstream_ip_port"; }
+  CheckRequirements requirements() const override {
+    return {.connection = false, .request_headers = false, .upstream_host = true};
+  }
 };
 
 } // namespace Matchers

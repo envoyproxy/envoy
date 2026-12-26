@@ -2,6 +2,7 @@
 
 #include <string>
 
+#include "source/common/config/utility.h"
 #include "source/common/config/well_known_names.h"
 
 #include "absl/container/inlined_vector.h"
@@ -67,6 +68,121 @@ absl::Status validateRbacRules(const envoy::config::rbac::v3::RBAC& rules) {
     }
     for (const auto& principal : policy.second.principals()) {
       RETURN_IF_NOT_OK(validatePrincipal(principal));
+    }
+  }
+  return absl::OkStatus();
+}
+
+namespace {
+
+absl::Status unsupportedCheck(absl::string_view check) {
+  return absl::InvalidArgumentError(
+      fmt::format("RBAC check '{}' is not supported without a connection", check));
+}
+
+// Rejects the set field of a oneof, or an unset oneof.
+absl::Status unsupportedCheck(const Protobuf::Descriptor& descriptor, int field_number) {
+  const Protobuf::FieldDescriptor* field = descriptor.FindFieldByNumber(field_number);
+  return unsupportedCheck(field == nullptr ? "unset" : field->name());
+}
+
+// Returns an error unless the extension needs nothing beyond the stream info.
+template <class Factory>
+absl::Status validateExtension(const envoy::config::core::v3::TypedExtensionConfig& config) {
+  const auto* factory = Config::Utility::getFactory<Factory>(config);
+  // Engine creation reports an unknown extension.
+  if (factory == nullptr) {
+    return absl::OkStatus();
+  }
+  const CheckRequirements requirements = factory->requirements();
+  if (requirements.connection || requirements.request_headers || requirements.upstream_host) {
+    return absl::InvalidArgumentError(
+        fmt::format("RBAC extension '{}' is not supported without a connection", config.name()));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status validateSourcedMetadata(const envoy::config::rbac::v3::SourcedMetadata& metadata) {
+  if (metadata.metadata_source() != envoy::config::rbac::v3::MetadataSource::DYNAMIC) {
+    return unsupportedCheck("sourced_metadata with a non-dynamic metadata_source");
+  }
+  return absl::OkStatus();
+}
+
+absl::Status
+validateConnectionlessPermission(const envoy::config::rbac::v3::Permission& permission) {
+  using Permission = envoy::config::rbac::v3::Permission;
+  switch (permission.rule_case()) {
+  case Permission::RuleCase::kAndRules:
+    for (const auto& rule : permission.and_rules().rules()) {
+      RETURN_IF_NOT_OK(validateConnectionlessPermission(rule));
+    }
+    return absl::OkStatus();
+  case Permission::RuleCase::kOrRules:
+    for (const auto& rule : permission.or_rules().rules()) {
+      RETURN_IF_NOT_OK(validateConnectionlessPermission(rule));
+    }
+    return absl::OkStatus();
+  case Permission::RuleCase::kNotRule:
+    return validateConnectionlessPermission(permission.not_rule());
+  case Permission::RuleCase::kAny:
+  case Permission::RuleCase::kDestinationIp:
+  case Permission::RuleCase::kDestinationPort:
+  case Permission::RuleCase::kDestinationPortRange:
+  case Permission::RuleCase::kMetadata:
+    return absl::OkStatus();
+  case Permission::RuleCase::kSourcedMetadata:
+    return validateSourcedMetadata(permission.sourced_metadata());
+  case Permission::RuleCase::kMatcher:
+    return validateExtension<MatcherExtensionFactory>(permission.matcher());
+  default:
+    return unsupportedCheck(*Permission::descriptor(), permission.rule_case());
+  }
+}
+
+absl::Status validateConnectionlessPrincipal(const envoy::config::rbac::v3::Principal& principal) {
+  using Principal = envoy::config::rbac::v3::Principal;
+  switch (principal.identifier_case()) {
+  case Principal::IdentifierCase::kAndIds:
+    for (const auto& id : principal.and_ids().ids()) {
+      RETURN_IF_NOT_OK(validateConnectionlessPrincipal(id));
+    }
+    return absl::OkStatus();
+  case Principal::IdentifierCase::kOrIds:
+    for (const auto& id : principal.or_ids().ids()) {
+      RETURN_IF_NOT_OK(validateConnectionlessPrincipal(id));
+    }
+    return absl::OkStatus();
+  case Principal::IdentifierCase::kNotId:
+    return validateConnectionlessPrincipal(principal.not_id());
+  case Principal::IdentifierCase::kAny:
+  case Principal::IdentifierCase::kDirectRemoteIp:
+  case Principal::IdentifierCase::kRemoteIp:
+  case Principal::IdentifierCase::kMetadata:
+  case Principal::IdentifierCase::kFilterState:
+    return absl::OkStatus();
+  case Principal::IdentifierCase::kSourcedMetadata:
+    return validateSourcedMetadata(principal.sourced_metadata());
+  case Principal::IdentifierCase::kCustom:
+    return validateExtension<PrincipalExtensionFactory>(principal.custom());
+  default:
+    return unsupportedCheck(*Principal::descriptor(), principal.identifier_case());
+  }
+}
+
+} // namespace
+
+absl::Status validateConnectionlessRbacRules(const envoy::config::rbac::v3::RBAC& rules) {
+  for (const auto& [name, policy] : rules.policies()) {
+    if (policy.has_condition() || policy.has_checked_condition()) {
+      return absl::InvalidArgumentError(
+          fmt::format("RBAC policy '{}': conditions are not supported without a connection", name));
+    }
+    for (const auto& permission : policy.permissions()) {
+      RETURN_IF_NOT_OK(validateConnectionlessPermission(permission));
+    }
+    for (const auto& principal : policy.principals()) {
+      RETURN_IF_NOT_OK(validateConnectionlessPrincipal(principal));
     }
   }
   return absl::OkStatus();
