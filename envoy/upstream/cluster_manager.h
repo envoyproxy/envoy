@@ -130,6 +130,18 @@ public:
 using ClusterDiscoveryCallbackHandlePtr = std::unique_ptr<ClusterDiscoveryCallbackHandle>;
 
 /**
+ * ClusterUpdateBatch is an RAII wrapper for batching cluster additions, updates, and removals.
+ * Destroying the outermost ClusterUpdateBatch flushes any remaining queued thread-local cluster
+ * callbacks across threads in a single broadcast.
+ */
+class ClusterUpdateBatch {
+public:
+  virtual ~ClusterUpdateBatch() = default;
+};
+
+using ClusterUpdateBatchPtr = std::unique_ptr<ClusterUpdateBatch>;
+
+/**
  * A handle to an on-demand CDS.
  */
 class OdCdsApiHandle {
@@ -426,6 +438,23 @@ public:
    * @return true if the action results in the removal of a cluster.
    */
   virtual bool removeCluster(absl::string_view cluster, const bool remove_ignored = false) PURE;
+
+  /**
+   * Create an RAII batch handle for batching cluster additions, updates, and removals.
+   *
+   * Must be called on the main thread, and the returned handle must be destroyed on the main
+   * thread before control returns to the event loop and before shutdown().
+   *
+   * While a batch handle is alive, thread-local cluster update, removal, and removed-host drain
+   * callbacks are queued and flushed together in chunks of at most 32 callbacks, before any
+   * direct thread-local post on this slot, or when the outermost handle is destroyed. While a
+   * batch is open, both main-thread and worker-thread thread-local views (e.g.,
+   * getThreadLocalCluster()) do not observe queued changes until they are flushed.
+   *
+   * @return a ClusterUpdateBatch handle, or nullptr if the
+   *         envoy.reloadable_features.batch_cluster_updates runtime guard is disabled.
+   */
+  [[nodiscard]] virtual ClusterUpdateBatchPtr createSourceBatch() PURE;
 
   /**
    * Shutdown the cluster manager prior to destroying connection pools and other thread local data.

@@ -41,6 +41,7 @@
 // the handshaker service. Disable to restore the previous blocking gRPC calls.
 RUNTIME_GUARD(envoy_reloadable_features_alts_async_handshaker);
 RUNTIME_GUARD(envoy_reloadable_features_async_host_selection);
+RUNTIME_GUARD(envoy_reloadable_features_batch_cluster_updates);
 RUNTIME_GUARD(envoy_reloadable_features_cache_parsed_tls_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_cares_dual_resolution_preserve_failure);
 // A SotW CDS update removes only the clusters received through that CDS subscription, so it no
