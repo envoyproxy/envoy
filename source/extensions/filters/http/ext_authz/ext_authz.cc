@@ -14,6 +14,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/filters/common/processing_effect/processing_effect.h"
 
 #include "absl/strings/ascii.h"
@@ -258,23 +259,29 @@ FilterConfig::FilterConfig(const envoy::extensions::filters::http::ext_authz::v3
     return;
   }
 
-  // An unset request_headers_matchers_ means that all client request headers are allowed through
-  // to the authz server; this is to preserve backwards compatibility when introducing
-  // allowlisting of request headers for gRPC authz servers. Pre-existing support is for
-  // HTTP authz servers only and defaults to blocking all but a few headers (i.e. Authorization,
-  // Method, Path and Host).
-  if (config.has_grpc_service() && config.has_allowed_headers()) {
-    allowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
-        config.allowed_headers(), false, factory_context);
-  } else if (config.has_http_service()) {
-    if (config.http_service().authorization_request().has_allowed_headers()) {
-      allowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
-          config.http_service().authorization_request().allowed_headers(), true, factory_context);
-    } else {
-      allowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
-          config.allowed_headers(), true, factory_context);
-    }
+  // Build the request header allowlist of each type of authz server, so that a per-route service
+  // override can use the one of its own type. An unset gRPC allowlist means that all client request
+  // headers are allowed through to a gRPC authz server; this is to preserve backwards compatibility
+  // when introducing allowlisting of request headers for gRPC authz servers. Pre-existing support
+  // is for HTTP authz servers only and defaults to blocking all but a few headers (i.e.
+  // Authorization, Method, Path and Host).
+  const auto& allowed_headers =
+      config.has_allowed_headers()
+          ? config.allowed_headers()
+          : config.http_service().authorization_request().allowed_headers();
+  if (config.has_allowed_headers() ||
+      config.http_service().authorization_request().has_allowed_headers()) {
+    grpc_allowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
+        allowed_headers, false, factory_context);
   }
+  http_allowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
+      allowed_headers, true, factory_context);
+  if (config.has_grpc_service()) {
+    allowed_headers_matcher_ = grpc_allowed_headers_matcher_;
+  } else if (config.has_http_service()) {
+    allowed_headers_matcher_ = http_allowed_headers_matcher_;
+  }
+
   if (config.has_disallowed_headers()) {
     disallowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
         config.disallowed_headers(), false, factory_context);
@@ -426,6 +433,7 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
 
   // Check if we need to use a per-route service override (gRPC or HTTP).
   Filters::Common::ExtAuthz::Client* client_to_use = client_.get();
+  const Filters::Common::ExtAuthz::MatcherSharedPtr* per_route_allowed_headers_matcher = nullptr;
   if (most_specific_per_route_config != nullptr) {
     if (most_specific_per_route_config->grpcService().has_value()) {
       const auto& config_with_hash_key = most_specific_per_route_config->grpcService().value();
@@ -436,6 +444,7 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
       per_route_client_ = createPerRouteGrpcClient(config_with_hash_key);
       if (per_route_client_ != nullptr) {
         client_to_use = per_route_client_.get();
+        per_route_allowed_headers_matcher = &config_->grpcAllowedHeadersMatcher();
         ENVOY_STREAM_LOG(debug, "ext_authz filter: successfully created per-route gRPC client.",
                          *decoder_callbacks_);
       } else {
@@ -453,6 +462,7 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
       per_route_client_ = createPerRouteHttpClient(http_service);
       if (per_route_client_ != nullptr) {
         client_to_use = per_route_client_.get();
+        per_route_allowed_headers_matcher = &config_->httpAllowedHeadersMatcher();
         ENVOY_STREAM_LOG(debug, "ext_authz filter: successfully created per-route HTTP client.",
                          *decoder_callbacks_);
       } else {
@@ -463,6 +473,15 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
       }
     }
   }
+
+  // A per-route service override uses the request header allowlist of its own service type, which
+  // may differ from the filter-level service type.
+  const Filters::Common::ExtAuthz::MatcherSharedPtr& allowed_headers_matcher =
+      per_route_allowed_headers_matcher != nullptr &&
+              Runtime::runtimeFeatureEnabled(
+                  "envoy.reloadable_features.ext_authz_per_route_service_type_allowed_headers")
+          ? *per_route_allowed_headers_matcher
+          : config_->allowedHeadersMatcher();
 
   // If metadata_context_namespaces or typed_metadata_context_namespaces is specified,
   // pass matching filter metadata to the ext_authz service.
@@ -488,8 +507,7 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
       decoder_callbacks_, headers, std::move(context_extensions), std::move(metadata_context),
       std::move(route_metadata_context), check_request_, max_request_bytes_, config_->packAsBytes(),
       config_->headersAsBytes(), config_->includePeerCertificate(), config_->includeTLSSession(),
-      config_->destinationLabels(), config_->allowedHeadersMatcher(),
-      config_->disallowedHeadersMatcher());
+      config_->destinationLabels(), allowed_headers_matcher, config_->disallowedHeadersMatcher());
 
   ENVOY_STREAM_LOG(trace, "ext_authz filter calling authorization server.", *decoder_callbacks_);
   // Store start time of ext_authz filter call

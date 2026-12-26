@@ -298,6 +298,18 @@ public:
     return allowed_headers_matcher_;
   }
 
+  // The request header allowlist for an HTTP authz server, used by a per-route HTTP service
+  // override.
+  const Filters::Common::ExtAuthz::MatcherSharedPtr& httpAllowedHeadersMatcher() const {
+    return http_allowed_headers_matcher_;
+  }
+
+  // The request header allowlist for a gRPC authz server, used by a per-route gRPC service
+  // override. A null matcher allows all request headers.
+  const Filters::Common::ExtAuthz::MatcherSharedPtr& grpcAllowedHeadersMatcher() const {
+    return grpc_allowed_headers_matcher_;
+  }
+
   const Filters::Common::ExtAuthz::MatcherSharedPtr& disallowedHeadersMatcher() const {
     return disallowed_headers_matcher_;
   }
@@ -390,6 +402,8 @@ private:
   ExtAuthzFilterStats stats_;
 
   Filters::Common::ExtAuthz::MatcherSharedPtr allowed_headers_matcher_;
+  Filters::Common::ExtAuthz::MatcherSharedPtr http_allowed_headers_matcher_;
+  Filters::Common::ExtAuthz::MatcherSharedPtr grpc_allowed_headers_matcher_;
   Filters::Common::ExtAuthz::MatcherSharedPtr disallowed_headers_matcher_;
 
 public:
