@@ -618,6 +618,7 @@ TEST(SSLTest, test_SSL_get_cipher_by_value) {
 struct Curves {
   const char* server_curves;
   const char* client_curves;
+  uint16_t client_max_version;
   uint16_t expected_curve;
 };
 
@@ -675,7 +676,7 @@ TEST_P(SSLTestWithCurves, TestSslGetCurveId) {
   {
     bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_client_method()));
     SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);
-    SSL_CTX_set_max_proto_version(ctx.get(), TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx.get(), curves.client_max_version);
     ASSERT_EQ(1, SSL_CTX_set1_curves_list(ctx.get(), curves.client_curves));
     bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
 
@@ -704,9 +705,11 @@ TEST_P(SSLTestWithCurves, TestSslGetCurveId) {
 INSTANTIATE_TEST_SUITE_P(
     SSLTestWithCurves, SSLTestWithCurves,
     ::testing::Values(Curves{SN_secp384r1 ":" SN_secp521r1 ":" SN_X25519 ":" SN_X9_62_prime256v1,
-                             SN_secp521r1, SSL_CURVE_SECP521R1},
+                             SN_secp521r1, TLS1_2_VERSION, SSL_CURVE_SECP521R1},
                       Curves{SN_secp384r1 ":" SN_secp521r1 ":" SN_X25519 ":" SN_X9_62_prime256v1,
-                             SN_X9_62_prime256v1, SSL_CURVE_SECP256R1}));
+                             SN_X9_62_prime256v1, TLS1_2_VERSION, SSL_CURVE_SECP256R1},
+                      Curves{"X25519MLKEM768:" SN_X25519, "X25519MLKEM768", TLS1_3_VERSION,
+                             SSL_GROUP_X25519_MLKEM768}));
 
 TEST(SSLTest, test_SSL_get_curve_name) {
   EXPECT_STREQ("P-256", SSL_get_curve_name(SSL_CURVE_SECP256R1));
