@@ -51,6 +51,11 @@ public:
    * @return a struct containing stats for route stats.
    */
   virtual const RouteStats& stats() const PURE;
+
+  /**
+   * @return the cache of the response stats charged under this route.
+   */
+  virtual Http::CodeStatsCache& codeStatsCache() const PURE;
 };
 
 } // namespace Router

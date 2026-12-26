@@ -1,14 +1,18 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
 
 #include "envoy/http/codes.h"
 #include "envoy/http/header_map.h"
+#include "envoy/stats/histogram.h"
 #include "envoy/stats/scope.h"
+#include "envoy/stats/stats.h"
 
+#include "source/common/common/non_copyable.h"
 #include "source/common/common/thread.h"
 #include "source/common/stats/symbol_table.h"
 
@@ -17,6 +21,93 @@
 
 namespace Envoy {
 namespace Http {
+
+/**
+ * Keeps the response stats charged under one virtual cluster or one route once they have been
+ * charged, so that charging them again needs neither their names nor a lookup in the store. Only
+ * the stats that most responses charge have a slot: the completed counter, the counters of the
+ * response code classes and of the 200, 404 and 503 response codes, and the response time
+ * histogram. The counters of the other response codes are looked up in the scope of the cache
+ * every time.
+ *
+ * The stats are created in a scope owned by the virtual cluster or the route, so they live as long
+ * as the cache. A slot is filled by the first response that charges its stat, and only read after
+ * that, so charging a cached stat takes no lock. Workers that race to fill a slot look up and store
+ * the same stat.
+ */
+class CodeStatsCache : NonCopyable {
+public:
+  explicit CodeStatsCache(Stats::ScopeSharedPtr scope) : scope_(std::move(scope)) {}
+
+  enum CounterSlot : uint32_t {
+    Completed,
+    Class1xx,
+    Class2xx,
+    Class3xx,
+    Class4xx,
+    Class5xx,
+    Code200,
+    Code404,
+    Code503,
+    NumCounterSlots,
+  };
+  // Returned for a stat that has no slot.
+  static constexpr uint32_t NoSlot = NumCounterSlots;
+
+  /**
+   * @return the slot of the counter of the class of the response code, or NoSlot for a response
+   * code outside 1xx-5xx.
+   */
+  static uint32_t classSlot(Code response_code);
+
+  /**
+   * @return the slot of the counter of the response code, or NoSlot if it has none.
+   */
+  static uint32_t codeSlot(Code response_code);
+
+  /**
+   * @return the scope the stats are created in.
+   */
+  Stats::Scope& scope() const { return *scope_; }
+
+  /**
+   * @return the counter in the slot, or nullptr if the slot is still empty or slot is NoSlot.
+   */
+  Stats::Counter* counter(uint32_t slot) const {
+    return slot == NoSlot ? nullptr : counters_[slot].load(std::memory_order_acquire);
+  }
+
+  /**
+   * Keeps the counter in the slot, unless slot is NoSlot.
+   * @return the counter.
+   */
+  Stats::Counter& setCounter(uint32_t slot, Stats::Counter& counter) {
+    if (slot != NoSlot) {
+      counters_[slot].store(&counter, std::memory_order_release);
+    }
+    return counter;
+  }
+
+  /**
+   * @return the response time histogram, or nullptr if it is not kept yet.
+   */
+  Stats::Histogram* responseTime() const { return response_time_.load(std::memory_order_acquire); }
+
+  /**
+   * Keeps the response time histogram.
+   * @return the histogram.
+   */
+  Stats::Histogram& setResponseTime(Stats::Histogram& histogram) {
+    response_time_.store(&histogram, std::memory_order_release);
+    return histogram;
+  }
+
+private:
+  // Owns the stats in the slots.
+  const Stats::ScopeSharedPtr scope_;
+  std::array<std::atomic<Stats::Counter*>, NumCounterSlots> counters_{};
+  std::atomic<Stats::Histogram*> response_time_{};
+};
 
 struct CodeStats::ResponseStatInfo {
   Stats::Scope& global_scope_;
@@ -30,6 +121,11 @@ struct CodeStats::ResponseStatInfo {
   Stats::StatName from_zone_;
   Stats::StatName to_zone_;
   bool upstream_canary_;
+  // The optional caches of the stats of the virtual cluster and the route of the request, which
+  // TaggedCodeStatsImpl charges through when given. Declared last so that the aggregate
+  // initialization of the callers without them keeps working.
+  CodeStatsCache* request_vcluster_stats_cache_{};
+  CodeStatsCache* request_route_stats_cache_{};
 };
 
 struct CodeStats::ResponseTimingInfo {
@@ -44,6 +140,9 @@ struct CodeStats::ResponseTimingInfo {
   Stats::StatName request_route_name_;
   Stats::StatName from_zone_;
   Stats::StatName to_zone_;
+  // See ResponseStatInfo.
+  CodeStatsCache* request_vcluster_stats_cache_{};
+  CodeStatsCache* request_route_stats_cache_{};
 };
 
 class CodeStatsImpl : public CodeStats {
@@ -254,11 +353,41 @@ private:
 
   void writeCategory(const ResponseStatInfo& info, Code response_code,
                      const ResponseCodeStatNames& rq_names) const;
-  // `base` holds the pre-joined base names of the 'vhost.vcluster.' / 'vhost.route.' context, so
-  // that charging these stats joins no base name on the request path.
-  void writeVhostVcluster(const ResponseStatInfo& info, Stats::StatName base,
-                          CodeStatName leaf) const;
-  void writeVhostRoute(const ResponseStatInfo& info, Stats::StatName base, CodeStatName leaf) const;
+  /**
+   * The names shared by all the virtual clusters, or by all the routes: the kind token
+   * ('vcluster' or 'route'), the name of the tag the virtual cluster or the route is attached
+   * as, and the base names of their stats ('vhost.<kind>.upstream_rq*'), which carry no tag value
+   * and so are joined once here rather than when a stat is created.
+   */
+  class VhostChildStatNames : public StatNamesBase {
+  public:
+    VhostChildStatNames(Stats::SymbolTable& symbol_table, absl::string_view kind,
+                        Stats::StatName kind_tag);
+
+    const Stats::StatName kind_;
+    const Stats::StatName kind_tag_;
+  };
+
+  // The stats of a virtual cluster or a route of a virtual host are named
+  // 'vhost.<vhost_name>.<kind>.<kind_name>.*' and tagged with the virtual host name and with the
+  // kind tag set to `kind_name`. `names` are the names of its kind. With a cache, the stats are
+  // created in the scope of the cache and kept in it; without one, they are looked up in `scope`
+  // every time.
+  //
+  // Charges the completed, class and code counters of the virtual cluster or the route.
+  void chargeVhostChild(Stats::Scope& scope, CodeStatsCache* cache,
+                        const VhostChildStatNames& names, Stats::StatName vhost_name,
+                        Stats::StatName kind_name, Code response_code, CodeStatName rq_group,
+                        CodeStatName rq_code) const;
+  // `base` is the base name of `leaf` under the virtual cluster or the route.
+  Stats::Counter& vhostChildCounter(Stats::Scope& scope, CodeStatsCache* cache,
+                                    const VhostChildStatNames& names, Stats::StatName vhost_name,
+                                    Stats::StatName kind_name, uint32_t slot, Stats::StatName base,
+                                    CodeStatName leaf) const;
+  Stats::Histogram& vhostChildResponseTime(Stats::Scope& scope, CodeStatsCache* cache,
+                                           const VhostChildStatNames& names,
+                                           Stats::StatName vhost_name,
+                                           Stats::StatName kind_name) const;
   void writeUpstreamZone(const ResponseStatInfo& info, CodeStatName stat_name) const;
   // The name spans below are only read while the stat is created, so call-sites can pass a braced
   // list of the name's tokens directly rather than materializing a vector of them.
@@ -272,16 +401,9 @@ private:
   // the overload above taking `names` alone.
   void incCounter(Stats::Scope& scope, absl::Span<const Stats::StatName> base_names,
                   Stats::StatNameTagSpan tags, absl::Span<const Stats::StatName> names) const;
-  // As above, for a base name that is a single name already and so needs no join.
-  void incCounter(Stats::Scope& scope, Stats::StatName base_name, Stats::StatNameTagSpan tags,
-                  absl::Span<const Stats::StatName> names) const;
   void recordHistogram(Stats::Scope& scope, absl::Span<const Stats::StatName> names,
                        Stats::Histogram::Unit unit, uint64_t count) const;
-  // See the tagged incCounter() above.
-  void recordHistogram(Stats::Scope& scope, Stats::StatName base_name, Stats::StatNameTagSpan tags,
-                       absl::Span<const Stats::StatName> names, Stats::Histogram::Unit unit,
-                       uint64_t count) const;
-  // As above, for a base name that still needs its tokens joined.
+  // As the tagged incCounter() above, for a histogram.
   void recordHistogram(Stats::Scope& scope, absl::Span<const Stats::StatName> base_names,
                        Stats::StatNameTagSpan tags, absl::Span<const Stats::StatName> names,
                        Stats::Histogram::Unit unit, uint64_t count) const;
@@ -304,14 +426,10 @@ private:
   const ResponseCodeStatNames canary_rq_names_;
   const ResponseCodeStatNames external_rq_names_;
   const ResponseCodeStatNames internal_rq_names_;
-  // The base names of the two contexts the vhost stats are charged under, joined once here so
-  // that the request path can name them directly.
-  const StatNamesBase vhost_vcluster_names_;
-  const StatNamesBase vhost_route_names_;
+  const VhostChildStatNames vcluster_names_;
+  const VhostChildStatNames route_names_;
 
-  const Stats::StatName vcluster_;
   const Stats::StatName vhost_;
-  const Stats::StatName route_;
   const Stats::StatName zone_;
 };
 

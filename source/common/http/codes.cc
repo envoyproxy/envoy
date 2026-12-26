@@ -20,6 +20,27 @@
 namespace Envoy {
 namespace Http {
 
+uint32_t CodeStatsCache::classSlot(Code response_code) {
+  const uint32_t response_code_class = enumToInt(response_code) / 100;
+  if (response_code_class < 1 || response_code_class > 5) {
+    return NoSlot;
+  }
+  return Class1xx + response_code_class - 1;
+}
+
+uint32_t CodeStatsCache::codeSlot(Code response_code) {
+  switch (response_code) {
+  case Code::OK:
+    return Code200;
+  case Code::NotFound:
+    return Code404;
+  case Code::ServiceUnavailable:
+    return Code503;
+  default:
+    return NoSlot;
+  }
+}
+
 CodeStatsImpl::CodeStatsImpl(Stats::SymbolTable& symbol_table)
     : stat_name_pool_(symbol_table), symbol_table_(symbol_table),
       canary_(stat_name_pool_.add("canary")), external_(stat_name_pool_.add("external")),
@@ -222,6 +243,12 @@ TaggedCodeStatsImpl::StatNamesBase::StatNamesBase(Stats::SymbolTable& symbol_tab
       time_(pool_.add(absl::StrCat(prefix_, "upstream_rq_time"))),
       unknown_(pool_.add(absl::StrCat(prefix_, "upstream_rq_unknown"))) {}
 
+TaggedCodeStatsImpl::VhostChildStatNames::VhostChildStatNames(Stats::SymbolTable& symbol_table,
+                                                              absl::string_view kind,
+                                                              Stats::StatName kind_tag)
+    : StatNamesBase(symbol_table, absl::StrCat("vhost.", kind)), kind_(pool_.add(kind)),
+      kind_tag_(kind_tag) {}
+
 TaggedCodeStatsImpl::ResponseCodeStatNames::ResponseCodeStatNames(
     Stats::SymbolTable& symbol_table, Stats::StatName response_code_tag,
     Stats::StatName response_code_class_tag, absl::string_view prefix)
@@ -276,9 +303,8 @@ TaggedCodeStatsImpl::TaggedCodeStatsImpl(Stats::SymbolTable& symbol_table)
       canary_rq_names_(symbol_table, response_code_tag_, response_code_class_tag_, "canary"),
       external_rq_names_(symbol_table, response_code_tag_, response_code_class_tag_, "external"),
       internal_rq_names_(symbol_table, response_code_tag_, response_code_class_tag_, "internal"),
-      vhost_vcluster_names_(symbol_table, "vhost.vcluster"),
-      vhost_route_names_(symbol_table, "vhost.route"), vcluster_(stat_name_pool_.add("vcluster")),
-      vhost_(stat_name_pool_.add("vhost")), route_(stat_name_pool_.add("route")),
+      vcluster_names_(symbol_table, "vcluster", virtual_cluster_tag_),
+      route_names_(symbol_table, "route", route_tag_), vhost_(stat_name_pool_.add("vhost")),
       zone_(stat_name_pool_.add("zone")) {
 
   // Pre-allocate response codes 200, 404, and 503, as those seem quite likely.
@@ -329,34 +355,11 @@ void TaggedCodeStatsImpl::incCounter(Stats::Scope& scope,
   scope.counterFromTaggedName(base.statName(), tags, joined.statName()).inc();
 }
 
-void TaggedCodeStatsImpl::incCounter(Stats::Scope& scope, Stats::StatName base_name,
-                                     Stats::StatNameTagSpan tags,
-                                     absl::Span<const Stats::StatName> names) const {
-  if (tags.empty()) {
-    incCounter(scope, names);
-    return;
-  }
-  const Stats::StatNameJoiner joined(names, symbol_table_);
-  scope.counterFromTaggedName(base_name, tags, joined.statName()).inc();
-}
-
 void TaggedCodeStatsImpl::recordHistogram(Stats::Scope& scope,
                                           absl::Span<const Stats::StatName> names,
                                           Stats::Histogram::Unit unit, uint64_t count) const {
   const Stats::StatNameJoiner joined(names, symbol_table_);
   scope.histogramFromStatName(joined.statName(), unit).recordValue(count);
-}
-
-void TaggedCodeStatsImpl::recordHistogram(Stats::Scope& scope, Stats::StatName base_name,
-                                          Stats::StatNameTagSpan tags,
-                                          absl::Span<const Stats::StatName> names,
-                                          Stats::Histogram::Unit unit, uint64_t count) const {
-  if (tags.empty()) {
-    recordHistogram(scope, names, unit, count);
-    return;
-  }
-  const Stats::StatNameJoiner joined(names, symbol_table_);
-  scope.histogramFromTaggedName(base_name, tags, joined.statName(), unit).recordValue(count);
 }
 
 void TaggedCodeStatsImpl::recordHistogram(Stats::Scope& scope,
@@ -373,25 +376,68 @@ void TaggedCodeStatsImpl::recordHistogram(Stats::Scope& scope,
   scope.histogramFromTaggedName(base.statName(), tags, joined.statName(), unit).recordValue(count);
 }
 
-void TaggedCodeStatsImpl::writeVhostVcluster(const ResponseStatInfo& info, Stats::StatName base,
-                                             CodeStatName leaf) const {
-  incCounter(
-      info.global_scope_, base,
-      Stats::StatNameTagSpan{{virtual_host_tag_, info.request_vhost_name_},
-                             {virtual_cluster_tag_, info.request_vcluster_name_},
-                             leaf.tag_}
-          .subspan(0, leaf.tag_.first.empty() ? 2 : 3),
-      {vhost_, info.request_vhost_name_, vcluster_, info.request_vcluster_name_, leaf.name_});
+void TaggedCodeStatsImpl::chargeVhostChild(Stats::Scope& scope, CodeStatsCache* cache,
+                                           const VhostChildStatNames& names,
+                                           Stats::StatName vhost_name, Stats::StatName kind_name,
+                                           Code response_code, CodeStatName rq_group,
+                                           CodeStatName rq_code) const {
+  vhostChildCounter(scope, cache, names, vhost_name, kind_name, CodeStatsCache::Completed,
+                    names.completed_, basic_rq_names_.completed())
+      .inc();
+  if (!rq_group.empty()) {
+    vhostChildCounter(scope, cache, names, vhost_name, kind_name,
+                      CodeStatsCache::classSlot(response_code), names.upstream_rq_xx_, rq_group)
+        .inc();
+    vhostChildCounter(scope, cache, names, vhost_name, kind_name,
+                      CodeStatsCache::codeSlot(response_code), names.upstream_rq_, rq_code)
+        .inc();
+  } else {
+    vhostChildCounter(scope, cache, names, vhost_name, kind_name, CodeStatsCache::NoSlot,
+                      names.unknown_, basic_rq_names_.unknown())
+        .inc();
+  }
 }
 
-void TaggedCodeStatsImpl::writeVhostRoute(const ResponseStatInfo& info, Stats::StatName base,
-                                          CodeStatName leaf) const {
-  incCounter(info.global_scope_, base,
-             Stats::StatNameTagSpan{{virtual_host_tag_, info.request_vhost_name_},
-                                    {route_tag_, info.request_route_name_},
-                                    leaf.tag_}
-                 .subspan(0, leaf.tag_.first.empty() ? 2 : 3),
-             {vhost_, info.request_vhost_name_, route_, info.request_route_name_, leaf.name_});
+Stats::Counter& TaggedCodeStatsImpl::vhostChildCounter(Stats::Scope& scope, CodeStatsCache* cache,
+                                                       const VhostChildStatNames& names,
+                                                       Stats::StatName vhost_name,
+                                                       Stats::StatName kind_name, uint32_t slot,
+                                                       Stats::StatName base,
+                                                       CodeStatName leaf) const {
+  if (cache != nullptr) {
+    if (Stats::Counter* cached = cache->counter(slot); cached != nullptr) {
+      return *cached;
+    }
+  }
+  const Stats::StatNameTag tags[] = {
+      {virtual_host_tag_, vhost_name}, {names.kind_tag_, kind_name}, leaf.tag_};
+  const Stats::StatNameJoiner joined({vhost_, vhost_name, names.kind_, kind_name, leaf.name_},
+                                     symbol_table_);
+  Stats::Counter& counter =
+      (cache != nullptr ? cache->scope() : scope)
+          .counterFromTaggedName(
+              base, Stats::StatNameTagSpan(tags).subspan(0, leaf.tag_.first.empty() ? 2 : 3),
+              joined.statName());
+  return cache != nullptr ? cache->setCounter(slot, counter) : counter;
+}
+
+Stats::Histogram& TaggedCodeStatsImpl::vhostChildResponseTime(Stats::Scope& scope,
+                                                              CodeStatsCache* cache,
+                                                              const VhostChildStatNames& names,
+                                                              Stats::StatName vhost_name,
+                                                              Stats::StatName kind_name) const {
+  if (cache != nullptr) {
+    if (Stats::Histogram* cached = cache->responseTime(); cached != nullptr) {
+      return *cached;
+    }
+  }
+  const Stats::StatNameTag tags[] = {{virtual_host_tag_, vhost_name}, {names.kind_tag_, kind_name}};
+  const Stats::StatNameJoiner joined(
+      {vhost_, vhost_name, names.kind_, kind_name, basic_rq_names_.time()}, symbol_table_);
+  Stats::Histogram& histogram = (cache != nullptr ? cache->scope() : scope)
+                                    .histogramFromTaggedName(names.time_, tags, joined.statName(),
+                                                             Stats::Histogram::Unit::Milliseconds);
+  return cache != nullptr ? cache->setResponseTime(histogram) : histogram;
 }
 
 void TaggedCodeStatsImpl::writeUpstreamZone(const ResponseStatInfo& info, CodeStatName leaf) const {
@@ -443,25 +489,16 @@ void TaggedCodeStatsImpl::chargeResponseStat(const ResponseStatInfo& info,
   // Handle request virtual cluster.
   if (!info.request_vcluster_name_.empty()) {
     // vhost.[<vhost>.]vcluster.[<vcluster>.]upstream_rq*
-    writeVhostVcluster(info, vhost_vcluster_names_.completed_, basic_rq_names_.completed());
-    if (has_group) {
-      writeVhostVcluster(info, vhost_vcluster_names_.upstream_rq_xx_, rq_group);
-      writeVhostVcluster(info, vhost_vcluster_names_.upstream_rq_, rq_code);
-    } else {
-      writeVhostVcluster(info, vhost_vcluster_names_.unknown_, basic_rq_names_.unknown());
-    }
+    chargeVhostChild(info.global_scope_, info.request_vcluster_stats_cache_, vcluster_names_,
+                     info.request_vhost_name_, info.request_vcluster_name_, code, rq_group,
+                     rq_code);
   }
 
   // Handle route level stats.
   if (!info.request_route_name_.empty()) {
     // vhost.[<vhost>.]route.[<route>.]upstream_rq*
-    writeVhostRoute(info, vhost_route_names_.completed_, basic_rq_names_.completed());
-    if (has_group) {
-      writeVhostRoute(info, vhost_route_names_.upstream_rq_xx_, rq_group);
-      writeVhostRoute(info, vhost_route_names_.upstream_rq_, rq_code);
-    } else {
-      writeVhostRoute(info, vhost_route_names_.unknown_, basic_rq_names_.unknown());
-    }
+    chargeVhostChild(info.global_scope_, info.request_route_stats_cache_, route_names_,
+                     info.request_vhost_name_, info.request_route_name_, code, rq_group, rq_code);
   }
 
   // Handle per zone stats. The zones stay in the flat stat name and are also carried as tags.
@@ -505,22 +542,16 @@ void TaggedCodeStatsImpl::chargeResponseTiming(const ResponseTimingInfo& info) c
 
   if (!info.request_vcluster_name_.empty()) {
     // vhost.[<vhost>.]vcluster.[<vcluster>.]upstream_rq_time
-    recordHistogram(info.global_scope_, vhost_vcluster_names_.time_,
-                    {{virtual_host_tag_, info.request_vhost_name_},
-                     {virtual_cluster_tag_, info.request_vcluster_name_}},
-                    {vhost_, info.request_vhost_name_, vcluster_, info.request_vcluster_name_,
-                     basic_rq_names_.time()},
-                    Stats::Histogram::Unit::Milliseconds, count);
+    vhostChildResponseTime(info.global_scope_, info.request_vcluster_stats_cache_, vcluster_names_,
+                           info.request_vhost_name_, info.request_vcluster_name_)
+        .recordValue(count);
   }
 
   if (!info.request_route_name_.empty()) {
     // vhost.[<vhost>.]route.[<route>.]upstream_rq_time
-    recordHistogram(
-        info.global_scope_, vhost_route_names_.time_,
-        {{virtual_host_tag_, info.request_vhost_name_}, {route_tag_, info.request_route_name_}},
-        {vhost_, info.request_vhost_name_, route_, info.request_route_name_,
-         basic_rq_names_.time()},
-        Stats::Histogram::Unit::Milliseconds, count);
+    vhostChildResponseTime(info.global_scope_, info.request_route_stats_cache_, route_names_,
+                           info.request_vhost_name_, info.request_route_name_)
+        .recordValue(count);
   }
 
   // Handle per zone stats. The zones stay in the flat stat name and are also carried as tags.
