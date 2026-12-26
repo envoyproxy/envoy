@@ -327,6 +327,34 @@ TEST_F(GrpcHttp1BridgeFilterTest, ProtobufUpgradedToGrpcEmptyBody) {
   EXPECT_EQ(std::string(5, '\0'), data.toString());
 }
 
+// Verifies that a request without a body, e.g. with "content-length: 0", is upgraded to a gRPC
+// request that carries a single empty message.
+TEST_F(GrpcHttp1BridgeFilterTest, ProtobufUpgradedToGrpcHeadersOnly) {
+  initialize(true);
+  Http::TestRequestHeaderMapImpl request_headers{{"content-type", "application/x-protobuf"},
+                                                 {"content-length", "0"},
+                                                 {":path", "/v1/spotify.Concat/Concat"}};
+
+  Buffer::OwnedImpl added;
+  EXPECT_CALL(decoder_callbacks_, addDecodedData(_, true)).WillOnce([&](Buffer::Instance& d, bool) {
+    added.move(d);
+  });
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, true));
+  EXPECT_EQ(Http::Headers::get().ContentTypeValues.Grpc, request_headers.getContentTypeValue());
+  EXPECT_EQ("", request_headers.getContentLengthValue());
+  EXPECT_EQ(std::string(5, '\0'), added.toString());
+}
+
+// Verifies that no body is added to a headers-only request that is not upgraded.
+TEST_F(GrpcHttp1BridgeFilterTest, HeadersOnlyNotUpgraded) {
+  initialize(true);
+  Http::TestRequestHeaderMapImpl request_headers{{"content-type", "application/grpc"},
+                                                 {":path", "/v1/spotify.Concat/Concat"}};
+
+  EXPECT_CALL(decoder_callbacks_, addDecodedData(_, _)).Times(0);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, true));
+}
+
 TEST_F(GrpcHttp1BridgeFilterTest, ProtobufUpgradedToGrpcBufferedBody) {
   initialize(true);
   Http::TestRequestHeaderMapImpl request_headers{{"content-type", "application/x-protobuf"},

@@ -72,6 +72,37 @@ TEST_P(GrpcIntegrationTest, SetsTeTrailersHeader) {
   EXPECT_THAT(response->headers(), ContainsHeader(Http::Headers::get().GrpcStatus, "0"));
 }
 
+// Verifies that a Protobuf request with an empty body reaches the upstream as a gRPC request that
+// carries one empty message.
+TEST_P(GrpcIntegrationTest, UpgradesProtobufRequestWithEmptyBody) {
+  config_helper_.prependFilter(
+      "{ name: grpc_http1_bridge, typed_config: { \"@type\": "
+      "type.googleapis.com/envoy.extensions.filters.http.grpc_http1_bridge.v3.Config, "
+      "upgrade_protobuf_to_grpc: true } }");
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/test/long/url"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/x-protobuf"},
+                                     {"content-length", "0"}});
+  waitForNextUpstreamRequest();
+  EXPECT_EQ("application/grpc", upstream_request_->headers().getContentTypeValue());
+  EXPECT_EQ(nullptr, upstream_request_->headers().ContentLength());
+  EXPECT_EQ(std::string(5, '\0'), upstream_request_->body().toString());
+
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  upstream_request_->encodeTrailers(Http::TestResponseTrailerMapImpl{{"grpc-status", "0"}});
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_THAT(response->headers(), Http::HttpStatusIs("200"));
+  EXPECT_THAT(response->headers(), ContainsHeader(Http::Headers::get().GrpcStatus, "0"));
+}
+
 INSTANTIATE_TEST_SUITE_P(IpVersions, GrpcIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
