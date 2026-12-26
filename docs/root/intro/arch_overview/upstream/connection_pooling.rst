@@ -78,8 +78,7 @@ stream, but if both TCP and QUIC connections are established, QUIC will eventual
 Further as HTTP/3 runs over QUIC (which uses UDP) and not over TCP (which HTTP/1 and HTTP/2 use).
 It is not uncommon for network devices to block UDP traffic, and hence block HTTP/3. This
 means that upstream HTTP/3 connection attempts might be blocked by the network and will fall
-back to using HTTP/2 or HTTP/1.  This code path is still considered alpha until it has significant
-production burn time, but is considered ready for use.
+back to using HTTP/2 or HTTP/1.
 
 .. _arch_overview_happy_eyeballs:
 
