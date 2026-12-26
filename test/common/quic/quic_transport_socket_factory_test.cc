@@ -608,6 +608,35 @@ downstream_tls_context:
   EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(*factory));
 }
 
+TEST_F(QuicServerTransportSocketFactoryConfigTest, GetTlsCertificateAndKeySecretsNotReady) {
+  Extensions::TransportSockets::Tls::ContextManagerImpl ssl_context_manager{
+      context_.server_context_};
+  auto mock_config = std::make_unique<NiceMock<Ssl::MockServerContextConfig>>();
+  ON_CALL(*mock_config, isReady()).WillByDefault(Return(false));
+  auto factory = *QuicServerTransportSocketFactory::create(
+      /*enable_early_data=*/true, /*enable_resumption=*/true, *server_stats_store_.rootScope(),
+      std::move(mock_config), ssl_context_manager);
+  factory->initialize();
+  ASSERT_EQ(nullptr, factory->sslCtx());
+
+  bool cert_matched_sni = true;
+  auto with_out_param = factory->getTlsCertificateAndKey("server1.example.com", &cert_matched_sni,
+                                                         /*count_selection=*/true);
+  EXPECT_EQ(nullptr, with_out_param.cert_);
+  EXPECT_EQ(nullptr, with_out_param.private_key_);
+  EXPECT_FALSE(cert_matched_sni);
+
+  auto with_null_out_param = factory->getTlsCertificateAndKey("server1.example.com", nullptr,
+                                                              /*count_selection=*/false);
+  EXPECT_EQ(nullptr, with_null_out_param.cert_);
+  EXPECT_EQ(nullptr, with_null_out_param.private_key_);
+
+  EXPECT_EQ(2, TestUtility::findCounter(
+                   server_stats_store_,
+                   "quic_server_transport_socket_factory.downstream_context_secrets_not_ready")
+                   ->value());
+}
+
 class QuicClientTransportSocketFactoryTest : public testing::Test {
 public:
   QuicClientTransportSocketFactoryTest() {
