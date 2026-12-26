@@ -39,7 +39,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // HTTP connection manager :ref:`configuration overview <config_http_conn_man>`.
 // [#extension: envoy.filters.network.http_connection_manager]
 
-// [#next-free-field: 64]
+// [#next-free-field: 65]
 message HttpConnectionManager {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.network.http_connection_manager.v2.HttpConnectionManager";
@@ -336,6 +336,14 @@ message HttpConnectionManager {
     // <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.set_current_client_cert_details>`
     // for details.
     SetCurrentClientCertDetails set_current_client_cert_details = 2;
+  }
+
+  // The action for an
+  // :ref:`overload_exemption_matcher
+  // <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.overload_exemption_matcher>`.
+  // A request that matches bypasses ``envoy.overload_actions.stop_accepting_requests`` and
+  // ``envoy.load_shed_points.http_connection_manager_decode_headers``.
+  message BypassOverload {
   }
 
   // The configuration for HTTP upgrades.
@@ -1101,6 +1109,58 @@ message HttpConnectionManager {
   // Append the :ref:`config_http_conn_man_headers_x-envoy-local-overloaded` HTTP header in the scenario where
   // the Overload Manager has been triggered.
   bool append_local_overload = 57;
+
+  // A request for which this matcher results in a
+  // :ref:`BypassOverload <envoy_v3_api_msg_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.BypassOverload>`
+  // action is exempt from rejection by ``envoy.overload_actions.stop_accepting_requests`` and
+  // ``envoy.load_shed_points.http_connection_manager_decode_headers`` for this connection manager.
+  // If unset, or if the matcher does not result in an action, the request is not exempt. Other
+  // overload actions and load shed points still apply, including connection rejection, codec
+  // creation shedding, keepalive disabling and timeout reduction. A listener with
+  // ``bypass_overload_manager`` enabled already bypasses these checks.
+  //
+  // The matcher is evaluated after decoding request headers and before running HTTP filters, when
+  // the overload action is active or the load shed point is configured. ``BypassOverload`` is the
+  // only supported action. Of the HTTP matching inputs, only ``direct_source_ip`` and
+  // ``request_headers`` are supported. Unsupported actions and inputs cause configuration
+  // rejection.
+  //
+  // The direct source IP is the connected peer's address, unaffected by PROXY protocol or
+  // ``x-forwarded-for``. Request headers have not been sanitized by HTTP filters, so a header-only
+  // exemption should only be used when untrusted clients cannot supply the matching header.
+  // Consider requiring both a trusted direct source IP and a probe header.
+  //
+  // Example: exempt requests from a direct loopback peer that carry a probe marker header:
+  //
+  // .. code-block:: yaml
+  //
+  //   overload_exemption_matcher:
+  //     matcher_list:
+  //       matchers:
+  //       - predicate:
+  //           and_matcher:
+  //             predicate:
+  //             - single_predicate:
+  //                 input:
+  //                   name: envoy.matching.inputs.direct_source_ip
+  //                   typed_config:
+  //                     "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DirectSourceIPInput
+  //                 value_match:
+  //                   exact: 127.0.0.1
+  //             - single_predicate:
+  //                 input:
+  //                   name: envoy.matching.inputs.request_headers
+  //                   typed_config:
+  //                     "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+  //                     header_name: x-health-probe
+  //                 value_match:
+  //                   exact: "true"
+  //         on_match:
+  //           action:
+  //             name: bypass_overload
+  //             typed_config:
+  //               "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.BypassOverload
+  xds.type.matcher.v3.Matcher overload_exemption_matcher = 64;
 
   // Whether the HCM will add ProxyProtocolFilterState to the Connection lifetime filter state. Defaults to ``true``.
   // This should be set to ``false`` in cases where Envoy's view of the downstream address may not correspond to the
