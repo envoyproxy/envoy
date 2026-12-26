@@ -2081,7 +2081,7 @@ pub static NEW_CLUSTER_CONFIG_FUNCTION: OnceLock<NewClusterConfigFunction> = Onc
 /// }
 ///
 /// impl Cluster for MyCluster {
-///   fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+///   fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
 ///     self
 ///       .envoy_cluster_metrics
 ///       .increment_counter(self.counter_id, 1)
