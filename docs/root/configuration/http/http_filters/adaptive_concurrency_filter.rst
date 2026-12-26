@@ -105,6 +105,54 @@ at an unnecessary small value if the sampleRTT and minRTT are close to each othe
 Because the headroom value is so necessary to the proper function for the gradient controller, the
 headroom value is unconfigurable and pinned to the square-root of the concurrency limit.
 
+EWMA Controller
+~~~~~~~~~~~~~~~
+The :ref:`EWMA controller
+<envoy_v3_api_msg_extensions.filters.http.adaptive_concurrency.v3.EwmaControllerConfig>` is a
+separate, opt-in alternative to the gradient controller. It learns a baseline from completed
+requests without temporarily reducing concurrency to measure minRTT. This avoids rejecting
+healthy traffic during a probe or replacing the baseline with the result of a single unlucky probe.
+
+.. note::
+
+    During sustained overload, the controller can learn a baseline that includes time spent
+    waiting in a queue. As the baseline rises, the controller may raise the concurrency limit
+    to ``max_concurrency_limit`` while the upstream is still overloaded. If the upstream is
+    already at capacity, admitting more requests can increase latency without improving throughput.
+
+The controller uses the same RTT percentile (p50 by default) for the baseline and the concurrency
+limit. If fewer than ten requests complete in a window, the controller pools samples across
+windows until it has at least ten completions. This lets the limit grow even when a slow upstream
+cannot complete ten requests per window. Once a partial batch is 30s old, the controller discards
+it in the first window whose peak in-flight count falls below half the estimated limit. This
+keeps samples while long requests occupy the available slots, even above the minimum limit.
+A window with ten or more completions always replaces a partial batch.
+
+The baseline starts as the mean of the first ``warmup_windows`` qualifying percentiles (default
+10). Subsequent observations move it towards the sample with weight :math:`1 - 2^{-\Delta t / H}`,
+where :math:`H` is the configured half-life (default 300s) and :math:`\Delta t` is the total
+duration of the nonempty windows contributing to the observation. Cancelled requests contribute
+to the in-flight count while active. Only completed requests contribute RTT samples.
+
+The limit update adapts the stabilizing mechanisms from
+`Netflix Gradient2Limit
+<https://github.com/Netflix/concurrency-limits/blob/main/concurrency-limits-core/src/main/java/com/netflix/concurrency/limits/limit/Gradient2Limit.java>`_:
+
+* After warmup, use one-thirtieth of the configured half-life (10s by default) while the baseline
+  exceeds twice the sample RTT. This lets the baseline fall quickly after a prolonged slowdown.
+  If it reaches twice the sample RTT during an observation, the ordinary half-life applies to the
+  remaining time covered by that observation.
+* Add the relative buffer to the baseline and divide by the sample
+  RTT. Clamp this gradient to [0.5, 1.0].
+* For each qualifying RTT observation, update the limit only if the peak in-flight count in the
+  current window reaches half the estimated limit. Even when RTT samples span multiple windows,
+  only the latest window's peak counts. Each window starts with the requests still in flight.
+* The target is the current estimate times the gradient plus headroom. Headroom is
+  25% of the current estimate, up to four requests. For example, at a limit of 4 and a gradient
+  of 0.5, the target is 3 rather than 6, so the controller can reduce a small limit under load.
+  Move 20% of the way towards the target and clamp to the configured concurrency bounds. Keep the
+  fractional estimate across windows; use its integer part for admission.
+
 Limitations
 -----------
 The adaptive concurrency filter's control loop relies on latency measurements
@@ -141,6 +189,22 @@ The above configuration can be understood as follows:
 * Pin concurrency to 50 while calculating minRTT, collect 50 request samples, and use the p90 to
   summarize them.
 * The filter is enabled by default.
+
+To use the EWMA controller instead, replace the ``gradient_controller_config`` block with:
+
+.. code-block:: yaml
+
+  ewma_controller_config:
+    half_life: 300s
+    concurrency_update_interval: 3s
+    min_concurrency_limit: 4
+    initial_concurrency: 200
+    max_concurrency_limit: 200
+    buffer: {value: 50}
+
+An empty ``ewma_controller_config: {}`` also selects this controller with all defaults. Existing
+gradient configurations do not opt in. The gradient controller's probe settings and runtime keys
+do not apply to the EWMA controller.
 
 .. note::
 
@@ -216,3 +280,17 @@ The gradient controller uses the namespace
   burst_queue_size, Gauge, The current headroom value in the concurrency limit calculation.
   min_rtt_msecs, Gauge, The current measured minRTT value.
   sample_rtt_msecs, Gauge, The current measured sampleRTT aggregate.
+
+EWMA Controller Statistics
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+The EWMA controller uses the namespace *http.<stat_prefix>.adaptive_concurrency.ewma_controller*.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: auto
+
+  rq_blocked, Counter, Total requests rejected by this controller.
+  concurrency_limit, Gauge, The current integer admission limit.
+  gradient, Gauge, The latest buffered baseline to sample ratio bounded between 0.5 and 1.0 and multiplied by 1000.
+  baseline_rtt_msecs, Gauge, The learned long-term RTT baseline in milliseconds.
+  sample_rtt_msecs, Gauge, The configured percentile of the latest qualifying RTT observation in milliseconds.
