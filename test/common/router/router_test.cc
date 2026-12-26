@@ -2913,6 +2913,142 @@ TEST_F(RouterTest, UpstreamPerTryIdleTimeoutSuccess) {
   response_decoder->decodeData(data, true);
 }
 
+// Verify that with hedge_on_per_try_timeout enabled, a per-try idle timeout firing after
+// response headers have already been sent downstream still resets the stream rather than
+// falling into onSoftPerTryTimeout().
+TEST_F(RouterTest, HedgedPerTryIdleTimeoutAfterResponseHeadersResetsStream) {
+  InSequence s;
+  enableHedgeOnPerTryTimeout();
+  callbacks_.route_->route_entry_.retry_policy_->per_try_idle_timeout_ =
+      std::chrono::milliseconds(3000);
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  Http::ConnectionPool::Callbacks* pool_callbacks = nullptr;
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        pool_callbacks = &callbacks;
+        return nullptr;
+      });
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+
+  response_timeout_ = new Event::MockTimer(&callbacks_.dispatcher_);
+  EXPECT_CALL(*response_timeout_, enableTimer(_, _));
+
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+
+  per_try_idle_timeout_ = new Event::MockTimer(&callbacks_.dispatcher_);
+  EXPECT_CALL(*per_try_idle_timeout_, enableTimer(std::chrono::milliseconds(3000), _));
+  pool_callbacks->onPoolReady(encoder, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+
+  EXPECT_CALL(*per_try_idle_timeout_, enableTimer(std::chrono::milliseconds(3000), _));
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, false));
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers), false);
+
+  EXPECT_CALL(*router_->retry_state_, shouldHedgeRetryPerTryTimeout(_)).Times(0);
+  EXPECT_CALL(encoder.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  EXPECT_CALL(*per_try_idle_timeout_, disableTimer());
+  EXPECT_CALL(callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout));
+  EXPECT_CALL(*response_timeout_, disableTimer());
+  EXPECT_CALL(callbacks_,
+              sendLocalReply(Http::Code::GatewayTimeout, _, _, _, "upstream_per_try_idle_timeout"))
+      .WillOnce([] {});
+  per_try_idle_timeout_->invokeCallback();
+
+  EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
+                    .counter("upstream_rq_per_try_idle_timeout")
+                    .value());
+  EXPECT_EQ(1UL, cm_.thread_local_cluster_.conn_pool_.host_->stats().rq_timeout_.value());
+}
+
+// Verify that when an upstream attempt hits a soft per-try idle timeout before headers (spawning
+// a hedge), wins with streaming response headers, and then hits per-try idle timeout again while
+// streaming the body, the second idle timeout resets the stream cleanly rather than re-entering
+// onSoftPerTryTimeout().
+TEST_F(RouterTest, HedgedPerTryIdleTimeoutAfterSoftTimeoutAndHeadersResetsStream) {
+  enableHedgeOnPerTryTimeout();
+  callbacks_.route_->route_entry_.retry_policy_->per_try_idle_timeout_ =
+      std::chrono::milliseconds(3000);
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder1 = nullptr;
+  Http::ConnectionPool::Callbacks* pool_callbacks1 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder1 = &decoder;
+        pool_callbacks1 = &callbacks;
+        return nullptr;
+      });
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+
+  response_timeout_ = new Event::MockTimer(&callbacks_.dispatcher_);
+  EXPECT_CALL(*response_timeout_, enableTimer(_, _));
+
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+
+  per_try_idle_timeout_ = new Event::MockTimer(&callbacks_.dispatcher_);
+  EXPECT_CALL(*per_try_idle_timeout_, enableTimer(std::chrono::milliseconds(3000), _));
+  pool_callbacks1->onPoolReady(encoder1, cm_.thread_local_cluster_.conn_pool_.host_,
+                               upstream_stream_info_, Http::Protocol::Http10);
+
+  // First per-try idle timeout before headers triggers a soft timeout hedge.
+  router_->retry_state_->expectHedgedPerTryTimeoutRetry();
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
+  per_try_idle_timeout_->invokeCallback();
+
+  // Attempt 1 wins with non-end-stream 200 headers before the hedged attempt fires.
+  EXPECT_CALL(*per_try_idle_timeout_, enableTimer(std::chrono::milliseconds(3000), _));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  EXPECT_CALL(*router_->retry_state_, wouldRetryFromHeaders(_, _, _))
+      .WillOnce(Return(RetryState::RetryDecision::NoRetry));
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, false));
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder1->decodeHeaders(std::move(response_headers), false);
+
+  // A subsequent per-try idle timeout during the response body must reset the stream.
+  EXPECT_CALL(*router_->retry_state_, shouldHedgeRetryPerTryTimeout(_)).Times(0);
+  EXPECT_CALL(encoder1.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  EXPECT_CALL(*per_try_idle_timeout_, disableTimer());
+  EXPECT_CALL(callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout));
+  EXPECT_CALL(*response_timeout_, disableTimer());
+  EXPECT_CALL(callbacks_,
+              sendLocalReply(Http::Code::GatewayTimeout, _, _, _, "upstream_per_try_idle_timeout"))
+      .WillOnce([] {});
+  per_try_idle_timeout_->invokeCallback();
+
+  EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
+                    .counter("upstream_rq_per_try_idle_timeout")
+                    .value());
+  EXPECT_EQ(1UL, cm_.thread_local_cluster_.conn_pool_.host_->stats().rq_timeout_.value());
+}
+
 // Verifies that the per try timeout is initialized once the downstream request has been read.
 TEST_F(RouterTest, UpstreamPerTryTimeout) {
   NiceMock<Http::MockRequestEncoder> encoder;
