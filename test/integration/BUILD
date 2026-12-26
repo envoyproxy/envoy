@@ -2941,6 +2941,8 @@ envoy_cc_test(
         ":http_protocol_integration_lib",
         ":tcp_tunneling_integration_lib",
         ":websocket_handshake_test_utility_lib",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/http:utility_lib",
         "//source/extensions/filters/network/tcp_proxy:config",
         "//source/extensions/upstreams/http/tcp:config",
         "//test/integration/filters:add_header_filter_config_lib",

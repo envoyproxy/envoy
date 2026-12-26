@@ -638,6 +638,12 @@ bool ConnectionImpl::maybeDirectDispatch(Buffer::Instance& data) {
   return true;
 }
 
+void ConnectionImpl::dispatchEndStream() {
+  if (handling_upgrade_) {
+    onUpgradeEndStream();
+  }
+}
+
 void ConnectionImpl::onDispatch(const Buffer::Instance& data) {
   getBytesMeter().addWireBytesReceived(data.length());
 }
@@ -1313,6 +1319,19 @@ void ServerConnectionImpl::onBody(Buffer::Instance& data) {
     ENVOY_BUG(decoder != nullptr, "RequestDecoder is null in onBody");
     if (decoder) {
       decoder->decodeData(data, false);
+    }
+  }
+}
+
+void ServerConnectionImpl::onUpgradeEndStream() {
+  ASSERT(handling_upgrade_);
+  if (active_request_) {
+    RequestDecoder* decoder = active_request_->request_decoder_handle_->get().ptr();
+    ENVOY_BUG(decoder != nullptr, "RequestDecoder is null in onUpgradeEndStream");
+    active_request_->remote_complete_ = true;
+    if (decoder) {
+      Buffer::OwnedImpl empty;
+      decoder->decodeData(empty, true);
     }
   }
 }
