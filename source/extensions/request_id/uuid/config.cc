@@ -4,7 +4,6 @@
 #include "envoy/tracing/tracer.h"
 
 #include "source/common/common/random_generator.h"
-#include "source/common/common/utility.h"
 #include "source/common/stream_info/stream_id_provider_impl.h"
 
 namespace Envoy {
@@ -60,20 +59,7 @@ UUIDRequestIDExtension::get(const Http::RequestHeaderMap& request_headers) const
 
 std::optional<uint64_t>
 UUIDRequestIDExtension::getInteger(const Http::RequestHeaderMap& request_headers) const {
-  if (request_headers.RequestId() == nullptr) {
-    return std::nullopt;
-  }
-  const std::string uuid(request_headers.getRequestIdValue());
-  if (uuid.length() < 8) {
-    return std::nullopt;
-  }
-
-  uint64_t value;
-  if (!StringUtil::atoull(uuid.substr(0, 8).c_str(), value, 16)) {
-    return std::nullopt;
-  }
-
-  return value;
+  return StreamInfo::parseUuidPrefix(request_headers.getRequestIdValue());
 }
 
 Tracing::Reason
