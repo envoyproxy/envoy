@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a","items":[{"k":1,"k":2},{"k":3}],"arr":[1],"arr":[2]}}
