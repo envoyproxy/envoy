@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <thread>
 
@@ -403,6 +404,166 @@ TEST_F(GolangHttpFilterTest, ContinueStatusFromGoThreadDoesNotUseFilterCallbacks
   EXPECT_EQ(CAPIStatus::CAPIFilterIsDestroy, status);
 
   delete filter->testReq();
+}
+
+class GolangMemoryLimitTest : public testing::Test {
+public:
+  static constexpr GoInt64 NoLimit = std::numeric_limits<GoInt64>::max();
+
+  GolangMemoryLimitTest() : dso_lib_(std::make_shared<NiceMock<Dso::MockHttpFilterDsoImpl>>()) {
+    ON_CALL(*dso_lib_, envoyGoFilterNewHttpPluginConfig(_)).WillByDefault(Return(1));
+    ON_CALL(*dso_lib_, memoryLimitSupported()).WillByDefault(Return(true));
+    // Stands in for the Go runtime, like debug.SetMemoryLimit: sets the limit and returns the
+    // previous one.
+    ON_CALL(*dso_lib_, envoyGoFilterSetMemoryLimit(_)).WillByDefault([this](GoInt64 limit) {
+      const GoInt64 previous = go_limit_;
+      go_limit_ = limit;
+      return previous;
+    });
+  }
+
+  std::shared_ptr<FilterConfig> createConfig(const std::string& extra_yaml,
+                                             const std::string& library_id = "test") {
+    const std::string yaml = absl::StrFormat(R"EOF(
+    library_id: %s
+    library_path: test
+    plugin_name: test
+    %s)EOF",
+                                             library_id, extra_yaml);
+    envoy::extensions::filters::http::golang::v3alpha::Config proto_config;
+    TestUtility::loadFromYaml(yaml, proto_config);
+    return std::make_shared<FilterConfig>(proto_config, dso_lib_, "", context_);
+  }
+
+  // Creates a config as a config update does, and expects the plugin to accept it.
+  std::shared_ptr<FilterConfig> loadConfig(const std::string& extra_yaml,
+                                           const std::string& library_id = "test") {
+    auto config = createConfig(extra_yaml, library_id);
+    EXPECT_TRUE(config->newGoPluginConfig().ok());
+    return config;
+  }
+
+  std::shared_ptr<NiceMock<Dso::MockHttpFilterDsoImpl>> dso_lib_;
+  NiceMock<Server::Configuration::MockFactoryContext> context_;
+  GoInt64 go_limit_{NoLimit};
+};
+
+// The limit is set once the plugin has accepted its config, and lasts as long as the config.
+TEST_F(GolangMemoryLimitTest, LimitLastsAsLongAsConfig) {
+  ON_CALL(*dso_lib_, envoyGoFilterNewHttpPluginConfig(_)).WillByDefault([this](httpConfig*) {
+    EXPECT_EQ(NoLimit, go_limit_);
+    return GoUint64{1};
+  });
+  std::shared_ptr<FilterConfig> config;
+  EXPECT_LOG_CONTAINS("info", "memory limit of library test changed from none to 1048576 bytes",
+                      { config = loadConfig("library_memory_limit_bytes: 1048576"); });
+  EXPECT_EQ(1048576, go_limit_);
+
+  EXPECT_LOG_CONTAINS("info", "memory limit of library test changed from 1048576 bytes to none",
+                      { config.reset(); });
+  EXPECT_EQ(NoLimit, go_limit_);
+}
+
+// An update whose plugin config is rejected leaves the active config's limit alone.
+TEST_F(GolangMemoryLimitTest, RejectedPluginConfigLeavesLimitAlone) {
+  auto active = loadConfig("library_memory_limit_bytes: 1048576");
+
+  ON_CALL(*dso_lib_, envoyGoFilterNewHttpPluginConfig(_)).WillByDefault(Return(0));
+  auto rejected = createConfig("library_memory_limit_bytes: 0");
+  EXPECT_FALSE(rejected->newGoPluginConfig().ok());
+  EXPECT_EQ(1048576, go_limit_);
+  rejected.reset();
+  EXPECT_EQ(1048576, go_limit_);
+}
+
+// When Envoy rejects an update for another reason after the plugin accepted its config, the
+// update's config is destroyed, and the active config's limit comes back.
+TEST_F(GolangMemoryLimitTest, UpdateRejectedLaterRestoresActiveLimit) {
+  auto active = loadConfig("library_memory_limit_bytes: 1048576");
+  auto rejected = loadConfig("library_memory_limit_bytes: 0");
+  EXPECT_EQ(NoLimit, go_limit_);
+
+  rejected.reset();
+  EXPECT_EQ(1048576, go_limit_);
+}
+
+// After an update, destroying the old config once it drains keeps the new config's limit.
+TEST_F(GolangMemoryLimitTest, DestroyingOlderConfigKeepsNewestLimit) {
+  auto old_config = loadConfig("library_memory_limit_bytes: 1048576");
+  auto new_config = loadConfig("library_memory_limit_bytes: 2097152");
+  EXPECT_EQ(2097152, go_limit_);
+
+  old_config.reset();
+  EXPECT_EQ(2097152, go_limit_);
+  new_config.reset();
+  EXPECT_EQ(NoLimit, go_limit_);
+}
+
+// Once no config sets a limit, the Go runtime gets back the limit it had before, such as one from
+// GOMEMLIMIT.
+TEST_F(GolangMemoryLimitTest, RemovingFieldRestoresOriginalLimit) {
+  go_limit_ = 4194304;
+  auto config = loadConfig("library_memory_limit_bytes: 1048576");
+  EXPECT_EQ(1048576, go_limit_);
+
+  auto without_limit = loadConfig("");
+  EXPECT_EQ(1048576, go_limit_);
+  config.reset();
+  EXPECT_EQ(4194304, go_limit_);
+}
+
+// A limit of 0 that the Go runtime had before comes back as 0, not as no limit.
+TEST_F(GolangMemoryLimitTest, RestoresOriginalZeroLimit) {
+  go_limit_ = 0;
+  auto config = loadConfig("library_memory_limit_bytes: 1048576");
+  EXPECT_EQ(1048576, go_limit_);
+  config.reset();
+  EXPECT_EQ(0, go_limit_);
+}
+
+// Two library ids that load the same file share one Go runtime, so they share one limit. Here
+// both configs use the same Dso, so they see the same dlopen handle.
+TEST_F(GolangMemoryLimitTest, LibraryIdsOfOneRuntimeShareLimit) {
+  auto first = loadConfig("library_memory_limit_bytes: 1048576", "first");
+  auto second = loadConfig("library_memory_limit_bytes: 2097152", "second");
+  EXPECT_EQ(2097152, go_limit_);
+
+  first.reset();
+  EXPECT_EQ(2097152, go_limit_);
+  second.reset();
+  EXPECT_EQ(NoLimit, go_limit_);
+}
+
+// A value of 0 removes the limit.
+TEST_F(GolangMemoryLimitTest, ZeroRemovesLimit) {
+  go_limit_ = 1048576;
+  auto config = loadConfig("library_memory_limit_bytes: 0");
+  EXPECT_EQ(NoLimit, go_limit_);
+}
+
+// Setting the limit the library already has logs nothing.
+TEST_F(GolangMemoryLimitTest, UnchangedLimitIsNotLogged) {
+  go_limit_ = 1048576;
+  EXPECT_LOG_NOT_CONTAINS("info", "memory limit of library",
+                          { auto config = loadConfig("library_memory_limit_bytes: 1048576"); });
+}
+
+// Without the field, the Go runtime's limit is left alone.
+TEST_F(GolangMemoryLimitTest, UnsetLeavesRuntimeAlone) {
+  EXPECT_CALL(*dso_lib_, envoyGoFilterSetMemoryLimit(_)).Times(0);
+  auto config = loadConfig("");
+  config.reset();
+  EXPECT_EQ(NoLimit, go_limit_);
+}
+
+// A library built with an older Go SDK still loads, without a limit.
+TEST_F(GolangMemoryLimitTest, UnsupportedLibraryLoadsWithoutLimit) {
+  ON_CALL(*dso_lib_, memoryLimitSupported()).WillByDefault(Return(false));
+  EXPECT_CALL(*dso_lib_, envoyGoFilterSetMemoryLimit(_)).Times(0);
+  std::shared_ptr<FilterConfig> config;
+  EXPECT_LOG_CONTAINS("warn", "does not support library_memory_limit_bytes",
+                      { config = loadConfig("library_memory_limit_bytes: 1048576"); });
+  EXPECT_EQ(1, config->stats().memory_limit_unsupported_.value());
 }
 
 } // namespace

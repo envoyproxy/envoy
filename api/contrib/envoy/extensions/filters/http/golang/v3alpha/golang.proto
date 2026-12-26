@@ -5,6 +5,7 @@ package envoy.extensions.filters.http.golang.v3alpha;
 import "envoy/extensions/transport_sockets/tls/v3/secret.proto";
 
 import "google/protobuf/any.proto";
+import "google/protobuf/wrappers.proto";
 
 import "xds/annotations/v3/status.proto";
 
@@ -23,7 +24,7 @@ option (xds.annotations.v3.file_status).work_in_progress = true;
 // For an overview of the Golang HTTP filter please see the :ref:`configuration reference documentation <config_http_filters_golang>`.
 // [#extension: envoy.filters.http.golang]
 
-// [#next-free-field: 8]
+// [#next-free-field: 9]
 message Config {
   // The meanings are as follows:
   //
@@ -102,6 +103,28 @@ message Config {
   // ``panic_error``. A panic outside the plugin's callbacks that the plugin does not recover still
   // crashes the process.
   PanicPolicy panic_policy = 7 [(validate.rules).enum = {defined_only: true}];
+
+  // Soft memory limit, in bytes, for the Go runtime of the library. Once the plugin has accepted
+  // this config, Envoy sets the limit with Go's
+  // `debug.SetMemoryLimit <https://pkg.go.dev/runtime/debug#SetMemoryLimit>`_. Each library runs
+  // its own Go runtime, so the limit applies to this library only. ``0`` removes the limit.
+  //
+  // The limit lasts as long as this config. Filter configs that load the same library file share
+  // one Go runtime, even with different
+  // :ref:`library_id <envoy_v3_api_field_extensions.filters.http.golang.v3alpha.Config.library_id>`
+  // values, and the newest of them that sets this field decides the limit. When that
+  // config is destroyed, for example because Envoy rejected the update that created it, the limit
+  // of the next newest one applies. Once none is left, the Go runtime gets back the limit it had
+  // before, such as one from ``GOMEMLIMIT``. If unset, this config does not change the limit.
+  //
+  // The limit is soft. The Go garbage collector runs more often as the library's memory gets close
+  // to it, which keeps garbage from piling up, but memory that the plugin still references can
+  // grow past it.
+  //
+  // If the library was built with a Go SDK that does not support this field, Envoy loads the config
+  // without the limit, logs a warning and increments the ``memory_limit_unsupported`` counter.
+  google.protobuf.UInt64Value library_memory_limit_bytes = 8
+      [(validate.rules).uint64 = {lte: 9223372036854775807}];
 }
 
 message RouterPlugin {

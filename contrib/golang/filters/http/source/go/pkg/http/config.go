@@ -34,6 +34,7 @@ import "C"
 import (
 	"fmt"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,6 +96,16 @@ func envoyGoFilterNewHttpPluginConfig(c *C.httpConfig) uint64 {
 	configCache.Store(configNum, parsedConfig)
 
 	return configNum
+}
+
+// envoyGoFilterSetMemoryLimit sets the soft memory limit of this library's Go runtime and returns
+// the previous one, as debug.SetMemoryLimit does. Envoy passes math.MaxInt64 for no limit, and
+// passes back the limit it saved, which can be 0. Envoy looks this symbol up as optional, so a
+// library built without it still loads.
+//
+//export envoyGoFilterSetMemoryLimit
+func envoyGoFilterSetMemoryLimit(limit int64) int64 {
+	return debug.SetMemoryLimit(limit)
 }
 
 //export envoyGoFilterDestroyHttpPluginConfig

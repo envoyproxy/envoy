@@ -1063,6 +1063,7 @@ typed_config:
   }
 
   const std::string ECHO{"echo"};
+  const std::string MEMORYLIMIT{"memorylimit"};
   const std::string BASIC{"basic"};
   const std::string PASSTHROUGH{"passthrough"};
   const std::string BUFFER{"buffer"};
@@ -1132,6 +1133,36 @@ TEST_P(GolangIntegrationTest, Echo) {
   auto body = absl::StrFormat("%s, path: %s\r\n", echo_body, path);
   EXPECT_EQ(body, response->body());
 
+  cleanup();
+}
+
+// The Go runtime of the library gets the limit from library_memory_limit_bytes.
+TEST_P(GolangIntegrationTest, LibraryMemoryLimit) {
+  const auto yaml_fmt = R"EOF(
+name: golang
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.golang.v3alpha.Config
+  library_id: %s
+  library_path: %s
+  plugin_name: %s
+  library_memory_limit_bytes: 4294967296
+)EOF";
+  config_helper_.prependFilter(absl::StrFormat(yaml_fmt, MEMORYLIMIT, genSoPath(), MEMORYLIMIT));
+  config_helper_.skipPortUsageValidation();
+  initialize();
+  registerTestServerPorts({"http"});
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "test.com"}};
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("4294967296", getHeader(response->headers(), "x-go-memory-limit"));
+
+  // The limit goes away with the filter config when the server shuts down, so the tests that
+  // follow, which share this Go runtime, run without it.
   cleanup();
 }
 
