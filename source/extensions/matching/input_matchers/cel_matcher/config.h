@@ -2,10 +2,13 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "envoy/common/optref.h"
 #include "envoy/matcher/matcher.h"
 
 #include "source/common/protobuf/utility.h"
+#include "source/extensions/filters/common/expr/evaluator.h"
 #include "source/extensions/matching/input_matchers/cel_matcher/matcher.h"
 
 #include "xds/type/matcher/v3/cel.pb.h"
@@ -27,8 +30,12 @@ public:
         std::make_shared<::xds::type::matcher::v3::CelMatcher>(cel_matcher_config);
 
     return [cel_matcher = std::move(cel_matcher), &context] {
-      return std::make_unique<CelInputMatcher>(cel_matcher,
-                                               Filters::Common::Expr::getBuilder(context));
+      const auto& bootstrap = context.bootstrap();
+      auto cel_config = bootstrap.has_cel_config()
+                            ? Envoy::makeOptRef(bootstrap.cel_config())
+                            : OptRef<const envoy::config::core::v3::CelExpressionConfig>{};
+      return std::make_unique<CelInputMatcher>(
+          cel_matcher, Filters::Common::Expr::getBuilder(context, cel_config));
     };
   }
 
