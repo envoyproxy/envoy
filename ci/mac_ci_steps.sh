@@ -23,6 +23,12 @@ if [[ $NCPU -gt 0 ]]; then
     BAZEL_BUILD_OPTIONS+=("--jobs=$NCPU")
 fi
 
+# Some compiles in the test build need almost 4GiB of memory each.
+TEST_JOBS=$(($(sysctl -n hw.memsize) / (4 * 1024 ** 3)))
+TEST_JOBS=$((TEST_JOBS < NCPU ? TEST_JOBS : NCPU))
+TEST_JOBS=$((TEST_JOBS > 1 ? TEST_JOBS : 1))
+echo "limiting test build to $TEST_JOBS jobs, based on CPU count and memory"
+
 # Build envoy and run tests as separate steps so that failure output
 # is somewhat more deterministic (rather than interleaving the build
 # and test steps).
@@ -44,7 +50,7 @@ fi
 if [[ "${TEST_TARGETS[*]}" == "${DEFAULT_TEST_TARGETS[*]}" ]]; then
   bazel build "${BAZEL_BUILD_OPTIONS[@]}" //source/exe:envoy-static
 fi
-bazel test "${BAZEL_BUILD_OPTIONS[@]}" "${TEST_TARGETS[@]}"
+bazel test "${BAZEL_BUILD_OPTIONS[@]}" "--jobs=$TEST_JOBS" "${TEST_TARGETS[@]}"
 
 # Additionally run macOS specific test suites
 bazel test "${BAZEL_BUILD_OPTIONS[@]}" //test/extensions/network/dns_resolver/apple:apple_dns_impl_test
