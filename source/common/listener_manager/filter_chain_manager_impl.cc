@@ -1102,6 +1102,59 @@ FcdsSharedFilterChainManager::findThreadLocalFilterChain(const std::string& name
   return nullptr;
 }
 
+namespace {
+
+// A filter chain of FCDS. The connections of a worker own the version that they use, since an
+// update can replace it while they remain open. The main thread deletes it, since its filters own
+// objects of the main thread.
+class FcdsFilterChain : public Network::DrainableFilterChain,
+                        public Event::DispatcherThreadDeletable,
+                        public std::enable_shared_from_this<FcdsFilterChain> {
+public:
+  static Network::DrainableFilterChainSharedPtr
+  create(Network::DrainableFilterChainSharedPtr&& filter_chain,
+         Event::Dispatcher& main_thread_dispatcher) {
+    return std::shared_ptr<FcdsFilterChain>(
+        new FcdsFilterChain(std::move(filter_chain)),
+        [&main_thread_dispatcher](FcdsFilterChain* filter_chain) {
+          if (Thread::MainThread::isMainOrTestThread()) {
+            delete filter_chain;
+          } else {
+            main_thread_dispatcher.deleteInDispatcherThread(
+                Event::DispatcherThreadDeletableConstPtr(filter_chain));
+          }
+        });
+  }
+
+  // Network::FilterChain
+  const Network::DownstreamTransportSocketFactory& transportSocketFactory() const override {
+    return filter_chain_->transportSocketFactory();
+  }
+  std::chrono::milliseconds transportSocketConnectTimeout() const override {
+    return filter_chain_->transportSocketConnectTimeout();
+  }
+  const Filter::NetworkFilterFactoriesList& networkFilterFactories() const override {
+    return filter_chain_->networkFilterFactories();
+  }
+  absl::string_view name() const override { return filter_chain_->name(); }
+  bool addedViaApi() const override { return filter_chain_->addedViaApi(); }
+  const Network::FilterChainInfoSharedPtr& filterChainInfo() const override {
+    return filter_chain_->filterChainInfo();
+  }
+  std::shared_ptr<const void> ownerForConnections() const override { return shared_from_this(); }
+
+  // Network::DrainableFilterChain
+  void startDraining() override { filter_chain_->startDraining(); }
+
+private:
+  explicit FcdsFilterChain(Network::DrainableFilterChainSharedPtr&& filter_chain)
+      : filter_chain_(std::move(filter_chain)) {}
+
+  const Network::DrainableFilterChainSharedPtr filter_chain_;
+};
+
+} // namespace
+
 FcdsContextCreator::FcdsContextCreator(
     Server::Configuration::ServerFactoryContext& server_context,
     const ::envoy::config::listener::v3::FilterChain* const filter_chain)
@@ -1151,6 +1204,10 @@ public:
 
   Network::DrainableFilterChainSharedPtr activeFilterChain() const override {
     return shared_manager_->activeFilterChain(filter_chain_name_);
+  }
+
+  std::vector<Network::DrainableFilterChainSharedPtr> retiredFilterChains() const override {
+    return shared_manager_->retiredFilterChains(filter_chain_name_);
   }
 
   ~FcdsSubscriptionHandleImpl() override {
@@ -1299,7 +1356,8 @@ absl::Status FcdsSharedFilterChainManager::onFilterChainUpdated(const FilterChai
                                             context.transportSocketFactoryContext());
   auto filter_chain_or_error = builder.buildFilterChain(proto, context, true);
   RETURN_IF_NOT_OK(filter_chain_or_error.status());
-  Network::DrainableFilterChainSharedPtr filter_chain = std::move(filter_chain_or_error).value();
+  Network::DrainableFilterChainSharedPtr filter_chain = FcdsFilterChain::create(
+      std::move(filter_chain_or_error).value(), server_context_.mainThreadDispatcher());
   state.warming_filter_chain_ = filter_chain;
 
   context.initialize(
@@ -1333,7 +1391,13 @@ void FcdsSharedFilterChainManager::onFilterChainWarmed(
   scheduleTlsUpdate();
 
   if (draining) {
-    drainOncePerListener(state, draining);
+    // The versions that no connection uses any more are dropped here, so the list stays as short
+    // as the number of versions in use.
+    std::erase_if(state.retired_filter_chains_,
+                  [](const auto& retired) { return retired.expired(); });
+    if (drainOncePerListener(state, draining, DrainingListeners::DrainOnUpdate)) {
+      state.retired_filter_chains_.push_back(draining);
+    }
   }
   state.warming_filter_chain_ = nullptr;
 }
@@ -1349,19 +1413,37 @@ void FcdsSharedFilterChainManager::onFilterChainRemoved(
 
   scheduleTlsUpdate();
 
-  drainOncePerListener(state, draining);
+  drainOncePerListener(state, draining, DrainingListeners::All);
+  // A removal also drains the connections that earlier updates kept on the previous versions.
+  for (const auto& weak_retired : std::exchange(state.retired_filter_chains_, {})) {
+    if (const auto retired = weak_retired.lock(); retired != nullptr) {
+      drainOncePerListener(state, retired, DrainingListeners::KeepOnUpdate);
+    }
+  }
 }
 
-void FcdsSharedFilterChainManager::drainOncePerListener(
-    SubscriptionState& state, const Network::DrainableFilterChainSharedPtr& draining) {
-  absl::flat_hash_set<uint64_t> drained_keys;
+bool FcdsSharedFilterChainManager::drainOncePerListener(
+    SubscriptionState& state, const Network::DrainableFilterChainSharedPtr& draining,
+    DrainingListeners listeners) {
+  bool left_out = false;
+  absl::flat_hash_set<uint64_t> visited_keys;
   for (auto* handle : state.handles_) {
-    if (const auto key = handle->callbacks().fcdsDrainKey();
-        key.has_value() && !drained_keys.insert(*key).second) {
+    FcdsClientCallbacks& callbacks = handle->callbacks();
+    if (const auto key = callbacks.fcdsDrainKey();
+        key.has_value() && !visited_keys.insert(*key).second) {
       continue;
     }
-    handle->callbacks().drainFilterChain(draining);
+    // A listener that drains marks the filter chain as draining for every listener that shares it.
+    // So when only some of the listeners keep their connections on an update, the filters that
+    // poll the drain decision of the filter chain see the drain on the kept connections too.
+    if (listeners == DrainingListeners::All || callbacks.keepsConnectionsOnFilterChainUpdate() ==
+                                                   (listeners == DrainingListeners::KeepOnUpdate)) {
+      callbacks.drainFilterChain(draining);
+    } else {
+      left_out = true;
+    }
   }
+  return left_out;
 }
 
 void FcdsSharedFilterChainManager::scheduleTlsUpdate() {
@@ -1404,6 +1486,19 @@ void FcdsSharedFilterChainManager::updateTlsState() {
       listener_manager_.notifyFilterChainUpdateCallbacks(name);
     }
   }
+}
+
+std::vector<Network::DrainableFilterChainSharedPtr>
+FcdsSharedFilterChainManager::retiredFilterChains(const std::string& filter_chain_name) const {
+  std::vector<Network::DrainableFilterChainSharedPtr> filter_chains;
+  if (auto it = subscriptions_.find(filter_chain_name); it != subscriptions_.end()) {
+    for (const auto& weak_retired : it->second->retired_filter_chains_) {
+      if (auto retired = weak_retired.lock(); retired != nullptr) {
+        filter_chains.push_back(std::move(retired));
+      }
+    }
+  }
+  return filter_chains;
 }
 
 bool FcdsSharedFilterChainManager::isFilterChainActive(const std::string& filter_chain_name) const {
