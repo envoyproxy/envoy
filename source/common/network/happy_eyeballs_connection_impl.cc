@@ -5,6 +5,7 @@
 #include "envoy/network/address.h"
 
 #include "source/common/network/connection_impl.h"
+#include "source/common/network/transport_socket_options_impl.h"
 
 namespace Envoy {
 namespace Network {
@@ -43,9 +44,14 @@ ClientConnectionPtr HappyEyeballsConnectionProvider::createNextConnection(const 
   auto upstream_local_address = upstream_local_address_selector_->getUpstreamLocalAddress(
       address, options_, makeOptRefFromPtr(transport_socket_options_.get()));
 
+  // Each attempt dials its own address, and per-peer transport socket state must be kept for the
+  // address that this attempt dials.
   return dispatcher_.createClientConnection(
       address, upstream_local_address.address_,
-      socket_factory_.createTransportSocket(transport_socket_options_, host_),
+      socket_factory_.createTransportSocket(
+          TransportSocketOptionsUtility::withPeerAddress(
+              transport_socket_options_, address, host_ != nullptr ? host_->address() : nullptr),
+          host_),
       upstream_local_address.socket_options_, transport_socket_options_);
 }
 
