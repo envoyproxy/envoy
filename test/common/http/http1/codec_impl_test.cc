@@ -4990,6 +4990,37 @@ TEST_F(Http1ClientConnectionImplTest, HeaderValueEveryByte) {
   }
 }
 
+TEST_F(Http1ClientConnectionImplTest, TrailerValueEveryByte) {
+  codec_settings_.enable_trailers_ = true;
+  for (int i = 0; i <= 0xff; ++i) {
+    const unsigned char c = i;
+    SCOPED_TRACE(absl::StrCat("byte 0x", absl::Hex(i, absl::kZeroPad2)));
+    const ByteOutcome expected = expectedByteOutcome(c, "HPE_INVALID_HEADER_TOKEN");
+    initialize();
+
+    NiceMock<MockResponseDecoder> response_decoder;
+    Http::RequestEncoder& request_encoder = codec_->newStream(response_decoder);
+    TestRequestHeaderMapImpl headers{{":method", "GET"}, {":path", "/"}, {":authority", "host"}};
+    EXPECT_OK(request_encoder.encodeHeaders(headers, true));
+    std::string decoded_value;
+    ON_CALL(response_decoder, decodeTrailers_(_))
+        .WillByDefault(
+            [&](ResponseTrailerMapPtr& trailers) { decoded_value = keyValue(*trailers); });
+
+    Buffer::OwnedImpl response(absl::StrCat("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+                                            "5\r\nHello\r\n0\r\nkey: a",
+                                            std::string(1, c), "b\r\n\r\n"));
+    const Status status = codec_->dispatch(response);
+    if (expected.error_message.empty()) {
+      EXPECT_OK(status);
+      EXPECT_EQ(expected.value, decoded_value);
+    } else {
+      EXPECT_THAT(status, HasStatusMessage(
+                              absl::StrCat("http/1.1 protocol error: ", expected.error_message)));
+    }
+  }
+}
+
 TEST_F(Http1ClientConnectionImplTest, MultipleContentLength) {
   initialize();
 
