@@ -2455,6 +2455,12 @@ TEST_P(RememberStatsMatcherTest, TextReadoutRejectsAll) { testRejectsAll(lookupT
 
 TEST_P(RememberStatsMatcherTest, TextReadoutAcceptsAll) { testAcceptsAll(lookupTextReadoutFn()); }
 
+TEST_F(StatsThreadLocalStoreTest, ScopeReportsEvictable) {
+  EXPECT_FALSE(store_->rootScope()->evictable());
+  EXPECT_FALSE(store_->createScope("a")->evictable());
+  EXPECT_TRUE(store_->createScope("b", /*evictable=*/true)->evictable());
+}
+
 TEST_F(StatsThreadLocalStoreTest, RemoveRejectedStats) {
   store_->initializeThreading(main_thread_dispatcher_, tls_);
   Counter& counter = scope_.counterFromString("c1");

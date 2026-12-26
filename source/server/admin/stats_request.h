@@ -108,17 +108,16 @@ private:
   StatsParams params_;
   std::unique_ptr<StatsRender> render_;
   Stats::Store& stats_;
+  // Holds every scope until the request completes, which keeps alive the stats that `stat_map_`
+  // points to, other than those in evictable scopes.
   ScopeVec scopes_;
-  // Holds the stats that `stat_map_` points to, from the scopes expanded so far in the current
-  // phase. References are released whenever `stat_map_` has no remaining stat entries (between
-  // disjoint scope prefixes, on phase transitions, and when the request completes), rather than
-  // per stat as each is rendered. So the memory of a rendered stat that has since been evicted, or
-  // whose scope was removed, is reclaimed once its batch drains; until then, looking up its name
-  // again finds the stat with its old value rather than creating a new one.
+  // Holds the stats that `stat_map_` points to from the evictable scopes expanded so far in the
+  // current phase, as evicting a stat removes it from a scope that is still held. The references
+  // are released together at the end of the phase. Until then, a rendered stat that has since been
+  // evicted uses memory, and looking up its name again finds it with its old value rather than
+  // creating a new one.
   Stats::ScopeSnapshot held_stats_;
   absl::btree_map<std::string, StatOrScopes> stat_map_;
-  // Number of leaf stat entries (non-`ScopeVec`) currently stored in `stat_map_`.
-  uint64_t pending_stats_{0};
   Phase phase_{Phase::TextReadouts};
   uint64_t phase_stat_count_{0};
   absl::string_view phase_string_{"text readouts"};

@@ -215,11 +215,12 @@ private:
 
 /**
  * Holds a reference to stats selected from scopes, so that main-thread code can read them across
- * main-thread callbacks, as admin `/stats` does with the stats of the scopes it has expanded
- * between response chunks. The references keep the stats alive even if they are evicted in the
- * meantime. Callers keep only references or pointers to the stats, which are valid until the
- * snapshot is cleared or destroyed. Like any holder of stat references, clear or destroy the
- * snapshot on the main thread.
+ * main-thread callbacks, as admin `/stats` does with the stats of the evictable scopes it has
+ * expanded between response chunks. The references keep the stats alive even if they are evicted in
+ * the meantime. This is not needed for a scope that is not `evictable()`, whose stats live as long
+ * as the scope, so hold the scope instead. Callers keep only references or pointers to the stats,
+ * which are valid until the snapshot is cleared or destroyed. Like any holder of stat references,
+ * clear or destroy the snapshot on the main thread.
  *
  * The references are released together, when the snapshot is cleared or destroyed, rather than as
  * callers finish with each stat. So the memory of a held stat that is evicted, or whose scope is

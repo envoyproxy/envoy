@@ -331,6 +331,7 @@ public:
   // Stats::Scope
   SymbolTable& symbolTable() override { return store_.symbolTable(); }
   const SymbolTable& constSymbolTable() const override { return store_.symbolTable(); }
+  bool evictable() const override { return false; }
   Counter& counterFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
                                  StatName tagged_name) override {
     const OptRef<const StatsMatcher> matcher = makeOptRefFromPtr(scope_matcher_.get());

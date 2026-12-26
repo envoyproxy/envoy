@@ -93,7 +93,6 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
         }
 
         render_->finalize(response);
-        ASSERT(pending_stats_ == 0);
         held_stats_.clear();
         scopes_.clear();
         return false;
@@ -119,7 +118,6 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
         break;
       case Phase::Histograms:
         render_->finalize(response);
-        ASSERT(pending_stats_ == 0);
         held_stats_.clear();
         scopes_.clear();
         return false;
@@ -164,19 +162,12 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
       break;
     }
     }
-    if (index != StatOrScopesIndex::Scopes) {
-      ASSERT(pending_stats_ > 0);
-      if (--pending_stats_ == 0) {
-        held_stats_.clear();
-      }
-    }
   }
   return true;
 }
 
 void StatsRequest::startPhase() {
   ASSERT(stat_map_.empty());
-  ASSERT(pending_stats_ == 0);
 
   // The stats of the previous phase have all been rendered, so stop holding them.
   held_stats_.clear();
@@ -213,7 +204,8 @@ void StatsRequest::populateStatsForCurrentPhase(const ScopeVec& scope_vec) {
 }
 
 template <class StatType> void StatsRequest::populateStatsFromScopes(const ScopeVec& scope_vec) {
-  Stats::ScopeSnapshot::AcceptFn<StatType> accept_stat = [this](StatType& stat) -> bool {
+  // Adds a stat to `stat_map_`, returning whether it is newly pointed to.
+  auto add_stat = [this](StatType& stat) -> bool {
     if (!params_.shouldShowMetricWithoutFilter(stat)) {
       return false;
     }
@@ -229,28 +221,29 @@ template <class StatType> void StatsRequest::populateStatsFromScopes(const Scope
     if (params_.re2_filter_ && !params_.shouldShowMetricName(name)) {
       return false;
     }
-    // Scopes with the same prefix share their stats, so a stat can be visited once per scope. Hold
-    // it only once, but still replace a different entry of the same name, as before.
+    // Scopes with the same prefix share their stats, so a stat can be visited once per scope. A
+    // different entry of the same name is replaced.
     auto [iter, inserted] = stat_map_.try_emplace(name, &stat);
-    if (inserted) {
-      ++pending_stats_;
-      return true;
+    if (!inserted) {
+      StatType** existing = absl::get_if<StatType*>(&iter->second);
+      if (existing != nullptr && *existing == &stat) {
+        return false;
+      }
+      iter->second = &stat;
     }
-    StatType** existing = absl::get_if<StatType*>(&iter->second);
-    if (existing != nullptr && *existing == &stat) {
-      return false;
-    }
-    if (absl::holds_alternative<ScopeVec>(iter->second)) {
-      ++pending_stats_;
-    }
-    iter->second = &stat;
     return true;
   };
-  // `stat_map_` keeps only pointers to the stats, so hold references to them until all pending
-  // stats in `stat_map_` have been rendered. Otherwise eviction between chunks could free them
-  // before they are rendered; see `held_stats_`.
+  // `stat_map_` keeps only pointers to the stats. `scopes_` keeps them alive, unless their scope is
+  // evictable, in which case eviction between chunks could free them before they are rendered.
   for (const Stats::ConstScopeSharedPtr& scope : scope_vec) {
-    held_stats_.add<StatType>(*scope, accept_stat);
+    if (scope->evictable()) {
+      held_stats_.add<StatType>(*scope, add_stat);
+    } else {
+      scope->iterate(Stats::IterateFn<StatType>([&add_stat](StatType& stat) -> bool {
+        add_stat(stat);
+        return true;
+      }));
+    }
   }
 }
 

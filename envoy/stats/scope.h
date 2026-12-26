@@ -425,6 +425,12 @@ public:
   virtual SymbolTable& symbolTable() PURE;
 
   /**
+   * @return whether stats may be evicted from this scope while it is alive. If false, holding the
+   *         scope is enough to keep its stats alive. The default is conservative.
+   */
+  virtual bool evictable() const { return true; }
+
+  /**
    * Calls 'fn' for every counter in this scope. Implementations may hold a store
    * mutex while `fn` runs, so `fn` must not create or delete stats, and the
    * passed reference is valid only until `fn` returns. Iteration stops if `fn`

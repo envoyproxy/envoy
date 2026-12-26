@@ -264,17 +264,15 @@ TEST_F(StatsRequestTest, EvictionBetweenChunks) {
   EXPECT_THAT(data.toString(), testing::HasSubstr("scope.c99: 0"));
 }
 
-// Scopes with the same prefix share their stats, so the request visits each such stat once per
-// scope, but holds it only once.
-TEST_F(StatsRequestTest, OverlappingScopesHoldEachStatOnce) {
-  Stats::ScopeSharedPtr scope1 = store_.createScope("scope");
-  Stats::ScopeSharedPtr scope2 = store_.createScope("scope");
-  Stats::Counter& c1 = scope1->counterFromString("c1");
-  Stats::Counter& c2 = scope1->counterFromString("c2");
-  ASSERT_EQ(&c1, &scope2->counterFromString("c1"));
-  ASSERT_EQ(&c2, &scope2->counterFromString("c2"));
-  const uint32_t c1_scope_refs = c1.use_count();
-  const uint32_t c2_scope_refs = c2.use_count();
+// The request holds the scopes, so it takes no references to the stats of scopes that are not
+// evictable.
+TEST_F(StatsRequestTest, NonEvictableStatsAreNotHeldIndividually) {
+  store_.rootScope()->counterFromString("workers.watchdog_miss");
+  Stats::ScopeSharedPtr scope = store_.createScope("scope");
+  Stats::Counter& c1 = scope->counterFromString("c1");
+  Stats::Counter& c2 = scope->counterFromString("c2");
+  const uint32_t c1_refs = c1.use_count();
+  const uint32_t c2_refs = c2.use_count();
 
   std::unique_ptr<StatsRequest> request =
       makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
@@ -284,25 +282,54 @@ TEST_F(StatsRequestTest, OverlappingScopesHoldEachStatOnce) {
   Buffer::OwnedImpl data;
   ASSERT_TRUE(request->nextChunk(data));
   EXPECT_EQ("scope.c1: 0\n", data.toString());
-  // `scope.c2` is still pending in `stat_map_`, so both stats are held, each once rather than once
-  // per overlapping scope.
-  EXPECT_EQ(c1_scope_refs + 1, c1.use_count());
-  EXPECT_EQ(c2_scope_refs + 1, c2.use_count());
+  EXPECT_EQ(c1_refs, c1.use_count());
+  EXPECT_EQ(c2_refs, c2.use_count());
 
-  // Rendering the last pending stat drains `held_stats_` immediately.
-  Buffer::OwnedImpl data2;
-  ASSERT_TRUE(request->nextChunk(data2));
-  EXPECT_EQ("scope.c2: 0\n", data2.toString());
-  EXPECT_EQ(c1_scope_refs, c1.use_count());
-  EXPECT_EQ(c2_scope_refs, c2.use_count());
-  Buffer::OwnedImpl data3;
-  EXPECT_FALSE(request->nextChunk(data3));
+  // The request keeps the scope, and so its unrendered stats, alive after its owner releases it.
+  scope.reset();
+  while (request->nextChunk(data)) {
+  }
+  EXPECT_EQ("scope.c1: 0\nscope.c2: 0\nworkers.watchdog_miss: 0\n", data.toString());
+}
+
+// Scopes with the same prefix share their stats, so the request visits each such stat once per
+// scope. Stats of an evictable scope are held once, and survive eviction, whether or not a scope
+// that is not evictable has the same prefix.
+TEST_F(StatsRequestTest, OverlappingEvictableScopesHoldEachStatOnce) {
+  Stats::ScopeSharedPtr evictable1 = store_.rootScope()->createScope("scope", /*evictable=*/true);
+  Stats::ScopeSharedPtr evictable2 = store_.rootScope()->createScope("scope", /*evictable=*/true);
+  Stats::ScopeSharedPtr permanent = store_.createScope("scope");
+  Stats::Counter& c1 = evictable1->counterFromString("c1");
+  Stats::Counter& c2 = evictable1->counterFromString("c2");
+  Stats::Counter& c3 = evictable1->counterFromString("c3");
+  ASSERT_EQ(&c1, &evictable2->counterFromString("c1"));
+  ASSERT_EQ(&c2, &evictable2->counterFromString("c2"));
+  ASSERT_EQ(&c3, &permanent->counterFromString("c3"));
+  const uint32_t c1_refs = c1.use_count();
+  const uint32_t c2_refs = c2.use_count();
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  Buffer::OwnedImpl data;
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("scope.c1: 0\n", data.toString());
+  EXPECT_EQ(c1_refs + 1, c1.use_count());
+  EXPECT_EQ(c2_refs + 1, c2.use_count());
+
+  store_.evictUnused();
+  EXPECT_EQ(1, c2.use_count());
+  while (request->nextChunk(data)) {
+  }
+  EXPECT_EQ("scope.c1: 0\nscope.c2: 0\nscope.c3: 0\n", data.toString());
 }
 
 // Completing a request releases held stats when nextChunk() returns false, before the request
 // object itself is destroyed.
 TEST_F(StatsRequestTest, ReleasesHeldStatsOnCompletion) {
-  Stats::ScopeSharedPtr scope = store_.createScope("scope");
+  Stats::ScopeSharedPtr scope = store_.rootScope()->createScope("scope", /*evictable=*/true);
   Stats::Counter& counter = scope->counterFromString("c");
   Stats::Gauge& gauge = scope->gaugeFromString("g", Stats::Gauge::ImportMode::Accumulate);
   Stats::TextReadout& text_readout = scope->textReadoutFromString("t");
@@ -341,37 +368,6 @@ TEST_F(StatsRequestTest, ReleasesHeldStatsOnCompletion) {
     EXPECT_EQ(text_refs, text_readout.use_count());
     EXPECT_EQ(histogram_refs, histogram.use_count());
   }
-}
-
-// Once every expanded stat currently in `stat_map_` has been rendered, held references are
-// released before later scope prefixes are expanded.
-TEST_F(StatsRequestTest, DrainsHeldStatsBetweenDisjointPrefixes) {
-  Stats::ScopeSharedPtr scope_a = store_.createScope("a");
-  Stats::ScopeSharedPtr scope_b = store_.createScope("b");
-  Stats::Counter& counter_a = scope_a->counterFromString("c");
-  Stats::Counter& counter_b = scope_b->counterFromString("c");
-  const uint32_t refs_a = counter_a.use_count();
-  const uint32_t refs_b = counter_b.use_count();
-
-  std::unique_ptr<StatsRequest> request =
-      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
-  request->setChunkSize(1);
-  Http::TestResponseHeaderMapImpl response_headers;
-  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
-
-  Buffer::OwnedImpl chunk1;
-  ASSERT_TRUE(request->nextChunk(chunk1));
-  EXPECT_EQ("a.c: 0\n", chunk1.toString());
-  // All stats expanded from scope "a" have been rendered, so `counter_a` is already released.
-  EXPECT_EQ(refs_a, counter_a.use_count());
-  EXPECT_EQ(refs_b, counter_b.use_count());
-
-  Buffer::OwnedImpl chunk2;
-  ASSERT_TRUE(request->nextChunk(chunk2));
-  EXPECT_EQ("b.c: 0\n", chunk2.toString());
-  EXPECT_EQ(refs_b, counter_b.use_count());
-  Buffer::OwnedImpl chunk3;
-  EXPECT_FALSE(request->nextChunk(chunk3));
 }
 
 // Evictable stats of every type stay alive across chunks until rendered, and are released when the

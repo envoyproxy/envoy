@@ -80,6 +80,8 @@ public:
   TestScopeWrapper(Thread::MutexBasicLockable& lock, ScopeSharedPtr wrapped_scope, Store& store)
       : lock_(lock), wrapped_scope_(wrapped_scope), store_(store) {}
 
+  bool evictable() const override { return wrapped_scope_->evictable(); }
+
   ScopeSharedPtr createScopeWithTaggedName(absl::string_view base_name, TagStringViewSpan name_tags,
                                            absl::string_view tagged_name, bool evictable,
                                            const ScopeStatsLimitSettings& limits,

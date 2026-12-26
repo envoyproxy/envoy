@@ -316,6 +316,7 @@ private:
     }
 
     // Stats::Scope
+    bool evictable() const override { return evictable_; }
     // The legacy scope ignores name_tags/tagged_name: it joins parent's prefix + base_name as
     // before.
     Counter& counterFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
