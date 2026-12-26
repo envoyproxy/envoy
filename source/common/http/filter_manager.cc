@@ -1580,6 +1580,11 @@ void FilterManager::sendDirectLocalReply(
 
 void FilterManager::encode1xxHeaders(ActiveStreamEncoderFilter* filter,
                                      ResponseHeaderMap& headers) {
+  // If the downstream stream has been reset, the filters have been destroyed. Do not process any
+  // more frames.
+  if (state_.saw_downstream_reset_) {
+    return;
+  }
   filter_manager_callbacks_.resetIdleTimer();
   ASSERT(proxy_100_continue_);
   // The caller must guarantee that encode1xxHeaders() is invoked at most once.
@@ -1603,7 +1608,7 @@ void FilterManager::encode1xxHeaders(ActiveStreamEncoderFilter* filter,
 
     ENVOY_STREAM_LOG(trace, "encode 1xx continue headers called: filter={} status={}", *this,
                      (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
-    if (state_.encoder_filter_chain_aborted_) {
+    if (stopEncoderFilterChain()) {
       ENVOY_STREAM_LOG(trace,
                        "encode1xxHeaders filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
@@ -1637,6 +1642,10 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
   // See encodeHeaders() comments in envoy/http/filter.h for why the 1xx precondition holds.
   ASSERT(!CodeUtility::is1xx(Utility::getResponseStatus(headers)) ||
          Utility::getResponseStatus(headers) == enumToInt(Http::Code::SwitchingProtocols));
+  // See encode1xxHeaders().
+  if (state_.saw_downstream_reset_) {
+    return;
+  }
   filter_manager_callbacks_.resetIdleTimer();
   disarmRequestTimeout();
 
@@ -1659,7 +1668,7 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
       state_.filter_call_state_ |= FilterCallState::EndOfStream;
     }
     FilterHeadersStatus status = (*entry)->handle_->encodeHeaders(headers, (*entry)->end_stream_);
-    if (state_.encoder_filter_chain_aborted_) {
+    if (stopEncoderFilterChain()) {
       ENVOY_STREAM_LOG(trace,
                        "encodeHeaders filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
@@ -1692,7 +1701,7 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
       state_.filter_call_state_ |= FilterCallState::EncodeComplete;
       (*entry)->handle_->encodeComplete();
       state_.filter_call_state_ &= ~FilterCallState::EncodeComplete;
-      if (state_.encoder_filter_chain_aborted_) {
+      if (stopEncoderFilterChain()) {
         ENVOY_STREAM_LOG(trace,
                          "encodeComplete filter iteration aborted due to local reply: filter={}",
                          *this, (*entry)->filter_context_.config_name);
@@ -1744,6 +1753,10 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
 
 void FilterManager::encodeMetadata(ActiveStreamEncoderFilter* filter,
                                    MetadataMapPtr&& metadata_map_ptr) {
+  // See encode1xxHeaders().
+  if (state_.saw_downstream_reset_) {
+    return;
+  }
   filter_manager_callbacks_.resetIdleTimer();
 
   StreamEncoderFilters::Iterator entry =
@@ -1770,9 +1783,10 @@ void FilterManager::encodeMetadata(ActiveStreamEncoderFilter* filter,
                      (*entry)->filter_context_.config_name, static_cast<uint64_t>(status),
                      *metadata_map_ptr);
 
-    if (status == FilterMetadataStatus::StopIterationForLocalReply) {
-      // In case of a local reply, we do not continue encoding metadata. Metadata is not sent on to
-      // the client.
+    if (status == FilterMetadataStatus::StopIterationForLocalReply ||
+        state_.saw_downstream_reset_) {
+      // In case of a local reply or a downstream reset, we do not continue encoding metadata.
+      // Metadata is not sent on to the client.
       return;
     }
 
@@ -1869,6 +1883,10 @@ void FilterManager::addEncodedData(ActiveStreamEncoderFilter& filter, Buffer::In
 void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instance& data,
                                bool end_stream,
                                FilterIterationStartState filter_iteration_start_state) {
+  // See encode1xxHeaders().
+  if (state_.saw_downstream_reset_) {
+    return;
+  }
   filter_manager_callbacks_.resetIdleTimer();
 
   // Filter iteration may start at the current filter.
@@ -1918,7 +1936,7 @@ void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instan
       (*entry)->handle_->encodeComplete();
       state_.filter_call_state_ &= ~FilterCallState::EncodeComplete;
     }
-    if (state_.encoder_filter_chain_aborted_) {
+    if (stopEncoderFilterChain()) {
       ENVOY_STREAM_LOG(trace, "encodeData filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
       status = FilterDataStatus::StopIterationNoBuffer;
@@ -1960,6 +1978,10 @@ void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instan
 
 void FilterManager::encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTrailerMap& trailers,
                                    FilterIterationStartState filter_iteration_start_state) {
+  // See encode1xxHeaders().
+  if (state_.saw_downstream_reset_) {
+    return;
+  }
   filter_manager_callbacks_.resetIdleTimer();
 
   // Filter iteration may start at the current filter.
@@ -1991,7 +2013,7 @@ void FilterManager::encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTr
     }
     ENVOY_STREAM_LOG(trace, "encode trailers called: filter={} status={}", *this,
                      (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
-    if (state_.encoder_filter_chain_aborted_) {
+    if (stopEncoderFilterChain()) {
       ENVOY_STREAM_LOG(trace,
                        "encodeTrailers filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);

@@ -3695,6 +3695,12 @@ public:
     }
   }
 
+  // Mirrors the HCM, which destroys the filters as soon as it sees a downstream reset.
+  void downstreamReset() {
+    filter_manager_->onDownstreamReset();
+    filter_manager_->destroyFilters();
+  }
+
   RequestHeaderMapPtr request_headers_{
       new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
 };
@@ -3941,6 +3947,118 @@ TEST_F(FilterManagerEncodeLifecycleTest, SynchronousDestroyInEncodeSkipsEncodeCo
 
     driveEncodeThroughPhase(*chain.driver_decoder, phase);
   }
+}
+
+TEST_F(FilterManagerEncodeLifecycleTest, EncodeCallbacksSkippedAfterDownstreamReset) {
+  auto chain = setupTwoEncoderFilters();
+  EXPECT_CALL(*chain.second_filter, onDestroy());
+  EXPECT_CALL(*chain.first_filter, onDestroy());
+  downstreamReset();
+
+  // The strict encoder filters fail on any encode callback after onDestroy().
+  EXPECT_CALL(filter_manager_callbacks_, encode1xxHeaders(_)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, _)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, encodeMetadata(_)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, _)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, encodeTrailers(_)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, endStream()).Times(0);
+
+  StreamDecoderFilterCallbacks& callbacks = *chain.driver_decoder->callbacks_;
+  callbacks.encode1xxHeaders(
+      std::make_unique<TestResponseHeaderMapImpl>(TestResponseHeaderMapImpl{{":status", "100"}}));
+  callbacks.encodeHeaders(
+      std::make_unique<TestResponseHeaderMapImpl>(TestResponseHeaderMapImpl{{":status", "200"}}),
+      false, "upstream_response");
+  callbacks.encodeMetadata(std::make_unique<MetadataMap>(MetadataMap{{"key", "value"}}));
+  Buffer::OwnedImpl body("body");
+  callbacks.encodeData(body, false);
+  callbacks.encodeTrailers(std::make_unique<TestResponseTrailerMapImpl>(
+      TestResponseTrailerMapImpl{{"trailer", "value"}}));
+}
+
+TEST_F(FilterManagerEncodeLifecycleTest, DownstreamResetInEncodeCallbackStopsIteration) {
+  for (EncodePhase phase : {EncodePhase::Headers, EncodePhase::Data, EncodePhase::Trailers}) {
+    auto chain = setupTwoEncoderFilters();
+    // The strict second filter fails on any encode callback after onDestroy().
+    EXPECT_CALL(filter_manager_callbacks_, encodeData(_, _)).Times(0);
+    EXPECT_CALL(filter_manager_callbacks_, encodeTrailers(_)).Times(0);
+    EXPECT_CALL(filter_manager_callbacks_, endStream()).Times(0);
+    if (phase == EncodePhase::Headers) {
+      EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, _)).Times(0);
+    }
+
+    InSequence s;
+    if (phase == EncodePhase::Headers) {
+      EXPECT_CALL(*chain.first_filter, encodeHeaders(_, true))
+          .WillOnce([this](ResponseHeaderMap&, bool) {
+            downstreamReset();
+            return FilterHeadersStatus::Continue;
+          });
+    } else {
+      EXPECT_CALL(*chain.first_filter, encodeHeaders(_, false))
+          .WillOnce(Return(FilterHeadersStatus::Continue));
+      EXPECT_CALL(*chain.second_filter, encodeHeaders(_, false))
+          .WillOnce(Return(FilterHeadersStatus::Continue));
+      EXPECT_CALL(filter_manager_callbacks_,
+                  encodeHeaders(ContainsHeader(":status", "200"), false));
+      if (phase == EncodePhase::Data) {
+        EXPECT_CALL(*chain.first_filter, encodeData(_, true))
+            .WillOnce([this](Buffer::Instance&, bool) {
+              downstreamReset();
+              return FilterDataStatus::Continue;
+            });
+      } else {
+        EXPECT_CALL(*chain.first_filter, encodeTrailers(_)).WillOnce([this](ResponseTrailerMap&) {
+          downstreamReset();
+          return FilterTrailersStatus::Continue;
+        });
+      }
+    }
+    EXPECT_CALL(*chain.second_filter, onDestroy());
+    EXPECT_CALL(*chain.first_filter, onDestroy());
+
+    driveEncodeThroughPhase(*chain.driver_decoder, phase);
+  }
+}
+
+TEST_F(FilterManagerEncodeLifecycleTest, DownstreamResetInEncode1xxHeadersStopsIteration) {
+  auto chain = setupTwoEncoderFilters();
+  EXPECT_CALL(filter_manager_callbacks_, encode1xxHeaders(_)).Times(0);
+
+  InSequence s;
+  EXPECT_CALL(*chain.first_filter, encode1xxHeaders(_)).WillOnce([this](ResponseHeaderMap&) {
+    downstreamReset();
+    return Filter1xxHeadersStatus::Continue;
+  });
+  EXPECT_CALL(*chain.second_filter, onDestroy());
+  EXPECT_CALL(*chain.first_filter, onDestroy());
+
+  chain.driver_decoder->callbacks_->encode1xxHeaders(
+      std::make_unique<TestResponseHeaderMapImpl>(TestResponseHeaderMapImpl{{":status", "100"}}));
+}
+
+TEST_F(FilterManagerEncodeLifecycleTest, DownstreamResetInEncodeMetadataStopsIteration) {
+  auto chain = setupTwoEncoderFilters();
+  EXPECT_CALL(filter_manager_callbacks_, encodeMetadata(_)).Times(0);
+
+  InSequence s;
+  EXPECT_CALL(*chain.first_filter, encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*chain.second_filter, encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(ContainsHeader(":status", "200"), false));
+  EXPECT_CALL(*chain.first_filter, encodeMetadata(_)).WillOnce([this](MetadataMap&) {
+    downstreamReset();
+    return FilterMetadataStatus::Continue;
+  });
+  EXPECT_CALL(*chain.second_filter, onDestroy());
+  EXPECT_CALL(*chain.first_filter, onDestroy());
+
+  chain.driver_decoder->callbacks_->encodeHeaders(
+      std::make_unique<TestResponseHeaderMapImpl>(TestResponseHeaderMapImpl{{":status", "200"}}),
+      false, "upstream_response");
+  chain.driver_decoder->callbacks_->encodeMetadata(
+      std::make_unique<MetadataMap>(MetadataMap{{"key", "value"}}));
 }
 
 // Guards that EncodeComplete is active (and EncodeHeaders/EncodeData/EncodeTrailers are cleared)

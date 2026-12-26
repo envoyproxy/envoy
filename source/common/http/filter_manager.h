@@ -1398,7 +1398,12 @@ private:
     return state_.decoder_filter_chain_aborted_ || state_.saw_downstream_reset_;
   }
 
-  bool stopEncoderFilterChain() { return state_.encoder_filter_chain_aborted_; }
+  // Returns true if the encoder filter chain should not process any more frames.
+  // This includes cases where the chain was explicitly aborted (e.g., local reply)
+  // or where the downstream connection has been reset.
+  bool stopEncoderFilterChain() {
+    return state_.encoder_filter_chain_aborted_ || state_.saw_downstream_reset_;
+  }
 
   bool isTerminalDecoderFilter(const ActiveStreamDecoderFilter& filter) const;
 
