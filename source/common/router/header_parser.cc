@@ -184,62 +184,54 @@ void HeaderParser::evaluateHeaders(Http::HeaderMap& headers, const Formatter::Co
   // impact of code changes.
   //
   // A constant value is referenced where it lives in the configuration rather than copied. A
-  // formatted value is owned by formatted_values and referenced by index, since a view into that
-  // vector would not survive it growing.
+  // formatted value is owned by formatted_values, which is reserved up front so that it never
+  // grows and the views into it stay valid. Values are formatted in value_buffer first, which is
+  // reused so that a value made of several parts doesn't regrow a string for every header.
   struct PendingHeader {
     const Http::LowerCaseString& key_;
-    absl::string_view constant_value_;
-    std::optional<size_t> formatted_value_;
+    absl::string_view value_;
   };
   absl::InlinedVector<PendingHeader, 4> headers_to_add, headers_to_overwrite;
   absl::InlinedVector<std::string, 4> formatted_values;
+  formatted_values.reserve(headers_to_add_.size());
+  std::string value_buffer;
   for (const auto& [key, entry] : headers_to_add_) {
     if ((entry->append_action_ == HeaderValueOption::ADD_IF_ABSENT && !headers.get(key).empty()) ||
         (entry->append_action_ == HeaderValueOption::OVERWRITE_IF_EXISTS &&
          headers.get(key).empty())) {
       continue;
     }
-    absl::string_view value;
-    PendingHeader pending{key, {}, std::nullopt};
+    // The configured value is used as is if there is no stream to evaluate against, or if it is a
+    // constant, for which no formatter was built.
+    absl::string_view value = entry->original_value_;
     if (stream_info != nullptr && entry->formatter_ != nullptr) {
-      std::string& formatted = formatted_values.emplace_back();
-      entry->formatter_->formatTo(formatted, context, *stream_info);
-      value = formatted;
-      pending.formatted_value_ = formatted_values.size() - 1;
-    } else {
-      // Either there is no stream to evaluate against, or the configured value is a constant and
-      // no formatter was built for it.
-      value = entry->original_value_;
-      pending.constant_value_ = value;
+      value_buffer.clear();
+      entry->formatter_->formatTo(value_buffer, context, *stream_info);
+      value = formatted_values.emplace_back(value_buffer);
     }
     if (!value.empty() || entry->add_if_empty_) {
       switch (entry->append_action_) {
         PANIC_ON_PROTO_ENUM_SENTINEL_VALUES;
       case HeaderValueOption::APPEND_IF_EXISTS_OR_ADD:
       case HeaderValueOption::ADD_IF_ABSENT:
-        headers_to_add.push_back(pending);
+        headers_to_add.push_back({key, value});
         break;
       case HeaderValueOption::OVERWRITE_IF_EXISTS:
       case HeaderValueOption::OVERWRITE_IF_EXISTS_OR_ADD:
-        headers_to_overwrite.push_back(pending);
+        headers_to_overwrite.push_back({key, value});
         break;
       }
     }
   }
 
-  const auto value_of = [&formatted_values](const PendingHeader& header) -> absl::string_view {
-    return header.formatted_value_.has_value() ? formatted_values[*header.formatted_value_]
-                                               : header.constant_value_;
-  };
-
   // First overwrite all headers which need to be overwritten.
   for (const auto& header : headers_to_overwrite) {
-    headers.setReferenceKey(header.key_, value_of(header));
+    headers.setReferenceKey(header.key_, header.value_);
   }
 
   // Now add headers which should be added.
   for (const auto& header : headers_to_add) {
-    headers.addReferenceKey(header.key_, value_of(header));
+    headers.addReferenceKey(header.key_, header.value_);
   }
 }
 
