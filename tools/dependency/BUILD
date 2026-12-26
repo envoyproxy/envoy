@@ -349,3 +349,11 @@ build_test(
         ":api-deps-order",
     ],
 )
+
+py_test(
+    name = "prepare_hardened_abseil_test",
+    srcs = [
+        "prepare_hardened_abseil.py",
+        "prepare_hardened_abseil_test.py",
+    ],
+)
