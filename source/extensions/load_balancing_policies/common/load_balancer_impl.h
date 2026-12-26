@@ -529,8 +529,9 @@ public:
 protected:
   struct Scheduler {
     // EdfScheduler for weighted LB. The edf_ is only created when the source has 2 or more hosts
-    // and either their original weights differ or it was built during a slow start window. When
-    // not present, chooseHostOnce and peekAnotherHost fall back to the unweighted pick and peek.
+    // and either their original weights differ, it was built during a slow start window, or
+    // alwaysUseWeightedSelection() returns true. When not present, chooseHostOnce and
+    // peekAnotherHost fall back to the unweighted pick and peek.
     std::unique_ptr<EdfScheduler<Host>> edf_;
   };
 
@@ -556,6 +557,9 @@ private:
   friend class EdfLoadBalancerBasePeer;
   virtual void refreshHostSource(const HostsSource& source) PURE;
   virtual double hostWeight(const Host& host) const PURE;
+  // If true, weighted selection via hostWeight() is used even when all original host weights are
+  // equal and no hosts are in slow start.
+  virtual bool alwaysUseWeightedSelection() const { return false; }
   virtual HostConstSharedPtr unweightedHostPeek(const HostVector& hosts_to_use,
                                                 const HostsSource& source) PURE;
   virtual HostConstSharedPtr unweightedHostPick(const HostVector& hosts_to_use,

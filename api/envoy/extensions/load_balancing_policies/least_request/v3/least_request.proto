@@ -54,12 +54,12 @@ message LeastRequest {
   google.protobuf.UInt32Value choice_count = 1 [(validate.rules).uint32 = {gte: 2}];
 
   // The following formula is used to calculate the dynamic weights when hosts have different load
-  // balancing weights:
+  // balancing weights, or when this field is explicitly set:
   //
   // ``weight = load_balancing_weight / (active_requests + 1)^active_request_bias``
   //
   // The larger the active request bias is, the more aggressively active requests will lower the
-  // effective weight when all host weights are not equal.
+  // effective weight.
   //
   // ``active_request_bias`` must be greater than or equal to 0.0.
   //
@@ -74,8 +74,26 @@ message LeastRequest {
   // host sets changes, e.g., whenever there is a host membership update or a host load balancing
   // weight change.
   //
-  // .. note::
-  //   This setting only takes effect if all host weights are not equal.
+  // .. attention::
+  //   Explicitly setting this field, even to the default value of 1.0, changes how hosts are
+  //   selected when all host weights are equal:
+  //
+  //   * If this field is set, hosts are always selected using the dynamic weights above, whether
+  //     or not all host weights are equal. In this mode
+  //     :ref:`selection_method <envoy_v3_api_field_extensions.load_balancing_policies.least_request.v3.LeastRequest.selection_method>`
+  //     and
+  //     :ref:`choice_count <envoy_v3_api_field_extensions.load_balancing_policies.least_request.v3.LeastRequest.choice_count>`
+  //     are not used.
+  //   * If this field is not set, the dynamic weights above are only used when host weights are
+  //     not all equal, with a bias of 1.0. When all host weights are equal, the Least Request Load
+  //     Balancer falls back to the configured
+  //     :ref:`selection_method <envoy_v3_api_field_extensions.load_balancing_policies.least_request.v3.LeastRequest.selection_method>`.
+  //
+  //   Previously this field was ignored when all host weights were equal. That behavior can be
+  //   temporarily restored by setting the runtime guard
+  //   ``envoy.reloadable_features.least_request_lb_active_request_bias_forces_weighted`` to
+  //   ``false``. Like the bias value itself, the runtime guard is only read when one of the Load
+  //   Balancer's host sets changes, so a change to it takes effect on the next host set update.
   config.core.v3.RuntimeDouble active_request_bias = 2;
 
   // Configuration for slow start mode.
