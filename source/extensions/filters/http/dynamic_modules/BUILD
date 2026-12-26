@@ -14,6 +14,7 @@ envoy_cc_library(
     srcs = ["filter_config.cc"],
     hdrs = ["filter_config.h"],
     deps = [
+        "//envoy/event:dispatcher_thread_deletable",
         "//envoy/secret:secret_manager_interface",
         "//envoy/secret:secret_provider_interface",
         "//envoy/server/overload:load_shed_point_interface",

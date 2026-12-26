@@ -3629,8 +3629,6 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterPerRouteConfigDestroyedOnMainTh
       newDynamicModule(testSharedObjectPath("http_integration_test", GetParam()), false);
   EXPECT_OK(dynamic_module);
 
-  ON_CALL(context.dispatcher_, isThreadSafe()).WillByDefault(testing::Return(false));
-
   auto config_or_status =
       Envoy::Extensions::DynamicModules::HttpFilters::newDynamicModuleHttpPerRouteConfig(
           filter_name, "router config", std::move(dynamic_module.value()),
@@ -3638,16 +3636,132 @@ TEST_P(DynamicModuleHttpLanguageTests, HttpFilterPerRouteConfigDestroyedOnMainTh
   EXPECT_OK(config_or_status);
   auto config = std::move(config_or_status.value());
 
-  Event::PostCb posted;
-  EXPECT_CALL(context.dispatcher_, post(_)).WillOnce([&posted](Event::PostCb callback) {
-    posted = std::move(callback);
-  });
-  config.reset();
-  ASSERT_TRUE(posted != nullptr);
+  Event::DispatcherThreadDeletableConstPtr deletable;
+  EXPECT_CALL(context.dispatcher_, deleteInDispatcherThread(_))
+      .WillOnce([&deletable](Event::DispatcherThreadDeletableConstPtr config_to_delete) {
+        deletable = std::move(config_to_delete);
+      });
+  std::thread worker([&config]() { config.reset(); });
+  worker.join();
+  ASSERT_NE(nullptr, deletable);
 
-  // Running the posted callback invokes the module's destroy hook on the main thread and then
+  // Deleting the configuration invokes the module's destroy hook on the main thread and then
   // unloads the module.
-  posted();
+  deletable.reset();
+}
+
+// The configuration bytes of the http_per_route_config_destroy_callback module, which calls the
+// function pointer from its destroy hook.
+struct PerRouteConfigDestroyRecorder {
+  void (*on_destroy)(const void*) = [](const void* config) {
+    static_cast<const PerRouteConfigDestroyRecorder*>(config)->destroy_threads->push_back(
+        std::this_thread::get_id());
+  };
+  std::vector<std::thread::id>* destroy_threads;
+};
+
+// The server joins its workers after the main loop has exited, so the main dispatcher never runs
+// again and only its shutdown can run the destroy hook of a configuration that a worker releases.
+TEST(HttpFilter, PerRouteConfigReleasedOnAWorkerIsDestroyedAtShutdown) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("main_thread");
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  auto dynamic_module =
+      newDynamicModule(testSharedObjectPath("http_per_route_config_destroy_callback", "c"), false);
+  ASSERT_OK(dynamic_module);
+
+  std::vector<std::thread::id> destroy_threads;
+  PerRouteConfigDestroyRecorder recorder{.destroy_threads = &destroy_threads};
+  auto config_or_status = newDynamicModuleHttpPerRouteConfig(
+      "filter", absl::string_view(reinterpret_cast<const char*>(&recorder), sizeof(recorder)),
+      std::move(dynamic_module.value()), *main_dispatcher);
+  ASSERT_OK(config_or_status);
+  auto config = std::move(config_or_status.value());
+
+  std::thread worker([&config]() { config.reset(); });
+  worker.join();
+  EXPECT_TRUE(destroy_threads.empty());
+  main_dispatcher->shutdown();
+  EXPECT_THAT(destroy_threads, ElementsAre(std::this_thread::get_id()));
+}
+
+// Records the thread of each teardown step of a configuration that has a callout in flight.
+class DynamicModuleHttpFilterConfigReleaseTest : public testing::Test {
+public:
+  using TeardownSteps = std::vector<std::pair<std::string, std::thread::id>>;
+
+  void SetUp() override {
+    ON_CALL(context_, mainThreadDispatcher()).WillByDefault(testing::ReturnRef(*main_dispatcher_));
+    ON_CALL(context_, clusterManager()).WillByDefault(testing::ReturnRef(cluster_manager_));
+    ON_CALL(cluster_manager_, getThreadLocalCluster(_)).WillByDefault(testing::Return(&cluster_));
+    EXPECT_CALL(cluster_.async_client_, send_(_, _, _)).WillOnce(testing::Return(&request_));
+    EXPECT_CALL(request_, cancel()).WillOnce([this]() {
+      teardown_steps_.emplace_back("cancel", std::this_thread::get_id());
+    });
+
+    auto config_or_status = makeNoOpConfig(context_, *stats_store_.rootScope());
+    ASSERT_OK(config_or_status);
+    config_ = std::move(config_or_status.value());
+    config_->in_module_config_ = &teardown_steps_;
+    config_->on_http_filter_config_destroy_ =
+        [](envoy_dynamic_module_type_http_filter_config_module_ptr in_module_config) {
+          static_cast<TeardownSteps*>(const_cast<void*>(in_module_config))
+              ->emplace_back("destroy", std::this_thread::get_id());
+        };
+
+    uint64_t callout_id = 0;
+    auto message = std::make_unique<Http::RequestMessageImpl>(
+        Http::RequestHeaderMapPtr{new Http::TestRequestHeaderMapImpl{
+            {":method", "GET"}, {":path", "/"}, {":authority", "host"}}});
+    ASSERT_EQ(envoy_dynamic_module_type_http_callout_init_result_Success,
+              config_->sendHttpCallout(&callout_id, "cluster", std::move(message), 1000));
+  }
+
+  void releaseOnWorker() {
+    std::thread worker([this]() { config_.reset(); });
+    worker.join();
+  }
+
+  void expectTornDownOnThisThread() {
+    EXPECT_THAT(teardown_steps_, ElementsAre(testing::Pair("destroy", std::this_thread::get_id()),
+                                             testing::Pair("cancel", std::this_thread::get_id())));
+  }
+
+  TeardownSteps teardown_steps_;
+  NiceMock<Upstream::MockClusterManager> cluster_manager_;
+  NiceMock<Upstream::MockThreadLocalCluster> cluster_;
+  NiceMock<Http::MockAsyncClientRequest> request_{&cluster_.async_client_};
+  Stats::IsolatedStoreImpl stats_store_;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  // A configuration that the dispatcher still holds is destroyed with it, while the mocks that the
+  // teardown calls are alive.
+  Api::ApiPtr api_{Api::createApiForTest()};
+  Event::DispatcherPtr main_dispatcher_{api_->allocateDispatcher("main_thread")};
+  DynamicModuleHttpFilterConfigSharedPtr config_;
+};
+
+// A stream that outlives an ECDS update releases the replaced configuration on its worker, while
+// the callouts of the configuration belong to the main thread.
+TEST_F(DynamicModuleHttpFilterConfigReleaseTest, WorkerReleaseIsTornDownOnMainThread) {
+  releaseOnWorker();
+  EXPECT_TRUE(teardown_steps_.empty());
+  main_dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  expectTornDownOnThisThread();
+}
+
+// The server joins its workers after the main loop has exited, so the main dispatcher never runs
+// again and only its shutdown can tear the configuration down.
+TEST_F(DynamicModuleHttpFilterConfigReleaseTest, WorkerReleaseIsTornDownAtShutdown) {
+  releaseOnWorker();
+  EXPECT_TRUE(teardown_steps_.empty());
+  main_dispatcher_->shutdown();
+  expectTornDownOnThisThread();
+}
+
+// The main thread tears the configuration down at once, without a turn of its event loop.
+TEST_F(DynamicModuleHttpFilterConfigReleaseTest, MainThreadReleaseIsTornDownAtOnce) {
+  config_.reset();
+  expectTornDownOnThisThread();
 }
 
 TEST(HttpFilter, HeaderMapGetter) {
