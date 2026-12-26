@@ -59,7 +59,7 @@ impl HttpContext for TestStream {
 
       match self.dispatch_http_call(
         "cluster",
-        vec![(":method", "POST"), (":path", "/"), (":authority", "foo")],
+        vec![(":method", "POST"), (":path", "/"), (":authority", "foo"), ("b3", "plugin")],
         Some(b"hello world"),
         vec![("trail", "cow")],
         Duration::from_secs(5),

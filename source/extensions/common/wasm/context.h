@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "envoy/access_log/access_log.h"
@@ -296,6 +297,17 @@ protected:
   void addAfterVmCallAction(std::function<void()> f);
   void onCloseTCP();
 
+  // Returns the active tracing span of the stream that is making an HTTP or gRPC call, to be used
+  // as the parent of the span created for it. The calls are dispatched on the root context, so the
+  // stream is looked up from the context executing in the VM. Returns nullptr if tracing is
+  // disabled by the runtime feature, if the caller has no HTTP stream (e.g. root and network
+  // contexts), or if the request is not traced.
+  Tracing::Span* parentSpanForAsyncCall();
+
+  // The sampling decision of the span created for an HTTP or gRPC call: empty to inherit the one of
+  // the parent span, or false if ``emit_client_span`` is disabled.
+  std::optional<bool> sampledForAsyncCall() const;
+
   struct AsyncClientHandler : public Http::AsyncClient::Callbacks {
     // Http::AsyncClient::Callbacks
     void onSuccess(const Http::AsyncClient::Request&,
@@ -431,6 +443,9 @@ protected:
 
   // Only available (non-nullptr) during grpcCall and grpcStream.
   Http::RequestHeaderMapPtr grpc_initial_metadata_;
+  // True if the pending gRPC call or stream creates a span, in which case the gRPC client injects
+  // the trace context in the initial metadata before it is merged with ``grpc_initial_metadata_``.
+  bool grpc_initial_metadata_traced_{false};
 
   // Access log state.
   bool access_log_phase_ = false;

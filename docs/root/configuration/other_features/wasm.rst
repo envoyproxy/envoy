@@ -48,3 +48,31 @@ adds up the instances of all workers, each sampled the last time the plugin was 
 instances, so each of them reports the full size of the shared instances, and the sum over plugins
 can exceed ``wasm.<runtime>.memory_size``. ``wasm.<runtime>.memory_size`` counts every instance
 once, including the ones that serve no requests, and is the total memory used by the runtime.
+
+Tracing of HTTP and gRPC calls
+------------------------------
+
+When tracing is enabled for a request, the HTTP and gRPC calls that an HTTP Wasm filter makes while
+processing it (``proxy_http_call`` and ``proxy_grpc_call``) are traced. gRPC streams (``proxy_grpc_stream``) are not
+traced. Each call
+creates an egress span, named ``async <cluster> egress`` for HTTP calls and
+``async <service>.<method> egress`` for gRPC calls, as a child of the active span of the request. The trace
+context is also injected in the headers of the call, so that the upstream can continue the trace. Calls made
+outside of a request, for example from the root context, are not traced.
+
+For traced gRPC calls, the trace context headers supplied by the plugin in the initial metadata are
+dropped when Envoy injects a header of the same name. Any other headers or initial metadata supplied by the plugin
+are preserved.
+
+The span can be disabled with
+:ref:`emit_client_span <envoy_v3_api_field_extensions.wasm.v3.PluginConfig.emit_client_span>`, in which case
+the span is not exported but the trace context is still propagated.
+
+.. note::
+
+  The span is suppressed by marking it as not sampled. With tracers that store the sampling decision for the
+  whole trace rather than per span, such as the Datadog tracer, this also changes the sampling decision of the
+  rest of the trace. Do not disable the span with such tracers if the request trace must still be exported.
+
+Tracing of these calls can be reverted altogether with the runtime flag
+``envoy.reloadable_features.wasm_emit_client_span``.
