@@ -888,7 +888,7 @@ private:
 
 /**
  * Specialized PrioritySetImpl designed for the main thread. It will update and maintain the read
- * only cross priority host map when the host set changes.
+ * only cross priority host map when the host set changes or a host's address changes in place.
  */
 class MainPrioritySetImpl : public PrioritySetImpl, public Logger::Loggable<Logger::Id::upstream> {
 public:
@@ -908,6 +908,26 @@ public:
    * over from the flat map, so this is only honored before any host has been added.
    */
   void usePersistentCrossPriorityHostMap();
+
+  /**
+   * Updates the cross priority host map for a host of this priority set whose address changed in
+   * place, such as a logical host after setNewAddresses(). The host leaves its old address as a
+   * removal would and takes its current one as an add would, so the old address loses its entry
+   * only when the host held it, and the host gets the new address only when no other host holds
+   * it. This publishes no host update, so workers see the change with the next one. Call it on the
+   * main thread, after the change and outside a batch update.
+   * @param host the host whose address changed, which must be in this priority set.
+   * @param old_address the address the host had before the change, null for a host that had none.
+   */
+  void updateCrossPriorityHostAddress(const HostSharedPtr& host,
+                                      const Network::Address::InstanceConstSharedPtr& old_address);
+
+  /**
+   * @return the host that holds the address in the cross priority host map, counting changes not
+   * yet published, or null. Unlike crossPriorityHostMap(), this publishes no snapshot, so on the
+   * flat backing it does not make the next change copy the map. Call it on the main thread.
+   */
+  HostSharedPtr findCrossPriorityHost(absl::string_view address) const;
 
 protected:
   void updateCrossPriorityHostMap(uint32_t priority, const HostVector& hosts_added,

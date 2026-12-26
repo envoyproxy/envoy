@@ -28,6 +28,7 @@
 #include "test/test_common/test_runtime.h"
 
 using testing::_;
+using testing::AnyNumber;
 using testing::AtLeast;
 using testing::DoAll;
 using testing::InSequence;
@@ -389,6 +390,105 @@ TEST_F(ClusterTest, BasicFlow) {
   EXPECT_EQ(nullptr, lb_->chooseHost(setHostAndReturnContext("host1:0")).host);
 }
 
+// An address change updates the host in place, so its cross priority host map entry moves with it,
+// and once the host is removed a new host at its first address takes that entry.
+TEST_F(ClusterTest, InPlaceAddressChangeMovesCrossPriorityHostMapEntry) {
+  initialize(default_yaml_config_, false);
+  makeTestHost("host1:0", "1.2.3.4");
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(AnyNumber());
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  const Upstream::HostSharedPtr first =
+      cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  updateTestHostAddress("host1:0", "2.3.4.5");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  ASSERT_EQ(first, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+  EXPECT_EQ(first, cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0"));
+
+  update_callbacks_->onDnsHostRemove("host1:0");
+  EXPECT_TRUE(cluster_->prioritySet().crossPriorityHostMap()->empty());
+
+  makeTestHost("host2:0", "1.2.3.4");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0],
+            cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+}
+
+// A host without an entry, because another hostname resolved to its address first, takes the entry
+// of the free address it changes to in place.
+TEST_F(ClusterTest, InPlaceAddressChangeOfHostWithoutEntryTakesFreeAddress) {
+  initialize(default_yaml_config_, false);
+  makeTestHost("host1:0", "1.2.3.4");
+  makeTestHost("host2:0", "1.2.3.4");
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(AnyNumber());
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  const Upstream::HostVector& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(2UL, hosts.size());
+  const Upstream::HostSharedPtr host1 = hosts[0]->hostname() == "host1:0" ? hosts[0] : hosts[1];
+  const Upstream::HostSharedPtr host2 = hosts[0]->hostname() == "host2:0" ? hosts[0] : hosts[1];
+  ASSERT_EQ(host1, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+
+  updateTestHostAddress("host2:0", "2.3.4.5");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  EXPECT_EQ(host1, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+  EXPECT_EQ(host2, cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0"));
+}
+
+// A proxied host has no address, and another DNS result for it updates it in place.
+TEST_F(ClusterTest, InPlaceUpdateOfHostWithoutAddress) {
+  initialize(default_yaml_config_, false);
+  makeTestHost("host1:80", "1.2.3.4");
+  auto host_info = host_map_["host1:80"];
+  host_info->address_.reset();
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:80", host_info));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:80", host_info));
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  const Upstream::HostSharedPtr host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  EXPECT_EQ(nullptr, host->address());
+
+  // A later resolution gives the host an address, which it takes in the map.
+  updateTestHostAddress("host1:80", "1.2.3.4");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:80", host_info));
+  EXPECT_EQ(1, cluster_->prioritySet().crossPriorityHostMap()->size());
+  EXPECT_EQ(host, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+}
+
+// A queued removal of a proxied host without an address stays queued when another host's address
+// changes in place.
+TEST_F(ClusterTest, CoalescedInPlaceAddressChangeKeepsRemovalOfHostWithoutAddressQueued) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:80", "1.2.3.4");
+  makeTestHost("host2:0", "2.3.4.5");
+  host_map_["host1:80"]->address_.reset();
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(2), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:80", host_map_["host1:80"]));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  const Upstream::HostSharedPtr host2 =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0");
+  ASSERT_NE(nullptr, host2);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
+  update_callbacks_->onDnsHostRemove("host1:80");
+  updateTestHostAddress("host2:0", "3.4.5.6");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  testing::Mock::VerifyAndClearExpectations(this);
+  EXPECT_TRUE(host_update_flush_->enabled_);
+  EXPECT_EQ(host2, cluster_->prioritySet().crossPriorityHostMap()->findHost("3.4.5.6:0"));
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(0), SizeIs(1)));
+  host_update_flush_->invokeCallback();
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(host2, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
+}
+
 // With coalescing, several DNS results in one loop pass publish one host-set update.
 TEST_F(ClusterTest, CoalescedAddsPublishOnce) {
   initialize(default_yaml_config_, false, true);
@@ -413,6 +513,202 @@ TEST_F(ClusterTest, CoalescedAddsPublishOnce) {
   EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(3), SizeIs(0)));
   host_update_flush_->invokeCallback();
   EXPECT_EQ(3UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+}
+
+// A host whose address changes in place before its add is published gets no cross priority host
+// map entry until the publish, which adds it at its current address.
+TEST_F(ClusterTest, CoalescedInPlaceAddressChangeBeforePublish) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
+  updateTestHostAddress("host1:0", "2.3.4.5");
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
+  EXPECT_TRUE(cluster_->prioritySet().crossPriorityHostMap()->empty());
+  testing::Mock::VerifyAndClearExpectations(this);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
+  host_update_flush_->invokeCallback();
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+  EXPECT_EQ(cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0],
+            cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0"));
+}
+
+// A host whose address changes in place to the address of a host whose removal is still queued
+// takes that address, since the queued removal is published first.
+TEST_F(ClusterTest, CoalescedInPlaceAddressChangeOntoAddressOfQueuedRemoval) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  makeTestHost("host2:0", "2.3.4.5");
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(2), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  const Upstream::HostSharedPtr host2 =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0");
+  ASSERT_NE(nullptr, host2);
+
+  // The publish carries the host away from its old address, so workers do not find it there.
+  Upstream::HostLookupMapConstSharedPtr published;
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(0), SizeIs(1)))
+      .WillOnce([&](const auto&, const auto&) {
+        published = cluster_->prioritySet().crossPriorityHostMap();
+      });
+  update_callbacks_->onDnsHostRemove("host1:0");
+  updateTestHostAddress("host2:0", "1.2.3.4");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  testing::Mock::VerifyAndClearExpectations(this);
+  EXPECT_FALSE(host_update_flush_->enabled_);
+  ASSERT_NE(nullptr, published);
+  EXPECT_TRUE(published->empty());
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(1, cluster_->prioritySet().crossPriorityHostMap()->size());
+  EXPECT_EQ(host2, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+}
+
+// A host whose address changes in place onto the address of a queued removal does not take it when
+// a queued add at that address takes it first.
+TEST_F(ClusterTest, CoalescedInPlaceAddressChangeOntoAddressOfQueuedRemovalAndAdd) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  makeTestHost("host2:0", "2.3.4.5");
+  makeTestHost("host3:0", "1.2.3.4");
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(2), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  const Upstream::HostSharedPtr host2 =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0");
+  ASSERT_NE(nullptr, host2);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(1)));
+  update_callbacks_->onDnsHostRemove("host1:0");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host3:0", host_map_["host3:0"]));
+  updateTestHostAddress("host2:0", "1.2.3.4");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  testing::Mock::VerifyAndClearExpectations(this);
+  EXPECT_FALSE(host_update_flush_->enabled_);
+  ASSERT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  const Upstream::HostSharedPtr holder =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0");
+  ASSERT_NE(nullptr, holder);
+  EXPECT_EQ("host3:0", holder->hostname());
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0"));
+  EXPECT_EQ(1, cluster_->prioritySet().crossPriorityHostMap()->size());
+}
+
+// A queued removal of a host at another address stays queued when a host's address changes in
+// place, so the pass still publishes once.
+TEST_F(ClusterTest, CoalescedInPlaceAddressChangeKeepsUnrelatedRemovalQueued) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  makeTestHost("host2:0", "2.3.4.5");
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(2), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  const Upstream::HostSharedPtr host2 =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0");
+  ASSERT_NE(nullptr, host2);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
+  update_callbacks_->onDnsHostRemove("host1:0");
+  updateTestHostAddress("host2:0", "3.4.5.6");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  EXPECT_EQ(host2, cluster_->prioritySet().crossPriorityHostMap()->findHost("3.4.5.6:0"));
+  testing::Mock::VerifyAndClearExpectations(this);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(0), SizeIs(1)));
+  host_update_flush_->invokeCallback();
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+  EXPECT_EQ(host2, cluster_->prioritySet().crossPriorityHostMap()->findHost("3.4.5.6:0"));
+}
+
+// A queued removal of a host at the new address that does not hold the address stays queued, since
+// publishing it frees nothing. Each move reads the holder without publishing a snapshot, so moves
+// onto that address do not make each next change copy the map.
+TEST_F(ClusterTest, CoalescedInPlaceAddressChangeKeepsRemovalOfNonHolderQueued) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  makeTestHost("host2:0", "2.3.4.5");
+  makeTestHost("host3:0", "1.2.3.4");
+  makeTestHost("host4:0", "3.4.5.6");
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  const Upstream::HostSharedPtr host1 =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0");
+  ASSERT_NE(nullptr, host1);
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(3), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host3:0", host_map_["host3:0"]));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host4:0", host_map_["host4:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  const Upstream::HostLookupMapConstSharedPtr published =
+      cluster_->prioritySet().crossPriorityHostMap();
+  ASSERT_EQ(host1, published->findHost("1.2.3.4:0"));
+  const long published_refs = published.use_count();
+
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
+  update_callbacks_->onDnsHostRemove("host3:0");
+  for (const std::string host : {"host2:0", "host4:0"}) {
+    updateTestHostAddress(host, "1.2.3.4");
+    EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate(host, host_map_[host]));
+    // The priority set still holds the snapshot published before the moves.
+    EXPECT_EQ(published_refs, published.use_count());
+  }
+  testing::Mock::VerifyAndClearExpectations(this);
+  EXPECT_TRUE(host_update_flush_->enabled_);
+  EXPECT_EQ(1, cluster_->prioritySet().crossPriorityHostMap()->size());
+  EXPECT_EQ(host1, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(0), SizeIs(1)));
+  host_update_flush_->invokeCallback();
+  EXPECT_EQ(3UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(1, cluster_->prioritySet().crossPriorityHostMap()->size());
+  EXPECT_EQ(host1, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+}
+
+// A DNS result that keeps a host's address leaves a queued removal of the host holding that address
+// queued, since the host cannot take an address it already sits at.
+TEST_F(ClusterTest, CoalescedUpdateWithUnchangedAddressKeepsRemovalQueued) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  makeTestHost("host2:0", "1.2.3.4");
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  const Upstream::HostSharedPtr host1 =
+      cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0");
+  ASSERT_NE(nullptr, host1);
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
+  update_callbacks_->onDnsHostRemove("host1:0");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  testing::Mock::VerifyAndClearExpectations(this);
+  EXPECT_TRUE(host_update_flush_->enabled_);
+  EXPECT_EQ(host1, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(0), SizeIs(1)));
+  host_update_flush_->invokeCallback();
 }
 
 // A host added and removed in the same pass is published only as removed, so workers drain any

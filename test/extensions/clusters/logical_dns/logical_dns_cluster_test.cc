@@ -1139,6 +1139,9 @@ TEST_P(LogicalDnsImplementationsTest, LogicalDnsUpdatesEntireAddressList) {
     actual_addresses.push_back(addr->asString());
   }
   EXPECT_THAT(actual_addresses, ::testing::UnorderedElementsAreArray(expected_addresses));
+  // The primary address did not change, so the host keeps its cross priority host map entry.
+  EXPECT_EQ(logical_host,
+            cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.1:443"));
 }
 
 TEST_P(LogicalDnsImplementationsTest, AddressChangeUpdatesHostInPlaceByDefault) {
@@ -1185,6 +1188,10 @@ TEST_P(LogicalDnsImplementationsTest, AddressChangeUpdatesHostInPlaceByDefault) 
   EXPECT_EQ(original_host, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
   EXPECT_EQ("127.0.0.2:443", original_host->address()->asString());
   EXPECT_EQ(2UL, original_host->addressListOrNull()->size());
+  // The cross priority host map follows the host to its new address.
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.1:443"));
+  EXPECT_EQ(original_host,
+            cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.2:443"));
 }
 
 TEST_F(LogicalDnsClusterTest, AddressChangeReplacesHostWhenSkipDrainingDisabled) {

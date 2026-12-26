@@ -26,7 +26,9 @@ public:
 
   /**
    * Sets new addresses. This can be called dynamically during operation, and
-   * is thread-safe.
+   * is thread-safe. A cluster whose host is in its main priority set then calls
+   * MainPrioritySetImpl::updateCrossPriorityHostAddress() on the main thread so that the cross
+   * priority host map follows the new address.
    *
    * TODO: the health checker only gets the first address in the list and will
    * not walk the full happy eyeballs list. We should eventually fix this.

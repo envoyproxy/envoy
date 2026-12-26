@@ -274,6 +274,8 @@ absl::Status Cluster::addOrUpdateHost(
     const Extensions::Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info,
     Upstream::HostVector& hosts_added, Upstream::HostVector& hosts_removed) {
   Upstream::LogicalHostSharedPtr emplaced_host;
+  Upstream::LogicalHostSharedPtr moved_host;
+  Network::Address::InstanceConstSharedPtr old_address;
   {
     absl::WriterMutexLock lock{host_map_lock_};
 
@@ -287,7 +289,7 @@ absl::Status Cluster::addOrUpdateHost(
     if (host_map_it != host_map_.end()) {
       ASSERT(host_info == host_map_it->second.shared_host_info_);
       if (skip_draining_on_resolution_) {
-        // If we only have an address change, we can do that swap inline without any other updates.
+        // If we only have an address change, we can do that swap inline without replacing the host.
         // The appropriate R/W locking is in place to allow this. The details of this locking are:
         //  - Hosts are not thread local, they are global.
         //  - We take a read lock when reading the address and a write lock when changing it.
@@ -304,32 +306,60 @@ absl::Status Cluster::addOrUpdateHost(
         //                     cluster would create multiple logical hosts based on those addresses.
         //                     We will leave this is a follow up depending on need.
         ENVOY_LOG(debug, "updating dfproxy cluster host address '{}'", host);
-        host_map_it->second.logical_host_->setNewAddresses(
-            host_info->address(), host_info->addressList(), dummy_lb_endpoint_);
-        return absl::OkStatus();
+        moved_host = host_map_it->second.logical_host_;
+        old_address = moved_host->address();
+        moved_host->setNewAddresses(host_info->address(), host_info->addressList(),
+                                    dummy_lb_endpoint_);
+      } else {
+        ENVOY_LOG(debug, "replacing dfproxy cluster host '{}' on address change", host);
       }
-      ENVOY_LOG(debug, "replacing dfproxy cluster host '{}' on address change", host);
     } else {
       ENVOY_LOG(debug, "adding new dfproxy cluster host '{}'", host);
     }
 
-    auto host_or_error = Upstream::LogicalHost::create(
-        info(), std::string{host}, host_info->address(), host_info->addressList(),
-        dummy_locality_lb_endpoint_, dummy_lb_endpoint_, nullptr);
-    RETURN_IF_NOT_OK_REF(host_or_error.status());
+    if (moved_host == nullptr) {
+      auto host_or_error = Upstream::LogicalHost::create(
+          info(), std::string{host}, host_info->address(), host_info->addressList(),
+          dummy_locality_lb_endpoint_, dummy_lb_endpoint_, nullptr);
+      RETURN_IF_NOT_OK_REF(host_or_error.status());
 
-    if (host_map_it != host_map_.end()) {
-      // Publish the replaced host as removed so that workers drain its connection pools. The
-      // replacement is only done after the new host is successfully created, so a creation
-      // failure leaves the existing host in place.
-      hosts_removed.emplace_back(host_map_it->second.logical_host_);
-      host_map_.erase(host_map_it);
+      if (host_map_it != host_map_.end()) {
+        // Publish the replaced host as removed so that workers drain its connection pools. The
+        // replacement is only done after the new host is successfully created, so a creation
+        // failure leaves the existing host in place.
+        hosts_removed.emplace_back(host_map_it->second.logical_host_);
+        host_map_.erase(host_map_it);
+      }
+      emplaced_host =
+          host_map_
+              .try_emplace(host, host_info,
+                           std::shared_ptr<Upstream::LogicalHost>(host_or_error->release()))
+              .first->second.logical_host_;
     }
-    emplaced_host =
-        host_map_
-            .try_emplace(host, host_info,
-                         std::shared_ptr<Upstream::LogicalHost>(host_or_error->release()))
-            .first->second.logical_host_;
+  }
+
+  if (moved_host != nullptr) {
+    // A host whose add is still queued is not in the priority set yet, and its add uses its current
+    // address. Updating the cross priority host map can copy that map, so it runs once the host map
+    // lock that worker host lookups take is released. It runs on the main thread, as this function
+    // does.
+    if (!pending_hosts_added_.contains(Upstream::HostSharedPtr{moved_host})) {
+      priority_set_.updateCrossPriorityHostAddress(moved_host, old_address);
+      // When the host that holds the new address has a queued removal, the queued host updates are
+      // published now, so that this host can take the address that removal frees unless a queued
+      // add takes it first. The publish carries the host away from its old address but not to its
+      // new one, which workers see with the next update. Neither a proxied host, which has no
+      // address, nor a host whose primary address did not change publishes early.
+      const Network::Address::InstanceConstSharedPtr new_address = moved_host->address();
+      if (new_address != nullptr &&
+          (old_address == nullptr || old_address->asStringView() != new_address->asStringView()) &&
+          queuedRemovalHoldsAddress(new_address->asStringView())) {
+        host_update_flush_->cancel();
+        flushHostUpdates();
+        priority_set_.updateCrossPriorityHostAddress(moved_host, old_address);
+      }
+    }
+    return absl::OkStatus();
   }
 
   ASSERT(emplaced_host);
@@ -353,6 +383,16 @@ absl::Status Cluster::onDnsHostAddOrUpdate(
     }
   }
   return absl::OkStatus();
+}
+
+bool Cluster::queuedRemovalHoldsAddress(absl::string_view address) const {
+  if (pending_hosts_removed_.empty()) {
+    return false;
+  }
+  // Unlike crossPriorityHostMap(), this lookup publishes no snapshot, so it does not make the next
+  // change to the map copy all of it.
+  const Upstream::HostSharedPtr holder = priority_set_.findCrossPriorityHost(address);
+  return holder != nullptr && pending_hosts_removed_.contains(holder);
 }
 
 bool Cluster::coalesceHostUpdates() {
@@ -381,7 +421,7 @@ void Cluster::queueHostUpdate(const Upstream::HostVector& hosts_added,
     // A host added and removed before the next publish is not added, but is still published as
     // removed: workers may have opened connection pools to it through the host map.
     pending_hosts_added_.erase(host);
-    pending_hosts_removed_.push_back(host);
+    pending_hosts_removed_.insert(host);
   }
   if (!host_update_flush_->enabled()) {
     // Publish at the end of this event loop pass, after the events the pass already holds, so the
@@ -395,7 +435,7 @@ void Cluster::queueHostUpdate(const Upstream::HostVector& hosts_added,
 
 void Cluster::flushHostUpdates() {
   Upstream::HostVector added(pending_hosts_added_.begin(), pending_hosts_added_.end());
-  Upstream::HostVector removed = std::move(pending_hosts_removed_);
+  Upstream::HostVector removed(pending_hosts_removed_.begin(), pending_hosts_removed_.end());
   pending_hosts_added_.clear();
   pending_hosts_removed_.clear();
   if (!added.empty() || !removed.empty()) {
