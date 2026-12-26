@@ -4863,8 +4863,21 @@ envoy_dynamic_module_type_network_filter_module_ptr envoy_dynamic_module_on_netw
  * @param filter_module_ptr is the pointer to the in-module network filter created by
  * envoy_dynamic_module_on_network_filter_new.
  * @return envoy_dynamic_module_type_on_network_filter_data_status is the status of the filter.
- * Continue means further filters should be invoked, StopIteration means further filters should
- * not be invoked until continueReading() is called.
+ * Continue means further filters should be invoked, StopIteration means further filters are not
+ * invoked yet. They start when the module calls
+ * envoy_dynamic_module_callback_network_filter_continue_reading or
+ * envoy_dynamic_module_callback_network_filter_inject_read_data, or returns Continue from
+ * envoy_dynamic_module_on_network_filter_read. They also start when an earlier filter continues
+ * with an empty buffer, for example after it consumed all the data, since the read hook is not
+ * called for an empty buffer before the end of the stream.
+ *
+ * A module that waits for a decision returns StopIteration from the read hook until it has the
+ * decision. When the decision arrives outside the read hook, the module then calls
+ * envoy_dynamic_module_callback_network_filter_continue_reading, since Envoy does not call the read
+ * hook when the decision arrives. Such a module is placed first in the chain. A later filter such
+ * as the TCP proxy can keep reads disabled at least until it starts, so the read hook may not be
+ * called while the later filters wait, and a decision that needs data from the connection may never
+ * come.
  */
 envoy_dynamic_module_type_on_network_filter_data_status
 envoy_dynamic_module_on_network_filter_new_connection(
@@ -4882,6 +4895,15 @@ envoy_dynamic_module_on_network_filter_new_connection(
  * @param data_length is the total length of the read data buffer.
  * @param end_stream is true if this is the last data (half-close from downstream).
  * @return envoy_dynamic_module_type_on_network_filter_data_status is the status of the filter.
+ * Continue means further filters should be invoked, also when
+ * envoy_dynamic_module_on_network_filter_new_connection returned StopIteration. StopIteration means
+ * further filters are not invoked for this read. Data from the connection that the module leaves in
+ * the buffer stays there, and the next call sees it again, but there is no next call until more
+ * data or the end of the stream arrives, reads are enabled again, or an earlier filter continues or
+ * injects data. Outside this hook, the module calls
+ * envoy_dynamic_module_callback_network_filter_continue_reading to pass the data on without
+ * waiting. Envoy does not keep data that an earlier filter injected, so the module copies what it
+ * needs of it before it returns StopIteration.
  */
 envoy_dynamic_module_type_on_network_filter_data_status envoy_dynamic_module_on_network_filter_read(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
@@ -5465,7 +5487,8 @@ void envoy_dynamic_module_callback_network_filter_write(
 
 /**
  * envoy_dynamic_module_callback_network_filter_inject_read_data is called by the module to inject
- * data into the read filter chain (after this filter).
+ * data into the read filter chain (after this filter). This starts the later filters if they have
+ * not started yet.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param data is the data to inject owned by the module.
@@ -5493,7 +5516,9 @@ void envoy_dynamic_module_callback_network_filter_inject_write_data(
 
 /**
  * envoy_dynamic_module_callback_network_filter_continue_reading is called by the module to
- * continue reading after returning StopIteration from onNewConnection or onData.
+ * continue reading after returning StopIteration from
+ * envoy_dynamic_module_on_network_filter_new_connection or
+ * envoy_dynamic_module_on_network_filter_read.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  */

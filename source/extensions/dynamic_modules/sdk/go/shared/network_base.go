@@ -110,6 +110,7 @@ type NetworkFilterHandle interface {
 	// InjectReadData injects data into the read filter chain after this filter.
 	//
 	// The injected bytes continue through later read filters as if they had just been received.
+	// This starts the later filters if they have not started yet.
 	InjectReadData(data []byte, endStream bool)
 
 	// InjectWriteData injects data into the write filter chain after this filter.
@@ -117,8 +118,8 @@ type NetworkFilterHandle interface {
 	// The injected bytes continue through later write filters as if they had just been produced.
 	InjectWriteData(data []byte, endStream bool)
 
-	// ContinueReading resumes filter iteration after OnNewConnection, OnRead, or OnWrite previously
-	// returned NetworkFilterStatusStop.
+	// ContinueReading resumes filter iteration after OnNewConnection or OnRead previously returned
+	// NetworkFilterStatusStop.
 	ContinueReading()
 
 	// Close closes the connection using the supplied close behavior.
