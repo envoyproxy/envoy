@@ -87,6 +87,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-macro OPENSSL_EXPORT \
   --uncomment-macro OPENSSL_MSVC_PRAGMA \
   --uncomment-macro OPENSSL_UNUSED \
+  --uncomment-macro OPENSSL_ATTR_MALLOC \
   --uncomment-macro OPENSSL_INLINE \
   --uncomment-macro BORINGSSL_ENUM_INT \
   --uncomment-macro BORINGSSL_NO_CXX \

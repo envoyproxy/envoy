@@ -311,22 +311,24 @@ public:
   virtual void close(bool keep_fd_open, IoUringSocketOnClosedCb cb = nullptr) PURE;
 
   /**
-   * Enable the read on the socket. The socket will be begin to submit the read request and deliver
-   * read event when the request is done. This is used when the socket is listening on the file read
-   * event.
+   * Enable read notifications. Bytes already buffered and a retained EOF or error are delivered
+   * first. Otherwise a receive is submitted unless one is still armed or its cancellation is
+   * pending. After a remote close, only buffered bytes are delivered and no receive is submitted.
    */
   virtual void enableRead() PURE;
 
   /**
-   * Disable the read on the socket. The socket stops to submit the read request, although the
-   * existing read request won't be canceled and no read event will be delivered. This is used when
-   * the socket isn't listening on the file read event.
+   * Disable read notifications. A pending read can still complete, and any received bytes are
+   * retained. A `multishot` receive that delivers data while disabled is canceled if still armed.
+   * No new receive is submitted until reads resume and any pending cancellation completes.
    */
   virtual void disableRead() PURE;
 
   /**
-   * Enable close event. This is used for the case the socket is listening on the file close event.
-   * Then a remote close is found by a read request will be delivered as a file close event.
+   * Enable or disable the close event. While enabled, a remote EOF found by a receive is delivered
+   * as a close event instead of a read event. While reads are disabled and no receive is armed, a
+   * peer FIN is found by watching the file descriptor, and an EOF that a receive already retained
+   * is delivered as a close event once this is enabled.
    */
   virtual void enableCloseEvent(bool enable) PURE;
 

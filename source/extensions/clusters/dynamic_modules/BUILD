@@ -24,6 +24,7 @@ envoy_cc_library(
         "//envoy/event:dispatcher_thread_deletable",
         "//envoy/http:async_client_interface",
         "//envoy/stats:stats_interface",
+        "//envoy/upstream:load_balancer_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:cleanup_lib",
         "//source/common/http:message_lib",

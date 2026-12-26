@@ -127,7 +127,7 @@ envoy_quiche_platform_impl_cc_library(
 envoy_quiche_platform_impl_cc_library(
     name = "quiche_lower_case_string_impl_lib",
     hdrs = ["quiche_lower_case_string_impl.h"],
-    deps = ["//envoy/http:header_map_interface"],
+    deps = ["//envoy/http:lower_case_string"],
 )
 
 envoy_quiche_platform_impl_cc_library(

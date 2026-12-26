@@ -82,6 +82,36 @@ are also left undecoded. Specifically the following characters are left in the e
 
   The OAuth2 filter is currently under active development.
 
+Federated client authentication
+-------------------------------
+
+Set :ref:`auth_type <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.auth_type>`
+to ``CLIENT_ASSERTION`` to authenticate the OAuth client using an externally issued JWT, such as a
+Kubernetes projected service account token. Unlike ``PRIVATE_KEY_JWT``, this mode does not require
+Envoy to hold a signing key. Envoy sends the JWT from
+:ref:`token_secret <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Credentials.token_secret>`
+as ``client_assertion`` with
+``client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`` for both authorization
+code exchanges and refresh token requests. No ``client_secret`` or HTTP Basic credentials are sent.
+
+Configure ``token_secret`` to reference a dynamic SDS secret containing the JWT. For example, an
+SDS response can supply a file-backed secret:
+
+.. validated-code-block:: yaml
+  :type-name: envoy.extensions.transport_sockets.tls.v3.Secret
+
+  name: workload-token
+  generic_secret:
+    secret:
+      filename: /var/run/secrets/tokens/service-account-token
+
+The secret must be delivered through SDS, rather than as a static bootstrap secret, to pick up file
+updates. Envoy uses the latest secret value for each token request. The token issuer or SDS provider
+is responsible for rotating the JWT before it expires. The authorization server must trust the
+external issuer and accept the token's subject and audience. The JWT is forwarded unchanged; Envoy
+does not validate it or obtain a replacement token. The separate ``hmac_secret`` is still required
+to protect the browser session cookies.
+
 Logout
 ------
 
@@ -304,6 +334,14 @@ This behavior can be useful for AJAX requests which cannot handle redirects corr
 the possibility to update access token by using a refresh token. If this flag is disabled then after access token expiration the user is redirected to the authorization endpoint to log in again.
 A new access token is obtained using the refresh token without redirecting the user to log in again. This requires the refresh token to be provided by the authorization_endpoint when the user logs in.
 If the attempt to get an access token by using a refresh token fails then the user is redirected to the authorization endpoint.
+
+By default the refresh token request does not include a ``scope`` parameter. Some identity providers require one: Microsoft
+Entra ID, for example, rejects a refresh request without ``scope`` when the OAuth2 client is also the resource the access token
+is issued for. Setting
+:ref:`send_scopes_on_refresh <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.send_scopes_on_refresh>`
+makes the filter send the configured
+:ref:`auth_scopes <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.auth_scopes>` on the refresh request, as
+permitted by `RFC 6749 section 6 <https://datatracker.ietf.org/doc/html/rfc6749#section-6>`_.
 
 Generally, allowlisting is inadvisable from a security standpoint.
 

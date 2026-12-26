@@ -11,6 +11,7 @@
 #include "source/common/http/http_server_properties_cache_impl.h"
 #include "source/common/http/response_decoder_impl_base.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/strings/string_view.h"
 
@@ -20,7 +21,7 @@ namespace Http {
 struct HttpAttachContext : public Envoy::ConnectionPool::AttachContext {
   HttpAttachContext(Http::ResponseDecoder* d, Http::ConnectionPool::Callbacks* c)
       : decoder_(d), callbacks_(c) {
-    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.use_response_decoder_handle")) {
+    if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.use_response_decoder_handle")) {
       decoder_handle_ = d->createResponseDecoderHandle();
     }
   }

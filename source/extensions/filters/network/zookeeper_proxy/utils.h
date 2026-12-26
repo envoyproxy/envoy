@@ -33,7 +33,7 @@ public:
   absl::StatusOr<int64_t> peekInt64(Buffer::Instance& buffer, uint64_t& offset);
   absl::StatusOr<std::string> peekString(Buffer::Instance& buffer, uint64_t& offset);
   absl::StatusOr<bool> peekBool(Buffer::Instance& buffer, uint64_t& offset);
-  void skip(uint32_t len, uint64_t& offset);
+  absl::Status skip(const Buffer::Instance& buffer, uint32_t len, uint64_t& offset);
   void reset() { current_ = 0; }
 
 private:

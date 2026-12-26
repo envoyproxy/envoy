@@ -178,7 +178,7 @@ void Http2FloodMitigationTest::floodClient(const Http2Frame& frame, uint32_t num
 
   auto buf = serializeFrames(frame, num_frames);
 
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   auto* upstream = fake_upstreams_.front().get();
   ASSERT_TRUE(upstream->rawWriteConnection(0, std::string(buf.begin(), buf.end())));
 
@@ -205,7 +205,7 @@ void Http2FloodMitigationTest::floodServer(absl::string_view host, absl::string_
   auto frame = readFrame();
   EXPECT_EQ(Http2Frame::Type::Headers, frame.type());
   EXPECT_EQ(expected_http_status, frame.responseStatus());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   for (uint32_t frame = 0; frame < num_frames; ++frame) {
     request = Http2Frame::makeRequest(Http2Frame::makeClientStreamId(++request_idx), host, path);
     sendFrame(request);
@@ -233,7 +233,7 @@ void Http2FloodMitigationTest::sendPrefillRequest(uint32_t data_frame_count,
   // such the next response triggers flood protection.
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames
   // start to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   const auto request = Http2Frame::makeRequest(
       Http2Frame::makeClientStreamId(0), "host", "/test/long/url",
@@ -291,11 +291,12 @@ Http2FloodMitigationTest::prefillOutboundUpstreamQueue(uint32_t frame_count) {
 
   auto buf = serializeFrames(Http2Frame::makePingFrame(), frame_count);
 
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   auto* upstream = fake_upstreams_.front().get();
   EXPECT_TRUE(upstream->rawWriteConnection(0, std::string(buf.begin(), buf.end())));
   // Wait for pre-fill data to arrive to Envoy
-  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_rx_bytes_total", Ge(500));
+  test_server_->waitForGauge("cluster.cluster_0.http2.outbound_control_frames_active",
+                             Eq(frame_count));
   // Verify that pre-fill did not kill upstream connection.
   EXPECT_TRUE(fake_upstream_connection_->connected());
   return response;
@@ -306,7 +307,7 @@ void Http2FloodMitigationTest::triggerListenerDrain() { startServerDrain(); }
 TEST_P(Http2FloodMitigationTest, Ping) {
   setNetworkConnectionBufferSize();
   beginSession();
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   floodServer(Http2Frame::makePingFrame(), "http2.outbound_control_flood",
               ControlFrameFloodLimit + 1);
 }
@@ -314,7 +315,7 @@ TEST_P(Http2FloodMitigationTest, Ping) {
 TEST_P(Http2FloodMitigationTest, Settings) {
   setNetworkConnectionBufferSize();
   beginSession();
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   floodServer(Http2Frame::makeEmptySettingsFrame(), "http2.outbound_control_flood",
               ControlFrameFloodLimit + 1);
 }
@@ -347,7 +348,7 @@ TEST_P(Http2FloodMitigationTest, Data) {
   // 1000 DATA frames should trigger flood protection.
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames start
   // to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   const auto request = Http2Frame::makeRequest(1, "host", "/test/long/url",
                                                {Http2Frame::Header("response_data_blocks", "1000"),
@@ -586,7 +587,7 @@ TEST_P(Http2FloodMitigationTest, Trailers) {
   // 999 DATA frames and trailers should trigger flood protection.
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames start
   // to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   static_cast<AutonomousUpstream*>(fake_upstreams_.front().get())
       ->setResponseTrailers(std::make_unique<Http::TestResponseTrailerMapImpl>(
@@ -643,7 +644,7 @@ TEST_P(Http2FloodMitigationTest, RST_STREAM) {
 
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames start
   // to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   for (++stream_index; stream_index < ControlFrameFloodLimit + 2; ++stream_index) {
     request =
@@ -1658,6 +1659,8 @@ TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnStreamIdleTimeout) {
         auto seconds = std::chrono::duration_cast<std::chrono::seconds>(timeout);
         stream_idle_timeout->set_seconds(seconds.count());
       });
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_exclude_upstream_local_resets_from_control_flood", "false");
   initializeUpstreamFloodTest();
   // pre-fill upstream connection 1 away from overflow
   auto response = prefillOutboundUpstreamQueue(ControlFrameFloodLimit);
@@ -1675,6 +1678,8 @@ TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnStreamIdleTimeout) {
 // Verify that the server can detect flooding by the RST_STREAM sent to upstream when downstream
 // disconnects.
 TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnDownstreamRemoteClose) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_exclude_upstream_local_resets_from_control_flood", "false");
   initializeUpstreamFloodTest();
   // pre-fill 1 away from overflow
   auto response = prefillOutboundUpstreamQueue(ControlFrameFloodLimit);
@@ -1685,6 +1690,55 @@ TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnDownstreamRemoteClose) {
 
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
   EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.http2.outbound_control_flood")->value());
+}
+
+// verify that a downstream disconnect leaves the control queue full and the next PING ACK trips
+// the limit
+TEST_P(Http2FloodMitigationTest, UpstreamRstStreamOnDownstreamRemoteCloseIsNotControlFrame) {
+  initializeUpstreamFloodTest();
+  auto response = prefillOutboundUpstreamQueue(ControlFrameFloodLimit);
+
+  codec_client_->close();
+  test_server_->waitForCounter("cluster.cluster_0.http2.tx_reset", Eq(1));
+  EXPECT_EQ(ControlFrameFloodLimit,
+            test_server_->gauge("cluster.cluster_0.http2.outbound_control_frames_active")->value());
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.http2.outbound_control_flood")->value());
+  EXPECT_TRUE(fake_upstream_connection_->connected());
+
+  // one more PING ACK exceeds the control frame limit
+  auto* upstream = fake_upstreams_.front().get();
+  ASSERT_TRUE(upstream->rawWriteConnection(0, std::string(Http2Frame::makePingFrame())));
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.http2.outbound_control_flood")->value());
+}
+
+// verify that downstream cancellations leave an unrelated request on the shared upstream intact
+TEST_P(Http2FloodMitigationTest, DownstreamCancellationsPreserveSharedUpstream) {
+  initializeUpstreamFloodTest();
+  auto response = prefillOutboundUpstreamQueue(ControlFrameFloodLimit - 1);
+
+  auto first_client = makeHttpConnection(lookupPort("http"));
+  auto first_request = first_client->startRequest(default_request_headers_);
+  auto second_client = makeHttpConnection(lookupPort("http"));
+  auto second_request = second_client->startRequest(default_request_headers_);
+  // wait for both request HEADERS to queue behind the PING ACKs
+  test_server_->waitForGauge("cluster.cluster_0.http2.outbound_frames_active",
+                             Eq(ControlFrameFloodLimit + 1));
+
+  first_client->sendReset(first_request.first);
+  second_client->sendReset(second_request.first);
+  test_server_->waitForCounter("cluster.cluster_0.http2.tx_reset", Eq(2));
+  first_client->close();
+  second_client->close();
+  ASSERT_EQ(0, test_server_->counter("cluster.cluster_0.http2.outbound_control_flood")->value());
+
+  write_matcher_->setWriteOverride(Api::IoError::none());
+  codec_client_->sendData(*request_encoder_, 1, true);
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  upstream_request_->encodeData(1, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(1, response->body().size());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
 }
 
 // Verify that the server can detect flood of request METADATA frames
@@ -1719,7 +1773,7 @@ TEST_P(Http2FloodMitigationTest, DISABLED_RequestMetadata) {
   // METADATA frames
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
 
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   // Send AllFrameFloodLimit + 1 number of METADATA frames from the downstream client to trigger the
   // outbound upstream flood when they are proxied.

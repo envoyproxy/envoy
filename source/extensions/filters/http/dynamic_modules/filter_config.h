@@ -270,6 +270,16 @@ public:
   // ``hook_disabling_frozen_`` is set, and then read once by the factory.
   uint64_t disabled_hooks_ = 0;
 
+  // Set by the factory once ``envoy_dynamic_module_on_http_filter_config_new`` has returned a
+  // configuration, after which ``setRejectionMessage`` refuses to record a message. Uses the same
+  // release/acquire contract as ``stat_creation_frozen_`` above.
+  std::atomic<bool> rejection_message_frozen_{false};
+
+  // The rejection message that the module set during
+  // ``envoy_dynamic_module_on_http_filter_config_new``. The factory appends it to its error if the
+  // hook refuses the configuration. Written only before ``rejection_message_frozen_`` is set.
+  std::string rejection_message_;
+
   // The init manager to register dynamic secret subscriptions with, so that a listener does not
   // start serving before its secrets have been delivered. Only valid while the module's
   // ``config_new`` hook is running: the referenced init manager belongs to the filter chain factory
@@ -338,6 +348,19 @@ public:
    * configuration was created or when the set holds a bit this Envoy does not define.
    */
   bool disableHooks(uint64_t hooks);
+
+  /**
+   * Records the message that the factory appends to its error if the module refuses this
+   * configuration, replacing the one recorded before.
+   *
+   * This is only callable during ``envoy_dynamic_module_on_http_filter_config_new``, since the
+   * factory reads the message once that hook returns.
+   *
+   * @param message the module's message. It is copied. An empty message is the same as none.
+   * @return true if the message is recorded, false if it is not, when called after the
+   * configuration was created or off the main thread.
+   */
+  bool setRejectionMessage(absl::string_view message);
 
   /**
    * @param id the ID previously returned by ``subscribeGenericSecret``.
