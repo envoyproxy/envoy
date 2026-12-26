@@ -3,6 +3,7 @@
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/extensions/request_id/uuid/v3/uuid.pb.h"
 
+#include "source/common/router/upstream_codec_filter.h"
 #include "source/common/stream_info/filter_state_impl.h"
 #include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/common/tcp_proxy/tcp_proxy.h"
@@ -31,6 +32,7 @@ using testing::_;
 using testing::AnyNumber;
 using testing::EndsWith;
 using testing::Return;
+using testing::ReturnRef;
 
 namespace Envoy {
 namespace TcpProxy {
@@ -885,6 +887,123 @@ public:
     upstream_->newStream(*filter_);
   }
 
+  void verifyDownstreamResponseStarted(const std::string& status, bool end_stream,
+                                       bool expect_success) {
+    setup();
+    auto conn_pool_callbacks = std::make_unique<MockHttpConnPoolCallbacks>();
+    auto* conn_pool_callbacks_raw = conn_pool_callbacks.get();
+    upstream_->setConnPoolCallbacks(std::move(conn_pool_callbacks));
+    if (expect_success) {
+      EXPECT_CALL(*conn_pool_callbacks_raw, onSuccess(_));
+      EXPECT_CALL(*conn_pool_callbacks_raw, onFailure()).Times(0);
+    } else {
+      EXPECT_CALL(*conn_pool_callbacks_raw, onFailure());
+      EXPECT_CALL(*conn_pool_callbacks_raw, onSuccess(_)).Times(0);
+    }
+    Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", status}}};
+    upstream_->onUpstreamHeaders(std::stoul(status), std::move(headers),
+                                 *mock_router_upstream_request_, end_stream);
+    EXPECT_EQ(expect_success, upstream_->downstreamResponseStarted());
+    if (!expect_success) {
+      EXPECT_FALSE(upstream_->readDisable(true));
+    }
+  }
+
+  void verifyReadDisableAfterValidResponse(bool guard_enabled) {
+    class TestCombinedUpstream : public CombinedUpstream {
+    public:
+      using CombinedUpstream::CombinedUpstream;
+      void onUpstreamHostSelected(Upstream::HostDescriptionConstSharedPtr, bool) override {}
+    };
+
+    class MockRouterGenericUpstream : public Router::GenericUpstream {
+    public:
+      MockRouterGenericUpstream() {
+        ON_CALL(*this, bytesMeter()).WillByDefault(ReturnRef(bytes_meter_));
+      }
+      MOCK_METHOD(void, encodeData, (Buffer::Instance&, bool), (override));
+      MOCK_METHOD(void, encodeMetadata, (const Http::MetadataMapVector&), (override));
+      MOCK_METHOD(Http::Status, encodeHeaders, (const Http::RequestHeaderMap&, bool), (override));
+      MOCK_METHOD(void, encodeTrailers, (const Http::RequestTrailerMap&), (override));
+      MOCK_METHOD(void, enableTcpTunneling, (), (override));
+      MOCK_METHOD(void, readDisable, (bool), (override));
+      MOCK_METHOD(void, resetStream, (), (override));
+      MOCK_METHOD(void, setAccount, (Buffer::BufferMemoryAccountSharedPtr), (override));
+      MOCK_METHOD(const StreamInfo::BytesMeterSharedPtr&, bytesMeter, (), (override));
+
+      StreamInfo::BytesMeterSharedPtr bytes_meter_{std::make_shared<StreamInfo::BytesMeter>()};
+    };
+
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.upstream_filter_manager_watermark_propagation",
+          guard_enabled ? "true" : "false"}});
+
+    EXPECT_CALL(*decoder_callbacks_.cluster_info_, createFilterChain(_))
+        .WillOnce([](Http::FilterChainFactoryCallbacks& callbacks) {
+          callbacks.addStreamDecoderFilter(std::make_shared<Router::UpstreamCodecFilter>());
+          return true;
+        });
+
+    tunnel_config_ = std::make_unique<TunnelingConfigHelperImpl>(scope_, tcp_proxy_, context_);
+    conn_pool_ = std::make_unique<HttpConnPool>(nullptr, cluster_, &lb_context_, *tunnel_config_,
+                                                callbacks_, decoder_callbacks_,
+                                                Http::CodecType::HTTP2, downstream_stream_info_);
+    upstream_ = std::make_unique<TestCombinedUpstream>(*conn_pool_, callbacks_, decoder_callbacks_,
+                                                       *tunnel_config_, downstream_stream_info_);
+    auto mock_conn_pool = std::make_unique<NiceMock<Router::MockGenericConnPool>>();
+    auto* mock_conn_pool_raw = mock_conn_pool.get();
+    config_ = std::make_shared<Config>(tcp_proxy_, factory_context_);
+    filter_ =
+        std::make_unique<Filter>(config_, factory_context_.serverFactoryContext().clusterManager());
+    filter_->initializeReadFilterCallbacks(filter_callbacks_);
+    auto real_upstream_request = std::make_unique<Router::UpstreamRequest>(
+        *upstream_, std::move(mock_conn_pool), false, true, true);
+    auto* upstream_request_raw = real_upstream_request.get();
+    upstream_->setRouterUpstreamRequest(std::move(real_upstream_request));
+
+    Router::GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+    EXPECT_CALL(*mock_conn_pool_raw, newStream(_))
+        .WillOnce([&](Router::GenericConnectionPoolCallbacks* cb) { pool_callbacks = cb; });
+    upstream_->newStream(*filter_);
+    ASSERT_NE(pool_callbacks, nullptr);
+
+    auto mock_upstream = std::make_unique<NiceMock<MockRouterGenericUpstream>>();
+    auto* mock_upstream_raw = mock_upstream.get();
+    auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+    auto address = Network::Utility::parseInternetAddressAndPortNoThrow("1.2.3.4:5678");
+    Network::ConnectionInfoSetterImpl connection_info(address, address);
+    NiceMock<StreamInfo::MockStreamInfo> upstream_stream_info;
+    pool_callbacks->onPoolReady(std::move(mock_upstream), host, connection_info,
+                                upstream_stream_info, Http::Protocol::Http2);
+    auto& bridge = pool_callbacks->upstreamToDownstream();
+
+    // Pre-header readDisable is deferred until a valid response header arrives.
+    EXPECT_CALL(*mock_upstream_raw, readDisable(_)).Times(0);
+    EXPECT_TRUE(upstream_->readDisable(true));
+
+    EXPECT_CALL(*mock_upstream_raw, readDisable(true));
+    bridge.decodeHeaders(
+        Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, false);
+    EXPECT_TRUE(upstream_->downstreamResponseStarted());
+
+    // Post-header readDisable(false/true/false) propagates immediately instead of staying deferred.
+    EXPECT_CALL(*mock_upstream_raw, readDisable(false));
+    EXPECT_TRUE(upstream_->readDisable(false));
+    EXPECT_CALL(*mock_upstream_raw, readDisable(true));
+    EXPECT_TRUE(upstream_->readDisable(true));
+    EXPECT_CALL(*mock_upstream_raw, readDisable(false));
+    EXPECT_TRUE(upstream_->readDisable(false));
+
+    // Once the upstream resets, subsequent readDisable calls return false without touching it.
+    upstream_->onUpstreamReset(Http::StreamResetReason::RemoteReset, "", *upstream_request_raw);
+    EXPECT_CALL(*mock_upstream_raw, readDisable(_)).Times(0);
+    EXPECT_FALSE(upstream_->readDisable(true));
+    EXPECT_FALSE(upstream_->readDisable(false));
+    upstream_.reset();
+    conn_pool_.reset();
+  }
+
   Router::MockUpstreamRequest* mock_router_upstream_request_{};
   NiceMock<Server::Configuration::MockFactoryContext> factory_context_;
   ConfigSharedPtr config_;
@@ -1202,6 +1321,26 @@ TEST_F(CombinedUpstreamTest, UpstreamFilterLocalReplyGoesToDecoderFilterCallback
   EXPECT_CALL(callbacks_, onEvent(_)).Times(0);
   EXPECT_CALL(callbacks_, onUpstreamData(_, _)).Times(0);
   upstream_->newStream(*filter_);
+}
+
+TEST_F(CombinedUpstreamTest, DownstreamResponseNotStartedOnInvalidResponse) {
+  verifyDownstreamResponseStarted("404", false, false);
+}
+
+TEST_F(CombinedUpstreamTest, DownstreamResponseNotStartedOnEarlyEndStream) {
+  verifyDownstreamResponseStarted("200", true, false);
+}
+
+TEST_F(CombinedUpstreamTest, DownstreamResponseStartedOnValidResponse) {
+  verifyDownstreamResponseStarted("200", false, true);
+}
+
+TEST_F(CombinedUpstreamTest, ReadDisableForwardedAfterValidResponseGuardEnabled) {
+  verifyReadDisableAfterValidResponse(true);
+}
+
+TEST_F(CombinedUpstreamTest, ReadDisableForwardedAfterValidResponseGuardDisabled) {
+  verifyReadDisableAfterValidResponse(false);
 }
 
 } // namespace

@@ -372,7 +372,7 @@ public:
   }
   Http::RequestHeaderMap* downstreamHeaders() override;
   Http::RequestTrailerMap* downstreamTrailers() override { return nullptr; }
-  bool downstreamResponseStarted() const override { return false; }
+  bool downstreamResponseStarted() const override { return downstream_response_started_; }
   bool downstreamEndStream() const override { return false; }
   uint32_t attemptCount() const override { return 0; }
   // TODO(rblaze): Route upstream HTTP filter local replies through the upstream filter chain for
@@ -445,6 +445,8 @@ private:
   std::unique_ptr<HttpConnPool::Callbacks> conn_pool_callbacks_;
   bool read_half_closed_{};
   bool write_half_closed_{};
+  bool downstream_response_started_{};
+  bool upstream_closed_{};
   uint64_t tunnel_response_status_{0};
   // upstream_request_ has to be destroyed first as they may use CombinedUpstream parent
   // during destruction.

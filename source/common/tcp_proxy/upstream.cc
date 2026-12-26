@@ -557,7 +557,7 @@ void CombinedUpstream::encodeData(Buffer::Instance& data, bool end_stream) {
 }
 
 bool CombinedUpstream::readDisable(bool disable) {
-  if (!upstream_request_) {
+  if (!upstream_request_ || upstream_closed_ || upstream_request_->cleanedUp()) {
     return false;
   }
   upstream_request_->readDisableOrDefer(disable);
@@ -572,6 +572,7 @@ CombinedUpstream::onDownstreamEvent(Network::ConnectionEvent event, absl::string
 
   if (event == Network::ConnectionEvent::LocalClose ||
       event == Network::ConnectionEvent::RemoteClose) {
+    upstream_closed_ = true;
     upstream_request_->resetStream();
   }
   return nullptr;
@@ -598,6 +599,7 @@ bool CombinedUpstream::isValidResponse(const Http::ResponseHeaderMap& headers) {
 void CombinedUpstream::onResetEncoder(Network::ConnectionEvent event, bool inform_downstream) {
   if (event == Network::ConnectionEvent::LocalClose ||
       event == Network::ConnectionEvent::RemoteClose) {
+    upstream_closed_ = true;
     if (upstream_request_) {
       upstream_request_->resetStream();
     }
@@ -619,14 +621,13 @@ void CombinedUpstream::onResetEncoder(Network::ConnectionEvent event, bool infor
 void CombinedUpstream::onUpstreamHeaders([[maybe_unused]] uint64_t response_code,
                                          Http::ResponseHeaderMapPtr&& headers,
                                          UpstreamRequest& upstream_request, bool end_stream) {
-  // TODO(paul-r-gall): CombinedUpstream::downstreamResponseStarted() currently always returns
-  // false, so downstream high watermarks arriving after response headers only increment
-  // deferred_read_disabling_count_ and are never flushed. Track response start so post-header
-  // backpressure also propagates when upstream HTTP filters are configured.
-  if (upstream_request.propagateWatermarksThroughFilterManager() && !end_stream) {
-    upstream_request.maybeHandleDeferredReadDisable();
-    if (upstream_request.cleanedUp()) {
-      return;
+  if (!end_stream && isValidResponse(*headers)) {
+    downstream_response_started_ = true;
+    if (upstream_request.propagateWatermarksThroughFilterManager()) {
+      upstream_request.maybeHandleDeferredReadDisable();
+      if (upstream_request.cleanedUp()) {
+        return;
+      }
     }
   }
   responseDecoder().decodeHeaders(std::move(headers), end_stream);
@@ -666,6 +667,7 @@ void CombinedUpstream::doneReading() {
 
 void CombinedUpstream::onUpstreamReset(Http::StreamResetReason reason, absl::string_view,
                                        UpstreamRequest& upstream_request) {
+  upstream_closed_ = true;
   // A connection timeout that took no host is a wait in the pool's queue that timed out. It does
   // not show that a host failed, so it is a local close, as in the classic mode, which sets no
   // connection failure flag and charges no host.
