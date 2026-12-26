@@ -110,6 +110,7 @@ Watch* WatchMap::addWatch(SubscriptionCallbacks& callbacks,
 void WatchMap::forgetWatch(Watch* watch) {
   wildcard_watches_.erase(watch); // may or may not be in there, but we want it gone.
   forgetAccept(watch);
+  forgetAliasRoutes(watch);
   // Drop the queued replay so the pointer is not kept after the watch is freed below; a new
   // watch allocated at the same address must not inherit it.
   pending_replays_.erase(watch);
@@ -141,6 +142,79 @@ void WatchMap::forgetAccept(Watch* watch) {
       }
     }
   }
+}
+
+void WatchMap::addAliasRoutedWatches(const envoy::service::discovery::v3::Resource& resource,
+                                     absl::flat_hash_set<Watch*>& interested) {
+  // Watches that received this resource through an alias before. A later update may carry only
+  // the canonical name, and it must not erase the routes recorded before.
+  if (auto it = alias_routed_watches_.find(resource.name()); it != alias_routed_watches_.end()) {
+    interested.insert(it->second.begin(), it->second.end());
+  }
+  for (const auto& alias : resource.aliases()) {
+    // Only explicit interest in the alias counts; wildcard and accept() routing match the
+    // canonical name already. A response named after the alias is routed by its name.
+    if (alias == resource.name()) {
+      continue;
+    }
+    auto it = watch_interest_.find(alias);
+    if (it == watch_interest_.end()) {
+      continue;
+    }
+    interested.insert(it->second.begin(), it->second.end());
+    // A response for an alias that could not be resolved carries no resource, so there is no
+    // canonical resource whose later updates should follow the alias.
+    if (!resource.has_resource()) {
+      continue;
+    }
+    for (Watch* watch : it->second) {
+      watch->alias_routes_[resource.name()].insert(alias);
+      alias_routed_watches_[resource.name()].insert(watch);
+    }
+  }
+}
+
+void WatchMap::eraseAliasRoutedWatch(const std::string& name, Watch* watch) {
+  auto it = alias_routed_watches_.find(name);
+  if (it == alias_routed_watches_.end()) {
+    return;
+  }
+  it->second.erase(watch);
+  if (it->second.empty()) {
+    alias_routed_watches_.erase(it);
+  }
+}
+
+void WatchMap::forgetAliasRoutesTo(const std::string& name) {
+  auto it = alias_routed_watches_.find(name);
+  if (it == alias_routed_watches_.end()) {
+    return;
+  }
+  for (Watch* watch : it->second) {
+    watch->alias_routes_.erase(name);
+  }
+  alias_routed_watches_.erase(it);
+}
+
+void WatchMap::pruneAliasRoutes(Watch* watch) {
+  for (auto it = watch->alias_routes_.begin(); it != watch->alias_routes_.end();) {
+    absl::erase_if(it->second, [watch](const std::string& alias) {
+      return !watch->resource_names_.contains(alias);
+    });
+    if (!it->second.empty()) {
+      ++it;
+      continue;
+    }
+    eraseAliasRoutedWatch(it->first, watch);
+    watch->alias_routes_.erase(it++);
+  }
+}
+
+void WatchMap::forgetAliasRoutes(Watch* watch) {
+  for (const auto& [name, _] : watch->alias_routes_) {
+    eraseAliasRoutedWatch(name, watch);
+  }
+  watch->alias_routes_.clear();
 }
 
 void WatchMap::updateWildcardWatches(Watch* watch) {
@@ -199,6 +273,9 @@ WatchMap::updateWatchInterest(Watch* watch,
 
   watch->resource_names_ = update_to_these_names;
   updateWildcardWatches(watch);
+  if (!newly_removed_from_watch.empty() && !watch->alias_routes_.empty()) {
+    pruneAliasRoutes(watch);
+  }
 
   // First resources are added and only then removed, so a watch won't be removed
   // if its interest has been replaced (rather than completely removed).
@@ -235,6 +312,9 @@ WatchMap::updateWatchInterest(Watch* watch,
   }
 
   updateWildcardWatches(watch);
+  if (!newly_removed_from_watch.empty() && !watch->alias_routes_.empty()) {
+    pruneAliasRoutes(watch);
+  }
 
   absl::flat_hash_set<std::string> added_resources = findAdditions(newly_added_to_watch, watch);
   absl::flat_hash_set<std::string> removed_resources =
@@ -457,7 +537,9 @@ void WatchMap::onConfigUpdate(
   // space for the vector for the good case.
   decoded_resources.reserve(added_resources.size());
   for (const auto* r : added_resources) {
-    const absl::flat_hash_set<Watch*>& interested_in_r = watchesInterestedIn(r->name());
+    // A set, so a watch that matches the name and/or several aliases gets r only once.
+    absl::flat_hash_set<Watch*> interested_in_r = watchesInterestedIn(r->name());
+    addAliasRoutedWatches(*r, interested_in_r);
     // If there are no watches, then we don't need to decode. If there are watches, they should all
     // be for the same resource type, so we can just use the callbacks of the first watch to decode.
     if (interested_in_r.empty()) {
@@ -471,10 +553,17 @@ void WatchMap::onConfigUpdate(
   }
   absl::flat_hash_map<Watch*, Protobuf::RepeatedPtrField<std::string>> per_watch_removed;
   for (const auto& r : removed_resources) {
-    const absl::flat_hash_set<Watch*>& interested_in_r = watchesInterestedIn(r);
+    absl::flat_hash_set<Watch*> interested_in_r = watchesInterestedIn(r);
+    if (auto it = alias_routed_watches_.find(r); it != alias_routed_watches_.end()) {
+      interested_in_r.insert(it->second.begin(), it->second.end());
+    }
     for (const auto& interested_watch : interested_in_r) {
       *per_watch_removed[interested_watch].Add() = r;
     }
+  }
+  // The removed resources are gone, so drop their alias routes before any watch is called back.
+  for (const auto& r : removed_resources) {
+    forgetAliasRoutesTo(r);
   }
 
   // Execute external config validators.

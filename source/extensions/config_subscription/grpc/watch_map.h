@@ -47,6 +47,12 @@ struct Watch {
   // forward index; the WatchMap keeps the reverse index in accept_wildcard_watches_ and
   // accept_prefix_watches_ (mirroring resource_names_ <-> watch_interest_).
   absl::flat_hash_set<std::string> accept_patterns_;
+  // Delta only. Canonical names of resources this watch was routed through one or more of the
+  // aliases it watches (Resource.aliases), each mapped to those aliases. Later updates and
+  // removals that carry only the canonical name are routed to this watch while any of the aliases
+  // is still watched. Like accept_patterns_, this affects routing only and never the subscription.
+  // This is the forward index of WatchMap::alias_routed_watches_.
+  absl::flat_hash_map<std::string, absl::flat_hash_set<std::string>> alias_routes_;
 };
 
 // Thrown by WatchMap::onConfigUpdate() when one or more watches failed to apply their part of an
@@ -203,6 +209,19 @@ private:
   void forgetWatch(Watch* watch);
   void forgetAccept(Watch* watch);
 
+  // Adds to 'interested' the watches that should receive the delta resource 'resource' because of
+  // its aliases: those that watch one of the aliases, and those that received the resource through
+  // an alias before. Records the alias routes of a resource that carries a payload.
+  void addAliasRoutedWatches(const envoy::service::discovery::v3::Resource& resource,
+                             absl::flat_hash_set<Watch*>& interested);
+  // Drops every alias route to the resource 'name', e.g. once the server removed it.
+  void forgetAliasRoutesTo(const std::string& name);
+  // Drops the alias routes of 'watch' that are no longer backed by an alias it watches.
+  void pruneAliasRoutes(Watch* watch);
+  // Drops every alias route of 'watch'.
+  void forgetAliasRoutes(Watch* watch);
+  void eraseAliasRoutedWatch(const std::string& name, Watch* watch);
+
   // Returns true if 'watch' is still referenced by any watch_interest_ entry. Used only by the
   // removeWatch() debug assertion that enforces the drain-first contract.
   bool watchTrackedInInterest(Watch* watch);
@@ -254,6 +273,12 @@ private:
   // Parallel to watch_interest_: maps a name prefix P (from a "P/*" pattern) to the watches that
   // accept every resource named "P/...".
   absl::flat_hash_map<std::string, absl::flat_hash_set<Watch*>> accept_prefix_watches_;
+
+  // Delta only. Maps the canonical name of a resource the server sent in answer to a watched alias
+  // to the watches that watch that alias, so that later updates and removals carrying only the
+  // canonical name reach them. Routing only: never part of watch_interest_ or the subscription.
+  // The reverse index of Watch::alias_routes_.
+  absl::flat_hash_map<std::string, absl::flat_hash_set<Watch*>> alias_routed_watches_;
 
   // Last delivered resource per explicitly watched name; an entry exists only while
   // watch_interest_ has the name.
