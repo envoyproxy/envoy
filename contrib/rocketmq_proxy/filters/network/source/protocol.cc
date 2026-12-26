@@ -1,14 +1,72 @@
 #include "contrib/rocketmq_proxy/filters/network/source/protocol.h"
 
+#include <limits>
+#include <string>
+
 #include "source/common/common/assert.h"
 #include "source/common/common/enum_to_int.h"
 
+#include "absl/strings/numbers.h"
 #include "contrib/rocketmq_proxy/filters/network/source/constant.h"
 
 namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
 namespace RocketmqProxy {
+
+namespace {
+
+using FieldMap = Protobuf::Map<std::string, Protobuf::Value>;
+
+// Reads a string. Returns false if the field is missing.
+bool readString(const FieldMap& members, const std::string& key, std::string& value) {
+  const auto it = members.find(key);
+  if (it == members.end()) {
+    return false;
+  }
+  value = it->second.string_value();
+  return true;
+}
+
+// Reads a signed integer that is encoded as a number or as a string. Returns false if the field is
+// missing or if it is not an integer of the given type.
+template <class T> bool readInteger(const FieldMap& members, const std::string& key, T& value) {
+  const auto it = members.find(key);
+  if (it == members.end()) {
+    return false;
+  }
+  if (it->second.kind_case() == Protobuf::Value::kNumberValue) {
+    const double number = it->second.number_value();
+    // The minimum is a power of two, so it has an exact representation as double.
+    constexpr double min = static_cast<double>(std::numeric_limits<T>::min());
+    if (!(number >= min && number < -min)) {
+      return false;
+    }
+    value = static_cast<T>(number);
+    return true;
+  }
+  return absl::SimpleAtoi(it->second.string_value(), &value);
+}
+
+// Same as readInteger(), but the value is not changed if the field is missing.
+template <class T>
+bool readOptionalInteger(const FieldMap& members, const std::string& key, T& value) {
+  return !members.contains(key) || readInteger(members, key, value);
+}
+
+// Reads a boolean that is encoded as a boolean or as a string. The value is not changed if the
+// field is missing.
+void readOptionalBool(const FieldMap& members, const std::string& key, bool& value) {
+  const auto it = members.find(key);
+  if (it == members.end()) {
+    return;
+  }
+  value = it->second.kind_case() == Protobuf::Value::kBoolValue
+              ? it->second.bool_value()
+              : it->second.string_value() == "true";
+}
+
+} // namespace
 
 void SendMessageRequestHeader::encode(Protobuf::Value& root) {
   auto& members = *(root.mutable_struct_value()->mutable_fields());
@@ -147,175 +205,39 @@ void SendMessageRequestHeader::encode(Protobuf::Value& root) {
   }
 }
 
-void SendMessageRequestHeader::decode(const Protobuf::Value& ext_fields) {
+bool SendMessageRequestHeader::decode(const Protobuf::Value& ext_fields) {
   const auto& members = ext_fields.struct_value().fields();
   switch (version_) {
-  case SendMessageRequestVersion::V1: {
-    ASSERT(members.contains("producerGroup"));
-    ASSERT(members.contains("topic"));
-    ASSERT(members.contains("defaultTopic"));
-    ASSERT(members.contains("defaultTopicQueueNums"));
-    ASSERT(members.contains("queueId"));
-    ASSERT(members.contains("sysFlag"));
-    ASSERT(members.contains("bornTimestamp"));
-    ASSERT(members.contains("flag"));
-
-    producer_group_ = members.at("producerGroup").string_value();
-    topic_ = members.at("topic").string_value();
-    default_topic_ = members.at("defaultTopic").string_value();
-
-    if (members.at("defaultTopicQueueNums").kind_case() == Protobuf::Value::kNumberValue) {
-      default_topic_queue_number_ = members.at("defaultTopicQueueNums").number_value();
-    } else {
-      default_topic_queue_number_ = std::stoi(members.at("defaultTopicQueueNums").string_value());
-    }
-
-    if (members.at("queueId").kind_case() == Protobuf::Value::kNumberValue) {
-      queue_id_ = members.at("queueId").number_value();
-    } else {
-      queue_id_ = std::stoi(members.at("queueId").string_value());
-    }
-
-    if (members.at("sysFlag").kind_case() == Protobuf::Value::kNumberValue) {
-      sys_flag_ = static_cast<int32_t>(members.at("sysFlag").number_value());
-    } else {
-      sys_flag_ = std::stoi(members.at("sysFlag").string_value());
-    }
-
-    if (members.at("bornTimestamp").kind_case() == Protobuf::Value::kNumberValue) {
-      born_timestamp_ = static_cast<int64_t>(members.at("bornTimestamp").number_value());
-    } else {
-      born_timestamp_ = std::stoll(members.at("bornTimestamp").string_value());
-    }
-
-    if (members.at("flag").kind_case() == Protobuf::Value::kNumberValue) {
-      flag_ = static_cast<int32_t>(members.at("flag").number_value());
-    } else {
-      flag_ = std::stoi(members.at("flag").string_value());
-    }
-
-    if (members.contains("properties")) {
-      properties_ = members.at("properties").string_value();
-    }
-
-    if (members.contains("reconsumeTimes")) {
-      if (members.at("reconsumeTimes").kind_case() == Protobuf::Value::kNumberValue) {
-        reconsume_time_ = members.at("reconsumeTimes").number_value();
-      } else {
-        reconsume_time_ = std::stoi(members.at("reconsumeTimes").string_value());
-      }
-    }
-
-    if (members.contains("unitMode")) {
-      if (members.at("unitMode").kind_case() == Protobuf::Value::kBoolValue) {
-        unit_mode_ = members.at("unitMode").bool_value();
-      } else {
-        unit_mode_ = (members.at("unitMode").string_value() == std::string("true"));
-      }
-    }
-
-    if (members.contains("batch")) {
-      if (members.at("batch").kind_case() == Protobuf::Value::kBoolValue) {
-        batch_ = members.at("batch").bool_value();
-      } else {
-        batch_ = (members.at("batch").string_value() == std::string("true"));
-      }
-    }
-
-    if (members.contains("maxReconsumeTimes")) {
-      if (members.at("maxReconsumeTimes").kind_case() == Protobuf::Value::kNumberValue) {
-        max_reconsume_time_ = static_cast<int32_t>(members.at("maxReconsumeTimes").number_value());
-      } else {
-        max_reconsume_time_ = std::stoi(members.at("maxReconsumeTimes").string_value());
-      }
-    }
-    break;
-  }
-
-  case SendMessageRequestVersion::V2: {
-    ASSERT(members.contains("a"));
-    ASSERT(members.contains("b"));
-    ASSERT(members.contains("c"));
-    ASSERT(members.contains("d"));
-    ASSERT(members.contains("e"));
-    ASSERT(members.contains("f"));
-    ASSERT(members.contains("g"));
-    ASSERT(members.contains("h"));
-
-    producer_group_ = members.at("a").string_value();
-    topic_ = members.at("b").string_value();
-    default_topic_ = members.at("c").string_value();
-
-    if (members.at("d").kind_case() == Protobuf::Value::kNumberValue) {
-      default_topic_queue_number_ = members.at("d").number_value();
-    } else {
-      default_topic_queue_number_ = std::stoi(members.at("d").string_value());
-    }
-
-    if (members.at("e").kind_case() == Protobuf::Value::kNumberValue) {
-      queue_id_ = members.at("e").number_value();
-    } else {
-      queue_id_ = std::stoi(members.at("e").string_value());
-    }
-
-    if (members.at("f").kind_case() == Protobuf::Value::kNumberValue) {
-      sys_flag_ = static_cast<int32_t>(members.at("f").number_value());
-    } else {
-      sys_flag_ = std::stoi(members.at("f").string_value());
-    }
-
-    if (members.at("g").kind_case() == Protobuf::Value::kNumberValue) {
-      born_timestamp_ = static_cast<int64_t>(members.at("g").number_value());
-    } else {
-      born_timestamp_ = std::stoll(members.at("g").string_value());
-    }
-
-    if (members.at("h").kind_case() == Protobuf::Value::kNumberValue) {
-      flag_ = static_cast<int32_t>(members.at("h").number_value());
-    } else {
-      flag_ = std::stoi(members.at("h").string_value());
-    }
-
-    if (members.contains("i")) {
-      properties_ = members.at("i").string_value();
-    }
-
-    if (members.contains("j")) {
-      if (members.at("j").kind_case() == Protobuf::Value::kNumberValue) {
-        reconsume_time_ = members.at("j").number_value();
-      } else {
-        reconsume_time_ = std::stoi(members.at("j").string_value());
-      }
-    }
-
-    if (members.contains("k")) {
-      if (members.at("k").kind_case() == Protobuf::Value::kBoolValue) {
-        unit_mode_ = members.at("k").bool_value();
-      } else {
-        unit_mode_ = (members.at("k").string_value() == std::string("true"));
-      }
-    }
-
-    if (members.contains("m")) {
-      if (members.at("m").kind_case() == Protobuf::Value::kBoolValue) {
-        batch_ = members.at("m").bool_value();
-      } else {
-        batch_ = (members.at("m").string_value() == std::string("true"));
-      }
-    }
-
-    if (members.contains("l")) {
-      if (members.at("l").kind_case() == Protobuf::Value::kNumberValue) {
-        max_reconsume_time_ = members.at("l").number_value();
-      } else {
-        max_reconsume_time_ = std::stoi(members.at("l").string_value());
-      }
-    }
-    break;
-  }
+  case SendMessageRequestVersion::V1:
+    // Optional string.
+    readString(members, "properties", properties_);
+    readOptionalBool(members, "unitMode", unit_mode_);
+    readOptionalBool(members, "batch", batch_);
+    return readString(members, "producerGroup", producer_group_) &&
+           readString(members, "topic", topic_) &&
+           readString(members, "defaultTopic", default_topic_) &&
+           readInteger(members, "defaultTopicQueueNums", default_topic_queue_number_) &&
+           readInteger(members, "queueId", queue_id_) &&
+           readInteger(members, "sysFlag", sys_flag_) &&
+           readInteger(members, "bornTimestamp", born_timestamp_) &&
+           readInteger(members, "flag", flag_) &&
+           readOptionalInteger(members, "reconsumeTimes", reconsume_time_) &&
+           readOptionalInteger(members, "maxReconsumeTimes", max_reconsume_time_);
+  case SendMessageRequestVersion::V2:
+    // Optional string.
+    readString(members, "i", properties_);
+    readOptionalBool(members, "k", unit_mode_);
+    readOptionalBool(members, "m", batch_);
+    return readString(members, "a", producer_group_) && readString(members, "b", topic_) &&
+           readString(members, "c", default_topic_) &&
+           readInteger(members, "d", default_topic_queue_number_) &&
+           readInteger(members, "e", queue_id_) && readInteger(members, "f", sys_flag_) &&
+           readInteger(members, "g", born_timestamp_) && readInteger(members, "h", flag_) &&
+           readOptionalInteger(members, "j", reconsume_time_) &&
+           readOptionalInteger(members, "l", max_reconsume_time_);
   default:
     ENVOY_LOG(error, "Unknown SendMessageRequestVersion: {}", static_cast<int>(version_));
-    break;
+    return false;
   }
 }
 
@@ -344,29 +266,12 @@ void SendMessageResponseHeader::encode(Protobuf::Value& root) {
   }
 }
 
-void SendMessageResponseHeader::decode(const Protobuf::Value& ext_fields) {
+bool SendMessageResponseHeader::decode(const Protobuf::Value& ext_fields) {
   const auto& members = ext_fields.struct_value().fields();
-  ASSERT(members.contains("msgId"));
-  ASSERT(members.contains("queueId"));
-  ASSERT(members.contains("queueOffset"));
-
-  msg_id_ = members.at("msgId").string_value();
-
-  if (members.at("queueId").kind_case() == Protobuf::Value::kNumberValue) {
-    queue_id_ = members.at("queueId").number_value();
-  } else {
-    queue_id_ = std::stoi(members.at("queueId").string_value());
-  }
-
-  if (members.at("queueOffset").kind_case() == Protobuf::Value::kNumberValue) {
-    queue_offset_ = members.at("queueOffset").number_value();
-  } else {
-    queue_offset_ = std::stoll(members.at("queueOffset").string_value());
-  }
-
-  if (members.contains("transactionId")) {
-    transaction_id_ = members.at("transactionId").string_value();
-  }
+  // Optional string.
+  readString(members, "transactionId", transaction_id_);
+  return readString(members, "msgId", msg_id_) && readInteger(members, "queueId", queue_id_) &&
+         readInteger(members, "queueOffset", queue_offset_);
 }
 
 void GetRouteInfoRequestHeader::encode(Protobuf::Value& root) {
@@ -377,10 +282,8 @@ void GetRouteInfoRequestHeader::encode(Protobuf::Value& root) {
   members["topic"] = topic_v;
 }
 
-void GetRouteInfoRequestHeader::decode(const Protobuf::Value& ext_fields) {
-  const auto& members = ext_fields.struct_value().fields();
-  ASSERT(members.contains("topic"));
-  topic_ = members.at("topic").string_value();
+bool GetRouteInfoRequestHeader::decode(const Protobuf::Value& ext_fields) {
+  return readString(ext_fields.struct_value().fields(), "topic", topic_);
 }
 
 void PopMessageRequestHeader::encode(Protobuf::Value& root) {
@@ -433,63 +336,18 @@ void PopMessageRequestHeader::encode(Protobuf::Value& root) {
   }
 }
 
-void PopMessageRequestHeader::decode(const Protobuf::Value& ext_fields) {
+bool PopMessageRequestHeader::decode(const Protobuf::Value& ext_fields) {
   const auto& members = ext_fields.struct_value().fields();
-  ASSERT(members.contains("consumerGroup"));
-  ASSERT(members.contains("topic"));
-  ASSERT(members.contains("queueId"));
-  ASSERT(members.contains("maxMsgNums"));
-  ASSERT(members.contains("invisibleTime"));
-  ASSERT(members.contains("pollTime"));
-  ASSERT(members.contains("bornTime"));
-  ASSERT(members.contains("initMode"));
-
-  consumer_group_ = members.at("consumerGroup").string_value();
-  topic_ = members.at("topic").string_value();
-
-  if (members.at("queueId").kind_case() == Protobuf::Value::kNumberValue) {
-    queue_id_ = members.at("queueId").number_value();
-  } else {
-    queue_id_ = std::stoi(members.at("queueId").string_value());
-  }
-
-  if (members.at("maxMsgNums").kind_case() == Protobuf::Value::kNumberValue) {
-    max_msg_nums_ = members.at("maxMsgNums").number_value();
-  } else {
-    max_msg_nums_ = std::stoi(members.at("maxMsgNums").string_value());
-  }
-
-  if (members.at("invisibleTime").kind_case() == Protobuf::Value::kNumberValue) {
-    invisible_time_ = members.at("invisibleTime").number_value();
-  } else {
-    invisible_time_ = std::stoll(members.at("invisibleTime").string_value());
-  }
-
-  if (members.at("pollTime").kind_case() == Protobuf::Value::kNumberValue) {
-    poll_time_ = members.at("pollTime").number_value();
-  } else {
-    poll_time_ = std::stoll(members.at("pollTime").string_value());
-  }
-
-  if (members.at("bornTime").kind_case() == Protobuf::Value::kNumberValue) {
-    born_time_ = members.at("bornTime").number_value();
-  } else {
-    born_time_ = std::stoll(members.at("bornTime").string_value());
-  }
-
-  if (members.at("initMode").kind_case() == Protobuf::Value::kNumberValue) {
-    init_mode_ = members.at("initMode").number_value();
-  } else {
-    init_mode_ = std::stol(members.at("initMode").string_value());
-  }
-
-  if (members.contains("expType")) {
-    exp_type_ = members.at("expType").string_value();
-  }
-
-  if (members.contains("exp")) {
-    exp_ = members.at("exp").string_value();
-  }
+  // Optional strings.
+  readString(members, "expType", exp_type_);
+  readString(members, "exp", exp_);
+  return readString(members, "consumerGroup", consumer_group_) &&
+         readString(members, "topic", topic_) && readInteger(members, "queueId", queue_id_) &&
+         readInteger(members, "maxMsgNums", max_msg_nums_) &&
+         readInteger(members, "invisibleTime", invisible_time_) &&
+         readInteger(members, "pollTime", poll_time_) &&
+         readInteger(members, "bornTime", born_time_) &&
+         readInteger(members, "initMode", init_mode_);
 }
 
 void PopMessageResponseHeader::encode(Protobuf::Value& root) {
@@ -530,48 +388,16 @@ void PopMessageResponseHeader::encode(Protobuf::Value& root) {
   }
 }
 
-void PopMessageResponseHeader::decode(const Protobuf::Value& ext_fields) {
+bool PopMessageResponseHeader::decode(const Protobuf::Value& ext_fields) {
   const auto& members = ext_fields.struct_value().fields();
-  ASSERT(members.contains("popTime"));
-  ASSERT(members.contains("invisibleTime"));
-  ASSERT(members.contains("reviveQid"));
-  ASSERT(members.contains("restNum"));
-
-  if (members.at("popTime").kind_case() == Protobuf::Value::kNumberValue) {
-    pop_time_ = members.at("popTime").number_value();
-  } else {
-    pop_time_ = std::stoull(members.at("popTime").string_value());
-  }
-
-  if (members.at("invisibleTime").kind_case() == Protobuf::Value::kNumberValue) {
-    invisible_time_ = members.at("invisibleTime").number_value();
-  } else {
-    invisible_time_ = std::stoull(members.at("invisibleTime").string_value());
-  }
-
-  if (members.at("reviveQid").kind_case() == Protobuf::Value::kNumberValue) {
-    revive_qid_ = members.at("reviveQid").number_value();
-  } else {
-    revive_qid_ = std::stoul(members.at("reviveQid").string_value());
-  }
-
-  if (members.at("restNum").kind_case() == Protobuf::Value::kNumberValue) {
-    rest_num_ = members.at("restNum").number_value();
-  } else {
-    rest_num_ = std::stoull(members.at("restNum").string_value());
-  }
-
-  if (members.contains("startOffsetInfo")) {
-    start_offset_info_ = members.at("startOffsetInfo").string_value();
-  }
-
-  if (members.contains("msgOffsetInfo")) {
-    msg_off_set_info_ = members.at("msgOffsetInfo").string_value();
-  }
-
-  if (members.contains("orderCountInfo")) {
-    order_count_info_ = members.at("orderCountInfo").string_value();
-  }
+  // Optional strings.
+  readString(members, "startOffsetInfo", start_offset_info_);
+  readString(members, "msgOffsetInfo", msg_off_set_info_);
+  readString(members, "orderCountInfo", order_count_info_);
+  return readInteger(members, "popTime", pop_time_) &&
+         readInteger(members, "invisibleTime", invisible_time_) &&
+         readInteger(members, "reviveQid", revive_qid_) &&
+         readInteger(members, "restNum", rest_num_);
 }
 
 void AckMessageRequestHeader::encode(Protobuf::Value& root) {
@@ -603,31 +429,11 @@ void AckMessageRequestHeader::encode(Protobuf::Value& root) {
   members["offset"] = offset_v;
 }
 
-void AckMessageRequestHeader::decode(const Protobuf::Value& ext_fields) {
+bool AckMessageRequestHeader::decode(const Protobuf::Value& ext_fields) {
   const auto& members = ext_fields.struct_value().fields();
-  ASSERT(members.contains("consumerGroup"));
-  ASSERT(members.contains("topic"));
-  ASSERT(members.contains("queueId"));
-  ASSERT(members.contains("extraInfo"));
-  ASSERT(members.contains("offset"));
-
-  consumer_group_ = members.at("consumerGroup").string_value();
-
-  topic_ = members.at("topic").string_value();
-
-  if (members.at("queueId").kind_case() == Protobuf::Value::kNumberValue) {
-    queue_id_ = members.at("queueId").number_value();
-  } else {
-    queue_id_ = std::stoi(members.at("queueId").string_value());
-  }
-
-  extra_info_ = members.at("extraInfo").string_value();
-
-  if (members.at("offset").kind_case() == Protobuf::Value::kNumberValue) {
-    offset_ = members.at("offset").number_value();
-  } else {
-    offset_ = std::stoll(members.at("offset").string_value());
-  }
+  return readString(members, "consumerGroup", consumer_group_) &&
+         readString(members, "topic", topic_) && readInteger(members, "queueId", queue_id_) &&
+         readString(members, "extraInfo", extra_info_) && readInteger(members, "offset", offset_);
 }
 
 void UnregisterClientRequestHeader::encode(Protobuf::Value& root) {
@@ -652,20 +458,11 @@ void UnregisterClientRequestHeader::encode(Protobuf::Value& root) {
   }
 }
 
-void UnregisterClientRequestHeader::decode(const Protobuf::Value& ext_fields) {
+bool UnregisterClientRequestHeader::decode(const Protobuf::Value& ext_fields) {
   const auto& members = ext_fields.struct_value().fields();
-  ASSERT(members.contains("clientID"));
-  ASSERT(members.contains("producerGroup") || members.contains("consumerGroup"));
-
-  client_id_ = members.at("clientID").string_value();
-
-  if (members.contains("consumerGroup")) {
-    consumer_group_ = members.at("consumerGroup").string_value();
-  }
-
-  if (members.contains("producerGroup")) {
-    producer_group_ = members.at("producerGroup").string_value();
-  }
+  const bool has_consumer_group = readString(members, "consumerGroup", consumer_group_);
+  const bool has_producer_group = readString(members, "producerGroup", producer_group_);
+  return readString(members, "clientID", client_id_) && (has_consumer_group || has_producer_group);
 }
 
 void GetConsumerListByGroupResponseBody::encode(Protobuf::Struct& root) {
@@ -716,11 +513,8 @@ void GetConsumerListByGroupRequestHeader::encode(Protobuf::Value& root) {
   members["consumerGroup"] = consumer_group_v;
 }
 
-void GetConsumerListByGroupRequestHeader::decode(const Protobuf::Value& ext_fields) {
-  const auto& members = ext_fields.struct_value().fields();
-  ASSERT(members.contains("consumerGroup"));
-
-  consumer_group_ = members.at("consumerGroup").string_value();
+bool GetConsumerListByGroupRequestHeader::decode(const Protobuf::Value& ext_fields) {
+  return readString(ext_fields.struct_value().fields(), "consumerGroup", consumer_group_);
 }
 
 void MetadataHelper::parseRequest(RemotingCommandPtr& request, MessageMetadataSharedPtr metadata) {
