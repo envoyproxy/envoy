@@ -685,6 +685,424 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, BufferSliceDeleteIgnoresNull) 
 }
 
 // =============================================================================
+// Tests for inject_read_buffer_slice and inject_write_buffer_slice.
+// =============================================================================
+
+namespace {
+
+// A slice the module hands back, which counts how often it is freed, so a test sees when Envoy
+// frees it and that it is freed once.
+class CountingSliceData : public Buffer::SliceData {
+public:
+  CountingSliceData(size_t length, int& deletes) : bytes_(length, '\0'), deletes_(deletes) {
+    for (size_t i = 0; i < length; ++i) {
+      bytes_[i] = static_cast<uint8_t>('a' + i % 26);
+    }
+  }
+  ~CountingSliceData() override { ++deletes_; }
+
+  // Buffer::SliceData
+  absl::Span<uint8_t> getMutableData() override { return absl::MakeSpan(bytes_); }
+  absl::Span<const uint8_t> getImmutableData() const override { return absl::MakeSpan(bytes_); }
+
+  const void* at(size_t offset) const { return bytes_.data() + offset; }
+  std::string range(size_t offset, size_t length) const {
+    return {reinterpret_cast<const char*>(bytes_.data()) + offset, length};
+  }
+
+private:
+  std::vector<uint8_t> bytes_;
+  int& deletes_;
+};
+
+// The handle a take returns points at a Buffer::SliceData, which is what the callbacks cast it to.
+envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr handle(CountingSliceData* slice) {
+  return static_cast<Buffer::SliceData*>(slice);
+}
+
+// Checks that the injected buffer is one slice over the handed-back bytes themselves, not a copy.
+// It takes the address of those bytes rather than the slice, which a copying hand-back frees.
+void expectLentWithoutCopy(const Buffer::Instance& data, const void* bytes, size_t length) {
+  const Buffer::RawSliceVector raw_slices = data.getRawSlices();
+  ASSERT_EQ(1, raw_slices.size());
+  EXPECT_EQ(bytes, raw_slices[0].mem_);
+  EXPECT_EQ(length, raw_slices[0].len_);
+}
+
+} // namespace
+
+// The hand-back runs the rest of the filter chain only once the filter has passed the new
+// connection to the module, as Envoy does before any read.
+class DynamicModuleNetworkFilterHandBackTest : public DynamicModuleNetworkFilterAbiCallbackTest {
+public:
+  void SetUp() override {
+    DynamicModuleNetworkFilterAbiCallbackTest::SetUp();
+    ASSERT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+  }
+};
+
+// Before the filter passes the new connection to the module, as in on_network_filter_new, the
+// filter is not yet in the chain, and after the connection closes no filter runs. Both hand-backs
+// return false then, inject nothing and leave the slice with the module.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, InjectBufferSliceOutsideWindowKeepsOwnership) {
+  int deletes = 0;
+  auto* slice = new CountingSliceData(16384, deletes);
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(testing::_, testing::_)).Times(0);
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(slice), 0, 16384, false));
+  ASSERT_EQ(0, deletes);
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+      filterPtr(), handle(slice), 0, 16384, false));
+  ASSERT_EQ(0, deletes);
+
+  ASSERT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+  for (const auto state :
+       {Network::Connection::State::Closing, Network::Connection::State::Closed}) {
+    connection_.state_ = state;
+    EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+        filterPtr(), handle(slice), 0, 16384, false));
+    ASSERT_EQ(0, deletes);
+    EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+        filterPtr(), handle(slice), 0, 16384, false));
+    ASSERT_EQ(0, deletes);
+  }
+  connection_.state_ = Network::Connection::State::Open;
+
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(handle(slice));
+  EXPECT_EQ(1, deletes);
+}
+
+namespace {
+
+// The filter, the slice and the results the destroy hook below works with.
+DynamicModuleNetworkFilter* g_destroying_filter = nullptr;
+envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr g_destroy_hook_slice = nullptr;
+bool g_destroy_hook_read_result = true;
+bool g_destroy_hook_write_result = true;
+
+void handBackFromDestroyHook(envoy_dynamic_module_type_network_filter_module_ptr) {
+  g_destroy_hook_read_result =
+      envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+          g_destroying_filter, g_destroy_hook_slice, 0, 16384, false);
+  g_destroy_hook_write_result =
+      envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+          g_destroying_filter, g_destroy_hook_slice, 0, 16384, false);
+}
+
+} // namespace
+
+// The destroy hook runs while the filter is being destroyed, when its connection may be going away,
+// so both hand-backs from it return false, inject nothing and leave the slice with the module, even
+// though the mock connection still reports open.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectBufferSliceFromDestroyHookKeepsOwnership) {
+  int deletes = 0;
+  g_destroy_hook_slice = handle(new CountingSliceData(16384, deletes));
+  g_destroying_filter = filter_.get();
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(testing::_, testing::_)).Times(0);
+  const auto module_destroy = filter_config_->on_network_filter_destroy_;
+  filter_config_->on_network_filter_destroy_ = handBackFromDestroyHook;
+  filter_.reset();
+  filter_config_->on_network_filter_destroy_ = module_destroy;
+  g_destroying_filter = nullptr;
+  EXPECT_FALSE(g_destroy_hook_read_result);
+  EXPECT_FALSE(g_destroy_hook_write_result);
+  ASSERT_EQ(0, deletes);
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(g_destroy_hook_slice);
+  EXPECT_EQ(1, deletes);
+}
+
+// A long range reaches the next filter as the slice's own bytes. A filter that keeps them, as
+// tcp_proxy moves them into the upstream connection's write buffer, keeps the slice alive, and it
+// is freed once, when the last of those bytes drains. The kept range stays its own slice rather
+// than being copied into the slice before it.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectReadBufferSliceLendsLongRange) {
+  int deletes = 0;
+  auto* slice = new CountingSliceData(16384, deletes);
+  const void* range_bytes = slice->at(100);
+  const std::string expected = "head" + slice->range(100, 8000);
+  Buffer::OwnedImpl kept;
+  kept.appendSliceForTest("head");
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        expectLentWithoutCopy(data, range_bytes, 8000);
+        kept.move(data);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(slice), 100, 8000, false));
+  ASSERT_EQ(0, deletes);
+  ASSERT_EQ(2, kept.sliceCount());
+  EXPECT_EQ(range_bytes, kept.getRawSlices()[1].mem_);
+  EXPECT_EQ(expected, kept.toString());
+
+  kept.drain(4 + 7999);
+  EXPECT_EQ(0, deletes);
+  kept.drain(1);
+  EXPECT_EQ(1, deletes);
+}
+
+// A range of exactly the threshold is lent, and one byte less is copied.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectReadBufferSliceAtThreshold) {
+  int deletes = 0;
+  auto* lent = new CountingSliceData(4096, deletes);
+  const void* lent_bytes = lent->at(0);
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        expectLentWithoutCopy(data, lent_bytes, 4096);
+        EXPECT_EQ(0, deletes);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(lent), 0, 4096, false));
+  // No filter kept the bytes, so the slice is freed when the injected buffer goes away.
+  EXPECT_EQ(1, deletes);
+
+  auto* copied = new CountingSliceData(4096, deletes);
+  const std::string expected = copied->range(1, 4095);
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        EXPECT_EQ(expected, data.toString());
+        EXPECT_EQ(2, deletes);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(copied), 1, 4095, false));
+  EXPECT_EQ(2, deletes);
+}
+
+// A range is lent only when it is also at least a quarter of the slice, so a few KiB of a large
+// slice never keep the whole slice alive. A quarter of a 32 KiB slice is lent, and one byte less is
+// copied though it is over 4 KiB. The quarter rounds up, so of a 32770-byte slice 8192 bytes, just
+// under a quarter, are copied and 8193 bytes are lent.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectReadBufferSliceLendsOnlyAQuarterOrMore) {
+  int deletes = 0;
+  auto* lent = new CountingSliceData(32768, deletes);
+  const void* lent_bytes = lent->at(0);
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        expectLentWithoutCopy(data, lent_bytes, 8192);
+        EXPECT_EQ(0, deletes);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(lent), 0, 8192, false));
+  EXPECT_EQ(1, deletes);
+
+  auto* copied = new CountingSliceData(32768, deletes);
+  const void* copied_bytes = copied->at(0);
+  const std::string expected = copied->range(0, 8191);
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        EXPECT_NE(copied_bytes, data.getRawSlices()[0].mem_);
+        EXPECT_EQ(expected, data.toString());
+        EXPECT_EQ(2, deletes);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(copied), 0, 8191, false));
+  EXPECT_EQ(2, deletes);
+
+  auto* under_quarter = new CountingSliceData(32770, deletes);
+  const void* under_quarter_bytes = under_quarter->at(0);
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        EXPECT_NE(under_quarter_bytes, data.getRawSlices()[0].mem_);
+        EXPECT_EQ(8192, data.length());
+        EXPECT_EQ(3, deletes);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(under_quarter), 0, 8192, false));
+  EXPECT_EQ(3, deletes);
+
+  auto* quarter = new CountingSliceData(32770, deletes);
+  const void* quarter_bytes = quarter->at(0);
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        expectLentWithoutCopy(data, quarter_bytes, 8193);
+        EXPECT_EQ(3, deletes);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(quarter), 0, 8193, false));
+  EXPECT_EQ(4, deletes);
+}
+
+// A buffer that keeps a lent range may drain part of it and then prepend to it. The prepend writes
+// into the drained front of the range, which is the slice's own memory, and the slice is still
+// freed once, when the rest drains.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, LentRangeDrainedAndPrependedInKeptBuffer) {
+  int deletes = 0;
+  auto* slice = new CountingSliceData(16384, deletes);
+  const std::string rest = slice->range(100, 16384 - 100);
+  Buffer::OwnedImpl kept;
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) { kept.move(data); });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(slice), 0, 16384, false));
+  kept.drain(100);
+  kept.prepend("head");
+  EXPECT_EQ("head" + rest, kept.toString());
+  ASSERT_EQ(0, deletes);
+  kept.drain(kept.length());
+  EXPECT_EQ(1, deletes);
+}
+
+// A lent range outlives the filter, its callbacks and its connection, as the bytes do when the
+// next connection's write buffer still holds them. The end of stream passes through, and the
+// buffer that kept the range can release it on another thread, which frees the slice once.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, LentRangeOutlivesFilterAndFreesOnAnotherThread) {
+  int deletes = 0;
+  auto kept = std::make_unique<Buffer::OwnedImpl>();
+  {
+    auto read_callbacks = std::make_unique<NiceMock<Network::MockReadFilterCallbacks>>();
+    auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+    filter->initializeReadFilterCallbacks(*read_callbacks);
+    ASSERT_EQ(Network::FilterStatus::Continue, filter->onNewConnection());
+    auto* slice = new CountingSliceData(16384, deletes);
+    const void* slice_bytes = slice->at(0);
+    EXPECT_CALL(*read_callbacks, injectReadDataToFilterChain(testing::_, true))
+        .WillOnce([&](Buffer::Instance& data, bool) {
+          expectLentWithoutCopy(data, slice_bytes, 16384);
+          kept->move(data);
+        });
+    EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+        filter.get(), handle(slice), 0, 16384, true));
+    filter->onEvent(Network::ConnectionEvent::LocalClose);
+    filter.reset();
+    read_callbacks.reset();
+  }
+  ASSERT_EQ(0, deletes);
+  ASSERT_EQ(16384, kept->length());
+
+  std::thread other([&kept]() { kept.reset(); });
+  other.join();
+  EXPECT_EQ(1, deletes);
+}
+
+// A short range is copied, and the slice is freed before the next filter runs, so Envoy's buffers
+// never keep a large allocation alive for a few bytes.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectReadBufferSliceCopiesShortRange) {
+  int deletes = 0;
+  auto* slice = new CountingSliceData(16384, deletes);
+  const std::string expected = slice->range(3, 5);
+  Buffer::OwnedImpl kept;
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, true))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        EXPECT_EQ(1, deletes);
+        kept.move(data);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(slice), 3, 5, true));
+  EXPECT_EQ(1, deletes);
+  EXPECT_EQ(expected, kept.toString());
+}
+
+// A slice taken from the read buffer and handed back reaches the next filter at the address it was
+// read into.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectReadBufferSliceHandsBackTakenSlice) {
+  const std::string payload(16384, 'p');
+  Buffer::OwnedImpl buffer;
+  buffer.appendSliceForTest(payload);
+  filter_->setCurrentReadBufferForTest(&buffer);
+  envoy_dynamic_module_type_network_filter_buffer_slice_data data{nullptr, 0};
+  auto* slice = takeReadSlice(&data);
+  ASSERT_NE(nullptr, slice);
+  filter_->setCurrentReadBufferForTest(nullptr);
+
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& injected, bool) {
+        const Buffer::RawSliceVector raw_slices = injected.getRawSlices();
+        ASSERT_EQ(1, raw_slices.size());
+        EXPECT_EQ(data.ptr, raw_slices[0].mem_);
+        EXPECT_EQ(payload, injected.toString());
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), slice, 0, data.length, false));
+}
+
+// A range outside the slice, including one whose end overflows, and a null slice fail before the
+// slice is adopted, so nothing is injected and the module still owns and frees the slice.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectBufferSliceOutsideRangeKeepsOwnership) {
+  constexpr size_t max = std::numeric_limits<size_t>::max();
+  int deletes = 0;
+  auto* slice = new CountingSliceData(16, deletes);
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(testing::_, testing::_)).Times(0);
+  for (const auto& [offset, length] : std::vector<std::pair<size_t, size_t>>{
+           {0, 17}, {17, 0}, {16, 1}, {1, max}, {max, 1}, {max, max}}) {
+    EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+        filterPtr(), handle(slice), offset, length, false));
+    ASSERT_EQ(0, deletes) << "read offset " << offset << " length " << length;
+    EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+        filterPtr(), handle(slice), offset, length, false));
+    ASSERT_EQ(0, deletes) << "write offset " << offset << " length " << length;
+  }
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), nullptr, 0, 0, true));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+      filterPtr(), nullptr, 0, 0, true));
+  EXPECT_EQ(0, deletes);
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(handle(slice));
+  EXPECT_EQ(1, deletes);
+}
+
+// Without the filter callbacks there is no chain to inject into, so the module keeps the slice.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, InjectBufferSliceNoCallbacksKeepsOwnership) {
+  int deletes = 0;
+  auto* slice = new CountingSliceData(8192, deletes);
+  auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filter.get(), handle(slice), 0, 8192, false));
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+      filter.get(), handle(slice), 0, 8192, false));
+  EXPECT_EQ(0, deletes);
+  envoy_dynamic_module_callback_network_filter_buffer_slice_delete(handle(slice));
+  EXPECT_EQ(1, deletes);
+}
+
+// An empty range injects no bytes, so the call carries the end of stream alone, and Envoy still
+// takes and frees the slice.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectBufferSliceEmptyRangeEndsStream) {
+  int deletes = 0;
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(testing::_, true))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ(0, data.length()); });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+      filterPtr(), handle(new CountingSliceData(16, deletes)), 16, 0, true));
+  EXPECT_EQ(1, deletes);
+
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(testing::_, true))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ(0, data.length()); });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+      filterPtr(), handle(new CountingSliceData(16, deletes)), 0, 0, true));
+  EXPECT_EQ(2, deletes);
+}
+
+// The write twin lends a long range to the write filter chain, passes the end of stream through,
+// and copies a short range.
+TEST_F(DynamicModuleNetworkFilterHandBackTest, InjectWriteBufferSlice) {
+  int deletes = 0;
+  auto* long_slice = new CountingSliceData(16384, deletes);
+  const void* long_bytes = long_slice->at(0);
+  Buffer::OwnedImpl kept;
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(testing::_, true))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        expectLentWithoutCopy(data, long_bytes, 16384);
+        kept.move(data);
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+      filterPtr(), handle(long_slice), 0, 16384, true));
+  EXPECT_EQ(0, deletes);
+  kept.drain(kept.length());
+  EXPECT_EQ(1, deletes);
+
+  auto* short_slice = new CountingSliceData(16384, deletes);
+  const std::string expected = short_slice->range(10, 100);
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(testing::_, false))
+      .WillOnce([&](Buffer::Instance& data, bool) {
+        EXPECT_EQ(2, deletes);
+        EXPECT_EQ(expected, data.toString());
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+      filterPtr(), handle(short_slice), 10, 100, false));
+}
+
+// =============================================================================
 // Tests for drain_write_buffer.
 // =============================================================================
 

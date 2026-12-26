@@ -4599,6 +4599,214 @@ fn test_buffer_slice_is_send_and_sync() {
   assert_send_sync::<EnvoyBufferSlice>();
 }
 
+// The hand-back stubs record the range of each slice Envoy takes and keep the slice, as Envoy's
+// buffers would, so a test sees a slice the SDK freed after handing it back. They refuse every
+// slice while `MOCK_HAND_BACK_REFUSES` is set. The inject stubs record the bytes they copy.
+type MockHandBack = (&'static str, Vec<u8>, usize, usize, bool);
+thread_local! {
+  static MOCK_HAND_BACK_REFUSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static MOCK_HANDED_BACK: std::cell::RefCell<Vec<MockHandBack>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  static MOCK_HELD_BY_ENVOY: std::cell::RefCell<
+    Vec<abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr>,
+  > = const { std::cell::RefCell::new(Vec::new()) };
+  static MOCK_INJECTED: std::cell::RefCell<Vec<(&'static str, Vec<u8>, bool)>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn mock_inject_buffer_slice(
+  chain: &'static str,
+  slice: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+  offset: usize,
+  length: usize,
+  end_stream: bool,
+) -> bool {
+  if MOCK_HAND_BACK_REFUSES.get() {
+    return false;
+  }
+  let bytes = unsafe { &*(slice as *const Vec<u8>) };
+  let range = bytes[offset .. offset + length].to_vec();
+  MOCK_HANDED_BACK.with(|handed| {
+    handed
+      .borrow_mut()
+      .push((chain, range, offset, length, end_stream))
+  });
+  MOCK_HELD_BY_ENVOY.with(|held| held.borrow_mut().push(slice));
+  true
+}
+
+fn mock_release_held_slices() {
+  for slice in MOCK_HELD_BY_ENVOY.with(|held| std::mem::take(&mut *held.borrow_mut())) {
+    envoy_dynamic_module_callback_network_filter_buffer_slice_delete(slice);
+  }
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  slice: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+  offset: usize,
+  length: usize,
+  end_stream: bool,
+) -> bool {
+  mock_inject_buffer_slice("read", slice, offset, length, end_stream)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  slice: abi::envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr,
+  offset: usize,
+  length: usize,
+  end_stream: bool,
+) -> bool {
+  mock_inject_buffer_slice("write", slice, offset, length, end_stream)
+}
+
+fn mock_inject(
+  chain: &'static str,
+  data: abi::envoy_dynamic_module_type_module_buffer,
+  end_stream: bool,
+) {
+  let bytes = unsafe { std::slice::from_raw_parts(data.ptr as *const u8, data.length) };
+  MOCK_INJECTED.with(|injected| {
+    injected
+      .borrow_mut()
+      .push((chain, bytes.to_vec(), end_stream))
+  });
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_inject_read_data(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  data: abi::envoy_dynamic_module_type_module_buffer,
+  end_stream: bool,
+) {
+  mock_inject("read", data, end_stream);
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_inject_write_data(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  data: abi::envoy_dynamic_module_type_module_buffer,
+  end_stream: bool,
+) {
+  mock_inject("write", data, end_stream);
+}
+
+#[test]
+fn test_inject_read_buffer_slice_hands_back_the_range() {
+  MOCK_READ_BUFFER_SLICES.with(|slices| slices.borrow_mut().push_back(b"hand-back-read".to_vec()));
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let slice = filter.take_read_buffer_front_slice().unwrap();
+  assert!(filter.inject_read_buffer_slice(slice, 5 .. 9, true).is_ok());
+  assert_eq!(
+    MOCK_HANDED_BACK.with(|handed| std::mem::take(&mut *handed.borrow_mut())),
+    vec![("read", b"back".to_vec(), 5, 4, true)]
+  );
+  // Envoy owns the slice now, so the SDK must not free it as well.
+  assert_eq!(mock_buffer_slices_deleted(b"hand-back-read"), 0);
+  mock_release_held_slices();
+  assert_eq!(mock_buffer_slices_deleted(b"hand-back-read"), 1);
+}
+
+#[test]
+fn test_inject_write_buffer_slice_hands_back_the_range() {
+  MOCK_WRITE_BUFFER_SLICES
+    .with(|slices| slices.borrow_mut().push_back(b"hand-back-write".to_vec()));
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let slice = filter.take_write_buffer_front_slice().unwrap();
+  let length = slice.len();
+  assert!(filter
+    .inject_write_buffer_slice(slice, 0 .. length, false)
+    .is_ok());
+  assert_eq!(
+    MOCK_HANDED_BACK.with(|handed| std::mem::take(&mut *handed.borrow_mut())),
+    vec![("write", b"hand-back-write".to_vec(), 0, length, false)]
+  );
+  assert_eq!(mock_buffer_slices_deleted(b"hand-back-write"), 0);
+  mock_release_held_slices();
+  assert_eq!(mock_buffer_slices_deleted(b"hand-back-write"), 1);
+}
+
+#[test]
+#[allow(clippy::reversed_empty_ranges)]
+fn test_inject_buffer_slice_outside_the_slice_returns_it() {
+  MOCK_READ_BUFFER_SLICES.with(|slices| slices.borrow_mut().push_back(b"out-of-range".to_vec()));
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let slice = filter.take_read_buffer_front_slice().unwrap();
+  let slice = filter
+    .inject_read_buffer_slice(slice, 4 .. 13, false)
+    .unwrap_err();
+  let slice = filter
+    .inject_read_buffer_slice(slice, 13 .. 13, false)
+    .unwrap_err();
+  let slice = filter
+    .inject_write_buffer_slice(slice, 4 .. 2, false)
+    .unwrap_err();
+  // Envoy is never asked, and the caller gets back the same bytes to use or drop.
+  assert!(MOCK_HANDED_BACK.with(|handed| handed.borrow().is_empty()));
+  assert_eq!(&*slice, b"out-of-range");
+  assert_eq!(mock_buffer_slices_deleted(b"out-of-range"), 0);
+  drop(slice);
+  assert_eq!(mock_buffer_slices_deleted(b"out-of-range"), 1);
+}
+
+#[test]
+fn test_inject_buffer_slice_refused_returns_it() {
+  MOCK_READ_BUFFER_SLICES.with(|slices| slices.borrow_mut().push_back(b"refused-slice".to_vec()));
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let slice = filter.take_read_buffer_front_slice().unwrap();
+  MOCK_HAND_BACK_REFUSES.set(true);
+  let slice = filter
+    .inject_read_buffer_slice(slice, 0 .. 7, false)
+    .unwrap_err();
+  let slice = filter
+    .inject_write_buffer_slice(slice, 0 .. 7, false)
+    .unwrap_err();
+  MOCK_HAND_BACK_REFUSES.set(false);
+  assert_eq!(&*slice, b"refused-slice");
+  assert_eq!(mock_buffer_slices_deleted(b"refused-slice"), 0);
+  drop(slice);
+  assert_eq!(mock_buffer_slices_deleted(b"refused-slice"), 1);
+}
+
+#[test]
+fn test_inject_buffer_slice_for_test_copies_the_range() {
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  let slice = EnvoyBufferSlice::new_for_test(b"test-slice".to_vec());
+  assert!(filter
+    .inject_read_buffer_slice(slice, 5 .. 10, true)
+    .is_ok());
+  let slice = EnvoyBufferSlice::new_for_test(b"test-write".to_vec());
+  assert!(filter
+    .inject_write_buffer_slice(slice, 0 .. 4, false)
+    .is_ok());
+  assert_eq!(
+    MOCK_INJECTED.with(|injected| std::mem::take(&mut *injected.borrow_mut())),
+    vec![
+      ("read", b"slice".to_vec(), true),
+      ("write", b"test".to_vec(), false)
+    ]
+  );
+  // Neither slice reaches Envoy, which has nothing behind them to take or free.
+  assert!(MOCK_HANDED_BACK.with(|handed| handed.borrow().is_empty()));
+  assert_eq!(
+    MOCK_NULL_BUFFER_SLICE_DELETES.load(std::sync::atomic::Ordering::SeqCst),
+    0
+  );
+}
+
 // =============================================================================
 // Connection State and Flow Control Tests
 // =============================================================================

@@ -1336,6 +1336,14 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_inject_write_data,
                envoy_dynamic_module_type_network_filter_envoy_ptr,
                envoy_dynamic_module_type_module_buffer, bool)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_inject_read_buffer_slice, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr,
+          envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr, size_t, size_t, bool)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_inject_write_buffer_slice, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr,
+          envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr, size_t, size_t, bool)
+
 WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_continue_reading,
                envoy_dynamic_module_type_network_filter_envoy_ptr)
 
