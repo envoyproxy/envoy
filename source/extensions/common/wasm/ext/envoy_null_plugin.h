@@ -9,6 +9,8 @@
 #include "envoy/config/core/v3/grpc_service.pb.h"
 
 #include "source/extensions/common/wasm/ext/declare_property.pb.h"
+#include "source/extensions/common/wasm/ext/decrypt.pb.h"
+#include "source/extensions/common/wasm/ext/encrypt.pb.h"
 #include "source/extensions/common/wasm/ext/sign.pb.h"
 #include "source/extensions/common/wasm/ext/verify_signature.pb.h"
 

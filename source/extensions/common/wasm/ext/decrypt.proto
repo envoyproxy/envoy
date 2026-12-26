@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package envoy.source.extensions.common.wasm;
+
+// Arguments for decrypting data. See ``EncryptArguments`` for the supported algorithms. For
+// RSA algorithms the key is the private key.
+message DecryptArguments {
+  string algorithm = 1;  // JWA algorithm name (e.g., "RSA-OAEP-256", "A256GCM")
+  bytes key = 2;         // Private key in DER format for RSA, raw key otherwise
+  string key_pem = 3;    // Private key in PEM format for RSA (mutually exclusive with key)
+  bytes ciphertext = 4;  // Data to decrypt
+  bytes iv = 5;          // Initialization vector for GCM/CBC
+  bytes aad = 6;         // Additional authenticated data for GCM/CBC
+  bytes tag = 7;         // Authentication tag for GCM/CBC
+}
+
+// Result of the decryption.
+message DecryptResult {
+  bool result = 1;     // True if decryption was successful
+  bytes plaintext = 2; // The decrypted data
+  string error = 3;    // Error message if decryption failed
+};
