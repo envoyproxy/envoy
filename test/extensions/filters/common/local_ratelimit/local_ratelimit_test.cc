@@ -4,9 +4,9 @@
 #include "source/extensions/filters/common/local_ratelimit/local_ratelimit_impl.h"
 
 #include "test/mocks/event/mocks.h"
-#include "test/mocks/upstream/host.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/mocks/upstream/cluster_priority_set.h"
+#include "test/mocks/upstream/host.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/thread_factory_for_test.h"
@@ -50,8 +50,8 @@ TEST(ShareProviderManagerTest, ShareProviderManagerTest) {
   // The share is computed from the hosts in the priority set. The membership_total gauge is never
   // set here, so this also covers a stats matcher that drops it.
   auto set_hosts = [&priority_set](size_t num) {
-    priority_set.getMockHostSet(0)->hosts_.assign(
-        num, std::make_shared<NiceMock<Upstream::MockHost>>());
+    priority_set.getMockHostSet(0)->hosts_.assign(num,
+                                                  std::make_shared<NiceMock<Upstream::MockHost>>());
   };
 
   EXPECT_CALL(*mock_local_cluster, prioritySet()).WillRepeatedly(ReturnRef(priority_set));
