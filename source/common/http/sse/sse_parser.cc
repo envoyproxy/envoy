@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
@@ -55,12 +56,12 @@ SseParser::ParsedEvent SseParser::parseEvent(absl::string_view event) {
             valid = false;
             break;
           }
-          uint64_t new_value = value * 10 + static_cast<uint64_t>(c - '0');
-          if (new_value < value) {
+          const uint64_t digit = static_cast<uint64_t>(c - '0');
+          if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10) {
             valid = false;
             break;
           }
-          value = new_value;
+          value = value * 10 + digit;
         }
         if (valid) {
           parsed_event.retry = value;

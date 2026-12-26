@@ -555,6 +555,21 @@ TEST_F(SseParserTest, ParseEventRetryOverflow) {
   EXPECT_FALSE(parsed.retry.has_value());
 }
 
+// Test parseEvent with retry values that overflow uint64_t to a value that is still larger than
+// the previous partial value.
+TEST_F(SseParserTest, ParseEventRetryOverflowWrapsHigher) {
+  EXPECT_FALSE(SseParser::parseEvent("retry: 30000000000000000000\n").retry.has_value());
+  EXPECT_FALSE(SseParser::parseEvent("retry: 18446744073709551616\n").retry.has_value());
+  EXPECT_FALSE(SseParser::parseEvent("retry: 18446744073709551620\n").retry.has_value());
+}
+
+// Test parseEvent with the largest retry value that fits in uint64_t.
+TEST_F(SseParserTest, ParseEventRetryMaxValue) {
+  auto parsed = SseParser::parseEvent("retry: 18446744073709551615\n");
+  ASSERT_TRUE(parsed.retry.has_value());
+  EXPECT_EQ(parsed.retry.value(), std::numeric_limits<uint64_t>::max());
+}
+
 // Test parseEvent with no data field but other fields present
 TEST_F(SseParserTest, ParseEventNoDataWithOtherFields) {
   const std::string event = "id: 123\nevent: ping\nretry: 1000\n";
