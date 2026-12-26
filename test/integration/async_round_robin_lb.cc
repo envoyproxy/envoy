@@ -53,9 +53,12 @@ public:
     // which was only needed for this test.
     if (!callback_) {
       Router::Filter* router = dynamic_cast<Router::Filter*>(context);
-      ASSERT(router != nullptr);
-      callback_ =
-          router->callbacks()->dispatcher().createSchedulableCallback([this]() { onCallback(); });
+      // Callers other than the router, such as tcp_proxy, provide the downstream connection.
+      ASSERT(router != nullptr || context->downstreamConnection() != nullptr);
+      Event::Dispatcher& dispatcher = router != nullptr
+                                          ? router->callbacks()->dispatcher()
+                                          : context->downstreamConnection()->dispatcher();
+      callback_ = dispatcher.createSchedulableCallback([this]() { onCallback(); });
     }
 
     if (!hang_) {
