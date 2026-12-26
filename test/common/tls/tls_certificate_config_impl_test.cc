@@ -6,6 +6,7 @@
 #include "test/test_common/environment.h"
 #include "test/test_common/utility.h"
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -161,6 +162,84 @@ TEST_F(TlsCertificateConfigImplTest, MultipleCompliancePoliciesRejectedByProtoVa
   TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
   EXPECT_THROW_WITH_REGEX(TestUtility::validate(tls_context), EnvoyException,
                           "no more than 1 item");
+}
+
+TEST_F(TlsCertificateConfigImplTest, CertificateChainReadErrorPropagated) {
+  const std::string yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/does_not_exist_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+  )EOF";
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+  auto cfg = ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+
+  ASSERT_FALSE(cfg.ok());
+  EXPECT_THAT(cfg.status().message(), testing::HasSubstr("does_not_exist_cert.pem"));
+  EXPECT_THAT(cfg.status().message(),
+              testing::Not(testing::HasSubstr("Failed to load incomplete certificate")));
+}
+
+TEST_F(TlsCertificateConfigImplTest, PrivateKeyReadErrorPropagated) {
+  const std::string yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/does_not_exist_key.pem"
+  )EOF";
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+  auto cfg = ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+
+  ASSERT_FALSE(cfg.ok());
+  EXPECT_THAT(cfg.status().message(), testing::HasSubstr("does_not_exist_key.pem"));
+  EXPECT_THAT(cfg.status().message(),
+              testing::Not(testing::HasSubstr("Failed to load incomplete private key")));
+}
+
+TEST_F(TlsCertificateConfigImplTest, Pkcs12ReadErrorPropagated) {
+  const std::string yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - pkcs12:
+        environment_variable: "ENVOY_NONEXISTENT_PKCS12_TEST_VAR"
+  )EOF";
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+  auto cfg = ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+
+  ASSERT_FALSE(cfg.ok());
+  EXPECT_EQ(cfg.status().message(),
+            "Environment variable doesn't exist: ENVOY_NONEXISTENT_PKCS12_TEST_VAR");
+}
+
+TEST_F(TlsCertificateConfigImplTest, PasswordReadErrorPropagated) {
+  const std::string yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+      password:
+        environment_variable: "ENVOY_NONEXISTENT_PASSWORD_TEST_VAR"
+  )EOF";
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+  auto cfg = ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+
+  ASSERT_FALSE(cfg.ok());
+  EXPECT_EQ(cfg.status().message(),
+            "Environment variable doesn't exist: ENVOY_NONEXISTENT_PASSWORD_TEST_VAR");
 }
 
 } // namespace Tls
