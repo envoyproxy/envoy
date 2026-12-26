@@ -2220,6 +2220,83 @@ TEST_P(QuicInplaceLdsIntegrationTest, StatelessResetOldConnection) {
   }
 }
 
+// A handshake paused at HelloRetryRequest fails cleanly if an in-place LDS update routes its SNI to
+// a filter chain whose SDS certificate is not ready before the second ClientHello arrives.
+TEST_P(QuicInplaceLdsIntegrationTest, HelloRetryRequestThenUnreadySdsFilterChain) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_apply_tls_params", "true");
+  // Restrict the listener to P-384 so the client's first ClientHello (which does not carry a P-384
+  // key share) triggers a HelloRetryRequest, separating GetCertChain() from signPayload().
+  setQuicListenerEcdhCurves(config_helper_, {"P-384"});
+  inplaceInitialize(/*add_default_filter_chain=*/true);
+
+  std::string selected_counter_name;
+  for (const Stats::CounterSharedPtr& counter : test_server_->counters()) {
+    if (absl::StrContains(counter->name(), "ssl.certificate.") &&
+        absl::EndsWith(counter->name(), ".selected")) {
+      selected_counter_name = counter->name();
+      break;
+    }
+  }
+  ASSERT_FALSE(selected_counter_name.empty());
+
+  // Send the first ClientHello for api.lyft.com (matched by filter_chain_default) without running
+  // the client dispatcher, so the client holds off on reading the HelloRetryRequest and sending the
+  // second ClientHello until after the LDS update lands.
+  auto parked_client = makeRawHttp3Connection(
+      makeClientConnectionWithHost(lookupPort("http"), "api.lyft.com"), std::nullopt,
+      /*wait_for_1rtt_key=*/false);
+  ASSERT_FALSE(parked_client->disconnected());
+  test_server_->waitForCounter(selected_counter_name, Eq(1u));
+
+  // Add a more specific filter chain for api.lyft.com backed by an empty SDS file so warming
+  // finishes immediately with no SSL context loaded.
+  const std::string empty_sds_path =
+      TestEnvironment::writeStringToFileForTest("empty_quic_sds.yaml", "resources: []\n");
+  ConfigHelper new_config_helper(version_, config_helper_.bootstrap());
+  new_config_helper.addConfigModifier(
+      [&empty_sds_path](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+        auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+        auto* api_chain = listener->mutable_filter_chains()->Add();
+        api_chain->MergeFrom(listener->filter_chains(0));
+        api_chain->set_name("filter_chain_api");
+        api_chain->mutable_filter_chain_match()->clear_server_names();
+        api_chain->mutable_filter_chain_match()->add_server_names("api.lyft.com");
+
+        auto* ts = api_chain->mutable_transport_socket();
+        auto quic_transport = MessageUtil::anyConvert<
+            envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+            *ts->mutable_typed_config());
+        auto* common_tls =
+            quic_transport.mutable_downstream_tls_context()->mutable_common_tls_context();
+        common_tls->clear_tls_certificates();
+        auto* sds_secret = common_tls->add_tls_certificate_sds_secret_configs();
+        sds_secret->set_name("api_lyft_com_cert");
+        auto* sds_config = sds_secret->mutable_sds_config();
+        sds_config->set_resource_api_version(envoy::config::core::v3::ApiVersion::V3);
+        sds_config->mutable_path_config_source()->set_path(empty_sds_path);
+        std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport);
+      });
+  new_config_helper.setLds("1");
+  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(1u));
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2u * concurrency_));
+
+  // Resume the client dispatcher so it sends the second ClientHello; signing must fail cleanly.
+  ASSERT_TRUE(parked_client->waitForDisconnect());
+  EXPECT_EQ(quic::QUIC_HANDSHAKE_FAILED,
+            static_cast<EnvoyQuicClientSession*>(parked_client->connection())->error());
+  EXPECT_THAT(parked_client->connection()->transportFailureReason(),
+              testing::HasSubstr("PRIVATE_KEY_OPERATION_FAILED"));
+  test_server_->waitForCounter(listenerStatPrefix("quic_server_transport_socket_factory."
+                                                  "downstream_context_secrets_not_ready"),
+                               Eq(1u));
+
+  // Unaffected filter chains keep serving traffic.
+  auto healthy_client =
+      makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"));
+  makeRequestAndWaitForResponse(*healthy_client);
+  healthy_client->close();
+}
+
 TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddress) {
   if (!addressIsBindable("127.0.0.2")) {
     GTEST_SKIP() << "127.0.0.2 is not bindable on a local interface, add an alias. "

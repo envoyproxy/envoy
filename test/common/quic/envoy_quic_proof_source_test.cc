@@ -372,6 +372,98 @@ TEST_F(EnvoyQuicProofSourceTest, ComputeSignatureFailNoFilterChain) {
       std::make_unique<TestSignatureCallback>(false, filter_chain_, signature));
 }
 
+TEST_F(EnvoyQuicProofSourceTest, ComputeSignatureFailCertNotReady) {
+  ASSERT_EQ(nullptr, transport_socket_factory_->sslCtx());
+  EXPECT_CALL(listen_socket_, ioHandle());
+  EXPECT_CALL(filter_chain_manager_, findFilterChain(_, _))
+      .WillOnce([&](const Network::ConnectionSocket&, const StreamInfo::StreamInfo&) {
+        return &filter_chain_;
+      });
+  EXPECT_CALL(filter_chain_, transportSocketFactory())
+      .WillOnce(ReturnRef(*transport_socket_factory_));
+
+  std::string signature;
+  proof_source_.ComputeTlsSignature(
+      server_address_, client_address_, hostname_, SSL_SIGN_RSA_PSS_RSAE_SHA256, "payload",
+      std::make_unique<TestSignatureCallback>(false, filter_chain_, signature));
+  EXPECT_TRUE(signature.empty());
+  EXPECT_EQ(1, listener_config_.store_
+                   .counterFromString(
+                       "quic_server_transport_socket_factory.downstream_context_secrets_not_ready")
+                   .value());
+}
+
+// Simulates a handshake whose certificate lookup succeeded (e.g. before a HelloRetryRequest) and
+// whose signing step later runs after either an in-place filter chain update adds a chain without
+// a ready SDS secret or a secret update clears the existing SSL context.
+TEST_F(EnvoyQuicProofSourceTest, ComputeSignatureFailAfterCertBecomesNotReady) {
+  EXPECT_CALL(listen_socket_, ioHandle()).Times(testing::AnyNumber());
+  EXPECT_CALL(filter_chain_manager_, findFilterChain(_, _))
+      .WillRepeatedly([&](const Network::ConnectionSocket&, const StreamInfo::StreamInfo&) {
+        return &filter_chain_;
+      });
+  EXPECT_CALL(filter_chain_, transportSocketFactory())
+      .WillRepeatedly(ReturnRef(*transport_socket_factory_));
+  loadCertsIntoFactory(expected_certs_, true);
+
+  bool cert_matched_sni = false;
+  quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> chain =
+      proof_source_.GetCertChain(server_address_, client_address_, hostname_, &cert_matched_sni);
+  ASSERT_NE(nullptr, chain);
+  EXPECT_EQ(2, chain->certs.size());
+
+  // In-place listener update switches hostname_ to a new filter chain whose SDS secret is not
+  // ready yet, while another hostname continues matching the ready filter chain.
+  auto unready_config = std::make_unique<NiceMock<Ssl::MockServerContextConfig>>();
+  ON_CALL(*unready_config, alpnProtocols()).WillByDefault(ReturnRef(alpn_));
+  auto unready_factory = *QuicServerTransportSocketFactory::create(
+      /*enable_early_data=*/true, /*enable_resumption=*/true, listener_config_.listenerScope(),
+      std::move(unready_config), ssl_context_manager_);
+  unready_factory->initialize();
+  ASSERT_EQ(nullptr, unready_factory->sslCtx());
+
+  Network::MockFilterChain unready_filter_chain;
+  ON_CALL(unready_filter_chain, name()).WillByDefault(Return("unready"));
+  EXPECT_CALL(unready_filter_chain, transportSocketFactory())
+      .WillRepeatedly(ReturnRef(*unready_factory));
+
+  Network::MockFilterChainManager updated_filter_chain_manager;
+  EXPECT_CALL(updated_filter_chain_manager, findFilterChain(_, _))
+      .WillRepeatedly([&](const Network::ConnectionSocket& socket,
+                          const StreamInfo::StreamInfo&) -> const Network::FilterChain* {
+        return socket.requestedServerName() == hostname_ ? &unready_filter_chain : &filter_chain_;
+      });
+  proof_source_.updateFilterChainManager(updated_filter_chain_manager);
+
+  std::string signature;
+  proof_source_.ComputeTlsSignature(
+      server_address_, client_address_, hostname_, SSL_SIGN_RSA_PSS_RSAE_SHA256, "payload",
+      std::make_unique<TestSignatureCallback>(false, unready_filter_chain, signature));
+  EXPECT_TRUE(signature.empty());
+  const auto& not_ready_counter = listener_config_.store_.counterFromString(
+      "quic_server_transport_socket_factory.downstream_context_secrets_not_ready");
+  EXPECT_EQ(1, not_ready_counter.value());
+
+  // The unaffected filter chain still signs normally.
+  proof_source_.ComputeTlsSignature(
+      server_address_, client_address_, "other.fake.com", SSL_SIGN_RSA_PSS_RSAE_SHA256, "payload",
+      std::make_unique<TestSignatureCallback>(true, filter_chain_, signature));
+  EXPECT_FALSE(signature.empty());
+
+  // A secret update that finds the config no longer ready clears ssl_ctx_ on the existing chain.
+  proof_source_.updateFilterChainManager(filter_chain_manager_);
+  EXPECT_CALL(*mock_context_config_, isReady()).WillRepeatedly(Return(false));
+  ASSERT_OK(secret_update_callback_());
+  ASSERT_EQ(nullptr, transport_socket_factory_->sslCtx());
+
+  signature.clear();
+  proof_source_.ComputeTlsSignature(
+      server_address_, client_address_, hostname_, SSL_SIGN_RSA_PSS_RSAE_SHA256, "payload",
+      std::make_unique<TestSignatureCallback>(false, filter_chain_, signature));
+  EXPECT_TRUE(signature.empty());
+  EXPECT_EQ(2, not_ready_counter.value());
+}
+
 TEST_F(EnvoyQuicProofSourceTest, ComputeSignatureFailAlgorithmMismatch) {
   EXPECT_CALL(listen_socket_, ioHandle()).Times(testing::AnyNumber());
   EXPECT_CALL(filter_chain_manager_, findFilterChain(_, _))
