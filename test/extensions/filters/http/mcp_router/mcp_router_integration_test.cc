@@ -2569,7 +2569,7 @@ TEST_P(McpRouterIntegrationTest, NotificationRootsListChangedFanout) {
 
 class McpRouterSubjectValidationIntegrationTest : public McpRouterIntegrationTest {
 public:
-  void initializeFilterWithSubjectValidation() {
+  void initializeFilterWithSubjectValidation(bool lazy_initialization = false) {
     config_helper_.skipPortUsageValidation();
 
     config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
@@ -2608,11 +2608,8 @@ public:
     });
 
     // MCP router with session identity and ENFORCE validation
-    if (configSource() == ConfigSource::Cluster) {
-      config_helper_.prependFilter(R"EOF(
-        name: envoy.filters.http.mcp_router
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_router.v3.McpRouter
+    const std::string router_options = fmt::format(R"EOF(
+          lazy_initialization: {}
           session_identity:
             identity:
               header:
@@ -2621,9 +2618,16 @@ public:
               mode: ENFORCE
           session_signing_key:
             inline_string: test-signing-key
-      )EOF");
+      )EOF",
+                                                   lazy_initialization);
+    if (configSource() == ConfigSource::Cluster) {
+      config_helper_.prependFilter(absl::StrCat(R"EOF(
+        name: envoy.filters.http.mcp_router
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_router.v3.McpRouter)EOF",
+                                                router_options));
     } else {
-      config_helper_.prependFilter(R"EOF(
+      config_helper_.prependFilter(absl::StrCat(R"EOF(
         name: envoy.filters.http.mcp_router
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_router.v3.McpRouter
@@ -2632,16 +2636,8 @@ public:
               mcp_cluster:
                 cluster: mcp_time_backend
                 path: /mcp
-                timeout: 5s
-          session_identity:
-            identity:
-              header:
-                name: x-user-id
-            validation:
-              mode: ENFORCE
-          session_signing_key:
-            inline_string: test-signing-key
-      )EOF");
+                timeout: 5s)EOF",
+                                                router_options));
     }
 
     config_helper_.prependFilter(R"EOF(
@@ -2807,6 +2803,103 @@ TEST_P(McpRouterSubjectValidationIntegrationTest, ForgedSessionSubjectRejected) 
   EXPECT_EQ("400", response->headers().getStatusValue());
 
   test_server_->waitForCounter("http.config_test.mcp_router.rq_session_invalid", Eq(1));
+}
+
+// A request without a session ID still needs an identity under ENFORCE. Running without a session
+// is valid when backends do not return session IDs, so the missing session must not skip the check.
+TEST_P(McpRouterSubjectValidationIntegrationTest, SessionlessMissingAuthHeaderReturns403) {
+  initializeFilterWithSubjectValidation();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const std::string request_body =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_time"}})";
+
+  auto response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"accept", "application/json"},
+                                     {"accept", "text/event-stream"},
+                                     {"content-type", "application/json"}},
+      request_body);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("403", response->headers().getStatusValue());
+
+  test_server_->waitForCounter("http.config_test.mcp_router.rq_auth_failure", Eq(1));
+}
+
+// A request with an identity but no session ID is routed, and the session that lazy initialization
+// mints for it is bound to that identity, so the client can keep using it.
+TEST_P(McpRouterSubjectValidationIntegrationTest, SessionlessLazyInitBindsSubject) {
+  initializeFilterWithSubjectValidation(/*lazy_initialization=*/true);
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const std::string call_body =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_time"}})";
+
+  auto call_response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"accept", "application/json"},
+                                     {"accept", "text/event-stream"},
+                                     {"content-type", "application/json"},
+                                     {"x-user-id", "alice"}},
+      call_body);
+
+  // The router initializes the backend on the client's behalf before forwarding tools/call.
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, time_backend_connection_));
+  ASSERT_TRUE(time_backend_connection_->waitForNewStream(*dispatcher_, time_backend_request_));
+  ASSERT_TRUE(time_backend_request_->waitForEndStream(*dispatcher_));
+  EXPECT_THAT(time_backend_request_->body().toString(), testing::HasSubstr("initialize"));
+  time_backend_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"},
+                                      {"content-type", "application/json"},
+                                      {"mcp-session-id", "backend-session-1"}},
+      false);
+  Buffer::OwnedImpl init_body(
+      R"({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}})");
+  time_backend_request_->encodeData(init_body, true);
+
+  FakeStreamPtr call_request;
+  ASSERT_TRUE(time_backend_connection_->waitForNewStream(*dispatcher_, call_request));
+  ASSERT_TRUE(call_request->waitForEndStream(*dispatcher_));
+  EXPECT_THAT(call_request->body().toString(), testing::HasSubstr("tools/call"));
+  call_request->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"content-type", "application/json"}},
+      false);
+  Buffer::OwnedImpl call_result(
+      R"({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"12:00"}]}})");
+  call_request->encodeData(call_result, true);
+
+  ASSERT_TRUE(call_response->waitForEndStream());
+  EXPECT_EQ("200", call_response->headers().getStatusValue());
+  auto session_header = call_response->headers().get(Http::LowerCaseString("mcp-session-id"));
+  ASSERT_FALSE(session_header.empty());
+  const std::string session_id(session_header[0]->value().getStringView());
+
+  auto parsed = SessionCodec::parseCompositeSessionId(
+      SessionCodec::decodeWithIntegrity(session_id, "test-signing-key"));
+  ASSERT_TRUE(parsed.ok());
+  EXPECT_EQ("alice", parsed->subject);
+
+  auto ping_response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"accept", "application/json"},
+                                     {"accept", "text/event-stream"},
+                                     {"content-type", "application/json"},
+                                     {"mcp-session-id", session_id},
+                                     {"x-user-id", "alice"}},
+      R"({"jsonrpc":"2.0","method":"ping","id":2})");
+
+  ASSERT_TRUE(ping_response->waitForEndStream());
+  EXPECT_EQ("200", ping_response->headers().getStatusValue());
 }
 
 // Test tools/list with SSE responses containing intermediate events (notifications, server
