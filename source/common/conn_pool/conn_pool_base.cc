@@ -877,28 +877,38 @@ void ConnPoolImplBase::incrConnectingAndConnectedStreamCapacity(uint32_t delta,
 
 void ConnPoolImplBase::onUpstreamReadyForEarlyData(ActiveClient& client) {
   ASSERT(!client.hasHandshakeCompleted() && client.readyForStream());
-  // Note that this is an O(n) search, but the expected queue size should be small. If this becomes
+  // Attaching a stream runs pool callbacks inline, and those can cancel or fail any other pending
+  // stream, or close this client. So use forEach() only to find the next stream, and attach it once
+  // forEach() has returned.
+  //
+  // Note that each search is O(n), but the expected queue size should be small. If this becomes
   // a problem, we could split the pending stream queue into 2 queues.
-  pending_stream_queue_->forEach([this, &client](PendingStream& stream) -> bool {
-    if (client.currentUnusedCapacity() <= 0) {
-      return false;
-    }
-    if (stream.can_send_early_data_) {
-      ENVOY_CONN_LOG(debug, "creating stream for early data.", client);
-      if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.conn_pool_fix_reentrancy")) {
-        PendingStreamPtr pending_stream = removePendingStream(stream);
-        cluster_connectivity_state_.decrPendingStreams(1);
-        updateQueueOverloadedGauge();
-        attachStreamToClient(client, pending_stream->context());
-      } else {
-        attachStreamToClient(client, stream.context());
-        cluster_connectivity_state_.decrPendingStreams(1);
-        removePendingStream(stream);
-        updateQueueOverloadedGauge();
+  while (client.readyForStream() && client.currentUnusedCapacity() > 0) {
+    PendingStream* next = nullptr;
+    pending_stream_queue_->forEach([&next](PendingStream& stream) -> bool {
+      if (stream.can_send_early_data_) {
+        next = &stream;
+        return false;
       }
+      return true;
+    });
+    if (next == nullptr) {
+      return;
     }
-    return true;
-  });
+
+    ENVOY_CONN_LOG(debug, "creating stream for early data.", client);
+    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.conn_pool_fix_reentrancy")) {
+      PendingStreamPtr pending_stream = removePendingStream(*next);
+      cluster_connectivity_state_.decrPendingStreams(1);
+      updateQueueOverloadedGauge();
+      attachStreamToClient(client, pending_stream->context());
+    } else {
+      attachStreamToClient(client, next->context());
+      cluster_connectivity_state_.decrPendingStreams(1);
+      removePendingStream(*next);
+      updateQueueOverloadedGauge();
+    }
+  }
 }
 
 namespace {
