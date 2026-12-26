@@ -396,7 +396,8 @@ public:
   /**
    * Return a unique temporary filename for use in tests.
    *
-   * @return a filename based on the process id and current time.
+   * @return a filename based on the process id and an atomic counter initialized from the current
+   * time.
    */
   static std::string uniqueFilename(absl::string_view prefix = "");
 

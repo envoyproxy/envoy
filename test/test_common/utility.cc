@@ -1,5 +1,6 @@
 #include "utility.h"
 
+#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -329,8 +330,10 @@ std::vector<std::string> TestUtility::listFiles(const std::string& path, bool re
 }
 
 std::string TestUtility::uniqueFilename(absl::string_view prefix) {
-  return absl::StrCat(prefix, "_", getpid(), "_",
-                      std::chrono::system_clock::now().time_since_epoch().count());
+  // Read the clock only once: consecutive calls can fall within the same clock tick.
+  static std::atomic<uint64_t> counter{
+      static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count())};
+  return absl::StrCat(prefix, "_", getpid(), "_", counter.fetch_add(1, std::memory_order_relaxed));
 }
 
 std::string TestUtility::addLeftAndRightPadding(absl::string_view to_pad, int desired_length) {
