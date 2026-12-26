@@ -1,3 +1,8 @@
+#ifndef WIN32
+#include <unistd.h>
+#endif
+
+#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <thread>
@@ -330,6 +335,31 @@ TEST_F(WatcherImplTest, MultipleCallbacksWithErrors) {
 
   EXPECT_EQ(2, callback_count);
 }
+
+#ifndef WIN32
+// Destroying a watcher must unregister its file event before closing the underlying fd so that
+// concurrent fd allocation on another thread cannot reuse the fd while libevent still accesses it.
+TEST_F(WatcherImplTest, DestroyConcurrentlyWithFdReuse) {
+  std::atomic<bool> done{false};
+  Thread::ThreadPtr fd_churn_thread = api_->threadFactory().createThread([&done]() {
+    while (!done.load(std::memory_order_relaxed)) {
+      int fds[2];
+      if (::pipe(fds) == 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+      }
+    }
+  });
+
+  for (int i = 0; i < 500; ++i) {
+    Filesystem::WatcherPtr watcher = dispatcher_->createFilesystemWatcher();
+    watcher.reset();
+  }
+
+  done.store(true, std::memory_order_relaxed);
+  fd_churn_thread->join();
+}
+#endif
 
 } // namespace Filesystem
 } // namespace Envoy
