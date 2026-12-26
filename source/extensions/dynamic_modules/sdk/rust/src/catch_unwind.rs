@@ -36,6 +36,16 @@
 /// close too, and Envoy drops scheduled events after the filter is destroyed. As with HTTP, the
 /// wrapper must receive its own `on_scheduled` calls.
 ///
+/// Listener filter `on_accept`, `on_data`, `on_http_callout_done` and `on_scheduled` close the
+/// socket and end the listener filter chain if they panic or if a nested hook poisons the wrapper
+/// while they run, which is what a panic in `max_read_bytes` answered from inside one of them does.
+/// `on_accept` and `on_data` also return `StopIteration`. A successful continue from the other two
+/// takes effect at once, before the wrapper can fail the hook, so the connection then goes on to
+/// the rest of the chain. A panic in `max_read_bytes` returns a limit of zero and schedules the
+/// close, since Envoy can ask for the limit outside any other hook and may call no other hook of a
+/// filter that asks for no data. A hook that closes the socket takes over the pending close, and
+/// `on_close` cancels it. As with HTTP, the wrapper must receive its own `on_scheduled` calls.
+///
 /// The filter is borrowed in place for each callback rather than moved out, so synchronous
 /// re-entrancy (Envoy calling back into the same wrapper while a callback is still on the stack,
 /// e.g. `on_stream_complete` fired inline while completing a response from `on_scheduled`) sees a
@@ -60,7 +70,7 @@
 /// ```
 pub struct CatchUnwind<F> {
   filter: F,
-  // Cell so the `&self` HTTP and network hooks can still mark the wrapper poisoned.
+  // Cell so the hooks, which all take `&self`, can still mark the wrapper poisoned.
   poisoned: std::cell::Cell<bool>,
   // Set when a panic scheduled a stream reset that the next `on_scheduled` carries out.
   reset_scheduled: std::cell::Cell<bool>,
@@ -71,6 +81,11 @@ pub struct CatchUnwind<F> {
   network_close_scheduled: std::cell::Cell<bool>,
   // Set before requesting a close (which can re-enter hooks), or on a connection-close event.
   network_close_started: std::cell::Cell<bool>,
+  // Set when a panic in the listener `max_read_bytes` scheduled a close that the next
+  // `on_scheduled` carries out.
+  listener_close_scheduled: std::cell::Cell<bool>,
+  // Set once the wrapper closed the listener socket, or Envoy is closing it.
+  listener_close_started: std::cell::Cell<bool>,
 }
 
 enum CatchError {
@@ -87,40 +102,13 @@ impl<F> CatchUnwind<F> {
       stream_reset: std::cell::Cell::new(false),
       network_close_scheduled: std::cell::Cell::new(false),
       network_close_started: std::cell::Cell::new(false),
+      listener_close_scheduled: std::cell::Cell::new(false),
+      listener_close_started: std::cell::Cell::new(false),
     }
   }
 
-  /// Run `f` on the inner filter, catching any panic.
-  ///
-  /// If the filter was already poisoned by a prior panic, fails closed immediately (returns
-  /// `Err(())`) rather than calling into the inconsistent filter.
-  ///
-  /// `&mut self` variant for the listener hooks. HTTP hooks use [`catch_ref`](Self::catch_ref)
-  /// and [`catch_or_skip_ref`](Self::catch_or_skip_ref). Network hooks that close the connection
-  /// use [`catch_network`](Self::catch_network); their notification and cleanup hooks use
-  /// [`catch_or_skip_ref`](Self::catch_or_skip_ref).
-  fn catch<R>(&mut self, name: &str, f: impl FnOnce(&mut F) -> R) -> Result<R, ()> {
-    if self.poisoned.get() {
-      return Err(());
-    }
-    // AssertUnwindSafe is sound here: if `f` panics, `poisoned` is set so no later callback ever
-    // observes the potentially inconsistent filter. The filter is dropped only when the wrapper is.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut self.filter))) {
-      Ok(val) => Ok(val),
-      Err(panic) => {
-        crate::envoy_log_error!(
-          "{}: caught panic: {}",
-          name,
-          crate::panic_payload_to_string(panic)
-        );
-        self.poisoned.set(true);
-        Err(())
-      },
-    }
-  }
-
-  /// `&self` counterpart to [`catch`](Self::catch), used by the request and response headers, body
-  /// and trailers hooks, each of which applies its fail-closed action on `Err`.
+  /// Runs `f` on the inner filter, catching any panic, for the request and response headers,
+  /// body and trailers hooks, each of which applies its fail-closed action on `Err`.
   ///
   /// A call that returns normally after a nested hook of the same wrapper reset the stream or
   /// scheduled a reset fails closed too, so the status hook ends the stream itself rather than
@@ -153,8 +141,8 @@ impl<F> CatchUnwind<F> {
     result
   }
 
-  /// `&self` counterpart to [`catch_or_skip`](Self::catch_or_skip), used by HTTP hooks and network
-  /// notification and cleanup hooks.
+  /// Runs `f` on the inner filter, reporting skip and panic separately, for the asynchronous,
+  /// event and cleanup hooks that Envoy may still call after a prior fail-closed.
   fn catch_or_skip_ref<R>(&self, name: &str, f: impl FnOnce(&F) -> R) -> Result<R, CatchError> {
     if self.poisoned.get() {
       return Err(CatchError::Poisoned);
@@ -175,42 +163,15 @@ impl<F> CatchUnwind<F> {
 
   /// Fails closed even if a nested hook caught the panic and the outer hook returned normally,
   /// so a panic while this call ran counts as its own. A previously poisoned wrapper is skipped.
-  fn catch_network<R>(&self, name: &str, f: impl FnOnce(&F) -> R) -> Result<R, CatchError> {
+  ///
+  /// Used by the network hooks that close the connection and the listener hooks that close the
+  /// socket, since Envoy can answer a call either makes with a hook of the same filter.
+  fn catch_fail_closed<R>(&self, name: &str, f: impl FnOnce(&F) -> R) -> Result<R, CatchError> {
     let result = self.catch_or_skip_ref(name, f)?;
     if self.poisoned.get() {
       Err(CatchError::Panicked)
     } else {
       Ok(result)
-    }
-  }
-
-  /// Like [`catch`](Self::catch), but reports skip vs panic separately.
-  ///
-  /// This is intended for async, event, and cleanup callbacks that Envoy may still
-  /// invoke after a prior fail-closed.
-  ///
-  /// Returns:
-  /// - `Ok(R)` if the callback completed successfully.
-  /// - `Err(CatchError::Panicked)` if this invocation panicked and the caller should apply its
-  ///   fail-closed action.
-  /// - `Err(CatchError::Poisoned)` if the wrapper was already poisoned and the callback was
-  ///   skipped.
-  fn catch_or_skip<R>(&mut self, name: &str, f: impl FnOnce(&mut F) -> R) -> Result<R, CatchError> {
-    if self.poisoned.get() {
-      return Err(CatchError::Poisoned);
-    }
-    // See `catch` for the AssertUnwindSafe and borrow-in-place justifications.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut self.filter))) {
-      Ok(val) => Ok(val),
-      Err(panic) => {
-        crate::envoy_log_error!(
-          "{}: caught panic: {}",
-          name,
-          crate::panic_payload_to_string(panic)
-        );
-        self.poisoned.set(true);
-        Err(CatchError::Panicked)
-      },
     }
   }
 }
@@ -550,7 +511,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_network("on_new_connection", |f| f.on_new_connection(envoy_filter))
+      .catch_fail_closed("on_new_connection", |f| f.on_new_connection(envoy_filter))
       .unwrap_or_else(|_| {
         self.close_network_now(envoy_filter);
         abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
@@ -564,7 +525,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_network("on_read", |f| {
+      .catch_fail_closed("on_read", |f| {
         f.on_read(envoy_filter, data_length, end_stream)
       })
       .unwrap_or_else(|_| {
@@ -580,7 +541,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     self
-      .catch_network("on_write", |f| {
+      .catch_fail_closed("on_write", |f| {
         f.on_write(envoy_filter, data_length, end_stream)
       })
       .unwrap_or_else(|_| {
@@ -620,7 +581,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
     body_chunks: Vec<EnvoyBuffer>,
   ) {
     if matches!(
-      self.catch_network("on_http_callout_done", |f| {
+      self.catch_fail_closed("on_http_callout_done", |f| {
         f.on_http_callout_done(envoy_filter, callout_id, result, headers, body_chunks)
       }),
       Err(CatchError::Panicked)
@@ -639,7 +600,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
       return;
     }
     if matches!(
-      self.catch_network("on_scheduled", |f| f.on_scheduled(envoy_filter, event_id)),
+      self.catch_fail_closed("on_scheduled", |f| f.on_scheduled(envoy_filter, event_id)),
       Err(CatchError::Panicked)
     ) {
       self.close_network_now(envoy_filter);
@@ -672,7 +633,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
 
   fn on_write_buffer_drained(&self, envoy_filter: &mut ENF) {
     if matches!(
-      self.catch_network("on_write_buffer_drained", |f| {
+      self.catch_fail_closed("on_write_buffer_drained", |f| {
         f.on_write_buffer_drained(envoy_filter)
       }),
       Err(CatchError::Panicked)
@@ -683,7 +644,7 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
 
   fn on_timer_fired(&self, envoy_filter: &mut ENF, timer: &dyn EnvoyNetworkFilterTimer) {
     if matches!(
-      self.catch_network("on_timer_fired", |f| f.on_timer_fired(envoy_filter, timer)),
+      self.catch_fail_closed("on_timer_fired", |f| f.on_timer_fired(envoy_filter, timer)),
       Err(CatchError::Panicked)
     ) {
       self.close_network_now(envoy_filter);
@@ -695,50 +656,74 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
 // ListenerFilter
 // ---------------------------------------------------------------------------
 
-use crate::listener::{EnvoyListenerFilter, ListenerFilter};
+use crate::listener::{EnvoyListenerFilter, EnvoyListenerFilterScheduler, ListenerFilter};
+
+impl<F> CatchUnwind<F> {
+  /// Closes the socket and ends the filter chain, once, since closing it twice is an error.
+  /// Outside of `on_accept` and `on_data`, closing the socket alone would leave the connection to
+  /// the listener filter timeout. Inside them, ending the chain replaces a successful continue that
+  /// the hook asked for before it failed, which Envoy applies once the hook returns.
+  fn reject_listener_connection<ELF: EnvoyListenerFilter>(&self, envoy_filter: &mut ELF) {
+    if !self.listener_close_started.replace(true) {
+      envoy_filter.close_socket(Some("filter panic"));
+      envoy_filter.continue_filter_chain(false);
+    }
+  }
+}
 
 impl<ELF: EnvoyListenerFilter, F: ListenerFilter<ELF>> ListenerFilter<ELF> for CatchUnwind<F> {
-  // Status-returning panics: close the socket to reject the connection immediately.
+  // Status-returning hooks: close the socket to reject the connection immediately. Envoy answers
+  // `EnvoyListenerFilter::max_read_bytes` with the module's own `max_read_bytes` hook, so a panic
+  // there poisons the wrapper while one of these hooks is still running and it fails closed too.
   fn on_accept(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     self
-      .catch("on_accept", |f| f.on_accept(envoy_filter))
+      .catch_fail_closed("on_accept", |f| f.on_accept(envoy_filter))
       .unwrap_or_else(|_| {
-        envoy_filter.close_socket(Some("filter panic"));
+        self.reject_listener_connection(envoy_filter);
         abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
       })
   }
 
   fn on_data(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
     data_length: usize,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     self
-      .catch("on_data", |f| f.on_data(envoy_filter, data_length))
+      .catch_fail_closed("on_data", |f| f.on_data(envoy_filter, data_length))
       .unwrap_or_else(|_| {
-        envoy_filter.close_socket(Some("filter panic"));
+        self.reject_listener_connection(envoy_filter);
         abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
       })
   }
 
   // A panic here means we cannot know how many bytes the filter wants: return 0 so the
-  // filter does not receive any data.
-  fn max_read_bytes(&mut self, envoy_filter: &mut ELF) -> usize {
-    self
-      .catch("max_read_bytes", |f| f.max_read_bytes(envoy_filter))
-      .unwrap_or(0)
+  // filter does not receive any data. Envoy may be in the middle of setting up the read, so
+  // schedule the close instead of closing the socket under it. A hook that asked for the limit
+  // takes over the close as soon as it returns.
+  fn max_read_bytes(&self, envoy_filter: &mut ELF) -> usize {
+    match self.catch_or_skip_ref("max_read_bytes", |f| f.max_read_bytes(envoy_filter)) {
+      Ok(limit) => limit,
+      Err(CatchError::Panicked) => {
+        self.listener_close_scheduled.set(true);
+        envoy_filter.new_scheduler().commit(0);
+        0
+      },
+      Err(CatchError::Poisoned) => 0,
+    }
   }
 
-  // Void callbacks: cleanup after the socket is already closed.
-  fn on_close(&mut self, envoy_filter: &mut ELF) {
-    let _ = self.catch_or_skip("on_close", |f| f.on_close(envoy_filter));
+  // Envoy closes the socket as soon as this returns, so a panic here has nothing left to close.
+  fn on_close(&self, envoy_filter: &mut ELF) {
+    self.listener_close_started.set(true);
+    let _ = self.catch_or_skip_ref("on_close", |f| f.on_close(envoy_filter));
   }
 
   fn on_http_callout_done(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
     callout_id: u64,
     result: abi::envoy_dynamic_module_type_http_callout_result,
@@ -746,7 +731,7 @@ impl<ELF: EnvoyListenerFilter, F: ListenerFilter<ELF>> ListenerFilter<ELF> for C
     response_body: Vec<EnvoyBuffer>,
   ) {
     if matches!(
-      self.catch_or_skip("on_http_callout_done", |f| {
+      self.catch_fail_closed("on_http_callout_done", |f| {
         f.on_http_callout_done(
           envoy_filter,
           callout_id,
@@ -757,16 +742,20 @@ impl<ELF: EnvoyListenerFilter, F: ListenerFilter<ELF>> ListenerFilter<ELF> for C
       }),
       Err(CatchError::Panicked)
     ) {
-      envoy_filter.close_socket(Some("filter panic"));
+      self.reject_listener_connection(envoy_filter);
     }
   }
 
-  fn on_scheduled(&mut self, envoy_filter: &mut ELF, event_id: u64) {
+  fn on_scheduled(&self, envoy_filter: &mut ELF, event_id: u64) {
+    if self.listener_close_scheduled.get() {
+      self.reject_listener_connection(envoy_filter);
+      return;
+    }
     if matches!(
-      self.catch_or_skip("on_scheduled", |f| f.on_scheduled(envoy_filter, event_id)),
+      self.catch_fail_closed("on_scheduled", |f| f.on_scheduled(envoy_filter, event_id)),
       Err(CatchError::Panicked)
     ) {
-      envoy_filter.close_socket(Some("filter panic"));
+      self.reject_listener_connection(envoy_filter);
     }
   }
 }

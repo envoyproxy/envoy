@@ -1568,7 +1568,7 @@ fn test_envoy_dynamic_module_on_listener_filter_callbacks() {
   struct TestListenerFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for TestListenerFilter {
     fn on_accept(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
     ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
       ON_ACCEPT_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1576,7 +1576,7 @@ fn test_envoy_dynamic_module_on_listener_filter_callbacks() {
     }
 
     fn on_data(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
       _data_length: usize,
     ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
@@ -1584,11 +1584,11 @@ fn test_envoy_dynamic_module_on_listener_filter_callbacks() {
       abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
     }
 
-    fn max_read_bytes(&mut self, _envoy_filter: &mut ELF) -> usize {
+    fn max_read_bytes(&self, _envoy_filter: &mut ELF) -> usize {
       128
     }
 
-    fn on_close(&mut self, _envoy_filter: &mut ELF) {
+    fn on_close(&self, _envoy_filter: &mut ELF) {
       ON_CLOSE_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
   }
@@ -1619,6 +1619,73 @@ fn test_envoy_dynamic_module_on_listener_filter_callbacks() {
   assert!(ON_ACCEPT_CALLED.load(std::sync::atomic::Ordering::SeqCst));
   assert!(ON_DATA_CALLED.load(std::sync::atomic::Ordering::SeqCst));
   assert!(ON_CLOSE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+// Envoy answers `EnvoyListenerFilter::max_read_bytes` with the module's own `max_read_bytes` hook
+// on the same filter, so a hook that asks Envoy for the limit runs another hook of the filter it is
+// already in. The hooks take a shared reference, so the nested hook does not make a second mutable
+// reference to the filter, and the outer hook reads what the nested one wrote. Run under Miri this
+// test also checks that no hook aliases another's reference to the filter.
+#[test]
+fn test_listener_reentrant_max_read_bytes_is_observed_by_the_outer_hook() {
+  thread_local! {
+    static FILTER_PTR: std::cell::Cell<abi::envoy_dynamic_module_type_listener_filter_module_ptr> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+    static OUTER_SAW: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+  }
+
+  struct ReentrantFilter {
+    limit: std::cell::Cell<usize>,
+  }
+  impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for ReentrantFilter {
+    fn on_data(
+      &self,
+      _envoy_filter: &mut ELF,
+      _data_length: usize,
+    ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+      self.limit.set(0);
+      // Re-enter through the FFI trampoline, as Envoy does for `max_read_bytes`.
+      let from_envoy = envoy_dynamic_module_on_listener_filter_get_max_read_bytes(
+        std::ptr::null_mut(),
+        FILTER_PTR.with(std::cell::Cell::get),
+      );
+      assert_eq!(from_envoy, 1);
+      OUTER_SAW.set(self.limit.get());
+      abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+    }
+
+    fn max_read_bytes(&self, _envoy_filter: &mut ELF) -> usize {
+      self.limit.set(self.limit.get() + 1);
+      self.limit.get()
+    }
+  }
+
+  struct ReentrantFilterConfig;
+  impl<ELF: EnvoyListenerFilter> ListenerFilterConfig<ELF> for ReentrantFilterConfig {
+    fn new_listener_filter(&self, _envoy: &mut ELF) -> Box<dyn ListenerFilter<ELF>> {
+      Box::new(ReentrantFilter {
+        limit: std::cell::Cell::new(usize::MAX),
+      })
+    }
+  }
+
+  let mut filter_config = ReentrantFilterConfig;
+  let filter = listener::envoy_dynamic_module_on_listener_filter_new_impl(
+    &mut EnvoyListenerFilterImpl {
+      raw: std::ptr::null_mut(),
+    },
+    &mut filter_config,
+  );
+  FILTER_PTR.set(filter);
+
+  assert_eq!(
+    envoy_dynamic_module_on_listener_filter_on_data(std::ptr::null_mut(), filter, 4),
+    abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+  );
+  envoy_dynamic_module_on_listener_filter_destroy(filter);
+
+  // The nested hook's write, not the zero the outer hook stored before the call.
+  assert_eq!(OUTER_SAW.with(std::cell::Cell::get), 1);
 }
 
 // =============================================================================
@@ -8353,6 +8420,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_close_socket(
   LISTENER_CLOSE_SOCKET_CALLED.set(true);
 }
 
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_listener_filter_continue_filter_chain(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_listener_filter_envoy_ptr,
+  _success: bool,
+) {
+}
+
 #[test]
 fn test_catch_unwind_http_filter_panic() {
   struct PanicFilter;
@@ -8413,7 +8487,7 @@ fn test_catch_unwind_listener_filter_panic() {
   struct PanicFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for PanicFilter {
     fn on_accept(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
     ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
       panic!("intentional panic in on_accept");
@@ -8994,7 +9068,7 @@ fn test_catch_unwind_listener_on_data_panic() {
   struct PanicFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for PanicFilter {
     fn on_data(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
       _data_length: usize,
     ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
@@ -9015,6 +9089,206 @@ fn test_catch_unwind_listener_on_data_panic() {
     abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration,
   );
   assert!(LISTENER_CLOSE_SOCKET_CALLED.get());
+}
+
+// Expects `closes` rejections: the socket closes first, then the filter chain ends.
+fn expect_listener_rejections(envoy: &mut listener::MockEnvoyListenerFilter, closes: usize) {
+  envoy
+    .expect_close_socket()
+    .withf(|details| *details == Some("filter panic"))
+    .times(closes)
+    .return_const(());
+  envoy
+    .expect_continue_filter_chain()
+    .with(mockall::predicate::eq(false))
+    .times(closes)
+    .return_const(());
+}
+
+// Expects `commits` scheduled closes.
+fn expect_listener_scheduled_closes(envoy: &mut listener::MockEnvoyListenerFilter, commits: usize) {
+  envoy.expect_new_scheduler().times(commits).returning(|| {
+    let mut scheduler = listener::MockEnvoyListenerFilterScheduler::new();
+    scheduler
+      .expect_commit()
+      .with(mockall::predicate::eq(0))
+      .times(1)
+      .return_const(());
+    Box::new(scheduler)
+  });
+}
+
+type ListenerHook<F> = fn(&CatchUnwind<F>, &mut listener::MockEnvoyListenerFilter);
+
+// The hooks that reject the connection when they fail.
+fn listener_failing_hooks<F: ListenerFilter<listener::MockEnvoyListenerFilter>>(
+) -> [(&'static str, ListenerHook<F>); 4] {
+  use abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration;
+  [
+    ("on_accept", |wrapper, envoy| {
+      assert_eq!(wrapper.on_accept(envoy), StopIteration)
+    }),
+    ("on_data", |wrapper, envoy| {
+      assert_eq!(wrapper.on_data(envoy, 256), StopIteration)
+    }),
+    ("on_http_callout_done", |wrapper, envoy| {
+      wrapper.on_http_callout_done(
+        envoy,
+        1,
+        abi::envoy_dynamic_module_type_http_callout_result::Success,
+        Vec::new(),
+        Vec::new(),
+      )
+    }),
+    ("on_scheduled", |wrapper, envoy| {
+      wrapper.on_scheduled(envoy, 1)
+    }),
+  ]
+}
+
+// A listener filter whose hooks all run `on_hook`, for the tests below.
+struct ListenerHookFilter<F>(F);
+impl<F: Fn(&str, &mut listener::MockEnvoyListenerFilter)>
+  ListenerFilter<listener::MockEnvoyListenerFilter> for ListenerHookFilter<F>
+{
+  fn on_accept(
+    &self,
+    envoy: &mut listener::MockEnvoyListenerFilter,
+  ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+    (self.0)("on_accept", envoy);
+    abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+  }
+
+  fn on_data(
+    &self,
+    envoy: &mut listener::MockEnvoyListenerFilter,
+    _data_length: usize,
+  ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+    (self.0)("on_data", envoy);
+    abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+  }
+
+  fn max_read_bytes(&self, envoy: &mut listener::MockEnvoyListenerFilter) -> usize {
+    (self.0)("max_read_bytes", envoy);
+    512
+  }
+
+  fn on_close(&self, envoy: &mut listener::MockEnvoyListenerFilter) {
+    (self.0)("on_close", envoy);
+  }
+
+  fn on_http_callout_done(
+    &self,
+    envoy: &mut listener::MockEnvoyListenerFilter,
+    _callout_id: u64,
+    _result: abi::envoy_dynamic_module_type_http_callout_result,
+    _response_headers: Vec<(EnvoyBuffer, EnvoyBuffer)>,
+    _response_body: Vec<EnvoyBuffer>,
+  ) {
+    (self.0)("on_http_callout_done", envoy);
+  }
+
+  fn on_scheduled(&self, envoy: &mut listener::MockEnvoyListenerFilter, _event_id: u64) {
+    (self.0)("on_scheduled", envoy);
+  }
+}
+
+// A panicking hook closes the socket and ends the filter chain, and only the first failure does,
+// since closing the socket twice is an error.
+#[test]
+fn test_catch_unwind_listener_hook_panic_rejects_the_connection_once() {
+  fn panicking_hook(name: &str, _envoy: &mut listener::MockEnvoyListenerFilter) {
+    panic!("intentional panic in {name}");
+  }
+  for (_, hook) in listener_failing_hooks() {
+    let wrapper = CatchUnwind::new(ListenerHookFilter(panicking_hook));
+    let mut envoy = listener::MockEnvoyListenerFilter::new();
+    expect_listener_rejections(&mut envoy, 1);
+    hook(&wrapper, &mut envoy);
+    for (_, later_hook) in listener_failing_hooks() {
+      later_hook(&wrapper, &mut envoy);
+    }
+  }
+}
+
+// Envoy answers `EnvoyListenerFilter::max_read_bytes` with the module's own hook, so the wrapper
+// catches a panic there while the hook that asked is still running, and that hook then returns
+// normally. It must still fail closed, and take over the close that the nested panic scheduled.
+#[test]
+fn test_catch_unwind_listener_hook_fails_closed_when_a_nested_hook_panics() {
+  thread_local! {
+    static WRAPPER: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+  type HookFn = fn(&str, &mut listener::MockEnvoyListenerFilter);
+  fn asks_for_the_limit(name: &str, envoy: &mut listener::MockEnvoyListenerFilter) {
+    assert_ne!(
+      name, "max_read_bytes",
+      "intentional panic in max_read_bytes"
+    );
+    // Re-enter through the same shared wrapper, as the FFI trampoline does.
+    let wrapper = unsafe { &*(WRAPPER.get() as *const CatchUnwind<ListenerHookFilter<HookFn>>) };
+    assert_eq!(wrapper.max_read_bytes(envoy), 0);
+  }
+
+  for (_, hook) in listener_failing_hooks() {
+    let wrapper = CatchUnwind::new(ListenerHookFilter(asks_for_the_limit as HookFn));
+    WRAPPER.set(&wrapper as *const _ as *const std::ffi::c_void);
+    let mut envoy = listener::MockEnvoyListenerFilter::new();
+    expect_listener_scheduled_closes(&mut envoy, 1);
+    expect_listener_rejections(&mut envoy, 1);
+    hook(&wrapper, &mut envoy);
+    envoy.checkpoint();
+
+    // The event that the nested panic scheduled has nothing left to do.
+    wrapper.on_scheduled(&mut envoy, 0);
+  }
+}
+
+// Envoy also asks for the limit itself, after `on_accept` returned `StopIteration`. A limit of zero
+// then means that the filter gets no data, so no later hook may run to close the socket.
+#[test]
+fn test_catch_unwind_listener_max_read_bytes_panic_schedules_close() {
+  fn panics_on_the_limit(name: &str, _envoy: &mut listener::MockEnvoyListenerFilter) {
+    assert_ne!(
+      name, "max_read_bytes",
+      "intentional panic in max_read_bytes"
+    );
+    panic!("{name} ran on a poisoned filter");
+  }
+
+  // The scheduled event carries out the close.
+  let wrapper = CatchUnwind::new(ListenerHookFilter(panics_on_the_limit));
+  let mut envoy = listener::MockEnvoyListenerFilter::new();
+  expect_listener_scheduled_closes(&mut envoy, 1);
+  assert_eq!(wrapper.max_read_bytes(&mut envoy), 0);
+  assert_eq!(wrapper.max_read_bytes(&mut envoy), 0);
+  envoy.checkpoint();
+  expect_listener_rejections(&mut envoy, 1);
+  wrapper.on_scheduled(&mut envoy, 0);
+  wrapper.on_scheduled(&mut envoy, 0);
+  envoy.checkpoint();
+
+  // `on_data` runs first and takes over the close.
+  let wrapper = CatchUnwind::new(ListenerHookFilter(panics_on_the_limit));
+  expect_listener_scheduled_closes(&mut envoy, 1);
+  assert_eq!(wrapper.max_read_bytes(&mut envoy), 0);
+  envoy.checkpoint();
+  expect_listener_rejections(&mut envoy, 1);
+  assert_eq!(
+    wrapper.on_data(&mut envoy, 256),
+    abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
+  );
+  wrapper.on_scheduled(&mut envoy, 0);
+  envoy.checkpoint();
+
+  // The peer closes first, so Envoy closes the socket itself.
+  let wrapper = CatchUnwind::new(ListenerHookFilter(panics_on_the_limit));
+  expect_listener_scheduled_closes(&mut envoy, 1);
+  assert_eq!(wrapper.max_read_bytes(&mut envoy), 0);
+  envoy.checkpoint();
+  wrapper.on_close(&mut envoy);
+  wrapper.on_scheduled(&mut envoy, 0);
 }
 
 #[test]
@@ -13054,7 +13328,7 @@ fn test_listener_filter_callout_done_with_null_buffers_yields_empty_vecs() {
   struct TestListenerFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for TestListenerFilter {
     fn on_http_callout_done(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
       _callout_id: u64,
       _result: abi::envoy_dynamic_module_type_http_callout_result,
