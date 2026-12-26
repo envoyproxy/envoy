@@ -2747,8 +2747,73 @@ TEST_P(TcpProxyTest, UpstreamStartSecureTransport) {
 
   setup(1, config);
   raiseEventUpstreamConnected(0);
-  EXPECT_CALL(*upstream_connections_.at(0), startSecureTransport);
-  filter_->startUpstreamSecureTransport();
+  auto ssl_info = std::make_shared<Ssl::MockConnectionInfo>();
+  EXPECT_CALL(*upstream_connections_.at(0), startSecureTransport).WillOnce(Return(true));
+  EXPECT_CALL(*upstream_connections_.at(0), ssl()).WillRepeatedly(Return(ssl_info));
+  EXPECT_TRUE(filter_->startUpstreamSecureTransport());
+  EXPECT_EQ(ssl_info, filter_->getStreamInfo().upstreamInfo()->upstreamSslConnection());
+}
+
+// Test that the switch fails while the connection pool has not yet provided an upstream.
+TEST_P(TcpProxyTest, UpstreamStartSecureTransportBeforeUpstreamReady) {
+  setup(1);
+  EXPECT_FALSE(filter_->startUpstreamSecureTransport());
+}
+
+// Test that the switch fails after the upstream closed.
+TEST_P(TcpProxyTest, UpstreamStartSecureTransportAfterUpstreamClose) {
+  setup(1);
+  raiseEventUpstreamConnected(0);
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+
+  EXPECT_CALL(*upstream_connections_.at(0), startSecureTransport).Times(0);
+  EXPECT_FALSE(filter_->startUpstreamSecureTransport());
+}
+
+// Test that the switch fails after the downstream closed.
+TEST_P(TcpProxyTest, UpstreamStartSecureTransportAfterDownstreamClose) {
+  setup(1);
+  raiseEventUpstreamConnected(0);
+
+  EXPECT_CALL(
+      *upstream_connections_.at(0),
+      close(Network::ConnectionCloseType::FlushWrite,
+            StreamInfo::LocalCloseReasons::get().ClosingUpstreamTcpDueToDownstreamRemoteClose));
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+
+  EXPECT_CALL(*upstream_connections_.at(0), startSecureTransport).Times(0);
+  EXPECT_FALSE(filter_->startUpstreamSecureTransport());
+}
+
+// Test that a second switch fails after the first one closed the upstream, as a switch does when
+// writing the buffered clear-text bytes fails.
+TEST_P(TcpProxyTest, UpstreamStartSecureTransportRetryAfterSwitchClosedUpstream) {
+  setup(1);
+  raiseEventUpstreamConnected(0);
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));
+  EXPECT_CALL(*upstream_connections_.at(0), startSecureTransport).WillOnce([this]() {
+    upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+    return false;
+  });
+  EXPECT_FALSE(filter_->startUpstreamSecureTransport());
+  EXPECT_FALSE(filter_->startUpstreamSecureTransport());
+}
+
+// Test that the switch fails when the upstream transport socket closes the upstream during its own
+// switch and still reports success.
+TEST_P(TcpProxyTest, UpstreamStartSecureTransportClosedBySuccessfulSwitch) {
+  setup(1);
+  raiseEventUpstreamConnected(0);
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));
+  EXPECT_CALL(*upstream_connections_.at(0), startSecureTransport).WillOnce([this]() {
+    upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+    return true;
+  });
+  EXPECT_FALSE(filter_->startUpstreamSecureTransport());
 }
 
 // Verify the filter uses the value returned by
