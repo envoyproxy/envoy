@@ -1,3 +1,4 @@
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -731,6 +732,91 @@ TEST_P(TcpProxyIntegrationTest, DownstreamRstPropagation) {
 
   // Upstream should receive RST.
   ASSERT_TRUE(fake_upstream_connection->waitForRstDisconnect());
+}
+
+class TcpProxyResetDrainIntegrationTest : public SocketInterfaceSwap,
+                                          public TcpProxyIntegrationTest {
+public:
+  TcpProxyResetDrainIntegrationTest() : SocketInterfaceSwap(Network::Socket::Type::Stream) {}
+
+protected:
+  void sendResponseAndReset(std::chrono::milliseconds timeout) {
+    if (timeout.count() > 0) {
+      config_helper_
+          .addFilterConfigModifier<envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy>(
+              "tcp", [timeout](Protobuf::Message& filter_config) {
+                auto& config =
+                    dynamic_cast<envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy&>(
+                        filter_config);
+                *config.mutable_upstream_reset_drain_timeout() =
+                    ProtobufUtil::TimeUtil::MillisecondsToDuration(timeout.count());
+              });
+    }
+    initialize();
+    const auto port = lookupPort("tcp_proxy");
+    write_matcher_->setSourcePort(port);
+    write_matcher_->setWriteReturnsEgain();
+
+    tcp_client_ = makeTcpConnection(port);
+    FakeRawConnectionPtr upstream;
+    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+    ASSERT_TRUE(tcp_client_->write("request"));
+    ASSERT_TRUE(upstream->waitForData(7));
+
+    ASSERT_TRUE(upstream->write(response_));
+    test_server_->waitForGauge("tcp.tcpproxy_stats.downstream_cx_tx_bytes_buffered",
+                               Eq(response_.size()));
+
+    ASSERT_TRUE(upstream->close(Network::ConnectionCloseType::AbortReset));
+    ASSERT_TRUE(upstream->waitForDisconnect());
+    test_server_->waitForCounter("cluster.cluster_0.upstream_cx_destroy_remote", Eq(1));
+  }
+
+  void expectDownstreamReset() {
+    tcp_client_->waitForDisconnect();
+    EXPECT_EQ(tcp_client_->connection()->detectedCloseType(),
+              StreamInfo::DetectedCloseType::RemoteReset);
+  }
+
+  const std::string response_{"complete response"};
+  IntegrationTcpClientPtr tcp_client_;
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, TcpProxyResetDrainIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(TcpProxyResetDrainIntegrationTest, FlushesBufferedResponseBeforeReset) {
+  ASSERT_NO_FATAL_FAILURE(sendResponseAndReset(std::chrono::seconds(30)));
+  test_server_->waitForGauge("tcp.tcpproxy_stats.downstream_cx_reset_drain_active", Eq(1));
+  ASSERT_EQ(test_server_->gauge("tcp.tcpproxy_stats.downstream_cx_tx_bytes_buffered")->value(),
+            response_.size());
+  write_matcher_->setTcpSendQueueSizeOverride(1);
+  write_matcher_->setResumeWrites();
+  ASSERT_TRUE(tcp_client_->waitForData(response_.size()));
+  ASSERT_TRUE(write_matcher_->waitForTcpSendQueueChecks(2, std::chrono::seconds(5)));
+  EXPECT_TRUE(tcp_client_->connected());
+  write_matcher_->setTcpSendQueueSizeOverride(0);
+  expectDownstreamReset();
+  EXPECT_EQ(tcp_client_->data(), response_);
+  test_server_->waitForGauge("tcp.tcpproxy_stats.downstream_cx_reset_drain_active", Eq(0));
+  EXPECT_EQ(0,
+            test_server_->counter("tcp.tcpproxy_stats.downstream_cx_reset_drain_timeout")->value());
+}
+
+TEST_P(TcpProxyResetDrainIntegrationTest, ResetsWhenDrainTimesOut) {
+  useListenerAccessLog("%DOWNSTREAM_LOCAL_CLOSE_REASON%");
+  ASSERT_NO_FATAL_FAILURE(sendResponseAndReset(std::chrono::milliseconds(250)));
+  expectDownstreamReset();
+  EXPECT_TRUE(tcp_client_->data().empty());
+  EXPECT_EQ(waitForAccessLog(listener_access_log_name_), "reset_drain_timeout");
+  test_server_->waitForCounter("tcp.tcpproxy_stats.downstream_cx_reset_drain_timeout", Eq(1));
+}
+
+TEST_P(TcpProxyResetDrainIntegrationTest, DiscardsBufferedResponseByDefault) {
+  ASSERT_NO_FATAL_FAILURE(sendResponseAndReset(std::chrono::milliseconds::zero()));
+  expectDownstreamReset();
+  EXPECT_TRUE(tcp_client_->data().empty());
 }
 #endif
 

@@ -89,8 +89,8 @@ enum class ConnectionCloseType {
   FlushWriteAndDelay, // Flush pending write data and delay raising a ConnectionEvent::LocalClose
                       // until the delayed_close_timeout expires
   Abort, // Do not write/flush any pending data and immediately raise ConnectionEvent::LocalClose
-  AbortReset // Do not write/flush any pending data and immediately raise
-             // ConnectionEvent::LocalClose. Envoy will try to close the connection with RST flag.
+  AbortReset, // Do not write/flush any pending data and immediately raise
+              // ConnectionEvent::LocalClose. Envoy will try to close the connection with RST flag.
 };
 
 /**
@@ -406,6 +406,21 @@ public:
    * @param timeout The timeout value in milliseconds
    */
   virtual void setDelayedCloseTimeout(std::chrono::milliseconds timeout) PURE;
+
+  /**
+   * Discard incoming data, flush pending writes and wait for their TCP acknowledgments, then
+   * reset the connection. Only ConnectionImpl on sockets with TCP send queue inspection can
+   * wait for acknowledgments. If draining is unavailable, preserve any graceful close in progress
+   * or use AbortReset on an open connection.
+   * @param timeout maximum time to wait before resetting, including time spent in write filters
+   * @return whether this call started an asynchronous reset drain
+   */
+  virtual bool closeWithFlushThenReset(std::chrono::milliseconds) {
+    if (state() == State::Open) {
+      close(ConnectionCloseType::AbortReset);
+    }
+    return false;
+  }
 
   /**
    * @return absl::string_view the failure reason of the underlying transport socket, if no failure

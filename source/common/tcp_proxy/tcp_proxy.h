@@ -65,6 +65,7 @@ constexpr absl::string_view ReceiveBeforeConnectKey = "envoy.tcp_proxy.receive_b
   COUNTER(downstream_cx_closed_without_data)                                                       \
   COUNTER(downstream_cx_no_route)                                                                  \
   COUNTER(downstream_cx_overload_close)                                                            \
+  COUNTER(downstream_cx_reset_drain_timeout)                                                       \
   COUNTER(downstream_cx_rx_bytes_total)                                                            \
   COUNTER(downstream_cx_total)                                                                     \
   COUNTER(downstream_cx_tx_bytes_total)                                                            \
@@ -75,6 +76,7 @@ constexpr absl::string_view ReceiveBeforeConnectKey = "envoy.tcp_proxy.receive_b
   COUNTER(max_downstream_connection_duration)                                                      \
   COUNTER(upstream_flush_total)                                                                    \
   COUNTER(route_delayed_total)                                                                     \
+  GAUGE(downstream_cx_reset_drain_active, Accumulate)                                              \
   GAUGE(downstream_cx_rx_bytes_buffered, Accumulate)                                               \
   GAUGE(downstream_cx_tx_bytes_buffered, Accumulate)                                               \
   GAUGE(upstream_flush_active, Accumulate)
@@ -391,6 +393,9 @@ public:
   }
 
   const std::optional<uint32_t>& maxEarlyDataBytes() const { return max_early_data_bytes_; }
+  std::chrono::milliseconds upstreamResetDrainTimeout() const {
+    return upstream_reset_drain_timeout_;
+  }
   bool checkDrainClose() const { return check_drain_close_; }
   const Network::DrainDecision& drainDecision() const { return drain_decision_; }
   Network::DrainDirection drainCloseScope() const { return drain_close_scope_; }
@@ -463,6 +468,7 @@ private:
   const Network::DrainDecision& drain_decision_;
   const Network::DrainDirection drain_close_scope_{};
   const bool check_drain_close_{false};
+  const std::chrono::milliseconds upstream_reset_drain_timeout_;
 };
 
 using ConfigSharedPtr = std::shared_ptr<Config>;
@@ -800,6 +806,7 @@ protected:
   uint32_t connect_attempts_{};
   bool connecting_{};
   bool downstream_closed_{};
+  bool downstream_reset_draining_{false};
   // Stores the ReceiveBeforeConnect filter state value which can be set by preceding
   // filters in the filter chain. When the filter state is set, TCP_PROXY doesn't disable
   // downstream read during initialization. This feature can hence be used by preceding filters

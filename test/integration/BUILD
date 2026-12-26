@@ -1181,6 +1181,7 @@ envoy_cc_test_library(
     deps = [
         "//test/integration/filters:test_socket_interface_lib",
         "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
     ],
 )
 

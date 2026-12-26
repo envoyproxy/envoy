@@ -69,6 +69,7 @@ public:
   void enableHalfClose(bool enabled) override;
   bool isHalfCloseEnabled() const override { return enable_half_close_; }
   void close(ConnectionCloseType type) final;
+  bool closeWithFlushThenReset(std::chrono::milliseconds timeout) final;
   void close(ConnectionCloseType type, absl::string_view details) override {
     if (!details.empty()) {
       setLocalCloseReason(details);
@@ -123,17 +124,7 @@ public:
 
   // Network::FilterManagerConnection
   void rawWrite(Buffer::Instance& data, bool end_stream) override;
-  void closeConnection(ConnectionCloseAction close_action) override {
-    ASSERT(close_action.isLocalClose() || close_action.isRemoteClose());
-    if (close_action.closeSocket()) {
-      // The socket will be directly closed.
-      closeSocket(close_action.event_);
-    } else {
-      // It will go through the normal close() process.
-      ASSERT(close_action.isLocalClose());
-      closeInternal(close_action.type_);
-    }
-  }
+  void closeConnection(ConnectionCloseAction close_action) override;
 
   // Network::ReadBufferSource
   StreamBuffer getReadBuffer() override { return {*read_buffer_, read_end_stream_}; }
@@ -149,7 +140,8 @@ public:
   void raiseEvent(ConnectionEvent event) override;
   // Should the read buffer be drained?
   bool shouldDrainReadBuffer() override {
-    return read_buffer_limit_ > 0 && read_buffer_->length() >= read_buffer_limit_;
+    return resetDrainRequested() ||
+           (read_buffer_limit_ > 0 && read_buffer_->length() >= read_buffer_limit_);
   }
   // Mark read buffer ready to read in the event loop. This is used when yielding following
   // shouldDrainReadBuffer().
@@ -245,6 +237,19 @@ private:
   bool bothSidesHalfClosed();
 
   void closeInternal(ConnectionCloseType type);
+  void startResetDrain();
+  bool resetWaitingForFilters() const {
+    return delayed_close_state_ == DelayedCloseState::ResetWaitingForFilters;
+  }
+  bool resetDrainRequested() const { return resetWaitingForFilters() || drainingForReset(); }
+  void checkResetDrain();
+  void scheduleResetDrainPoll();
+  void onResetDrainTimeout();
+  void discardResetDrainInput();
+  void updateResetDrainFileEvents();
+  bool drainingForReset() const {
+    return delayed_close_state_ == DelayedCloseState::ResetAfterFlush;
+  }
 
   void onBufferHighWatermarkTimeout();
   void scheduleBufferHighWatermarkTimeout();
@@ -265,6 +270,8 @@ private:
   StreamInfo::DetectedCloseType detected_close_type_{StreamInfo::DetectedCloseType::Normal};
   std::chrono::milliseconds buffer_high_watermark_timeout_{};
   Event::TimerPtr buffer_high_watermark_timer_{nullptr};
+  Event::TimerPtr reset_drain_poll_timer_;
+  std::chrono::milliseconds reset_drain_poll_interval_{10};
   bool detect_early_close_ : 1 = true;
   bool enable_half_close_ : 1 = false;
   bool read_end_stream_raised_ : 1 = false;
