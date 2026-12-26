@@ -540,6 +540,50 @@ TEST(WebTransportSessionBridgeTest, InstallBridgeWiresBothSessionsAndForwards) {
   downstream_visitor->OnDatagramReceived("payload");
 }
 
+TEST(WebTransportSessionBridgeTest, InstallBridgeDrainsStreamsQueuedBeforeInstall) {
+  NiceMock<Http::MockWebTransportSession> downstream;
+  NiceMock<Http::MockWebTransportSession> upstream;
+  NiceMock<MockRawWebTransportSession> downstream_raw;
+  NiceMock<MockRawWebTransportSession> upstream_raw;
+  ON_CALL(downstream, rawWebTransportSession()).WillByDefault(Return(&downstream_raw));
+  ON_CALL(upstream, rawWebTransportSession()).WillByDefault(Return(&upstream_raw));
+  std::unique_ptr<webtransport::SessionVisitor> downstream_visitor;
+  std::unique_ptr<webtransport::SessionVisitor> upstream_visitor;
+  EXPECT_CALL(downstream, setWebTransportVisitor(_))
+      .WillOnce([&](std::unique_ptr<webtransport::SessionVisitor> v) {
+        downstream_visitor = std::move(v);
+      });
+  EXPECT_CALL(upstream, setWebTransportVisitor(_))
+      .WillOnce([&](std::unique_ptr<webtransport::SessionVisitor> v) {
+        upstream_visitor = std::move(v);
+      });
+
+  // An upstream bidirectional stream and a downstream unidirectional stream were queued before the
+  // bridge existed; both are bridged by installBridge() itself.
+  NiceMock<MockWebTransportStream> upstream_early;
+  NiceMock<MockWebTransportStream> downstream_opened;
+  EXPECT_CALL(upstream_raw, AcceptIncomingBidirectionalStream())
+      .WillOnce(Return(&upstream_early))
+      .WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(downstream_raw, OpenOutgoingBidirectionalStream())
+      .WillOnce(Return(&downstream_opened));
+  EXPECT_CALL(upstream_early, SetVisitor(_));
+  EXPECT_CALL(downstream_opened, SetVisitor(_));
+
+  NiceMock<MockWebTransportStream> downstream_early;
+  NiceMock<MockWebTransportStream> upstream_opened;
+  EXPECT_CALL(downstream_raw, AcceptIncomingUnidirectionalStream())
+      .WillOnce(Return(&downstream_early))
+      .WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(upstream_raw, OpenOutgoingUnidirectionalStream()).WillOnce(Return(&upstream_opened));
+  EXPECT_CALL(downstream_early, SetVisitor(_));
+  EXPECT_CALL(upstream_opened, SetVisitor(_));
+
+  WebTransportSessionBridge::installBridge(downstream, upstream);
+  EXPECT_NE(downstream_visitor, nullptr);
+  EXPECT_NE(upstream_visitor, nullptr);
+}
+
 // Builds a downstream-side session bridge wired to two mock sessions. Forwarding tests drive the
 // incoming-stream/datagram callbacks and assert the call reaches the peer session.
 struct SessionBridgeHarness {

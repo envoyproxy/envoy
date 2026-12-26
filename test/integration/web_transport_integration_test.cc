@@ -98,6 +98,13 @@ public:
   void OnStopSendingReceived(webtransport::StreamErrorCode /*error*/) override {}
   void OnWriteSideInDataRecvdState() override {}
 
+  bool write(absl::string_view data) {
+    quiche::QuicheMemSlice slice(
+        quiche::QuicheBuffer::Copy(quiche::SimpleBufferAllocator::Get(), data));
+    absl::Span<quiche::QuicheMemSlice> span(&slice, 1);
+    return stream_->Writev(span, webtransport::StreamWriteOptions()).ok();
+  }
+
   const std::string& received() const { return received_; }
 
 private:
@@ -126,6 +133,84 @@ public:
 
 private:
   std::vector<std::string> datagrams_;
+};
+
+// Session visitor installed on the upstream WebTransport session for the server-initiated case.
+// openStream() opens a bidirectional stream toward the proxy and writes a payload, which the
+// bridge must mirror to a stream opened toward the downstream client.
+class ServerInitiatingSessionVisitor : public webtransport::SessionVisitor {
+public:
+  ServerInitiatingSessionVisitor(webtransport::Session* session, std::string payload)
+      : session_(session), payload_(std::move(payload)) {}
+
+  // The session is already established by the time this visitor is installed, so open immediately.
+  void openStream() {
+    stream_ = session_->OpenOutgoingBidirectionalStream();
+    if (stream_ == nullptr) {
+      return;
+    }
+    stream_->SetVisitor(std::make_unique<EchoStreamVisitor>(stream_));
+    quiche::QuicheMemSlice slice(
+        quiche::QuicheBuffer::Copy(quiche::SimpleBufferAllocator::Get(), payload_));
+    absl::Span<quiche::QuicheMemSlice> span(&slice, 1);
+    write_ok_ = stream_->Writev(span, webtransport::StreamWriteOptions()).ok();
+  }
+
+  bool opened() const { return stream_ != nullptr && write_ok_; }
+
+  void OnSessionReady() override {}
+  void OnSessionClosed(webtransport::SessionErrorCode /*error_code*/,
+                       const std::string& /*error_message*/) override {}
+  void OnIncomingBidirectionalStreamAvailable() override {}
+  void OnIncomingUnidirectionalStreamAvailable() override {}
+  void OnDatagramReceived(absl::string_view /*datagram*/) override {}
+  void OnCanCreateNewOutgoingBidirectionalStream() override {}
+  void OnCanCreateNewOutgoingUnidirectionalStream() override {}
+
+private:
+  webtransport::Session* session_;
+  std::string payload_;
+  webtransport::Stream* stream_ = nullptr;
+  bool write_ok_ = false;
+};
+
+// Session visitor installed on the downstream client's session: accepts a bidirectional stream
+// opened by the peer (i.e. mirrored by the bridge from the upstream) and captures its bytes.
+class AcceptingSessionVisitor : public webtransport::SessionVisitor {
+public:
+  explicit AcceptingSessionVisitor(webtransport::Session* session) : session_(session) {}
+
+  void OnIncomingBidirectionalStreamAvailable() override {
+    while (webtransport::Stream* stream = session_->AcceptIncomingBidirectionalStream()) {
+      auto visitor = std::make_unique<CaptureStreamVisitor>(stream);
+      captured_.push_back(visitor.get());
+      CaptureStreamVisitor* raw = visitor.get();
+      stream->SetVisitor(std::move(visitor));
+      // Drain anything that arrived before the visitor was installed.
+      raw->OnCanRead();
+    }
+  }
+  void OnSessionReady() override {}
+  void OnSessionClosed(webtransport::SessionErrorCode /*error_code*/,
+                       const std::string& /*error_message*/) override {}
+  void OnIncomingUnidirectionalStreamAvailable() override {}
+  void OnDatagramReceived(absl::string_view /*datagram*/) override {}
+  void OnCanCreateNewOutgoingBidirectionalStream() override {}
+  void OnCanCreateNewOutgoingUnidirectionalStream() override {}
+
+  // True if any accepted stream has received exactly `payload`.
+  bool received(absl::string_view payload) const {
+    return std::any_of(captured_.begin(), captured_.end(),
+                       [&](const CaptureStreamVisitor* v) { return v->received() == payload; });
+  }
+  size_t streamCount() const { return captured_.size(); }
+  CaptureStreamVisitor* firstStream() const {
+    return captured_.empty() ? nullptr : captured_.front();
+  }
+
+private:
+  webtransport::Session* session_;
+  std::vector<CaptureStreamVisitor*> captured_;
 };
 
 // End-to-end WebTransport bridging: a real HTTP/3 client opens a WebTransport CONNECT that Envoy
@@ -175,6 +260,27 @@ public:
         session->setWebTransportVisitor(
             std::make_unique<EchoSessionVisitor>(session->rawWebTransportSession()));
         ok = true;
+      }
+      done.Notify();
+    });
+    EXPECT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(15)));
+    return ok;
+  }
+
+  // Installs a visitor on the upstream WebTransport session which opens a bidirectional stream
+  // toward the proxy and writes `payload`. Runs on the upstream dispatcher thread.
+  bool openUpstreamInitiatedStream(const std::string& payload) {
+    absl::Notification done;
+    bool ok = false;
+    fake_upstreams_[0]->runOnDispatcherThread([&]() {
+      OptRef<Http::WebTransportSession> session = upstream_request_->webTransportSession();
+      if (session.has_value() && session->rawWebTransportSession() != nullptr) {
+        auto visitor = std::make_unique<ServerInitiatingSessionVisitor>(
+            session->rawWebTransportSession(), payload);
+        ServerInitiatingSessionVisitor* raw = visitor.get();
+        session->setWebTransportVisitor(std::move(visitor));
+        raw->openStream();
+        ok = raw->opened();
       }
       done.Notify();
     });
@@ -266,6 +372,63 @@ TEST_P(WebTransportIntegrationTest, EchoesBidirectionalStreamThroughBridge) {
     }
   }
   EXPECT_TRUE(echoed) << "received: '" << capture_ptr->received() << "'";
+
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(WebTransportIntegrationTest, EchoesServerInitiatedBidirectionalStreamThroughBridge) {
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(webTransportHeaders());
+  request_encoder_ = &encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  response->waitForHeaders();
+
+  // Accept peer-opened streams on the downstream client session before the upstream opens one.
+  OptRef<Http::WebTransportSession> client = request_encoder_->getStream().webTransportSession();
+  ASSERT_TRUE(client.has_value());
+  ASSERT_NE(client->rawWebTransportSession(), nullptr);
+  auto accepting = std::make_unique<AcceptingSessionVisitor>(client->rawWebTransportSession());
+  AcceptingSessionVisitor* accepting_ptr = accepting.get();
+  client->setWebTransportVisitor(std::move(accepting));
+
+  const std::string payload = "hello from the server";
+  ASSERT_TRUE(openUpstreamInitiatedStream(payload));
+
+  // Pump the client event loop until the mirrored stream and its payload arrive.
+  Event::TestTimeSystem& time_system = timeSystem();
+  bool got = false;
+  for (int i = 0; i < 200 && !got; i++) {
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    got = accepting_ptr->received(payload);
+    if (!got) {
+      time_system.advanceTimeWait(std::chrono::milliseconds(10));
+    }
+  }
+  ASSERT_TRUE(got) << "streams accepted: " << accepting_ptr->streamCount();
+
+  // Client -> upstream: the upstream EchoStreamVisitor sends the reply back on the same stream.
+  CaptureStreamVisitor* client_stream = accepting_ptr->firstStream();
+  ASSERT_NE(client_stream, nullptr);
+  const std::string reply = "client-to-server";
+  ASSERT_TRUE(client_stream->write(reply));
+  const std::string expected = payload + reply;
+  got = false;
+  for (int i = 0; i < 200 && !got; i++) {
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    got = client_stream->received() == expected;
+    if (!got) {
+      time_system.advanceTimeWait(std::chrono::milliseconds(10));
+    }
+  }
+  EXPECT_EQ(expected, client_stream->received());
 
   cleanupUpstreamAndDownstream();
 }
