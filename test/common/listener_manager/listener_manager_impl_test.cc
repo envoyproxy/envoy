@@ -31,6 +31,7 @@
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/reuse_port_bpf_cpu_steering_option_impl.h"
 #include "source/common/network/socket_interface_impl.h"
+#include "source/common/network/socket_option_factory.h"
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/protobuf/utility.h"
@@ -13747,6 +13748,19 @@ INSTANTIATE_TEST_SUITE_P(Matcher, ListenerManagerImplInPlaceAddressUpdateWithTwo
 #endif
 INSTANTIATE_TEST_SUITE_P(Matcher, ListenerManagerImplWithDispatcherStatsTest,
                          ::testing::Combine(::testing::Values(false), ::testing::Bool()));
+
+TEST(ProdListenerComponentFactoryTest, NoParentSocketQueryWithoutInheritance) {
+  NiceMock<MockInstance> server;
+  ProdListenerComponentFactory factory{server};
+  EXPECT_CALL(server.hot_restart_, duplicateParentListenSocket(_, _, _)).Times(0);
+
+  Network::SocketCreationOptions creation_options;
+  creation_options.inherit_existing_socket_ = false;
+  EXPECT_OK(factory.createListenSocket(
+      Network::Test::getCanonicalLoopbackAddress(Network::Address::IpVersion::v4),
+      Network::Socket::Type::Datagram, Network::SocketOptionFactory::buildReusePortOptions(),
+      ListenerComponentFactory::BindType::ReusePort, creation_options, 0));
+}
 
 } // namespace
 } // namespace Server

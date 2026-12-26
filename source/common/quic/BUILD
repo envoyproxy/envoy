@@ -757,6 +757,7 @@ envoy_cc_library(
     hdrs = envoy_select_enable_http3(["envoy_quic_connection_id_generator_factory.h"]),
     deps = envoy_select_enable_http3([
         "//envoy/config:typed_config_interface",
+        "//envoy/network:listener_interface",
         "@quiche//:quic_core_connection_id_generator_interface_lib",
         "@quiche//:quic_load_balancer_encoder_lib",
     ]),

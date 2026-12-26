@@ -131,14 +131,17 @@ public:
     return makeOptRefFromPtr(factory.connection_debug_visitor_factory_.get());
   }
   static EnvoyQuicConnectionIdGeneratorFactory*
-  cidGeneratorFactory(ActiveQuicListenerFactory& factory) {
-    return factory.quic_cid_generator_factory_.get();
+  cidGeneratorFactory(ActiveQuicListenerFactory& factory,
+                      const Network::Address::Instance& address) {
+    return factory.workerRouting(address).cid_generator_factory_.get();
   }
-  static bool kernelWorkerRouting(ActiveQuicListenerFactory& factory) {
-    return factory.kernel_worker_routing_;
+  static bool kernelWorkerRouting(ActiveQuicListenerFactory& factory,
+                                  const Network::Address::Instance& address) {
+    return factory.workerRouting(address).kernel_worker_routing_;
   }
-  static const QuicConnectionIdWorkerSelector& workerSelector(ActiveQuicListenerFactory& factory) {
-    return factory.worker_selector_;
+  static const QuicConnectionIdWorkerSelector&
+  workerSelector(ActiveQuicListenerFactory& factory, const Network::Address::Instance& address) {
+    return factory.workerRouting(address).worker_selector_;
   }
 };
 
@@ -173,6 +176,10 @@ protected:
                     listener_config_.socket_factories_[0].get()),
                 getListenSocket(_))
         .WillRepeatedly(Return(listen_socket_));
+    EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(
+                    listener_config_.socket_factories_[0].get()),
+                localAddress())
+        .WillRepeatedly(ReturnRef(listen_socket_->connectionInfoProvider().localAddress()));
 
     // Use UdpGsoBatchWriter to perform non-batched writes for the purpose of this test, if it is
     // supported.
@@ -820,18 +827,38 @@ protected:
         creation_status);
   }
 
-  void makeCidGeneratorFactory(absl::StatusOr<Network::Socket::OptionConstSharedPtr> option) {
-    EXPECT_CALL(config_factory_, createQuicConnectionIdGeneratorFactory).WillOnce([this, option]() {
-      auto result = std::make_unique<StrictMock<MockEnvoyQuicConnectionIdGeneratorFactory>>();
-      cid_generator_factory_ = result.get();
+  StrictMock<MockEnvoyQuicConnectionIdGeneratorFactory>* makeCidGeneratorFactory(
+      absl::StatusOr<Network::Socket::OptionConstSharedPtr> option,
+      OptRef<Network::ListenSocketFactory> listen_socket_factory = std::nullopt,
+      QuicConnectionIdWorkerSelector worker_selector = default_cid_worker_selector_) {
+    auto factory = std::make_unique<StrictMock<MockEnvoyQuicConnectionIdGeneratorFactory>>();
+    EXPECT_CALL(*factory, createCompatibleLinuxBpfSocketOption(2u)).WillOnce(Return(option));
+    EXPECT_CALL(*factory, getCompatibleConnectionIdWorkerSelector(2u))
+        .WillOnce(Return(worker_selector));
+    EXPECT_CALL(*factory, registerWorkerSocket(_, _))
+        .Times(testing::AnyNumber())
+        .WillRepeatedly(Return(absl::OkStatus()));
 
-      EXPECT_CALL(*cid_generator_factory_, createCompatibleLinuxBpfSocketOption(2u))
-          .WillOnce(Return(option));
-      EXPECT_CALL(*cid_generator_factory_, getCompatibleConnectionIdWorkerSelector(2u))
-          .WillOnce(Return(default_cid_worker_selector_));
+    auto factory_ptr = factory.get();
 
-      return result;
-    });
+    if (listen_socket_factory) {
+      EXPECT_CALL(config_factory_, createQuicConnectionIdGeneratorFactoryForReuseportGroup(
+                                       _, _, testing::Ref(*listen_socket_factory)))
+          .WillOnce([factory = factory.release()]() { return absl::WrapUnique(factory); });
+    } else {
+      EXPECT_CALL(config_factory_, createQuicConnectionIdGeneratorFactory)
+          .WillOnce([factory = factory.release()]() { return absl::WrapUnique(factory); });
+    }
+
+    return factory_ptr;
+  }
+
+  std::vector<Network::SocketSharedPtr> makeSockets() {
+    std::vector<Network::SocketSharedPtr> sockets;
+    for (size_t i = 0; i < concurrency_; i++) {
+      sockets.push_back(std::make_shared<NiceMock<Network::MockListenSocket>>());
+    }
+    return sockets;
   }
 
   Network::MockListenSocketFactory*
@@ -839,6 +866,10 @@ protected:
     auto factory = std::make_unique<StrictMock<Network::MockListenSocketFactory>>();
     auto factory_ptr = factory.get();
     socket_factories_.emplace_back(std::move(factory));
+
+    local_addresses_.push_back(std::make_shared<Network::Address::Ipv4Instance>(
+        "127.0.0.1", 10000 + socket_factories_.size()));
+    EXPECT_CALL(*factory_ptr, localAddress()).WillRepeatedly(ReturnRef(local_addresses_.back()));
 
     for (size_t i = 0; i < sockets.size(); i++) {
       EXPECT_CALL(*factory_ptr, getListenSocket(i)).WillOnce(Return(sockets[i]));
@@ -858,45 +889,66 @@ protected:
   StrictMock<MockEnvoyQuicConnectionIdGeneratorConfigFactory> config_factory_;
   Registry::InjectFactory<EnvoyQuicConnectionIdGeneratorConfigFactory> registration_;
 
-  StrictMock<MockEnvoyQuicConnectionIdGeneratorFactory>* cid_generator_factory_{nullptr};
-
   std::vector<Network::ListenSocketFactoryPtr> socket_factories_;
+  // Must guarantee pointer stability as makeListenSocketFactory binds references to elements.
+  std::list<Network::Address::InstanceConstSharedPtr> local_addresses_;
 };
 
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, CreateFactoryAndSetupWorkerRouting) {
-  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_), nullptr);
+  const auto sockets = makeSockets();
+  auto* socket_factory = makeListenSocketFactory(sockets);
+  const auto& address = *socket_factory->localAddress();
 
   const auto mock_option = std::make_shared<NiceMock<Network::MockSocketOption>>();
-  makeCidGeneratorFactory(mock_option);
+  auto cid_generator_factory = makeCidGeneratorFactory(mock_option, *socket_factory);
+  for (size_t i = 0; i < sockets.size(); ++i) {
+    EXPECT_CALL(*cid_generator_factory, registerWorkerSocket(i, testing::Ref(*sockets[i])))
+        .WillOnce(Return(absl::OkStatus()));
+  }
 
   EXPECT_LOG_NOT_CONTAINS("warn", "Efficient routing of QUIC packets",
                           { ASSERT_OK(factory_->initializeWorkerRouting(socket_factories_)); });
 
-  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_), cid_generator_factory_);
-  const auto& options = factory_->socketOptions();
-  ASSERT_EQ(options->size(), 1u);
-  EXPECT_EQ((*options)[0].get(), mock_option.get());
-  EXPECT_TRUE(ActiveQuicListenerFactoryPeer::kernelWorkerRouting(*factory_));
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_, address),
+            cid_generator_factory);
+  EXPECT_TRUE(factory_->socketOptions()->empty());
+  EXPECT_TRUE(ActiveQuicListenerFactoryPeer::kernelWorkerRouting(*factory_, address));
 
   Buffer::OwnedImpl buffer;
-  EXPECT_EQ(ActiveQuicListenerFactoryPeer::workerSelector(*factory_)(buffer, 0),
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::workerSelector(*factory_, address)(buffer, 0),
             default_cid_worker_selector_(buffer, 0));
 }
 
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, RegisterWorkerSocketFailure) {
+  // Fails at the first socket.
+  auto* socket_factory = makeListenSocketFactory({makeSockets().front()});
+  auto* cid_generator_factory = makeCidGeneratorFactory(
+      std::make_shared<NiceMock<Network::MockSocketOption>>(), *socket_factory);
+  EXPECT_CALL(*cid_generator_factory, registerWorkerSocket(0, _))
+      .WillOnce(Return(absl::InternalError("test error")));
+
+  const auto status = factory_->initializeWorkerRouting(socket_factories_);
+  EXPECT_THAT(status, StatusHelpers::HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(status, StatusHelpers::HasStatusMessage(testing::HasSubstr("test error")));
+}
+
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, KernelRoutingUnimplementedLogsWarn) {
-  makeCidGeneratorFactory(absl::UnimplementedError("test platform"));
+  auto* socket_factory = makeListenSocketFactory(makeSockets());
+  auto* cid_generator_factory =
+      makeCidGeneratorFactory(absl::UnimplementedError("test platform"), *socket_factory);
+  EXPECT_CALL(*cid_generator_factory, registerWorkerSocket(_, _)).Times(0);
 
   EXPECT_LOG_CONTAINS("warn", "Efficient routing of QUIC packets",
                       { ASSERT_OK(factory_->initializeWorkerRouting(socket_factories_)); });
 
   EXPECT_TRUE(factory_->socketOptions()->empty());
-  EXPECT_FALSE(ActiveQuicListenerFactoryPeer::kernelWorkerRouting(*factory_));
+  EXPECT_FALSE(ActiveQuicListenerFactoryPeer::kernelWorkerRouting(*factory_,
+                                                                  *socket_factory->localAddress()));
 }
 
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, KernelRoutingFailure) {
-  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_), nullptr);
-
-  makeCidGeneratorFactory(absl::InternalError("test error"));
+  auto* socket_factory = makeListenSocketFactory({});
+  std::ignore = makeCidGeneratorFactory(absl::InternalError("test error"), *socket_factory);
 
   auto init_status = absl::OkStatus();
   EXPECT_LOG_NOT_CONTAINS("warn", "Efficient routing of QUIC packets",
@@ -906,15 +958,34 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, KernelRoutingFailur
   EXPECT_THAT(init_status, StatusHelpers::HasStatusMessage(testing::HasSubstr("test error")));
 }
 
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest,
+       StatefulGeneratorRequiresKernelRouting) {
+  config_factory_.is_stateful_ = true;
+  auto creation_status = absl::OkStatus();
+  factory_ = makeFactory(concurrency_, creation_status);
+  EXPECT_OK(creation_status);
+
+  auto* socket_factory = makeListenSocketFactory({});
+  EXPECT_CALL(config_factory_, createQuicConnectionIdGeneratorFactoryForReuseportGroup(
+                                   _, _, testing::Ref(*socket_factory)))
+      .WillOnce([]() {
+        return std::make_unique<StrictMock<MockEnvoyQuicConnectionIdGeneratorFactory>>();
+      });
+
+  ActiveQuicListenerFactory::setDisableKernelBpfPacketRoutingForTest(true);
+  const absl::Status init_status = factory_->initializeWorkerRouting(socket_factories_);
+  ActiveQuicListenerFactory::setDisableKernelBpfPacketRoutingForTest(false);
+  EXPECT_THAT(init_status, StatusHelpers::HasStatusCode(absl::StatusCode::kFailedPrecondition));
+}
+
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, PostsSocketOptions) {
   const auto mock_option = std::make_shared<NiceMock<Network::MockSocketOption>>();
-  makeCidGeneratorFactory(mock_option);
 
   std::vector<Network::SocketSharedPtr> sockets;
   for (uint32_t i = 0; i < concurrency_; ++i) {
     sockets.push_back(std::make_shared<NiceMock<Network::MockListenSocket>>());
   }
-  std::ignore = makeListenSocketFactory(sockets);
+  std::ignore = makeCidGeneratorFactory(mock_option, *makeListenSocketFactory(sockets));
 
   std::vector<Network::Socket*> setopt_sockets;
   EXPECT_CALL(*mock_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_BOUND))
@@ -935,11 +1006,10 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, PostsSocketOptions)
 
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, PostsSocketOptionsFailure) {
   const auto mock_option = std::make_shared<NiceMock<Network::MockSocketOption>>();
-  makeCidGeneratorFactory(mock_option);
 
   std::vector<Network::SocketSharedPtr> sockets;
   sockets.push_back(std::make_shared<NiceMock<Network::MockListenSocket>>());
-  std::ignore = makeListenSocketFactory(sockets);
+  std::ignore = makeCidGeneratorFactory(mock_option, *makeListenSocketFactory(sockets));
 
   EXPECT_CALL(*mock_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_BOUND))
       .WillOnce(Return(false));
@@ -952,35 +1022,75 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, PostsSocketOptionsF
                           sockets.back()->connectionInfoProvider().localAddress()->asString())));
 }
 
+// Each reuseport group gets its own connection ID generator factory, so the worker selector and
+// kernel worker routing may differ between groups.
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest,
+       CreatesWorkerRoutingPerReuseportGroup) {
+  const auto sockets1 = makeSockets();
+  auto* socket_factory1 = makeListenSocketFactory(sockets1);
+  const auto option1 = std::make_shared<StrictMock<Network::MockSocketOption>>();
+  auto* cid_generator_factory1 = makeCidGeneratorFactory(option1, *socket_factory1);
+  for (const auto& socket : sockets1) {
+    EXPECT_CALL(*option1, setOption(testing::Ref(*socket),
+                                    envoy::config::core::v3::SocketOption::STATE_BOUND))
+        .WillOnce(Return(true));
+  }
+
+  auto* socket_factory2 = makeListenSocketFactory(makeSockets());
+  auto* cid_generator_factory2 =
+      makeCidGeneratorFactory(absl::UnimplementedError("test platform"), *socket_factory2,
+                              [](const Buffer::Instance&, uint32_t) -> uint32_t { return 1; });
+
+  ASSERT_OK(factory_->initializeWorkerRouting(socket_factories_));
+
+  const auto& address1 = *socket_factory1->localAddress();
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_, address1),
+            cid_generator_factory1);
+  EXPECT_TRUE(ActiveQuicListenerFactoryPeer::kernelWorkerRouting(*factory_, address1));
+
+  const auto& address2 = *socket_factory2->localAddress();
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_, address2),
+            cid_generator_factory2);
+  EXPECT_FALSE(ActiveQuicListenerFactoryPeer::kernelWorkerRouting(*factory_, address2));
+
+  Buffer::OwnedImpl buffer;
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::workerSelector(*factory_, address1)(buffer, 0),
+            default_cid_worker_selector_(buffer, 0));
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::workerSelector(*factory_, address2)(buffer, 0), 1u);
+}
+
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, ValidateModeSkipsSockets) {
   ON_CALL(listener_context_.server_factory_context_.options_, mode())
       .WillByDefault(Return(Server::Mode::Validate));
 
   const auto mock_option = std::make_shared<StrictMock<Network::MockSocketOption>>();
-  makeCidGeneratorFactory(mock_option);
-  std::ignore = makeListenSocketFactory({});
+  std::ignore = makeCidGeneratorFactory(mock_option, *makeListenSocketFactory({}));
 
   EXPECT_OK(factory_->initializeWorkerRouting(socket_factories_));
-  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_), cid_generator_factory_);
 }
 
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, InitInCtorWhenFlagOff) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.restart_features.defer_worker_routing_init", "false"}});
 
+  auto* socket_factory = makeListenSocketFactory({});
   const auto mock_option = std::make_shared<NiceMock<Network::MockSocketOption>>();
-  makeCidGeneratorFactory(mock_option);
+  auto* cid_generator_factory = makeCidGeneratorFactory(mock_option);
 
   auto creation_status = absl::OkStatus();
   factory_ = makeFactory(concurrency_, creation_status);
   ASSERT_OK(creation_status);
 
-  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_), cid_generator_factory_);
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::cidGeneratorFactory(*factory_,
+                                                               *socket_factory->localAddress()),
+            cid_generator_factory);
 
   Buffer::OwnedImpl buffer;
-  EXPECT_EQ(ActiveQuicListenerFactoryPeer::workerSelector(*factory_)(buffer, 0),
+  EXPECT_EQ(ActiveQuicListenerFactoryPeer::workerSelector(
+                *factory_, *socket_factory->localAddress())(buffer, 0),
             default_cid_worker_selector_(buffer, 0));
-  EXPECT_TRUE(ActiveQuicListenerFactoryPeer::kernelWorkerRouting(*factory_));
+  EXPECT_TRUE(ActiveQuicListenerFactoryPeer::kernelWorkerRouting(*factory_,
+                                                                 *socket_factory->localAddress()));
   ASSERT_EQ(factory_->socketOptions()->size(), 1u);
   EXPECT_EQ((*factory_->socketOptions())[0].get(), mock_option.get());
 }
@@ -1010,6 +1120,17 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest,
                           { factory_ = makeFactory(concurrency_, creation_status); });
   EXPECT_THAT(creation_status, StatusHelpers::HasStatusCode(absl::StatusCode::kInternal));
   EXPECT_THAT(creation_status, StatusHelpers::HasStatusMessage(testing::HasSubstr("test error")));
+}
+
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest,
+       InitInCtorWhenFlagOffRejectsStatefulGenerator) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.defer_worker_routing_init", "false"}});
+  config_factory_.is_stateful_ = true;
+
+  auto creation_status = absl::OkStatus();
+  factory_ = makeFactory(concurrency_, creation_status);
+  EXPECT_THAT(creation_status, StatusHelpers::HasStatusCode(absl::StatusCode::kInvalidArgument));
 }
 
 namespace {
