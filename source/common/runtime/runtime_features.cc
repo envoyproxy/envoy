@@ -321,7 +321,6 @@ RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_local_reply_via_upstream
 // and paused/resumed reading counters.
 RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_manager_watermark_propagation);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_http_filters_correct_stats_prefix);
-RUNTIME_GUARD(envoy_reloadable_features_upstream_wasm_filter_uses_root_scope);
 RUNTIME_GUARD(envoy_reloadable_features_uri_template_mixed_variable_literals);
 RUNTIME_GUARD(envoy_reloadable_features_use_canonical_suffix_for_quic_brokenness);
 // Decide connection drain-close (HCM, TCP proxy, and the Mongo, Redis, Thrift and generic proxies)
