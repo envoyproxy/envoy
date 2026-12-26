@@ -12,6 +12,7 @@
 #include "source/common/config/utility.h"
 #include "source/common/event/scaled_range_timer_manager_impl.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/server/resource_monitor_config_impl.h"
 
@@ -25,14 +26,23 @@ namespace Server {
 namespace {
 
 constexpr absl::string_view ReservedOverloadActionNamePrefix = "envoy.overload_actions.";
+constexpr double NoRuntimeThreshold = -1.0;
 
 class ThresholdTriggerImpl final : public Trigger {
 public:
-  ThresholdTriggerImpl(const envoy::config::overload::v3::ThresholdTrigger& config)
-      : threshold_(config.value()), state_(OverloadActionState::inactive()) {}
+  ThresholdTriggerImpl(double threshold, const std::atomic<double>* runtime_threshold)
+      : threshold_(threshold), runtime_threshold_(runtime_threshold),
+        state_(OverloadActionState::inactive()) {}
 
   OverloadActionState evaluate(double value) const override {
-    return value >= threshold_ ? OverloadActionState::saturated() : OverloadActionState::inactive();
+    double threshold = threshold_;
+    if (runtime_threshold_ != nullptr) {
+      const double override_value = runtime_threshold_->load(std::memory_order_relaxed);
+      if (override_value != NoRuntimeThreshold) {
+        threshold = override_value;
+      }
+    }
+    return value >= threshold ? OverloadActionState::saturated() : OverloadActionState::inactive();
   }
 
   bool updateValue(double value) override {
@@ -47,6 +57,7 @@ public:
 
 private:
   const double threshold_;
+  const std::atomic<double>* const runtime_threshold_;
   OverloadActionState state_;
 };
 
@@ -96,13 +107,24 @@ private:
 } // namespace
 
 absl::StatusOr<TriggerPtr>
-createTriggerFromConfig(const envoy::config::overload::v3::Trigger& trigger_config) {
+createTriggerFromConfig(const envoy::config::overload::v3::Trigger& trigger_config,
+                        RuntimeThresholds& runtime_thresholds) {
   TriggerPtr trigger;
 
   switch (trigger_config.trigger_oneof_case()) {
-  case envoy::config::overload::v3::Trigger::TriggerOneofCase::kThreshold:
-    trigger = std::make_unique<ThresholdTriggerImpl>(trigger_config.threshold());
+  case envoy::config::overload::v3::Trigger::TriggerOneofCase::kThreshold: {
+    const auto& threshold = trigger_config.threshold();
+    const auto& key = threshold.runtime_key();
+    if (Runtime::hasRuntimePrefix(key) || Runtime::isRuntimeFeature(key)) {
+      return absl::InvalidArgumentError(
+          fmt::format("overload threshold runtime key '{}' is reserved for runtime features", key));
+    }
+    const auto* runtime_threshold =
+        key.empty() ? nullptr
+                    : &runtime_thresholds.try_emplace(key, NoRuntimeThreshold).first->second;
+    trigger = std::make_unique<ThresholdTriggerImpl>(threshold.value(), runtime_threshold);
     break;
+  }
   case envoy::config::overload::v3::Trigger::TriggerOneofCase::kScaled: {
     auto trigger_or_error = ScaledTriggerImpl::create(trigger_config.scaled());
     RETURN_IF_NOT_OK(trigger_or_error.status());
@@ -425,23 +447,24 @@ const absl::string_view NamedOverloadActionSymbolTable::name(Symbol symbol) cons
 
 absl::StatusOr<std::unique_ptr<OverloadAction>>
 OverloadAction::create(const envoy::config::overload::v3::OverloadAction& config,
-                       Stats::Scope& stats_scope) {
+                       Stats::Scope& stats_scope, RuntimeThresholds& runtime_thresholds) {
   absl::Status creation_status = absl::OkStatus();
-  auto ret =
-      std::unique_ptr<OverloadAction>(new OverloadAction(config, stats_scope, creation_status));
+  auto ret = std::unique_ptr<OverloadAction>(
+      new OverloadAction(config, stats_scope, runtime_thresholds, creation_status));
   RETURN_IF_NOT_OK(creation_status);
   return ret;
 }
 
 OverloadAction::OverloadAction(const envoy::config::overload::v3::OverloadAction& config,
-                               Stats::Scope& stats_scope, absl::Status& creation_status)
+                               Stats::Scope& stats_scope, RuntimeThresholds& runtime_thresholds,
+                               absl::Status& creation_status)
     : state_(OverloadActionState::inactive()),
       active_gauge_(
           makeGauge(stats_scope, config.name(), "active", Stats::Gauge::ImportMode::NeverImport)),
       scale_percent_gauge_(makeGauge(stats_scope, config.name(), "scale_percent",
                                      Stats::Gauge::ImportMode::NeverImport)) {
   for (const auto& trigger_config : config.triggers()) {
-    absl::StatusOr<TriggerPtr> trigger_or_error = createTriggerFromConfig(trigger_config);
+    auto trigger_or_error = createTriggerFromConfig(trigger_config, runtime_thresholds);
     SET_AND_RETURN_IF_NOT_OK(trigger_or_error.status(), creation_status);
     if (!triggers_.try_emplace(trigger_config.name(), std::move(*trigger_or_error)).second) {
       creation_status = absl::InvalidArgumentError(
@@ -486,10 +509,12 @@ OverloadActionState OverloadAction::getState() const { return state_; }
 absl::StatusOr<std::unique_ptr<LoadShedPointImpl>> LoadShedPointImpl::create(
     const envoy::config::overload::v3::LoadShedPoint& config, Stats::Scope& stats_scope,
     Random::RandomGenerator& random_generator,
-    const SynchronousFeedbackResourceMonitorMap& synchronous_feedback_resources) {
+    const SynchronousFeedbackResourceMonitorMap& synchronous_feedback_resources,
+    RuntimeThresholds& runtime_thresholds) {
   absl::Status creation_status = absl::OkStatus();
-  auto ret = std::unique_ptr<LoadShedPointImpl>(new LoadShedPointImpl(
-      config, stats_scope, random_generator, synchronous_feedback_resources, creation_status));
+  auto ret = std::unique_ptr<LoadShedPointImpl>(
+      new LoadShedPointImpl(config, stats_scope, random_generator, synchronous_feedback_resources,
+                            runtime_thresholds, creation_status));
   RETURN_IF_NOT_OK(creation_status);
   return ret;
 }
@@ -497,7 +522,7 @@ LoadShedPointImpl::LoadShedPointImpl(
     const envoy::config::overload::v3::LoadShedPoint& config, Stats::Scope& stats_scope,
     Random::RandomGenerator& random_generator,
     const SynchronousFeedbackResourceMonitorMap& synchronous_feedback_resources,
-    absl::Status& creation_status)
+    RuntimeThresholds& runtime_thresholds, absl::Status& creation_status)
     : name_(config.name()), scale_percent_(makeGauge(stats_scope, config.name(), "scale_percent",
                                                      Stats::Gauge::ImportMode::NeverImport)),
       shed_load_counter_(makeCounter(stats_scope, config.name(), "shed_load_count")),
@@ -509,7 +534,7 @@ LoadShedPointImpl::LoadShedPointImpl(
           absl::StrCat("Duplicate trigger resource for LoadShedPoint ", config.name()));
       return;
     }
-    auto trigger_or_error = createTriggerFromConfig(trigger_config);
+    auto trigger_or_error = createTriggerFromConfig(trigger_config, runtime_thresholds);
     SET_AND_RETURN_IF_NOT_OK(trigger_or_error.status(), creation_status);
     if (auto it = synchronous_feedback_resources.find(trigger_config.name());
         it != synchronous_feedback_resources.end()) {
@@ -578,9 +603,9 @@ OverloadManagerImpl::OverloadManagerImpl(Event::Dispatcher& dispatcher, Stats::S
                                          ProtobufMessage::ValidationVisitor& validation_visitor,
                                          Api::Api& api, const Server::Options& options,
                                          Runtime::Loader& runtime, absl::Status& creation_status)
-    : dispatcher_(dispatcher), time_source_(api.timeSource()), tls_(slot_allocator),
-      refresh_interval_(
-          std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(config, refresh_interval, 1000))),
+    : dispatcher_(dispatcher), time_source_(api.timeSource()), runtime_(runtime),
+      tls_(slot_allocator), refresh_interval_(std::chrono::milliseconds(
+                                PROTOBUF_GET_MS_OR_DEFAULT(config, refresh_interval, 1000))),
       refresh_interval_delays_(makeHistogram(stats_scope, "refresh_interval_delay",
                                              Stats::Histogram::Unit::Milliseconds)),
       proactive_resources_(
@@ -658,7 +683,7 @@ OverloadManagerImpl::OverloadManagerImpl(Event::Dispatcher& dispatcher, Stats::S
     // We cannot currently use in place construction as the OverloadAction constructor may fail,
     // causing an inconsistent internal state of the actions_ map, which on destruction results in
     // an invalid free.
-    auto action_or_error = OverloadAction::create(action, stats_scope);
+    auto action_or_error = OverloadAction::create(action, stats_scope, runtime_thresholds_);
     SET_AND_RETURN_IF_NOT_OK(action_or_error.status(), creation_status);
     auto result = actions_.try_emplace(symbol, std::move(*action_or_error));
     if (!result.second) {
@@ -742,8 +767,9 @@ OverloadManagerImpl::OverloadManagerImpl(Event::Dispatcher& dispatcher, Stats::S
       }
     }
 
-    auto load_shed_or_error = LoadShedPointImpl::create(
-        point, api.rootScope(), api.randomGenerator(), synchronous_feedback_resources);
+    auto load_shed_or_error =
+        LoadShedPointImpl::create(point, api.rootScope(), api.randomGenerator(),
+                                  synchronous_feedback_resources, runtime_thresholds_);
     SET_AND_RETURN_IF_NOT_OK(load_shed_or_error.status(), creation_status);
     const auto result = loadshed_points_.try_emplace(point.name(), *std::move(load_shed_or_error));
 
@@ -763,6 +789,11 @@ void OverloadManagerImpl::start() {
     return std::make_shared<ThreadLocalOverloadStateImpl>(dispatcher, action_symbol_table_,
                                                           proactive_resources_);
   });
+
+  if (!runtime_thresholds_.empty()) {
+    refreshRuntimeThresholds();
+    runtime_update_handle_ = runtime_.addUpdateCallback([this]() { refreshRuntimeThresholds(); });
+  }
 
   if (resources_.empty()) {
     return;
@@ -802,6 +833,8 @@ void OverloadManagerImpl::start() {
 }
 
 void OverloadManagerImpl::stop() {
+  runtime_update_handle_.reset();
+
   // Disable any pending timeouts.
   if (timer_) {
     timer_->disableTimer();
@@ -811,6 +844,25 @@ void OverloadManagerImpl::stop() {
   resources_.clear();
 
   // TODO(nezdolik): wrap proactive monitors into atomic? and clear it here
+}
+
+void OverloadManagerImpl::refreshRuntimeThresholds() {
+  const auto& snapshot = runtime_.snapshot();
+  for (auto& [key, threshold] : runtime_thresholds_) {
+    double value = snapshot.getDouble(key, NoRuntimeThreshold);
+    if (!(value >= 0.0 && value <= 1.0)) {
+      if (value != NoRuntimeThreshold || snapshot.get(key).has_value()) {
+        ENVOY_LOG_EVERY_POW_2(warn,
+                              "Invalid overload threshold for runtime key '{}': expected a finite "
+                              "double in [0, 1], using the configured threshold",
+                              key);
+      }
+      value = NoRuntimeThreshold;
+    }
+    if (value != threshold.load(std::memory_order_relaxed)) {
+      threshold.store(value, std::memory_order_relaxed);
+    }
+  }
 }
 
 bool OverloadManagerImpl::registerForAction(const std::string& action,
