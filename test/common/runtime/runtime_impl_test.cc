@@ -1,15 +1,19 @@
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/core/v3/config_source.pb.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/service/runtime/v3/rtds.pb.h"
 #include "envoy/type/v3/percent.pb.h"
 
 #include "source/common/config/runtime_utility.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/runtime/runtime_impl.h"
+#include "source/common/singleton/threadsafe_singleton.h"
 
 #include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/common.h"
@@ -18,7 +22,9 @@
 #include "test/mocks/init/mocks.h"
 #include "test/mocks/local_info/mocks.h"
 #include "test/mocks/protobuf/mocks.h"
+#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/mocks.h"
+#include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/test_common/environment.h"
@@ -35,10 +41,14 @@
 #include "quiche/common/platform/api/quiche_flags.h"
 #endif
 
+ABSL_DECLARE_FLAG(bool, envoy_reloadable_features_test_feature_false);
+ABSL_DECLARE_FLAG(bool, envoy_reloadable_features_test_feature_true);
+
 using testing::_;
 using testing::ElementsAre;
 using testing::MockFunction;
 using testing::NiceMock;
+using testing::Ref;
 using testing::Return;
 
 namespace Envoy {
@@ -557,8 +567,11 @@ TEST_F(DiskLoaderImplTest, FrozenRestartFeatureLayerLoadError) {
   run("test/common/runtime/test_data/current", "envoy_override");
   loader_->freezeRestartFeatures();
 
-  TestEnvironment::createSymlink(TestEnvironment::temporaryPath(dir),
-                                 TestEnvironment::temporaryPath(dir + "/loop"));
+  // The loop is a relative symlink so that each level of it costs the kernel a single symlink
+  // to resolve. With an absolute target each level also resolves every symlink in the temporary
+  // path again, and the kernel's limit of 40 can then be hit before the walk's depth limit. The
+  // directory iterator skips entries that fail to stat, so the load would succeed.
+  TestEnvironment::createSymlink(".", TestEnvironment::temporaryPath(dir + "/loop"));
   EXPECT_LOG_CONTAINS("error", "ignoring removal of envoy.restart_features.test_feature",
                       updateDiskLayer(0));
   EXPECT_EQ(1, store_.counter("runtime.load_error").value());
@@ -1043,6 +1056,91 @@ TEST(NoRuntime, DefaultIntValues) {
       EXPECT_EQ(0x1230000ABCDULL,
                 getInteger("envoy.reloadable_features.test_int_feature_default", 0x1230000ABCDULL)),
       "requested an unsupported integer");
+}
+
+TEST(ExtensibleRuntimeTest, DefaultFallbackWithoutProvider) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_EQ(nullptr, ExtensibleRuntime::ProviderSingleton::getExisting());
+
+  EXPECT_FALSE(
+      ExtensibleRuntime::runtimeFeatureEnabled("envoy.reloadable_features.test_feature_false"));
+  EXPECT_TRUE(
+      ExtensibleRuntime::runtimeFeatureEnabled("envoy.reloadable_features.test_feature_true"));
+
+  EXPECT_FALSE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      "envoy.reloadable_features.test_feature_false", stream_info));
+  EXPECT_TRUE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      "envoy.reloadable_features.test_feature_true", stream_info));
+
+  EXPECT_FALSE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      "envoy.reloadable_features.test_feature_false", stream_info));
+  EXPECT_TRUE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      "envoy.reloadable_features.test_feature_true", stream_info));
+
+  EXPECT_FALSE(
+      ExtensibleRuntime::runtimeFeatureEnabled(FLAGS_envoy_reloadable_features_test_feature_false,
+                                               "envoy.reloadable_features.test_feature_false"));
+  EXPECT_TRUE(
+      ExtensibleRuntime::runtimeFeatureEnabled(FLAGS_envoy_reloadable_features_test_feature_true,
+                                               "envoy.reloadable_features.test_feature_true"));
+
+  EXPECT_FALSE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_false,
+      "envoy.reloadable_features.test_feature_false", stream_info));
+  EXPECT_TRUE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_true,
+      "envoy.reloadable_features.test_feature_true", stream_info));
+
+  EXPECT_FALSE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_false,
+      "envoy.reloadable_features.test_feature_false", stream_info));
+  EXPECT_TRUE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_true,
+      "envoy.reloadable_features.test_feature_true", stream_info));
+}
+
+TEST(ExtensibleRuntimeTest, EvaluatesWithRegisteredProvider) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  auto provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  EXPECT_CALL(*provider_ptr, runtimeFeatureEnabled("envoy.reloadable_features.test_feature_false"))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(
+      ExtensibleRuntime::runtimeFeatureEnabled("envoy.reloadable_features.test_feature_false"));
+
+  EXPECT_CALL(*provider_ptr, connectionRuntimeFeatureEnabled(
+                                 "envoy.reloadable_features.test_feature_false", Ref(stream_info)))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      "envoy.reloadable_features.test_feature_false", stream_info));
+
+  EXPECT_CALL(*provider_ptr, requestRuntimeFeatureEnabled(
+                                 "envoy.reloadable_features.test_feature_true", Ref(stream_info)))
+      .WillOnce(Return(false));
+  EXPECT_FALSE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      "envoy.reloadable_features.test_feature_true", stream_info));
+
+  EXPECT_CALL(*provider_ptr, runtimeFeatureEnabled("envoy.reloadable_features.test_feature_false"))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(
+      ExtensibleRuntime::runtimeFeatureEnabled(FLAGS_envoy_reloadable_features_test_feature_false,
+                                               "envoy.reloadable_features.test_feature_false"));
+
+  EXPECT_CALL(*provider_ptr, connectionRuntimeFeatureEnabled(
+                                 "envoy.reloadable_features.test_feature_false", Ref(stream_info)))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_false,
+      "envoy.reloadable_features.test_feature_false", stream_info));
+
+  EXPECT_CALL(*provider_ptr, requestRuntimeFeatureEnabled(
+                                 "envoy.reloadable_features.test_feature_true", Ref(stream_info)))
+      .WillOnce(Return(false));
+  EXPECT_FALSE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_true,
+      "envoy.reloadable_features.test_feature_true", stream_info));
 }
 
 // Test RTDS layer(s).

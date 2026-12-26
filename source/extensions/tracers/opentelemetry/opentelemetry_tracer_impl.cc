@@ -1,6 +1,8 @@
 #include "source/extensions/tracers/opentelemetry/opentelemetry_tracer_impl.h"
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 #include <string>
 
 #include "envoy/common/exception.h"
@@ -10,9 +12,11 @@
 #include "source/common/common/empty_string.h"
 #include "source/common/common/logger.h"
 #include "source/common/config/utility.h"
+#include "source/common/grpc/common.h"
 #include "source/common/http/http_service_headers.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/common/tracing/tracer_config_impl.h"
+#include "source/common/tracing/tracing_validation.h"
 #include "source/extensions/tracers/opentelemetry/b3_span_context.h"
 #include "source/extensions/tracers/opentelemetry/grpc_trace_exporter.h"
 #include "source/extensions/tracers/opentelemetry/http_trace_exporter.h"
@@ -121,6 +125,25 @@ extractSpanContext(TraceContextFormat format, Tracing::TraceContext& trace_conte
   }
 }
 
+// Whether a span that continues `parent_context` keeps the parent's sampling decision instead of
+// being vetoed by Envoy's decision. Only a sampled parent of a request that random sampling did not
+// select, and that nothing in this Envoy rejected, is honored.
+bool shouldHonorParentSamplingDecision(TraceContextFormat format, const SpanContext& parent_context,
+                                       const Tracing::TraceContext& trace_context,
+                                       const Tracing::Decision& tracing_decision) {
+  if (tracing_decision.reason != Tracing::Reason::NotTraceable ||
+      !tracing_decision.parent_sampling_allowed || !parent_context.sampled()) {
+    return false;
+  }
+  if (format != envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT) {
+    return true;
+  }
+  // The extractor accepts some values that W3C Trace Context rejects, such as version ff, so a
+  // traceparent that overrides Envoy's decision must also pass the strict check.
+  const auto traceparent = OpenTelemetryConstants::get().TRACE_PARENT.get(trace_context);
+  return traceparent.has_value() && Tracing::isValidTraceParent(traceparent.value());
+}
+
 } // namespace
 
 Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetry_config,
@@ -134,7 +157,8 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
       tracing_stats_{OPENTELEMETRY_TRACER_STATS(
           POOL_COUNTER_PREFIX(context.serverFactoryContext().scope(), "tracing.opentelemetry"))},
       incoming_trace_context_(toTraceContextFormats(opentelemetry_config.incoming_trace_context(),
-                                                    "incoming_trace_context")) {
+                                                    "incoming_trace_context")),
+      honor_parent_sampling_decision_(opentelemetry_config.honor_parent_sampling_decision()) {
   auto& factory_context = context.serverFactoryContext();
 
   ResourceProviderOptions options;
@@ -159,12 +183,14 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
   }
 
   std::shared_ptr<Grpc::AsyncClientFactory> grpc_client_factory;
+  std::optional<std::chrono::milliseconds> grpc_timeout;
   if (opentelemetry_config.has_grpc_service()) {
     auto factory_or_error =
         factory_context.clusterManager().grpcAsyncClientManager().factoryForGrpcService(
             opentelemetry_config.grpc_service(), factory_context.scope(), true);
     THROW_IF_NOT_OK_REF(factory_or_error.status());
     grpc_client_factory = std::move(factory_or_error.value());
+    grpc_timeout = Grpc::Common::getGrpcTimeout(opentelemetry_config.grpc_service());
   }
 
   OpenTelemetryTraceExporterFactory* custom_exporter_factory = nullptr;
@@ -222,7 +248,8 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
   // Create the tracer in Thread Local Storage.
   tls_slot_ptr_->set([http_service, max_cache_size, set_instrumentation_scope, &factory_context,
                       this, resource_ptr, sampler, headers_applicator, grpc_client_factory,
-                      custom_exporter_factory, shared_unpacked_config, worker_factory_context,
+                      grpc_timeout, custom_exporter_factory, shared_unpacked_config,
+                      worker_factory_context,
                       outgoing_trace_context](Event::Dispatcher& dispatcher) {
     OpenTelemetryTraceExporterPtr exporter;
     if (grpc_client_factory != nullptr) {
@@ -230,7 +257,8 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
       if (async_client_or_error.ok()) {
         Grpc::RawAsyncClientSharedPtr async_client_shared_ptr =
             std::move(async_client_or_error.value());
-        exporter = std::make_unique<OpenTelemetryGrpcTraceExporter>(async_client_shared_ptr);
+        exporter =
+            std::make_unique<OpenTelemetryGrpcTraceExporter>(async_client_shared_ptr, grpc_timeout);
       } else {
         ENVOY_LOG(error, "Failed to create gRPC async client for OpenTelemetry tracer: {}",
                   async_client_or_error.status());
@@ -289,9 +317,16 @@ Tracing::SpanPtr Driver::startSpan(const Tracing::Config& config,
       malformed_trace_context = true;
       continue;
     }
-    return applyTracingDecision(tracer.startSpan(operation_name, stream_info,
-                                                 stream_info.startTime(), span_context->value(),
-                                                 trace_context, span_kind));
+    const SpanContext& parent_context = span_context->value();
+    Tracing::SpanPtr span = tracer.startSpan(operation_name, stream_info, stream_info.startTime(),
+                                             parent_context, trace_context, span_kind);
+    if (honor_parent_sampling_decision_ &&
+        shouldHonorParentSamplingDecision(format, parent_context, trace_context,
+                                          tracing_decision)) {
+      // Keep the parent's decision, or the configured sampler's decision for a sampled parent.
+      return span;
+    }
+    return applyTracingDecision(std::move(span));
   }
   if (malformed_trace_context) {
     // Trace context was present but could not be extracted, so the request is not traced.

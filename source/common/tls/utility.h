@@ -102,6 +102,14 @@ std::string getSha256DigestFromCertificate(X509& cert);
 std::string getSha1DigestFromCertificate(X509& cert);
 
 /**
+ * Hashes the data of a certificate, which names the certificates and CA certificates that are
+ * configured without a name.
+ * @param data the data that holds a certificate, such as a PEM certificate chain.
+ * @return std::string the first 8 hex digits of the SHA-256 digest of the data.
+ */
+std::string generateCertificateHash(absl::string_view data);
+
+/**
  * Maps a stack of x509 certificates to a vector of strings extracted from the certificates.
  * @param stack the stack of certificates
  * @param field_extractor the function to extract the field from each certificate.
@@ -205,6 +213,19 @@ SystemTime getExpirationTime(const X509& cert);
 std::optional<std::string> getLastCryptoError();
 
 /**
+ * Adds a field to the digest of a TLS session context ID. With `prefix_type_and_length`, the type
+ * and the length of the field precede its bytes, so that no two different sequences of fields hash
+ * the same bytes.
+ * @param md the digest to update.
+ * @param prefix_type_and_length whether to hash the type and the length of the field.
+ * @param type the type of the field, unique among the fields that the same digest covers.
+ * @param data the bytes of the field.
+ * @param length the number of bytes of the field.
+ */
+void updateDigestForSessionIdField(bssl::ScopedEVP_MD_CTX& md, bool prefix_type_and_length,
+                                   uint8_t type, const void* data, size_t length);
+
+/**
  * Returns error string corresponding error code derived from OpenSSL.
  * @param err error code
  * @return string message corresponding error code.
@@ -284,6 +305,21 @@ absl::Status applyCompliancePolicyToSslCtx(
 absl::Status applyCompliancePolicyToSsl(
     envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy policy,
     SSL* ssl);
+
+/**
+ * Applies params to a single connection. Fields a custom handshaker provides (per the two
+ * capability flags) are skipped, and the compliance policy is applied last.
+ */
+absl::Status applyTlsParamsToSsl(const Ssl::TlsParams& params, bool provides_ciphers_and_curves,
+                                 bool provides_sigalgs, SSL* ssl);
+
+/**
+ * Like applyTlsParamsToSsl, for a connection that must not fall back to the TLS library's defaults:
+ * if params cannot be applied, the connection's handshake is made to fail.
+ */
+absl::Status applyTlsParamsToSslOrFailHandshake(const Ssl::TlsParams& params,
+                                                bool provides_ciphers_and_curves,
+                                                bool provides_sigalgs, SSL* ssl);
 
 /**
  * The subset of certificate-level params that Envoy is responsible for applying. Fields a custom

@@ -120,10 +120,14 @@ private:
                                  std::string* error_details, uint8_t* out_alert);
 
   void initializeCertExpirationStats(Stats::Scope& scope);
+  // Only used while the TLS context is created. An SDS update replaces the config before it creates
+  // a new TLS context, and this one remains in use if that fails.
   const Envoy::Ssl::CertificateValidationContextConfig* config_;
   SslStats& stats_;
   Server::Configuration::CommonFactoryContext& context_;
   std::string ca_file_path_;
+  // The name of the CA certificates, copied from config_ for the admin /certs output.
+  std::string ca_cert_name_;
   std::vector<SanMatcherPtr> subject_alt_name_matchers_;
   std::vector<std::vector<uint8_t>> verify_certificate_hash_list_;
   std::vector<std::vector<uint8_t>> verify_certificate_spki_list_;

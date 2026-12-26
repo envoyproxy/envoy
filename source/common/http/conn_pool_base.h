@@ -11,6 +11,7 @@
 #include "source/common/http/http_server_properties_cache_impl.h"
 #include "source/common/http/response_decoder_impl_base.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/strings/string_view.h"
 
@@ -20,7 +21,7 @@ namespace Http {
 struct HttpAttachContext : public Envoy::ConnectionPool::AttachContext {
   HttpAttachContext(Http::ResponseDecoder* d, Http::ConnectionPool::Callbacks* c)
       : decoder_(d), callbacks_(c) {
-    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.use_response_decoder_handle")) {
+    if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.use_response_decoder_handle")) {
       decoder_handle_ = d->createResponseDecoderHandle();
     }
   }
@@ -82,6 +83,10 @@ public:
                                          const Instance::StreamOptions& options) override;
   bool maybePreconnect(float ratio) override { return maybePreconnectImpl(ratio); }
   bool hasActiveConnections() const override;
+  ConnectionPool::OpenIdleConnectionResult openIdleConnection() override {
+    return http2_only_ ? openIdleConnectionImpl()
+                       : ConnectionPool::OpenIdleConnectionResult::NotSupported;
+  }
 
   // Creates a new PendingStream and enqueues it into the queue.
   ConnectionPool::Cancellable* newPendingStream(Envoy::ConnectionPool::AttachContext& context,
@@ -110,6 +115,9 @@ protected:
 
 private:
   std::optional<HttpServerPropertiesCache::Origin> origin_;
+  // True if the pool serves HTTP/2 alone. A pool that negotiates its protocol by ALPN is false,
+  // since its caller cannot know an idle connection it asked for will be HTTP/2.
+  const bool http2_only_;
 };
 
 // An implementation of Envoy::ConnectionPool::ActiveClient for HTTP/1.1 and HTTP/2

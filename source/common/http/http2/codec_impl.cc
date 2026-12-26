@@ -450,6 +450,9 @@ void ConnectionImpl::StreamImpl::encodeTrailersBase(const HeaderMap& trailers) {
     if (!skip_encoding_empty_trailers) {
       pending_trailers_to_encode_ = cloneTrailers(trailers);
       onLocalEndStream();
+    } else if (parent_.deferred_reset_waits_for_end_stream_) {
+      // Arm the flush timer so that a deferred reset waiting for END_STREAM stays bounded.
+      onLocalEndStream();
     }
   } else {
     submitTrailers(trailers);
@@ -768,6 +771,7 @@ void ConnectionImpl::ClientStreamImpl::submitHeaders(const HeaderMap& headers, b
 }
 
 Status ConnectionImpl::ClientStreamImpl::onBeginHeaders() {
+  regular_header_received_ = false;
   if (headers_state_ == HeadersState::Headers) {
     allocTrailers();
   }
@@ -787,6 +791,7 @@ void ConnectionImpl::ServerStreamImpl::submitHeaders(const HeaderMap& headers, b
 }
 
 Status ConnectionImpl::ServerStreamImpl::onBeginHeaders() {
+  regular_header_received_ = false;
   if (headers_state_ != HeadersState::Request) {
     parent_.stats_.trailers_.inc();
     ASSERT(headers_state_ == HeadersState::Headers);
@@ -808,6 +813,8 @@ void ConnectionImpl::StreamImpl::onPendingFlushTimer() {
   MultiplexedStreamImplBase::onPendingFlushTimer();
   parent_.stats_.tx_flush_timeout_.inc();
   ASSERT(local_end_stream_ && !local_end_stream_sent_);
+  // The timeout replaces a deferred reset that is still waiting for flow control window.
+  parent_.pending_deferred_reset_streams_.erase(stream_id_);
   // This will emit a reset frame for this stream and close the stream locally.
   // Only the stream adapter's reset callback should run as other higher layers
   // think the stream is already finished.
@@ -860,11 +867,16 @@ void ConnectionImpl::ServerStreamImpl::resetStream(StreamResetReason reason) {
   StreamImpl::resetStream(reason);
 }
 
+absl::string_view
+ConnectionImpl::ClientStreamImpl::resetTransportFailureReason(StreamResetReason reason) const {
+  return Http::Utility::connectionResetDetails(parent_.connection_, reason);
+}
+
 void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {
   reset_reason_ = reason;
 
   // Higher layers expect calling resetStream() to immediately raise reset callbacks.
-  runResetCallbacks(reason, absl::string_view());
+  runResetCallbacks(reason, resetTransportFailureReason(reason));
 
   // If we've bufferedOnStreamClose for this stream, we shouldn't propagate this
   // reset as nghttp2 will have forgotten about the stream.
@@ -981,8 +993,12 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
           "envoy.reloadable_features.http2_include_cookies_in_limits")),
       reject_frames_after_end_stream_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_reject_frames_after_end_stream")),
+      deferred_reset_waits_for_end_stream_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_deferred_reset_waits_for_end_stream")),
       trailers_after_exhausted_window_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_trailers_after_exhausted_window")),
+      reject_pseudo_header_after_regular_header_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header")),
       protocol_constraints_(stats, http2_options,
                             Runtime::runtimeFeatureEnabled(
                                 "envoy.reloadable_features.http2_flood_protection_active_streams")),
@@ -1418,6 +1434,12 @@ int ConnectionImpl::onFrameSend(int32_t stream_id, size_t length, uint8_t type, 
       const bool end_stream_sent = flags & FLAG_END_STREAM;
       stream->local_end_stream_sent_ = end_stream_sent;
       if (end_stream_sent) {
+        // The deferred reset of this stream can be sent now. sendPendingFrames() sends it after
+        // this send pass.
+        if (deferred_reset_waits_for_end_stream_ &&
+            pending_deferred_reset_streams_.erase(stream->stream_id_) > 0) {
+          ready_deferred_reset_streams_.emplace(stream->stream_id_, stream);
+        }
         stream->onEndStreamEncoded();
       }
     }
@@ -1479,16 +1501,26 @@ int ConnectionImpl::onInvalidFrame(int32_t stream_id, int error_code) {
   return ERR_CALLBACK_FAILURE;
 }
 
-int ConnectionImpl::onBeforeFrameSend(int32_t /*stream_id*/, size_t /*length*/, uint8_t type,
+int ConnectionImpl::onBeforeFrameSend(int32_t stream_id, size_t /*length*/, uint8_t type,
                                       uint8_t flags) {
   ENVOY_CONN_LOG(trace, "about to send frame type={}, flags={}", connection_,
                  static_cast<uint64_t>(type), static_cast<uint64_t>(flags));
   ASSERT(!is_outbound_flood_monitored_control_frame_);
-  // Flag flood monitored outbound control frames.
-  is_outbound_flood_monitored_control_frame_ =
-      ((type == OGHTTP2_PING_FRAME_TYPE || type == OGHTTP2_SETTINGS_FRAME_TYPE) &&
-       flags & FLAG_ACK) ||
-      type == OGHTTP2_RST_STREAM_FRAME_TYPE;
+
+  if (type == OGHTTP2_RST_STREAM_FRAME_TYPE) {
+    // both adapters keep the stream through the send callback for a locally initiated reset
+    const StreamImpl* stream =
+        exclude_local_resets_from_control_flood_ ? getStreamUnchecked(stream_id) : nullptr;
+    // keep codec-generated resets and response validation errors subject to the control limit
+    is_outbound_flood_monitored_control_frame_ =
+        stream == nullptr || stream->reset_reason_ != StreamResetReason::LocalReset ||
+        stream->reset_due_to_messaging_error_;
+  } else {
+    is_outbound_flood_monitored_control_frame_ =
+        (type == OGHTTP2_PING_FRAME_TYPE || type == OGHTTP2_SETTINGS_FRAME_TYPE) &&
+        flags & FLAG_ACK;
+  }
+
   return 0;
 }
 
@@ -1624,6 +1656,7 @@ Status ConnectionImpl::onStreamClose(StreamImpl* stream, uint32_t error_code) {
     current_stream_id_.reset();
     // TODO(antoniovicente) Test coverage for onCloseStream before deferred reset handling happens.
     pending_deferred_reset_streams_.erase(stream->stream_id_);
+    ready_deferred_reset_streams_.erase(stream->stream_id_);
 
     connection_.dispatcher().deferredDelete(stream->removeFromList(active_streams_));
     // Any unconsumed data must be consumed before the stream is deleted.
@@ -1780,20 +1813,23 @@ Status ConnectionImpl::sendPendingFrames() {
   // deal. Furthermore, queueing a reset frame does not actually invoke the close stream callback.
   // This is only done when the reset frame is sent. Thus, it's safe to work directly with the
   // stream map.
-  // NOTE: The way we handle deferred reset is essentially best effort. If we intend to do a
-  //       deferred reset, we try to finish the stream, including writing any pending data frames.
-  //       If we cannot do this (potentially due to not enough window), we just reset the stream.
-  //       In general this behavior occurs only when we are trying to send immediate error messages
-  //       to short circuit requests. In the best effort case, we complete the stream before
-  //       resetting. In other cases, we just do the reset now which will blow away pending data
-  //       frames and release any memory associated with the stream.
-  if (!pending_deferred_reset_streams_.empty()) {
-    while (!pending_deferred_reset_streams_.empty()) {
-      auto it = pending_deferred_reset_streams_.begin();
+  // NOTE: A stream whose remaining data frames are blocked by flow control stays pending until the
+  //       frame carrying END_STREAM has been sent, so the reset does not discard the end of the
+  //       response. A peer that never opens its window is bounded by the stream flush timeout.
+  //       Without the `http2_deferred_reset_waits_for_end_stream` runtime feature, the deferred
+  //       reset is best effort and pending data frames are dropped if they could not be sent.
+  //       With the feature, onFrameSend() moves a stream to ready_deferred_reset_streams_ when its
+  //       END_STREAM frame is sent, and only those streams are reset here. Streams that still wait
+  //       for window are not scanned on every send.
+  auto& streams_to_reset = deferred_reset_waits_for_end_stream_ ? ready_deferred_reset_streams_
+                                                                : pending_deferred_reset_streams_;
+  if (!streams_to_reset.empty()) {
+    while (!streams_to_reset.empty()) {
+      auto it = streams_to_reset.begin();
       auto* stream = it->second;
       // Sanity check: the stream's id matches the map key.
       ASSERT(it->first == stream->stream_id_);
-      pending_deferred_reset_streams_.erase(it);
+      streams_to_reset.erase(it);
       ASSERT(stream->deferred_reset_);
       stream->resetStreamWorker(stream->deferred_reset_.value());
     }
@@ -2021,8 +2057,21 @@ bool ConnectionImpl::Http2Visitor::OnBeginHeadersForStream(Http2StreamId stream_
 OnHeaderResult ConnectionImpl::Http2Visitor::OnHeaderForStream(Http2StreamId stream_id,
                                                                absl::string_view name_view,
                                                                absl::string_view value_view) {
-  if (connection_->getStreamUnchecked(stream_id) == nullptr) {
+  StreamImpl* stream = connection_->getStreamUnchecked(stream_id);
+  if (stream == nullptr) {
     return OnHeaderResult::HEADER_RST_STREAM;
+  }
+  // oghttp2 does not check that pseudo-header fields precede regular fields (RFC 9113 section
+  // 8.3), and the header map does not preserve that order for later validation. nghttp2 rejects
+  // such header blocks before calling the visitor.
+  if (connection_->reject_pseudo_header_after_regular_header_) {
+    if (!HeaderUtility::isPseudoHeader(name_view)) {
+      stream->regular_header_received_ = true;
+    } else if (stream->regular_header_received_) {
+      ENVOY_CONN_LOG(debug, "pseudo-header {} after a regular header on stream {}",
+                     connection_->connection_, name_view, stream_id);
+      return OnHeaderResult::HEADER_FIELD_INVALID;
+    }
   }
   // We use reference counting to avoid copying well-known header names.
   // For common HTTP/2 headers (e.g., :method, :path, :status), we reference Envoy's
@@ -2456,6 +2505,8 @@ ClientConnectionImpl::ClientConnectionImpl(
       PROTOBUF_GET_WRAPPED_OR_DEFAULT(http2_options, max_metadata_size, 1024 * 1024);
   idle_session_requires_ping_interval_ = std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(
       http2_options.connection_keepalive(), connection_idle_interval, 0));
+  exclude_local_resets_from_control_flood_ = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.http2_exclude_upstream_local_resets_from_control_flood");
 }
 
 RequestEncoder& ClientConnectionImpl::newStream(ResponseDecoder& decoder) {

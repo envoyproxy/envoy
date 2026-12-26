@@ -187,6 +187,8 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//source/common/filter:config_discovery_lib",
+        "//source/common/http:filter_chain_helper_lib",
         "//source/common/http:filter_manager_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/http:http_mocks",
@@ -250,9 +252,13 @@ envoy_cc_benchmark_binary(
     srcs = ["codes_speed_test.cc"],
     deps = [
         "//source/common/http:codes_lib",
+        "//source/common/stats:allocator_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/common/stats:stats_lib",
+        "//source/common/stats:tag_producer_lib",
+        "//source/common/stats:thread_local_store_lib",
         "@benchmark",
+        "@envoy_api//envoy/config/metrics/v3:pkg_cc_proto",
     ],
 )
 
@@ -272,8 +278,11 @@ envoy_cc_benchmark_binary(
     deps = [
         "//source/common/buffer:buffer_lib",
         "//source/common/buffer:watermark_buffer_lib",
+        "//source/common/filter:config_discovery_lib",
+        "//source/common/http:filter_chain_helper_lib",
         "//source/common/http:filter_manager_lib",
         "//source/common/http:header_map_lib",
+        "//source/extensions/filters/http/common:pass_through_filter_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/http:http_mocks",
         "//test/mocks/local_reply:local_reply_mocks",
@@ -709,6 +718,7 @@ envoy_cc_test(
         "//source/common/http:utility_lib",
         "//source/common/network:address_lib",
         "//test/mocks/http:http_mocks",
+        "//test/mocks/network:network_mocks",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/mocks/upstream:upstream_mocks",
         "//test/test_common:registry_lib",
@@ -716,6 +726,14 @@ envoy_cc_test(
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_test(
+    name = "lower_case_string_test",
+    srcs = ["lower_case_string_test.cc"],
+    deps = [
+        "//envoy/http:lower_case_string",
     ],
 )
 
@@ -736,6 +754,16 @@ envoy_cc_test(
         "//source/common/http:path_utility_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
+    ],
+)
+
+envoy_cc_test(
+    name = "sidestream_watermark_test",
+    srcs = ["sidestream_watermark_test.cc"],
+    deps = [
+        "//source/common/http:sidestream_watermark_lib",
+        "//test/mocks/http:http_mocks",
+        "//test/test_common:test_runtime_lib",
     ],
 )
 

@@ -16,10 +16,16 @@
 #include "source/common/router/config_impl.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/strings/string_view.h"
+
 namespace Envoy {
 namespace Router {
 
 namespace {
+
+// Tracks the in-flight initial wildcard VHDS subscription inside requested_vhds_resource_ids_;
+// per-host on-demand aliases always have the form "<route_config_name>/<domain>".
+constexpr absl::string_view WildcardResourceId = "*";
 
 // Resets 'route_config::virtual_hosts' by merging VirtualHost contained in
 // 'rds_vhosts' and 'vhds_vhosts'.
@@ -62,44 +68,65 @@ ConfigTraitsImpl::createConfig(const Protobuf::Message& rc,
 
 absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message& rc,
                                                         const std::string& version_info) {
-  const std::optional<Rds::ConfigHashes> new_hashes = base_.changedConfigHashes(rc);
-  if (!new_hashes.has_value()) {
+  std::optional<Rds::ChangedConfig> changed = base_.changedConfig(rc);
+  if (!changed.has_value()) {
     // The route configuration is unchanged, so there is nothing to build, warm up or publish. An
     // update that is still warming up is deliberately left alone.
     return absl::OkStatus();
   }
-  auto new_route_config = std::make_unique<envoy::config::route::v3::RouteConfiguration>();
-  new_route_config->CheckTypeAndMergeFrom(rc);
-  const uint64_t new_vhds_config_hash =
-      new_route_config->has_vhds() ? MessageUtil::hash(new_route_config->vhds()) : 0ul;
+  ASSERT(Envoy::Protobuf::DynamicCastMessage<envoy::config::route::v3::RouteConfiguration>(&rc));
+  const auto& route_config = static_cast<const envoy::config::route::v3::RouteConfiguration&>(rc);
+  const bool has_vhds = route_config.has_vhds();
+  const bool reuse_serialized =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.rds_reuse_serialized_route_config");
+
+  uint64_t new_vhds_config_hash = 0ul;
   std::unique_ptr<VirtualHostMap> rds_virtual_hosts;
-  if (new_route_config->has_vhds()) {
+  // Only deep-copy RouteConfiguration when VHDS virtual hosts must be merged into it (or when
+  // the runtime guard is disabled).
+  std::unique_ptr<envoy::config::route::v3::RouteConfiguration> copied_route_config;
+  const envoy::config::route::v3::RouteConfiguration* effective_route_config = &route_config;
+  if (!reuse_serialized) {
+    copied_route_config =
+        std::make_unique<envoy::config::route::v3::RouteConfiguration>(route_config);
+    effective_route_config = copied_route_config.get();
+  }
+  if (has_vhds) {
+    // Exclude wait_for_warm_on_init from the subscription hash: vhds_configuration_changed only
+    // gates post-initialization subscription replacement, where initial warming has already
+    // completed.
+    envoy::config::route::v3::Vhds vhds_for_hash = route_config.vhds();
+    vhds_for_hash.clear_wait_for_warm_on_init();
+    new_vhds_config_hash = MessageUtil::hash(vhds_for_hash);
+
     // When using VHDS, stash away RDS vhosts, so that they can be merged with VHDS vhosts in
     // onVhdsUpdate.
     rds_virtual_hosts = std::make_unique<VirtualHostMap>();
-    for (const auto& vhost : new_route_config->virtual_hosts()) {
+    for (const auto& vhost : route_config.virtual_hosts()) {
       rds_virtual_hosts->emplace(vhost.name(), vhost);
     }
     if (vhds_virtual_hosts_ != nullptr && !vhds_virtual_hosts_->empty()) {
       // If there are vhosts supplied by VHDS, merge them with RDS vhosts.
-      rebuildRouteConfigVirtualHosts(*rds_virtual_hosts, *vhds_virtual_hosts_, *new_route_config);
+      if (copied_route_config == nullptr) {
+        copied_route_config =
+            std::make_unique<envoy::config::route::v3::RouteConfiguration>(route_config);
+        effective_route_config = copied_route_config.get();
+      }
+      rebuildRouteConfigVirtualHosts(*rds_virtual_hosts, *vhds_virtual_hosts_,
+                                     *copied_route_config);
     }
   }
 
-  std::string update_id = fmt::format("rds {}:{}", new_route_config->name(), version_info);
+  std::string update_id = fmt::format("rds {}:{}", effective_route_config->name(), version_info);
   // The init manager is kept local until the new route configuration is known to be built without
   // throwing, so that a rejected update leaves a previous update that is still warming up alone.
   auto update_init_manager = base_.warmer_.createInitManager(update_id);
   auto config =
-      config_traits_.createConfig(*new_route_config, factory_context_, *update_init_manager,
+      config_traits_.createConfig(*effective_route_config, factory_context_, *update_init_manager,
                                   false /* not validate unknown cluster */);
 
   // No exception, the route configuration is valid, now we can try to create VHDS if necessary.
   const bool vhds_configuration_changed = new_vhds_config_hash != last_vhds_config_hash_;
-
-  // Captured here because the proto is moved into the state below, before it is used to decide
-  // what happens to the VHDS subscription.
-  const bool has_vhds = new_route_config->has_vhds();
 
   std::unique_ptr<Init::Manager> vhds_noop_init_manager;
   std::unique_ptr<Init::Watcher> vhds_noop_init_watcher;
@@ -109,7 +136,8 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
       // We are still waiting for the first valid route configuration update but received a
       // different RDS update again. Then always create a new subscription because the previous init
       // manager will be dropped and we need add the VHDS subscription to the new init manager.
-      auto subscription_or_error = createVhdsSubscription(*new_route_config, *update_init_manager);
+      auto subscription_or_error =
+          createVhdsSubscription(*effective_route_config, *update_init_manager);
       RETURN_IF_NOT_OK_REF(subscription_or_error.status());
       new_vhds_subscription = std::move(subscription_or_error.value());
     } else if (vhds_configuration_changed || vhds_subscription_ == nullptr) {
@@ -119,11 +147,11 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
       // This is for backward compatibility: the previous implementation didn't block the new RDS
       // update if the updated VHDS subscription was not ready.
       vhds_noop_init_manager = std::make_unique<Init::ManagerImpl>(
-          fmt::format("VHDS noop init manager for {}", new_route_config->name()));
+          fmt::format("VHDS noop init manager for {}", effective_route_config->name()));
       vhds_noop_init_watcher = std::make_unique<Init::WatcherImpl>(
-          fmt::format("VHDS noop init watcher for {}", new_route_config->name()), []() {});
+          fmt::format("VHDS noop init watcher for {}", effective_route_config->name()), []() {});
       auto subscription_or_error =
-          createVhdsSubscription(*new_route_config, *vhds_noop_init_manager);
+          createVhdsSubscription(*effective_route_config, *vhds_noop_init_manager);
       RETURN_IF_NOT_OK_REF(subscription_or_error.status());
       new_vhds_subscription = std::move(subscription_or_error.value());
     }
@@ -135,9 +163,15 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
   // The new route configuration and VHDS subscription have been built without error, now we can
   // update the state and start warming up.
   Protobuf::Any route_config_any;
-  MessageUtil::packFrom(route_config_any, *new_route_config);
-  base_.updateState(std::move(route_config_any), new_route_config->name(), new_hashes, version_info,
-                    std::move(config), std::move(update_init_manager), std::move(update_id));
+  if (copied_route_config == nullptr) {
+    MessageUtil::packFromSerialized(route_config_any, *effective_route_config,
+                                    std::move(changed->serialized));
+  } else {
+    MessageUtil::packFrom(route_config_any, *effective_route_config);
+  }
+  base_.updateState(std::move(route_config_any), effective_route_config->name(), changed->hashes,
+                    version_info, std::move(config), std::move(update_init_manager),
+                    std::move(update_id));
 
   // Now, the state is updated and previous warming update is aborted (if any), we can update the
   // VHDS subscription here. So the destruction of the previous subscription will not bring any
@@ -152,10 +186,16 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
     // The new subscription holds none of the aliases the old one requested, so nothing
     // guarantees pushes for them any more.
     requested_vhds_resource_ids_.clear();
+    resource_ids_in_last_update_.clear();
+    if (!PROTOBUF_GET_WRAPPED_OR_DEFAULT(effective_route_config->vhds(), wait_for_warm_on_init,
+                                         true)) {
+      requested_vhds_resource_ids_.emplace(WildcardResourceId, false);
+    }
   } else if (!has_vhds) {
     // This route configuration doesn't use VHDS, so the subscription of a previous one goes away.
     vhds_subscription_.reset();
     requested_vhds_resource_ids_.clear();
+    resource_ids_in_last_update_.clear();
   }
   last_vhds_config_hash_ = new_vhds_config_hash;
   rds_virtual_hosts_ = std::move(rds_virtual_hosts);
@@ -192,6 +232,15 @@ bool RouteConfigUpdateReceiverImpl::onVhdsUpdate(
     // ids, so record that, otherwise the ids of the previous update would be resolved against a
     // later publish.
     resource_ids_in_last_update_ = std::move(added_resource_ids);
+    if (auto it = requested_vhds_resource_ids_.find(WildcardResourceId);
+        it != requested_vhds_resource_ids_.end() && !it->second) {
+      if (!configWarming()) {
+        it->second = true;
+        onVhdsConfigPublished();
+      } else {
+        resource_ids_in_last_update_.emplace(std::string(WildcardResourceId));
+      }
+    }
     return false;
   }
 
@@ -222,6 +271,10 @@ bool RouteConfigUpdateReceiverImpl::onVhdsUpdate(
         it != requested_vhds_resource_ids_.end()) {
       it->second = true;
     }
+  }
+  if (auto it = requested_vhds_resource_ids_.find(WildcardResourceId);
+      it != requested_vhds_resource_ids_.end() && !it->second) {
+    added_resource_ids.emplace(std::string(WildcardResourceId));
   }
   resource_ids_in_last_update_ = std::move(added_resource_ids);
   base_.startWarming();
@@ -272,6 +325,32 @@ void RouteConfigUpdateReceiverImpl::notifyCallback(
   });
 }
 
+void RouteConfigUpdateReceiverImpl::onVhdsFailure() {
+  auto wildcard_it = requested_vhds_resource_ids_.find(WildcardResourceId);
+  if (wildcard_it == requested_vhds_resource_ids_.end() || wildcard_it->second ||
+      resource_ids_in_last_update_.contains(std::string(WildcardResourceId))) {
+    return;
+  }
+  requested_vhds_resource_ids_.erase(wildcard_it);
+  const auto* config = dynamic_cast<const ConfigImpl*>(parsedConfiguration().get());
+  for (auto it = config_update_callbacks_.begin(); it != config_update_callbacks_.end();) {
+    if (!requested_vhds_resource_ids_.contains(it->alias_)) {
+      if (config != nullptr) {
+        notifyCallback(*config, it->alias_, it->thread_local_dispatcher_, it->cb_);
+      } else {
+        it->thread_local_dispatcher_.post([cb = it->cb_] {
+          if (auto callback = cb.lock()) {
+            (*callback)(false);
+          }
+        });
+      }
+      it = config_update_callbacks_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
     const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
     std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb) {
@@ -290,6 +369,19 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
                                                    : base_.route_config_name_;
         const std::string alias =
             VhdsSubscription::domainNameToAlias(route_config_name, for_domain);
+        if (const auto wildcard_it = requested_vhds_resource_ids_.find(WildcardResourceId);
+            wildcard_it != requested_vhds_resource_ids_.end()) {
+          if (!wildcard_it->second) {
+            config_update_callbacks_.push_back(
+                {alias, thread_local_dispatcher, route_config_updated_cb});
+            return;
+          }
+          if (const auto* config = dynamic_cast<const ConfigImpl*>(parsedConfiguration().get());
+              config != nullptr && config->virtualHostExists(for_domain)) {
+            notifyCallback(*config, alias, thread_local_dispatcher, route_config_updated_cb);
+            return;
+          }
+        }
         if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.vhds_answered_alias_cache") &&
             vhdsResourceIdAnswered(alias)) {
           // The server has already answered for this alias and the published route configuration
@@ -307,34 +399,49 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
 }
 
 void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {
+  const auto& aliases = resourceIdsInLastVhdsUpdate();
+  if (auto wildcard_it = requested_vhds_resource_ids_.find(WildcardResourceId);
+      wildcard_it != requested_vhds_resource_ids_.end() && !wildcard_it->second &&
+      aliases.contains(std::string(WildcardResourceId))) {
+    wildcard_it->second = true;
+  }
   if (config_update_callbacks_.empty()) {
     return;
   }
 
+  const auto* config = dynamic_cast<const ConfigImpl*>(parsedConfiguration().get());
+  if (config == nullptr) {
+    return;
+  }
+  const bool wildcard_answered = vhdsResourceIdAnswered(std::string(WildcardResourceId));
   const bool check_answered_ids =
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.vhds_answered_alias_cache");
-  const auto& aliases = resourceIdsInLastVhdsUpdate();
   // Regular (non-VHDS) updates don't populate aliases fields in resources, but any publish can
   // resolve a queued callback whose alias an earlier update already answered.
-  if (aliases.empty() && !check_answered_ids) {
+  if (aliases.empty() && !check_answered_ids && !wildcard_answered) {
     return;
   }
 
-  const auto config = std::static_pointer_cast<const ConfigImpl>(parsedConfiguration());
   // Notifies connections that RouteConfiguration update has been propagated.
   // Callbacks processing is performed in FIFO order. The callback is skipped if alias used in
   // the VHDS update request do not match the aliases in the update response
   for (auto it = config_update_callbacks_.begin(); it != config_update_callbacks_.end();) {
-    // A callback is answered by this update if the update carries its alias, or by any earlier
-    // published update that did: the callback was then queued while that update was still
-    // warming, or the update that carried the alias was superseded before it was published and
-    // this update is the one delivering its merged result.
+    // A callback is answered by this update if the update carries its alias, by any earlier
+    // published update that did, or by the initial wildcard response matching its domain.
+    const bool latched_on_wildcard =
+        wildcard_answered && !requested_vhds_resource_ids_.contains(it->alias_);
     const bool answered =
-        aliases.contains(it->alias_) || (check_answered_ids && vhdsResourceIdAnswered(it->alias_));
+        aliases.contains(it->alias_) ||
+        (check_answered_ids && vhdsResourceIdAnswered(it->alias_)) ||
+        (latched_on_wildcard &&
+         config->virtualHostExists(VhdsSubscription::aliasToDomainName(it->alias_)));
     if (answered) {
       notifyCallback(*config, it->alias_, it->thread_local_dispatcher_, it->cb_);
       it = config_update_callbacks_.erase(it);
     } else {
+      if (latched_on_wildcard) {
+        updateOnDemand(it->alias_);
+      }
       it++;
     }
   }

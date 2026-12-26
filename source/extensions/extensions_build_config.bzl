@@ -219,6 +219,7 @@ EXTENSIONS = {
     "envoy.filters.http.lua":                           "//source/extensions/filters/http/lua:config",
     "envoy.filters.http.oauth2":                        "//source/extensions/filters/http/oauth2:config",
     "envoy.filters.http.on_demand":                     "//source/extensions/filters/http/on_demand:config",
+    "envoy.filters.http.orca_reporter":                 "//source/extensions/filters/http/orca_reporter:config",
     "envoy.filters.http.original_src":                  "//source/extensions/filters/http/original_src:config",
     "envoy.filters.http.priority_load_shed":            "//source/extensions/filters/http/priority_load_shed:config",
     "envoy.filters.http.proto_message_extraction":      "//source/extensions/filters/http/proto_message_extraction:config",
@@ -307,6 +308,7 @@ EXTENSIONS = {
     # Resource monitors
     #
 
+    "envoy.resource_monitors.adaptive_worker_capacity": "//source/extensions/resource_monitors/adaptive_worker_capacity:config",
     "envoy.resource_monitors.fixed_heap":               "//source/extensions/resource_monitors/fixed_heap:config",
     "envoy.resource_monitors.injected_resource":        "//source/extensions/resource_monitors/injected_resource:config",
     "envoy.resource_monitors.global_downstream_max_connections":   "//source/extensions/resource_monitors/downstream_connections:config",
@@ -442,8 +444,15 @@ EXTENSIONS = {
     # Rate limit descriptors
     #
 
+    "envoy.rate_limit_descriptors.ai_routes":           "//source/extensions/rate_limit_descriptors/ai_routes:config",
     "envoy.rate_limit_descriptors.expr":                "//source/extensions/rate_limit_descriptors/expr:config",
-    "envoy.rate_limit_descriptors.jwt_claim":            "//source/extensions/rate_limit_descriptors/jwt_claim:config",
+    "envoy.rate_limit_descriptors.jwt_claim":           "//source/extensions/rate_limit_descriptors/jwt_claim:config",
+
+    #
+    # Rate limit response consumers
+    #
+
+    "envoy.rate_limit_response_consumers.ai_routes":    "//source/extensions/rate_limit_response_consumers/ai_routes:config",
 
     #
     # IO socket
@@ -593,6 +602,7 @@ EXTENSIONS = {
     #
 
     "envoy.extensions.network.socket_interface.sockmap": "//source/extensions/network/socket_interface/sockmap:config",
+    "envoy.extensions.network.socket_interface.dynamic_modules": "//source/extensions/network/socket_interface/dynamic_modules:config",
 
     #
     # Address Resolvers
@@ -705,6 +715,7 @@ EXTENSIONS = {
     "envoy.tls.upstream_certificate_mappers.filter_state_override": "//source/extensions/transport_sockets/tls/cert_mappers/filter_state_override:config",
 
     # Local address selectors
+    "envoy.upstream.local_address_selector.dynamic_modules":       "//source/extensions/local_address_selectors/dynamic_modules:config",
     "envoy.upstream.local_address_selector.filter_state_override": "//source/extensions/local_address_selectors/filter_state_override:config",
 
     #

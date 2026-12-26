@@ -18,6 +18,7 @@
 #include "source/extensions/dynamic_modules/background_fetch_manager.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 #include "source/extensions/dynamic_modules/program_init_state.h"
+#include "source/extensions/dynamic_modules/worker_runtime.h"
 
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
@@ -47,6 +48,10 @@ void logModuleLoadFailure(absl::string_view module, absl::string_view reason) {
 absl::StatusOr<DynamicModulePtr>
 newDynamicModule(const std::filesystem::path& object_file_absolute_path, const bool do_not_close,
                  const bool load_globally) {
+  // Every shared object load ends here, and newStaticModule() does the same, so this is where the
+  // module runtime getters learn to read the server's runtime on its worker threads. Off the main
+  // thread there is no server context, and this does nothing.
+  registerWorkerRuntime();
   // Exactly one of RTLD_LAZY or RTLD_NOW must be present. By default the loader binds now
   // (RTLD_NOW), resolving every referenced symbol at load so a missing symbol fails the load
   // instead of crashing later on first use. The runtime guard reverts to RTLD_LAZY, which resolves
@@ -332,6 +337,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleFromBytes(const absl::string_vi
 }
 
 absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_name) {
+  registerWorkerRuntime();
   auto dynamic_module = std::make_unique<DynamicModule>(module_name);
 
   const auto init_function =

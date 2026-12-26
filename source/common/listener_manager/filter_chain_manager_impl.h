@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "envoy/common/optref.h"
 #include "envoy/config/grpc_mux.h"
@@ -485,6 +486,10 @@ class FcdsClientCallbacks {
 public:
   virtual ~FcdsClientCallbacks() = default;
   virtual void drainFilterChain(Network::DrainableFilterChainSharedPtr draining) PURE;
+  // Callbacks with the same key drain the same connections, so a replaced or removed chain drains
+  // through one of them, in no defined order, and every callback without a key is called. A
+  // listener returns its tag, which each version of a listener updated in place keeps.
+  virtual std::optional<uint64_t> fcdsDrainKey() const { return std::nullopt; }
 };
 
 // The listener manager that the FcdsSharedFilterChainManager reports its filter chains to.
@@ -610,6 +615,8 @@ private:
   absl::flat_hash_map<std::string, std::unique_ptr<SubscriptionState>> subscriptions_;
 
   void onFilterChainWarmed(Network::DrainableFilterChainSharedPtr filter_chain);
+  void drainOncePerListener(SubscriptionState& state,
+                            const Network::DrainableFilterChainSharedPtr& draining);
   void updateTlsState();
   void scheduleTlsUpdate();
   // Called by the handle of a local caller, whose subscription keeps the state of the name.

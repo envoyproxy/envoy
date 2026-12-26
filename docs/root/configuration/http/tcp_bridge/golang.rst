@@ -68,13 +68,10 @@ Configuration
 
 A prebuilt Golang HTTP TCP Bridge  ``my_bridge.so`` might be configured as follows:
 
-.. literalinclude:: /_configs/go/golang-http-tcp-bridge.yaml
-   :language: yaml
-   :linenos:
-   :lines: 34-44
-   :lineno-start: 35
-   :emphasize-lines: 4-8
-   :caption: :download:`golang-http-tcp-bridge.yaml </_configs/go/golang-http-tcp-bridge.yaml>`
+.. yamlinclude:: /_configs/go/golang-http-tcp-bridge.yaml
+   :path:
+      static_resources.clusters[name=local_service]
+      upstream_config.typed_config
 
 Extensible plugin configuration
 -------------------------------
@@ -83,13 +80,10 @@ Envoy's Go plugins can specify and use their own configuration.
 
 Below is a very simple example of how such a plugin might be configured in Envoy:
 
-.. literalinclude:: /_configs/go/golang-http-tcp-bridge-with-config.yaml
-   :language: yaml
-   :linenos:
-   :lines: 34-48
-   :lineno-start: 35
-   :emphasize-lines: 4-12
-   :caption: :download:`golang-http-tcp-bridge-with-config.yaml </_configs/go/golang-http-tcp-bridge-with-config.yaml>`
+.. yamlinclude:: /_configs/go/golang-http-tcp-bridge-with-config.yaml
+   :path:
+      static_resources.clusters[name=local_service]
+      upstream_config.typed_config
 
 See the :repo:`HttpTcpBridge API <contrib/golang/common/go/api/filter.go>`
 for more information about how the plugin's configuration data can be accessed.

@@ -339,7 +339,7 @@ TEST_P(Http2BufferWatermarksTest, ShouldTrackAllocatedBytesToUpstream) {
 
   // Makes us have Envoy's writes to upstream return EAGAIN
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -392,7 +392,7 @@ TEST_P(Http2BufferWatermarksTest, ShouldTrackAllocatedBytesToShadowUpstream) {
 
   // Makes us have Envoy's writes to shadow upstream return EAGAIN
   write_matcher_->setDestinationPort(fake_upstreams_[1]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -433,7 +433,7 @@ TEST_P(Http2BufferWatermarksTest, ShouldTrackAllocatedBytesToDownstream) {
 
   // Simulate TCP push back on the Envoy's downstream network socket, so that outbound frames
   // start to accumulate in the transport socket buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   auto responses = sendRequests(num_requests, request_body_size, response_body_size);
 
@@ -646,7 +646,7 @@ public:
     ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
     upstream_request_->encodeHeaders(default_response_headers_, false);
 
-    write_matcher_->setWriteReturnsEgain();
+    write_matcher_->setWriteReturnsEagain();
     ASSERT_TRUE(tcp_client_->write(std::string(524288, 'a'), false));
     test_server_->waitForCounter("tcp.tcp_stats.downstream_flow_control_paused_reading_total",
                                  Eq(1));
@@ -717,7 +717,7 @@ TEST_P(Http2OverloadManagerIntegrationTest,
 
   // Makes us have Envoy's writes to upstream return EAGAIN
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   auto smallest_request_response = std::move(sendRequests(1, 4096, 4096)[0]);
@@ -797,7 +797,7 @@ TEST_P(Http2OverloadManagerIntegrationTest,
   // Makes us have Envoy's writes to downstream return EAGAIN
   write_matcher_->setSourcePort(lookupPort("http"));
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   auto smallest_response = std::move(sendRequests(1, 10, 4096)[0]);
   waitForNextUpstreamRequest();
@@ -899,7 +899,7 @@ protected:
   void testCrashDumpWhenProcessingBufferedData() {
     // Stop writes to the upstream.
     write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
-    write_matcher_->setWriteReturnsEgain();
+    write_matcher_->setWriteReturnsEagain();
 
     codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -946,7 +946,7 @@ protected:
     // Stop writes to the downstream.
     write_matcher_->setSourcePort(lookupPort("http"));
     codec_client_ = makeHttpConnection(lookupPort("http"));
-    write_matcher_->setWriteReturnsEgain();
+    write_matcher_->setWriteReturnsEagain();
 
     auto [request_encoder, response_decoder] =
         codec_client_->startRequest(default_request_headers_);
@@ -1034,7 +1034,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, CanBufferInDownstreamCodec) {
 
   // Stop writes to the upstream.
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -1077,7 +1077,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, CanBufferInUpstreamCodec) {
   // Stop writes to the downstream.
   write_matcher_->setSourcePort(lookupPort("http"));
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   auto response_decoder = codec_client_->makeRequestWithBody(default_request_headers_, 1);
   waitForNextUpstreamRequest();
@@ -1120,7 +1120,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, CanDeferOnStreamCloseForUpstream)
   // Stop writes to the downstream.
   write_matcher_->setSourcePort(lookupPort("http"));
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   auto response_decoder = codec_client_->makeRequestWithBody(default_request_headers_, 1);
   waitForNextUpstreamRequest();
@@ -1163,7 +1163,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest,
   // Stop writes to the downstream.
   write_matcher_->setSourcePort(lookupPort("http"));
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   auto response_decoder = codec_client_->makeRequestWithBody(default_request_headers_, 1);
   waitForNextUpstreamRequest();
@@ -1220,7 +1220,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest,
   // Stop writes to the downstream.
   write_matcher_->setSourcePort(lookupPort("http"));
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   auto [request_encoder, response_decoder] = codec_client_->startRequest(default_request_headers_);
   codec_client_->sendData(request_encoder, 100, true);
@@ -1264,7 +1264,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, CanRoundRobinBetweenStreams) {
 
   // Stop writes to the upstream.
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   const uint32_t num_requests = 4;
@@ -1322,7 +1322,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, CanRoundRobinBetweenStreams) {
   }
 
   // Do another round of writes that will buffer in connection output buffer.
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
   writeToRequests(request_response_pairs, {2500, 2500, 2500, 2510}, false);
 
   // Wait for the data to hit the connection output buffer.
@@ -1362,7 +1362,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, RoundRobinWithStreamsExiting) {
   // Stop writes to the downstream.
   write_matcher_->setSourcePort(lookupPort("http"));
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   const uint32_t num_requests = 3;
   const uint32_t request_body_size = 1;
@@ -1380,7 +1380,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, RoundRobinWithStreamsExiting) {
     turns.push_back(encoder_callbacks->streamId());
 
     if (tee.encode_end_stream_) {
-      write_matcher_->setWriteReturnsEgain();
+      write_matcher_->setWriteReturnsEagain();
     }
     return Http::FilterDataStatus::Continue;
   };
@@ -1499,7 +1499,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, ChunkProcessesStreams) {
 
   // Stop writes to the upstream.
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   const uint32_t num_requests = 3;
@@ -1520,7 +1520,7 @@ TEST_P(Http2DeferredProcessingIntegrationTest, ChunkProcessesStreams) {
     // Allows us to build more than chunk size in a stream, as the
     // the 3rd stream won't get to drain.
     if (turns.size() == 2) {
-      write_matcher_->setWriteReturnsEgain();
+      write_matcher_->setWriteReturnsEagain();
     }
     return Http::FilterDataStatus::Continue;
   };

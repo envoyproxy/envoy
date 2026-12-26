@@ -227,6 +227,7 @@ private:
               EXPECT_EQ("/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
                         stream->headers().getPathValue());
               EXPECT_EQ("application/grpc", stream->headers().getContentTypeValue());
+              EXPECT_NE(nullptr, stream->headers().GrpcTimeout());
               return AssertionSuccess();
             },
             [](auto& stream) {

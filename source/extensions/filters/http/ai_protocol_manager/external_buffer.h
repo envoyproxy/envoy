@@ -36,13 +36,13 @@ using WriteCallback = absl::AnyInvocable<void(ExternalBufferStatus)>;
 using ReadCallback = absl::AnyInvocable<void(ExternalBufferStatus, Buffer::InstancePtr)>;
 
 // An append-only, random-access byte store with asynchronous I/O. The
-// BufferManager offloads a payload into it (potentially off-heap or off-host)
-// and later streams ranges back out.
+// IngestionBufferManager offloads a payload into it (potentially off-heap or
+// off-host) and PayloadReader later streams ranges back out.
 //
 // I/O reports completion through a callback on the owning dispatcher's thread. An
 // implementation MAY invoke that callback synchronously (reentrantly, before the
 // call returns) or asynchronously on a later iteration -- whichever fits its
-// store -- and the BufferManager tolerates both. Destroying the buffer cancels
+// store -- and the callers tolerate both. Destroying the buffer cancels
 // any pending callbacks; they will not fire afterwards.
 class ExternalBuffer {
 public:

@@ -644,6 +644,25 @@ TEST_P(UdpTunnelingIntegrationTest, BasicFlowWithPost) {
   test_server_->waitForGauge("udp.foo.downstream_sess_active", Eq(0));
 }
 
+TEST_P(UdpTunnelingIntegrationTest, ProxyHostFromClusterMetadataWithPost) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* metadata = bootstrap.mutable_static_resources()->mutable_clusters(0)->mutable_metadata();
+    auto* fields = (*metadata->mutable_filter_metadata())["example"].mutable_fields();
+    (*fields)["hostname"].set_string_value("metadata.example.com");
+  });
+
+  const std::string proxy_host = "'%CLUSTER_METADATA(example:hostname)%'";
+  TestConfig config{proxy_host,   "target.com", 1,           30, true,
+                    "/post/path", std::nullopt, std::nullopt};
+  setup(config);
+
+  establishConnection("hello");
+  EXPECT_EQ("metadata.example.com", upstream_request_->headers().getHostValue());
+
+  sendCapsuleDownstream("response", true);
+  test_server_->waitForGauge("udp.foo.downstream_sess_active", Eq(0));
+}
+
 TEST_P(UdpTunnelingIntegrationTest, TwoConsecutiveDownstreamSessions) {
   TestConfig config{"host.com", "target.com", 1, 30, false, "", BufferOptions{1, 30}, std::nullopt};
   setup(config);
@@ -1625,6 +1644,41 @@ INSTANTIATE_TEST_SUITE_P(IpAndHttpVersions, UdpTunnelingIntegrationTest,
                          testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
                              {Http::CodecType::HTTP2}, {Http::CodecType::HTTP2})),
                          HttpProtocolIntegrationTest::protocolTestParamsToString);
+
+#ifdef ENVOY_ENABLE_QUIC
+// Same fixture, but the tunneling upstream is a real HTTP/3 (QUIC) server.
+using UdpTunnelingHttp3UpstreamIntegrationTest = UdpTunnelingIntegrationTest;
+
+// The tunneling stream must be allowed to use HTTP/3, otherwise an HTTP/3 upstream pool hits an
+// ENVOY_BUG and the tunnel is never established.
+TEST_P(UdpTunnelingHttp3UpstreamIntegrationTest, BasicFlowOverHttp3Upstream) {
+  TestConfig config{"host.com", "target.com", 1, 30, false, "", BufferOptions{1, 30}, std::nullopt};
+  setup(config);
+
+  const std::string datagram1 = "hello";
+  establishConnection(datagram1);
+  EXPECT_EQ(Http::CodecType::HTTP3, fake_upstream_connection_->type());
+  // Wait for buffered datagram.
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, expectedCapsules({datagram1})));
+
+  const std::string datagram2 = "hello2";
+  client_->write(datagram2, *listener_address_);
+  ASSERT_TRUE(
+      upstream_request_->waitForData(*dispatcher_, expectedCapsules({datagram1, datagram2})));
+
+  sendCapsuleDownstream("response1", false);
+  sendCapsuleDownstream("response2", false);
+  // Over HTTP/3 the upstream stream sends datagram capsules as QUIC datagrams, so an end_stream on
+  // the last data frame never reaches the wire as a FIN. Reset the stream to end the session.
+  upstream_request_->encodeResetStream();
+  test_server_->waitForGauge("udp.foo.downstream_sess_active", Eq(0));
+}
+
+INSTANTIATE_TEST_SUITE_P(IpAndHttp3Upstream, UdpTunnelingHttp3UpstreamIntegrationTest,
+                         testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
+                             {Http::CodecType::HTTP2}, {Http::CodecType::HTTP3})),
+                         HttpProtocolIntegrationTest::protocolTestParamsToString);
+#endif
 
 } // namespace
 } // namespace Envoy

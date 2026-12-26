@@ -270,7 +270,10 @@ struct StreamInfoImpl : public StreamInfo {
     // formatter processing this value.
     ASSERT(!StringUtil::hasNewLine(rc_details));
 
-    response_code_details_.emplace(rc_details);
+    // rc_details may be a view into response_code_details_ itself, for example when a caller
+    // passes back the details it read from this stream. Build the new string before the old
+    // one is released.
+    response_code_details_ = std::string(rc_details);
   }
 
   const std::optional<std::string>& connectionTerminationDetails() const override {
@@ -278,7 +281,9 @@ struct StreamInfoImpl : public StreamInfo {
   }
 
   void setConnectionTerminationDetails(absl::string_view connection_termination_details) override {
-    connection_termination_details_.emplace(connection_termination_details);
+    // The argument may be a view into connection_termination_details_ itself. Build the new
+    // string before the old one is released.
+    connection_termination_details_ = std::string(connection_termination_details);
   }
 
   void addBytesSent(uint64_t bytes_sent) override { bytes_sent_ += bytes_sent; }
@@ -522,6 +527,14 @@ struct StreamInfoImpl : public StreamInfo {
     should_scheme_match_upstream_ = should_match_upstream;
   }
 
+  bool shouldDisableRequestBodyBuffering() const override {
+    return should_disable_request_body_buffering_;
+  }
+
+  void setShouldDisableRequestBodyBuffering(bool disable) override {
+    should_disable_request_body_buffering_ = disable;
+  }
+
   bool shouldDrainConnectionUponCompletion() const override { return should_drain_connection_; }
 
   void setShouldDrainConnectionUponCompletion(bool should_drain) override {
@@ -591,10 +604,11 @@ private:
   uint64_t packets_retransmitted_{};
   uint64_t bytes_sent_{};
   Tracing::Reason trace_reason_;
-  bool health_check_request_{};
-  bool should_scheme_match_upstream_{false};
-  bool should_drain_connection_{false};
-  bool is_shadow_{false};
+  bool health_check_request_ : 1 = false;
+  bool should_scheme_match_upstream_ : 1 = false;
+  bool should_disable_request_body_buffering_ : 1 = false;
+  bool should_drain_connection_ : 1 = false;
+  bool is_shadow_ : 1 = false;
   std::optional<uint32_t> codec_stream_id_;
 };
 

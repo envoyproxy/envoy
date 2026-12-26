@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "envoy/buffer/buffer.h"
+#include "envoy/common/platform.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/event/dispatcher.h"
@@ -21,6 +22,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/thread_annotations.h"
+#include "source/common/common/utility.h"
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/utility.h"
@@ -52,6 +54,7 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_replace.h"
 #include "absl/time/time.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
 
 #ifdef ENVOY_ENABLE_QUIC
@@ -860,7 +863,7 @@ Network::ClientConnectionPtr ProtocolIntegrationTest::makeDownstreamMtlsConnecti
     // initialize() created the QUIC client transport socket factory with the default client
     // certificate; replace it with one presenting the requested certificate.
     quic_transport_socket_factory_ = IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-        *api_, stats_store_, context_manager_, thread_local_,
+        *api_, clientTlsStatsStore(), context_manager_, thread_local_,
         Ssl::ClientSslTransportOptions(options)
             .setAlpn(true)
             .setSan(san_to_match_)
@@ -5609,11 +5612,19 @@ TEST_P(ProtocolIntegrationTest, HandleUpstreamSocketFail) {
 
   ASSERT_TRUE(response->waitForEndStream());
   if (upstreamProtocol() == Http::CodecType::HTTP3) {
+#ifdef WIN32
+    // QUICHE formats this error via the C runtime lookup for `WSAEBADF` ("Unknown error"),
+    // whereas Envoy::errorDetails uses Win32 FormatMessage.
+    const std::string expected_error_description = "Unknown_error";
+#else
+    const std::string expected_error_description =
+        StringUtil::replaceAllEmptySpace(errorDetails(SOCKET_ERROR_BADF));
+#endif
     EXPECT_THAT(
         waitForAccessLog(access_log_name_),
-        HasSubstr(
-            "upstream_reset_before_response_started{connection_termination|QUIC_"
-            "PACKET_WRITE_ERROR|FROM_SELF|Write_failed_with_error:_9_(Bad_file_descriptor)}"));
+        HasSubstr(fmt::format("upstream_reset_before_response_started{{connection_termination|QUIC_"
+                              "PACKET_WRITE_ERROR|FROM_SELF|Write_failed_with_error:_{}_({})}}",
+                              SOCKET_ERROR_BADF, expected_error_description)));
   } else {
     EXPECT_THAT(waitForAccessLog(access_log_name_),
                 HasSubstr("upstream_reset_before_response_started{connection_termination}"));
@@ -5914,7 +5925,11 @@ TEST_P(ProtocolIntegrationTest, ServerHalfCloseWithErrorBeforeClient) {
 }
 
 // Same as above but with data sent after the error response.
-TEST_P(ProtocolIntegrationTest, ServerHalfCloseBeforeClientWithErrorAndBufferedResponseData) {
+void ProtocolIntegrationTest::testServerHalfCloseBeforeClientWithErrorAndBufferedResponseData(
+    bool deferred_reset_waits_for_end_stream) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_deferred_reset_waits_for_end_stream",
+      deferred_reset_waits_for_end_stream ? "true" : "false");
   constexpr uint32_t kStreamWindowSize = 64 * 1024;
   // Set buffer limit large enough to accommodate H/2 stream window
   config_helper_.setBufferLimits(kStreamWindowSize * 2, kStreamWindowSize * 2);
@@ -5950,6 +5965,12 @@ TEST_P(ProtocolIntegrationTest, ServerHalfCloseBeforeClientWithErrorAndBufferedR
       request_encoder_->getStream().readDisable(false);
       ASSERT_TRUE(codec_client_->waitForDisconnect());
     } else if (downstreamProtocol() == Http::CodecType::HTTP2) {
+      if (deferred_reset_waits_for_end_stream) {
+        // The deferred reset waits until the buffered response data has been sent.
+        request_encoder_->getStream().readDisable(false);
+        ASSERT_TRUE(response->waitForEndStream());
+        EXPECT_EQ(80 * 1024, response->body().length());
+      }
       ASSERT_TRUE(response->waitForReset());
     } else if (downstreamProtocol() == Http::CodecType::HTTP3) {
       // Unlike H/2, H/3 client codec only stops sending request upon STOP_SENDING frame but still
@@ -5976,6 +5997,15 @@ TEST_P(ProtocolIntegrationTest, ServerHalfCloseBeforeClientWithErrorAndBufferedR
     }
   }
   cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ProtocolIntegrationTest, ServerHalfCloseBeforeClientWithErrorAndBufferedResponseData) {
+  testServerHalfCloseBeforeClientWithErrorAndBufferedResponseData(true);
+}
+
+TEST_P(ProtocolIntegrationTest,
+       ServerHalfCloseBeforeClientWithErrorAndBufferedResponseDataLegacyDeferredReset) {
+  testServerHalfCloseBeforeClientWithErrorAndBufferedResponseData(false);
 }
 
 TEST_P(DownstreamProtocolIntegrationTest, DuplicatedSchemeHeaders) {

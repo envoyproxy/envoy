@@ -13,6 +13,7 @@
 #include "gtest/gtest.h"
 
 using ::Envoy::StatusHelpers::HasStatusMessage;
+using testing::_;
 using testing::Return;
 using ::testing::Truly;
 
@@ -291,8 +292,9 @@ credentials:
 
   auto chain =
       factory.getCredentialsProvider(proto_config, context.serverFactoryContext(), "region");
+  ASSERT_TRUE(chain.ok());
   // hardwired credentials are set in provider configuration
-  auto credentials = chain->chainGetCredentials();
+  auto credentials = chain.value()->chainGetCredentials();
   EXPECT_EQ(credentials.accessKeyId().value(), "config_kid");
   EXPECT_EQ(credentials.secretAccessKey().value(), "config_Key");
   EXPECT_EQ(credentials.sessionToken().value(), "config_token");
@@ -313,6 +315,7 @@ credentials_profile: test_profile
   AwsLambdaFilterFactoryWrapper factory;
 
   auto chain = factory.getCredentialsProvider(proto_config, context_, "region");
+  ASSERT_TRUE(chain.ok());
 
   const char CREDENTIALS_FILE_CONTENTS[] =
       R"(
@@ -335,7 +338,7 @@ aws_session_token = profile4_token
       .WillRepeatedly(Return(CREDENTIALS_FILE_CONTENTS));
 
   // test_profile is set in provider configuration
-  const auto credentials = chain->chainGetCredentials();
+  const auto credentials = chain.value()->chainGetCredentials();
   EXPECT_EQ("profile4_access_key", credentials.accessKeyId().value());
   EXPECT_EQ("profile4_secret", credentials.secretAccessKey().value());
   EXPECT_EQ("profile4_token", credentials.sessionToken().value());
@@ -355,6 +358,7 @@ invocation_mode: asynchronous
   AwsLambdaFilterFactoryWrapper factory;
 
   auto chain = factory.getCredentialsProvider(proto_config, context_, "region");
+  ASSERT_TRUE(chain.ok());
 
   const char CREDENTIALS_FILE_CONTENTS[] =
       R"(
@@ -377,7 +381,7 @@ aws_session_token = profile4_token
       .WillRepeatedly(Return(CREDENTIALS_FILE_CONTENTS));
 
   // Default Credentials Provider chain will always return credentials from default profile
-  const auto credentials = chain->chainGetCredentials();
+  const auto credentials = chain.value()->chainGetCredentials();
   EXPECT_EQ("default_access_key", credentials.accessKeyId().value());
   EXPECT_EQ("default_secret", credentials.secretAccessKey().value());
   EXPECT_EQ("default_token", credentials.sessionToken().value());
@@ -526,6 +530,204 @@ TEST(AwsLambdaFilterConfigTest, PerRouteConfigWithIncludedHeaders) {
                                            ProtobufMessage::getStrictValidationVisitor())
           .value();
   ASSERT_NE(route_specific_config_ptr, nullptr);
+}
+
+TEST(AwsLambdaFilterConfigTest, CredentialProviderInlineCredential) {
+  const std::string yaml = R"EOF(
+arn: "arn:aws:lambda:region:424242:function:fun"
+credential_provider:
+  inline_credential:
+    access_key_id: inline_kid
+    secret_access_key: inline_key
+    session_token: inline_token
+  )EOF";
+
+  LambdaConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockFactoryContext> context;
+  AwsLambdaFilterFactoryWrapper factory;
+
+  auto chain =
+      factory.getCredentialsProvider(proto_config, context.serverFactoryContext(), "region");
+  ASSERT_TRUE(chain.ok());
+  const auto credentials = chain.value()->chainGetCredentials();
+  EXPECT_EQ(credentials.accessKeyId().value(), "inline_kid");
+  EXPECT_EQ(credentials.secretAccessKey().value(), "inline_key");
+  EXPECT_EQ(credentials.sessionToken().value(), "inline_token");
+
+  Http::FilterFactoryCb cb =
+      factory.createFilterFactoryFromProto(proto_config, "stats", context).value();
+  Http::MockFilterChainFactoryCallbacks filter_callbacks;
+  EXPECT_CALL(filter_callbacks, addStreamFilter(_));
+  cb(filter_callbacks);
+}
+
+TEST(AwsLambdaFilterConfigTest, CredentialProviderAssumeRole) {
+  const std::string yaml = R"EOF(
+arn: "arn:aws:lambda:us-west-2:424242:function:fun"
+credential_provider:
+  custom_credential_provider_chain: true
+  assume_role_credential_provider:
+    role_arn: arn:aws:iam::123456789012:role/role-name
+    role_session_name: lambda-session
+    external_id: external-id
+  )EOF";
+
+  LambdaConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockFactoryContext> context;
+  AwsLambdaFilterFactory factory;
+
+  Http::FilterFactoryCb cb =
+      factory.createFilterFactoryFromProto(proto_config, "stats", context).value();
+  Http::MockFilterChainFactoryCallbacks filter_callbacks;
+  EXPECT_CALL(filter_callbacks, addStreamFilter(_));
+  cb(filter_callbacks);
+}
+
+TEST(AwsLambdaFilterConfigTest, CredentialProviderAssumeRoleWithWebIdentity) {
+  const std::string yaml = R"EOF(
+arn: "arn:aws:lambda:us-west-2:424242:function:fun"
+credential_provider:
+  assume_role_with_web_identity_provider:
+    web_identity_token_data_source:
+      inline_string: this-is-token
+    role_arn: arn:aws:iam::123456789012:role/role-name
+  )EOF";
+
+  LambdaConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockFactoryContext> context;
+  AwsLambdaFilterFactory factory;
+
+  Http::FilterFactoryCb cb =
+      factory.createFilterFactoryFromProto(proto_config, "stats", context).value();
+  Http::MockFilterChainFactoryCallbacks filter_callbacks;
+  EXPECT_CALL(filter_callbacks, addStreamFilter(_));
+  cb(filter_callbacks);
+}
+
+TEST(AwsLambdaFilterConfigTest, PerRouteConfigWithCredentialProviderAssumeRole) {
+  const std::string yaml = R"EOF(
+  invoke_config:
+    arn: "arn:aws:lambda:us-west-2:424242:function:fun"
+    credential_provider:
+      custom_credential_provider_chain: true
+      assume_role_credential_provider:
+        role_arn: arn:aws:iam::123456789012:role/role-name
+  )EOF";
+
+  LambdaPerRouteConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  AwsLambdaFilterFactory factory;
+
+  auto route_specific_config_ptr =
+      factory
+          .createRouteSpecificFilterConfig(proto_config, context,
+                                           ProtobufMessage::getStrictValidationVisitor())
+          .value();
+  ASSERT_NE(route_specific_config_ptr, nullptr);
+}
+
+TEST(AwsLambdaFilterConfigTest, CredentialProviderTakesPrecedenceOverLegacyOptions) {
+  const std::string yaml = R"EOF(
+arn: "arn:aws:lambda:us-west-2:424242:function:fun"
+credentials_profile: test_profile
+credentials:
+  access_key_id: config_kid
+  secret_access_key: config_Key
+  session_token: config_token
+credential_provider:
+  inline_credential:
+    access_key_id: inline_kid
+    secret_access_key: inline_key
+    session_token: inline_token
+  )EOF";
+
+  LambdaConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockFactoryContext> context;
+  AwsLambdaFilterFactoryWrapper factory;
+
+  auto chain =
+      factory.getCredentialsProvider(proto_config, context.serverFactoryContext(), "region");
+  ASSERT_TRUE(chain.ok());
+  // credential_provider wins, credentials and credentials_profile are ignored.
+  const auto credentials = chain.value()->chainGetCredentials();
+  EXPECT_EQ(credentials.accessKeyId().value(), "inline_kid");
+  EXPECT_EQ(credentials.secretAccessKey().value(), "inline_key");
+  EXPECT_EQ(credentials.sessionToken().value(), "inline_token");
+}
+
+TEST(AwsLambdaFilterConfigTest, PerRouteCredentialProviderTakesPrecedenceOverProfile) {
+  const std::string yaml = R"EOF(
+  invoke_config:
+    arn: "arn:aws:lambda:us-west-2:424242:function:fun"
+    credentials_profile: test_profile
+    credential_provider:
+      custom_credential_provider_chain: true
+      assume_role_credential_provider:
+        role_arn: arn:aws:iam::123456789012:role/role-name
+  )EOF";
+
+  LambdaPerRouteConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  AwsLambdaFilterFactory factory;
+
+  auto route_specific_config_ptr =
+      factory
+          .createRouteSpecificFilterConfig(proto_config, context,
+                                           ProtobufMessage::getStrictValidationVisitor())
+          .value();
+  ASSERT_NE(route_specific_config_ptr, nullptr);
+}
+
+TEST(AwsLambdaFilterConfigTest, InvalidCustomCredentialProviderChainIsRejected) {
+  const std::string yaml = R"EOF(
+arn: "arn:aws:lambda:us-west-2:424242:function:fun"
+credential_provider:
+  custom_credential_provider_chain: true
+  )EOF";
+
+  LambdaConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockFactoryContext> context;
+  AwsLambdaFilterFactory factory;
+
+  EXPECT_THAT(factory.createFilterFactoryFromProto(proto_config, "stats", context).status(),
+              HasStatusMessage(
+                  "Custom credential provider chain must have at least one credential provider"));
+}
+
+TEST(AwsLambdaFilterConfigTest, PerRouteInvalidCustomCredentialProviderChainIsRejected) {
+  const std::string yaml = R"EOF(
+  invoke_config:
+    arn: "arn:aws:lambda:us-west-2:424242:function:fun"
+    credential_provider:
+      custom_credential_provider_chain: true
+  )EOF";
+
+  LambdaPerRouteConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  AwsLambdaFilterFactory factory;
+
+  EXPECT_THAT(factory
+                  .createRouteSpecificFilterConfig(proto_config, context,
+                                                   ProtobufMessage::getStrictValidationVisitor())
+                  .status(),
+              HasStatusMessage(
+                  "Custom credential provider chain must have at least one credential provider"));
 }
 
 } // namespace

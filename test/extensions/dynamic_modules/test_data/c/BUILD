@@ -18,9 +18,11 @@ package(default_visibility = [
     "//test/extensions/http/early_header_mutation/dynamic_modules:__pkg__",
     "//test/extensions/http/header_formatters/dynamic_modules:__pkg__",
     "//test/extensions/load_balancing_policies/dynamic_modules:__pkg__",
+    "//test/extensions/local_address_selectors/dynamic_modules:__pkg__",
     "//test/extensions/matching/http/dynamic_modules:__pkg__",
     "//test/extensions/matching/input_matchers/dynamic_modules:__pkg__",
     "//test/extensions/network/dns_resolver/hickory:__pkg__",
+    "//test/extensions/network/socket_interface/dynamic_modules:__pkg__",
     "//test/extensions/resource_monitors/dynamic_modules:__pkg__",
     "//test/extensions/router/cluster_specifiers/dynamic_modules:__pkg__",
     "//test/extensions/router/route_specifiers/dynamic_modules:__pkg__",
@@ -85,6 +87,8 @@ test_program(name = "no_http_filter_response_headers")
 test_program(name = "no_http_filter_response_body")
 
 test_program(name = "no_http_filter_response_trailers")
+
+test_program(name = "http_disabled_hooks")
 
 test_program(name = "program_global")
 
@@ -290,6 +294,14 @@ test_program(name = "lb_invalid_host_index")
 
 test_program(name = "lb_invalid_priority")
 
+test_program(name = "local_address_selector")
+
+test_program(name = "local_address_selector_missing_config_destroy")
+
+test_program(name = "local_address_selector_missing_config_new")
+
+test_program(name = "local_address_selector_missing_select")
+
 test_program(name = "matcher_no_op")
 
 test_program(name = "matcher_config_new_fail")
@@ -318,6 +330,8 @@ test_program(name = "matcher_lifecycle_counter")
 
 test_program(name = "cert_validator_no_op")
 
+test_program(name = "cert_validator_accept_once")
+
 test_program(name = "cert_validator_fail")
 
 test_program(name = "cert_validator_config_new_fail")
@@ -325,6 +339,8 @@ test_program(name = "cert_validator_config_new_fail")
 test_program(name = "cert_validator_no_client_cert")
 
 test_program(name = "cert_validator_not_validated")
+
+test_program(name = "cert_validator_verify_mode")
 
 test_program(name = "cert_validator_empty_digest")
 
@@ -390,6 +406,10 @@ test_program(name = "upstream_bridge_headers_end_stream_no_body")
 
 test_program(name = "upstream_bridge_terminal_response")
 
+test_program(name = "upstream_bridge_retriable_response")
+
+test_program(name = "upstream_bridge_send_after_end")
+
 test_program(name = "tracer_no_op")
 
 test_program(name = "tracer_no_op_no_reserve_tags")
@@ -443,3 +463,31 @@ test_program(name = "resource_monitor_synchronous_feedback")
 test_program(name = "resource_monitor_synchronous_feedback_missing_get_resource_usage")
 
 test_program(name = "resource_monitor_synchronous_feedback_missing_load_accepted")
+
+test_program(name = "socket_interface_test")
+
+test_program(name = "socket_interface_creation_only")
+
+test_program(name = "socket_interface_config_new_fail")
+
+test_program(name = "socket_interface_missing_config_new")
+
+test_program(name = "socket_interface_missing_config_destroy")
+
+test_program(name = "socket_interface_missing_ip_family_supported")
+
+test_program(name = "socket_interface_missing_socket")
+
+test_program(name = "socket_interface_missing_socket_close")
+
+test_program(name = "socket_interface_missing_socket_duplicate")
+
+test_program(name = "socket_interface_missing_io_read")
+
+test_program(
+    name = "socket_interface_missing_io_shutdown",
+    src = "socket_interface_test.c",
+    copts = ["-DSOCKET_INTERFACE_TEST_WITHOUT_IO_SHUTDOWN"],
+)
+
+test_program(name = "socket_interface_missing_set_socket_handle")

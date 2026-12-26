@@ -6,6 +6,7 @@
 
 #include <string>
 
+#include "envoy/local_info/local_info.h"
 #include "envoy/runtime/runtime.h"
 #include "envoy/server/factory_context.h"
 #include "envoy/server/overload/load_shed_point.h"
@@ -13,6 +14,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
+#include "source/extensions/dynamic_modules/worker_runtime.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
@@ -49,17 +51,21 @@ void logToDynamicModulesLogger(envoy_dynamic_module_type_log_level level,
   logger.log(source_location, spdlog_level, "{}", message_view);
 }
 
-// Resolve the runtime snapshot for the calling thread, or nullptr when the server context is not
-// installed on this thread. Unlike the main-thread-only callbacks below this does not fail closed:
-// the server context is a thread local singleton that only exists on the main thread, so a call
-// from a worker thread legitimately finds no context and must fall back to the caller's default
-// rather than trip an ENVOY_BUG on every lookup.
+// Resolve the runtime snapshot for the calling thread, or nullptr when no runtime is reachable from
+// it. The server context is a thread local singleton that only exists on the main thread, so a
+// worker reads the runtime the module loader registered for its thread instead. A thread Envoy does
+// not manage has neither, and unlike the main-thread-only callbacks below this does not fail
+// closed: the caller's default is returned rather than an ENVOY_BUG tripped on every lookup.
 Envoy::OptRef<const Envoy::Runtime::Snapshot> currentRuntimeSnapshot() {
   auto context = Envoy::Server::Configuration::ServerFactoryContextInstance::getExisting();
-  if (context == nullptr) {
-    return {};
+  if (context != nullptr) {
+    return context->runtime().snapshot();
   }
-  return context->runtime().snapshot();
+  if (const Envoy::Runtime::Loader* runtime = Envoy::Extensions::DynamicModules::workerRuntime();
+      runtime != nullptr) {
+    return runtime->snapshot();
+  }
+  return {};
 }
 
 } // namespace
@@ -135,6 +141,46 @@ bool envoy_dynamic_module_callback_is_validation_mode() {
     return false;
   }
   return context->options().mode() == Server::Mode::Validate;
+}
+
+bool envoy_dynamic_module_callback_get_local_info_node_name(
+    envoy_dynamic_module_type_envoy_buffer* node_name_out) {
+  using namespace Envoy;
+  *node_name_out = {nullptr, 0};
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG(
+        "envoy_dynamic_module_callback_get_local_info_node_name must be called on the main thread");
+    return false;
+  }
+  auto context = Server::Configuration::ServerFactoryContextInstance::getExisting();
+  if (context == nullptr) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_get_local_info_node_name called before the "
+                 "server context was initialized");
+    return false;
+  }
+  const std::string& value = context->localInfo().nodeName();
+  *node_name_out = {value.data(), value.size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_get_local_info_node_cluster_name(
+    envoy_dynamic_module_type_envoy_buffer* cluster_name_out) {
+  using namespace Envoy;
+  *cluster_name_out = {nullptr, 0};
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_get_local_info_node_cluster_name must be called on "
+                 "the main thread");
+    return false;
+  }
+  auto context = Server::Configuration::ServerFactoryContextInstance::getExisting();
+  if (context == nullptr) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_get_local_info_node_cluster_name called before the "
+                 "server context was initialized");
+    return false;
+  }
+  const std::string& value = context->localInfo().clusterName();
+  *cluster_name_out = {value.data(), value.size()};
+  return true;
 }
 
 // ---------------------- Runtime callbacks --------------------------------
@@ -1106,6 +1152,10 @@ WEAK_STUB(uint64_t, envoy_dynamic_module_callback_lb_get_host_stat, 0,
           envoy_dynamic_module_type_lb_envoy_ptr, uint32_t, size_t,
           envoy_dynamic_module_type_host_stat)
 
+WEAK_STUB(uint64_t, envoy_dynamic_module_callback_lb_get_healthy_host_stat, 0,
+          envoy_dynamic_module_type_lb_envoy_ptr, uint32_t, size_t,
+          envoy_dynamic_module_type_host_stat)
+
 WEAK_STUB(envoy_dynamic_module_type_metrics_result,
           envoy_dynamic_module_callback_lb_config_define_counter,
           envoy_dynamic_module_type_metrics_result_Success,
@@ -1161,13 +1211,17 @@ WEAK_STUB(envoy_dynamic_module_type_http_callout_init_result,
           envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_module_http_header*,
           size_t, envoy_dynamic_module_type_module_buffer, uint64_t)
 
-WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_enable_timer,
+WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_timer_enable,
                envoy_dynamic_module_type_lb_config_envoy_ptr, uint64_t)
 
-WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_disable_timer,
+WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_timer_disable,
                envoy_dynamic_module_type_lb_config_envoy_ptr)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized, false,
+          envoy_dynamic_module_type_lb_config_envoy_ptr,
+          envoy_dynamic_module_type_lb_config_init_mode)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_signal_init_complete, false,
           envoy_dynamic_module_type_lb_config_envoy_ptr)
 
 // ---------------------- Matcher callbacks ------------------------
@@ -1189,6 +1243,14 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_matcher_get_header_value, false,
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_matcher_set_error,
                envoy_dynamic_module_type_matcher_input_envoy_ptr)
+
+// ---------------------- Local address selector callbacks ------------------------
+// These are weak symbols that provide default stub implementations. The actual implementations
+// are provided in the local address selector extension abi_impl.cc when it is used.
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_local_address_selector_set_address, false,
+          envoy_dynamic_module_type_local_address_selector_envoy_ptr,
+          envoy_dynamic_module_type_module_buffer, uint32_t)
 
 // ---------------------- Matcher data input callbacks ------------------------
 // These are weak symbols that provide default stub implementations. The actual implementations
@@ -1232,6 +1294,19 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_drain_read_buffer, 
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_drain_write_buffer, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr, size_t)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr,
+          envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr*,
+          envoy_dynamic_module_type_network_filter_buffer_slice_data*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice, false,
+          envoy_dynamic_module_type_network_filter_envoy_ptr,
+          envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr*,
+          envoy_dynamic_module_type_network_filter_buffer_slice_data*)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_buffer_slice_delete,
+               envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_prepend_read_buffer, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -1554,9 +1629,31 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_set_buffer_limits,
 WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_above_high_watermark, false,
           envoy_dynamic_module_type_network_filter_envoy_ptr)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length,
+          false, envoy_dynamic_module_type_network_filter_envoy_ptr, uint64_t*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events,
+          false, envoy_dynamic_module_type_network_filter_envoy_ptr)
+
 WEAK_STUB(envoy_dynamic_module_type_network_filter_scheduler_module_ptr,
           envoy_dynamic_module_callback_network_filter_scheduler_new, nullptr,
           envoy_dynamic_module_type_network_filter_envoy_ptr)
+
+WEAK_STUB(envoy_dynamic_module_type_network_filter_timer_module_ptr,
+          envoy_dynamic_module_callback_network_filter_timer_new, nullptr,
+          envoy_dynamic_module_type_network_filter_envoy_ptr)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_timer_enable,
+               envoy_dynamic_module_type_network_filter_timer_module_ptr, uint64_t)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_timer_disable,
+               envoy_dynamic_module_type_network_filter_timer_module_ptr)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_timer_enabled, false,
+          envoy_dynamic_module_type_network_filter_timer_module_ptr)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_timer_delete,
+               envoy_dynamic_module_type_network_filter_timer_module_ptr)
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_scheduler_commit,
                envoy_dynamic_module_type_network_filter_scheduler_module_ptr, uint64_t)
@@ -1570,6 +1667,22 @@ WEAK_STUB(envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr,
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_scheduler_delete,
                envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr)
+
+WEAK_STUB(envoy_dynamic_module_type_network_filter_config_timer_module_ptr,
+          envoy_dynamic_module_callback_network_filter_config_timer_new, nullptr,
+          envoy_dynamic_module_type_network_filter_config_envoy_ptr)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_timer_enable,
+               envoy_dynamic_module_type_network_filter_config_timer_module_ptr, uint64_t)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_timer_disable,
+               envoy_dynamic_module_type_network_filter_config_timer_module_ptr)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_network_filter_config_timer_enabled, false,
+          envoy_dynamic_module_type_network_filter_config_timer_module_ptr)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_timer_delete,
+               envoy_dynamic_module_type_network_filter_config_timer_module_ptr)
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_network_filter_config_scheduler_commit,
                envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr, uint64_t)
@@ -1845,6 +1958,16 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_dynamic_metadata
 WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state, false,
           envoy_dynamic_module_type_access_logger_envoy_ptr,
           envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, false,
+          envoy_dynamic_module_type_access_logger_envoy_ptr,
+          envoy_dynamic_module_type_filter_state_source, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_field_int, false,
+          envoy_dynamic_module_type_access_logger_envoy_ptr,
+          envoy_dynamic_module_type_filter_state_source, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, int64_t*)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_header_value, false,
           envoy_dynamic_module_type_access_logger_envoy_ptr,
@@ -3193,13 +3316,6 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_transport_socket_add_wire_bytes,
 // Stats sink snapshot callbacks. Real implementations live in
 // source/extensions/stat_sinks/dynamic_modules/abi_impl.cc when the stats sink extension is linked.
 
-WEAK_STUB(envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr,
-          envoy_dynamic_module_callback_stat_sink_snapshot_retain, nullptr,
-          envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr)
-
-WEAK_STUB_VOID(envoy_dynamic_module_callback_stat_sink_snapshot_release,
-               envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr)
-
 WEAK_STUB(size_t, envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_count, 0,
           envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr)
 
@@ -3539,6 +3655,14 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_typed, false
           envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
           envoy_dynamic_module_type_envoy_buffer*)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_field_string, false,
+          envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_get_filter_state_field_int, false,
+          envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, int64_t*)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_has_filter_state, false,
           envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer)
 
@@ -3747,6 +3871,9 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_get_trace_id, false,
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_get_span_id, false,
           envoy_dynamic_module_type_span_envoy_ptr, envoy_dynamic_module_type_envoy_buffer*)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_is_sampled, false,
+          envoy_dynamic_module_type_span_envoy_ptr)
+
 WEAK_STUB(envoy_dynamic_module_type_child_span_module_ptr,
           envoy_dynamic_module_callback_http_span_spawn_child, nullptr,
           envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_span_envoy_ptr,
@@ -3818,6 +3945,13 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_get_generic_sec
 
 WEAK_STUB(envoy_dynamic_module_type_load_shed_point_envoy_ptr,
           envoy_dynamic_module_callback_http_filter_config_get_load_shed_point, nullptr,
+          envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+          envoy_dynamic_module_type_module_buffer)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_disable_hooks, false,
+          envoy_dynamic_module_type_http_filter_config_envoy_ptr, uint64_t)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_set_rejection_message, false,
           envoy_dynamic_module_type_http_filter_config_envoy_ptr,
           envoy_dynamic_module_type_module_buffer)
 
@@ -3929,6 +4063,16 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_resource_monitor_config_scheduler_r
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete,
                envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr)
+
+// ---------------------- Socket Interface callbacks ------------------------
+// These are weak symbols that provide default stub implementations. The actual implementations
+// are provided in the socket interface abi_impl.cc when the socket interface extension is used.
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_socket_interface_io_ready,
+               envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr, uint32_t)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_socket_interface_io_ready_delete,
+               envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr)
 
 #undef WEAK_STUB
 #undef WEAK_STUB_VOID
