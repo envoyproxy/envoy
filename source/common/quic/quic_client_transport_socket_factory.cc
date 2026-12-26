@@ -32,6 +32,19 @@ absl::Status validateClientCertificatesForQuic(const Ssl::ClientContextConfig& c
   return absl::OkStatus();
 }
 
+// Returns true if the server certificate is validated against a trusted CA but nothing checks its
+// identity: no SAN matchers, certificate pins or custom validator, and no
+// ``auto_sni_san_validation``. HTTP/3 used to check such certificates against the SNI anyway; the
+// TLS client on TCP does not.
+bool reliesOnImplicitHostnameCheck(const Ssl::CertificateValidationContextConfig& config) {
+  return !config.caCert().empty() &&
+         config.trustChainVerification() != envoy::extensions::transport_sockets::tls::v3::
+                                                CertificateValidationContext::ACCEPT_UNTRUSTED &&
+         !config.autoSniSanMatch() && config.subjectAltNameMatchers().empty() &&
+         config.verifyCertificateHashList().empty() && config.verifyCertificateSpkiList().empty() &&
+         !config.customValidatorConfig().has_value();
+}
+
 // Installs the configured client certificate chain and private key on the QUICHE client SSL
 // context so that upstream QUIC connections present a certificate when the peer requests one.
 // The QUICHE SSL context uses the CRYPTO_BUFFER-based method, so the chain is installed via
@@ -101,6 +114,19 @@ QuicClientTransportSocketFactory::create(
   if (factory->client_certificates_enabled_) {
     // Reject incompatible client certificates at config load time.
     RETURN_IF_NOT_OK(validateClientCertificatesForQuic(*factory->clientContextConfig()));
+  }
+  const Ssl::CertificateValidationContextConfig* validation_context =
+      factory->clientContextConfig()->certificateValidationContext();
+  if (validation_context != nullptr && reliesOnImplicitHostnameCheck(*validation_context) &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_upstream_hostname_check_matches_tcp")) {
+    ENVOY_LOG(warn,
+              "HTTP/3 upstream TLS context validates the server certificate against a trusted CA "
+              "but has no identity check. Like TLS over TCP, HTTP/3 no longer requires the "
+              "certificate to match the SNI. Set auto_sni_san_validation or "
+              "match_typed_subject_alt_names to check the server identity, or set the runtime "
+              "guard envoy.reloadable_features.quic_upstream_hostname_check_matches_tcp to false "
+              "to restore the previous behavior.");
   }
   factory->initialize();
   return factory;

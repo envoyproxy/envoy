@@ -12,6 +12,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
@@ -759,6 +760,56 @@ TEST_F(QuicClientTransportSocketFactoryTest, ClientCertificateRuntimeDisabled) {
   std::shared_ptr<quic::QuicCryptoClientConfig> crypto_config = factory_->getCryptoConfig();
   ASSERT_NE(nullptr, crypto_config);
   EXPECT_EQ(nullptr, SSL_CTX_get0_privatekey(crypto_config->ssl_ctx()));
+}
+
+// The QUIC client no longer checks the server certificate against the SNI when nothing else checks
+// its identity, so it warns about validation contexts that relied on that.
+class QuicClientTransportSocketFactoryHostnameCheckTest
+    : public QuicClientTransportSocketFactoryTest {
+public:
+  QuicClientTransportSocketFactoryHostnameCheckTest() {
+    ON_CALL(validation_context_, caCert()).WillByDefault(ReturnRef(ca_cert_));
+    ON_CALL(validation_context_, subjectAltNameMatchers()).WillByDefault(ReturnRef(san_matchers_));
+    ON_CALL(validation_context_, verifyCertificateHashList())
+        .WillByDefault(ReturnRef(empty_string_list_));
+    ON_CALL(validation_context_, verifyCertificateSpkiList())
+        .WillByDefault(ReturnRef(empty_string_list_));
+    ON_CALL(validation_context_, customValidatorConfig())
+        .WillByDefault(ReturnRef(custom_validator_config_));
+    ON_CALL(*context_config_, certificateValidationContext())
+        .WillByDefault(Return(&validation_context_));
+  }
+
+  NiceMock<Ssl::MockCertificateValidationContextConfig> validation_context_;
+  const std::string ca_cert_{"ca"};
+  std::vector<envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher> san_matchers_;
+  const std::vector<std::string> empty_string_list_;
+  const std::optional<envoy::config::core::v3::TypedExtensionConfig> custom_validator_config_;
+};
+
+TEST_F(QuicClientTransportSocketFactoryHostnameCheckTest, WarnsWithTrustedCaOnly) {
+  EXPECT_LOG_CONTAINS("warn", "HTTP/3 upstream TLS context validates the server certificate",
+                      initialize());
+}
+
+TEST_F(QuicClientTransportSocketFactoryHostnameCheckTest, NoWarningWithSanMatcher) {
+  san_matchers_.emplace_back();
+  EXPECT_LOG_NOT_CONTAINS("warn", "HTTP/3 upstream TLS context validates the server certificate",
+                          initialize());
+}
+
+TEST_F(QuicClientTransportSocketFactoryHostnameCheckTest, NoWarningWithAutoSniSanValidation) {
+  ON_CALL(validation_context_, autoSniSanMatch()).WillByDefault(Return(true));
+  EXPECT_LOG_NOT_CONTAINS("warn", "HTTP/3 upstream TLS context validates the server certificate",
+                          initialize());
+}
+
+TEST_F(QuicClientTransportSocketFactoryHostnameCheckTest, NoWarningWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.quic_upstream_hostname_check_matches_tcp", "false"}});
+  EXPECT_LOG_NOT_CONTAINS("warn", "HTTP/3 upstream TLS context validates the server certificate",
+                          initialize());
 }
 
 // A client certificate with a private key provider is rejected at config load time because

@@ -661,7 +661,7 @@ protected:
   bool use_lds_{true}; // Use the integration framework's LDS set up.
   bool upstream_tls_{false};
 
-  Network::DownstreamTransportSocketFactoryPtr
+  virtual Network::DownstreamTransportSocketFactoryPtr
   createUpstreamTlsContext(const FakeUpstreamConfig& upstream_config);
   // Creates the transport socket factory of an HTTP/3 fake upstream, with its TLS stats in
   // upstreamStatsScope().
