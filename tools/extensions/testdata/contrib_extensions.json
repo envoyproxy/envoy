@@ -1,0 +1,5 @@
+{
+  "contrib": "//contrib:config",
+  "safe": "//safe:config",
+  "future": "//future:config"
+}

@@ -5,7 +5,7 @@ load("@envoy_build_config//:extensions_build_config.bzl", "EXTENSIONS")
 
 # These extensions are registered using the extension system but are required for the core Envoy build.
 # The map may be overridden by extensions specified in envoy_build_config.
-_required_extensions = {
+REQUIRED_EXTENSIONS = {
     "envoy.http.original_ip_detection.xff": "//source/extensions/http/original_ip_detection/xff:config",
     "envoy.request_id.uuid": "//source/extensions/request_id/uuid:config",
     # To provide default round robin load balancer.
@@ -13,7 +13,7 @@ _required_extensions = {
 }
 
 # The active build configuration before platform-specific exclusions.
-CONFIGURED_EXTENSIONS = dicts.add(_required_extensions, EXTENSIONS)
+CONFIGURED_EXTENSIONS = dicts.add(REQUIRED_EXTENSIONS, EXTENSIONS)
 
 # Return the extension cc_library target after select
 def _selected_extension_target(target):
