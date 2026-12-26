@@ -82,6 +82,8 @@ areas:
     title: compressor
   config:
     title: config
+  connection_limit:
+    title: connection_limit
   contrib:
     title: contrib
   cpu_utilization:
