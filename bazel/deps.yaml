@@ -639,7 +639,7 @@ luajit:
   project_name: "LuaJIT"
   project_desc: "Just-In-Time compiler for Lua"
   project_url: "https://luajit.org"
-  release_date: "2025-07-24"
+  release_date: "2026-11-28"
   use_category:
   - dataplane_ext
   extensions:
