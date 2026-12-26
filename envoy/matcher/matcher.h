@@ -281,11 +281,6 @@ using InputMatcherFactoryCb = std::function<InputMatcherPtr()>;
  */
 class InputMatcherFactory : public Config::TypedFactory {
 public:
-  // Factories supporting multiple config types can select the concrete proto by full type name.
-  virtual ProtobufTypes::MessagePtr createEmptyConfigProtoForType(absl::string_view) {
-    return createEmptyConfigProto();
-  }
-
   virtual InputMatcherFactoryCb
   createInputMatcherFactoryCb(const Protobuf::Message& config,
                               Server::Configuration::ServerFactoryContext& factory_context) PURE;

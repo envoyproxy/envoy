@@ -13,6 +13,7 @@
 #include "source/common/matcher/matcher.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/matching/http/cel_input/cel_input.h"
+#include "source/extensions/matching/input_matchers/cel/config.h"
 #include "source/extensions/matching/input_matchers/cel_matcher/config.h"
 #include "source/extensions/matching/input_matchers/cel_matcher/matcher.h"
 
@@ -636,28 +637,25 @@ public:
   TestRequestHeaderMapImpl request_headers_;
 };
 
-// One factory accepts both config types.
-TEST_F(CelConfigMatcherTest, FactoryAcceptsBothConfigTypes) {
-  auto* factory = Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>::getFactory(
-      "envoy.matching.matchers.cel_matcher");
+// Each config type has its own factory.
+TEST_F(CelConfigMatcherTest, FactoryPerConfigType) {
+  using Factories = Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>;
+
+  auto* factory =
+      Factories::getFactoryByType("envoy.extensions.matching.input_matchers.cel.v3.CelMatcher");
   ASSERT_NE(factory, nullptr);
-  EXPECT_THAT(
-      factory->configTypes(),
-      testing::UnorderedElementsAre("envoy.extensions.matching.input_matchers.cel.v3.CelMatcher",
-                                    "xds.type.matcher.v3.CelMatcher"));
-  EXPECT_EQ(Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>::getFactoryByType(
-                "envoy.extensions.matching.input_matchers.cel.v3.CelMatcher"),
-            factory);
-  EXPECT_EQ(Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>::getFactoryByType(
-                "xds.type.matcher.v3.CelMatcher"),
-            factory);
+  EXPECT_EQ(factory->name(), "envoy.matching.matchers.cel");
+
+  auto* xds_factory = Factories::getFactoryByType("xds.type.matcher.v3.CelMatcher");
+  ASSERT_NE(xds_factory, nullptr);
+  EXPECT_EQ(xds_factory->name(), "envoy.matching.matchers.cel_matcher");
 }
 
 TEST_F(CelConfigMatcherTest, LegacyConfigIgnoresEnvoyRuntimeOptions) {
   auto* factory = Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>::getFactoryByType(
       "xds.type.matcher.v3.CelMatcher");
   ASSERT_NE(factory, nullptr);
-  auto legacy = factory->createEmptyConfigProtoForType("xds.type.matcher.v3.CelMatcher");
+  auto legacy = factory->createEmptyConfigProto();
   ASSERT_EQ(legacy->GetTypeName(), "xds.type.matcher.v3.CelMatcher");
 
   envoy::extensions::matching::input_matchers::cel::v3::CelMatcher config;

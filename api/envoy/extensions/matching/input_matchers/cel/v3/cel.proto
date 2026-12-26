@@ -16,7 +16,7 @@ option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/mat
 option (udpa.annotations.file_status).package_version_status = ACTIVE;
 
 // [#protodoc-title: CEL input matcher]
-// [#extension: envoy.matching.matchers.cel_matcher]
+// [#extension: envoy.matching.matchers.cel]
 
 // Matches when a CEL expression evaluates to ``true``. Use it with the
 // :ref:`HttpAttributesCelMatchInput <envoy_v3_api_msg_.xds.type.matcher.v3.HttpAttributesCelMatchInput>`

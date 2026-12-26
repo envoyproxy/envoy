@@ -1,4 +1,4 @@
-The ``envoy.matching.matchers.cel_matcher`` input matcher now also accepts
+Added the :ref:`CEL input matcher <extension_envoy.matching.matchers.cel>`, configured with
 :ref:`CelMatcher <envoy_v3_api_msg_extensions.matching.input_matchers.cel.v3.CelMatcher>`. It has
 the same fields as ``xds.type.matcher.v3.CelMatcher``, and also lets you set the CEL runtime
 options for the expression with :ref:`cel_config

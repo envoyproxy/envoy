@@ -11,6 +11,7 @@
 #include "source/extensions/matching/http/cel_input/cel_input.h"
 
 #include "absl/types/variant.h"
+#include "xds/type/matcher/v3/cel.pb.h"
 #include "xds/type/v3/cel.pb.h"
 
 namespace Envoy {
@@ -23,7 +24,9 @@ using ::Envoy::Matcher::DataInputGetResult;
 using ::Envoy::Matcher::InputMatcher;
 using ::Envoy::Matcher::InputMatcherFactoryCb;
 
+using CelMatcher = ::xds::type::matcher::v3::CelMatcher;
 using BaseActivationPtr = std::unique_ptr<google::api::expr::runtime::BaseActivation>;
+using CelMatcherSharedPtr = std::shared_ptr<::xds::type::matcher::v3::CelMatcher>;
 
 class CelInputMatcher : public InputMatcher, public Logger::Loggable<Logger::Id::matcher> {
 public:
