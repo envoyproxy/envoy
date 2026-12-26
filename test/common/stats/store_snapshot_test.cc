@@ -1072,26 +1072,34 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
   }
 }
 
-// Each `ThreadLocalStoreImpl` owns its own `SnapshotReleaseRegistry`, while stores without one
-// (such as `IsolatedStoreImpl` or a custom `Store` returning nullptr) still release cleanly.
-TEST_F(StoreSnapshotTest, StoreOwnedReleaseRegistryIsolatesStoresAndHandlesNullRegistry) {
+// Each store owns its own `SnapshotReleaseRegistry`, which all its snapshots share.
+TEST_F(StoreSnapshotTest, EachStoreOwnsAReleaseRegistry) {
   Allocator second_alloc(symbol_table_);
   ThreadLocalStoreImpl second_store(second_alloc);
-  EXPECT_NE(nullptr, store_.snapshotReleaseRegistry());
-  EXPECT_NE(nullptr, second_store.snapshotReleaseRegistry());
-  EXPECT_NE(store_.snapshotReleaseRegistry(), second_store.snapshotReleaseRegistry());
-
   IsolatedStoreImpl isolated_store(symbol_table_);
-  EXPECT_EQ(nullptr, isolated_store.snapshotReleaseRegistry());
+  IsolatedStoreImpl second_isolated_store(symbol_table_);
+  const std::vector<Store*> stores{&store_, &second_store, &isolated_store, &second_isolated_store};
+  for (size_t i = 0; i < stores.size(); ++i) {
+    ASSERT_NE(nullptr, stores[i]->snapshotReleaseRegistry());
+    EXPECT_EQ(stores[i]->snapshotReleaseRegistry(), stores[i]->snapshotReleaseRegistry());
+    for (size_t j = 0; j < i; ++j) {
+      EXPECT_NE(stores[j]->snapshotReleaseRegistry(), stores[i]->snapshotReleaseRegistry());
+    }
+  }
+}
 
-  // A custom `Store` that inherits the default null `snapshotReleaseRegistry()` still drains
-  // safely in chunks via a fallback registry without leaking.
-  class NullRegistryStore : public IsolatedStoreImpl {
+// A store that derives from `IsolatedStoreImpl`, but lists stats that can be deleted, shares one
+// per-iteration budget between snapshots released concurrently on different threads.
+TEST_F(StoreSnapshotTest, DerivedIsolatedStoreSharesBudgetAcrossConcurrentReleases) {
+  class DelegatingStore : public IsolatedStoreImpl {
   public:
-    NullRegistryStore(SymbolTable& symbol_table, const Store& delegate)
+    DelegatingStore(SymbolTable& symbol_table, const Store& delegate)
         : IsolatedStoreImpl(symbol_table), delegate_(delegate) {}
     void forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const override {
       delegate_.forEachCounter(std::move(f_size), std::move(f_stat));
+    }
+    void forEachGauge(SizeFn f_size, StatFn<Gauge> f_stat) const override {
+      delegate_.forEachGauge(std::move(f_size), std::move(f_stat));
     }
 
   private:
@@ -1110,30 +1118,47 @@ TEST_F(StoreSnapshotTest, StoreOwnedReleaseRegistryIsolatesStoresAndHandlesNullR
     std::vector<size_t> counts_at_poll_;
   };
 
-  NullRegistryStore null_registry_store(symbol_table_, store_);
-  ASSERT_EQ(nullptr, null_registry_store.snapshotReleaseRegistry());
-
-  ScopeSharedPtr scope = store_.createScope("fallback");
+  DelegatingStore delegating_store(symbol_table_, store_);
+  ScopeSharedPtr scope = store_.createScope("scope");
   for (size_t i = 0; i < 3; ++i) {
     scope->counterFromString(absl::StrCat("c", i));
+    scope->gaugeFromString(absl::StrCat("g", i), Gauge::ImportMode::Accumulate);
   }
-  StatSnapshot<Counter> snapshot(null_registry_store);
+  StatSnapshot<Counter> counters(delegating_store);
+  StatSnapshot<Gauge> gauges(delegating_store);
   scope.reset();
 
-  PollObserver poll_observer([this]() { return counterNames().size(); });
+  PollObserver poll_observer([this]() {
+    size_t count = 0;
+    store_.forEachCounter(nullptr, [&count](Counter&) { ++count; });
+    store_.forEachGauge(nullptr, [&count](Gauge&) { ++count; });
+    return count;
+  });
   Api::ApiPtr api = Api::createApiForTest();
   Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
   dispatcher->registerEvwatchObserver(poll_observer);
 
-  Event::TimerPtr trigger_timer = dispatcher->createTimer(
-      [&]() { EXPECT_EQ(3, snapshot.releaseOnMainThread(*dispatcher, /*chunk_size=*/2)); });
-  trigger_timer->enableTimer(std::chrono::milliseconds(0));
+  RoundBarrier barrier(2);
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  Thread::ThreadPtr counter_thread = thread_factory.createThread([&]() {
+    barrier.arriveAndWait();
+    EXPECT_EQ(3, counters.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+  });
+  Thread::ThreadPtr gauge_thread = thread_factory.createThread([&]() {
+    barrier.arriveAndWait();
+    EXPECT_EQ(3, gauges.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
+  });
+  counter_thread->join();
+  gauge_thread->join();
 
   dispatcher->run(Event::Dispatcher::RunType::Block);
   dispatcher->unregisterEvwatchObserver(poll_observer);
 
-  EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(3, 1));
+  // `run()` drains one chunk of 2 before the first poll, leaving 4 of the 6 stats, and then one
+  // chunk per iteration. With a budget per snapshot it would leave only 2.
+  EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(4, 2));
   EXPECT_THAT(counterNames(), IsEmpty());
+  EXPECT_THAT(TestUtil::gauges(store_), IsEmpty());
 }
 
 } // namespace

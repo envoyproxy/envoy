@@ -226,11 +226,11 @@ public:
                                     StatNameTagVector& stat_tags) PURE;
 
   /**
-   * Returns the store's registry for deferring off-main-thread snapshot stat releases, or nullptr
-   * if the store does not provide one (for example, an `IsolatedStoreImpl`, which owns its stats
-   * for its lifetime).
+   * Returns the store's registry for deferring off-main-thread snapshot stat releases. It is never
+   * null, and every call returns the same one, so that the store's snapshots share a per-iteration
+   * release budget. See `Stats::createSnapshotReleaseRegistry()`.
    */
-  virtual SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const { return nullptr; }
+  virtual SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const PURE;
 
   /**
    * Returns the configured fixed tags (which don't depend on the name of the stat). These are

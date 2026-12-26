@@ -92,6 +92,7 @@ envoy_cc_library(
         ":null_gauge_lib",
         ":null_text_readout_lib",
         ":stats_lib",
+        ":store_snapshot_lib",
         ":tag_utility_lib",
         "//envoy/stats:stats_interface",
         "//envoy/stats:stats_macros",

@@ -20,7 +20,8 @@ namespace Envoy {
 namespace Stats {
 
 /**
- * Creates a `SnapshotReleaseRegistry` for a store that supports off-main-thread snapshot release.
+ * Creates the `SnapshotReleaseRegistry` that a store owns and returns from
+ * `Store::snapshotReleaseRegistry()`.
  */
 SnapshotReleaseRegistrySharedPtr createSnapshotReleaseRegistry();
 
