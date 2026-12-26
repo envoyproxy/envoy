@@ -6,6 +6,7 @@
 #include "source/extensions/tracers/zipkin/util.h"
 
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_format.h"
@@ -460,6 +461,37 @@ TEST(ZipkinSpanBufferTest, SerializeSpanBigEndianIds) {
             spans.spans(0).trace_id());
   EXPECT_EQ(std::string("\x11\x22\x33\x44\x55\x66\x77\x88", 8), spans.spans(0).id());
   EXPECT_EQ(std::string("\x99\xaa\xbb\xcc\xdd\xee\xff\x00", 8), spans.spans(0).parent_id());
+}
+
+TEST(ZipkinSpanBufferTest, SerializeSpanLegacyHostEndianIdsWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.zipkin_proto_big_endian_span_id", "false"}});
+
+  Event::SimulatedTimeSystem simulated_time_system;
+  EmptyTracer tracer;
+  Span span(simulated_time_system, tracer);
+  span.setTraceIdHigh(0x0102030405060708ULL);
+  span.setTraceId(0x090a0b0c0d0e0f10ULL);
+  span.setId(0x1122334455667788ULL);
+  span.setParentId(0x99aabbccddeeff00ULL);
+  span.setAnnotations({createAnnotation("cs", IpType::V4)});
+
+  SpanBuffer buffer(envoy::config::trace::v3::ZipkinConfig::HTTP_PROTO, true, 1);
+  ASSERT_TRUE(buffer.addSpan(std::move(span)));
+
+  zipkin::proto3::ListOfSpans spans;
+  ASSERT_TRUE(spans.ParseFromString(buffer.serialize()));
+  ASSERT_EQ(1, spans.spans_size());
+  EXPECT_EQ(std::string("\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10", 16),
+            spans.spans(0).trace_id());
+#ifdef ABSL_IS_BIG_ENDIAN
+  EXPECT_EQ(std::string("\x11\x22\x33\x44\x55\x66\x77\x88", 8), spans.spans(0).id());
+  EXPECT_EQ(std::string("\x99\xaa\xbb\xcc\xdd\xee\xff\x00", 8), spans.spans(0).parent_id());
+#else
+  EXPECT_EQ(std::string("\x88\x77\x66\x55\x44\x33\x22\x11", 8), spans.spans(0).id());
+  EXPECT_EQ(std::string("\x00\xff\xee\xdd\xcc\xbb\xaa\x99", 8), spans.spans(0).parent_id());
+#endif
 }
 
 TEST(ZipkinSpanBufferTest, TestSerializeTimestampInTheFuture) {

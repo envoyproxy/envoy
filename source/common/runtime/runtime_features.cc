@@ -356,6 +356,8 @@ RUNTIME_GUARD(envoy_reloadable_features_xds_replay_cached_resources);
 // Disabled by default for now to prevent behavior changes.
 FALSE_RUNTIME_GUARD(envoy_restart_features_shared_cares_dns_resolver);
 RUNTIME_GUARD(envoy_reloadable_features_zipkin_preserve_b3_single_header_format);
+// Encode Zipkin protobuf id and parent_id in big-endian byte order, matching trace_id.
+RUNTIME_GUARD(envoy_reloadable_features_zipkin_proto_big_endian_span_id);
 RUNTIME_GUARD(envoy_reloadable_features_zstd_compressor_flush);
 RUNTIME_GUARD(envoy_restart_features_defer_worker_routing_init);
 // When true (and the stats config carries no custom tags extraction rules), the stats store uses
