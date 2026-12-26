@@ -141,6 +141,10 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_filter_manager_per_filter_buffer);
 RUNTIME_GUARD(envoy_reloadable_features_fix_http3_early_data_timing);
 RUNTIME_GUARD(envoy_reloadable_features_flush_clear_text_before_secure_transport);
 RUNTIME_GUARD(envoy_reloadable_features_geoip_sanitize_geo_headers);
+// When enabled, which is the default, connections to a listener with ignore_global_conn_limit
+// count towards the overload manager's global downstream connection limit while it has room, as
+// they do with the deprecated runtime key. Disable to leave them out of the count entirely.
+RUNTIME_GUARD(envoy_reloadable_features_global_conn_limit_opt_out_counts_connections);
 // When enabled, a request is only treated as gRPC for the purpose of local replies if it uses the
 // POST method, as the gRPC over HTTP/2 protocol requires. A GET or HEAD request that carries a gRPC
 // content type then gets an ordinary HTTP local reply (e.g. 503) instead of a trailers-only 200.
