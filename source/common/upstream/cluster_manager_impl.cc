@@ -1867,6 +1867,17 @@ ClusterManagerImpl::requestOnDemandClusterDiscovery(uint64_t config_source_key, 
       return;
     }
 
+    if (Runtime::runtimeFeatureEnabled("envoy.restart_features.xds_prefix_glob_subscription") &&
+        Config::Utility::hasPrefixGlobSuffix(name)) {
+      // A name ending in "/*" is a glob that would subscribe to a whole collection of clusters,
+      // not a single cluster, so it is answered as missing without asking the server.
+      ENVOY_LOG(debug, "cm odcds: the requested cluster name {} is a glob, posting missing to {}",
+                name, worker_dispatcher.name());
+      worker_dispatcher.post([invoker = std::move(invoker)] {
+        invoker.invokeAllCallbacks(ClusterDiscoveryStatus::Missing);
+      });
+      return;
+    }
     if (pending_cluster_creations_.contains(name)) {
       ENVOY_LOG(debug, "cm odcds: on-demand discovery for cluster {} is already in progress", name);
       // We already began the discovery process for this cluster, nothing to do. If we got here,

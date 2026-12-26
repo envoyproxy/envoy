@@ -14,6 +14,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 #include "source/common/config/resource_name.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -106,7 +107,10 @@ public:
         replay_enabled_(type_url == secretTypeUrl()),
         replay_cb_(replay_enabled_
                        ? dispatcher.createSchedulableCallback([this] { replayCachedResources(); })
-                       : nullptr) {
+                       : nullptr),
+        enable_prefix_glob_subscription_(
+            is_delta &&
+            Runtime::runtimeFeatureEnabled("envoy.restart_features.xds_prefix_glob_subscription")) {
     // If eds resources cache is provided, then the type must be ClusterLoadAssignment.
     ASSERT(!eds_resources_cache_.has_value() ||
            (type_url == Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>()));
@@ -220,7 +224,8 @@ private:
   absl::flat_hash_set<std::string>
   findRemovals(const absl::flat_hash_set<std::string>& newly_removed_from_watch, Watch* watch);
 
-  // Returns the union of watch_interest_[resource_name] and wildcard_watches_.
+  // Returns the union of watch_interest_[resource_name], the watches subscribed to the
+  // "<prefix>/*" glob covering resource_name, the accept() watches, and wildcard_watches_.
   absl::flat_hash_set<Watch*> watchesInterestedIn(const std::string& resource_name);
 
   static const std::string& secretTypeUrl();
@@ -246,6 +251,11 @@ private:
   // 1) Acts as a reference count; no watches care anymore ==> the resource can be removed.
   // 2) Enables efficient lookup of all interested watches when a resource has been updated.
   absl::flat_hash_map<std::string, absl::flat_hash_set<Watch*>> watch_interest_;
+  // Routing index of the non-xdstp "<prefix>/*" names in watch_interest_, keyed by "<prefix>", so
+  // that a resource "<prefix>/<id>" reaches the watches subscribed to "<prefix>/*". watch_interest_
+  // remains the reference count of these names. Only used when
+  // envoy.restart_features.xds_prefix_glob_subscription is enabled.
+  absl::flat_hash_map<std::string, absl::flat_hash_set<Watch*>> prefix_glob_interest_;
 
   // Glob interest registered via accept(). Unlike wildcard_watches_/watch_interest_
   // above, these affect routing only and never contribute to the subscription. Parallel to
@@ -272,6 +282,8 @@ private:
   const bool replay_enabled_;
   // Only created when replay is enabled for this type.
   Event::SchedulableCallbackPtr replay_cb_;
+  // Cached value of envoy.restart_features.xds_prefix_glob_subscription.
+  const bool enable_prefix_glob_subscription_;
 };
 
 } // namespace Config

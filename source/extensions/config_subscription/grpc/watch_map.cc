@@ -320,6 +320,17 @@ absl::flat_hash_set<Watch*> WatchMap::watchesInterestedIn(const std::string& res
       ret.insert(watch);
     }
   }
+  // A non-xdstp resource "<prefix>/<id>" also reaches the watches subscribed to "<prefix>/*". Like
+  // the xdstp glob collections of xRFC TP1, the match is one level only: "a/b/c" matches "a/b/*"
+  // but not "a/*", and "a/" (an empty id) matches nothing.
+  if (!prefix_glob_interest_.empty() && !is_xdstp) {
+    const absl::string_view ns = Utility::resourceNamespace(resource_name);
+    if (!ns.empty()) {
+      if (auto it = prefix_glob_interest_.find(ns); it != prefix_glob_interest_.end()) {
+        ret.insert(it->second.begin(), it->second.end());
+      }
+    }
+  }
   return ret;
 }
 
@@ -564,6 +575,14 @@ WatchMap::findAdditions(const absl::flat_hash_set<std::string>& newly_added_to_w
                         Watch* watch) {
   absl::flat_hash_set<std::string> newly_added_to_subscription;
   for (const auto& name : newly_added_to_watch) {
+    if (enable_prefix_glob_subscription_ && name == EmptyPrefixGlob) {
+      // A glob with an empty prefix is invalid, so it is never subscribed to.
+      IS_ENVOY_BUG("WatchMap: the \"/*\" glob is invalid and is not subscribed to");
+      continue;
+    }
+    if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(name)) {
+      prefix_glob_interest_[Utility::prefixGlobNamespace(name)].insert(watch);
+    }
     auto entry = watch_interest_.find(name);
     if (entry == watch_interest_.end()) {
       newly_added_to_subscription.insert(name);
@@ -583,6 +602,19 @@ WatchMap::findRemovals(const absl::flat_hash_set<std::string>& newly_removed_fro
                        Watch* watch) {
   absl::flat_hash_set<std::string> newly_removed_from_subscription;
   for (const auto& name : newly_removed_from_watch) {
+    if (enable_prefix_glob_subscription_ && name == EmptyPrefixGlob) {
+      // findAdditions() never subscribed to it.
+      continue;
+    }
+    if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(name)) {
+      if (auto it = prefix_glob_interest_.find(Utility::prefixGlobNamespace(name));
+          it != prefix_glob_interest_.end()) {
+        it->second.erase(watch);
+        if (it->second.empty()) {
+          prefix_glob_interest_.erase(it);
+        }
+      }
+    }
     auto entry = watch_interest_.find(name);
     RELEASE_ASSERT(
         entry != watch_interest_.end(),
