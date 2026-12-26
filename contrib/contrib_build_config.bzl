@@ -51,6 +51,7 @@ CONTRIB_EXTENSIONS = {
     # Listener filters
     #
 
+    "envoy.filters.listener.ldap_starttls_inspector":           "//contrib/ldap_starttls_inspector/filters/listener/source:config",
     "envoy.filters.listener.postgres_inspector":                "//contrib/postgres_inspector/filters/listener/source:config",
 
     #
