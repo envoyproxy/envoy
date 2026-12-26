@@ -193,6 +193,8 @@ private:
   std::chrono::milliseconds delay_;
   Event::TimerPtr delay_timer_;
   Common::Redis::RespValuePtr response_;
+  // Set once the wrapped request has sent its response, which it never sends twice.
+  bool wrapped_request_complete_{false};
 };
 
 /**
@@ -409,6 +411,7 @@ public:
   }
 
   void sendResponse(Common::Redis::RespValuePtr&& response) {
+    response_sent_ = true;
     callbacks_.onResponse(std::move(response));
   }
 
@@ -452,6 +455,7 @@ private:
   }
 
   std::unique_ptr<BaseClusterScopeResponseHandler> response_handler_;
+  bool response_sent_{false};
 };
 
 /**

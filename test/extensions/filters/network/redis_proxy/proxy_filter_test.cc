@@ -613,6 +613,171 @@ TEST_F(RedisProxyFilterTest, ImmediateResponse) {
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
 }
 
+// A filter on top of the real command splitter, which routes every command to one mocked
+// connection pool. Bytes the filter writes to the connection are collected in written_.
+class RedisProxyFilterWithCommandSplitterTest
+    : public testing::Test,
+      public Common::Redis::DecoderFactory,
+      public Extensions::Common::DynamicForwardProxy::DnsCacheManagerFactory {
+public:
+  RedisProxyFilterWithCommandSplitterTest() {
+    config_ = std::make_shared<ProxyFilterConfig>(
+        parseProtoFromYaml(RedisProxyFilterTest::DefaultConfig), *store_.rootScope(),
+        drain_decision_, runtime_, api_, time_source_, *this, server_context_);
+    filter_ = std::make_unique<ProxyFilter>(*this, Common::Redis::EncoderPtr{encoder_}, splitter_,
+                                            config_, nullptr);
+    filter_->initializeReadFilterCallbacks(filter_callbacks_);
+    EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+    ON_CALL(filter_callbacks_.connection_, write(_, _))
+        .WillByDefault([this](Buffer::Instance& data, bool) {
+          written_ += data.toString();
+          data.drain(data.length());
+        });
+  }
+
+  ~RedisProxyFilterWithCommandSplitterTest() override {
+    filter_.reset();
+    for (const Stats::GaugeSharedPtr& gauge : store_.gauges()) {
+      EXPECT_EQ(0U, gauge->value());
+    }
+  }
+
+  // Common::Redis::DecoderFactory
+  Common::Redis::DecoderPtr create(Common::Redis::DecoderCallbacks& callbacks) override {
+    decoder_callbacks_ = &callbacks;
+    return Common::Redis::DecoderPtr{decoder_};
+  }
+
+  // Extensions::Common::DynamicForwardProxy::DnsCacheManagerFactory
+  Extensions::Common::DynamicForwardProxy::DnsCacheManagerSharedPtr get() override {
+    return dns_cache_manager_;
+  }
+
+  // Passes one command to the filter, as the decoder does once the command has arrived.
+  void sendCommand(const std::vector<std::string>& args) {
+    Common::Redis::RespValuePtr request = std::make_unique<Common::Redis::RespValue>();
+    std::vector<Common::Redis::RespValue> values(args.size());
+    for (size_t i = 0; i < args.size(); i++) {
+      values[i].type(Common::Redis::RespType::BulkString);
+      values[i].asString() = args[i];
+    }
+    request->type(Common::Redis::RespType::Array);
+    request->asArray().swap(values);
+
+    Buffer::OwnedImpl data;
+    EXPECT_CALL(*decoder_, decode(Ref(data))).WillOnce([&](Buffer::Instance&) -> void {
+      decoder_callbacks_->onRespValue(std::move(request));
+    });
+    EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(data, false));
+  }
+
+  // Sends GET foo, which the connection pool takes, and answers it from the upstream.
+  void expectGetIsServed() {
+    written_.clear();
+    ConnPool::PoolCallbacks* pool_callbacks{};
+    Common::Redis::Client::MockPoolRequest pool_request;
+    EXPECT_CALL(*conn_pool_, makeRequest_("foo", _, _))
+        .WillOnce(DoAll(WithArg<2>(SaveArgAddress(&pool_callbacks)), Return(&pool_request)));
+    sendCommand({"get", "foo"});
+    ASSERT_NE(nullptr, pool_callbacks);
+    EXPECT_EQ("", written_);
+
+    pool_callbacks->onResponse(bulkString("bar"));
+    EXPECT_EQ("$3\r\nbar\r\n", written_);
+  }
+
+  static Common::Redis::RespValuePtr bulkString(const std::string& value) {
+    Common::Redis::RespValuePtr response = std::make_unique<Common::Redis::RespValue>();
+    response->type(Common::Redis::RespType::BulkString);
+    response->asString() = value;
+    return response;
+  }
+
+  std::shared_ptr<Extensions::Common::DynamicForwardProxy::MockDnsCacheManager> dns_cache_manager_{
+      new Extensions::Common::DynamicForwardProxy::MockDnsCacheManager()};
+  NiceMock<Common::Redis::MockEncoder>* encoder_{new NiceMock<Common::Redis::MockEncoder>()};
+  Common::Redis::MockDecoder* decoder_{new Common::Redis::MockDecoder()};
+  Common::Redis::DecoderCallbacks* decoder_callbacks_{};
+  Stats::TestUtil::TestStore store_;
+  Event::SimulatedTimeSystem time_source_;
+  ConnPool::MockInstance* conn_pool_{new ConnPool::MockInstance()};
+  std::shared_ptr<NiceMock<MockRoute>> route_{
+      new NiceMock<MockRoute>(ConnPool::InstanceSharedPtr{conn_pool_})};
+  CommandSplitter::InstanceImpl splitter_{std::make_unique<NiceMock<MockRouter>>(route_),
+                                          *store_.rootScope(),
+                                          "redis.foo.",
+                                          time_source_,
+                                          false,
+                                          std::make_unique<NiceMock<MockFaultManager>>(),
+                                          absl::flat_hash_set<std::string>{}};
+  NiceMock<Network::MockDrainDecision> drain_decision_;
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
+  NiceMock<Runtime::MockLoader> runtime_;
+  NiceMock<Api::MockApi> api_;
+  ProxyFilterConfigSharedPtr config_;
+  NiceMock<Network::MockReadFilterCallbacks> filter_callbacks_;
+  std::unique_ptr<ProxyFilter> filter_;
+  std::string written_;
+};
+
+// The connection pool cannot make the request to the shard, as when the shard has no host or a new
+// upstream connection is rate limited. The splitter answers the command before it returns. The
+// client gets that answer and the connection keeps working.
+TEST_F(RedisProxyFilterWithCommandSplitterTest, RandomShardCommandWithoutUpstream) {
+  EXPECT_CALL(*conn_pool_, shardSize_()).WillRepeatedly(Return(2));
+  EXPECT_CALL(*conn_pool_, makeRequestToShard_(_, _, _)).WillOnce(Return(nullptr));
+  sendCommand({"randomkey"});
+  EXPECT_EQ("-no upstream host\r\n", written_);
+  EXPECT_EQ(0UL, config_->stats_.downstream_rq_active_.value());
+
+  expectGetIsServed();
+}
+
+// Same as RandomShardCommandWithoutUpstream, for INFO.SHARD.
+TEST_F(RedisProxyFilterWithCommandSplitterTest, ShardInfoCommandWithoutUpstream) {
+  EXPECT_CALL(*conn_pool_, shardSize_()).WillRepeatedly(Return(2));
+  EXPECT_CALL(*conn_pool_, makeRequestToShard_(0, _, _)).WillOnce(Return(nullptr));
+  sendCommand({"info.shard", "0"});
+  EXPECT_EQ("-no upstream host\r\n", written_);
+  EXPECT_EQ(0UL, config_->stats_.downstream_rq_active_.value());
+
+  expectGetIsServed();
+}
+
+// Same as RandomShardCommandWithoutUpstream, for a command sent to every shard.
+TEST_F(RedisProxyFilterWithCommandSplitterTest, ClusterScopeCommandWithoutUpstream) {
+  EXPECT_CALL(*conn_pool_, shardSize_()).WillRepeatedly(Return(2));
+  EXPECT_CALL(*conn_pool_, makeRequestToShard_(_, _, _)).Times(2).WillRepeatedly(Return(nullptr));
+  sendCommand({"config", "get", "maxmemory"});
+  EXPECT_EQ("-no upstream host\r\n", written_);
+  EXPECT_EQ(0UL, config_->stats_.downstream_rq_active_.value());
+
+  expectGetIsServed();
+}
+
+// Same as RandomShardCommandWithoutUpstream, but behind a GET that is still waiting for the
+// upstream: the answer is held until the GET has been answered.
+TEST_F(RedisProxyFilterWithCommandSplitterTest, RandomShardCommandWithoutUpstreamBehindPending) {
+  ConnPool::PoolCallbacks* pool_callbacks{};
+  Common::Redis::Client::MockPoolRequest pool_request;
+  EXPECT_CALL(*conn_pool_, makeRequest_("foo", _, _))
+      .WillOnce(DoAll(WithArg<2>(SaveArgAddress(&pool_callbacks)), Return(&pool_request)));
+  sendCommand({"get", "foo"});
+  ASSERT_NE(nullptr, pool_callbacks);
+
+  EXPECT_CALL(*conn_pool_, shardSize_()).WillRepeatedly(Return(2));
+  EXPECT_CALL(*conn_pool_, makeRequestToShard_(_, _, _)).WillOnce(Return(nullptr));
+  sendCommand({"randomkey"});
+  EXPECT_EQ("", written_);
+  EXPECT_EQ(2UL, config_->stats_.downstream_rq_active_.value());
+
+  pool_callbacks->onResponse(bulkString("bar"));
+  EXPECT_EQ("$3\r\nbar\r\n-no upstream host\r\n", written_);
+  EXPECT_EQ(0UL, config_->stats_.downstream_rq_active_.value());
+
+  expectGetIsServed();
+}
+
 TEST_F(RedisProxyFilterTest, ProtocolError) {
   InSequence s;
 
