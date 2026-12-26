@@ -1380,9 +1380,9 @@ six==1.16.0 \
     --hash=sha256:1e61c37477a1626458e36f7b1d82aa5c9b094fa4802892072e49de9c60c4c926 \
     --hash=sha256:8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b01111771326f8aa26e0254
     # via python-dateutil
-slack-sdk==3.51.0 \
-    --hash=sha256:6c63e6e00ef08df3afcf5b64f092a3311d83bd3d64d1bb8f13e4dfe6c515a7b9 \
-    --hash=sha256:f40ce872d64d13dfa260b12f9cd0f762ad90504f358ed4acab6f61683f9ab5b5
+slack-sdk==3.53.0 \
+    --hash=sha256:6f888678c026d06872d583b3b3cfc9f069b4431fbca1e97f953f50fd6d7ae6bb \
+    --hash=sha256:ff29e1276e021bf28450269b8035561e9004f2cee4a219c2a3d0ba0fd5744259
     # via -r requirements.in
 smmap==5.0.1 \
     --hash=sha256:dceeb6c0028fdb6734471eb07c0cd2aae706ccaecab45965ee83f11c8d3b1f62 \
