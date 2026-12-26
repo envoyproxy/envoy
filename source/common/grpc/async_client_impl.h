@@ -98,6 +98,7 @@ public:
   StreamInfo::StreamInfo& streamInfo() override { return stream_->streamInfo(); }
 
   void setWatermarkCallbacks(Http::SidestreamWatermarkCallbacks& callbacks) override {
+    options_.sidestream_watermark_callbacks = &callbacks;
     stream_->setWatermarkCallbacks(callbacks);
   }
 
