@@ -12,6 +12,8 @@ extern "C" WasmResult envoy_resolve_dns(const char* dns_address, size_t dns_addr
 class EnvoyContextBase {
 public:
   virtual ~EnvoyContextBase() = default;
+
+  virtual void onRedisCallResult(uint32_t /* call_id */, uint32_t /* data_size */) {}
 };
 
 class EnvoyRootContext : public RootContext, public EnvoyContextBase {

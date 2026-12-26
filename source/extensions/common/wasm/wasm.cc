@@ -217,6 +217,7 @@ void Wasm::getFunctions() {
 #define _GET(_fn) wasm_vm_->getFunction("envoy_" #_fn, &_fn##_);
   _GET(on_resolve_dns)
   _GET(on_stats_update)
+  _GET(on_redis_call_result)
 #undef _GET
 }
 
