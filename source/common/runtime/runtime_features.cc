@@ -205,6 +205,7 @@ RUNTIME_GUARD(envoy_reloadable_features_match_headers_individually);
 // rules and on_no_match. Disable to restore the previous NotAvailable behavior.
 RUNTIME_GUARD(envoy_reloadable_features_matching_query_params_input_missing_path);
 RUNTIME_GUARD(envoy_reloadable_features_metadata_formatter_only_truncate_string);
+RUNTIME_GUARD(envoy_reloadable_features_mixed_conn_pool_handover_stats);
 RUNTIME_GUARD(envoy_reloadable_features_mobile_use_network_observer_registry);
 RUNTIME_GUARD(envoy_reloadable_features_network_ext_proc_enforce_processing_mode);
 // When enabled, a non-graceful admin drain (/drain_listeners without `graceful`) also starts a
