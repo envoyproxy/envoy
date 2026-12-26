@@ -789,6 +789,60 @@ TEST_F(OwnedImplTest, MoveSparseSliceRuntimeGuardDisabled) {
   expectSlices({{1024, 3072, 4096}, {1024, 15360, 16384}}, buffer);
 }
 
+TEST_F(OwnedImplTest, MoveSmallSliceRuntimeGuardDisabledStillCoalesces) {
+  // The runtime guard only gates the sparse-slice path: a slice under CopyThreshold
+  // still copies into a non-empty destination with room when the guard is disabled.
+  TestScopedStaticReloadableFeaturesRuntime scoped_runtime(
+      {{"buffer_coalesce_sparse_slices", false}});
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+
+  Buffer::OwnedImpl source;
+  source.add(std::string(100, 'x'));
+  buffer.move(source);
+  EXPECT_EQ(1124, buffer.length());
+  expectSlices({{1124, 2972, 4096}}, buffer);
+  EXPECT_EQ(std::string(1024, 'a') + std::string(100, 'x'), buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveFrontDrainedSparseReadSliceCoalesces) {
+  // Sparseness is judged against the slice's full capacity, including space drained
+  // from the front: this slice holds 1KiB in a 16KiB allocation even though only
+  // 13312 bytes remain from the data start to the end of the allocation.
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+
+  Buffer::OwnedImpl read_buffer;
+  auto reservation = read_buffer.reserveForRead();
+  std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 4096, 'x');
+  reservation.commit(4096);
+  read_buffer.drain(3072);
+  expectSlices({{1024, 12288, 16384}}, read_buffer);
+
+  buffer.move(read_buffer);
+  EXPECT_EQ(2048, buffer.length());
+  expectSlices({{2048, 2048, 4096}}, buffer);
+  EXPECT_EQ(std::string(1024, 'a') + std::string(1024, 'x'), buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceBelowReadSizedFloorTransfersOwnership) {
+  // A sparse 12KiB slice is below the 16KiB capacity floor, so it keeps its move
+  // semantics even though its data occupies less than a quarter of its capacity.
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+  expectSlices({{1024, 3072, 4096}}, buffer);
+
+  Buffer::OwnedImpl source;
+  source.add(std::string(9000, 'x'));
+  source.drain(7976);
+  expectSlices({{1024, 3288, 12288}}, source);
+
+  buffer.move(source);
+  EXPECT_EQ(2048, buffer.length());
+  expectSlices({{1024, 3072, 4096}, {1024, 3288, 12288}}, buffer);
+  EXPECT_EQ(std::string(1024, 'a') + std::string(1024, 'x'), buffer.toString());
+}
+
 TEST_F(OwnedImplTest, PartialMoveDrainTrackers) {
   testing::InSequence s;
 

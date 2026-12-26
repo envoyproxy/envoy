@@ -1,3 +1,6 @@
+#include <array>
+#include <utility>
+
 #include "envoy/config/overload/v3/overload.pb.h"
 #include "envoy/http/stream_reset_handler.h"
 
@@ -303,27 +306,38 @@ BENCHMARK(bufferMovePartial)->Arg(1)->Arg(4096)->Arg(16384)->Arg(65536);
 // path in coalesceOrAddSlice, which the string-built slices in bufferMove never reach:
 // below CopyThreshold the data already copied, between CopyThreshold and a quarter of the
 // slice capacity it now copies into a non-empty destination instead of moving ownership,
-// and at a quarter full it still moves as-is. Setup is excluded from the timing.
+// and at a quarter full it still moves as-is. Setup is excluded from the timing, and
+// moves are timed in batches because pausing/resuming the timer around a single move
+// costs more than the move itself. Compare runs with the
+// envoy.reloadable_features.buffer_coalesce_sparse_slices runtime guard on and off
+// (via --runtime_feature) to isolate the cost of the new path.
 static void bufferMoveSparseReadSlice(benchmark::State& state) {
   const uint64_t size = state.range(0);
   const bool into_empty = state.range(1) != 0;
+  constexpr uint64_t batch_size = 128;
   for (auto _ : state) {
     UNREFERENCED_PARAMETER(_);
     state.PauseTiming();
-    Buffer::OwnedImpl destination;
-    if (!into_empty) {
-      auto reservation = destination.reserveForRead();
-      std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 1024, 'a');
-      reservation.commit(1024);
+    std::array<std::pair<Buffer::OwnedImpl, Buffer::OwnedImpl>, batch_size> buffers;
+    for (auto& [destination, read_buffer] : buffers) {
+      if (!into_empty) {
+        auto reservation = destination.reserveForRead();
+        std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 1024, 'a');
+        reservation.commit(1024);
+      }
+      auto reservation = read_buffer.reserveForRead();
+      std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), size, 'x');
+      reservation.commit(size);
     }
-    Buffer::OwnedImpl read_buffer;
-    auto reservation = read_buffer.reserveForRead();
-    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), size, 'x');
-    reservation.commit(size);
     state.ResumeTiming();
-    destination.move(read_buffer);
-    benchmark::DoNotOptimize(destination.length());
+    uint64_t length = 0;
+    for (auto& [destination, read_buffer] : buffers) {
+      destination.move(read_buffer);
+      length += destination.length();
+    }
+    benchmark::DoNotOptimize(length);
   }
+  state.SetItemsProcessed(state.iterations() * batch_size);
 }
 BENCHMARK(bufferMoveSparseReadSlice)
     ->Args({256, 1})

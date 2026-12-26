@@ -28,6 +28,8 @@ constexpr uint64_t CopyThreshold = 512;
 // reads, though any owned slice that large qualifies (for example a large add() that was
 // later drained). Smaller slices keep their existing move semantics, including memory
 // account attribution, and can retain up to nearly 12KiB of slack.
+// TODO(yiyunyao1102): Consider extending this to page-sized (4KiB) slices, which the
+// capacity floor skips and which can still retain up to ~8x their data size.
 // See https://github.com/envoyproxy/envoy/issues/50268.
 constexpr uint64_t SparseSliceDenominator = 4;
 } // namespace
