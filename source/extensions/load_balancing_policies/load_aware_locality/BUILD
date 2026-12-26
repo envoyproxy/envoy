@@ -28,6 +28,7 @@ envoy_cc_library(
     deps = [
         "//envoy/common:random_generator_interface",
         "//envoy/event:dispatcher_interface",
+        "//envoy/stats:stats_interface",
         "//envoy/stats:stats_macros",
         "//envoy/thread_local:thread_local_interface",
         "//envoy/upstream:load_balancer_interface",
@@ -35,6 +36,7 @@ envoy_cc_library(
         "//envoy/upstream:upstream_interface",
         "//source/common/common:minimal_logger_lib",
         "//source/common/protobuf:utility_lib",
+        "//source/common/stats:symbol_table_lib",
         "//source/common/upstream:load_balancer_context_base_lib",
         "//source/common/upstream:upstream_includes",
         "//source/extensions/load_balancing_policies/common:load_balancer_lib",
