@@ -33,6 +33,8 @@ envoy_cc_library(
         "//envoy/server:transport_socket_config_interface",
         "//source/common/tls:server_context_config_lib",
         "//source/common/tls:server_ssl_socket_lib",
+        # The default certificate selector is built in, so that it can always be configured.
+        "//source/extensions/transport_sockets/tls/cert_selectors/default_selector:config",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],
     alwayslink = True,

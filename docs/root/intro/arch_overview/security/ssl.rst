@@ -201,11 +201,14 @@ Certificate selection rules:
 Only a single TLS certificate is supported today for :ref:`UpstreamTlsContexts
 <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.UpstreamTlsContext>`.
 
+.. _arch_overview_ssl_cert_key_preference:
+
 Key preference
 ^^^^^^^^^^^^^^
 
-When the runtime guard ``envoy.reloadable_features.tls_certificate_key_preference`` is set to ``true``, certificates
-are selected by the type and size of their keys, rather than only preferring ECDSA over RSA:
+When the runtime guard ``envoy.reloadable_features.tls_certificate_key_preference`` is set to ``true``, or the order of
+keys is configured as described below, certificates are selected by the type and size of their keys, rather than only
+preferring ECDSA over RSA:
 
 * A name or name pattern can have a certificate for each key type and size. If multiple certificates with the same key
   type and size (for example RSA 2048 or ECDSA P-256) are specified for the same name or name pattern, the first one
@@ -216,21 +219,32 @@ are selected by the type and size of their keys, rather than only preferring ECD
   and is not ECDSA is selected, since the client's support for keys other than ECDSA is only inferred from the
   ClientHello. Otherwise selection continues with the full scan or the first certificate, as described above. The full
   scan also selects the certificate with the most preferred key.
-* The keys are preferred in this order:
-
-  * ECDSA with P-521, then P-384.
-  * RSA with 3072-bit or larger keys, larger keys first.
-  * ECDSA with P-256.
-  * Any other key type, such as Ed25519.
-  * RSA with smaller keys, larger keys first.
-
-  Certificates with the same key type and size are preferred in the order they are loaded.
+* Keys are preferred in the order of :ref:`key_type_priority
+  <envoy_v3_api_field_extensions.transport_sockets.tls.cert_selectors.default_selector.v3.Config.key_type_priority>`,
+  which documents the default order.
 * The client supports an ECDSA key if it supports its curve. A client that uses TLS 1.3 supports an RSA key or a key of
   another type if it offers a TLS 1.3 signature algorithm for it, for example ``rsa_pss_rsae_sha256`` for RSA. A client
   that does not use TLS 1.3 supports an RSA key if it offers an RSA cipher suite that the listener enables, and an RSA
   signature algorithm or no ``signature_algorithms`` extension. It supports no key type other than ECDSA and RSA.
 * For QUIC, which has no access to the ClientHello yet, the client is assumed to support RSA and the curves that QUIC
   supports, but no key type other than ECDSA and RSA.
+
+The order of keys can be configured by setting :ref:`custom_tls_certificate_selector
+<envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_tls_certificate_selector>` to the
+default certificate selector with :ref:`key_type_priority
+<envoy_v3_api_field_extensions.transport_sockets.tls.cert_selectors.default_selector.v3.Config.key_type_priority>`.
+For example, to prefer ECDSA with P-256 over RSA with 2048-bit keys, and both over the other keys:
+
+.. code-block:: yaml
+
+  common_tls_context:
+    custom_tls_certificate_selector:
+      name: envoy.tls.certificate_selectors.default
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_selectors.default_selector.v3.Config
+        key_type_priority:
+        - ECDSA_P256
+        - RSA_2048
 
 Secret discovery service (SDS)
 ------------------------------

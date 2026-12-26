@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package envoy.extensions.transport_sockets.tls.cert_selectors.default_selector.v3;
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.transport_sockets.tls.cert_selectors.default_selector.v3";
+option java_outer_classname = "DefaultSelectorProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/cert_selectors/default_selector/v3;default_selectorv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+
+// [#protodoc-title: Default TLS certificate selector]
+// [#extension: envoy.tls.certificate_selectors.default]
+
+// Configuration for the default TLS certificate selector of a downstream TLS context, which selects
+// a certificate by the server name and the client's support for the certificate's key, as described
+// in :ref:`certificate selection <arch_overview_ssl_cert_select>`. It is used when
+// :ref:`custom_tls_certificate_selector
+// <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_tls_certificate_selector>`
+// is unset, or set with the name ``envoy.tls.certificate_selectors.default`` and this
+// configuration.
+message Config {
+  // The type of a certificate's key. Each RSA value covers keys from its size up to the size of the
+  // next RSA value.
+  enum KeyType {
+    KEY_TYPE_UNSPECIFIED = 0;
+
+    // Any key type that has no other value here. A key type that gets its own value in a later
+    // version is no longer ``OTHER``.
+    OTHER = 1;
+
+    // RSA with a 2048-bit to 3071-bit key.
+    RSA_2048 = 2;
+
+    // RSA with a 3072-bit to 4095-bit key.
+    RSA_3072 = 3;
+
+    // RSA with a 4096-bit to 8191-bit key.
+    RSA_4096 = 4;
+
+    // RSA with an 8192-bit or larger key.
+    RSA_8192 = 5;
+
+    // ECDSA with the P-256 curve.
+    ECDSA_P256 = 6;
+
+    // ECDSA with the P-384 curve.
+    ECDSA_P384 = 7;
+
+    // ECDSA with the P-521 curve.
+    ECDSA_P521 = 8;
+
+    // Ed25519.
+    ED25519 = 9;
+  }
+
+  // The key types in order of priority, highest first, for selecting among the certificates for the
+  // client's server name that have keys the client supports. Certificates with listed key types are
+  // preferred in the listed order, over certificates with other key types, which follow in the
+  // default order. Certificates with the same key type are preferred in the order they're loaded.
+  // A key type must not be listed more than once.
+  //
+  // The default order is:
+  //
+  // * ``ECDSA_P521``
+  // * ``ECDSA_P384``
+  // * ``RSA_8192``
+  // * ``RSA_4096``
+  // * ``RSA_3072``
+  // * ``ECDSA_P256``
+  // * ``ED25519``
+  // * ``OTHER``
+  // * ``RSA_2048``
+  //
+  // If empty, the default order is used when the runtime guard
+  // ``envoy.reloadable_features.tls_certificate_key_preference`` is ``true``. If not empty, the
+  // listed order is used regardless of the runtime guard.
+  repeated KeyType key_type_priority = 1
+      [(validate.rules).repeated = {items {enum {defined_only: true not_in: 0}}}];
+}

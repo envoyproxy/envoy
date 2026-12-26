@@ -314,6 +314,36 @@ common_tls_context:
   EXPECT_EQ(0, counter->value());
 }
 
+// The preferred key types of the default certificate selector must be specified and unique.
+TEST_F(SslContextImplTest, DefaultSelectorKeyTypePriority) {
+  const auto create_config = [&](absl::string_view key_type_priority) {
+    const std::string yaml = absl::StrCat(R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    custom_tls_certificate_selector:
+      name: envoy.tls.certificate_selectors.default
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_selectors.default_selector.v3.Config
+        key_type_priority: )EOF",
+                                          key_type_priority);
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+    return ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+  };
+  EXPECT_TRUE(create_config("[]").ok());
+  EXPECT_TRUE(create_config("[ECDSA_P256, RSA_2048, RSA_3072, RSA_4096, RSA_8192, ED25519, "
+                            "OTHER, ECDSA_P384, ECDSA_P521]")
+                  .ok());
+  EXPECT_EQ(create_config("[RSA_2048, ECDSA_P256, RSA_2048]").status().message(),
+            "Key type RSA_2048 is listed more than once in key_type_priority");
+  EXPECT_THROW_WITH_REGEX(create_config("[KEY_TYPE_UNSPECIFIED]").IgnoreError(), EnvoyException,
+                          "not be in list");
+}
+
 #ifndef ENVOY_SSL_OPENSSL
 // Uses BoringSSL-only ClientHello building and parsing APIs.
 namespace {
