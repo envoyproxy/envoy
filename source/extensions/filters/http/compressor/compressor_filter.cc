@@ -294,7 +294,7 @@ CompressorPerRouteFilterConfig::CompressorPerRouteFilterConfig(
 
 Http::FilterHeadersStatus CompressorFilter::decodeHeaders(Http::RequestHeaderMap& headers,
                                                           bool end_stream) {
-  const Http::HeaderEntry* accept_encoding = headers.getInline(accept_encoding_handle.handle());
+  const auto accept_encoding = headers.getInline(accept_encoding_handle.handle());
   if (accept_encoding != nullptr) {
     // Capture the value of the "Accept-Encoding" request header to use it later when making
     // decision on compressing the corresponding HTTP response.
@@ -586,7 +586,7 @@ Http::FilterTrailersStatus CompressorFilter::encodeTrailers(Http::ResponseTraile
 }
 
 bool CompressorFilter::hasCacheControlNoTransform(Http::ResponseHeaderMap& headers) const {
-  const Http::HeaderEntry* cache_control = headers.getInline(cache_control_handle.handle());
+  const auto cache_control = headers.getInline(cache_control_handle.handle());
   if (cache_control) {
     return StringUtil::caseFindToken(cache_control->value().getStringView(), ",",
                                      Http::CustomHeaders::get().CacheControlValues.NoTransform);
@@ -798,7 +798,7 @@ bool CompressorFilterConfig::DirectionConfig::isContentTypeAllowed(
     return true;
   }
 
-  const Http::HeaderEntry* content_type = headers.ContentType();
+  const auto content_type = headers.ContentType();
   if (content_type == nullptr) {
     return true;
   }
@@ -845,7 +845,7 @@ bool CompressorFilterConfig::ResponseDirectionConfig::isResponseCodeCompressible
 
 bool CompressorFilterConfig::DirectionConfig::isMinimumContentLength(
     const Http::RequestOrResponseHeaderMap& headers) const {
-  const Http::HeaderEntry* content_length = headers.ContentLength();
+  const auto content_length = headers.ContentLength();
   if (content_length != nullptr) {
     uint64_t length;
     const bool is_minimum_content_length =
@@ -860,7 +860,7 @@ bool CompressorFilterConfig::DirectionConfig::isMinimumContentLength(
 }
 
 bool CompressorFilter::isTransferEncodingAllowed(Http::RequestOrResponseHeaderMap& headers) const {
-  const Http::HeaderEntry* transfer_encoding = headers.TransferEncoding();
+  const auto transfer_encoding = headers.TransferEncoding();
   if (transfer_encoding != nullptr) {
     for (absl::string_view header_value :
          StringUtil::splitToken(transfer_encoding->value().getStringView(), ",", true)) {
@@ -907,7 +907,7 @@ void CompressorFilter::insertEnvoyCompressionStatusHeader(
 }
 
 void CompressorFilter::insertVaryHeader(Http::ResponseHeaderMap& headers) {
-  const Http::HeaderEntry* vary = headers.getInline(vary_handle.handle());
+  const auto vary = headers.getInline(vary_handle.handle());
   if (vary != nullptr) {
     if (!StringUtil::findToken(vary->value().getStringView(), ",",
                                Http::CustomHeaders::get().VaryValues.AcceptEncoding, true)) {
@@ -928,7 +928,7 @@ void CompressorFilter::insertVaryHeader(Http::ResponseHeaderMap& headers) {
 // This design attempts to stay more on the safe side by preserving weak etags and removing
 // the strong ones when disable_on_etag_header is false. Envoy does NOT re-write entity tags.
 void CompressorFilter::sanitizeEtagHeader(Http::ResponseHeaderMap& headers) {
-  const Http::HeaderEntry* etag = headers.getInline(etag_handle.handle());
+  const auto etag = headers.getInline(etag_handle.handle());
   if (etag != nullptr) {
     absl::string_view value(etag->value().getStringView());
     if (!isWeakEtag(value)) {
@@ -938,7 +938,7 @@ void CompressorFilter::sanitizeEtagHeader(Http::ResponseHeaderMap& headers) {
 }
 
 void CompressorFilter::weakenEtagHeader(Http::ResponseHeaderMap& headers) {
-  const Http::HeaderEntry* etag = headers.getInline(etag_handle.handle());
+  const auto etag = headers.getInline(etag_handle.handle());
   if (etag != nullptr) {
     absl::string_view value(etag->value().getStringView());
     if (!isWeakEtag(value)) {

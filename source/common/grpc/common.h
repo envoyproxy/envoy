@@ -236,7 +236,7 @@ public:
    *   a populated RequestNames, otherwise returns an empty optional.
    * @note The return value is only valid as long as `path` is still valid and unmodified.
    */
-  static std::optional<RequestNames> resolveServiceAndMethod(const Http::HeaderEntry* path);
+  static std::optional<RequestNames> resolveServiceAndMethod(Http::HeaderEntryOptConstRef path);
 
 private:
   static constexpr size_t MAX_GRPC_TIMEOUT_VALUE = 99999999;

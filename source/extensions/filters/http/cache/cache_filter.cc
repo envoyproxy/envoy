@@ -480,16 +480,16 @@ void CacheFilter::injectValidationHeaders(Http::RequestHeaderMap& request_header
          "injectValidationHeaders precondition unsatisfied: the "
          "CacheFilter is not validating a cache lookup result");
 
-  const Http::HeaderEntry* etag_header =
-      lookup_result_->headers_->getInline(CacheCustomHeaders::etag());
-  const Http::HeaderEntry* last_modified_header =
+  const auto etag_header = lookup_result_->headers_->getInline(CacheCustomHeaders::etag());
+  const auto last_modified_header =
       lookup_result_->headers_->getInline(CacheCustomHeaders::lastModified());
 
   if (etag_header) {
     absl::string_view etag = etag_header->value().getStringView();
     request_headers.setInline(CacheCustomHeaders::ifNoneMatch(), etag);
   }
-  if (DateUtil::timePointValid(CacheHeadersUtils::httpTime(last_modified_header))) {
+  if (last_modified_header != nullptr &&
+      DateUtil::timePointValid(CacheHeadersUtils::httpTime(last_modified_header))) {
     // Valid Last-Modified header exists.
     absl::string_view last_modified = last_modified_header->value().getStringView();
     request_headers.setInline(CacheCustomHeaders::ifModifiedSince(), last_modified);

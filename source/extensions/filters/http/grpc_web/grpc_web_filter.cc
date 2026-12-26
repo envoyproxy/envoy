@@ -69,7 +69,7 @@ bool GrpcWebFilter::isGrpcWebRequest(const Http::RequestHeaderMap& headers) {
   if (!headers.Path()) {
     return false;
   }
-  const Http::HeaderEntry* content_type = headers.ContentType();
+  const auto content_type = headers.ContentType();
   if (content_type != nullptr) {
     return gRpcWebContentTypes().count(content_type->value().getStringView()) > 0;
   }
@@ -89,7 +89,7 @@ bool GrpcWebFilter::isProtoEncodedGrpcWebResponseHeaders(
 // TODO(dio): Move this as a shared utility function.
 bool GrpcWebFilter::hasProtoEncodedGrpcWebContentType(
     const Http::RequestOrResponseHeaderMap& headers) const {
-  const Http::HeaderEntry* content_type = headers.ContentType();
+  const auto content_type = headers.ContentType();
   if (content_type != nullptr) {
     absl::string_view content_type_value = content_type->value().getStringView();
     // We ignore "parameter" value. Note that "*( ";" parameter )" indicates that there can be
@@ -376,8 +376,10 @@ void GrpcWebFilter::setupStatTracking(const Http::RequestHeaderMap& headers) {
 }
 
 void GrpcWebFilter::chargeStat(const Http::ResponseHeaderOrTrailerMap& headers) {
-  context_.chargeStat(*cluster_, Grpc::Context::Protocol::GrpcWeb, *request_stat_names_,
-                      headers.GrpcStatus());
+  if (const auto grpc_status = headers.GrpcStatus(); grpc_status != nullptr) {
+    context_.chargeStat(*cluster_, Grpc::Context::Protocol::GrpcWeb, *request_stat_names_,
+                        grpc_status);
+  }
 }
 
 } // namespace GrpcWeb

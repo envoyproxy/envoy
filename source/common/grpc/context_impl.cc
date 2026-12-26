@@ -178,7 +178,7 @@ void ContextImpl::chargeUpstreamStat(const Upstream::ClusterInfo& cluster,
 }
 
 std::optional<ContextImpl::RequestStatNames>
-ContextImpl::resolveDynamicServiceAndMethod(const Http::HeaderEntry* path) {
+ContextImpl::resolveDynamicServiceAndMethod(Http::HeaderEntryOptConstRef path) {
   std::optional<Common::RequestNames> request_names = Common::resolveServiceAndMethod(path);
 
   if (!request_names) {
@@ -194,7 +194,7 @@ ContextImpl::resolveDynamicServiceAndMethod(const Http::HeaderEntry* path) {
 }
 
 std::optional<ContextImpl::RequestStatNames>
-ContextImpl::resolveDynamicServiceAndMethodWithDotReplaced(const Http::HeaderEntry* path) {
+ContextImpl::resolveDynamicServiceAndMethodWithDotReplaced(Http::HeaderEntryOptConstRef path) {
   std::optional<Common::RequestNames> request_names = Common::resolveServiceAndMethod(path);
   if (!request_names) {
     return {};

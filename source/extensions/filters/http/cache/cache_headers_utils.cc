@@ -195,7 +195,7 @@ std::ostream& operator<<(std::ostream& os, const ResponseCacheControl& response_
   return os << "{" << absl::StrJoin(fields, ", ") << "}";
 }
 
-SystemTime CacheHeadersUtils::httpTime(const Http::HeaderEntry* header_entry) {
+SystemTime CacheHeadersUtils::httpTime(Http::HeaderEntryOptConstRef header_entry) {
   if (!header_entry) {
     return {};
   }

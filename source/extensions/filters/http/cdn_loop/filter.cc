@@ -28,7 +28,7 @@ constexpr absl::string_view LoopDetectedDetails = "cdn_loop_detected";
 Http::FilterHeadersStatus CdnLoopFilter::decodeHeaders(Http::RequestHeaderMap& headers,
                                                        bool /*end_stream*/) {
 
-  if (const Http::HeaderEntry* header_entry = headers.getInline(cdn_loop_handle.handle());
+  if (const auto header_entry = headers.getInline(cdn_loop_handle.handle());
       header_entry != nullptr) {
     if (StatusOr<int> count =
             countCdnLoopOccurrences(header_entry->value().getStringView(), cdn_id_);

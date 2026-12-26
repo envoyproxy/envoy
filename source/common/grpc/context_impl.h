@@ -50,7 +50,7 @@ public:
    *   a populated RequestStatNames, otherwise returns an empty optional.
    */
   std::optional<RequestStatNames>
-  resolveDynamicServiceAndMethod(const Http::HeaderEntry* path) override;
+  resolveDynamicServiceAndMethod(Http::HeaderEntryOptConstRef path) override;
 
   /**
    * Resolve the gRPC service and method from the HTTP2 :path header. Replace dots in the gRPC
@@ -60,7 +60,7 @@ public:
    *   a populated RequestStatNames, otherwise returns an empty optional.
    */
   std::optional<RequestStatNames>
-  resolveDynamicServiceAndMethodWithDotReplaced(const Http::HeaderEntry* path) override;
+  resolveDynamicServiceAndMethodWithDotReplaced(Http::HeaderEntryOptConstRef path) override;
 
   Stats::StatName successStatName(bool success) const { return success ? success_ : failure_; }
   Stats::StatName protocolStatName(Protocol protocol) const {
