@@ -10,6 +10,8 @@
 #include "source/common/network/listen_socket_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/network/utility.h"
+#include "source/common/runtime/extensible_runtime.h"
+#include "source/common/singleton/threadsafe_singleton.h"
 
 #include "test/mocks/common.h"
 #include "test/mocks/network/io_handle.h"
@@ -1209,6 +1211,33 @@ TEST_F(ActiveTcpListenerTest, IoHandleMergeStateIntoPopulatesStreamInfoBeforeLis
           });
 
   generic_active_listener_->onAcceptWorker(std::move(accepted_socket), false, true, {});
+}
+
+TEST_F(ActiveTcpListenerTest, ExtensibleRuntimeProviderNotifiedBeforeListenerFilters) {
+  initializeWithFilter();
+
+  auto provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  // Verify the provider is notified with the accepted socket.
+  const StreamInfo::FilterState* provider_filter_state = nullptr;
+  EXPECT_CALL(*provider_ptr, onConnectionAccepted(testing::Ref(*generic_accepted_socket_), _))
+      .WillOnce([&provider_filter_state](const Network::ConnectionSocket&,
+                                         StreamInfo::StreamInfo& stream_info) {
+        provider_filter_state = stream_info.filterState().get();
+      });
+
+  // Verify the provider is notified before listener filters, with the filter state they see.
+  EXPECT_CALL(*filter_, onAccept(_))
+      .WillOnce(
+          [&provider_filter_state](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+            EXPECT_EQ(provider_filter_state, &cb.filterState());
+            return Network::FilterStatus::Continue;
+          });
+  EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(nullptr));
+
+  generic_active_listener_->onAcceptWorker(std::move(generic_accepted_socket_), false, true, {});
 }
 
 } // namespace

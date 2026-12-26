@@ -62,5 +62,21 @@ bool requestRuntimeFeatureEnabled(const absl::Flag<bool>& flag, absl::string_vie
   return absl::GetFlag(flag);
 }
 
+void onConnectionAccepted(const Network::ConnectionSocket& socket,
+                          StreamInfo::StreamInfo& stream_info) {
+  Provider* provider = ProviderSingleton::getExisting();
+  if (provider != nullptr) {
+    provider->onConnectionAccepted(socket, stream_info);
+  }
+}
+
+void onRequestHeaders(const Http::RequestHeaderMap& request_headers,
+                      StreamInfo::StreamInfo& stream_info) {
+  Provider* provider = ProviderSingleton::getExisting();
+  if (provider != nullptr) {
+    provider->onRequestHeaders(request_headers, stream_info);
+  }
+}
+
 } // namespace ExtensibleRuntime
 } // namespace Envoy

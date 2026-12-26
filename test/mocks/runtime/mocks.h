@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string>
 
+#include "envoy/http/header_map.h"
+#include "envoy/network/listen_socket.h"
 #include "envoy/runtime/extensible_runtime.h"
 #include "envoy/runtime/runtime.h"
 #include "envoy/type/v3/percent.pb.h"
@@ -107,6 +109,12 @@ public:
               (const, override));
   MOCK_METHOD(bool, requestRuntimeFeatureEnabled,
               (absl::string_view feature, const StreamInfo::StreamInfo& stream_info),
+              (const, override));
+  MOCK_METHOD(void, onConnectionAccepted,
+              (const Network::ConnectionSocket& socket, StreamInfo::StreamInfo& stream_info),
+              (const, override));
+  MOCK_METHOD(void, onRequestHeaders,
+              (const Http::RequestHeaderMap& request_headers, StreamInfo::StreamInfo& stream_info),
               (const, override));
 };
 
