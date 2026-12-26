@@ -53,11 +53,15 @@ createTokenBucketFromAction(const RateLimitStrategy& strategy, TimeSource& time_
 
   uint64_t max_tokens = token_bucket.max_tokens();
   // Start the new token bucket with the same ratio of remaining tokens to max
-  // tokens as the existing token bucket (best effort).
-  uint64_t initial_tokens = (existing_token_bucket)
-                                ? max_tokens * (existing_token_bucket->remainingTokens() /
-                                                existing_token_bucket->maxTokens())
-                                : max_tokens;
+  // tokens as the existing token bucket (best effort). An existing bucket with
+  // max_tokens of 0 has no ratio to carry over and allowed nothing, so start empty.
+  double fill_ratio = 1.0;
+  if (existing_token_bucket != nullptr) {
+    fill_ratio = existing_token_bucket->maxTokens() > 0
+                     ? existing_token_bucket->remainingTokens() / existing_token_bucket->maxTokens()
+                     : 0.0;
+  }
+  const uint64_t initial_tokens = static_cast<uint64_t>(max_tokens * fill_ratio);
   return std::make_shared<AtomicTokenBucketImpl>(max_tokens, time_source, fill_rate_per_sec,
                                                  initial_tokens);
 }

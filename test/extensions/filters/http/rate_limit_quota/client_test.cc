@@ -141,6 +141,8 @@ protected:
   std::chrono::milliseconds action_ttl = std::chrono::milliseconds(action_ttl_secs * 1000);
   uint64_t fallback_ttl_secs = 300;
   std::chrono::milliseconds fallback_ttl = std::chrono::milliseconds(fallback_ttl_secs * 1000);
+  // Slow enough that a token bucket doesn't refill during a test.
+  std::chrono::seconds slow_fill_interval = std::chrono::hours(24);
   BucketAction default_allow_action;
   BucketAction default_deny_action;
 
@@ -231,6 +233,27 @@ protected:
     action.mutable_quota_assignment_action()->mutable_assignment_time_to_live()->set_seconds(
         action_ttl_secs);
     return action;
+  }
+
+  // Creates the sample bucket and assigns `assignment` to it.
+  void createBucketAndAssign(const BucketAction& default_action,
+                             std::unique_ptr<RateLimitStrategy> fallback_action,
+                             const BucketAction& assignment) {
+    EXPECT_CALL(mock_stream_client->stream_, sendMessageRaw_(_, false));
+    cb_ptr_->expectBuckets({sample_id_hash_});
+    global_client_->createBucket(
+        /*bucket_id=*/sample_bucket_id_,
+        /*id=*/sample_id_hash_,
+        /*default_bucket_action=*/default_action,
+        /*fallback_action=*/std::move(fallback_action),
+        /*fallback_ttl=*/fallback_ttl,
+        /*initial_request_allowed=*/true);
+    cb_ptr_->waitForExpectedBuckets();
+
+    RateLimitQuotaResponsePtr response = std::make_unique<RateLimitQuotaResponse>();
+    response->add_bucket_action()->CopyFrom(assignment);
+    global_client_->onReceiveMessage(std::move(response));
+    waitForNotification(cb_ptr_->response_processed);
   }
 
   BucketAction buildAbandonAction(const BucketId& bucket_id) {
@@ -912,6 +935,80 @@ TEST_F(GlobalClientTest, TestTokenBucketDefaultActionAfterFallbackExpires) {
   EXPECT_FALSE(bucket->cached_action);
   ASSERT_TRUE(bucket->token_bucket_limiter);
   EXPECT_EQ(bucket->token_bucket_limiter->maxTokens(), max_tokens);
+}
+
+// An expired token bucket assignment carries its fill level over to the bucket's default token
+// bucket.
+TEST_F(GlobalClientTest, TestTokenBucketDefaultActionKeepsExpiredAssignmentFillLevel) {
+  mock_stream_client->expectStreamCreation(1);
+  mock_stream_client->expectTimerCreations(reporting_interval_, action_ttl, 1);
+  createBucketAndAssign(
+      /*default_action=*/buildTokenBucketAction(sample_bucket_id_, 42, 1, slow_fill_interval),
+      /*fallback_action=*/nullptr,
+      /*assignment=*/buildTokenBucketAction(sample_bucket_id_, 100, 1, slow_fill_interval));
+
+  std::shared_ptr<CachedBucket> bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket->token_bucket_limiter);
+  EXPECT_EQ(bucket->token_bucket_limiter->consume(75, false), 75);
+  RateLimitTestClient::assertMockTimer(bucket->action_expiration_timer.get())->invokeCallback();
+  waitForNotification(cb_ptr_->action_expired);
+
+  bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  EXPECT_FALSE(bucket->cached_action);
+  ASSERT_TRUE(bucket->token_bucket_limiter);
+  // A quarter of 42, rounded down.
+  EXPECT_NEAR(bucket->token_bucket_limiter->remainingTokens(), 10, 0.01);
+}
+
+// An expired token bucket fallback carries its fill level over to the bucket's default token
+// bucket.
+TEST_F(GlobalClientTest, TestTokenBucketDefaultActionKeepsExpiredFallbackFillLevel) {
+  mock_stream_client->expectStreamCreation(1);
+  mock_stream_client->expectTimerCreations(reporting_interval_, action_ttl, 1, fallback_ttl, 1);
+  createBucketAndAssign(
+      /*default_action=*/buildTokenBucketAction(sample_bucket_id_, 42, 1, slow_fill_interval),
+      /*fallback_action=*/
+      std::make_unique<RateLimitStrategy>(buildTokenBucketStrategy(100, 1, slow_fill_interval)),
+      /*assignment=*/buildBlanketAction(sample_bucket_id_, false));
+
+  std::shared_ptr<CachedBucket> bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  RateLimitTestClient::assertMockTimer(bucket->action_expiration_timer.get())->invokeCallback();
+  waitForNotification(cb_ptr_->action_expired);
+
+  bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket->token_bucket_limiter);
+  EXPECT_EQ(bucket->token_bucket_limiter->consume(75, false), 75);
+  RateLimitTestClient::assertMockTimer(bucket->fallback_expiration_timer.get())->invokeCallback();
+  waitForNotification(cb_ptr_->fallback_expired);
+
+  bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  EXPECT_FALSE(bucket->cached_action);
+  ASSERT_TRUE(bucket->token_bucket_limiter);
+  // A quarter of 42, rounded down.
+  EXPECT_NEAR(bucket->token_bucket_limiter->remainingTokens(), 10, 0.01);
+}
+
+// An assignment with max_tokens of 0 rejects everything and has no fill ratio to carry over, so the
+// default token bucket starts empty when it expires.
+TEST_F(GlobalClientTest, TestTokenBucketDefaultActionStartsEmptyAfterZeroMaxTokens) {
+  mock_stream_client->expectStreamCreation(1);
+  mock_stream_client->expectTimerCreations(reporting_interval_, action_ttl, 1);
+  createBucketAndAssign(
+      /*default_action=*/buildTokenBucketAction(sample_bucket_id_, 42, 1, slow_fill_interval),
+      /*fallback_action=*/nullptr,
+      /*assignment=*/buildTokenBucketAction(sample_bucket_id_, 0, 1, slow_fill_interval));
+
+  std::shared_ptr<CachedBucket> bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket->token_bucket_limiter);
+  EXPECT_EQ(bucket->token_bucket_limiter->maxTokens(), 0);
+  RateLimitTestClient::assertMockTimer(bucket->action_expiration_timer.get())->invokeCallback();
+  waitForNotification(cb_ptr_->action_expired);
+
+  bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  EXPECT_FALSE(bucket->cached_action);
+  ASSERT_TRUE(bucket->token_bucket_limiter);
+  EXPECT_EQ(bucket->token_bucket_limiter->maxTokens(), 42);
+  EXPECT_NEAR(bucket->token_bucket_limiter->remainingTokens(), 0, 0.01);
 }
 
 // Expect assignments that don't match to any cached buckets to be dropped from
