@@ -1,8 +1,13 @@
 #include <gtest/gtest.h>
+#include <openssl/asn1.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include <time.h>
+
+#include "certs/root_ca_cert.pem.h"
 #include "certs/server_1_cert.pem.h"
 #include "crypto/test/test_util.h"
 
@@ -130,4 +135,93 @@ TEST(X509Test, test_X509_chain_up_ref) {
   sk_X509_pop_free(chain.release(), X509_free);
   EXPECT_NE(nullptr, X509_get_subject_name(sk_X509_value(copy.get(), 0)));
   sk_X509_pop_free(copy.release(), X509_free);
+}
+
+TEST(X509Test, test_X509_cmp_current_time) {
+  const time_t now = time(nullptr);
+
+  // Times two hours either side of now, well away from any boundary.
+  ASN1_TIME* past = ASN1_TIME_set(nullptr, now - 2 * 60 * 60);
+  ASN1_TIME* future = ASN1_TIME_set(nullptr, now + 2 * 60 * 60);
+  ASSERT_TRUE(past);
+  ASSERT_TRUE(future);
+
+  EXPECT_GT(0, X509_cmp_current_time(past));
+  EXPECT_LT(0, X509_cmp_current_time(future));
+
+  ASN1_TIME_free(past);
+  ASN1_TIME_free(future);
+}
+
+TEST(X509Test, test_X509_VERIFY_PARAM_set_time) {
+  bssl::UniquePtr<BIO> bio{BIO_new_mem_buf(server_1_cert_pem_str, strlen(server_1_cert_pem_str))};
+  ASSERT_TRUE(bio);
+  bssl::UniquePtr<X509> cert{PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)};
+  ASSERT_TRUE(cert);
+
+  bssl::UniquePtr<BIO> ca_bio{BIO_new_mem_buf(root_ca_cert_pem_str, strlen(root_ca_cert_pem_str))};
+  ASSERT_TRUE(ca_bio);
+  bssl::UniquePtr<X509> ca{PEM_read_bio_X509(ca_bio.get(), nullptr, nullptr, nullptr)};
+  ASSERT_TRUE(ca);
+
+  // server_1_cert is valid 2025-06-16 to 2027-06-16.
+  const time_t kValidTime = 1767225600;   // 2026-01-01T00:00:00Z
+  const time_t kExpiredTime = 1830297600; // 2028-01-01T00:00:00Z
+
+  // Also exercise the same setter on an SSL_CTX's param, the way Envoy's
+  // SPIFFE validator pins the verification time.
+  {
+    bssl::UniquePtr<SSL_CTX> ssl_ctx{SSL_CTX_new(TLS_method())};
+    ASSERT_TRUE(ssl_ctx);
+    X509_VERIFY_PARAM* ssl_param{SSL_CTX_get0_param(ssl_ctx.get())};
+    ASSERT_TRUE(ssl_param);
+    X509_VERIFY_PARAM_set_time(ssl_param, kValidTime);
+  }
+
+  // The pinned time takes effect: within validity the chain verifies, past
+  // the notAfter date it does not.
+  auto verify_at = [&](time_t t) -> int {
+    bssl::UniquePtr<X509_STORE> store{X509_STORE_new()};
+    EXPECT_TRUE(store);
+    EXPECT_EQ(1, X509_STORE_add_cert(store.get(), ca.get()));
+    X509_VERIFY_PARAM* param{X509_STORE_get0_param(store.get())};
+    EXPECT_TRUE(param);
+    X509_VERIFY_PARAM_set_time(param, t);
+    X509_VERIFY_PARAM_set_flags(param, 0x2); // X509_V_FLAG_USE_CHECK_TIME
+
+    bssl::UniquePtr<X509_STORE_CTX> cctx{X509_STORE_CTX_new()};
+    EXPECT_TRUE(cctx);
+    EXPECT_EQ(1, X509_STORE_CTX_init(cctx.get(), store.get(), cert.get(), nullptr));
+    return X509_verify_cert(cctx.get());
+  };
+
+  EXPECT_EQ(1, verify_at(kValidTime));
+  EXPECT_EQ(0, verify_at(kExpiredTime));
+}
+
+TEST(X509Test, test_X509_CRL_digest) {
+  static const char crl_pem[] = R"(
+-----BEGIN X509 CRL-----
+MIGVMD0wCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwEVGVzdBcNMjYxMjE4MTgyNjM4
+WhgPMjEyNjExMjQxODI2MzhaMAoGCCqGSM49BAMCA0gAMEUCIEBKbIG0yae4QLWO
+cATOPq+wRTUP+9ESeJGhOiyoDbXcAiEAp4/yGHk9Y9rvhFpM+Fen45OrIHvzYkOy
+qSBPk4BsiMw=
+-----END X509 CRL-----
+)";
+  bssl::UniquePtr<BIO> bio{BIO_new_mem_buf(crl_pem, strlen(crl_pem))};
+  ASSERT_TRUE(bio);
+  bssl::UniquePtr<X509_CRL> crl{PEM_read_bio_X509_CRL(bio.get(), nullptr, nullptr, nullptr)};
+  ASSERT_TRUE(crl);
+
+  uint8_t buf[EVP_MAX_MD_SIZE];
+  unsigned len;
+  ASSERT_EQ(1, X509_CRL_digest(crl.get(), EVP_sha256(), buf, &len));
+  ASSERT_EQ(32, len);
+
+  // The digest is deterministic for a fixed CRL.
+  uint8_t buf2[EVP_MAX_MD_SIZE];
+  unsigned len2;
+  ASSERT_EQ(1, X509_CRL_digest(crl.get(), EVP_sha256(), buf2, &len2));
+  ASSERT_EQ(len, len2);
+  EXPECT_EQ(Bytes(buf, len), Bytes(buf2, len2));
 }
