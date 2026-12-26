@@ -7,6 +7,7 @@
 #include "envoy/event/file_event.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/cleanup.h"
 #include "source/common/common/logger.h"
 #include "source/common/common/random_generator.h"
 #include "source/common/runtime/runtime_features.h"
@@ -308,32 +309,119 @@ UpstreamSocketManager::getConnectionSocket(const std::string& node_id) {
   ENVOY_LOG(trace, "reverse_tunnel: found {} sockets for node: {}.", node_sockets_it->second.size(),
             node_id);
 
-  // Fetch the socket from the accepted_reverse_connections_ and remove it from the list.
-  Network::ConnectionSocketPtr socket(std::move(node_sockets_it->second.front()));
-  node_sockets_it->second.pop_front();
-
-  const int fd = socket->ioHandle().fdDoNotUse();
-  if (counted_idle_fds_.erase(fd) != 0) {
-    decrementIdleCount(node_id);
-  }
-  if (auto* extension = getUpstreamExtension()) {
-    extension->updateIdleSocketStats(
-        cluster_id, false /* increment */, tenant_isolation_enabled_,
-        /*emit_detailed_stats=*/!skip_detailed_stats_fds_.contains(fd));
-  }
-  const std::string& remoteConnectionKey =
-      socket->connectionInfoProvider().remoteAddress()->asString();
-
+  // Take the oldest socket of the node.
+  auto& sockets = node_sockets_it->second;
+  const Network::ConnectionSocketPtr& front = sockets.front();
   ENVOY_LOG(debug,
             "reverse_tunnel: reverse connection socket found. fd: {} connection key: {} "
             "node: {} cluster: {}.",
-            fd, remoteConnectionKey, node_id, cluster_id);
+            front->ioHandle().fdDoNotUse(),
+            front->connectionInfoProvider().remoteAddress()->asString(), node_id, cluster_id);
+  return checkOutSocket(node_id, sockets, sockets.begin(), false /* onboarded */);
+}
 
+TunnelOnboardingResult UpstreamSocketManager::onboardSocket(const int fd,
+                                                            TunnelOnboarding& onboarding) {
+  // A call that the pool's connect reaches inside another would take the other call's slot.
+  if (onboarding_slot_.has_value()) {
+    ENVOY_LOG(debug,
+              "reverse_tunnel: onboarding already runs on this worker; not onboarding fd {}.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
+  const auto node_it = fd_to_node_map_.find(fd);
+  const auto response_timer_it = fd_to_timer_map_.find(fd);
+  // A socket is parked once its read event and send timer exist, which addConnectionSocket()
+  // creates after its setup log.
+  if (node_it == fd_to_node_map_.end() || !fd_to_socket_it_map_.contains(fd) ||
+      response_timer_it == fd_to_timer_map_.end() || !fd_to_event_map_.contains(fd) ||
+      !fd_to_ping_send_timer_map_.contains(fd)) {
+    ENVOY_LOG(debug, "reverse_tunnel: fd {} is not a parked socket; not onboarding it.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
+  if (fd == fd_in_ping_read_) {
+    ENVOY_LOG(debug, "reverse_tunnel: fd {} is in its own read event; not onboarding it.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
+  if (draining_fds_.contains(fd)) {
+    ENVOY_LOG(debug, "reverse_tunnel: fd {} is draining; not onboarding it.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
+  // The rest of a partly read response would reach the pool's codec.
+  if (response_timer_it->second->enabled() || fd_to_ping_misses_.contains(fd) ||
+      fd_to_unanswered_pings_.contains(fd) || fd_to_partial_ping_.contains(fd)) {
+    ENVOY_LOG(debug, "reverse_tunnel: fd {} has a ping unanswered or missed; not onboarding it.",
+              fd);
+    return TunnelOnboardingResult::NotParked;
+  }
+  // Copied, since the call can close the socket and erase its entry.
+  const std::string node_id = node_it->second;
+
+  onboarding_slot_.emplace(OnboardingSlot{fd});
+  Cleanup disarm_slot([this]() { onboarding_slot_.reset(); });
+  const TunnelOnboardingResult result = onboarding.onboardTunnel(node_id);
+  if (!onboarding_slot_->taken) {
+    // A connection the pool opened without the socket fails its connect.
+    return result == TunnelOnboardingResult::Onboarded ? TunnelOnboardingResult::ConnectFailed
+                                                       : result;
+  }
+  return result == TunnelOnboardingResult::Onboarded ? result
+                                                     : TunnelOnboardingResult::ConnectFailed;
+}
+
+Network::ConnectionSocketPtr
+UpstreamSocketManager::takeOnboardingSocket(const std::string& node_id) {
+  if (!onboarding_slot_.has_value() || onboarding_slot_->fd < 0) {
+    return nullptr;
+  }
+  const int fd = onboarding_slot_->fd;
+  Cleanup empty_slot([this]() { onboarding_slot_->fd = -1; });
+
+  // The socket may have closed since onboardSocket() checked it, and a host of another node must
+  // never take it.
+  const auto node_it = fd_to_node_map_.find(fd);
+  const auto socket_it = fd_to_socket_it_map_.find(fd);
+  if (node_it == fd_to_node_map_.end() || node_it->second != node_id ||
+      socket_it == fd_to_socket_it_map_.end()) {
+    ENVOY_LOG(debug, "reverse_tunnel: onboarding slot holds no parked socket of node {}.", node_id);
+    return nullptr;
+  }
+  auto sockets_it = accepted_reverse_connections_.find(node_id);
+  ASSERT(sockets_it != accepted_reverse_connections_.end());
+  onboarding_slot_->taken = true;
+  return checkOutSocket(node_id, sockets_it->second, socket_it->second, true /* onboarded */);
+}
+
+Network::ConnectionSocketPtr UpstreamSocketManager::checkOutSocket(
+    const std::string& node_id, std::list<Network::ConnectionSocketPtr>& sockets,
+    std::list<Network::ConnectionSocketPtr>::iterator socket_it, const bool onboarded) {
+  Network::ConnectionSocketPtr socket(std::move(*socket_it));
+  sockets.erase(socket_it);
+
+  const int fd = socket->ioHandle().fdDoNotUse();
+  // An onboarded socket stays counted until it closes, so a redial still lands on the worker
+  // short of tunnels for its node.
+  if (!onboarded && counted_idle_fds_.erase(fd) != 0) {
+    decrementIdleCount(node_id);
+  }
+  // Both kinds of checkout leave the idle pool, so both leave the idle gauge, under the node's
+  // record the gauge rose under. A reference, since this runs on every checkout.
+  if (auto* extension = getUpstreamExtension()) {
+    const auto cluster_it = node_to_cluster_map_.find(node_id);
+    if (cluster_it != node_to_cluster_map_.end()) {
+      extension->updateIdleSocketStats(
+          cluster_it->second, false /* increment */, tenant_isolation_enabled_,
+          /*emit_detailed_stats=*/!skip_detailed_stats_fds_.contains(fd));
+    }
+  }
+
+  // The read event's callback refers to the list entry erased above.
   fd_to_event_map_.erase(fd);
   fd_to_timer_map_.erase(fd);
   fd_to_ping_send_timer_map_.erase(fd);
   fd_to_ping_interval_map_.erase(fd);
   fd_to_ping_misses_.erase(fd);
+  fd_to_unanswered_pings_.erase(fd);
+  fd_to_partial_ping_.erase(fd);
   fd_to_socket_it_map_.erase(fd);
 
   auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -342,14 +430,17 @@ UpstreamSocketManager::getConnectionSocket(const std::string& node_id) {
     if (auto extension = getUpstreamExtension()) {
       extension->emitSyntheticLifecycleLog(
           kLifecycleEventSocketHandoff, lifecycle_it->second, dispatcher_.timeSource(),
-          AccessLog::AccessLogType::UpstreamPoolReady, kLifecycleHandoffKindPoolToUpstream);
+          AccessLog::AccessLogType::UpstreamPoolReady,
+          onboarded ? kLifecycleHandoffKindOnboarded : kLifecycleHandoffKindPoolToUpstream);
     }
   }
 
-  auto start_time = findStartTime(fd);
-  auto extension = getUpstreamExtension();
-  if (extension && start_time.has_value()) {
-    extension->updateUpgradeTime(*start_time, dispatcher_.timeSource().monotonicTime());
+  if (!onboarded) {
+    auto start_time = findStartTime(fd);
+    auto extension = getUpstreamExtension();
+    if (extension && start_time.has_value()) {
+      extension->updateUpgradeTime(*start_time, dispatcher_.timeSource().monotonicTime());
+    }
   }
   fd_to_start_time_map_.erase(fd);
 
@@ -534,6 +625,8 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
   fd_to_node_map_.erase(fd);
   fd_to_cluster_map_.erase(fd);
   fd_to_ping_misses_.erase(fd);
+  fd_to_unanswered_pings_.erase(fd);
+  fd_to_partial_ping_.erase(fd);
 
   // Decrement the active FD counter for the node.
   auto count_it = node_to_active_fd_count_.find(node_id);
@@ -552,6 +645,11 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
     extension->reportDisconnection(node_id, cluster_id, fd);
   }
 
+  // An idle socket and an onboarded one hold a rebalance count until they close.
+  if (counted_idle_fds_.erase(fd) != 0) {
+    decrementIdleCount(node_id);
+  }
+
   // Determine if this is an idle or used socket via O(1) iterator lookup.
   auto socket_it = fd_to_socket_it_map_.find(fd);
   if (socket_it != fd_to_socket_it_map_.end()) {
@@ -561,9 +659,6 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
     ::shutdown(fd, ENVOY_SHUT_RDWR);
     accepted_reverse_connections_[node_id].erase(socket_it->second);
     fd_to_socket_it_map_.erase(socket_it);
-    if (counted_idle_fds_.erase(fd) != 0) {
-      decrementIdleCount(node_id);
-    }
     if (extension != nullptr) {
       extension->updateIdleSocketStats(
           getClusterForNode(node_id), false /* increment */, tenant_isolation_enabled_,
@@ -671,6 +766,12 @@ void UpstreamSocketManager::cleanStaleNodeEntry(const std::string& node_id) {
 
 void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   const int fd = io_handle.fdDoNotUse();
+  // The hand-off removes this socket's read event and per-fd state, so onboarding refuses the
+  // socket until this read is done with them.
+  const int previous_fd_in_ping_read = fd_in_ping_read_;
+  fd_in_ping_read_ = fd;
+  Cleanup restore_fd_in_ping_read(
+      [this, previous_fd_in_ping_read]() { fd_in_ping_read_ = previous_fd_in_ping_read; });
   // An emulated edge event drops Read each time it fires, and nothing else re-registers this
   // event, so re-register it after each read that leaves the socket open. The lookup skips a
   // socket a miss just closed. This is a no-op on native edge.
@@ -680,11 +781,25 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
     }
   };
 
+  const uint64_t ping_size = ReverseConnectionUtility::PING_MESSAGE.size();
   Buffer::OwnedImpl buffer;
-  const auto ping_size =
-      ::Envoy::Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::PING_MESSAGE
-          .size();
-  Api::IoCallUint64Result result = io_handle.read(buffer, std::make_optional(ping_size));
+  if (auto partial_it = fd_to_partial_ping_.find(fd); partial_it != fd_to_partial_ping_.end()) {
+    buffer.add(partial_it->second);
+    fd_to_partial_ping_.erase(partial_it);
+  }
+  // Responses that arrive together raise one edge event, so one read takes all of them, up to far
+  // more than a socket is sent pings for. A native edge raises no event for bytes left past the
+  // cap, so they wait for the next bytes to arrive.
+  constexpr uint64_t kMaxPingReadBytes = 16 * 1024;
+  Api::IoCallUint64Result result = io_handle.read(buffer, std::make_optional(kMaxPingReadBytes));
+  // An edge raised by bytes an earlier read already took finds nothing to read.
+  if (result.wouldBlock()) {
+    if (buffer.length() > 0) {
+      fd_to_partial_ping_[fd] = buffer.toString();
+    }
+    rearm_read_event();
+    return;
+  }
   if (!result.ok()) {
     ENVOY_LOG(debug, "reverse_tunnel: Read error on FD: {}: error - {}", fd,
               result.err_->getErrorDetails());
@@ -708,38 +823,67 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
     return;
   }
 
-  if (result.return_value_ < ping_size) {
+  using RpingPrefixMatch = ReverseConnectionUtility::RpingPrefixMatch;
+  uint64_t responses = 0;
+  RpingPrefixMatch match = RpingPrefixMatch::PartialPrefix;
+  while (buffer.length() > 0) {
+    const uint64_t front_size = std::min(buffer.length(), ping_size);
+    match = ReverseConnectionUtility::classifyRpingPrefix(
+        absl::string_view(static_cast<const char*>(buffer.linearize(front_size)), front_size));
+    if (match != RpingPrefixMatch::Complete) {
+      break;
+    }
+    buffer.drain(ping_size);
+    ++responses;
+  }
+  if (responses > 0) {
+    ENVOY_LOG(trace, "reverse_tunnel: received {} ping responses. fd: {}.", responses, fd);
+    fd_to_timer_map_[fd]->disableTimer();
+    // Reset miss counter on success, unless unexpected bytes follow in this read, so a peer that
+    // pads every response still reaches the threshold.
+    if (match != RpingPrefixMatch::NotRping) {
+      fd_to_ping_misses_.erase(fd);
+    }
+    if (auto unanswered_it = fd_to_unanswered_pings_.find(fd);
+        unanswered_it != fd_to_unanswered_pings_.end()) {
+      if (unanswered_it->second <= responses) {
+        fd_to_unanswered_pings_.erase(unanswered_it);
+      } else {
+        unanswered_it->second -= responses;
+      }
+    }
+    if (auto* ext = getUpstreamExtension()) {
+      auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
+      if (lifecycle_it != fd_to_lifecycle_info_.end()) {
+        ext->emitSyntheticLifecycleLog(kLifecycleEventIdlePingAck, lifecycle_it->second,
+                                       dispatcher_.timeSource(),
+                                       AccessLog::AccessLogType::TcpUpstreamConnected);
+      }
+    }
+  }
+  if (match == RpingPrefixMatch::NotRping) {
+    ENVOY_LOG(debug, "reverse_tunnel: response is not RPING. fd: {}.", fd);
+    // Treat as a miss, after the whole responses before it; do not immediately kill unless
+    // threshold crossed. Nothing after the bytes can be read as a response, so the rest of the
+    // read goes with them.
+    onPingMiss(fd, true /* unexpected_data */);
+    rearm_read_event();
+    return;
+  }
+  if (buffer.length() > 0) {
+    fd_to_partial_ping_[fd] = buffer.toString();
+  }
+  if (responses == 0) {
     ENVOY_LOG(debug, "reverse_tunnel: FD: {}: no complete ping data yet", fd);
     rearm_read_event();
     return;
   }
 
-  const char* data = static_cast<const char*>(buffer.linearize(ping_size));
-  absl::string_view view{data, static_cast<size_t>(ping_size)};
-  if (!::Envoy::Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::isPingMessage(
-          view)) {
-    ENVOY_LOG(debug, "reverse_tunnel: response is not RPING. fd: {}.", fd);
-    // Treat as a miss; do not immediately kill unless threshold crossed.
-    onPingMiss(fd, true /* unexpected_data */);
-    rearm_read_event();
-    return;
-  }
-  ENVOY_LOG(trace, "reverse_tunnel: received ping response. fd: {}.", fd);
-  fd_to_timer_map_[fd]->disableTimer();
-  // Reset miss counter on success.
-  fd_to_ping_misses_.erase(fd);
-
-  if (auto* ext = getUpstreamExtension()) {
-    auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
-    if (lifecycle_it != fd_to_lifecycle_info_.end()) {
-      ext->emitSyntheticLifecycleLog(kLifecycleEventIdlePingAck, lifecycle_it->second,
-                                     dispatcher_.timeSource(),
-                                     AccessLog::AccessLogType::TcpUpstreamConnected);
-    }
-  }
-
   // Re-arm the per-connection send timer with jitter.
   rearmPingSendTimer(fd);
+  // Nothing below reads the socket's per-fd state but the re-arm's lookup, which skips an erased
+  // event, so onboarding on an answered ping can hand the socket over from here.
+  fd_in_ping_read_ = previous_fd_in_ping_read;
   rearm_read_event();
 }
 
@@ -790,6 +934,7 @@ void UpstreamSocketManager::sendPingForConnection(int fd) {
       }
     }
   }
+  ++fd_to_unanswered_pings_[fd];
 
   if (auto* ext = getUpstreamExtension()) {
     auto lifecycle_it = fd_to_lifecycle_info_.find(fd);

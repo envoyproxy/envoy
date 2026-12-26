@@ -20,6 +20,7 @@
 #include "source/common/upstream/cluster_factory_impl.h"
 #include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
+#include "source/extensions/bootstrap/reverse_tunnel/common/tunnel_onboarding.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor_extension.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/upstream_socket_manager.h"
@@ -155,7 +156,10 @@ public:
   // without creating load-balanced hosts.
   std::vector<Upstream::AdminEndpointProvider::AdminEndpoint> adminEndpoints() const override;
 
-  class LoadBalancer : public Upstream::LoadBalancer {
+  // The per-worker load balancer, which is also the worker's onboarding entry, since a caller on a
+  // worker reaches it through that worker's thread local cluster and it keeps the cluster alive.
+  class LoadBalancer : public Upstream::LoadBalancer,
+                       public BootstrapReverseConnection::TunnelOnboarding {
   public:
     LoadBalancer(const std::shared_ptr<RevConCluster>& parent) : parent_(parent) {}
 
@@ -163,6 +167,10 @@ public:
     // The request MUST provide a host identifier via dynamic metadata populated by a matcher
     // action. No header or authority/SNI fallbacks are used.
     Upstream::HostSelectionResponse chooseHost(Upstream::LoadBalancerContext* context) override;
+
+    // BootstrapReverseConnection::TunnelOnboarding.
+    BootstrapReverseConnection::TunnelOnboardingResult
+    onboardTunnel(const std::string& node_id) override;
 
     // Virtual functions that are not supported by our custom load-balancer.
     Upstream::HostConstSharedPtr peekAnotherHost(Upstream::LoadBalancerContext*) override {
@@ -181,6 +189,9 @@ public:
     }
 
   private:
+    // Posts addPendingHosts() to the main thread, unless the cluster is gone by then.
+    void postAddPendingHosts();
+
     const std::shared_ptr<RevConCluster> parent_;
   };
 
@@ -213,10 +224,19 @@ private:
     explicit HostEntry(Upstream::HostSharedPtr host) : host_(std::move(host)) {}
 
     const Upstream::HostSharedPtr host_;
-    // Set when the host is created and when chooseHost() returns it, and cleared by cleanup(). A
-    // host chosen since the last round stays one more round, since the worker that chose it may
-    // not have taken its connection pool's handle on it yet, as in OriginalDstCluster.
+    // Set when the host is created, when chooseHost() returns it and when onboarding finds it, and
+    // cleared by cleanup(). A host chosen since the last round stays one more round, since the
+    // worker that chose it may not have taken its connection pool's handle on it yet, as in
+    // OriginalDstCluster.
     std::atomic<bool> chosen_{true};
+    // The rest are guarded by the writer lock. Set while the host counts against the onboarding
+    // host bound.
+    bool onboarding_counted_{false};
+    // Set once an onboarding call opens a connection to the host, which keeps it counted until
+    // cleanup() removes it.
+    bool onboarded_{false};
+    // Onboarding calls between counting the host and learning their result.
+    uint32_t onboardings_in_flight_{0};
   };
 
   // Periodically removes the stale hosts from host_map_ and adds the queued ones.
@@ -227,11 +247,38 @@ private:
   Upstream::HostSelectionResponse checkAndCreateHost(absl::string_view host_id,
                                                      bool& post_add_pending_hosts);
 
+  // Returns node_id's host and marks it chosen, or nullptr if there is none.
+  Upstream::HostSharedPtr findHost(absl::string_view node_id)
+      ABSL_SHARED_LOCKS_REQUIRED(host_map_lock_);
+
+  // Creates node_id's host and queues it for the priority set. Sets post_add_pending_hosts when
+  // the caller must post addPendingHosts() to the main thread.
+  Upstream::HostSharedPtr
+  createHost(const std::string& node_id,
+             BootstrapReverseConnection::UpstreamSocketManager& socket_manager,
+             bool& post_add_pending_hosts) ABSL_EXCLUSIVE_LOCKS_REQUIRED(host_map_lock_);
+
+  // Opens one idle connection to node_id's host for its parked tunnel. Called on the tunnel's
+  // worker. Sets post_add_pending_hosts as createHost() does.
+  BootstrapReverseConnection::TunnelOnboardingResult onboardTunnel(const std::string& node_id,
+                                                                   bool& post_add_pending_hosts);
+
+  // Opens one idle connection in host's default-priority pool, and deletes the pool if a refusal
+  // leaves it empty.
+  BootstrapReverseConnection::TunnelOnboardingResult
+  openIdleConnection(Upstream::ThreadLocalCluster& thread_local_cluster,
+                     const Upstream::HostSharedPtr& host);
+
   // Adds every host queued in pending_hosts_ to the priority set in one update.
   void addPendingHosts();
 
   // Get the upstream socket manager from the thread-local registry.
   BootstrapReverseConnection::UpstreamSocketManager* getUpstreamSocketManager() const;
+
+  // The calling worker's socket manager, or nullptr if the bootstrap extension has none here.
+  // Unlike getUpstreamSocketManager(), it does not assert one exists, since a call to onboard made
+  // off a worker, against its contract, must refuse rather than assert.
+  BootstrapReverseConnection::UpstreamSocketManager* localSocketManager() const;
 
   // Get the process-wide acceptor extension (for cross-worker stats). Returns nullptr if the
   // bootstrap extension is not configured. Safe to call from the main/admin thread (does not
@@ -242,6 +289,9 @@ private:
   void startPreInit() override { onPreInitComplete(); }
 
   Event::Dispatcher& dispatcher_;
+  Upstream::ClusterManager& cluster_manager_;
+  // Set by the opt-in, whose shape the factory checked at load.
+  const bool onboarding_;
   std::chrono::milliseconds cleanup_interval_;
   Event::TimerPtr cleanup_timer_;
   Stats::Counter* upstream_rq_all_tunnels_draining_{nullptr};
@@ -253,6 +303,10 @@ private:
   // the priority set or here, and the first host queued after the queue empties posts
   // addPendingHosts(), so the hosts created before it runs share one update.
   Upstream::HostVector pending_hosts_ ABSL_GUARDED_BY(host_map_lock_);
+  // Hosts in host_map_ with onboarding_counted_ set. Onboarding counts a host before it opens the
+  // host's first connection, and gives the count back only when no call for the host opened a
+  // connection or still may, so the bound holds exactly across workers.
+  uint64_t onboarded_hosts_ ABSL_GUARDED_BY(host_map_lock_){0};
   // Formatter for computing host identifier from request context.
   Envoy::Formatter::FormatterPtr host_id_formatter_;
   // Optional formatter for computing tenant identifier from request context.
@@ -271,6 +325,16 @@ public:
 
 private:
   friend class ReverseConnectionClusterTest;
+
+  // Refuse an onboarding cluster whose shape splits, drains, retires or evicts the pool onboarding
+  // fills, closes its connections or leaves it unbounded: from the proto before the cluster is
+  // built, and from the resolved info after.
+  static absl::Status validateOnboardingProto(
+      const envoy::config::cluster::v3::Cluster& cluster,
+      const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config);
+  static absl::Status validateOnboardingInfo(const envoy::config::cluster::v3::Cluster& cluster,
+                                             const Upstream::ClusterInfo& info);
+
   absl::StatusOr<
       std::pair<Upstream::ClusterImplBaseSharedPtr, Upstream::ThreadAwareLoadBalancerPtr>>
   createClusterWithConfig(

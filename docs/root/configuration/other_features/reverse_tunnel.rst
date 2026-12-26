@@ -217,9 +217,9 @@ The lifecycle logger emits the following event names:
 **Idle-phase ping events** (emitted while the socket is idle in the cache):
 
 * ``idle_ping_sent`` – an ``RPING`` probe was sent to verify the idle connection is alive.
-* ``idle_ping_ack`` – the peer acknowledged the ``RPING``.
+* ``idle_ping_ack`` – a read held one or more whole ``RPING`` acknowledgements.
 * ``idle_ping_miss`` – no ``RPING`` acknowledgement was received within the expected window, or a
-  read of five bytes was not ``RPING``.
+  read held bytes that are not ``RPING``.
 * ``idle_ping_timeout`` – the idle connection is being closed because it reached
   ``ping_failure_threshold`` misses. The ``tunnel_closed`` event that follows carries
   ``idle_ping_timeout`` or ``idle_unexpected_data``.
@@ -243,6 +243,13 @@ joined on ``initiator_connection_id`` = ``connection_key`` (along with ``initiat
 **Handoff kind values** (the ``handoff_kind`` field, present only in ``socket_handoff`` events):
 
 * ``pool_to_upstream`` – the socket was handed off from the idle cache to the upstream connection pool.
+* ``onboarded`` – the socket was handed off from the idle cache to a reverse connection cluster's
+  pool as an idle connection, before any request used it. It appears only for a cluster that
+  onboards tunnels. Its later ``tunnel_closed`` event reads
+  ``socket_state`` ``in_use``, as for any handed-off socket. It records nothing in the worker's
+  ``<stat_prefix>.<worker>.cx_upgrade_time`` histogram, which measures how long a socket waits for
+  its first request, and records the time from the handoff to its close in
+  ``<stat_prefix>.<worker>.cx_post_upgrade_lifetime``.
 
 **Close reason values** (the ``close_reason`` field, present only in ``tunnel_closed`` events):
 
@@ -251,13 +258,13 @@ joined on ``initiator_connection_id`` = ``connection_key`` (along with ``initiat
 * ``idle_ping_write_failure`` – writing an ``RPING`` probe to the idle connection failed.
 * ``idle_ping_timeout`` – the idle connection was closed because ``RPING`` probes went unanswered.
 * ``idle_unexpected_data`` – the idle connection was closed after missed ``RPING`` probes, at least
-  one of which was a read of five bytes that was not ``RPING``. Unanswered probes and such reads
-  both count as misses, and an answered ``RPING`` resets the count. A read that is not ``RPING``
+  one of which was a read holding bytes that are not ``RPING``. Unanswered probes and such reads
+  both count as misses. A read of whole ``RPING`` acknowledgements resets the count unless bytes
+  that are not ``RPING`` follow them in the same read, and an acknowledgement split across reads
+  completes on the read that brings its last byte. A read with no whole ``RPING`` before such bytes
   leaves an outstanding probe's response timer running, so its timeout can add a second miss. When
   the misses reach ``ping_failure_threshold``, the close reason is ``idle_unexpected_data`` if any of
-  them was such a read, and ``idle_ping_timeout`` otherwise. A read shorter than five bytes is
-  dropped, so an ``RPING`` echo split across reads can leave later reads misaligned and close a
-  healthy peer's tunnel under this reason too.
+  them was such a read, and ``idle_ping_timeout`` otherwise.
 * ``remote_close`` – the peer closed the connection after handoff.
 * ``local_close`` – Envoy closed the connection after handoff.
 * ``explicit_close`` – the connection was explicitly closed (e.g., during shutdown).
@@ -294,7 +301,7 @@ shutdown. An initiator that restarts or drains closes its idle tunnels, so ``idl
   idle_read_error, Counter, Idle tunnels closed on a read error.
   idle_ping_write_failure, Counter, Idle tunnels closed because an ``RPING`` write failed.
   idle_ping_timeout, Counter, Idle tunnels closed because ``RPING`` probes went unanswered.
-  idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a five-byte read that was not ``RPING``.
+  idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a read holding bytes that are not ``RPING``.
 
 .. _config_reverse_tunnel_idle_socket_stats:
 
@@ -315,6 +322,8 @@ takes only its own tenant's. Tunnels accepted by a ``reverse_tunnel`` filter wit
 <envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.skip_detailed_stats>`
 set are not counted, and create no gauge. Otherwise, a worker has no idle gauge for a cluster until a
 node's first tunnel there registers under it, and the idle gauge stays at 0 once its tunnels leave.
+A tunnel onboarded into a reverse connection cluster's pool leaves the gauge too, though requests
+still use it there as a pooled connection.
 
 .. _config_reverse_tunnel_network_filter:
 
@@ -442,13 +451,13 @@ The example also sets the short pool ``idle_timeout`` that the keepalive paragra
 as it has tunnels free on the responder worker that handles the request. A request never takes a
 tunnel parked on another worker. Each initiator worker dials its own ``connection_count`` tunnels to
 each responder host, as :ref:`Connection count semantics <config_reverse_tunnel_connection_count>`
-describes, and the responder places each new tunnel on the worker with the fewest parked tunnels to
-that node, unless the reverse tunnel filter sets ``skip_rebalancing``. So the initiator's worker
-count times ``connection_count`` must be at least the responder's worker count times the peak number
-of requests in flight to the node on one responder worker. A reverse tunnel filter with
-``enable_connection_limit`` also caps the tunnels it accepts per node at the upstream socket
-interface's ``max_connections_per_node``. That cap applies on each responder worker, and it is best
-effort.
+describes, and the responder places each new tunnel on the worker with the fewest parked or
+onboarded tunnels to that node, unless the reverse tunnel filter sets ``skip_rebalancing``. So the
+initiator's worker count times ``connection_count`` must be at least the responder's worker count
+times the peak number of requests in flight to the node on one responder worker. A reverse tunnel
+filter with ``enable_connection_limit`` also caps the tunnels it accepts per node at the upstream
+socket interface's ``max_connections_per_node``. That cap applies on each responder worker, and it
+is best effort.
 
 Every HTTP/1.1 request in flight holds a connection of the cluster, and so does every idle pooled
 tunnel, so the cluster's ``max_connections`` and ``max_requests`` circuit breakers, each 1024 by
