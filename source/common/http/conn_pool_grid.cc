@@ -13,11 +13,7 @@ namespace Envoy {
 namespace Http {
 
 bool hasBothAddressFamilies(Upstream::HostConstSharedPtr host) {
-  Upstream::HostDescription::SharedConstAddressVector list_ = host->addressListOrNull();
-  if (!list_ || list_->size() < 2 || !(*list_)[0]->ip() || !(*list_)[1]->ip()) {
-    return false;
-  }
-  return (*list_)[0]->ip()->version() != (*list_)[1]->ip()->version();
+  return Http3::findAlternateFamilyAddress(*host) != nullptr;
 }
 
 namespace {
@@ -47,7 +43,7 @@ ConnectivityGrid::WrapperCallbacks::WrapperCallbacks(ConnectivityGrid& grid,
       next_attempt_timer_(
           grid_.dispatcher_.createTimer([this]() -> void { onNextAttemptTimer(); })),
       stream_options_(options) {
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.use_response_decoder_handle")) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.use_response_decoder_handle")) {
     decoder_handle_ = decoder.createResponseDecoderHandle();
   }
 
@@ -68,8 +64,7 @@ ConnectivityGrid::WrapperCallbacks::ConnectionAttemptCallbacks::~ConnectionAttem
   }
 }
 
-ConnectivityGrid::StreamCreationResult
-ConnectivityGrid::WrapperCallbacks::ConnectionAttemptCallbacks::newStream() {
+void ConnectivityGrid::WrapperCallbacks::ConnectionAttemptCallbacks::newStream() {
   ASSERT(!parent_.grid_.isPoolHttp3(pool()) || parent_.stream_options_.can_use_http3_);
   Http::ResponseDecoder& decoder = parent_.decoder_;
   if (parent_.decoder_handle_ != nullptr) {
@@ -81,16 +76,15 @@ ConnectivityGrid::WrapperCallbacks::ConnectionAttemptCallbacks::newStream() {
       RELEASE_ASSERT(!Runtime::runtimeFeatureEnabled(
                          "envoy.reloadable_features.abort_when_accessing_dead_decoder"),
                      error_msg);
-      return StreamCreationResult::ImmediateResult;
+      return;
     }
   }
 
   auto* cancellable = pool().newStream(decoder, *this, parent_.stream_options_);
   if (cancellable == nullptr) {
-    return StreamCreationResult::ImmediateResult;
+    return;
   }
   cancellable_ = cancellable;
-  return StreamCreationResult::StreamCreationPending;
 }
 
 void ConnectivityGrid::WrapperCallbacks::ConnectionAttemptCallbacks::onPoolFailure(
@@ -100,19 +94,29 @@ void ConnectivityGrid::WrapperCallbacks::ConnectionAttemptCallbacks::onPoolFailu
   parent_.onConnectionAttemptFailed(this, reason, transport_failure_reason, host);
 }
 
-ConnectivityGrid::StreamCreationResult
-ConnectivityGrid::WrapperCallbacks::attemptSecondHttp3Connection() {
+void ConnectivityGrid::WrapperCallbacks::attemptSecondHttp3Connection() {
   has_tried_http3_alternate_address_ = true;
   auto attempt =
       std::make_unique<ConnectionAttemptCallbacks>(*this, *grid_.getOrCreateHttp3AlternativePool());
   LinkedList::moveIntoList(std::move(attempt), connection_attempts_);
   // Kick off a new stream attempt.
-  return connection_attempts_.front()->newStream();
+  connection_attempts_.front()->newStream();
 }
 
 bool ConnectivityGrid::WrapperCallbacks::shouldAttemptSecondHttp3Connection() {
   // Don't connect if the grid is shutting down.
   if (grid_.destroying_) {
+    return false;
+  }
+  // Don't start a new attempt if the caller's ResponseDecoder is no longer alive (for example,
+  // after a concurrent TCP attempt succeeded and the request completed while primary HTTP/3
+  // remained pending). When ResponseDecoderHandle is disabled, fall back to checking whether the
+  // caller has already been notified.
+  if (decoder_handle_ != nullptr) {
+    if (!decoder_handle_->get().has_value()) {
+      return false;
+    }
+  } else if (hasNotifiedCaller()) {
     return false;
   }
   // Make sure each wrapper callbacks only tries HTTP/3 alternate addresses
@@ -139,20 +143,34 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
     return;
   }
   ENVOY_LOG(trace, "{} pool failed to create connection to host '{}'.",
-            describePool(attempt->pool()), host->hostname());
+            describePool(attempt->pool()), host != nullptr ? host->hostname() : "unknown");
   grid_.dispatcher_.deferredDelete(attempt->removeFromList(connection_attempts_));
 
+  const bool connect_failure =
+      reason == ConnectionPool::PoolFailureReason::LocalConnectionFailure ||
+      reason == ConnectionPool::PoolFailureReason::RemoteConnectionFailure ||
+      reason == ConnectionPool::PoolFailureReason::Timeout;
+  if (connect_failure) {
+    last_connect_failure_ = {reason, std::string(transport_failure_reason), host};
+  }
+
   if (grid_.isPoolHttp3(attempt->pool())) {
+    // A pending timeout does not show that HTTP/3 fails to connect.
+    if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
+      http3_attempt_pending_timeout_ = true;
+    }
     if (shouldAttemptSecondHttp3Connection()) {
       attemptSecondHttp3Connection();
       // Return - the above attempt will handle everything else.
       return;
     }
     // HTTP/3 is only marked as failing if both the initial and any secondary
-    // attempt have both failed (i.e. the only remaining attempts are TCP).
-    if (connection_attempts_.empty() ||
-        (connection_attempts_.size() == 1 &&
-         &connection_attempts_.front()->pool() == grid_.http2_pool_.get())) {
+    // attempt have both failed (i.e. the only remaining attempts are TCP), and
+    // neither ended with a pending timeout.
+    if (!http3_attempt_pending_timeout_ &&
+        (connection_attempts_.empty() ||
+         (connection_attempts_.size() == 1 &&
+          &connection_attempts_.front()->pool() == grid_.http2_pool_.get()))) {
       http3_attempt_failed_ = true;
     }
   }
@@ -166,13 +184,25 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
     return;
   }
 
-  // If the next connection attempt does not immediately fail, let it proceed.
-  if (tryAnotherConnection().has_value()) {
+  // If there is another pool to try, let that attempt proceed and handle completion/failure.
+  if (tryAnotherConnection()) {
     return;
   }
 
   // If this point is reached, all pools have been tried. Pass the pool failure up to the
-  // original caller, if the caller hasn't already been notified.
+  // original caller, if the caller hasn't already been notified. A pending timeout does not show
+  // that the host failed, so when this last attempt timed out in the queue, the latest connect
+  // failure of another attempt is the one reported.
+  if (reason == ConnectionPool::PoolFailureReason::PendingTimeout &&
+      last_connect_failure_.has_value()) {
+    const std::string details =
+        fmt::format("{} (with other attempt failure reason {}, {}: {})",
+                    last_connect_failure_->details, static_cast<int>(reason),
+                    grid_.isPoolHttp3(attempt->pool()) ? "QUIC" : "TCP", transport_failure_reason);
+    prev_pool_failure_reason_.reset();
+    signalFailureAndDeleteSelf(last_connect_failure_->reason, details, last_connect_failure_->host);
+    return;
+  }
   signalFailureAndDeleteSelf(reason, transport_failure_reason, host);
 }
 
@@ -208,8 +238,7 @@ void ConnectivityGrid::WrapperCallbacks::deleteThis() {
   grid_.dispatcher_.deferredDelete(removeFromList(grid_.wrapped_callbacks_));
 }
 
-ConnectivityGrid::StreamCreationResult
-ConnectivityGrid::WrapperCallbacks::newStream(ConnectionPool::Instance& pool) {
+void ConnectivityGrid::WrapperCallbacks::newStream(ConnectionPool::Instance& pool) {
   ENVOY_LOG(trace, "{} pool attempting to create a new stream to host '{}'.", describePool(pool),
             grid_.origin_.hostname_);
   if (Runtime::runtimeFeatureEnabled(
@@ -223,7 +252,7 @@ ConnectivityGrid::WrapperCallbacks::newStream(ConnectionPool::Instance& pool) {
     next_attempt_timer_->enableTimer(grid_.next_attempt_duration_);
   }
   // Note that in the case of immediate attempt/failure, newStream will delete this.
-  return connection_attempts_.front()->newStream();
+  connection_attempts_.front()->newStream();
 }
 
 void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptReady(
@@ -274,7 +303,9 @@ void ConnectivityGrid::WrapperCallbacks::ConnectionAttemptCallbacks::cancel(
     Envoy::ConnectionPool::CancelPolicy cancel_policy) {
   auto cancellable = cancellable_;
   cancellable_ = nullptr; // Prevent repeated cancellations.
-  cancellable->cancel(cancel_policy);
+  if (cancellable != nullptr) {
+    cancellable->cancel(cancel_policy);
+  }
 }
 
 void ConnectivityGrid::WrapperCallbacks::cancel(Envoy::ConnectionPool::CancelPolicy cancel_policy) {
@@ -301,21 +332,21 @@ void ConnectivityGrid::WrapperCallbacks::onNextAttemptTimer() {
     attemptSecondHttp3Connection();
   }
 }
-std::optional<ConnectivityGrid::StreamCreationResult>
-ConnectivityGrid::WrapperCallbacks::tryAnotherConnection() {
+bool ConnectivityGrid::WrapperCallbacks::tryAnotherConnection() {
   if (grid_.destroying_) {
-    return {};
+    return false;
   }
   if (has_attempted_http2_) {
-    // If there are no other pools to try, return an empty optional.
-    return {};
+    // If there are no other pools to try, return false.
+    return false;
   }
   // Create a new connection attempt for the next pool. If we reach this point
   // return true regardless of if newStream resulted in an immediate result or
   // an async call, as either way the attempt will result in success/failure
   // callbacks.
   has_attempted_http2_ = true;
-  return newStream(*grid_.getOrCreateHttp2Pool());
+  newStream(*grid_.getOrCreateHttp2Pool());
+  return true;
 }
 
 ConnectivityGrid::ConnectivityGrid(
@@ -475,14 +506,16 @@ ConnectionPool::Cancellable* ConnectivityGrid::newStream(Http::ResponseDecoder& 
       std::make_unique<WrapperCallbacks>(*this, decoder, callbacks, overriding_options);
   WrapperCallbacks* ret = wrapped_callback.get();
   LinkedList::moveIntoList(std::move(wrapped_callback), wrapped_callbacks_);
-  if (ret->newStream(*pool) == StreamCreationResult::ImmediateResult) {
-    // If newStream succeeds, return nullptr as the caller has received their
-    // callback and does not need a cancellable handle. At this point the
-    // WrappedCallbacks object is queued to be deleted.
+  ret->newStream(*pool);
+  if (ret->hasNotifiedCaller()) {
+    // If newStream succeeded or exhausted all failover pools inline, return nullptr as the caller
+    // has received their callback and does not need a cancellable handle. At this point the
+    // WrapperCallbacks object is queued to be deleted.
     return nullptr;
   }
   if (!delay_alternate_http3_attempt && ret->shouldAttemptSecondHttp3Connection()) {
-    if (ret->attemptSecondHttp3Connection() == StreamCreationResult::ImmediateResult) {
+    ret->attemptSecondHttp3Connection();
+    if (ret->hasNotifiedCaller()) {
       return nullptr;
     }
   }

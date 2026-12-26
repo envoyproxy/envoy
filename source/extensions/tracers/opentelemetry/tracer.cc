@@ -11,9 +11,11 @@
 #include "source/common/common/hex.h"
 #include "source/common/tracing/common_values.h"
 #include "source/common/tracing/trace_context_impl.h"
+#include "source/common/tracing/tracer_impl.h"
 #include "source/common/version/version.h"
 #include "source/extensions/tracers/opentelemetry/b3_span_context.h"
 #include "source/extensions/tracers/opentelemetry/otlp_utils.h"
+#include "source/extensions/tracers/opentelemetry/span_context_extractor.h"
 
 #include "absl/strings/numbers.h"
 #include "opentelemetry/proto/collector/trace/v1/trace_service.pb.h"
@@ -41,7 +43,7 @@ const Tracing::TraceContextHandler& traceStateHeader() {
   CONSTRUCT_ON_FIRST_USE(Tracing::TraceContextHandler, "tracestate");
 }
 
-void callSampler(SamplerSharedPtr sampler, const StreamInfo::StreamInfo& stream_info,
+void callSampler(const SamplerSharedPtr& sampler, const StreamInfo::StreamInfo& stream_info,
                  const std::optional<SpanContext> span_context, Span& new_span,
                  const std::string& operation_name,
                  OptRef<const Tracing::TraceContext> trace_context) {
@@ -55,7 +57,7 @@ void callSampler(SamplerSharedPtr sampler, const StreamInfo::StreamInfo& stream_
 
   if (sampling_result.attributes) {
     for (auto const& attribute : *sampling_result.attributes) {
-      new_span.setAttribute(attribute.first, attribute.second);
+      new_span.setSamplerAttribute(attribute.first, attribute.second);
     }
   }
   if (!sampling_result.tracestate.empty()) {
@@ -84,7 +86,48 @@ Tracing::SpanPtr Span::spawnChild(const Tracing::Config&, const std::string& nam
   SpanContext span_context(kDefaultVersion, getTraceId(), spanId(), sampled(),
                            std::string(tracestate()), /*is_remote=*/false);
   return parent_tracer_.startSpan(name, stream_info_, start_time, span_context, {},
-                                  ::opentelemetry::proto::trace::v1::Span::SPAN_KIND_CLIENT);
+                                  ::opentelemetry::proto::trace::v1::Span::SPAN_KIND_CLIENT,
+                                  preserve_headers_);
+}
+
+void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserve_headers) {
+  SpanContextExtractor extractor(trace_context);
+  absl::StatusOr<SpanContext> context = extractor.extractSpanContext();
+  if (!context.ok()) {
+    ENVOY_LOG(debug, "Unable to extract span context in updateParent: {}", context.status());
+    return;
+  }
+  preserve_headers_ = preserve_headers;
+
+  setParentContextIsRemote(context->isRemote());
+  setTraceId(context->traceId());
+  setParentId(context->spanId());
+  setTracestate("");
+
+  // Don't let a route refresh reset the sampled flag. See
+  // `ConnectionManagerImpl::ActiveStream::refreshTracing()`.
+  disableLocalDecision();
+
+  const Tracing::Decision tracing_decision =
+      Tracing::TracerUtility::shouldTraceRequest(stream_info_);
+
+  // Resample now that we have the correct trace context.
+  if (parent_tracer_.sampler() != nullptr) {
+    ENVOY_LOG(debug, "Resampling in updateParent");
+    clearSamplerAttributes();
+    callSampler(parent_tracer_.sampler(), stream_info_,
+                /*span_context=*/*context,
+                /*new_span=*/*this, std::string(name()), trace_context);
+    if (!tracing_decision.traced) {
+      setSampled(false);
+    }
+    return;
+  }
+
+  if (!context->tracestate().empty()) {
+    setTracestate(context->tracestate());
+  }
+  setSampled(tracing_decision.traced && context->sampled());
 }
 
 void Span::finishSpan() {
@@ -117,7 +160,11 @@ void Span::finishSpan() {
 
 void Span::setOperation(absl::string_view operation) { span_.set_name(operation); };
 
-void Span::injectContext(Tracing::TraceContext& trace_context, const Tracing::UpstreamContext&) {
+void Span::injectContext(Tracing::TraceContext& trace_context,
+                         const Tracing::UpstreamContext& upstream) {
+  if (preserve_headers_ && !upstream.async_client_span_) {
+    return;
+  }
   std::string trace_id_hex = absl::BytesToHexString(span_.trace_id());
   std::string span_id_hex = absl::BytesToHexString(span_.span_id());
   for (const TraceContextFormat format : parent_tracer_.outgoingTraceContext()) {
@@ -167,6 +214,21 @@ void Span::setAttribute(absl::string_view name, const OTelAttribute& attribute_v
   key_value.set_key(std::string{name});
   *key_value.mutable_value() = value_proto;
   *span_.add_attributes() = key_value;
+}
+
+void Span::setSamplerAttribute(absl::string_view name, const OTelAttribute& value) {
+  setAttribute(name, value);
+  sampler_attribute_keys_.emplace(name);
+}
+
+void Span::clearSamplerAttributes() {
+  auto* attributes = span_.mutable_attributes();
+  attributes->erase(std::remove_if(attributes->begin(), attributes->end(),
+                                   [this](const opentelemetry::proto::common::v1::KeyValue& kv) {
+                                     return sampler_attribute_keys_.contains(kv.key());
+                                   }),
+                    attributes->end());
+  sampler_attribute_keys_.clear();
 }
 
 ::opentelemetry::proto::trace::v1::Status_StatusCode
@@ -415,13 +477,14 @@ Tracing::SpanPtr Tracer::startSpan(const std::string& operation_name,
                                    const StreamInfo::StreamInfo& stream_info, SystemTime start_time,
                                    const SpanContext& parent_context,
                                    OptRef<const Tracing::TraceContext> trace_context,
-                                   OTelSpanKind span_kind) {
+                                   OTelSpanKind span_kind, bool preserve_headers) {
   // If reached here, then this is main span for request with a parent context or this is
   // subsequent spans. Ignore the Envoy tracing decision anyway.
 
   // Create a new span and populate details from the span context.
   auto new_span = std::make_unique<Span>(operation_name, stream_info, start_time, time_source_,
                                          *this, span_kind, false);
+  new_span->setPreserveHeaders(preserve_headers);
   new_span->setParentContextIsRemote(parent_context.isRemote());
   new_span->setTraceId(parent_context.traceId());
   if (!parent_context.spanId().empty()) {

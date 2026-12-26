@@ -425,6 +425,7 @@ public:
   virtual void setBaggage(std::string_view key, std::string_view value) = 0;
   virtual std::optional<std::string_view> getTraceID() = 0;
   virtual std::optional<std::string_view> getSpanID() = 0;
+  virtual bool isSampled() = 0;
   virtual std::unique_ptr<ChildSpan> spawnChild(std::string_view operation) = 0;
 };
 
@@ -769,12 +770,16 @@ public:
   virtual void addCustomFlag(std::string_view flag) = 0;
 
   /**
-   * Continues processing the current request.
+   * Continues processing the current request after a hook stopped it. A call while the request is
+   * iterating, such as one from inside the request headers hook, is ignored. To resume the request
+   * from inside a body or trailers hook, return a continue status from that hook instead.
    */
   virtual void continueRequest() = 0;
 
   /**
-   * Continues processing the current response.
+   * Continues processing the current response after a hook stopped it. A call while the response
+   * is iterating, such as one from inside the response headers hook, is ignored. To resume the
+   * response from inside a body or trailers hook, return a continue status from that hook instead.
    */
   virtual void continueResponse() = 0;
 
@@ -1409,6 +1414,14 @@ enum class LocalReplyStatus : uint32_t {
   ContinueAndResetStream = 1,
 };
 
+/**
+ * An HTTP filter instance, created for each stream. When a request, response or asynchronous hook
+ * throws, the SDK logs the exception and ends the stream, with a 500 from a request hook unless the
+ * filter sent its own local reply, and a reset otherwise. It never calls the filter again apart
+ * from onDestroy, so a resource that onStreamComplete or a callout callback releases is released in
+ * onDestroy or the destructor instead, which always run. An exception from a watermark or the local
+ * reply hook is only logged.
+ */
 class HttpFilter {
 public:
   virtual ~HttpFilter();
@@ -1462,7 +1475,7 @@ public:
   /**
    * Called when the stream processing is complete and before access logs are flushed.
    * This is a good place to do any final processing or cleanup before the request is fully
-   * completed.
+   * completed. It is not called after another hook of the filter threw.
    */
   virtual void onStreamComplete() = 0;
 

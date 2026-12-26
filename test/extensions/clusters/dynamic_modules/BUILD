@@ -45,6 +45,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/common/router:string_accessor_lib",
         "//source/common/stream_info:filter_state_lib",
         "//source/common/upstream:host_lookup_map_lib",
+        "//source/common/upstream:host_utility_lib",
         "//source/extensions/clusters/dynamic_modules:cluster_lib",
         "//source/extensions/clusters/dynamic_modules:persistent_host_set_lib",
         "//source/extensions/dynamic_modules:abi_impl",
@@ -101,8 +102,12 @@ envoy_extension_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/rust:cluster_dynamic_metadata_test",
         "//test/extensions/dynamic_modules/test_data/rust:cluster_filter_state_test",
         "//test/extensions/dynamic_modules/test_data/rust:cluster_integration_test",
+        "//test/extensions/dynamic_modules/test_data/rust:http_integration_test",
     ],
-    extension_names = ["envoy.clusters.dynamic_modules"],
+    extension_names = [
+        "envoy.clusters.dynamic_modules",
+        "envoy.filters.http.dynamic_modules",
+    ],
     rbe_pool = {
         "gcc": {"build": "linux_x64_small"},
         "openssl": {"link": "linux_x64_small"},

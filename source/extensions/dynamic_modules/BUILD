@@ -15,6 +15,7 @@ envoy_cc_library(
         "background_fetch_manager.cc",
         "dynamic_module_stats.cc",
         "program_init_state.cc",
+        "worker_runtime.cc",
     ] + select({
         "//bazel:windows_x86_64": ["win32/dynamic_modules.cc"],
         "//conditions:default": ["posix/dynamic_modules.cc"],
@@ -24,15 +25,19 @@ envoy_cc_library(
         "dynamic_module_stats.h",
         "dynamic_modules.h",
         "program_init_state.h",
+        "worker_runtime.h",
     ],
     external_deps = ["ssl"],
     deps = [
         "//envoy/common:exception_lib",
         "//envoy/common:optref_lib",
         "//envoy/init:manager_interface",
+        "//envoy/runtime:runtime_interface",
         "//envoy/server:factory_context_interface",
+        "//envoy/server:options_interface",
         "//envoy/singleton:manager_interface",
         "//envoy/stats:stats_interface",
+        "//envoy/thread_local:thread_local_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:hex_lib",
         "//source/common/common:logger_lib",
@@ -69,6 +74,16 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "scheduler_lib",
+    hdrs = ["scheduler.h"],
+    deps = [
+        "//envoy/event:dispatcher_interface",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+envoy_cc_library(
     name = "abi_context_accessors_lib",
     srcs = ["abi_context_accessors.cc"],
     hdrs = [
@@ -98,6 +113,7 @@ envoy_cc_library(
     srcs = ["abi_impl.cc"],
     deps = [
         ":dynamic_modules_lib",
+        "//envoy/local_info:local_info_interface",
         "//envoy/runtime:runtime_interface",
         "//envoy/server:factory_context_interface",
         "//envoy/server/overload:load_shed_point_interface",
@@ -130,6 +146,8 @@ go_library(
         "sdk/go/shared/network_base.go",
         "sdk/go/shared/stats_sink.go",
         "sdk/go/shared/stats_sink_api.go",
+        "sdk/go/shared/tracer.go",
+        "sdk/go/shared/tracer_api.go",
         "sdk/go/shared/types.go",
         "sdk/go/shared/udp_listener_api.go",
         "sdk/go/shared/udp_listener_base.go",
@@ -199,6 +217,7 @@ go_library(
         "sdk/go/abi/listener.go",
         "sdk/go/abi/network.go",
         "sdk/go/abi/panic_barrier.go",
+        "sdk/go/abi/tracer.go",
         "sdk/go/abi/udp_listener.go",
         "//source/extensions/dynamic_modules/abi:abi.h",
     ],

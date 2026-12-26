@@ -7,7 +7,6 @@
 #include "test/mocks/common.h"
 #include "test/mocks/http/conn_pool.h"
 #include "test/mocks/network/connection.h"
-#include "test/mocks/router/mocks.h"
 #include "test/mocks/server/instance.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
@@ -35,10 +34,28 @@ namespace Extensions {
 namespace Clusters {
 namespace Composite {
 
-// Handle returned by load balancers performing asynchronous host selection.
+// Handle returned by load balancers performing asynchronous host selection. It records whether it
+// was cancelled and runs `on_destroy` when destroyed.
 class TestAsyncHostSelectionHandle : public Upstream::AsyncHostSelectionHandle {
 public:
-  void cancel() override {}
+  explicit TestAsyncHostSelectionHandle(bool* cancelled = nullptr,
+                                        std::function<void()> on_destroy = {})
+      : cancelled_(cancelled), on_destroy_(std::move(on_destroy)) {}
+  ~TestAsyncHostSelectionHandle() override {
+    if (on_destroy_) {
+      on_destroy_();
+    }
+  }
+
+  void cancel() override {
+    if (cancelled_ != nullptr) {
+      *cancelled_ = true;
+    }
+  }
+
+private:
+  bool* cancelled_;
+  std::function<void()> on_destroy_;
 };
 
 class CompositeClusterTest : public testing::Test {
@@ -281,73 +298,6 @@ cluster_type:
   EXPECT_NE(nullptr, lb);
 }
 
-// Test load balancer context wrapper with real context.
-TEST_F(CompositeClusterTest, LoadBalancerContextDelegation) {
-  NiceMock<Upstream::MockLoadBalancerContext> mock_context;
-  NiceMock<Upstream::MockPrioritySet> priority_set;
-  Upstream::HealthyAndDegradedLoad load;
-  Upstream::RetryPriority::PriorityMappingFunc mapping_func;
-
-  CompositeLoadBalancerContext wrapper(&mock_context, 1);
-
-  // Test delegated methods.
-  EXPECT_CALL(mock_context, computeHashKey()).WillOnce(Return(123));
-  EXPECT_EQ(123, wrapper.computeHashKey().value());
-
-  EXPECT_CALL(mock_context, downstreamConnection()).WillOnce(Return(nullptr));
-  EXPECT_EQ(nullptr, wrapper.downstreamConnection());
-
-  EXPECT_CALL(mock_context, requestStreamInfo()).WillOnce(Return(nullptr));
-  EXPECT_EQ(nullptr, wrapper.requestStreamInfo());
-
-  EXPECT_CALL(mock_context, determinePriorityLoad(_, _, _)).WillOnce(ReturnRef(load));
-  wrapper.determinePriorityLoad(priority_set, load, mapping_func);
-
-  NiceMock<Upstream::MockHost> host;
-  EXPECT_CALL(mock_context, shouldSelectAnotherHost(_)).WillOnce(Return(false));
-  EXPECT_FALSE(wrapper.shouldSelectAnotherHost(host));
-
-  EXPECT_CALL(mock_context, hostSelectionRetryCount()).WillOnce(Return(3));
-  EXPECT_EQ(3, wrapper.hostSelectionRetryCount());
-
-  // Test selected cluster index.
-  EXPECT_EQ(1, wrapper.selectedClusterIndex());
-}
-
-TEST_F(CompositeClusterTest, LoadBalancerContextAsyncHostSelectionDelegates) {
-  NiceMock<Upstream::MockLoadBalancerContext> mock_context;
-  CompositeLoadBalancerContext wrapper(&mock_context, 5);
-
-  auto expected_host = std::make_shared<NiceMock<Upstream::MockHost>>();
-  const Upstream::Host* expected_host_raw = expected_host.get();
-  std::string expected_details = "async-selection-details";
-
-  EXPECT_CALL(mock_context, onAsyncHostSelection(_, _))
-      .WillOnce([expected_host_raw, &expected_details](Upstream::HostConstSharedPtr&& received_host,
-                                                       std::string&& received_details) {
-        EXPECT_EQ(expected_host_raw, received_host.get());
-        EXPECT_EQ(expected_details, received_details);
-      });
-
-  wrapper.onAsyncHostSelection(expected_host, std::move(expected_details));
-}
-
-// Test load balancer context wrapper with null context (owned context path).
-TEST_F(CompositeClusterTest, LoadBalancerContextWithNullContext) {
-  CompositeLoadBalancerContext wrapper(nullptr, 0);
-
-  // Should create owned context and delegate to it.
-  EXPECT_EQ(std::nullopt, wrapper.computeHashKey());
-  EXPECT_EQ(nullptr, wrapper.downstreamConnection());
-  EXPECT_EQ(nullptr, wrapper.requestStreamInfo());
-
-  NiceMock<Upstream::MockHost> host;
-  EXPECT_FALSE(wrapper.shouldSelectAnotherHost(host));
-  EXPECT_EQ(1, wrapper.hostSelectionRetryCount()); // LoadBalancerContextBase returns 1 by default.
-
-  EXPECT_EQ(0, wrapper.selectedClusterIndex());
-}
-
 // Test cluster constructor when some thread local clusters don't exist.
 TEST_F(CompositeClusterTest, ConstructorWithMissingClusters) {
   const std::string yaml = R"EOF(
@@ -473,7 +423,7 @@ cluster_type:
   EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("peek_target"))
       .WillOnce(Return(&mock_cluster));
   EXPECT_CALL(mock_cluster, loadBalancer()).WillOnce(ReturnRef(mock_lb));
-  EXPECT_CALL(mock_lb, peekAnotherHost(_)).WillOnce(Return(mock_host));
+  EXPECT_CALL(mock_lb, peekAnotherHost(&context)).WillOnce(Return(mock_host));
 
   auto result = lb.peekAnotherHost(&context);
   EXPECT_EQ(mock_host, result);
@@ -567,7 +517,7 @@ cluster_type:
   NiceMock<Http::ConnectionPool::MockInstance> mock_pool;
   NiceMock<Network::MockConnection> mock_connection;
   Upstream::SelectedPoolAndConnection expected_result{mock_pool, mock_connection};
-  EXPECT_CALL(mock_lb, selectExistingConnection(_, _, _))
+  EXPECT_CALL(mock_lb, selectExistingConnection(&context, _, _))
       .WillOnce(Return(std::optional<Upstream::SelectedPoolAndConnection>(expected_result)));
 
   auto connection_result = lb.selectExistingConnection(&context, mock_host, hash_key);
@@ -596,46 +546,6 @@ TEST_F(CompositeClusterTest, FactoryCreateMethod) {
   EXPECT_OK(result);
   EXPECT_NE(nullptr, result.value().first);
   EXPECT_NE(nullptr, result.value().second);
-}
-
-// Test LoadBalancerContext additional methods.
-TEST_F(CompositeClusterTest, LoadBalancerContextAdditionalMethods) {
-  NiceMock<Upstream::MockLoadBalancerContext> mock_context;
-  CompositeLoadBalancerContext wrapper(&mock_context, 2);
-
-  // Test metadataMatchCriteria.
-  NiceMock<Router::MockMetadataMatchCriteria> criteria;
-  EXPECT_CALL(mock_context, metadataMatchCriteria()).WillOnce(Return(&criteria));
-  EXPECT_EQ(&criteria, wrapper.metadataMatchCriteria());
-
-  // Test overrideHostToSelect.
-  Upstream::LoadBalancerContext::OverrideHost override_host{"override_host", true};
-  EXPECT_CALL(mock_context, overrideHostToSelect())
-      .WillOnce(Return(OptRef<const Upstream::LoadBalancerContext::OverrideHost>(override_host)));
-  OptRef<const Upstream::LoadBalancerContext::OverrideHost> result = wrapper.overrideHostToSelect();
-  ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(override_host.host, result->host);
-  EXPECT_EQ(override_host.strict, result->strict);
-
-  // Test setHeadersModifier.
-  std::function<void(Http::ResponseHeaderMap&)> modifier;
-  EXPECT_CALL(mock_context, setHeadersModifier(_));
-  wrapper.setHeadersModifier(std::move(modifier));
-
-  // Test downstreamHeaders.
-  const Http::RequestHeaderMap* headers = nullptr;
-  EXPECT_CALL(mock_context, downstreamHeaders()).WillOnce(Return(headers));
-  EXPECT_EQ(headers, wrapper.downstreamHeaders());
-
-  // Test upstreamSocketOptions.
-  Network::Socket::OptionsSharedPtr socket_options;
-  EXPECT_CALL(mock_context, upstreamSocketOptions()).WillOnce(Return(socket_options));
-  EXPECT_EQ(socket_options, wrapper.upstreamSocketOptions());
-
-  // Test upstreamTransportSocketOptions.
-  Network::TransportSocketOptionsConstSharedPtr transport_options;
-  EXPECT_CALL(mock_context, upstreamTransportSocketOptions()).WillOnce(Return(transport_options));
-  EXPECT_EQ(transport_options, wrapper.upstreamTransportSocketOptions());
 }
 
 // Test chooseHost with missing cluster.
@@ -862,6 +772,78 @@ cluster_type:
   auto result = lb.chooseHost(&context);
   EXPECT_EQ(nullptr, result.host);
   EXPECT_NE(nullptr, result.cancelable);
+}
+
+// A sub-cluster that selects asynchronously keeps the context it was given and completes after
+// chooseHost() returns, so it must get the request's own context, which lives that long.
+TEST_F(CompositeClusterTest, AsyncHostSelectionCompletesThroughLiveContext) {
+  initialize(R"EOF(
+name: async_selection_cluster
+cluster_type:
+  name: envoy.clusters.composite
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.composite.v3.ClusterConfig
+    clusters:
+    - name: async_cluster
+)EOF");
+
+  CompositeClusterLoadBalancer lb(cluster_->info(), server_context_.cluster_manager_,
+                                  cluster_->clusters_);
+
+  NiceMock<Upstream::MockLoadBalancerContext> first_context;
+  NiceMock<Upstream::MockLoadBalancerContext> second_context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  NiceMock<Upstream::MockThreadLocalCluster> async_cluster;
+  NiceMock<Upstream::MockLoadBalancer> async_lb;
+
+  ON_CALL(first_context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  ON_CALL(second_context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  ON_CALL(stream_info, attemptCount()).WillByDefault(Return(std::optional<uint32_t>(1)));
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("async_cluster"))
+      .WillRepeatedly(Return(&async_cluster));
+  EXPECT_CALL(async_cluster, loadBalancer()).WillRepeatedly(ReturnRef(async_lb));
+
+  // The sub-cluster keeps each context it is given, as an asynchronous load balancer does, and
+  // reads it again when its handle is destroyed.
+  std::vector<Upstream::LoadBalancerContext*> kept;
+  bool second_cancelled = false;
+  EXPECT_CALL(async_lb, chooseHost(_))
+      .Times(2)
+      .WillRepeatedly([&](Upstream::LoadBalancerContext* sub_context) {
+        kept.push_back(sub_context);
+        return Upstream::HostSelectionResponse{
+            nullptr, std::make_unique<TestAsyncHostSelectionHandle>(
+                         kept.size() == 2 ? &second_cancelled : nullptr,
+                         [sub_context]() { sub_context->hostSelectionRetryCount(); })};
+      });
+
+  auto first = lb.chooseHost(&first_context);
+  auto second = lb.chooseHost(&second_context);
+  ASSERT_NE(nullptr, first.cancelable);
+  ASSERT_NE(nullptr, second.cancelable);
+  ASSERT_EQ(2, kept.size());
+
+  // Each sub-cluster selection holds its own request's context, so two selections in flight on one
+  // worker never share one.
+  EXPECT_EQ(&first_context, kept[0]);
+  EXPECT_EQ(&second_context, kept[1]);
+
+  // The first selection completes after chooseHost() returned, and its result reaches the first
+  // request only.
+  Upstream::HostConstSharedPtr host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  EXPECT_CALL(first_context, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&& selected, std::string&& details) {
+        EXPECT_EQ(host, selected);
+        EXPECT_EQ("resolved", details);
+      });
+  EXPECT_CALL(second_context, onAsyncHostSelection(_, _)).Times(0);
+  kept[0]->onAsyncHostSelection(Upstream::HostConstSharedPtr(host), "resolved");
+  first.cancelable.reset();
+
+  // Cancelling the returned handle cancels the sub-cluster's selection.
+  second.cancelable->cancel();
+  EXPECT_TRUE(second_cancelled);
+  second.cancelable.reset();
 }
 
 // Test that the legacy behavior is kept when the runtime guard is disabled.

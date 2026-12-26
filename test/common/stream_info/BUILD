@@ -15,6 +15,12 @@ envoy_cc_test(
     name = "filter_state_impl_test",
     srcs = ["filter_state_impl_test.cc"],
     deps = [
+        "//source/common/http:filter_manager_lib",
+        "//source/common/network:downstream_network_namespace_lib",
+        "//source/common/network:upstream_server_name_lib",
+        "//source/common/network:upstream_socket_options_filter_state_lib",
+        "//source/common/network:upstream_subject_alt_names_lib",
+        "//source/common/router:config_lib",
         "//source/common/stream_info:filter_state_lib",
         "//test/test_common:utility_lib",
     ],
@@ -24,6 +30,8 @@ envoy_cc_benchmark_binary(
     name = "filter_state_benchmark",
     srcs = ["filter_state_benchmark.cc"],
     deps = [
+        "//source/common/http:filter_manager_lib",
+        "//source/common/network:upstream_server_name_lib",
         "//source/common/stream_info:filter_state_lib",
         "@benchmark",
     ],
@@ -117,5 +125,14 @@ envoy_cc_test(
     srcs = ["bool_accessor_impl_test.cc"],
     deps = [
         "//source/common/stream_info:bool_accessor_lib",
+    ],
+)
+
+envoy_cc_test(
+    name = "uuid_object_impl_test",
+    srcs = ["uuid_object_impl_test.cc"],
+    rbe_pool = "linux_x64_small",
+    deps = [
+        "//source/common/stream_info:uuid_object_lib",
     ],
 )

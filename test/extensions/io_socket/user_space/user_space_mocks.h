@@ -4,6 +4,7 @@
 
 #include "test/mocks/network/io_handle.h"
 
+#include "absl/strings/string_view.h"
 #include "gmock/gmock.h"
 
 namespace Envoy {
@@ -34,6 +35,8 @@ public:
   MOCK_METHOD(void, mergeInto,
               (envoy::config::core::v3::Metadata & metadata,
                StreamInfo::FilterState& filter_state));
+  MOCK_METHOD(void, setCloseDetails, (absl::string_view close_details));
+  MOCK_METHOD(absl::string_view, closeDetails, (), (const));
 };
 
 } // namespace UserSpace

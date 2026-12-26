@@ -1,7 +1,10 @@
+#include <vector>
+
 #include "source/common/quic/envoy_quic_utils.h"
 #include "source/common/runtime/runtime_features.h"
 
 #include "test/mocks/api/mocks.h"
+#include "test/mocks/network/mocks.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -343,6 +346,61 @@ TEST(EnvoyQuicUtilsTest, QuicResetErrorToEnvoyResetReason) {
             Http::StreamResetReason::RemoteReset);
 }
 
+// The router can count a connection termination once per upstream connection, which relies on no
+// peer RESET_STREAM or STOP_SENDING code mapping to it while the connection stays open. This checks
+// every code up to 0x1000, the two WebTransport codes quiche decodes and the largest varint.
+TEST(EnvoyQuicUtilsTest, PeerResetStreamCodesNeverMapToConnectionTermination) {
+  std::vector<uint64_t> ietf_codes;
+  for (uint64_t code = 0; code <= 0x1000; ++code) {
+    ietf_codes.push_back(code);
+  }
+  ietf_codes.push_back(
+      static_cast<uint64_t>(quic::QuicWebTransportHttp3ErrorCode::WT_SESSION_GONE));
+  ietf_codes.push_back(
+      static_cast<uint64_t>(quic::QuicWebTransportHttp3ErrorCode::WT_BUFFERED_STREAM_REJECTED));
+  ietf_codes.push_back(quic::kMaxIetfVarInt);
+  for (const uint64_t code : ietf_codes) {
+    EXPECT_NE(quicRstErrorToEnvoyRemoteResetReason(
+                  quic::IetfResetStreamErrorCodeToRstStreamErrorCode(code)),
+              Http::StreamResetReason::ConnectionTermination)
+        << "IETF code " << code;
+  }
+}
+
+#if defined(__linux__)
+TEST(EnvoyQuicUtilsTest, CreateConnectionSocketInNetworkNamespace) {
+  testing::StrictMock<Network::MockSocketInterface> socket_interface(
+      std::vector<Network::Address::IpVersion>{Network::Address::IpVersion::v4});
+  Network::Address::InstanceConstSharedPtr local_addr =
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", &socket_interface,
+                                                       "/proc/thread-self/ns/net");
+  const auto bind_addr = local_addr;
+  const auto peer_addr = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 54321);
+  testing::StrictMock<Api::MockLinuxOsSysCalls> netns_syscalls;
+  TestThreadsafeSingletonInjector<Api::LinuxOsSysCallsImpl> netns_injector{&netns_syscalls};
+  testing::InSequence sequence;
+  EXPECT_CALL(netns_syscalls, setns(_, CLONE_NEWNET)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+  EXPECT_CALL(socket_interface, socket(Network::Socket::Type::Datagram, local_addr, _))
+      .WillOnce([&](Network::Socket::Type type, Network::Address::InstanceConstSharedPtr address,
+                    const Network::SocketCreationOptions& options) {
+        return socket_interface.SocketInterfaceImpl::socket(type, address, options);
+      });
+  EXPECT_CALL(netns_syscalls, setns(_, CLONE_NEWNET)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+
+  auto connection_socket = createConnectionSocket(peer_addr, local_addr, nullptr);
+  EXPECT_TRUE(connection_socket->isOpen());
+  EXPECT_EQ(bind_addr->networkNamespace(), local_addr->networkNamespace());
+  EXPECT_EQ(local_addr, connection_socket->connectionInfoProvider().localAddress());
+  EXPECT_NE(0, local_addr->ip()->port());
+
+  local_addr = bind_addr;
+  EXPECT_CALL(netns_syscalls, setns(_, CLONE_NEWNET))
+      .WillOnce(Return(Api::SysCallIntResult{-1, EPERM}));
+  connection_socket = createConnectionSocket(peer_addr, local_addr, nullptr);
+  EXPECT_FALSE(connection_socket->isOpen());
+}
+#endif
+
 TEST(EnvoyQuicUtilsTest, CreateConnectionSocket) {
   Network::Address::InstanceConstSharedPtr local_addr =
       std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1");
@@ -454,6 +512,28 @@ TEST(EnvoyQuicUtilsTest, CreateConnectionSocket) {
 #endif
   }
   connection_socket->close();
+}
+
+TEST(EnvoyQuicUtilsTest, CreateConnectionSocketFailure) {
+  Network::Address::InstanceConstSharedPtr peer_addr =
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 54321, nullptr);
+  Network::Address::InstanceConstSharedPtr no_local_addr = nullptr;
+
+  testing::NiceMock<Envoy::Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Envoy::Api::OsSysCallsImpl> os_calls{&os_sys_calls};
+  ON_CALL(os_sys_calls, socket(_, _, _))
+      .WillByDefault(Return(Api::SysCallSocketResult{-1, SOCKET_ERROR_NOT_SUP}));
+
+  EXPECT_ENVOY_BUG(
+      {
+        auto connection_socket = createConnectionSocket(peer_addr, no_local_addr, nullptr);
+        ASSERT_NE(connection_socket, nullptr);
+        EXPECT_FALSE(connection_socket->isOpen());
+        EXPECT_FALSE(connection_socket->ioHandle().isOpen());
+        EXPECT_FALSE(connection_socket->ioHandle().wasConnected());
+        EXPECT_EQ(connection_socket->detectedTransportProtocol(), "quic");
+      },
+      "socket(2) failed");
 }
 
 } // namespace Quic

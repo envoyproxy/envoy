@@ -4,6 +4,7 @@
 #include "envoy/extensions/transport_sockets/quic/v3/quic_transport.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/tls/context_config_impl.h"
 #include "source/common/tls/ssl_socket.h"
 
@@ -16,6 +17,8 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
+
+#include "absl/synchronization/notification.h"
 
 using testing::Eq;
 using testing::Ge;
@@ -791,7 +794,8 @@ TEST_P(ProxyFilterIntegrationTest, RequestWithSuspectDomain) {
 
 // Do a sanity check using the getaddrinfo() resolver.
 TEST_P(ProxyFilterIntegrationTest, RequestWithUnknownDomainGetAddrInfoResolver) {
-  requestWithUnknownDomainTest("doesnotexist.example.com", "Name_or_service_not_known");
+  requestWithUnknownDomainTest("doesnotexist.example.com",
+                               StringUtil::replaceAllEmptySpace(gai_strerror(EAI_NONAME)));
 }
 
 TEST_P(ProxyFilterIntegrationTest, RequestWithUnknownDomainAndNoCaching) {
@@ -855,6 +859,49 @@ TEST_P(ProxyFilterIntegrationTest, ReloadClusterAndAttachToCache) {
   checkSimpleRequestSuccess(512, 512, response.get());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.dns_query_attempt")->value());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
+}
+
+// Verify that a cluster reload that is ready by the time the main thread finishes the event loop
+// pass in which it handled a DNS result still drains the connection pool that a request opened to
+// the new host.
+TEST_P(ProxyFilterIntegrationTest, ReloadClusterReadyInDnsResultPass) {
+  Network::OverrideAddrInfoDnsResolverFactory factory;
+  Registry::InjectFactory<Network::DnsResolverFactory> inject_factory(factory);
+  Registry::InjectFactory<Network::DnsResolverFactory>::forceAllowDuplicates();
+
+  initializeWithArgs();
+  // Hold the main thread in the event loop pass in which it handles the DNS result. The worker
+  // serves the request meanwhile, through the cluster's host map.
+  // Shared, so that the main thread can still be leaving the wait when the test body returns.
+  auto release_main_thread = std::make_shared<absl::Notification>();
+  Network::TestResolver::setAfterResolveCallback(
+      [release_main_thread]() { release_main_thread->WaitForNotification(); });
+  Cleanup release_on_exit([release_main_thread]() {
+    Network::TestResolver::setAfterResolveCallback(nullptr);
+    if (!release_main_thread->HasBeenNotified()) {
+      release_main_thread->Notify();
+    }
+  });
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  test_server_->waitForCounter("dns_cache.foo.dns_query_attempt", Eq(1));
+  Network::TestResolver::unblockResolve();
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  // Write the cluster update before the main thread polls for events again.
+  cluster_.mutable_circuit_breakers()->add_thresholds()->mutable_max_connections()->set_value(100);
+  cds_helper_.setCds({cluster_});
+  release_main_thread->Notify();
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(1));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  // The reload drains the pool of the old cluster's host, which closes the idle connection.
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  fake_upstream_connection_.reset();
 }
 
 // Verify that we expire hosts.
@@ -1297,6 +1344,41 @@ TEST_P(ProxyFilterIntegrationTest, UseCacheFileAndHttp3) {
   // Wait for the request to be received.
   test_server_->waitForCounter("cluster.cluster_0.upstream_rq_total", Eq(1));
   EXPECT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(1, test_server_->counter("dns_cache.foo.cache_load")->value());
+  EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
+}
+
+TEST_P(ProxyFilterIntegrationTest, UseCacheFileMultiplePrimaryFamilyAddressesAndHttp3) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"}});
+  upstream_cert_name_ = ""; // Force standard TLS
+  dns_hostname_ = "sni.lyft.com";
+  autonomous_upstream_ = true;
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+
+  use_cache_file_ = true;
+  // Prepend multiple unreachable addresses of the opposite address family before the real upstream
+  // address (matching DNS resolvers that return all AAAA records before A records).
+  if (GetParam() == Network::Address::IpVersion::v6) {
+    cache_file_value_contents_ = "99.99.99.98:1|1000000|0\n99.99.99.99:1|1000000|0\n";
+  } else {
+    cache_file_value_contents_ = "[::98]:1|1000000|0\n[::99]:1|1000000|0\n";
+  }
+
+  initializeWithArgs();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  std::string host =
+      fmt::format("sni.lyft.com:{}", fake_upstreams_[0]->localAddress()->ip()->port());
+  const Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "POST"}, {":path", "/test/long/url"}, {":scheme", "http"}, {":authority", host}};
+
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  // Wait for the request to be received over the alternate-family HTTP/3 pool.
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_total", Eq(1));
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(2, test_server_->counter("cluster.cluster_0.upstream_cx_http3_total")->value());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.cache_load")->value());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
 }

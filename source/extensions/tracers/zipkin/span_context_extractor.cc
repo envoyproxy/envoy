@@ -3,9 +3,11 @@
 #include <charconv>
 
 #include "source/common/common/assert.h"
-#include "source/common/common/utility.h"
 #include "source/extensions/tracers/zipkin/span_context.h"
 #include "source/extensions/tracers/zipkin/zipkin_core_constants.h"
+
+#include "absl/strings/str_cat.h"
+#include "fmt/format.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -120,32 +122,29 @@ std::pair<SpanContext, bool> SpanContextExtractor::extractSpanContext(bool is_sa
     // Extract trace id - which can either be 128 or 64 bit. For 128 bit,
     // it needs to be divided into two 64 bit numbers (high and low).
     // This is an implicitly untrusted header, so only the first value is used.
-    const std::string tid(b3_trace_id_entry.value());
-    if (b3_trace_id_entry.value().size() == 32) {
-      const std::string high_tid = tid.substr(0, 16);
-      const std::string low_tid = tid.substr(16, 16);
-      if (!StringUtil::atoull(high_tid.c_str(), trace_id_high, 16) ||
-          !StringUtil::atoull(low_tid.c_str(), trace_id, 16)) {
+    const absl::string_view trace_id_str = b3_trace_id_entry.value();
+    if (trace_id_str.size() == 32) {
+      const absl::string_view high_tid = trace_id_str.substr(0, 16);
+      const absl::string_view low_tid = trace_id_str.substr(16);
+      if (!parseHexStringView(high_tid, trace_id_high) || !parseHexStringView(low_tid, trace_id)) {
         throw ExtractorException(
-            fmt::format("Invalid traceid_high {} or tracid {}", high_tid.c_str(), low_tid.c_str()));
+            fmt::format("Invalid traceid_high {} or tracid {}", high_tid, low_tid));
       }
-    } else if (!StringUtil::atoull(tid.c_str(), trace_id, 16)) {
-      throw ExtractorException(absl::StrCat("Invalid trace_id ", tid.c_str()));
+    } else if (!parseHexStringView(trace_id_str, trace_id)) {
+      throw ExtractorException(absl::StrCat("Invalid trace_id ", trace_id_str));
     }
 
     // This is an implicitly untrusted header, so only the first value is used.
-    const std::string spid(b3_span_id_entry.value());
-    if (!StringUtil::atoull(spid.c_str(), span_id, 16)) {
-      throw ExtractorException(absl::StrCat("Invalid span id ", spid.c_str()));
+    const absl::string_view span_id_str = b3_span_id_entry.value();
+    if (!parseHexStringView(span_id_str, span_id)) {
+      throw ExtractorException(absl::StrCat("Invalid span id ", span_id_str));
     }
 
-    auto b3_parent_id_entry = ZipkinCoreConstants::get().X_B3_PARENT_SPAN_ID.get(trace_context_);
-    if (b3_parent_id_entry.has_value() && !b3_parent_id_entry.value().empty()) {
-      // This is an implicitly untrusted header, so only the first value is used.
-      const std::string pspid(b3_parent_id_entry.value());
-      if (!StringUtil::atoull(pspid.c_str(), parent_id, 16)) {
-        throw ExtractorException(absl::StrCat("Invalid parent span id ", pspid.c_str()));
-      }
+    // This is an implicitly untrusted header, so only the first value is used.
+    const absl::string_view parent_id_str =
+        ZipkinCoreConstants::get().X_B3_PARENT_SPAN_ID.get(trace_context_).value_or("");
+    if (!parent_id_str.empty() && !parseHexStringView(parent_id_str, parent_id)) {
+      throw ExtractorException(absl::StrCat("Invalid parent span id ", parent_id_str));
     }
 
     return {SpanContext(trace_id_high, trace_id, span_id, parent_id, is_sampled), true};
@@ -171,7 +170,7 @@ SpanContextExtractor::extractSpanContextFromB3SingleFormat(bool is_sampled) {
   auto b3_head_entry = ZipkinCoreConstants::get().B3.get(trace_context_);
   ASSERT(b3_head_entry.has_value());
   // This is an implicitly untrusted header, so only the first value is used.
-  const std::string b3(b3_head_entry.value());
+  const absl::string_view b3 = b3_head_entry.value();
   if (b3.empty()) {
     throw ExtractorException("Invalid input: empty");
   }
@@ -196,33 +195,27 @@ SpanContextExtractor::extractSpanContextFromB3SingleFormat(bool is_sampled) {
 
   uint64_t pos = 0;
 
-  const std::string trace_id_str = b3.substr(pos, 16);
   if (b3[pos + 32] == '-') {
-    if (!StringUtil::atoull(trace_id_str.c_str(), trace_id_high, 16)) {
+    const absl::string_view trace_id_high_str = b3.substr(pos, 16);
+    if (!parseHexStringView(trace_id_high_str, trace_id_high)) {
       throw ExtractorException(
-          fmt::format("Invalid input: invalid trace id high {}", trace_id_str.c_str()));
+          fmt::format("Invalid input: invalid trace id high {}", trace_id_high_str));
     }
     pos += 16;
-    const std::string trace_id_low_str = b3.substr(pos, 16);
-    if (!StringUtil::atoull(trace_id_low_str.c_str(), trace_id, 16)) {
-      throw ExtractorException(
-          fmt::format("Invalid input: invalid trace id {}", trace_id_low_str.c_str()));
-    }
-  } else {
-    if (!StringUtil::atoull(trace_id_str.c_str(), trace_id, 16)) {
-      throw ExtractorException(
-          fmt::format("Invalid input: invalid trace id {}", trace_id_str.c_str()));
-    }
   }
 
+  const absl::string_view trace_id_str = b3.substr(pos, 16);
+  if (!parseHexStringView(trace_id_str, trace_id)) {
+    throw ExtractorException(fmt::format("Invalid input: invalid trace id {}", trace_id_str));
+  }
   pos += 16; // traceId ended
   if (!(b3[pos++] == '-')) {
     throw ExtractorException("Invalid input: not exists span id");
   }
 
-  const std::string span_id_str = b3.substr(pos, 16);
-  if (!StringUtil::atoull(span_id_str.c_str(), span_id, 16)) {
-    throw ExtractorException(fmt::format("Invalid input: invalid span id {}", span_id_str.c_str()));
+  const absl::string_view span_id_str = b3.substr(pos, 16);
+  if (!parseHexStringView(span_id_str, span_id)) {
+    throw ExtractorException(fmt::format("Invalid input: invalid span id {}", span_id_str));
   }
   pos += 16; // spanId ended
 
@@ -259,10 +252,9 @@ SpanContextExtractor::extractSpanContextFromB3SingleFormat(bool is_sampled) {
       ASSERT(b3[pos] == '-');
       pos++;
 
-      const std::string parent_id_str = b3.substr(pos, b3.length() - pos);
-      if (!StringUtil::atoull(parent_id_str.c_str(), parent_id, 16)) {
-        throw ExtractorException(
-            fmt::format("Invalid input: invalid parent id {}", parent_id_str.c_str()));
+      const absl::string_view parent_id_str = b3.substr(pos);
+      if (!parseHexStringView(parent_id_str, parent_id)) {
+        throw ExtractorException(fmt::format("Invalid input: invalid parent id {}", parent_id_str));
       }
     }
   }

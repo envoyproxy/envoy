@@ -12,8 +12,10 @@
 #include "source/extensions/network/dns_resolver/getaddrinfo/getaddrinfo.h"
 
 #include "test/common/grpc/grpc_client_integration.h"
+#include "test/extensions/filters/http/dynamic_forward_proxy/test_resolver.h"
 #include "test/integration/integration.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/registry.h"
 #include "test/test_common/simulated_time_system.h"
 
 #include "gtest/gtest.h"
@@ -1427,6 +1429,22 @@ TEST_P(RedisProxyWithCommandStatsIntegrationTest, MGETRequestAndResponse) {
 }
 
 TEST_P(RedisProxyIntegrationTest, KEYSRequestAndResponse) {
+  // shardSize() now returns the true host count for generic clusters, so with
+  // two endpoints KEYS fans out to both hosts and merges the replies. This
+  // test covers the single-host round-trip, so restrict cluster_0 to one
+  // endpoint.
+  config_helper_.skipPortUsageValidation();
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    for (auto& cluster : *bootstrap.mutable_static_resources()->mutable_clusters()) {
+      if (cluster.name() == "cluster_0") {
+        auto* endpoints = cluster.mutable_load_assignment()->mutable_endpoints(0);
+        while (endpoints->lb_endpoints_size() > 1) {
+          endpoints->mutable_lb_endpoints()->RemoveLast();
+        }
+      }
+    }
+  });
+
   initialize();
   std::string request = makeBulkStringArray({"keys", "*"});
   std::string upstream_response = "*2\r\n$4\r\nbar1\r\n$4\r\nbar2\r\n";
@@ -2086,6 +2104,59 @@ TEST_P(RedisProxyWithRedirectionAndDNSIntegrationTest, RedirectUsingHostname) {
   std::stringstream redirection_error;
   redirection_error << "-MOVED 1111 " << redisHostnameAndPort(fake_upstreams_[1]) << "\r\n";
   simpleRedirection(fake_upstreams_[1], request, redirection_error.str(), "$3\r\nbar\r\n");
+}
+
+// This test closes the client connection while the proxy resolves the hostname in a MOVED
+// redirection error. The pending request is cancelled, and once the lookup completes the proxy
+// keeps serving other clients, including redirects to that hostname.
+TEST_P(RedisProxyWithRedirectionAndDNSIntegrationTest,
+       ClientDisconnectWhileRedirectionDnsLookupIsPending) {
+  // Hold DNS resolutions until Network::TestResolver::unblockResolve() is called.
+  Network::OverrideAddrInfoDnsResolverFactory factory;
+  Registry::InjectFactory<Network::DnsResolverFactory> inject_factory(factory);
+  Registry::InjectFactory<Network::DnsResolverFactory>::forceAllowDuplicates();
+
+  const std::string request = makeBulkStringArray({"get", "foo"});
+  const std::string response = "$3\r\nbar\r\n";
+  initialize();
+  const std::string redirection_error =
+      fmt::format("-MOVED 1111 {}\r\n", redisHostnameAndPort(fake_upstreams_[1]));
+
+  IntegrationTcpClientPtr redis_client = makeTcpConnection(lookupPort("redis_proxy"));
+  ASSERT_TRUE(redis_client->write(request));
+  FakeRawConnectionPtr fake_upstream_connection_1;
+  std::string proxy_to_server;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection_1));
+  ASSERT_TRUE(fake_upstream_connection_1->waitForData(request.size(), &proxy_to_server));
+  EXPECT_EQ(request, proxy_to_server);
+  ASSERT_TRUE(fake_upstream_connection_1->write(redirection_error));
+
+  // The proxy has started resolving the redirection target and the resolution is held. The client
+  // goes away in the meantime.
+  test_server_->waitForCounter("dns_cache.foo.dns_query_attempt", testing::Eq(1));
+  redis_client->close();
+  test_server_->waitForGauge("redis.redis_stats.downstream_cx_active", testing::Eq(0));
+  Network::TestResolver::unblockResolve();
+
+  // A new client is served, and its redirection to the same hostname uses the completed lookup.
+  IntegrationTcpClientPtr redis_client_2 = makeTcpConnection(lookupPort("redis_proxy"));
+  fake_upstream_connection_1->clearData();
+  ASSERT_TRUE(redis_client_2->write(request));
+  ASSERT_TRUE(fake_upstream_connection_1->waitForData(request.size(), &proxy_to_server));
+  EXPECT_EQ(request, proxy_to_server);
+  ASSERT_TRUE(fake_upstream_connection_1->write(redirection_error));
+  FakeRawConnectionPtr fake_upstream_connection_2;
+  ASSERT_TRUE(fake_upstreams_[1]->waitForRawConnection(fake_upstream_connection_2));
+  ASSERT_TRUE(fake_upstream_connection_2->waitForData(request.size(), &proxy_to_server));
+  EXPECT_EQ(request, proxy_to_server);
+  ASSERT_TRUE(fake_upstream_connection_2->write(response));
+  redis_client_2->waitForData(response);
+  EXPECT_EQ(response, redis_client_2->data());
+  EXPECT_EQ(1, test_server_->counter("dns_cache.foo.dns_query_attempt")->value());
+
+  EXPECT_TRUE(fake_upstream_connection_1->close());
+  EXPECT_TRUE(fake_upstream_connection_2->close());
+  redis_client_2->close();
 }
 
 // This test sends a simple Redis commands to a sequence of fake upstream
@@ -3044,10 +3115,8 @@ void expectRedisStatsTagsAndNames(IntegrationTestServer& server) {
   expect_tags(*latency, "redis.command.get.latency");
 }
 
-// The tags mode is latched from the process-global runtime flag during server initialization, so
-// it must be set before initialize(); the global TestListener restores the flag after each test.
 TEST_P(RedisProxyIntegrationTest, StatsTagsAndNamesLegacyTagsMode) {
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags", false);
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags", "false");
   initialize();
 
   auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
@@ -3059,7 +3128,7 @@ TEST_P(RedisProxyIntegrationTest, StatsTagsAndNamesLegacyTagsMode) {
 }
 
 TEST_P(RedisProxyIntegrationTest, StatsTagsAndNamesExplicitTagsMode) {
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags", true);
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags", "true");
   initialize();
 
   auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());

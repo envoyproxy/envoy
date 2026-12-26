@@ -344,7 +344,10 @@ bool UpstreamFilter::disableDiscovery() const {
     return true;
   }
 
-  if (discoveryDisabled(*host->metadata()) || discoveryDisabled(host->cluster().metadata())) {
+  // Hosts built from endpoints without metadata have no metadata object.
+  const auto& host_metadata = host->metadata();
+  if ((host_metadata != nullptr && discoveryDisabled(*host_metadata)) ||
+      discoveryDisabled(host->cluster().metadata())) {
     ENVOY_LOG(trace, "Peer metadata discovery explicitly disabled via metadata");
     return true;
   }

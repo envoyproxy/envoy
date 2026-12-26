@@ -130,6 +130,9 @@ public:
   bool initializeReadFilters();
   void onRead();
   FilterStatus onWrite();
+  // Whether a write filter call in progress on this connection still has bytes in its buffer.
+  // Such bytes reach the connection's write buffer only after the filter chain returns.
+  bool writeFilterChainHoldsBytes() const;
   bool startUpstreamSecureTransport();
   void maybeClose();
   void onConnectionClose(ConnectionCloseAction close_action);
@@ -211,6 +214,12 @@ private:
 
   using ActiveWriteFilterPtr = std::unique_ptr<ActiveWriteFilter>;
 
+  // The buffer of a write filter call in progress, linked to the call it is nested in, if any.
+  struct ActiveWriteBuffer {
+    const Buffer::Instance& buffer_;
+    const ActiveWriteBuffer* outer_;
+  };
+
   void onContinueReading(ActiveReadFilter* filter, ReadBufferSource& buffer_source);
 
   FilterStatus onWrite(ActiveWriteFilter* filter, WriteBufferSource& buffer_source);
@@ -221,6 +230,7 @@ private:
   Upstream::HostDescriptionConstSharedPtr host_description_;
   std::list<ActiveReadFilterPtr> upstream_filters_;
   std::list<ActiveWriteFilterPtr> downstream_filters_;
+  const ActiveWriteBuffer* active_write_buffer_{nullptr};
   State state_;
   std::optional<ConnectionCloseAction> latched_close_action_;
   AccessLog::InstanceSharedPtrVector access_logs_;

@@ -7,6 +7,7 @@
 #include "source/extensions/common/aws/credential_provider_chains.h"
 #include "source/extensions/common/aws/credential_providers/config_credentials_provider.h"
 #include "source/extensions/common/aws/credential_providers/credentials_file_credentials_provider.h"
+#include "source/extensions/common/aws/credential_providers/inline_credentials_provider.h"
 #include "source/extensions/common/aws/signers/sigv4_signer_impl.h"
 #include "source/extensions/filters/http/aws_lambda/aws_lambda_filter.h"
 #include "source/extensions/filters/http/common/factory_base.h"
@@ -25,7 +26,7 @@ public:
   AwsLambdaFilterFactory() : UnifiedFactoryBase("envoy.filters.http.aws_lambda") {}
 
 protected:
-  Extensions::Common::Aws::CredentialsProviderChainSharedPtr getCredentialsProvider(
+  absl::StatusOr<Extensions::Common::Aws::CredentialsProviderChainSharedPtr> getCredentialsProvider(
       const envoy::extensions::filters::http::aws_lambda::v3::Config& proto_config,
       Server::Configuration::ServerFactoryContext& server_context, const std::string& region) const;
 

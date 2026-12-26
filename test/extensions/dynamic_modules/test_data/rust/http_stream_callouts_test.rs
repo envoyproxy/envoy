@@ -40,7 +40,7 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
 fn new_http_filter_per_route_config_fn(
   _name: &str,
   _config: &[u8],
-) -> Option<Box<dyn std::any::Any>> {
+) -> Option<Box<dyn std::any::Any + Send + Sync>> {
   None
 }
 

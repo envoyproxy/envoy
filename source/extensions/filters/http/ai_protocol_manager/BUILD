@@ -64,16 +64,17 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
-    name = "buffer_manager_lib",
-    srcs = ["buffer_manager.cc"],
-    hdrs = ["buffer_manager.h"],
+    name = "filter_chain_bridge_lib",
+    srcs = ["filter_chain_bridge.cc"],
+    hdrs = ["filter_chain_bridge.h"],
     deps = [
-        ":external_buffer_interface",
+        ":stats_lib",
         "//envoy/buffer:buffer_interface",
         "//envoy/common:pure_lib",
         "//envoy/event:dispatcher_interface",
+        "//envoy/http:codes_interface",
         "//envoy/http:filter_interface",
-        "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
         "//source/common/common:logger_lib",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/functional:any_invocable",
@@ -81,14 +82,83 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
-    name = "filter_chain_bridge_lib",
-    srcs = ["filter_chain_bridge.cc"],
-    hdrs = ["filter_chain_bridge.h"],
+    name = "filter_chain_awaitables_lib",
+    srcs = ["filter_chain_awaitables.cc"],
+    hdrs = ["filter_chain_awaitables.h"],
     deps = [
-        ":buffer_manager_lib",
-        ":stats_lib",
-        "//envoy/http:codes_interface",
-        "//envoy/http:filter_interface",
+        ":filter_chain_bridge_lib",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:schedulable_cb_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/coroutine:leaf_awaitable_lib",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+envoy_cc_library(
+    name = "chain_writer_lib",
+    srcs = ["chain_writer.cc"],
+    hdrs = ["chain_writer.h"],
+    deps = [
+        ":filter_chain_awaitables_lib",
+        ":filter_chain_bridge_lib",
+        "//envoy/buffer:buffer_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/coroutine:leaf_awaitable_lib",
+        "//source/common/coroutine:status_macros_lib",
+        "//source/common/coroutine:task_lib",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+envoy_cc_library(
+    name = "payload_reader_lib",
+    srcs = ["payload_reader.cc"],
+    hdrs = ["payload_reader.h"],
+    deps = [
+        ":external_buffer_interface",
+        "//envoy/buffer:buffer_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/coroutine:leaf_awaitable_lib",
+        "//source/common/coroutine:semaphore_lib",
+        "//source/common/coroutine:status_macros_lib",
+        "//source/common/coroutine:task_lib",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:cord",
+    ],
+)
+
+envoy_cc_library(
+    name = "stream_payload_lib",
+    srcs = ["stream_payload.cc"],
+    hdrs = ["stream_payload.h"],
+    deps = [
+        ":chain_writer_lib",
+        ":payload_reader_lib",
+        "//envoy/buffer:buffer_interface",
+        "//source/common/coroutine:status_macros_lib",
+        "//source/common/coroutine:task_lib",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+envoy_cc_library(
+    name = "ingestion_buffer_manager_lib",
+    srcs = ["ingestion_buffer_manager.cc"],
+    hdrs = ["ingestion_buffer_manager.h"],
+    deps = [
+        ":external_buffer_interface",
+        ":filter_chain_bridge_lib",
+        ":payload_reader_lib",
+        "//envoy/buffer:buffer_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/common:logger_lib",
     ],
 )
 
@@ -135,6 +205,20 @@ envoy_cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/type/ai/v3:pkg_cc_proto",
+        "@nlohmann_json//:json",
+    ],
+)
+
+envoy_cc_library(
+    name = "api_bindings_lib",
+    srcs = ["api_bindings.cc"],
+    hdrs = ["api_bindings.h"],
+    deps = [
+        ":llm_binding_lib",
+        ":token_usage_lib",
+        ":uri_pattern_lib",
+        "//source/common/common:macros",
+        "@abseil-cpp//absl/strings",
         "@nlohmann_json//:json",
     ],
 )
@@ -233,8 +317,10 @@ envoy_cc_library(
     hdrs = ["schema.h"],
     deps = [
         ":json_with_ext_buf_lib",
+        "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
         "@nlohmann_json//:json",
     ],
 )
@@ -244,6 +330,7 @@ envoy_cc_library(
     srcs = ["transcoding_engine.cc"],
     hdrs = ["transcoding_engine.h"],
     deps = [
+        ":api_bindings_lib",
         ":json_with_ext_buf_lib",
         ":llm_binding_lib",
         ":llm_protocol_adapters_lib",
@@ -266,6 +353,7 @@ envoy_cc_library(
     hdrs = ["ai_request.h"],
     deps = [
         ":json_with_ext_buf_lib",
+        ":llm_binding_lib",
         ":token_usage_lib",
         "@nlohmann_json//:json",
     ],
@@ -316,8 +404,9 @@ envoy_cc_library(
     deps = [
         ":ai_filter_lib",
         ":ai_response_lib",
-        ":buffer_manager_lib",
+        ":chain_writer_lib",
         ":external_buffer_interface",
+        ":filter_chain_bridge_lib",
         ":filter_pipeline_lib",
         ":flattening_json_codec_lib",
         ":task_group_lib",
@@ -338,24 +427,11 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
-    name = "replay_awaitable_lib",
-    hdrs = ["replay_awaitable.h"],
-    deps = [
-        ":buffer_manager_lib",
-        "//envoy/buffer:buffer_interface",
-        "//source/common/buffer:buffer_lib",
-        "//source/common/coroutine:leaf_awaitable_lib",
-        "@abseil-cpp//absl/status",
-    ],
-)
-
-envoy_cc_library(
     name = "flattening_json_codec_lib",
     srcs = ["flattening_json_codec.cc"],
     hdrs = ["flattening_json_codec.h"],
     deps = [
-        ":buffer_manager_lib",
-        ":replay_awaitable_lib",
+        ":chain_writer_lib",
         "//envoy/buffer:buffer_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",
@@ -376,16 +452,17 @@ envoy_cc_library(
     srcs = ["serializer.cc"],
     hdrs = ["serializer.h"],
     deps = [
-        ":buffer_manager_lib",
+        ":chain_writer_lib",
         ":json_with_ext_buf_lib",
-        ":replay_awaitable_lib",
+        ":payload_reader_lib",
+        ":stream_payload_lib",
         "//envoy/buffer:buffer_interface",
         "//envoy/stream_info:filter_state_interface",
         "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
         "//source/common/common:thread_lib",
         "//source/common/coroutine:status_macros_lib",
         "//source/common/coroutine:task_lib",
-        "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
@@ -425,11 +502,12 @@ envoy_cc_library(
         ":ai_filter_lib",
         ":ai_filter_state_lib",
         ":ai_request_lib",
-        ":buffer_manager_lib",
+        ":chain_writer_lib",
         ":filter_pipeline_lib",
         ":json_with_ext_buf_lib",
-        ":replay_awaitable_lib",
+        ":payload_reader_lib",
         ":serializer_lib",
+        ":stream_payload_lib",
         ":task_group_lib",
         "//envoy/event:dispatcher_interface",
         "//envoy/http:codes_interface",
@@ -451,9 +529,11 @@ envoy_cc_library(
     hdrs = ["filter_manager.h"],
     deps = [
         ":ai_filter_lib",
-        ":buffer_manager_lib",
+        ":chain_writer_lib",
         ":external_buffer_interface",
+        ":filter_chain_bridge_lib",
         ":json_with_ext_buf_lib",
+        ":payload_reader_lib",
         ":request_filter_manager_lib",
         ":response_filter_manager_lib",
         "//envoy/event:dispatcher_interface",
@@ -473,18 +553,22 @@ envoy_cc_library(
     deps = [
         ":ai_filter_lib",
         ":ai_filter_state_lib",
-        ":buffer_manager_lib",
+        ":api_bindings_lib",
+        ":chain_writer_lib",
         ":external_buffer_interface",
         ":filter_chain_bridge_lib",
         ":filter_manager_lib",
+        ":ingestion_buffer_manager_lib",
         ":json_with_ext_buf_lib",
         ":json_with_ext_buf_parser_lib",
         ":llm_binding_lib",
         ":llm_protocol_conversion_lib",
+        ":payload_reader_lib",
         ":response_handler_lib",
         ":schema_lib",
         ":serializer_lib",
         ":stats_lib",
+        ":stream_payload_lib",
         "//envoy/common:exception_lib",
         "//envoy/http:codes_interface",
         "//envoy/router:router_interface",
@@ -493,6 +577,8 @@ envoy_cc_library(
         "//source/common/common:logger_lib",
         "//source/common/common:utility_lib",
         "//source/common/config:utility_lib",
+        "//source/common/coroutine:dispatcher_executor_lib",
+        "//source/common/coroutine:launch_lib",
         "//source/common/grpc:common_lib",
         "//source/common/http:header_utility_lib",
         "//source/common/http:headers_lib",

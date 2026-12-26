@@ -18,6 +18,7 @@ envoy_cc_mock(
     deps = [
         "//source/extensions/io_socket/user_space:io_handle_lib",
         "//test/mocks/network:io_handle_mocks",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

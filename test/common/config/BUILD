@@ -33,6 +33,19 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "decoded_resource_cache_test",
+    srcs = ["decoded_resource_cache_test.cc"],
+    deps = [
+        "//source/common/config:decoded_resource_cache_lib",
+        "//test/common/stats:stat_test_utility_lib",
+        "//test/mocks/config:config_mocks",
+        "//test/test_common:utility_lib",
+        "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_test(
     name = "dependent_type_pausing_subscription_test",
     srcs = ["dependent_type_pausing_subscription_test.cc"],
     deps = [
@@ -436,4 +449,27 @@ envoy_cc_benchmark_binary(
 envoy_benchmark_test(
     name = "xds_resource_decoder_benchmark_test",
     benchmark_binary = "xds_resource_decoder_benchmark",
+)
+
+envoy_cc_test(
+    name = "worker_config_update_notifier_impl_test",
+    srcs = ["worker_config_update_notifier_impl_test.cc"],
+    deps = [
+        "//source/common/config:worker_config_update_notifier_lib",
+        "//source/common/singleton:manager_impl_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_test(
+    name = "worker_config_update_tracker_test",
+    srcs = ["worker_config_update_tracker_test.cc"],
+    deps = [
+        "//source/common/config:worker_config_update_notifier_lib",
+        "//source/common/config:worker_config_update_tracker_lib",
+        "//source/common/singleton:manager_impl_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+    ],
 )

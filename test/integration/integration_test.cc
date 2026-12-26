@@ -9,6 +9,7 @@
 #include "envoy/registry/registry.h"
 
 #if defined(__linux__)
+#include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/api/os_sys_calls_impl_linux.h"
 #endif
 #include "source/common/common/cpu_affinity.h"
@@ -173,6 +174,63 @@ TEST_P(IntegrationTest, BindFailureInNetworkNamespace) {
   // One call enters the network namespace and one leaves it.
   EXPECT_EQ(2, fake_setns.calls());
   // Shut down the server before linux_os_calls and fake_setns go out of scope.
+  test_server_.reset();
+}
+
+// Whether the calling thread is inside the network namespace faked by ToggleFakeNetns.
+thread_local bool in_fake_netns = false;
+
+// Fakes setns() like FakeSetns and tracks whether the calling thread is inside the namespace. Each
+// execInNetworkNamespace() calls setns() once to enter the namespace and once to leave it.
+class ToggleFakeNetns : public Api::LinuxOsSysCallsImpl {
+public:
+  Api::SysCallIntResult setns(int, int) const override {
+    in_fake_netns = !in_fake_netns;
+    return {0, 0};
+  }
+};
+
+// Fails socket(2) with EMFILE inside the faked network namespace, as when the process is out of
+// file descriptors.
+class FailSocketInFakeNetns : public Api::OsSysCallsImpl {
+public:
+  Api::SysCallSocketResult socket(int domain, int type, int protocol) override {
+    if (in_fake_netns) {
+      failures_++;
+      return {INVALID_SOCKET, EMFILE};
+    }
+    return Api::OsSysCallsImpl::socket(domain, type, protocol);
+  }
+
+  uint32_t failures() const { return failures_; }
+
+private:
+  std::atomic<uint32_t> failures_{0};
+};
+
+// Verify that a listener whose socket cannot be created in its network namespace (e.g. because the
+// process is out of file descriptors) fails gracefully instead of crashing the server.
+TEST_P(IntegrationTest, ListenerSocketExhaustionInNetworkNamespace) {
+  ToggleFakeNetns fake_setns;
+  TestThreadsafeSingletonInjector<Api::LinuxOsSysCallsImpl> linux_os_calls{&fake_setns};
+  FailSocketInFakeNetns fail_socket;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls{&fail_socket};
+  // The namespace file only has to exist since setns() is faked.
+  const std::string netns_path = TestEnvironment::writeStringToFileForTest("netns", "");
+  // Do not wait for listeners to start as the listener will fail.
+  defer_listener_finalization_ = true;
+
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    auto* socket_address = bootstrap.mutable_static_resources()
+                               ->mutable_listeners(0)
+                               ->mutable_address()
+                               ->mutable_socket_address();
+    socket_address->set_network_namespace_filepath(netns_path);
+  });
+  initialize();
+  test_server_->waitForCounter("listener_manager.listener_create_failure", Ge(1));
+  EXPECT_GE(fail_socket.failures(), 1);
+  // Shut down the server before the injected syscalls go out of scope.
   test_server_.reset();
 }
 #endif
@@ -950,6 +1008,111 @@ TEST_P(IntegrationTest, PrefixMatchTreeRouting) {
   codec_client_->close();
 }
 
+// Verifies routing via the match tree API using HttpRequestPathMatchInput and
+// HttpRequestQueryParamMatchInput.
+TEST_P(IntegrationTest, PathAndQueryParamMatchTreeRouting) {
+  const std::string vhost_yaml = R"EOF(
+    name: vhost
+    domains: ["matcher.com"]
+    matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.request_path
+          typed_config:
+            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+            lowercase: true
+        prefix_match_map:
+          map:
+            "/api":
+              matcher:
+                matcher_list:
+                  matchers:
+                  - predicate:
+                      and_matcher:
+                        predicate:
+                        - or_matcher:
+                            predicate:
+                            - single_predicate:
+                                input:
+                                  name: envoy.matching.inputs.request_path
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                                    lowercase: true
+                                value_match:
+                                  exact: "/api"
+                            - single_predicate:
+                                input:
+                                  name: envoy.matching.inputs.request_path
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                                    lowercase: true
+                                value_match:
+                                  prefix: "/api/"
+                        - single_predicate:
+                            input:
+                              name: query_params
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput
+                                query_param: "version"
+                            value_match:
+                              exact: "2"
+                    on_match:
+                      action:
+                        name: route
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.config.route.v3.Route
+                          match:
+                            prefix: /
+                          route:
+                            cluster: cluster_0
+  )EOF";
+
+  envoy::config::route::v3::VirtualHost virtual_host;
+  TestUtility::loadFromYaml(vhost_yaml, virtual_host);
+
+  config_helper_.addVirtualHost(virtual_host);
+  autonomous_upstream_ = true;
+
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  // Case-insensitive segment prefix '/API' with matching query param routes to cluster_0.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/API?version=2&other=1"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("200"));
+  }
+
+  // Non-segment-boundary '/apix' does not match the '/api' or '/api/' matcher.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/apix?version=2"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("404"));
+  }
+
+  // Mismatched query param returns 404.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/api/items?version=1"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("404"));
+  }
+
+  codec_client_->close();
+}
+
 // This is a regression for https://github.com/envoyproxy/envoy/issues/2715 and validates that a
 // pending request is not sent on a connection that has been half-closed.
 TEST_P(IntegrationTest, UpstreamDisconnectWithTwoRequests) {
@@ -1259,6 +1422,63 @@ TEST_P(IntegrationTest, MissingDelimiter) {
   EXPECT_THAT(log, HasSubstr("http1.codec_error"));
   EXPECT_THAT(log, HasSubstr("DPE"));
   EXPECT_THAT(log, Not(HasSubstr("DC")));
+}
+
+// With `reject_obsolete_line_folding` on the connection manager, a request with a folded header
+// gets a 400 that names the cause, and nothing reaches the upstream.
+TEST_P(IntegrationTest, RejectObsFoldInRequest) {
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        hcm.mutable_http_protocol_options()->mutable_reject_obsolete_line_folding()->set_value(
+            true);
+      });
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  initialize();
+
+  std::string response;
+  sendRawHttpAndWaitForResponse(
+      lookupPort("http"), "GET / HTTP/1.1\r\nHost: host\r\nfoo: bar\r\n baz\r\n\r\n", &response);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 400 Bad Request\r\n"));
+  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("400 http1.obsolete_line_folding"));
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("http1.obsolete_line_folding")->value(), 1);
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_rq_total")->value(), 0);
+}
+
+// With `reject_obsolete_line_folding` on the cluster, an upstream response with a folded header
+// fails as a protocol error and the client gets a 502.
+TEST_P(IntegrationTest, RejectObsFoldInResponse) {
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    ConfigHelper::HttpProtocolOptions protocol_options;
+    protocol_options.mutable_explicit_http_config()
+        ->mutable_http_protocol_options()
+        ->mutable_reject_obsolete_line_folding()
+        ->set_value(true);
+    ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
+                                     protocol_options);
+  });
+  initialize();
+
+  auto tcp_client = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(tcp_client->write("GET / HTTP/1.1\r\nHost: host\r\n\r\n"));
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  std::string data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch("\r\n\r\n"), &data));
+  ASSERT_TRUE(fake_upstream_connection->write("HTTP/1.1 200 OK\r\n"
+                                              "foo: bar\r\n"
+                                              " baz\r\n"
+                                              "Content-Length: 0\r\n\r\n"));
+
+  tcp_client->waitForData("\r\n\r\n", false);
+  EXPECT_THAT(tcp_client->data(), StartsWith("HTTP/1.1 502 Bad Gateway\r\n"));
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+  tcp_client->close();
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.http1.obsolete_line_folding")->value(), 1);
 }
 
 TEST_P(IntegrationTest, ConnectionTermination) {
