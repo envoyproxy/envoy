@@ -130,6 +130,7 @@ public:
   // RefcountInterface
   void incRefCount() override { refcount_helper_.incRefCount(); }
   bool decRefCount() override { return refcount_helper_.decRefCount(); }
+  bool decRefCountIfNotLast() override { return refcount_helper_.decRefCountIfNotLast(); }
   uint32_t use_count() const override { return refcount_helper_.use_count(); }
 
   RefcountHelper refcount_helper_;
@@ -194,6 +195,7 @@ public:
   // RefcountInterface
   void incRefCount() override { refcount_helper_.incRefCount(); }
   bool decRefCount() override { return refcount_helper_.decRefCount(); }
+  bool decRefCountIfNotLast() override { return refcount_helper_.decRefCountIfNotLast(); }
   uint32_t use_count() const override { return refcount_helper_.use_count(); }
 
   Unit unit_{Histogram::Unit::Unspecified};
@@ -225,6 +227,7 @@ public:
   // RefcountInterface
   void incRefCount() override { refcount_helper_.incRefCount(); }
   bool decRefCount() override { return refcount_helper_.decRefCount(); }
+  bool decRefCountIfNotLast() override { return refcount_helper_.decRefCountIfNotLast(); }
   uint32_t use_count() const override { return refcount_helper_.use_count(); }
 
   bool used_ = false;

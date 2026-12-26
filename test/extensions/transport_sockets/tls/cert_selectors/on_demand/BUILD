@@ -56,6 +56,7 @@ envoy_extension_cc_test(
         "//source/extensions/transport_sockets/tls/cert_selectors/on_demand:config",
         "//source/extensions/transport_sockets/tls/cert_selectors/on_demand:fair_sieve_cache_lib",
         "//source/server:generic_factory_context_lib",
+        "//test/common/stats:stat_test_utility_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/network:network_mocks",
         "//test/mocks/secret:secret_mocks",

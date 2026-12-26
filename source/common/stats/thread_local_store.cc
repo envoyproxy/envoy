@@ -16,6 +16,7 @@
 #include "source/common/stats/allocator.h"
 #include "source/common/stats/histogram_impl.h"
 #include "source/common/stats/stats_matcher_impl.h"
+#include "source/common/stats/store_snapshot.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/tag_utility.h"
 
@@ -36,7 +37,8 @@ ThreadLocalStoreImpl::ThreadLocalStoreImpl(Allocator& alloc)
       histogram_settings_(std::make_unique<HistogramSettingsImpl>()),
       null_counter_(alloc.symbolTable()), null_gauge_(alloc.symbolTable()),
       null_histogram_(alloc.symbolTable()), null_text_readout_(alloc.symbolTable()),
-      well_known_tags_(alloc.symbolTable().makeSet("well_known_tags")) {
+      well_known_tags_(alloc.symbolTable().makeSet("well_known_tags")),
+      snapshot_release_registry_(createSnapshotReleaseRegistry()) {
   for (const auto& desc : Config::TagNames::get().descriptorVec()) {
     well_known_tags_->rememberBuiltin(desc.name_);
   }
@@ -162,14 +164,6 @@ bool ThreadLocalStoreImpl::slowRejects(StatsMatcher::FastResult fast_reject_resu
   return stats_matcher_->slowRejects(fast_reject_result, stat_name);
 }
 
-std::vector<CounterSharedPtr> ThreadLocalStoreImpl::counters() const {
-  // Handle de-dup due to overlapping scopes.
-  std::vector<CounterSharedPtr> ret;
-  forEachCounter([&ret](std::size_t size) { ret.reserve(size); },
-                 [&ret](Counter& counter) { ret.emplace_back(CounterSharedPtr(&counter)); });
-  return ret;
-}
-
 ScopeSharedPtr ThreadLocalStoreImpl::ScopeImpl::createScopeWithTaggedName(
     absl::string_view base_name, TagStringViewSpan name_tags, absl::string_view tagged_name,
     bool evictable, const ScopeStatsLimitSettings& limits, StatsMatcherSharedPtr matcher) {
@@ -246,32 +240,6 @@ ScopeSharedPtr ThreadLocalStoreImpl::ScopeImpl::scopeFromTaggedName(
 void ThreadLocalStoreImpl::addScope(std::shared_ptr<ScopeImpl>& new_scope) {
   Thread::LockGuard lock(lock_);
   scopes_[new_scope.get()] = std::weak_ptr<ScopeImpl>(new_scope);
-}
-
-std::vector<GaugeSharedPtr> ThreadLocalStoreImpl::gauges() const {
-  // Handle de-dup due to overlapping scopes.
-  std::vector<GaugeSharedPtr> ret;
-  forEachGauge([&ret](std::size_t size) { ret.reserve(size); },
-               [&ret](Gauge& gauge) { ret.emplace_back(GaugeSharedPtr(&gauge)); });
-  return ret;
-}
-
-std::vector<TextReadoutSharedPtr> ThreadLocalStoreImpl::textReadouts() const {
-  // Handle de-dup due to overlapping scopes.
-  std::vector<TextReadoutSharedPtr> ret;
-  forEachTextReadout(
-      [&ret](std::size_t size) { ret.reserve(size); },
-      [&ret](TextReadout& text_readout) { ret.emplace_back(TextReadoutSharedPtr(&text_readout)); });
-  return ret;
-}
-
-std::vector<ParentHistogramSharedPtr> ThreadLocalStoreImpl::histograms() const {
-  std::vector<ParentHistogramSharedPtr> ret;
-  forEachHistogram([&ret](std::size_t size) mutable { ret.reserve(size); },
-                   [&ret](ParentHistogram& histogram) mutable {
-                     ret.emplace_back(ParentHistogramSharedPtr(&histogram));
-                   });
-  return ret;
 }
 
 void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_dispatcher,
@@ -487,7 +455,7 @@ ThreadLocalStoreImpl::ScopeImpl::ScopeImpl(ThreadLocalStoreImpl& parent, StatNam
                                            StatsMatcherSharedPtr scope_matcher)
     : scope_id_(parent.next_scope_id_++), parent_(parent), evictable_(evictable), limits_(limits),
       scope_matcher_(std::move(scope_matcher)),
-      central_cache_(new CentralCacheEntry(parent.alloc_.symbolTable())) {
+      central_cache_(CentralCacheEntrySharedPtr::make(parent.alloc_.symbolTable())) {
   parent_.ensureOverflowStats(limits_);
 
   // Only single prefix for legacy mode. Both prefix_ and base_prefix_ are set to the same value,
@@ -503,7 +471,7 @@ ThreadLocalStoreImpl::ScopeImpl::ScopeImpl(StatName base_name, StatNameTagSpan n
                                            StatsMatcherSharedPtr scope_matcher)
     : scope_id_(parent.next_scope_id_++), parent_(parent), evictable_(evictable), limits_(limits),
       scope_matcher_(std::move(scope_matcher)),
-      central_cache_(new CentralCacheEntry(parent.alloc_.symbolTable())) {
+      central_cache_(CentralCacheEntrySharedPtr::make(parent.alloc_.symbolTable())) {
   parent_.ensureOverflowStats(limits_);
 
   // Explicit-tags mode: ``prefix_`` is the flat (tagged) prefix and ``base_prefix_`` is the
@@ -978,9 +946,9 @@ Histogram& ThreadLocalStoreImpl::ScopeImpl::getOrCreateHistogramBase(
             parent_.histograms_overflow_->inc();
             return parent_.null_histogram_;
           }
-          stat = new ParentHistogramImpl(final_stat_name, unit, parent_,
-                                         tag_helper.tagExtractedName(), tag_helper.statNameTags(),
-                                         *buckets, bins, parent_.next_histogram_id_++);
+          stat = RefcountPtr<ParentHistogramImpl>::make(
+              final_stat_name, unit, parent_, tag_helper.tagExtractedName(),
+              tag_helper.statNameTags(), *buckets, bins, parent_.next_histogram_id_++);
           if (!parent_.shutting_down_) {
             parent_.histogram_set_.insert(stat.get());
             if (parent_.sink_predicates_.has_value() &&
@@ -1111,9 +1079,9 @@ Histogram& ThreadLocalStoreImpl::tlsHistogram(ParentHistogramImpl& parent, uint6
     return true;
   });
 
-  TlsHistogramSharedPtr hist_tls_ptr(
-      new ThreadLocalHistogramImpl(parent.statName(), parent.unit(), parent.tagExtractedStatName(),
-                                   tags, symbolTable(), parent.bins()));
+  TlsHistogramSharedPtr hist_tls_ptr =
+      TlsHistogramSharedPtr::make(parent.statName(), parent.unit(), parent.tagExtractedStatName(),
+                                  tags, symbolTable(), parent.bins());
 
   parent.addTlsHistogram(hist_tls_ptr);
 

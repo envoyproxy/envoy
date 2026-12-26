@@ -2,12 +2,15 @@
 
 // This file provides host-side implementations for ABI callbacks specific to bootstrap extensions.
 
+#include <string>
 #include <vector>
 
 #include "envoy/server/admin.h"
+#include "envoy/stats/store.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/thread.h"
+#include "source/common/stats/store_snapshot.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/common/stats/utility.h"
 #include "source/extensions/bootstrap/dynamic_modules/extension.h"
@@ -42,6 +45,45 @@ absl::string_view serializeMetricName(const Envoy::Stats::Metric& metric,
     symbol_table.serializeToBuffer(stat_name, buffer.data(), buffer.size());
   }
   return absl::string_view(buffer.data(), required);
+}
+
+// Calls `iterator_fn` with the name and current value of each stat of `StatType` in the extension's
+// store, until it returns Stop.
+//
+// A snapshot of the stats is taken first, which only takes a reference to each under the store's
+// lock. Each name is serialized, and each value read, when its stat is visited, so the module sees
+// current values. The module runs with no stats lock held, so a stats call from it completes rather
+// than deadlocking on the non-recursive allocator lock. A nested iteration serializes names into
+// its own buffer, leaving the outer callback's name intact.
+//
+// A module may iterate on any thread. On exit, each snapshot reference that is not the last one to
+// its stat is dropped right here, and any potentially last references are posted to the
+// extension's owning main-thread dispatcher, so the main thread does no work for stats that stay
+// alive.
+template <class StatType, class IteratorFn>
+void iterateStats(DynamicModuleBootstrapExtension& extension, IteratorFn iterator_fn,
+                  void* user_data) {
+  Envoy::Stats::StatSnapshot<StatType> snapshot(extension.statsStore());
+  // Release snapshots on scope exit, including if a callback unwinds. Always hand off via the
+  // extension's owning main-thread dispatcher so non-last references are dropped locally while
+  // potentially last references are destroyed on this instance's main thread (even when called
+  // from another embedded Envoy instance's main thread).
+  struct SnapshotReleaseGuard {
+    Envoy::Stats::StatSnapshot<StatType>& snapshot;
+    DynamicModuleBootstrapExtension& extension;
+    ~SnapshotReleaseGuard() {
+      snapshot.releaseOnMainThread(extension.getExtensionConfig().main_thread_dispatcher_);
+    }
+  } release_guard{snapshot, extension};
+  std::vector<char> name_buffer;
+  for (const StatType& stat : snapshot.stats()) {
+    const absl::string_view name = serializeMetricName(stat, name_buffer);
+    envoy_dynamic_module_type_envoy_buffer name_buf{name.data(), name.size()};
+    if (iterator_fn(name_buf, stat.value(), user_data) ==
+        envoy_dynamic_module_type_stats_iteration_action_Stop) {
+      break;
+    }
+  }
 }
 
 } // namespace
@@ -136,9 +178,9 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_counter_value(
   thread_local std::vector<char> name_buffer;
   bool found = false;
   Envoy::Stats::IterateFn<Envoy::Stats::Counter> counter_callback =
-      [&name_view, &found, value_ptr](const Envoy::Stats::CounterSharedPtr& counter) -> bool {
-    if (serializeMetricName(*counter, name_buffer) == name_view) {
-      *value_ptr = counter->value();
+      [&name_view, &found, value_ptr](Envoy::Stats::Counter& counter) -> bool {
+    if (serializeMetricName(counter, name_buffer) == name_view) {
+      *value_ptr = counter.value();
       found = true;
       return false; // Stop iteration.
     }
@@ -159,9 +201,9 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_gauge_value(
   thread_local std::vector<char> name_buffer;
   bool found = false;
   Envoy::Stats::IterateFn<Envoy::Stats::Gauge> gauge_callback =
-      [&name_view, &found, value_ptr](const Envoy::Stats::GaugeSharedPtr& gauge) -> bool {
-    if (serializeMetricName(*gauge, name_buffer) == name_view) {
-      *value_ptr = gauge->value();
+      [&name_view, &found, value_ptr](Envoy::Stats::Gauge& gauge) -> bool {
+    if (serializeMetricName(gauge, name_buffer) == name_view) {
+      *value_ptr = gauge.value();
       found = true;
       return false; // Stop iteration.
     }
@@ -198,44 +240,14 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_counter_iterator_fn iterator_fn, void* user_data) {
   auto* extension = static_cast<DynamicModuleBootstrapExtension*>(extension_envoy_ptr);
-  Envoy::Stats::Store& stats_store = extension->statsStore();
-
-  // Snapshot the counters so the module callback runs without the allocator lock held. A stats call
-  // from the callback would otherwise re-enter the non-recursive allocator lock and deadlock. The
-  // snapshot holds a reference to each counter so it stays alive during iteration, and a local name
-  // buffer keeps a nested iteration from clobbering it.
-  const std::vector<Envoy::Stats::CounterSharedPtr> counters = stats_store.counters();
-  std::vector<char> name_buffer;
-  for (const auto& counter : counters) {
-    absl::string_view name = serializeMetricName(*counter, name_buffer);
-    envoy_dynamic_module_type_envoy_buffer name_buf{name.data(), name.size()};
-    if (iterator_fn(name_buf, counter->value(), user_data) ==
-        envoy_dynamic_module_type_stats_iteration_action_Stop) {
-      break;
-    }
-  }
+  iterateStats<Envoy::Stats::Counter>(*extension, iterator_fn, user_data);
 }
 
 void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_gauge_iterator_fn iterator_fn, void* user_data) {
   auto* extension = static_cast<DynamicModuleBootstrapExtension*>(extension_envoy_ptr);
-  Envoy::Stats::Store& stats_store = extension->statsStore();
-
-  // Snapshot the gauges so the module callback runs without the allocator lock held. A stats call
-  // from the callback would otherwise re-enter the non-recursive allocator lock and deadlock. The
-  // snapshot holds a reference to each gauge so it stays alive during iteration, and a local name
-  // buffer keeps a nested iteration from clobbering it.
-  const std::vector<Envoy::Stats::GaugeSharedPtr> gauges = stats_store.gauges();
-  std::vector<char> name_buffer;
-  for (const auto& gauge : gauges) {
-    absl::string_view name = serializeMetricName(*gauge, name_buffer);
-    envoy_dynamic_module_type_envoy_buffer name_buf{name.data(), name.size()};
-    if (iterator_fn(name_buf, gauge->value(), user_data) ==
-        envoy_dynamic_module_type_stats_iteration_action_Stop) {
-      break;
-    }
-  }
+  iterateStats<Envoy::Stats::Gauge>(*extension, iterator_fn, user_data);
 }
 
 void envoy_dynamic_module_callback_bootstrap_extension_get_active_resource_names(

@@ -40,8 +40,11 @@ public:
   void deliverHistogramToSinks(const Histogram&, uint64_t) override {}
   ScopeSharedPtr rootScope() override;
   ConstScopeSharedPtr constRootScope() const override;
-  std::vector<CounterSharedPtr> counters() const override { return counters_.toVector(); }
-  std::vector<GaugeSharedPtr> gauges() const override {
+
+  // Lists the stats of the store. An isolated store owns its stats for its entire lifetime, so
+  // the store must outlive the returned vectors.
+  std::vector<CounterSharedPtr> counters() const { return counters_.toVector(); }
+  std::vector<GaugeSharedPtr> gauges() const {
     // TODO(jmarantz): should we filter out gauges where
     // gauge.importMode() != Gauge::ImportMode::Uninitialized ?
     // I don't think this matters because that should only occur for gauges
@@ -49,12 +52,10 @@ public:
     // never be transmitted that way.
     return gauges_.toVector();
   }
-  std::vector<ParentHistogramSharedPtr> histograms() const override {
+  std::vector<ParentHistogramSharedPtr> histograms() const {
     return std::vector<ParentHistogramSharedPtr>{};
   }
-  std::vector<TextReadoutSharedPtr> textReadouts() const override {
-    return text_readouts_.toVector();
-  }
+  std::vector<TextReadoutSharedPtr> textReadouts() const { return text_readouts_.toVector(); }
 
   void forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const override {
     counters_.forEachStat(f_size, f_stat);
@@ -81,6 +82,10 @@ public:
     for (const ScopeSharedPtr& scope : scopes_) {
       f_stat(*scope);
     }
+  }
+
+  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override {
+    return snapshot_release_registry_;
   }
 
   void evictUnused() override {
@@ -246,7 +251,7 @@ private:
 
     bool iterate(const IterateFn<Base>& fn) const {
       for (auto& stat : stats_) {
-        if (!fn(stat.second)) {
+        if (!fn(*stat.second)) {
           return false;
         }
       }
@@ -292,6 +297,7 @@ private:
   NullGaugeImpl null_gauge_;
   NullHistogramImpl null_histogram_;
   NullTextReadoutImpl null_text_readout_;
+  const SnapshotReleaseRegistrySharedPtr snapshot_release_registry_;
 
   // We construct the default-scope lazily to allow subclasses to override
   // makeScope(), making it easier to share infrastructure across subclasses
@@ -330,6 +336,7 @@ public:
   // Stats::Scope
   SymbolTable& symbolTable() override { return store_.symbolTable(); }
   const SymbolTable& constSymbolTable() const override { return store_.symbolTable(); }
+  bool evictable() const override { return false; }
   Counter& counterFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
                                  StatName tagged_name) override {
     const OptRef<const StatsMatcher> matcher = makeOptRefFromPtr(scope_matcher_.get());
@@ -450,8 +457,8 @@ protected:
     if (!prefix_str.empty() && !absl::EndsWith(prefix_str, ".")) {
       prefix_str += ".";
     }
-    return [fn, prefix_str](const RefcountPtr<StatType>& stat) -> bool {
-      return !absl::StartsWith(stat->name(), prefix_str) || fn(stat);
+    return [fn, prefix_str](StatType& stat) -> bool {
+      return !absl::StartsWith(stat.name(), prefix_str) || fn(stat);
     };
   }
 

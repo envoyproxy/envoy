@@ -729,7 +729,7 @@ private:
 template <class StatType>
 class StatFamilies : public PrometheusStatsFormatter::ChunkedRenderer::MetricFamilies {
 public:
-  StatFamilies(const std::vector<Stats::RefcountPtr<StatType>>& metrics, const StatsParams& params)
+  StatFamilies(Stats::RangeView<StatType> metrics, const StatsParams& params)
       : sort_(!params.unordered_) {
     // Return early to avoid crashing when getting the symbol table from the first metric.
     if (metrics.empty()) {
@@ -740,16 +740,16 @@ public:
     // interface. If this assumption changes, the name comparisons in this class
     // will have to change to compare to convert all StatNames to strings before
     // comparison.
-    symbol_table_ = &metrics.front()->constSymbolTable();
+    symbol_table_ = &metrics.front().constSymbolTable();
 
-    // Unsorted collections of dumb-pointers: ownership is held by `metrics` throughout.
+    // Unsorted collections of dumb-pointers: the owner of `metrics` keeps them alive throughout.
     absl::flat_hash_map<Stats::StatName, Group> groups;
-    for (const auto& metric : metrics) {
-      ASSERT(symbol_table_ == &metric->constSymbolTable());
-      if (!params.shouldShowMetric(*metric)) {
+    for (const StatType& metric : metrics) {
+      ASSERT(symbol_table_ == &metric.constSymbolTable());
+      if (!params.shouldShowMetric(metric)) {
         continue;
       }
-      groups[metric->tagExtractedStatName()].push_back(metric.get());
+      groups[metric.tagExtractedStatName()].push_back(&metric);
     }
 
     families_.reserve(groups.size());
@@ -991,10 +991,9 @@ void PrometheusStatsFormatter::OutputFormat::setFixedTags(Stats::TagSpan fixed_t
 }
 
 PrometheusStatsFormatter::ChunkedRenderer::ChunkedRenderer(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
     const Stats::CustomStatNamespaces& custom_namespaces, OutputFormat& output_format,
     Stats::TagSpan fixed_tags)
@@ -1086,10 +1085,9 @@ PrometheusStatsFormatter::makeOutputFormat(const StatsParams& params,
 }
 
 uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
     const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
     OutputFormat& output_format, Stats::TagSpan fixed_tags) {
@@ -1102,10 +1100,9 @@ uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheusText(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
     const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
     Stats::TagSpan fixed_tags) {
@@ -1116,10 +1113,9 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusText(
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
     Buffer::Instance& response, const StatsParams& params,
     const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan fixed_tags) {
@@ -1134,10 +1130,9 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheus(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+    Stats::RangeView<Stats::Counter> counters, Stats::RangeView<Stats::Gauge> gauges,
+    Stats::RangeView<Stats::ParentHistogram> histograms,
+    Stats::RangeView<Stats::TextReadout> text_readouts,
     const Upstream::ClusterManager& cluster_manager, const Http::RequestHeaderMap& request_headers,
     Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
     const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,

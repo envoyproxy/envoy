@@ -1,4 +1,6 @@
 #include <atomic>
+#include <map>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -7,9 +9,13 @@
 #include "envoy/config/cluster/v3/cluster.pb.h"
 #include "envoy/config/listener/v3/listener.pb.h"
 
+#include "source/common/common/thread.h"
 #include "source/common/config/ecds_subscription_registry.h"
 #include "source/common/config/xds_manager_impl.h"
 #include "source/common/runtime/runtime_impl.h"
+#include "source/common/stats/allocator.h"
+#include "source/common/stats/symbol_table.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/extensions/bootstrap/dynamic_modules/extension.h"
 #include "source/extensions/bootstrap/dynamic_modules/extension_config.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -39,6 +45,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -135,6 +142,34 @@ protected:
   std::string runtimeUpdates() {
     return optionalHooksFunction<const char* (*)()>(
         "bootstrap_optional_hooks_test_runtime_updates")();
+  }
+
+  // Creates an extension of the bootstrap_no_op module that reads stats from `store`.
+  std::unique_ptr<DynamicModuleBootstrapExtension> newNoOpExtension(Stats::Store& store) {
+    return newNoOpExtension(store, dispatcher_);
+  }
+
+  std::unique_ptr<DynamicModuleBootstrapExtension> newNoOpExtension(Stats::Store& store,
+                                                                    Event::Dispatcher& dispatcher) {
+    auto dynamic_module = Extensions::DynamicModules::newDynamicModule(
+        testDataDir() + "/libbootstrap_no_op.so", false);
+    EXPECT_OK(dynamic_module);
+    auto config = newDynamicModuleBootstrapExtensionConfig(
+        "test", "config", DefaultMetricsNamespace, std::move(dynamic_module.value()), dispatcher,
+        context_, store);
+    EXPECT_OK(config);
+    auto extension = std::make_unique<DynamicModuleBootstrapExtension>(config.value());
+    extension->initializeInModuleExtension();
+    return extension;
+  }
+
+  // A stats iteration callback that records the name and value of each stat it visits in the
+  // `NameValueMap` that `user_data` points to.
+  using NameValueMap = std::map<std::string, uint64_t>;
+  static envoy_dynamic_module_type_stats_iteration_action
+  recordNameAndValue(envoy_dynamic_module_type_envoy_buffer name, uint64_t value, void* user_data) {
+    (*static_cast<NameValueMap*>(user_data))[std::string(name.ptr, name.length)] = value;
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
   }
 
   testing::NiceMock<Event::MockDispatcher> dispatcher_;
@@ -1187,6 +1222,330 @@ TEST_F(BootstrapAbiImplTest, IterateGaugesSnapshotAllowsReentrantStatsCall) {
   // The reentrant stats call took effect, so the store now holds the gauge created during
   // iteration.
   EXPECT_EQ(context_.store_.gauges().size(), 3);
+}
+
+// Iteration reports each stat's exact name and value. Multiple distinct lengths exercise growing
+// the name buffer and serializing shorter names after longer ones without stale bytes.
+TEST_F(BootstrapAbiImplTest, IterateReportsNamesAndValues) {
+  const std::vector<std::pair<std::string, uint64_t>> expected_counters = {
+      {"a", 1U},
+      {"b.c", 2U},
+      {std::string(8, 'c'), 3U},
+      {std::string(19, 'd'), 4U},
+      {std::string(35, 'e'), 5U},
+      {std::string(64, 'f'), 6U},
+      {std::string(96, 'g'), 7U},
+      {std::string(128, 'h'), 8U},
+      {std::string(160, 'i'), 9U},
+      {std::string(200, 'x'), 10U},
+  };
+  const std::vector<std::pair<std::string, uint64_t>> expected_gauges = {
+      {"d", 11U},
+      {"e.f", 12U},
+      {std::string(9, 'j'), 13U},
+      {std::string(21, 'k'), 14U},
+      {std::string(40, 'l'), 15U},
+      {std::string(68, 'm'), 16U},
+      {std::string(100, 'n'), 17U},
+      {std::string(132, 'o'), 18U},
+      {std::string(164, 'p'), 19U},
+      {std::string(190, 'z'), 20U},
+  };
+  for (const auto& [name, value] : expected_counters) {
+    context_.store_.counterFromString(name).add(value);
+  }
+  for (const auto& [name, value] : expected_gauges) {
+    context_.store_.gaugeFromString(name, Stats::Gauge::ImportMode::Accumulate).set(value);
+  }
+  auto extension = newNoOpExtension(context_.store_);
+
+  NameValueMap counters;
+  envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+      static_cast<void*>(extension.get()), recordNameAndValue, &counters);
+  EXPECT_EQ(counters, NameValueMap(expected_counters.begin(), expected_counters.end()));
+
+  NameValueMap gauges;
+  envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+      static_cast<void*>(extension.get()), recordNameAndValue, &gauges);
+  EXPECT_EQ(gauges, NameValueMap(expected_gauges.begin(), expected_gauges.end()));
+}
+
+// A module may iterate again from an iteration callback. The nested iteration serializes names into
+// its own buffer, leaving the outer callback's name intact.
+TEST_F(BootstrapAbiImplTest, NestedIterationKeepsOuterName) {
+  const std::string long_name(200, 'x');
+  context_.store_.counterFromString("a");
+  context_.store_.counterFromString(long_name);
+  auto extension = newNoOpExtension(context_.store_);
+
+  struct Iteration {
+    void* extension;
+    std::vector<std::string> names_before_nested;
+    std::vector<std::string> names_after_nested;
+    NameValueMap nested;
+  } iteration{static_cast<void*>(extension.get()), {}, {}, {}};
+  auto outer = [](envoy_dynamic_module_type_envoy_buffer name, uint64_t,
+                  void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    auto* iteration = static_cast<Iteration*>(user_data);
+    iteration->names_before_nested.emplace_back(name.ptr, name.length);
+    envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+        iteration->extension, recordNameAndValue, &iteration->nested);
+    iteration->names_after_nested.emplace_back(name.ptr, name.length);
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+      static_cast<void*>(extension.get()), outer, &iteration);
+
+  EXPECT_THAT(iteration.names_before_nested, testing::UnorderedElementsAre("a", long_name));
+  EXPECT_EQ(iteration.names_before_nested, iteration.names_after_nested);
+  EXPECT_THAT(iteration.nested,
+              testing::ElementsAre(testing::Pair("a", 0U), testing::Pair(long_name, 0U)));
+}
+
+// Iteration reads each value when it visits the stat, so it reports a change that an earlier
+// callback made.
+TEST_F(BootstrapAbiImplTest, IterateReadsValuesWhenVisited) {
+  Stats::Counter& counter_one = context_.store_.counterFromString("counter.one");
+  Stats::Counter& counter_two = context_.store_.counterFromString("counter.two");
+  Stats::Gauge& gauge_one =
+      context_.store_.gaugeFromString("gauge.one", Stats::Gauge::ImportMode::Accumulate);
+  Stats::Gauge& gauge_two =
+      context_.store_.gaugeFromString("gauge.two", Stats::Gauge::ImportMode::Accumulate);
+  auto extension = newNoOpExtension(context_.store_);
+
+  // Each callback records the value it is given, then adds 10 to every counter and gauge.
+  struct Iteration {
+    std::vector<Stats::Counter*> counters;
+    std::vector<Stats::Gauge*> gauges;
+    std::vector<uint64_t> values;
+  } iteration{{&counter_one, &counter_two}, {&gauge_one, &gauge_two}, {}};
+  auto add_to_all = [](envoy_dynamic_module_type_envoy_buffer, uint64_t value,
+                       void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    auto* iteration = static_cast<Iteration*>(user_data);
+    iteration->values.push_back(value);
+    for (Stats::Counter* counter : iteration->counters) {
+      counter->add(10);
+    }
+    for (Stats::Gauge* gauge : iteration->gauges) {
+      gauge->add(10);
+    }
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+
+  envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+      static_cast<void*>(extension.get()), add_to_all, &iteration);
+  // The second counter visited has the 10 that the first callback added.
+  EXPECT_THAT(iteration.values, testing::ElementsAre(0U, 10U));
+
+  iteration.values.clear();
+  envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+      static_cast<void*>(extension.get()), add_to_all, &iteration);
+  // The two counter callbacks added 20 to each gauge, and the first gauge callback 10 more.
+  EXPECT_THAT(iteration.values, testing::ElementsAre(20U, 30U));
+}
+
+// A module may iterate on any thread. Off the main thread, each snapshot reference that is not the
+// last one to its stat is dropped right away; only the last references, to stats whose scopes were
+// removed during the iteration, are released on the main thread. The store holds these stats, so
+// nothing is posted to the main thread, however many iterations run.
+TEST_F(BootstrapAbiImplTest, IterateOffMainThreadDropsSnapshotReferences) {
+  Stats::Counter& counter = context_.store_.counterFromString("counter.one");
+  Stats::Gauge& gauge =
+      context_.store_.gaugeFromString("gauge.one", Stats::Gauge::ImportMode::Accumulate);
+  auto extension = newNoOpExtension(context_.store_);
+
+  const uint32_t counter_refs = counter.use_count();
+  const uint32_t gauge_refs = gauge.use_count();
+  EXPECT_CALL(dispatcher_, post(_)).Times(0);
+  auto count = [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+                  void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    ++*static_cast<int*>(user_data);
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  int counters_seen = 0;
+  int gauges_seen = 0;
+  std::thread thread([&]() {
+    for (int i = 0; i < 2; ++i) {
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+          static_cast<void*>(extension.get()), count, &counters_seen);
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+          static_cast<void*>(extension.get()), count, &gauges_seen);
+    }
+  });
+  thread.join();
+  EXPECT_EQ(2, counters_seen);
+  EXPECT_EQ(2, gauges_seen);
+  EXPECT_EQ(counter_refs, counter.use_count());
+  EXPECT_EQ(gauge_refs, gauge.use_count());
+}
+
+// With a real store, removing a scope while a module iterates off the main thread leaves the
+// iteration holding the last reference to the scope's counter and gauge. Releasing the iteration's
+// snapshot posts each last reference to the main thread, which keeps it alive until the main thread
+// runs the post.
+TEST_F(BootstrapAbiImplTest, IterateOffMainThreadPostsLastReferences) {
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator alloc(symbol_table);
+  Stats::ThreadLocalStoreImpl store(alloc);
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+  store.rootScope()->counterFromString("root.counter");
+  store.rootScope()->gaugeFromString("root.gauge", Stats::Gauge::ImportMode::Accumulate);
+  Stats::ScopeSharedPtr counter_scope = store.createScope("scope.");
+  counter_scope->counterFromString("counter");
+  Stats::ScopeSharedPtr gauge_scope = store.createScope("gscope.");
+  gauge_scope->gaugeFromString("gauge", Stats::Gauge::ImportMode::Accumulate);
+  auto extension = newNoOpExtension(store, *dispatcher);
+  auto counter_names = [&store]() {
+    std::vector<std::string> names;
+    store.forEachCounter(nullptr,
+                         [&names](Stats::Counter& counter) { names.push_back(counter.name()); });
+    return names;
+  };
+  auto gauge_names = [&store]() {
+    std::vector<std::string> names;
+    store.forEachGauge(nullptr, [&names](Stats::Gauge& gauge) { names.push_back(gauge.name()); });
+    return names;
+  };
+  ASSERT_THAT(counter_names(), testing::UnorderedElementsAre("root.counter", "scope.counter"));
+  ASSERT_THAT(gauge_names(), testing::UnorderedElementsAre("root.gauge", "gscope.gauge"));
+
+  struct Iteration {
+    absl::Notification first_seen;
+    absl::Notification scope_removed;
+    size_t seen = 0;
+  };
+  auto on_stat = [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+                    void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    auto* iteration = static_cast<Iteration*>(user_data);
+    if (iteration->seen++ == 0) {
+      iteration->first_seen.Notify();
+      iteration->scope_removed.WaitForNotification();
+    }
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+
+  {
+    Iteration iteration;
+    std::thread thread([&]() {
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+          static_cast<void*>(extension.get()), on_stat, &iteration);
+    });
+    iteration.first_seen.WaitForNotification();
+    counter_scope.reset();
+    iteration.scope_removed.Notify();
+    thread.join();
+
+    EXPECT_EQ(2, iteration.seen);
+    EXPECT_THAT(counter_names(), testing::UnorderedElementsAre("root.counter", "scope.counter"));
+    dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+    EXPECT_THAT(counter_names(), testing::ElementsAre("root.counter"));
+  }
+
+  {
+    Iteration iteration;
+    std::thread thread([&]() {
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+          static_cast<void*>(extension.get()), on_stat, &iteration);
+    });
+    iteration.first_seen.WaitForNotification();
+    gauge_scope.reset();
+    iteration.scope_removed.Notify();
+    thread.join();
+
+    EXPECT_EQ(2, iteration.seen);
+    EXPECT_THAT(gauge_names(), testing::UnorderedElementsAre("root.gauge", "gscope.gauge"));
+    dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+    EXPECT_THAT(gauge_names(), testing::ElementsAre("root.gauge"));
+  }
+}
+
+// When Envoy runs embedded with its `MainThread` on a spawned thread, the process's initial OS
+// thread is NOT Envoy's main thread even though `TestThread::isTestThread()` returns true there.
+// Iterating from the initial thread must still post last references to Envoy's main dispatcher.
+TEST_F(BootstrapAbiImplTest, IterateFromInitialThreadWhileMainThreadIsSpawned) {
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator alloc(symbol_table);
+  Stats::ThreadLocalStoreImpl store(alloc);
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+  store.rootScope()->counterFromString("root.counter");
+  Stats::ScopeSharedPtr scope = store.createScope("scope.");
+  scope->counterFromString("counter");
+  auto extension = newNoOpExtension(store, *dispatcher);
+  auto counter_names = [&store]() {
+    std::vector<std::string> names;
+    store.forEachCounter(nullptr,
+                         [&names](Stats::Counter& counter) { names.push_back(counter.name()); });
+    return names;
+  };
+
+  absl::Notification main_thread_ready;
+  absl::Notification test_done;
+  std::thread envoy_main_thread([&]() {
+    Thread::MainThread main_thread;
+    main_thread_ready.Notify();
+    test_done.WaitForNotification();
+  });
+  main_thread_ready.WaitForNotification();
+
+  ASSERT_TRUE(Thread::MainThread::isMainThreadActive());
+  ASSERT_FALSE(Thread::MainThread::isMainThread());
+
+  auto drop_scope_on_first =
+      [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+         void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    auto* scope_ptr = static_cast<Stats::ScopeSharedPtr*>(user_data);
+    scope_ptr->reset();
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+      static_cast<void*>(extension.get()), drop_scope_on_first, &scope);
+
+  test_done.Notify();
+  envoy_main_thread.join();
+
+  EXPECT_THAT(counter_names(), testing::UnorderedElementsAre("root.counter", "scope.counter"));
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_THAT(counter_names(), testing::ElementsAre("root.counter"));
+}
+
+// With multiple embedded Envoy instances, `MainThread::isMainThread()` is true on any instance's
+// main thread. Iterating an extension's stats must still hand off potentially last references to
+// that extension's owning dispatcher rather than destroying them inline on the calling thread.
+TEST_F(BootstrapAbiImplTest, IterateFromAnotherMainThreadPostsLastReferences) {
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator alloc(symbol_table);
+  Stats::ThreadLocalStoreImpl store(alloc);
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
+  store.rootScope()->counterFromString("root.counter");
+  Stats::ScopeSharedPtr scope = store.createScope("scope.");
+  scope->counterFromString("counter");
+  auto extension = newNoOpExtension(store, *dispatcher);
+  auto counter_names = [&store]() {
+    std::vector<std::string> names;
+    store.forEachCounter(nullptr,
+                         [&names](Stats::Counter& counter) { names.push_back(counter.name()); });
+    return names;
+  };
+
+  Thread::MainThread other_instance_main_thread;
+  ASSERT_TRUE(Thread::MainThread::isMainThread());
+
+  auto drop_scope_on_first =
+      [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+         void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    auto* scope_ptr = static_cast<Stats::ScopeSharedPtr*>(user_data);
+    scope_ptr->reset();
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+      static_cast<void*>(extension.get()), drop_scope_on_first, &scope);
+
+  EXPECT_THAT(counter_names(), testing::UnorderedElementsAre("root.counter", "scope.counter"));
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_THAT(counter_names(), testing::ElementsAre("root.counter"));
 }
 
 // -----------------------------------------------------------------------------

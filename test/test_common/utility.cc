@@ -35,6 +35,7 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/utility.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/common.h"
 #include "test/mocks/stats/mocks.h"
 #include "test/test_common/file_system_for_test.h"
@@ -147,21 +148,21 @@ void TestUtility::feedBufferWithRandomCharacters(Buffer::Instance& buffer, uint6
 }
 
 Stats::CounterSharedPtr TestUtility::findCounter(Stats::Store& store, const std::string& name) {
-  return findByName(store.counters(), name);
+  return findByName(Stats::TestUtil::counters(store), name);
 }
 
 Stats::GaugeSharedPtr TestUtility::findGauge(Stats::Store& store, const std::string& name) {
-  return findByName(store.gauges(), name);
+  return findByName(Stats::TestUtil::gauges(store), name);
 }
 
 Stats::TextReadoutSharedPtr TestUtility::findTextReadout(Stats::Store& store,
                                                          const std::string& name) {
-  return findByName(store.textReadouts(), name);
+  return findByName(Stats::TestUtil::textReadouts(store), name);
 }
 
 Stats::ParentHistogramSharedPtr TestUtility::findHistogram(Stats::Store& store,
                                                            const std::string& name) {
-  return findByName(store.histograms(), name);
+  return findByName(Stats::TestUtil::histograms(store), name);
 }
 
 AssertionResult TestUtility::waitForCounter(Stats::Store& store, const std::string& name,
@@ -245,7 +246,8 @@ AssertionResult TestUtility::waitForNumHistogramSamplesGe(Stats::Store& store,
                                                           std::chrono::milliseconds timeout) {
   Event::TestTimeSystem::RealTimeBound bound(timeout);
   while (true) {
-    auto histo = findByName<Stats::ParentHistogramSharedPtr>(store.histograms(), name);
+    auto histo =
+        findByName<Stats::ParentHistogramSharedPtr>(Stats::TestUtil::histograms(store), name);
     if (histo) {
       uint64_t sample_count = readSampleCount(main_dispatcher, *histo);
       if (sample_count >= min_sample_count_required) {

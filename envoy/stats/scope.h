@@ -44,7 +44,7 @@ struct ScopeStatsLimitSettings {
   std::optional<uint32_t> max_histograms = std::nullopt;
 };
 
-template <class StatType> using IterateFn = std::function<bool(const RefcountPtr<StatType>&)>;
+template <class StatType> using IterateFn = std::function<bool(StatType&)>;
 
 /**
  * A named scope for stats. Scopes are a grouping of stats that can be acted on
@@ -425,36 +425,53 @@ public:
   virtual SymbolTable& symbolTable() PURE;
 
   /**
-   * Calls 'fn' for every counter. Iteration stops if `fn` returns false;
+   * @return whether stats may be evicted from this scope while it is alive. If false, holding the
+   *         scope is enough to keep its stats alive. The default is conservative.
+   */
+  virtual bool evictable() const { return true; }
+
+  /**
+   * Calls 'fn' for every counter in this scope. Implementations may hold a store
+   * mutex while `fn` runs, so `fn` must not create or delete stats, and the
+   * passed reference is valid only until `fn` returns. Iteration stops if `fn`
+   * returns false.
    *
-   * @param fn Function to be run for every counter, or until fn return false.
-   * @return false if fn(counter) return false during iteration, true if every counter was hit.
+   * @param fn Function to be run for every counter, or until fn returns false.
+   * @return false if fn(counter) returned false during iteration, true if every counter was hit.
    */
   virtual bool iterate(const IterateFn<Counter>& fn) const PURE;
 
   /**
-   * Calls 'fn' for every gauge. Iteration stops if `fn` returns false;
+   * Calls 'fn' for every gauge in this scope. Implementations may hold a store
+   * mutex while `fn` runs, so `fn` must not create or delete stats, and the
+   * passed reference is valid only until `fn` returns. Iteration stops if `fn`
+   * returns false.
    *
-   * @param fn Function to be run for every gauge, or until fn return false.
-   * @return false if fn(gauge) return false during iteration, true if every gauge was hit.
+   * @param fn Function to be run for every gauge, or until fn returns false.
+   * @return false if fn(gauge) returned false during iteration, true if every gauge was hit.
    */
   virtual bool iterate(const IterateFn<Gauge>& fn) const PURE;
 
   /**
-   * Calls 'fn' for every histogram. Iteration stops if `fn` returns false;
+   * Calls 'fn' for every histogram in this scope. Implementations may hold a
+   * store mutex while `fn` runs, so `fn` must not create or delete stats, and
+   * the passed reference is valid only until `fn` returns. Iteration stops if
+   * `fn` returns false.
    *
-   * @param fn Function to be run for every histogram, or until fn return false.
-   * @return false if fn(histogram) return false during iteration, true if every histogram was hit.
+   * @param fn Function to be run for every histogram, or until fn returns false.
+   * @return false if fn(histogram) returned false during iteration, true if every histogram was
+   *         hit.
    */
   virtual bool iterate(const IterateFn<Histogram>& fn) const PURE;
 
   /**
-   * Calls 'fn' for every text readout. Note that in the case of overlapping
-   * scopes, the implementation may call fn more than one time for each
-   * text readout. Iteration stops if `fn` returns false;
+   * Calls 'fn' for every text readout in this scope. Implementations may hold a
+   * store mutex while `fn` runs, so `fn` must not create or delete stats, and
+   * the passed reference is valid only until `fn` returns. Iteration stops if
+   * `fn` returns false.
    *
-   * @param fn Function to be run for every text readout, or until fn return false.
-   * @return false if fn(text_readout) return false during iteration, true if every text readout
+   * @param fn Function to be run for every text readout, or until fn returns false.
+   * @return false if fn(text_readout) returned false during iteration, true if every text readout
    *         was hit.
    */
   virtual bool iterate(const IterateFn<TextReadout>& fn) const PURE;

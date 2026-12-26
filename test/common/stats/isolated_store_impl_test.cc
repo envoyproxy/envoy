@@ -692,5 +692,11 @@ TEST_F(StatsIsolatedStoreImplTest, HistogramAndTextReadoutNameAndNameTags) {
   EXPECT_EQ("foo", t.tags()[0].value_);
 }
 
+// An isolated store never evicts, even if asked for an evictable scope.
+TEST_F(StatsIsolatedStoreImplTest, ScopesAreNotEvictable) {
+  EXPECT_FALSE(store_->rootScope()->evictable());
+  EXPECT_FALSE(store_->createScope("a", /*evictable=*/true)->evictable());
+}
+
 } // namespace Stats
 } // namespace Envoy

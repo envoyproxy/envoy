@@ -16,6 +16,7 @@
 #include "source/common/stats/thread_local_store.h"
 #include "source/server/admin/prometheus_stats.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stats/mocks.h"
@@ -109,7 +110,7 @@ protected:
 
   MockHistogramSharedPtr makeHistogram(const std::string& name,
                                        Stats::StatNameTagVector cluster_tags) {
-    auto histogram = MockHistogramSharedPtr(new NiceMock<Stats::MockParentHistogram>());
+    auto histogram = MockHistogramSharedPtr::make();
     histogram->name_ = baseName(name, cluster_tags);
     histogram->setTagExtractedName(name);
     histogram->setTags(cluster_tags);
@@ -357,7 +358,8 @@ TEST_F(PrometheusStatsFormatterTest, DifferentNamedScopeSameStat) {
   Stats::StatName name = pool_.add("default.total_match_count");
 
   Stats::ScopeSharedPtr scope1 = store.rootScope()->createScope("cluster.a");
-  counters_.push_back(Stats::CounterSharedPtr(&scope1->counterFromStatName(name)));
+  scope1->counterFromStatName(name);
+  counters_.push_back(TestUtility::findCounter(store, "cluster.a.default.total_match_count"));
 
   // To reproduce the problem from we will render
   // cluster.a.default.total_match_count before we discover the existence of
@@ -365,7 +367,8 @@ TEST_F(PrometheusStatsFormatterTest, DifferentNamedScopeSameStat) {
   // "default" comes before "x" with
   // https://github.com/envoyproxy/envoy/pull/24998
   Stats::ScopeSharedPtr scope2 = store.rootScope()->createScope("cluster.x");
-  counters_.push_back(Stats::CounterSharedPtr(&scope2->counterFromStatName(name)));
+  scope2->counterFromStatName(name);
+  counters_.push_back(TestUtility::findCounter(store, "cluster.x.default.total_match_count"));
 
   constexpr absl::string_view expected_output =
       R"EOF(# TYPE envoy_cluster_default_total_match_count counter
@@ -1878,7 +1881,7 @@ public:
   }
 
   Stats::ParentHistogramSharedPtr getParentHistogram(const std::string& name) {
-    for (const auto& histogram : store_->histograms()) {
+    for (const auto& histogram : Stats::TestUtil::histograms(*store_)) {
       if (histogram->name().find(name) != std::string::npos) {
         return histogram;
       }
@@ -1922,6 +1925,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramUsesPrometheusBucketInd
 
   auto parent_histogram = getParentHistogram("request_body_size");
   ASSERT_NE(nullptr, parent_histogram);
+  const std::vector<Stats::ParentHistogramSharedPtr> histograms = {parent_histogram};
 
   struct TestCase {
     uint32_t max_buckets;
@@ -1941,8 +1945,8 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramUsesPrometheusBucketInd
     Http::TestResponseHeaderMapImpl response_headers;
     Buffer::OwnedImpl response;
     EXPECT_EQ(1, PrometheusStatsFormatter::statsAsPrometheusProtobuf(
-                     {}, {}, {parent_histogram}, {}, endpoints_helper_->cm_, response_headers,
-                     response, params, custom_namespaces_, {}));
+                     {}, {}, histograms, {}, endpoints_helper_->cm_, response_headers, response,
+                     params, custom_namespaces_, {}));
 
     const auto families = parsePrometheusProtobuf(response.toString());
     ASSERT_EQ(1, families.size());
@@ -3232,6 +3236,7 @@ protected:
     mergeHistograms();
     auto parent_histogram = getParentHistogram("bucket_index");
     ASSERT_NE(nullptr, parent_histogram);
+    const std::vector<Stats::ParentHistogramSharedPtr> histograms = {parent_histogram};
 
     const double scale =
         unit == Stats::Histogram::Unit::Percent ? 1.0 / Stats::Histogram::PercentScale : 1.0;
@@ -3244,8 +3249,8 @@ protected:
       Http::TestResponseHeaderMapImpl response_headers;
       Buffer::OwnedImpl response;
       ASSERT_EQ(1, PrometheusStatsFormatter::statsAsPrometheusProtobuf(
-                       {}, {}, {parent_histogram}, {}, endpoints_helper_->cm_, response_headers,
-                       response, params, custom_namespaces_, {}));
+                       {}, {}, histograms, {}, endpoints_helper_->cm_, response_headers, response,
+                       params, custom_namespaces_, {}));
       const auto families = parsePrometheusProtobuf(response.toString());
       ASSERT_EQ(1, families.size());
       ASSERT_EQ(1, families[0].metric_size());

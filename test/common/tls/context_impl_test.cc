@@ -23,6 +23,7 @@
 #include "source/common/tls/server_ssl_socket.h"
 #include "source/common/tls/utility.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/common/tls/cert_validator/timed_cert_validator.h"
 #include "test/common/tls/ocsp/test_data/good_ocsp_resp_info.h"
 #include "test/common/tls/ssl_certs_test.h"
@@ -3389,10 +3390,10 @@ common_tls_context:
                                      absl::StrJoin(tags, ",")));
       }
     };
-    for (const Stats::CounterSharedPtr& counter : thread_local_store_.counters()) {
+    for (const Stats::CounterSharedPtr& counter : Stats::TestUtil::counters(thread_local_store_)) {
       add(*counter);
     }
-    for (const Stats::GaugeSharedPtr& gauge : thread_local_store_.gauges()) {
+    for (const Stats::GaugeSharedPtr& gauge : Stats::TestUtil::gauges(thread_local_store_)) {
       add(*gauge);
     }
     std::sort(stats.begin(), stats.end());

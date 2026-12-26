@@ -47,8 +47,9 @@ This implementation is complicated so here is a rough overview of the threading 
  * Scopes use a unique incrementing ID for the cache key. This ensures that if a new scope is
    created at the same address as a recently deleted scope, cache references will not accidentally
    reference the old scope which may be about to be cache flushed.
- * Since it's possible to have overlapping scopes, we de-dup stats when counters() or gauges() is
-   called since these are very uncommon operations.
+ * Since it's possible to have overlapping scopes, stats are de-duped by name in the central
+   allocator and histogram set when iterated with `forEach*()` or captured in a `StoreSnapshot` or
+   `StatSnapshot`.
  * Overlapping scopes will not share the same backing store. This is to keep things simple,
    it could be done in the future if needed.
 

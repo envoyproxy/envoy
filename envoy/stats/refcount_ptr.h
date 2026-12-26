@@ -1,13 +1,26 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <type_traits>
+#include <utility>
 
 #include "envoy/common/pure.h"
 
 #include "source/common/common/assert.h"
 
 namespace Envoy {
+namespace Server {
+class MetricSnapshotImpl;
+} // namespace Server
+
 namespace Stats {
+
+class Allocator;
+class RefcountPtrTestPeer;
+class ScopeSnapshot;
+template <class StatType> class StatSnapshot;
+class ThreadLocalStoreImpl;
 
 // Implements a reference-counted pointer to a class, so that its external usage
 // model is identical to std::shared_ptr, but the reference count itself is held
@@ -15,8 +28,19 @@ namespace Stats {
 //    void incRefCount()
 //    bool decRefCount()  -- returns true if the reference count goes to zero.
 //    uint32_t use_count()
+// and may also implement `bool decRefCountIfNotLast()` for `resetIfNotLast()`.
 // It may implement them by delegating to RefcountHelper (see below), or by
 // inheriting from RefcountInterface (see below).
+//
+// A new object is wrapped with make(). Taking another reference on an existing
+// object from a raw pointer or reference is reserved for the stats system: the
+// classes that own stats; `StatSnapshot` and `ScopeSnapshot`, which hold stats
+// on behalf of readers; and, temporarily, the server's flush snapshot. Other
+// code receives stats by reference, from scope lookups, from
+// `Store::forEach*()` and `Scope::iterate()` callbacks, or from a snapshot, so
+// it cannot extend the lifetime of a stat it only borrows. The exception is
+// `IsolatedStoreImpl`, which never deletes its stats, and lists them as owning
+// pointers that must not outlive the store.
 //
 // TODO(jmarantz): replace this with an absl or std implementation when
 // available. See https://github.com/abseil/abseil-cpp/issues/344, issued June
@@ -26,19 +50,11 @@ namespace Stats {
 template <class T> class RefcountPtr {
 public:
   RefcountPtr() : ptr_(nullptr) {}
+  RefcountPtr(std::nullptr_t) : ptr_(nullptr) {}
 
-  // Constructing a reference-counted object from a pointer; this is safe to
-  // do when the reference-count is held in the object. For example, this code
-  // crashes:
-  //   {
-  //     std::shared_ptr<std::string> a = std::make_shared<std::string>("x");
-  //     std::shared_ptr<std::string> b(a.get());
-  //   }
-  // whereas the analogous code for RefcountPtr works fine.
-  RefcountPtr(T* ptr) : ptr_(ptr) {
-    if (ptr_ != nullptr) {
-      ptr_->incRefCount();
-    }
+  // Constructs a new T from args and returns the first reference to it.
+  template <class... Args> static RefcountPtr make(Args&&... args) {
+    return RefcountPtr(new T(std::forward<Args>(args)...));
   }
 
   RefcountPtr(const RefcountPtr& src) : RefcountPtr(src.get()) {}
@@ -49,6 +65,14 @@ public:
   // DerivedClass* must be assignable to BaseClass* without explicit casts.
   template <class DerivedClass>
   RefcountPtr(const RefcountPtr<DerivedClass>& src) : RefcountPtr(src.get()) {}
+
+  // Move-constructor for up-casting reference-counted pointers without modifying the refcount.
+  template <class DerivedClass, std::enable_if_t<!std::is_same_v<DerivedClass, T> &&
+                                                     std::is_convertible_v<DerivedClass*, T*>,
+                                                 int> = 0>
+  RefcountPtr(RefcountPtr<DerivedClass>&& src) noexcept : ptr_(src.ptr_) {
+    src.ptr_ = nullptr;
+  }
 
   // Move-construction is used by absl::flat_hash_map during resizes.
   RefcountPtr(RefcountPtr&& src) noexcept : ptr_(src.ptr_) { src.ptr_ = nullptr; }
@@ -98,7 +122,57 @@ public:
     ptr_ = nullptr;
   }
 
+  /**
+   * Drops this reference if it is not the last one to the object, leaving this pointer null.
+   * Unlike reset(), this never destroys the object. The object must implement
+   * decRefCountIfNotLast(), as RefcountInterface does.
+   * @return true if this pointer is now null (it was already null, or a non-last reference was
+   *         dropped), or false if this pointer is non-null and may hold the last reference, in
+   *         which case nothing changes.
+   */
+  bool resetIfNotLast() {
+    if (ptr_ == nullptr) {
+      return true;
+    }
+    if (ptr_->decRefCountIfNotLast()) {
+      ptr_ = nullptr;
+      return true;
+    }
+    return false;
+  }
+
 private:
+  template <class U> friend class RefcountPtr;
+  // The classes that own stats. Histograms are owned by ThreadLocalStoreImpl
+  // rather than the Allocator.
+  friend class Allocator;
+  friend class ThreadLocalStoreImpl;
+  // Hold references to stats on behalf of readers, exposing only references to
+  // them.
+  friend class ScopeSnapshot;
+  template <class StatType> friend class StatSnapshot;
+  // Lets tests hold stats they inspect; see test/common/stats/stat_test_utility.h.
+  friend class RefcountPtrTestPeer;
+  // TODO(jmarantz): remove this once
+  // https://github.com/envoyproxy/envoy/pull/43958 lands, which makes the flush
+  // snapshot hold scopes rather than a reference on every stat. At that point
+  // MetricSnapshotImpl can be put into an anonymous namespace.
+  friend class Server::MetricSnapshotImpl;
+
+  // Constructing a reference-counted object from a pointer; this is safe to
+  // do when the reference-count is held in the object. For example, this code
+  // crashes:
+  //   {
+  //     std::shared_ptr<std::string> a = std::make_shared<std::string>("x");
+  //     std::shared_ptr<std::string> b(a.get());
+  //   }
+  // whereas the analogous code for RefcountPtr works fine.
+  RefcountPtr(T* ptr) : ptr_(ptr) {
+    if (ptr_ != nullptr) {
+      ptr_->incRefCount();
+    }
+  }
+
   // Like reset() but does not bother to clear ptr_, as it is about to be
   // overwritten or destroyed.
   void resetInternal() {
@@ -124,9 +198,9 @@ template <class T> static bool operator!=(std::nullptr_t, const RefcountPtr<T>& 
 #endif
 
 // Helper interface for classes to derive from, enabling implementation of the
-// three methods as part of derived classes. It is not necessary to inherit from
-// this interface to wrap a class in RefcountPtr; instead the class can just
-// implement the same method.
+// reference-counting methods as part of derived classes. It is not necessary to
+// inherit from this interface to wrap a class in RefcountPtr; instead the class
+// can just implement the same methods.
 class RefcountInterface {
 public:
   virtual ~RefcountInterface() = default;
@@ -143,37 +217,17 @@ public:
   virtual bool decRefCount() PURE;
 
   /**
+   * Decrements the reference count unless this may be the last reference, so it never frees the
+   * object. Implementations can make this lock-free with tryDecRefCountFastPath(). The default
+   * never decrements, which is always correct but leaves every release to decRefCount().
+   * @return true if the reference count was decremented, or false if it was left unchanged.
+   */
+  virtual bool decRefCountIfNotLast() { return false; }
+
+  /**
    * @return the number of references to the object.
    */
   virtual uint32_t use_count() const PURE;
-};
-
-// Delegation helper for RefcountPtr. This can be instantiated in a class, but
-// explicit delegation will be needed for each of the three methods.
-struct RefcountHelper {
-  // Implements the RefcountInterface API, using the memory orderings from the
-  // canonical reference-counting example:
-  // https://www.boost.org/doc/libs/1_69_0/doc/html/atomic/usage_examples.html#boost_atomic.usage_examples.example_reference_counters
-  //
-  // Incrementing needs atomicity but no ordering: no action is taken based on
-  // the result, and a new reference can only be created by a thread that
-  // already holds a valid one. Decrementing must ensure that all of this
-  // thread's accesses to the object happen-before the object's destruction,
-  // so each decrement releases, and the final decrement (the one that takes
-  // the count to zero and triggers destruction) also acquires. We use an
-  // acq_rel read-modify-write rather than the fence-based formulation from
-  // the Boost example because TSAN models RMW orderings precisely, while
-  // standalone fences are not as well supported. On x86 the difference from
-  // the previous sequentially-consistent operations is minimal, but the
-  // savings are real on weakly-ordered platforms such as ARM.
-  void incRefCount() { ref_count_.fetch_add(1, std::memory_order_relaxed); }
-  bool decRefCount() {
-    ASSERT(ref_count_ >= 1);
-    return ref_count_.fetch_sub(1, std::memory_order_acq_rel) == 1;
-  }
-  uint32_t use_count() const { return ref_count_.load(std::memory_order_relaxed); }
-
-  std::atomic<uint32_t> ref_count_{0};
 };
 
 // Lock-free release fast path shared by stat implementations whose final
@@ -213,6 +267,35 @@ inline bool tryDecRefCountFastPath(std::atomic<uint32_t>& ref_count) {
   }
   return false;
 }
+
+// Delegation helper for RefcountPtr. This can be instantiated in a class, with
+// explicit delegation for the four RefcountInterface methods.
+struct RefcountHelper {
+  // Implements the RefcountInterface API, using the memory orderings from the
+  // canonical reference-counting example:
+  // https://www.boost.org/doc/libs/1_69_0/doc/html/atomic/usage_examples.html#boost_atomic.usage_examples.example_reference_counters
+  //
+  // Incrementing needs atomicity but no ordering: no action is taken based on
+  // the result, and a new reference can only be created by a thread that
+  // already holds a valid one. Decrementing must ensure that all of this
+  // thread's accesses to the object happen-before the object's destruction,
+  // so each decrement releases, and the final decrement (the one that takes
+  // the count to zero and triggers destruction) also acquires. We use an
+  // acq_rel read-modify-write rather than the fence-based formulation from
+  // the Boost example because TSAN models RMW orderings precisely, while
+  // standalone fences are not as well supported. On x86 the difference from
+  // the previous sequentially-consistent operations is minimal, but the
+  // savings are real on weakly-ordered platforms such as ARM.
+  void incRefCount() { ref_count_.fetch_add(1, std::memory_order_relaxed); }
+  bool decRefCount() {
+    ASSERT(ref_count_ >= 1);
+    return ref_count_.fetch_sub(1, std::memory_order_acq_rel) == 1;
+  }
+  bool decRefCountIfNotLast() { return tryDecRefCountFastPath(ref_count_); }
+  uint32_t use_count() const { return ref_count_.load(std::memory_order_relaxed); }
+
+  std::atomic<uint32_t> ref_count_{0};
+};
 
 } // namespace Stats
 } // namespace Envoy

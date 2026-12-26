@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -21,6 +22,24 @@ namespace Stats {
 class Sink;
 class SinkPredicates;
 class StatNamePool;
+
+/**
+ * Registry of per-dispatcher queues for deferring off-main-thread release of stat references
+ * captured in snapshots. Owned by a store so concurrent snapshot releases from the same store
+ * coalesce onto one queue per dispatcher and share a per-iteration release budget.
+ */
+class SnapshotReleaseRegistry {
+public:
+  virtual ~SnapshotReleaseRegistry() = default;
+
+  /**
+   * Enqueues `stats` to be released on `dispatcher`, draining at most `chunk_size` references per
+   * event-loop iteration.
+   */
+  virtual void enqueue(Event::Dispatcher& dispatcher, std::vector<RefcountPtr<Metric>>&& stats,
+                       size_t chunk_size) PURE;
+};
+using SnapshotReleaseRegistrySharedPtr = std::shared_ptr<SnapshotReleaseRegistry>;
 
 /**
  * Store keeps track of all Scopes created in it, and the Scopes manage
@@ -73,32 +92,14 @@ public:
   virtual void deliverHistogramToSinks(const Histogram& histogram, uint64_t value) PURE;
 
   /**
-   * @return a list of all known counters.
-   */
-  virtual std::vector<CounterSharedPtr> counters() const PURE;
-
-  /**
-   * @return a list of all known gauges.
-   */
-  virtual std::vector<GaugeSharedPtr> gauges() const PURE;
-
-  /**
-   * @return a list of all known text readouts.
-   */
-  virtual std::vector<TextReadoutSharedPtr> textReadouts() const PURE;
-
-  /**
-   * @return a list of all known histograms.
-   */
-  virtual std::vector<ParentHistogramSharedPtr> histograms() const PURE;
-
-  /**
    * Iterate over all stats. Note, that implementations can potentially hold on
    * to a mutex that will deadlock if the passed in functors try to create or
    * delete a stat. Also note that holding onto the stat or scope reference
    * after forEach* is not supported, as scope/stat deletions can occur in any
    * thread. Implementation locks ensures the stat/scope is valid until the
-   * f_stat returns.
+   * f_stat returns. To read the stats of a store after the iteration, such as
+   * across main-thread callbacks or with no stats lock held, capture them in a
+   * `Stats::StatSnapshot` or `Stats::StoreSnapshot`.
    *
    * @param f_size functor that is provided the current number of all
    * stats. Note that this is called only once, prior to any calls to f_stat.
@@ -122,8 +123,11 @@ public:
    * main thread. Passes that evict no metrics do not advance the generation.
    *
    * Thread-local consumers can compare this value before using cached metric pointers and discard
-   * their cache when it changes. References held across dispatcher callbacks still require owning
-   * pointers. Generations are local to each thread and must not be compared across threads.
+   * their cache when it changes. Across dispatcher callbacks, holding a `ScopeSharedPtr` keeps
+   * stats alive only for non-evictable scopes; holding evictable stats across callbacks requires a
+   * snapshot such as `StatSnapshot`, `StoreSnapshot`, or `ScopeSnapshot` (or re-checking
+   * `evictionGeneration()` and looking up the stat again on change). Generations are local to each
+   * thread and must not be compared across threads.
    *
    * @return uint64_t the generation, or zero for stores without eviction notifications and before
    * threading is initialized. After threading shuts down it returns the maximum uint64_t value, so
@@ -156,11 +160,13 @@ public:
 
   /**
    * Calls 'fn' for every stat. Note that in the case of overlapping scopes, the
-   * implementation may call fn more than one time for each counter. Iteration
-   * stops if `fn` returns false;
+   * implementation may call fn more than one time for each stat. Implementations
+   * may hold a store mutex while `fn` runs, so `fn` must not create or delete
+   * stats, and the passed reference is valid only until `fn` returns. Iteration
+   * stops if `fn` returns false.
    *
-   * @param fn Function to be run for every counter, or until fn return false.
-   * @return false if fn(counter) return false during iteration, true if every counter was hit.
+   * @param fn Function to be run for every stat, or until fn returns false.
+   * @return false if fn returned false during iteration, true if every stat was hit.
    */
   virtual bool iterate(const IterateFn<Counter>& fn) const PURE;
   virtual bool iterate(const IterateFn<Gauge>& fn) const PURE;
@@ -218,6 +224,13 @@ public:
    */
   virtual void extractAndAppendTags(absl::string_view name, StatNamePool& pool,
                                     StatNameTagVector& stat_tags) PURE;
+
+  /**
+   * Returns the store's registry for deferring off-main-thread snapshot stat releases. It is never
+   * null, and every call returns the same one, so that the store's snapshots share a per-iteration
+   * release budget. See `Stats::createSnapshotReleaseRegistry()`.
+   */
+  virtual SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const PURE;
 
   /**
    * Returns the configured fixed tags (which don't depend on the name of the stat). These are

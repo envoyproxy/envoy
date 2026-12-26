@@ -2058,6 +2058,7 @@ envoy_cc_test_library(
         "//source/server:options_base",
         "//source/server:process_context_lib",
         "//source/server:server_lib",
+        "//test/common/stats:stat_test_utility_lib",
         "//test/common/upstream:utility_lib",
         "//test/config:utility_lib",
         "//test/mocks:common_lib",

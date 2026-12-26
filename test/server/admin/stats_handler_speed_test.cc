@@ -6,6 +6,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/stats/custom_stat_namespaces_impl.h"
+#include "source/common/stats/store_snapshot.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
 #include "source/server/admin/prometheus_stats.h"
@@ -239,18 +240,12 @@ public:
     max_chunk_ = std::chrono::nanoseconds::zero();
 
     MonotonicTime start = time_system_.monotonicTime();
-    std::vector<Stats::CounterSharedPtr> counters = store_->counters();
-    std::vector<Stats::GaugeSharedPtr> gauges = store_->gauges();
-    std::vector<Stats::ParentHistogramSharedPtr> histograms = store_->histograms();
-    std::vector<Stats::TextReadoutSharedPtr> text_readouts;
-    if (params.prometheus_text_readouts_) {
-      text_readouts = store_->textReadouts();
-    }
+    const Stats::StoreSnapshot snapshot(*store_, params.prometheus_text_readouts_);
     std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format =
         PrometheusStatsFormatter::makeOutputFormat(params, request_headers, response_headers);
-    PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
-                                                       cm_, params, custom_namespaces_,
-                                                       *output_format, store_->fixedTags());
+    PrometheusStatsFormatter::ChunkedRenderer renderer(
+        snapshot.counters(), snapshot.gauges(), snapshot.histograms(), snapshot.textReadouts(), cm_,
+        params, custom_namespaces_, *output_format, store_->fixedTags());
 
     Buffer::OwnedImpl data;
     uint64_t count = 0;

@@ -27,6 +27,7 @@
 #include "source/server/options_impl_base.h"
 #include "source/server/server.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/integration/server_stats.h"
 #include "test/integration/tcp_dump.h"
 #include "test/test_common/test_time_system.h"
@@ -78,6 +79,8 @@ class TestScopeWrapper : public Scope {
 public:
   TestScopeWrapper(Thread::MutexBasicLockable& lock, ScopeSharedPtr wrapped_scope, Store& store)
       : lock_(lock), wrapped_scope_(wrapped_scope), store_(store) {}
+
+  bool evictable() const override { return wrapped_scope_->evictable(); }
 
   ScopeSharedPtr createScopeWithTaggedName(absl::string_view base_name, TagStringViewSpan name_tags,
                                            absl::string_view tagged_name, bool evictable,
@@ -230,6 +233,7 @@ public:
   void incRefCount() override { counter_->incRefCount(); }
   bool decRefCount() override { return counter_->decRefCount(); }
   uint32_t use_count() const override { return counter_->use_count(); }
+  bool decRefCountIfNotLast() override { return counter_->decRefCountIfNotLast(); }
   StatName tagExtractedStatName() const override { return counter_->tagExtractedStatName(); }
   bool used() const override { return counter_->used(); }
   void markUnused() override { counter_->markUnused(); }
@@ -361,6 +365,9 @@ public:
     UNREFERENCED_PARAMETER(sink_predicates);
   }
   OptRef<SinkPredicates> sinkPredicates() override { return OptRef<SinkPredicates>{}; }
+  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override {
+    return store_.snapshotReleaseRegistry();
+  }
   void deliverHistogramToSinks(const Histogram& histogram, uint64_t value) override {
     Thread::LockGuard lock(lock_);
     store_.deliverHistogramToSinks(histogram, value);
@@ -380,22 +387,22 @@ public:
   const SymbolTable& constSymbolTable() const override { return store_.constSymbolTable(); }
   SymbolTable& symbolTable() override { return store_.symbolTable(); }
 
-  // Stats::Store
-  std::vector<CounterSharedPtr> counters() const override {
+  // Lists the stats of the store; see `TestUtil::counters()`.
+  std::vector<CounterSharedPtr> counters() const {
     Thread::LockGuard lock(lock_);
-    return store_.counters();
+    return TestUtil::counters(store_);
   }
-  std::vector<GaugeSharedPtr> gauges() const override {
+  std::vector<GaugeSharedPtr> gauges() const {
     Thread::LockGuard lock(lock_);
-    return store_.gauges();
+    return TestUtil::gauges(store_);
   }
-  std::vector<ParentHistogramSharedPtr> histograms() const override {
+  std::vector<ParentHistogramSharedPtr> histograms() const {
     Thread::LockGuard lock(lock_);
-    return store_.histograms();
+    return TestUtil::histograms(store_);
   }
-  std::vector<TextReadoutSharedPtr> textReadouts() const override {
+  std::vector<TextReadoutSharedPtr> textReadouts() const {
     Thread::LockGuard lock(lock_);
-    return store_.textReadouts();
+    return TestUtil::textReadouts(store_);
   }
 
   bool iterate(const IterateFn<Counter>& fn) const override { return store_.iterate(fn); }
@@ -603,12 +610,16 @@ public:
     return TestUtility::findHistogram(statStore(), name);
   }
 
-  std::vector<Stats::CounterSharedPtr> counters() override { return statStore().counters(); }
+  std::vector<Stats::CounterSharedPtr> counters() override {
+    return Stats::TestUtil::counters(statStore());
+  }
 
-  std::vector<Stats::GaugeSharedPtr> gauges() override { return statStore().gauges(); }
+  std::vector<Stats::GaugeSharedPtr> gauges() override {
+    return Stats::TestUtil::gauges(statStore());
+  }
 
   std::vector<Stats::ParentHistogramSharedPtr> histograms() override {
-    return statStore().histograms();
+    return Stats::TestUtil::histograms(statStore());
   }
 
   // ListenerHooks

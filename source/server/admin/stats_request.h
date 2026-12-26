@@ -2,6 +2,7 @@
 
 #include "envoy/server/admin.h"
 
+#include "source/common/stats/store_snapshot.h"
 #include "source/server/admin/stats_params.h"
 #include "source/server/admin/stats_render.h"
 #include "source/server/admin/utils.h"
@@ -15,8 +16,8 @@ namespace Server {
 // Captures context for a streaming request, implementing the AdminHandler interface.
 class StatsRequest : public Admin::Request {
   using ScopeVec = std::vector<Stats::ConstScopeSharedPtr>;
-  using StatOrScopes = absl::variant<ScopeVec, Stats::TextReadoutSharedPtr, Stats::CounterSharedPtr,
-                                     Stats::GaugeSharedPtr, Stats::HistogramSharedPtr>;
+  using StatOrScopes = absl::variant<ScopeVec, Stats::TextReadout*, Stats::Counter*, Stats::Gauge*,
+                                     Stats::Histogram*>;
 
   // Ordered to match the StatsOrScopes variant.
   enum class StatOrScopesIndex { Scopes, TextReadout, Counter, Gauge, Histogram };
@@ -97,7 +98,7 @@ public:
 
   // Renders the templatized type, exploiting the fact that Render::generate is
   // generic to avoid code duplication.
-  template <class SharedStatType>
+  template <class StatType>
   void renderStat(const std::string& name, Buffer::Instance& response, StatOrScopes& variant);
 
   // Sets the chunk size.
@@ -107,7 +108,15 @@ private:
   StatsParams params_;
   std::unique_ptr<StatsRender> render_;
   Stats::Store& stats_;
+  // Holds every scope until the request completes, which keeps alive the stats that `stat_map_`
+  // points to, other than those in evictable scopes.
   ScopeVec scopes_;
+  // Holds the stats that `stat_map_` points to from the evictable scopes expanded so far in the
+  // current phase, as evicting a stat removes it from a scope that is still held. The references
+  // are released together at the end of the phase. Until then, a rendered stat that has since been
+  // evicted uses memory, and looking up its name again finds it with its old value rather than
+  // creating a new one.
+  Stats::ScopeSnapshot held_stats_;
   absl::btree_map<std::string, StatOrScopes> stat_map_;
   Phase phase_{Phase::TextReadouts};
   uint64_t phase_stat_count_{0};
