@@ -1171,6 +1171,117 @@ TEST(HttpUtility, SendLocalReply) {
       Utility::LocalReplyData{false, Http::Code::PayloadTooLarge, "large", std::nullopt, false});
 }
 
+TEST(HttpUtility, SendLocalReplyBodylessStatus) {
+  for (const auto code : {Code::NoContent, Code::NotModified}) {
+    for (const bool is_head_request : {false, true}) {
+      for (const absl::string_view body : {absl::string_view(""), absl::string_view("abc")}) {
+        SCOPED_TRACE(testing::Message()
+                     << enumToInt(code) << " head=" << is_head_request << " body=" << body);
+        testing::StrictMock<MockStreamDecoderFilterCallbacks> callbacks;
+        EXPECT_CALL(callbacks, encodeHeaders_(_, true))
+            .WillOnce([&](const ResponseHeaderMap& headers, bool) {
+              EXPECT_EQ(headers.getStatusValue(), std::to_string(enumToInt(code)));
+              EXPECT_EQ(headers.ContentLength(), nullptr);
+              EXPECT_EQ(headers.ContentType(), nullptr);
+              ASSERT_EQ(headers.get(LowerCaseString("etag")).size(), 1);
+              EXPECT_EQ(headers.get(LowerCaseString("etag"))[0]->value().getStringView(), "etag");
+            });
+        EXPECT_CALL(callbacks, encodeData(_, _)).Times(0);
+        const Utility::EncodeFunctions encode_functions{
+            [](ResponseHeaderMap& headers) {
+              headers.setContentLength(3);
+              headers.setContentType("text/plain");
+              headers.addCopy(LowerCaseString("etag"), "etag");
+            },
+            nullptr,
+            [&](ResponseHeaderMapPtr&& headers, bool end_stream) {
+              callbacks.encodeHeaders(std::move(headers), end_stream, "");
+            },
+            [&](Buffer::Instance& data, bool end_stream) {
+              callbacks.encodeData(data, end_stream);
+            }};
+        auto prepared = Utility::prepareLocalReply(
+            encode_functions,
+            Utility::LocalReplyData{false, code, body, std::nullopt, is_head_request});
+        EXPECT_TRUE(prepared->response_body_.empty());
+        Utility::encodeLocalReply([]() { return false; }, std::move(prepared));
+      }
+    }
+  }
+}
+
+TEST(HttpUtility, SendLocalReplyUsesFinalStatus) {
+  for (const auto code : {Code::OK, Code::NoContent, Code::NotModified}) {
+    for (const bool rewrite : {false, true}) {
+      SCOPED_TRACE(testing::Message() << enumToInt(code) << " rewrite=" << rewrite);
+      testing::StrictMock<MockStreamDecoderFilterCallbacks> callbacks;
+      const bool bodyless = code != Code::OK;
+      EXPECT_CALL(callbacks, encodeHeaders_(_, bodyless))
+          .WillOnce([&](const ResponseHeaderMap& headers, bool) {
+            EXPECT_EQ(headers.getStatusValue(), std::to_string(enumToInt(code)));
+            if (bodyless) {
+              EXPECT_EQ(headers.ContentLength(), nullptr);
+              EXPECT_EQ(headers.ContentType(), nullptr);
+            } else {
+              EXPECT_EQ(headers.getContentLengthValue(), "3");
+              EXPECT_EQ(headers.getContentTypeValue(), "text/plain");
+            }
+          });
+      if (bodyless) {
+        EXPECT_CALL(callbacks, encodeData(_, _)).Times(0);
+      } else {
+        EXPECT_CALL(callbacks, encodeData(_, true)).WillOnce([](Buffer::Instance& data, bool) {
+          EXPECT_EQ(data.toString(), "abc");
+        });
+      }
+      Utility::EncodeFunctions encode_functions{
+          [&](ResponseHeaderMap& headers) {
+            if (!rewrite) {
+              headers.setStatus(enumToInt(code));
+            }
+          },
+          nullptr,
+          [&](ResponseHeaderMapPtr&& headers, bool end_stream) {
+            callbacks.encodeHeaders(std::move(headers), end_stream, "");
+          },
+          [&](Buffer::Instance& data, bool end_stream) { callbacks.encodeData(data, end_stream); }};
+      if (rewrite) {
+        encode_functions.rewrite_ = [&](ResponseHeaderMap& headers, Code& response_code,
+                                        std::string& body, absl::string_view&) {
+          response_code = code;
+          headers.setStatus(enumToInt(code));
+          body = "abc";
+        };
+      }
+      Utility::sendLocalReply([]() { return false; }, encode_functions,
+                              Utility::LocalReplyData{false,
+                                                      bodyless ? Code::OK : Code::NotModified,
+                                                      rewrite ? "" : "abc", std::nullopt, false});
+    }
+  }
+}
+
+TEST(HttpUtility, SendLocalGrpcReplyWithBodylessHttpStatus) {
+  for (const auto code : {Code::NoContent, Code::NotModified}) {
+    SCOPED_TRACE(enumToInt(code));
+    testing::StrictMock<MockStreamDecoderFilterCallbacks> callbacks;
+    EXPECT_CALL(callbacks, streamInfo());
+    EXPECT_CALL(callbacks, encodeHeaders_(_, true))
+        .WillOnce([](const ResponseHeaderMap& headers, bool) {
+          EXPECT_EQ(headers.getStatusValue(), "200");
+          EXPECT_EQ(headers.ContentLength(), nullptr);
+          EXPECT_EQ(headers.getContentTypeValue(), "application/grpc");
+          EXPECT_EQ(headers.getGrpcStatusValue(), "7");
+          EXPECT_EQ(headers.getGrpcMessageValue(), "abc");
+        });
+    EXPECT_CALL(callbacks, encodeData(_, _)).Times(0);
+    sendLocalReplyTestHelper(
+        false, callbacks,
+        Utility::LocalReplyData{true, code, "abc",
+                                Grpc::Status::WellKnownGrpcStatus::PermissionDenied, false});
+  }
+}
+
 TEST(HttpUtility, SendLocalGrpcReply) {
   MockStreamDecoderFilterCallbacks callbacks;
   bool is_reset = false;
