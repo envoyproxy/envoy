@@ -21,6 +21,7 @@
 #include "source/common/config/metadata.h"
 #include "source/extensions/load_balancing_policies/override_host/override_host_filter_state.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -148,6 +149,10 @@ private:
   private:
     HostConstSharedPtr getEndpoint(OverrideHostFilterState& override_host_state);
     HostConstSharedPtr findHost(absl::string_view endpoint);
+    // Looks up the endpoint by the endpoint_id of hosts that have an internal address, for
+    // example "IP:Port" for envoy://connect_originate/IP:Port.
+    HostConstSharedPtr findHostByEndpointId(const Upstream::HostLookupMapConstSharedPtr& hosts,
+                                            absl::string_view endpoint);
 
     HostSelectionResponse chooseHostInternal(LoadBalancerContext* context);
 
@@ -180,6 +185,11 @@ private:
     const PrioritySet& priority_set_;
     const PrioritySet* const local_priority_set_{};
     Common::CallbackHandlePtr member_update_cb_;
+    // Hosts with an internal address, keyed by the endpoint_id of that address. Built from
+    // `endpoint_id_index_source_`, the cross priority host map it was built for, and rebuilt when
+    // that map is replaced. Only used from the worker thread that owns this load balancer.
+    Upstream::HostLookupMapConstSharedPtr endpoint_id_index_source_;
+    absl::flat_hash_map<std::string, Upstream::HostConstSharedPtr> endpoint_id_index_;
   };
 
   // LoadBalancerFactory implementation shared by worker threads to create
