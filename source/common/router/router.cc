@@ -893,7 +893,12 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
 
     for (const auto& shadow_policy : policies_to_evaluate) {
       const auto& policy_ref = *shadow_policy;
-      if (FilterUtility::shouldShadow(policy_ref, config_->runtime_, callbacks_->streamId())) {
+      const uint64_t stable_random =
+          Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.shadow_policy_independent_sampling")
+              ? config_->random_.random()
+              : callbacks_->streamId();
+      if (FilterUtility::shouldShadow(policy_ref, config_->runtime_, stable_random)) {
         active_shadow_policies.push_back(std::cref(policy_ref));
         if (policy_ref.stats() != nullptr) {
           policy_ref.stats()->rq_sampled_.inc();
