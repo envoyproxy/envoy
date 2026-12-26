@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 
 using proxy_wasm::RegisterForeignFunction;
@@ -594,37 +595,42 @@ EnrichedMetricSnapshot::EnrichedMetricSnapshot(Stats::MetricSnapshot& original,
   const auto& src_histograms = original.histograms();
 
   // Build per-type name override lookup.
-  counter_name_overrides_.resize(src_counters.size());
-  gauge_name_overrides_.resize(src_gauges.size());
-  histogram_name_overrides_.resize(src_histograms.size());
+  std::vector<std::string> counter_name_overrides(src_counters.size());
+  std::vector<std::string> gauge_name_overrides(src_gauges.size());
+  std::vector<std::string> histogram_name_overrides(src_histograms.size());
   for (const auto& ovr : ctx.name_overrides) {
-    if (ovr.type == 1 && ovr.index < counter_name_overrides_.size()) {
-      counter_name_overrides_[ovr.index] = ovr.new_name;
-    } else if (ovr.type == 2 && ovr.index < gauge_name_overrides_.size()) {
-      gauge_name_overrides_[ovr.index] = ovr.new_name;
-    } else if (ovr.type == 3 && ovr.index < histogram_name_overrides_.size()) {
-      histogram_name_overrides_[ovr.index] = ovr.new_name;
+    if (ovr.type == 1 && ovr.index < counter_name_overrides.size()) {
+      counter_name_overrides[ovr.index] = ovr.new_name;
+    } else if (ovr.type == 2 && ovr.index < gauge_name_overrides.size()) {
+      gauge_name_overrides[ovr.index] = ovr.new_name;
+    } else if (ovr.type == 3 && ovr.index < histogram_name_overrides.size()) {
+      histogram_name_overrides[ovr.index] = ovr.new_name;
     }
   }
 
+  // An inner sink may keep the enriched metrics after the flush, by which time the plugin may have
+  // changed the global tags, so the metrics share a copy of the global tags as of this flush.
+  const TagVectorConstSharedPtr extra_tags = std::make_shared<const Stats::TagVector>(global_tags);
+
   // Build enriched counters.
-  counter_wrappers_.reserve(ctx.kept_counter_indices.size());
-  enriched_counters_.reserve(ctx.kept_counter_indices.size());
+  counter_wrappers_.reserve(ctx.kept_counter_indices.size() + ctx.synthetic_counters.size());
+  enriched_counters_.reserve(ctx.kept_counter_indices.size() + ctx.synthetic_counters.size());
   for (uint32_t i = 0; i < src_counters.size(); ++i) {
     if (ctx.kept_counter_indices.contains(i)) {
-      counter_wrappers_.emplace_back(src_counters[i].counter_.get(), global_tags,
-                                     counter_name_overrides_[i]);
-      enriched_counters_.push_back({src_counters[i].delta_, counter_wrappers_.back()});
+      counter_wrappers_.emplace_back(new EnrichedCounter(src_counters[i].counter_.get(), extra_tags,
+                                                         std::move(counter_name_overrides[i])));
+      enriched_counters_.push_back({src_counters[i].delta_, *counter_wrappers_.back()});
     }
   }
 
   // Build enriched gauges.
-  gauge_wrappers_.reserve(ctx.kept_gauge_indices.size());
-  enriched_gauges_.reserve(ctx.kept_gauge_indices.size());
+  gauge_wrappers_.reserve(ctx.kept_gauge_indices.size() + ctx.synthetic_gauges.size());
+  enriched_gauges_.reserve(ctx.kept_gauge_indices.size() + ctx.synthetic_gauges.size());
   for (uint32_t i = 0; i < src_gauges.size(); ++i) {
     if (ctx.kept_gauge_indices.contains(i)) {
-      gauge_wrappers_.emplace_back(src_gauges[i].get(), global_tags, gauge_name_overrides_[i]);
-      enriched_gauges_.emplace_back(gauge_wrappers_.back());
+      gauge_wrappers_.emplace_back(
+          new EnrichedGauge(src_gauges[i].get(), extra_tags, std::move(gauge_name_overrides[i])));
+      enriched_gauges_.emplace_back(*gauge_wrappers_.back());
     }
   }
 
@@ -634,47 +640,34 @@ EnrichedMetricSnapshot::EnrichedMetricSnapshot(Stats::MetricSnapshot& original,
     histogram_wrappers_.reserve(src_histograms.size());
     enriched_histograms_.reserve(src_histograms.size());
     for (uint32_t i = 0; i < src_histograms.size(); ++i) {
-      histogram_wrappers_.emplace_back(
-          src_histograms[i].get(), global_tags,
-          i < histogram_name_overrides_.size() ? histogram_name_overrides_[i] : std::string());
-      enriched_histograms_.emplace_back(histogram_wrappers_.back());
+      histogram_wrappers_.emplace_back(new EnrichedHistogram(
+          src_histograms[i].get(), extra_tags, std::move(histogram_name_overrides[i])));
+      enriched_histograms_.emplace_back(*histogram_wrappers_.back());
     }
   } else {
     histogram_wrappers_.reserve(ctx.kept_histogram_indices.size());
     enriched_histograms_.reserve(ctx.kept_histogram_indices.size());
     for (uint32_t i = 0; i < src_histograms.size(); ++i) {
       if (ctx.kept_histogram_indices.contains(i)) {
-        histogram_wrappers_.emplace_back(src_histograms[i].get(), global_tags,
-                                         histogram_name_overrides_[i]);
-        enriched_histograms_.emplace_back(histogram_wrappers_.back());
+        histogram_wrappers_.emplace_back(new EnrichedHistogram(
+            src_histograms[i].get(), extra_tags, std::move(histogram_name_overrides[i])));
+        enriched_histograms_.emplace_back(*histogram_wrappers_.back());
       }
     }
   }
 
   // Append synthetic counters.
-  if (!ctx.synthetic_counters.empty()) {
-    synthetic_counter_objs_.reserve(ctx.synthetic_counters.size());
-    for (const auto& def : ctx.synthetic_counters) {
-      auto merged_tags = mergeTags(def.tags, global_tags);
-      synthetic_counter_objs_.emplace_back(symbol_table_, def.name, def.value,
-                                           std::move(merged_tags));
-    }
-    for (auto& sc : synthetic_counter_objs_) {
-      enriched_counters_.push_back({sc.value(), sc});
-    }
+  for (const auto& def : ctx.synthetic_counters) {
+    counter_wrappers_.emplace_back(
+        new SyntheticCounter(symbol_table_, def.name, def.value, mergeTags(def.tags, global_tags)));
+    enriched_counters_.push_back({def.value, *counter_wrappers_.back()});
   }
 
   // Append synthetic gauges.
-  if (!ctx.synthetic_gauges.empty()) {
-    synthetic_gauge_objs_.reserve(ctx.synthetic_gauges.size());
-    for (const auto& def : ctx.synthetic_gauges) {
-      auto merged_tags = mergeTags(def.tags, global_tags);
-      synthetic_gauge_objs_.emplace_back(symbol_table_, def.name, def.value,
-                                         std::move(merged_tags));
-    }
-    for (auto& sg : synthetic_gauge_objs_) {
-      enriched_gauges_.emplace_back(sg);
-    }
+  for (const auto& def : ctx.synthetic_gauges) {
+    gauge_wrappers_.emplace_back(
+        new SyntheticGauge(symbol_table_, def.name, def.value, mergeTags(def.tags, global_tags)));
+    enriched_gauges_.emplace_back(*gauge_wrappers_.back());
   }
 }
 
