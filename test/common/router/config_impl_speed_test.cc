@@ -1,5 +1,6 @@
 #include "envoy/config/route/v3/route.pb.h"
 #include "envoy/config/route/v3/route.pb.validate.h"
+#include "envoy/type/matcher/v3/http_inputs.pb.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/router/config_impl.h"
@@ -59,7 +60,7 @@ static RouteConfiguration genRouteConfig(benchmark::State& state,
       break;
     }
     case RouteMatch::PathSpecifierCase::kPath: {
-      match->set_prefix(absl::StrCat("/shelves/shelf_", i, "/route_", i));
+      match->set_path(absl::StrCat("/shelves/shelf_", i, "/route_", i));
       break;
     }
     case RouteMatch::PathSpecifierCase::kSafeRegex: {
@@ -91,9 +92,9 @@ static RouteConfiguration genMatcherTreeRouteConfig(benchmark::State& state) {
   // Configure the input to match on the :path header
   auto* input = matcher_tree->mutable_input();
   input->set_name("request-headers");
-  auto* typed_config = input->mutable_typed_config();
-  typed_config->set_type_url(
-      "type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput");
+  envoy::type::matcher::v3::HttpRequestHeaderMatchInput header_input;
+  header_input.set_header_name(":path");
+  std::ignore = input->mutable_typed_config()->PackFrom(header_input);
 
   // Create the exact match map
   auto* exact_match_map = matcher_tree->mutable_exact_match_map();
@@ -140,9 +141,9 @@ static RouteConfiguration genPrefixMatcherTreeRouteConfig(benchmark::State& stat
   // Configure the input to match on the :path header
   auto* input = matcher_tree->mutable_input();
   input->set_name("request-headers");
-  auto* typed_config = input->mutable_typed_config();
-  typed_config->set_type_url(
-      "type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput");
+  envoy::type::matcher::v3::HttpRequestHeaderMatchInput header_input;
+  header_input.set_header_name(":path");
+  std::ignore = input->mutable_typed_config()->PackFrom(header_input);
 
   // Create the prefix match map
   auto* prefix_match_map = matcher_tree->mutable_prefix_match_map();
@@ -166,7 +167,7 @@ static RouteConfiguration genPrefixMatcherTreeRouteConfig(benchmark::State& stat
 
       // Set up the route match
       auto* match = new_route->mutable_match();
-      match->set_prefix(absl::StrCat(shelf_prefix, "/route_", route));
+      match->set_path(absl::StrCat(shelf_prefix, "/route_", route));
 
       // Set up the route action
       DirectResponseAction* direct_response = new_route->mutable_direct_response();
@@ -215,6 +216,10 @@ static void bmRouteTableSize(benchmark::State& state, RouteMatch::PathSpecifierC
   std::shared_ptr<ConfigImpl> config = *ConfigImpl::create(
       genRouteConfig(state, match_type), factory_context,
       ProtobufMessage::getNullValidationVisitor(), factory_context.initManager(), true);
+
+  RELEASE_ASSERT(config->route(genRequestHeaders(state.range(0) - 1), stream_info, 0).route !=
+                     nullptr,
+                 "no route matched");
 
   for (auto _ : state) { // NOLINT
     // Do the actual timing here.
@@ -274,6 +279,10 @@ static void bmRouteTableSizeWithExactMatcherTree(benchmark::State& state) {
       genMatcherTreeRouteConfig(state), factory_context,
       ProtobufMessage::getNullValidationVisitor(), factory_context.initManager(), true);
 
+  RELEASE_ASSERT(config->route(genRequestHeaders(state.range(0) - 1), stream_info, 0).route !=
+                     nullptr,
+                 "no route matched");
+
   for (auto _ : state) {
     // Match against the last route in the config
     int last_route_num = state.range(0) - 1;
@@ -302,6 +311,10 @@ static void bmRouteTableSizeWithPrefixMatcherTree(benchmark::State& state) {
   std::shared_ptr<ConfigImpl> config = *ConfigImpl::create(
       genPrefixMatcherTreeRouteConfig(state), factory_context,
       ProtobufMessage::getNullValidationVisitor(), factory_context.initManager(), true);
+
+  const int last_route = static_cast<int>(std::sqrt(state.range(0))) - 1;
+  RELEASE_ASSERT(config->route(genRequestHeaders(last_route), stream_info, 0).route != nullptr,
+                 "no route matched");
 
   for (auto _ : state) {
     // Match against the last route in the last shelf
