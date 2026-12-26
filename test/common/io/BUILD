@@ -77,9 +77,12 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//envoy/common:exception_lib",
+        "//source/common/network:default_socket_interface_lib",
         "//source/common/protobuf:utility_lib",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/test_common:environment_lib",
+        "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/extensions/network/socket_interface/v3:pkg_cc_proto",
     ] + select({
