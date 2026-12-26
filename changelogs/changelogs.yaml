@@ -72,6 +72,8 @@ areas:
     title: cache
   cares:
     title: cares
+  cel:
+    title: cel
   circuit_breaker:
     title: circuit_breaker
   composite:
