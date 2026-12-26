@@ -33,6 +33,8 @@ using testing::_;
 using testing::AtLeast;
 using testing::Contains;
 using testing::ElementsAre;
+using testing::HasSubstr;
+using testing::IsEmpty;
 using testing::Key;
 using testing::Matcher;
 using testing::NiceMock;
@@ -263,6 +265,87 @@ TEST_F(MongoProxyFilterTest, DynamicMetadata) {
       metadata.fields(),
       UnorderedElementsAre(IsStructList("db1.test1", ElementsAre(IsStructValueString("query"))),
                            IsStructList("db2.test2", ElementsAre(IsStructValueString("insert")))));
+}
+
+TEST_F(MongoProxyFilterTest, Msg) {
+  initializeFilter(true);
+
+  EXPECT_CALL(*file_, write(HasSubstr("\"insert\": \"test\"")));
+  EXPECT_CALL(*filter_->decoder_, onData(_)).WillOnce([&](Buffer::Instance&) -> void {
+    MsgMessagePtr message(new MsgMessageImpl(1, 0));
+    message->body(
+        Bson::DocumentImpl::create()->addString("insert", "test")->addString("$db", "db"));
+    message->documentSequences().push_back({"documents", {Bson::DocumentImpl::create()}});
+    filter_->callbacks_->decodeMsg(std::move(message));
+  });
+  filter_->onData(fake_data_, false);
+
+  auto& metadata =
+      stream_info_.dynamicMetadata().filter_metadata().at(NetworkFilterNames::get().MongoProxy);
+  EXPECT_THAT(metadata.fields(), UnorderedElementsAre(IsStructList(
+                                     "db.test", ElementsAre(IsStructValueString("insert")))));
+  EXPECT_EQ(1U, store_.counter("mongo.test.op_msg").value());
+
+  EXPECT_CALL(*file_, write(HasSubstr("\"insert\": \"test1\"")));
+  EXPECT_CALL(*file_, write(HasSubstr("\"findAndModify\": \"test2\"")));
+  EXPECT_CALL(*filter_->decoder_, onData(_)).WillOnce([&](Buffer::Instance&) -> void {
+    MsgMessagePtr message1(new MsgMessageImpl(2, 0));
+    message1->body(
+        Bson::DocumentImpl::create()->addString("insert", "test1")->addString("$db", "db"));
+    filter_->callbacks_->decodeMsg(std::move(message1));
+
+    MsgMessagePtr message2(new MsgMessageImpl(3, 0));
+    message2->body(
+        Bson::DocumentImpl::create()->addString("findAndModify", "test2")->addString("$db", "db"));
+    filter_->callbacks_->decodeMsg(std::move(message2));
+  });
+  filter_->onData(fake_data_, false);
+
+  EXPECT_THAT(
+      metadata.fields(),
+      UnorderedElementsAre(IsStructList("db.test1", ElementsAre(IsStructValueString("insert"))),
+                           IsStructList("db.test2", ElementsAre(IsStructValueString("query"),
+                                                                IsStructValueString("update")))));
+
+  // A reply has no operations and is only summarized in the log.
+  EXPECT_CALL(*file_, write(HasSubstr("\"body\": 1,")));
+  EXPECT_CALL(*filter_->decoder_, onData(_)).WillOnce([&](Buffer::Instance&) -> void {
+    MsgMessagePtr message(new MsgMessageImpl(4, 3));
+    message->body(Bson::DocumentImpl::create()->addDouble("ok", 1));
+    filter_->callbacks_->decodeMsg(std::move(message));
+  });
+  filter_->onWrite(fake_data_, false);
+
+  EXPECT_THAT(metadata.fields(), IsEmpty());
+  EXPECT_EQ(4U, store_.counter("mongo.test.op_msg").value());
+  EXPECT_EQ(0U, store_.counter("mongo.test.decoding_error").value());
+}
+
+TEST_F(MongoProxyFilterTest, MsgDelayFaults) {
+  setupDelayFault(true);
+  initializeFilter();
+
+  // A reply is not delayed.
+  EXPECT_CALL(*filter_->decoder_, onData(_)).WillOnce([&](Buffer::Instance&) -> void {
+    MsgMessagePtr message(new MsgMessageImpl(1, 0));
+    message->body(Bson::DocumentImpl::create()->addDouble("ok", 1));
+    filter_->callbacks_->decodeMsg(std::move(message));
+  });
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onWrite(fake_data_, false));
+
+  Event::MockTimer* delay_timer =
+      new Event::MockTimer(&read_filter_callbacks_.connection_.dispatcher_);
+  EXPECT_CALL(*delay_timer, enableTimer(std::chrono::milliseconds(10), _));
+  EXPECT_CALL(*filter_->decoder_, onData(_)).WillOnce([&](Buffer::Instance&) -> void {
+    MsgMessagePtr message(new MsgMessageImpl(2, 0));
+    message->body(Bson::DocumentImpl::create()->addInt32("ping", 1)->addString("$db", "admin"));
+    filter_->callbacks_->decodeMsg(std::move(message));
+  });
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(fake_data_, false));
+
+  EXPECT_CALL(read_filter_callbacks_, continueReading());
+  delay_timer->invokeCallback();
+  EXPECT_EQ(1U, store_.counter("mongo.test.delays_injected").value());
 }
 
 TEST_F(MongoProxyFilterTest, DynamicMetadataDisabled) {

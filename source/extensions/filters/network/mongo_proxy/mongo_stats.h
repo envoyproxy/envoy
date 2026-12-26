@@ -29,6 +29,7 @@ namespace MongoProxy {
   COUNTER(op_get_more)                                                                             \
   COUNTER(op_insert)                                                                               \
   COUNTER(op_kill_cursors)                                                                         \
+  COUNTER(op_msg)                                                                                  \
   COUNTER(op_query)                                                                                \
   COUNTER(op_query_await_data)                                                                     \
   COUNTER(op_query_exhaust)                                                                        \

@@ -1,11 +1,15 @@
 #include "source/extensions/filters/network/mongo_proxy/utility.h"
 
 #include <string>
+#include <vector>
 
 #include "envoy/common/exception.h"
 
 #include "source/common/common/thread.h"
 #include "source/common/json/json_loader.h"
+
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -149,6 +153,94 @@ void QueryMessageInfo::parseFindCommand(const Bson::Document& command) {
   const Bson::Field* filter = command.find("filter", Bson::Field::Type::Document);
   if (filter) {
     type_ = parseTypeFromDocument(filter->asDocument());
+  }
+}
+
+MsgMessageInfo::MsgMessageInfo(const MsgMessage& message) {
+  // Every command names its database, replies never do.
+  const Bson::Document& body = *message.body();
+  const Bson::Field* db = body.find("$db", Bson::Field::Type::String);
+  if (db == nullptr) {
+    return;
+  }
+  is_command_ = true;
+
+  // The name of the command is the first key. Its value is the collection, with a few exceptions.
+  const Bson::Field& command = *body.values().front();
+  const Bson::Field* collection = &command;
+  const DynamicMetadataKeys& keys = DynamicMetadataKeysSingleton::get();
+  std::vector<std::string> operations;
+  if (command.key() == "find" || command.key() == "aggregate" || command.key() == "count" ||
+      command.key() == "distinct" || command.key() == "mapReduce" || command.key() == "mapreduce") {
+    operations = {keys.OperationQuery};
+  } else if (command.key() == "getMore") {
+    operations = {keys.OperationQuery};
+    collection = body.find("collection");
+  } else if (command.key() == "insert") {
+    operations = {keys.OperationInsert};
+  } else if (command.key() == "update") {
+    operations = {keys.OperationUpdate};
+  } else if (command.key() == "delete") {
+    operations = {keys.OperationDelete};
+  } else if (command.key() == "findAndModify" || command.key() == "findandmodify") {
+    // Returns the document that it updates or removes.
+    const Bson::Field* remove = body.find("remove");
+    const bool is_update =
+        remove == nullptr || (remove->type() == Bson::Field::Type::Boolean && !remove->asBoolean());
+    operations = {keys.OperationQuery, is_update ? keys.OperationUpdate : keys.OperationDelete};
+  } else if (command.key() == "bulkWrite") {
+    parseBulkWrite(message);
+  }
+
+  // The collection of a database level aggregation is a number.
+  if (collection != nullptr && collection->type() == Bson::Field::Type::String) {
+    for (const std::string& operation : operations) {
+      operations_.emplace(absl::StrCat(db->asString(), ".", collection->asString()), operation);
+    }
+  }
+  if (operations_.empty()) {
+    operations_.emplace(absl::StrCat(db->asString(), ".$cmd"), keys.OperationQuery);
+  }
+}
+
+void MsgMessageInfo::parseBulkWrite(const MsgMessage& message) {
+  // Both arrays are either a document sequence or a part of the body.
+  const auto documents = [&message](absl::string_view name) {
+    std::vector<const Bson::Document*> result;
+    for (const MsgMessage::DocumentSequence& sequence : message.documentSequences()) {
+      if (sequence.identifier_ == name) {
+        for (const Bson::DocumentSharedPtr& document : sequence.documents_) {
+          result.push_back(document.get());
+        }
+      }
+    }
+    const Bson::Field* array = message.body()->find(std::string(name), Bson::Field::Type::Array);
+    if (array != nullptr) {
+      for (const Bson::FieldPtr& field : array->asArray().values()) {
+        if (field->type() == Bson::Field::Type::Document) {
+          result.push_back(&field->asDocument());
+        }
+      }
+    }
+    return result;
+  };
+
+  // Every operation starts with its name and the index of the namespace, for example {insert: 0}.
+  const std::vector<const Bson::Document*> namespaces = documents("nsInfo");
+  for (const Bson::Document* operation : documents("ops")) {
+    if (operation->values().empty()) {
+      continue;
+    }
+    const Bson::Field& name = *operation->values().front();
+    if (name.type() != Bson::Field::Type::Int32 || name.asInt32() < 0 ||
+        static_cast<size_t>(name.asInt32()) >= namespaces.size()) {
+      continue;
+    }
+    const Bson::Field* ns = namespaces[name.asInt32()]->find("ns", Bson::Field::Type::String);
+    if (ns != nullptr) {
+      // The names are the same as the names of the operations in the metadata.
+      operations_.emplace(ns->asString(), name.key());
+    }
   }
 }
 
