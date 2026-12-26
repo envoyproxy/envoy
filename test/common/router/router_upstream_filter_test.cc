@@ -214,6 +214,24 @@ private:
   std::string details_;
 };
 
+// An upstream HTTP decoder filter that answers the request itself with encodeHeaders(), like an
+// ext_proc immediate response. The host never sees the request, and the response doesn't pass
+// through the codec.
+class UpstreamEncodeHeadersDecoderFilter : public Http::PassThroughDecoderFilter {
+public:
+  explicit UpstreamEncodeHeadersDecoderFilter(bool end_stream) : end_stream_(end_stream) {}
+
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
+    decoder_callbacks_->encodeHeaders(
+        Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}},
+        end_stream_, "upstream_filter_response");
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+
+private:
+  const bool end_stream_;
+};
+
 // An upstream HTTP filter that tracks its own lifecycle. It is used to detect the router
 // driving decode callbacks on a filter that has already been destroyed.
 class LifecycleTrackingFilter : public Http::StreamDecoderFilter {
@@ -507,6 +525,10 @@ public:
     Http::ResponseHeaderMapPtr response_headers(new Http::TestResponseHeaderMapImpl());
     response_headers->setStatus(200);
 
+    EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
+                    .host_->outlier_detector_,
+                putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+        .Times(testing::AnyNumber());
     EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
                     .host_->outlier_detector_,
                 putResult(_, std::optional<uint64_t>(200)));
@@ -1138,6 +1160,41 @@ TEST_F(RouterUpstreamFilterTest, UpstreamFilterLocalReplyCleansUpWithUpstreamHal
 
   Buffer::OwnedImpl body("request body");
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, router_->decodeData(body, true));
+}
+
+// Headers an upstream filter sends itself never came from the host, so they must not clear the
+// failure counts of a host that hasn't answered. One test per report site: the headers report
+// (response continues) and the completion report (response ends on its headers).
+TEST_F(RouterUpstreamFilterTest, UpstreamFilterEncodedHeadersDoNotReportRequestComplete) {
+  auto decoder_filter = std::make_shared<UpstreamEncodeHeadersDecoderFilter>(false);
+  initWithCodecFilter();
+  EXPECT_CALL(*cluster_info_, createFilterChain(_)).WillOnce(addFilters(nullptr, decoder_filter));
+  NiceMock<Http::MockRequestEncoder> encoder;
+  EXPECT_CALL(connPool(), newStream(_, _, _)).WillOnce(poolReadyWith(encoder));
+  EXPECT_CALL(connPool().host_->outlier_detector_, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(connPool().host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, false));
+
+  sendDefaultRequest(true);
+  router_->onDestroy();
+}
+
+TEST_F(RouterUpstreamFilterTest, UpstreamFilterEncodedHeadersEndStreamDoNotReportRequestComplete) {
+  auto decoder_filter = std::make_shared<UpstreamEncodeHeadersDecoderFilter>(true);
+  initWithCodecFilter();
+  EXPECT_CALL(*cluster_info_, createFilterChain(_)).WillOnce(addFilters(nullptr, decoder_filter));
+  NiceMock<Http::MockRequestEncoder> encoder;
+  EXPECT_CALL(connPool(), newStream(_, _, _)).WillOnce(poolReadyWith(encoder));
+  EXPECT_CALL(connPool().host_->outlier_detector_, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(connPool().host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, true));
+
+  sendDefaultRequest(true);
+  router_->onDestroy();
 }
 
 // The upstream codec filter's 503 local reply is retried under a matching retry policy, and the

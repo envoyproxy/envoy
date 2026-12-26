@@ -41,6 +41,7 @@ TEST_P(RouterOutlierDetectionProcessTest, OverwriteCodeBasedOnMatcher) {
 
   bool report_success = (std::get<1>(GetParam()).has_value() && !std::get<1>(GetParam()).value()) ||
                         (!std::get<1>(GetParam()) && (code < 500));
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(report_success ? Upstream::Outlier::Result::ExtOriginRequestSuccess
                                        : Upstream::Outlier::Result::ExtOriginRequestFailed,
