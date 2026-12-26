@@ -68,6 +68,12 @@ public:
   const StreamInfo::StreamInfo& streamInfo() const override {
     return upstream_request_.parent_.callbacks()->streamInfo();
   }
+  void onDeferredNoErrorReset() override {
+    // The codec can delete its stream before asynchronous response filters finish. Release the
+    // encoder and its watermark subscription now, while notifying the router remains deferred.
+    upstream_request_.clearRequestEncoder();
+  }
+
   // Route local replies through the upstream HTTP encoder filter chain and then to the router,
   // which handles them like an upstream response (retries included, see sentLocalReply()).
   // Otherwise, local replies are sent via the downstream HTTP filter manager and are not seen by
