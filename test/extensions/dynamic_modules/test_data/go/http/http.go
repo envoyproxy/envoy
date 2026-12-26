@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	_ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/abi"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
+	"github.com/envoyproxy/envoy/test/extensions/dynamic_modules/test_data/go/pending_task"
 )
 
 func init() {
@@ -27,6 +29,7 @@ func init() {
 		"filter_state_object_callbacks":    &filterStateObjectCallbacksConfigFactory{},
 		"body_callbacks":                   &bodyCallbacksConfigFactory{},
 		"config_init_failure":              &configInitFailureConfigFactory{},
+		"pending_task":                     &pendingTaskConfigFactory{},
 	})
 }
 
@@ -1050,3 +1053,47 @@ func (p *bodyCallbacksFilter) OnResponseBody(body shared.BodyBuffer, endOfStream
 
 	return shared.BodyStatusContinue
 }
+
+// --- pending_task ---
+
+type pendingTaskConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *pendingTaskConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	config []byte) (shared.HttpFilterFactory, error) {
+	factory := &pendingTaskFactory{Owner: pending_task.NewOwner(handle, string(config))}
+	factory.StartFactory()
+	if factory.Mode == "no_config" {
+		return nil, errors.New("no_config")
+	}
+	return factory, nil
+}
+
+type pendingTaskFactory struct {
+	shared.EmptyHttpFilterFactory
+	pending_task.Owner
+}
+
+func (f *pendingTaskFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
+	filter := &pendingTaskFilter{Owner: pending_task.NewOwner(handle, f.Mode)}
+	if f.Mode == "no_filter" {
+		filter.Schedule()
+		return nil
+	}
+	return filter
+}
+
+func (f *pendingTaskFactory) OnDestroy() { f.DestroyFactory() }
+
+type pendingTaskFilter struct {
+	shared.EmptyHttpFilter
+	pending_task.Owner
+}
+
+func (f *pendingTaskFilter) OnRequestHeaders(shared.HeaderMap, bool) shared.HeadersStatus {
+	f.Start()
+	return shared.HeadersStatusStop
+}
+
+func (f *pendingTaskFilter) OnDestroy() { f.Destroy() }

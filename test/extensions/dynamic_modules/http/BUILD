@@ -135,6 +135,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/dynamic_modules:abi_impl",
         "//source/extensions/filters/http/dynamic_modules:abi_impl",
         "//source/extensions/filters/http/dynamic_modules:filter_lib",
+        "//test/extensions/dynamic_modules:pending_task_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/http:http_mocks",
         "//test/mocks/server:server_factory_context_mocks",

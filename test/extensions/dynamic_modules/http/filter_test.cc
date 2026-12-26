@@ -13,6 +13,7 @@
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 
+#include "test/extensions/dynamic_modules/pending_task.h"
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
@@ -1631,6 +1632,44 @@ TEST_P(DynamicModuleHttpLanguageTests, ResetStream) {
   EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
 
   filter->onDestroy();
+}
+
+TEST_P(DynamicModuleHttpLanguageTests, TasksThatNeverRunAreReleased) {
+  if (GetParam() == "rust") {
+    GTEST_SKIP() << "the Rust SDK schedules event ids, which hold nothing";
+  }
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context.dispatcher_, post(_)).WillByDefault([](Event::PostCb) {});
+  Stats::IsolatedStoreImpl stats_store;
+
+  PendingTaskModule(testSharedObjectPath("http", GetParam()))
+      .expectFiltersReleased(
+          GetParam(),
+          [&](DynamicModulePtr module, const std::string& mode) {
+            return newDynamicModuleHttpFilterConfig("pending_task", mode, DefaultMetricsNamespace,
+                                                    false, std::move(module),
+                                                    *stats_store.createScope(""), context);
+          },
+          [&](const DynamicModuleHttpFilterConfigSharedPtr& config, const std::string& mode) {
+            NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+            ON_CALL(callbacks.dispatcher_, post(_)).WillByDefault([](Event::PostCb) {});
+            auto filter =
+                std::make_shared<DynamicModuleHttpFilter>(config, stats_store.symbolTable(), 0);
+            filter->setDecoderFilterCallbacks(callbacks);
+            filter->initializeInModuleFilter();
+            Http::TestRequestHeaderMapImpl request_headers{};
+            EXPECT_EQ(FilterHeadersStatus::StopIteration,
+                      filter->decodeHeaders(request_headers, true));
+            // An upstream filter is destroyed without this call, as in the other modes.
+            if (mode == "before_destroy") {
+              filter->onStreamComplete();
+            }
+            const std::weak_ptr<void> target = filter->ensureSchedulerTarget();
+            filter->onDestroy();
+            filter.reset();
+            callbacks.dispatcher_.to_delete_.clear();
+            return target;
+          });
 }
 
 TEST_P(DynamicModuleHttpLanguageTests, SendGoAwayAndClose) {

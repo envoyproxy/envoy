@@ -6,6 +6,7 @@
 #include "source/extensions/filters/listener/dynamic_modules/filter.h"
 #include "source/extensions/filters/listener/dynamic_modules/filter_config.h"
 
+#include "test/extensions/dynamic_modules/pending_task.h"
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
@@ -541,6 +542,36 @@ TEST_P(DynamicModuleListenerFilterLanguageTest, DynamicMetadata) {
   const auto& typed_metadata = metadata.typed_filter_metadata().at("dynamic_modules.typed");
   EXPECT_EQ("t/x", typed_metadata.type_url());
   EXPECT_EQ(std::string("\x01\x02", 2), typed_metadata.value());
+}
+
+TEST_P(DynamicModuleListenerFilterLanguageTest, TasksThatNeverRunAreReleased) {
+  if (GetParam() == "rust") {
+    GTEST_SKIP() << "the Rust SDK schedules event ids, which hold nothing";
+  }
+  ON_CALL(dispatcher, post(testing::_)).WillByDefault([](Event::PostCb) {});
+  ON_CALL(main_thread_dispatcher_, post(testing::_)).WillByDefault([](Event::PostCb) {});
+  // Envoy closes the socket of a connection whose filter the module did not create.
+  auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+  ON_CALL(*io_handle, close()).WillByDefault([]() {
+    return Api::IoCallUint64Result(0, Api::IoError::none());
+  });
+  callbacks_.socket_.io_handle_ = std::move(io_handle);
+  ON_CALL(callbacks_.socket_, ioHandle())
+      .WillByDefault(testing::ReturnRef(*callbacks_.socket_.io_handle_));
+
+  PendingTaskModule(testSharedObjectPath("listener_integration_test", GetParam()))
+      .expectFiltersReleased(
+          GetParam(),
+          [&](DynamicModulePtr module, const std::string& mode) {
+            return newDynamicModuleListenerFilterConfig(
+                "pending_task", mode, DefaultMetricsNamespace, std::move(module), cluster_manager_,
+                *stats_.rootScope(), main_thread_dispatcher_);
+          },
+          [&](const DynamicModuleListenerFilterConfigSharedPtr& config, const std::string&) {
+            auto filter = std::make_shared<DynamicModuleListenerFilter>(config);
+            EXPECT_EQ(Network::FilterStatus::StopIteration, filter->onAccept(callbacks_));
+            return std::weak_ptr<void>(filter->ensureSchedulerTarget());
+          });
 }
 
 } // namespace ListenerFilters

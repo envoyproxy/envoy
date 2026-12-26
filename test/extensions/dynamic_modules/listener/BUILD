@@ -40,6 +40,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/dynamic_modules:abi_impl",
         "//source/extensions/filters/listener/dynamic_modules:config",
         "//source/extensions/filters/listener/dynamic_modules:filter_lib",
+        "//test/extensions/dynamic_modules:pending_task_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/http:http_mocks",
         "//test/mocks/network:network_mocks",

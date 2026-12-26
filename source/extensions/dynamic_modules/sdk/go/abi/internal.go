@@ -31,6 +31,7 @@ import (
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/internal/buffer"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/internal/recovery"
+	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/internal/scheduler"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
 )
 
@@ -367,44 +368,11 @@ func (b *dymBodyBuffer) Drain(size uint64) {
 	)
 }
 
-type dymScheduler struct {
-	schedulerPtr  unsafe.Pointer
-	schedulerLock sync.Mutex
-	nextTaskID    uint64
-	tasks         map[uint64]func()
-	commitFunc    func(unsafe.Pointer, C.uint64_t)
-}
-
-func newDymScheduler(
-	schedulerPtr unsafe.Pointer,
-	commitFunc func(unsafe.Pointer, C.uint64_t),
-) *dymScheduler {
-	return &dymScheduler{
-		schedulerPtr: schedulerPtr,
-		tasks:        make(map[uint64]func()),
-		commitFunc:   commitFunc,
-	}
-}
-
-func (s *dymScheduler) Schedule(task func()) {
-	// Lock the scheduler to prevent concurrent access
-	s.schedulerLock.Lock()
-	taskID := s.nextTaskID
-	s.nextTaskID++
-	s.tasks[taskID] = task
-	s.schedulerLock.Unlock()
-
-	// Call the host to schedule the task, passing the task ID as context
-	s.commitFunc(s.schedulerPtr, C.uint64_t(taskID))
-}
-
-func (s *dymScheduler) onScheduled(taskID uint64) {
-	s.schedulerLock.Lock()
-	task := s.tasks[taskID]
-	delete(s.tasks, taskID)
-	s.schedulerLock.Unlock()
-	if task != nil {
-		task()
+// closeScheduler closes the scheduler of an owner, if the module ever got one. A destroy hook defers it
+// with the address of the field, since OnDestroy can be the first to get the scheduler.
+func closeScheduler(owned **scheduler.Scheduler) {
+	if *owned != nil {
+		(*owned).Close()
 	}
 }
 
@@ -596,7 +564,7 @@ type dymHttpFilterHandle struct {
 	bufferedResponseBody dymBodyBuffer
 
 	plugin            shared.HttpFilter
-	scheduler         *dymScheduler
+	scheduler         *scheduler.Scheduler
 	streamCompleted   bool
 	streamDestoried   bool
 	localResponseSent bool
@@ -1617,25 +1585,13 @@ func (h *dymHttpFilterHandle) GetMostSpecificConfig() any {
 
 func (h *dymHttpFilterHandle) GetScheduler() shared.Scheduler {
 	if h.scheduler == nil {
-		// The scheduler is created lazily and should never be nil
-		// in practice. But it will be nil in mock tests.
-		schedulerPtr := C.envoy_dynamic_module_callback_http_filter_scheduler_new(
-			h.hostPluginPtr)
-		h.scheduler = newDymScheduler(
-			unsafe.Pointer(schedulerPtr),
-			func(schedulerPtr unsafe.Pointer, taskID C.uint64_t) {
-				C.envoy_dynamic_module_callback_http_filter_scheduler_commit(
-					(C.envoy_dynamic_module_type_http_filter_scheduler_module_ptr)(schedulerPtr),
-					taskID,
-				)
+		ptr := C.envoy_dynamic_module_callback_http_filter_scheduler_new(h.hostPluginPtr)
+		h.scheduler = scheduler.New(
+			func(id uint64) {
+				C.envoy_dynamic_module_callback_http_filter_scheduler_commit(ptr, C.uint64_t(id))
 			},
+			func() { C.envoy_dynamic_module_callback_http_filter_scheduler_delete(ptr) },
 		)
-
-		runtime.SetFinalizer(h.scheduler, func(s *dymScheduler) {
-			C.envoy_dynamic_module_callback_http_filter_scheduler_delete(
-				(C.envoy_dynamic_module_type_http_filter_scheduler_module_ptr)(s.schedulerPtr),
-			)
-		})
 	}
 	return h.scheduler
 }
@@ -1921,7 +1877,7 @@ type dymConfigHandle struct {
 	hostConfigPtr    C.envoy_dynamic_module_type_http_filter_config_envoy_ptr
 	calloutCallbacks map[uint64]shared.HttpCalloutCallback
 	streamCallbacks  map[uint64]shared.HttpStreamCallback
-	scheduler        *dymScheduler
+	scheduler        *scheduler.Scheduler
 }
 
 func (h *dymConfigHandle) Log(level shared.LogLevel, format string, args ...any) {
@@ -2235,25 +2191,13 @@ func (h *dymConfigHandle) ResetHttpStream(streamID uint64) {
 
 func (h *dymConfigHandle) GetScheduler() shared.Scheduler {
 	if h.scheduler == nil {
-		// The scheduler is created lazily and should never be nil
-		// in practice. But it will be nil in mock tests.
-		schedulerPtr := C.envoy_dynamic_module_callback_http_filter_config_scheduler_new(
-			h.hostConfigPtr)
-		h.scheduler = newDymScheduler(
-			unsafe.Pointer(schedulerPtr),
-			func(schedulerPtr unsafe.Pointer, taskID C.uint64_t) {
-				C.envoy_dynamic_module_callback_http_filter_config_scheduler_commit(
-					(C.envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr)(schedulerPtr),
-					taskID,
-				)
+		ptr := C.envoy_dynamic_module_callback_http_filter_config_scheduler_new(h.hostConfigPtr)
+		h.scheduler = scheduler.New(
+			func(id uint64) {
+				C.envoy_dynamic_module_callback_http_filter_config_scheduler_commit(ptr, C.uint64_t(id))
 			},
+			func() { C.envoy_dynamic_module_callback_http_filter_config_scheduler_delete(ptr) },
 		)
-
-		runtime.SetFinalizer(h.scheduler, func(s *dymScheduler) {
-			C.envoy_dynamic_module_callback_http_filter_config_scheduler_delete(
-				(C.envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr)(s.schedulerPtr),
-			)
-		})
 	}
 	return h.scheduler
 }
@@ -2311,6 +2255,11 @@ func envoy_dynamic_module_on_http_filter_config_new(
 	configBytes := envoyBufferToBytesUnsafe(config)
 
 	configHandle := &dymConfigHandle{hostConfigPtr: hostConfigPtr}
+	defer func() {
+		if modulePtr == nil {
+			closeScheduler(&configHandle.scheduler)
+		}
+	}()
 	factory, err := sdk.NewHttpFilterFactory(configHandle, nameString, configBytes)
 	if err != nil || factory == nil {
 		configHandle.Log(shared.LogLevelWarn, "Failed to load configuration: %v", err)
@@ -2329,9 +2278,9 @@ func envoy_dynamic_module_on_http_filter_config_destroy(
 	if factoryWrapper == nil {
 		return
 	}
-	factoryWrapper.configHandle.scheduler = nil
+	defer configManager.remove(unsafe.Pointer(configPtr))
+	defer closeScheduler(&factoryWrapper.configHandle.scheduler)
 	factoryWrapper.pluginFactory.OnDestroy()
-	configManager.remove(unsafe.Pointer(configPtr))
 }
 
 //export envoy_dynamic_module_on_http_filter_per_route_config_new
@@ -2385,10 +2334,11 @@ func envoy_dynamic_module_on_http_filter_new(
 	// Create the plugin wrapper.
 
 	pluginWrapper := newDymStreamPluginHandle(hostPluginPtr)
-	// No stream complete hook reaches a wrapper Envoy did not get, so release what Create stored
+	// No later hook reaches a wrapper Envoy did not get, so release what Create stored or scheduled
 	// when it returns no filter or panics. This runs before the panic barrier above.
 	defer func() {
 		if modulePtr == nil {
+			closeScheduler(&pluginWrapper.scheduler)
 			pluginWrapper.releaseFailedCreateData()
 		}
 	}()
@@ -2412,10 +2362,12 @@ func envoy_dynamic_module_on_http_filter_destroy(
 		return
 	}
 	pluginWrapper.streamDestoried = true
+	defer pluginManager.remove(unsafe.Pointer(pluginPtr))
+	// Not in the stream complete hook, which an upstream filter does not get.
+	defer closeScheduler(&pluginWrapper.scheduler)
 	if pluginWrapper.plugin != nil {
 		pluginWrapper.plugin.OnDestroy()
 	}
-	pluginManager.remove(unsafe.Pointer(pluginPtr))
 }
 
 //export envoy_dynamic_module_on_http_filter_request_headers
@@ -2526,7 +2478,6 @@ func envoy_dynamic_module_on_http_filter_stream_complete(
 	}
 	pluginWrapper.streamCompleted = true
 	pluginWrapper.clearData()
-	pluginWrapper.scheduler = nil
 	pluginWrapper.plugin.OnStreamComplete()
 }
 
@@ -2541,7 +2492,7 @@ func envoy_dynamic_module_on_http_filter_scheduled(
 	if pluginWrapper == nil || pluginWrapper.scheduler == nil || pluginWrapper.streamCompleted {
 		return
 	}
-	pluginWrapper.scheduler.onScheduled(uint64(taskID))
+	pluginWrapper.scheduler.Run(uint64(taskID))
 }
 
 //export envoy_dynamic_module_on_http_filter_http_callout_done
@@ -2893,14 +2844,10 @@ func envoy_dynamic_module_on_http_filter_config_scheduled(
 ) {
 	defer recovery.ExportVoid("envoy_dynamic_module_on_http_filter_config_scheduled")
 	configWrapper := configManager.unwrap(unsafe.Pointer(configPtr))
-	if configWrapper == nil || configWrapper.configHandle == nil {
+	if configWrapper == nil || configWrapper.configHandle == nil || configWrapper.configHandle.scheduler == nil {
 		return
 	}
-	ch := configWrapper.configHandle
-
-	if ch.scheduler != nil {
-		ch.scheduler.onScheduled(uint64(taskID))
-	}
+	configWrapper.configHandle.scheduler.Run(uint64(taskID))
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -2922,7 +2869,7 @@ type dymStatSinkHandle struct {
 	dymCommonHandle
 
 	hostConfigPtr C.envoy_dynamic_module_type_stat_sink_config_envoy_ptr
-	scheduler     *dymScheduler
+	scheduler     *scheduler.Scheduler
 }
 
 func (h *dymStatSinkHandle) Log(level shared.LogLevel, format string, args ...any) {
@@ -2950,24 +2897,13 @@ func (h *dymStatSinkHandle) SetGauge(id shared.MetricID, value uint64) shared.Me
 
 func (h *dymStatSinkHandle) GetScheduler() shared.Scheduler {
 	if h.scheduler == nil {
-		// The scheduler is created lazily and should never be nil in
-		// practice. But it will be nil in mock tests.
-		schedulerPtr := C.envoy_dynamic_module_callback_stat_sink_config_scheduler_new(
-			h.hostConfigPtr)
-		h.scheduler = newDymScheduler(
-			unsafe.Pointer(schedulerPtr),
-			func(schedulerPtr unsafe.Pointer, taskID C.uint64_t) {
-				C.envoy_dynamic_module_callback_stat_sink_config_scheduler_commit(
-					(C.envoy_dynamic_module_type_stat_sink_config_scheduler_module_ptr)(schedulerPtr),
-					taskID,
-				)
+		ptr := C.envoy_dynamic_module_callback_stat_sink_config_scheduler_new(h.hostConfigPtr)
+		h.scheduler = scheduler.New(
+			func(id uint64) {
+				C.envoy_dynamic_module_callback_stat_sink_config_scheduler_commit(ptr, C.uint64_t(id))
 			},
+			func() { C.envoy_dynamic_module_callback_stat_sink_config_scheduler_delete(ptr) },
 		)
-		runtime.SetFinalizer(h.scheduler, func(s *dymScheduler) {
-			C.envoy_dynamic_module_callback_stat_sink_config_scheduler_delete(
-				(C.envoy_dynamic_module_type_stat_sink_config_scheduler_module_ptr)(s.schedulerPtr),
-			)
-		})
 	}
 	return h.scheduler
 }
@@ -3233,6 +3169,11 @@ func envoy_dynamic_module_on_stat_sink_config_new(
 	configBytes := envoyBufferToBytesUnsafe(config)
 
 	handle := &dymStatSinkHandle{hostConfigPtr: configEnvoyPtr}
+	defer func() {
+		if modulePtr == nil {
+			closeScheduler(&handle.scheduler)
+		}
+	}()
 	sink, err := sdk.NewStatSink(handle, nameString, configBytes)
 	if err != nil || sink == nil {
 		handle.Log(shared.LogLevelWarn, "Failed to load stats sink configuration: %v", err)
@@ -3252,12 +3193,9 @@ func envoy_dynamic_module_on_stat_sink_config_destroy(
 	if wrapper == nil {
 		return
 	}
-	// Drop the scheduler reference so its finalizer can release the Envoy-side resource. Envoy never
-	// schedules another event for this config after destroy, so dropping the reference cannot strand a
-	// task that would otherwise run.
-	wrapper.handle.scheduler = nil
+	defer statSinkConfigManager.remove(unsafe.Pointer(configPtr))
+	defer closeScheduler(&wrapper.handle.scheduler)
 	wrapper.sink.OnDestroy()
-	statSinkConfigManager.remove(unsafe.Pointer(configPtr))
 }
 
 //export envoy_dynamic_module_on_stat_sink_flush
@@ -3299,5 +3237,5 @@ func envoy_dynamic_module_on_stat_sink_config_scheduled(
 	if wrapper == nil || wrapper.handle == nil || wrapper.handle.scheduler == nil {
 		return
 	}
-	wrapper.handle.scheduler.onScheduled(uint64(taskID))
+	wrapper.handle.scheduler.Run(uint64(taskID))
 }

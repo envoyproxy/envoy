@@ -2,6 +2,8 @@
 
 #include "source/extensions/dynamic_modules/sdk/cpp/sdk_network.h"
 
+#include "test/extensions/dynamic_modules/test_data/cpp/pending_task.h"
+
 namespace Envoy {
 namespace DynamicModules {
 
@@ -360,6 +362,40 @@ public:
 };
 
 REGISTER_NETWORK_FILTER_CONFIG_FACTORY(WriteBufferDrainedConfigFactory, "write_buffer_drained");
+
+class PendingTaskFilter : public NetworkFilter {
+public:
+  PendingTaskFilter(NetworkFilterHandle& handle, const std::string& mode) : tasks_(handle, mode) {}
+
+  NetworkFilterStatus onNewConnection() override {
+    tasks_.start();
+    return NetworkFilterStatus::Stop;
+  }
+  NetworkFilterStatus onRead(NetworkBuffer&, bool) override {
+    return NetworkFilterStatus::Continue;
+  }
+  NetworkFilterStatus onWrite(NetworkBuffer&, bool) override {
+    return NetworkFilterStatus::Continue;
+  }
+  void onEvent(NetworkConnectionEvent) override {}
+  void onDestroy() override { tasks_.destroy(); }
+
+private:
+  PendingTaskOwner tasks_;
+};
+
+class PendingTaskNetworkFactory
+    : public PendingTaskFactory<PendingTaskFilter, NetworkFilter, NetworkFilterHandle,
+                                NetworkFilterFactory, NetworkFilterConfigHandle> {
+public:
+  using PendingTaskFactory::PendingTaskFactory;
+  void onDestroy() override { tasks_.destroyFactory(); }
+};
+using PendingTaskNetworkConfigFactory =
+    PendingTaskConfigFactory<PendingTaskNetworkFactory, NetworkFilterFactory,
+                             NetworkFilterConfigHandle, NetworkFilterConfigFactory>;
+
+REGISTER_NETWORK_FILTER_CONFIG_FACTORY(PendingTaskNetworkConfigFactory, "pending_task");
 
 } // namespace DynamicModules
 } // namespace Envoy

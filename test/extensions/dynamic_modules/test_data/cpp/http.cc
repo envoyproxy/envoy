@@ -7,6 +7,8 @@
 
 #include "source/extensions/dynamic_modules/sdk/cpp/sdk.h"
 
+#include "test/extensions/dynamic_modules/test_data/cpp/pending_task.h"
+
 namespace Envoy {
 namespace DynamicModules {
 
@@ -1083,6 +1085,34 @@ public:
 };
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(BodyCallbacksConfigFactory, "body_callbacks");
+
+class PendingTaskFilter : public HttpFilter {
+public:
+  PendingTaskFilter(HttpFilterHandle& handle, const std::string& mode) : tasks_(handle, mode) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override {
+    tasks_.start();
+    return HeadersStatus::Stop;
+  }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  void onStreamComplete() override {}
+  void onDestroy() override { tasks_.destroy(); }
+
+private:
+  PendingTaskOwner tasks_;
+};
+
+using PendingTaskHttpFactory = PendingTaskFactory<PendingTaskFilter, HttpFilter, HttpFilterHandle,
+                                                  HttpFilterFactory, HttpFilterConfigHandle>;
+using PendingTaskHttpConfigFactory =
+    PendingTaskConfigFactory<PendingTaskHttpFactory, HttpFilterFactory, HttpFilterConfigHandle,
+                             HttpFilterConfigFactory>;
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(PendingTaskHttpConfigFactory, "pending_task");
 
 } // namespace DynamicModules
 } // namespace Envoy
