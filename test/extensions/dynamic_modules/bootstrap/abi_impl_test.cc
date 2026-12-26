@@ -10,11 +10,13 @@
 #include "source/common/config/ecds_subscription_registry.h"
 #include "source/common/config/xds_manager_impl.h"
 #include "source/common/runtime/runtime_impl.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/extensions/bootstrap/dynamic_modules/extension.h"
 #include "source/extensions/bootstrap/dynamic_modules/extension_config.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/server/admin/config_tracker_impl.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/filesystem/mocks.h"
 #include "test/mocks/http/mocks.h"
@@ -39,6 +41,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -1043,6 +1046,115 @@ TEST_F(BootstrapAbiImplTest, IterateGauges) {
       static_cast<void*>(extension.get()), iterator, &data);
 
   EXPECT_EQ(data.count, 2);
+}
+
+// A module may iterate on any thread. Off the main thread, each snapshot reference that is not the
+// last one to its stat is dropped right away; only the last references, to stats whose scopes were
+// removed during the iteration, are released on the main thread. The store holds these stats, so
+// nothing is posted to the main thread, however many iterations run.
+TEST_F(BootstrapAbiImplTest, IterateOffMainThreadDropsSnapshotReferences) {
+  Stats::Counter& counter = context_.store_.counterFromString("counter.one");
+  Stats::Gauge& gauge =
+      context_.store_.gaugeFromString("gauge.one", Stats::Gauge::ImportMode::Accumulate);
+
+  auto dynamic_module =
+      Extensions::DynamicModules::newDynamicModule(testDataDir() + "/libbootstrap_no_op.so", false);
+  ASSERT_OK(dynamic_module);
+  auto config = newDynamicModuleBootstrapExtensionConfig("test", "config", DefaultMetricsNamespace,
+                                                         std::move(dynamic_module.value()),
+                                                         dispatcher_, context_, context_.store_);
+  ASSERT_OK(config);
+  auto extension = std::make_unique<DynamicModuleBootstrapExtension>(config.value());
+  extension->initializeInModuleExtension();
+
+  const uint32_t counter_refs = counter.use_count();
+  const uint32_t gauge_refs = gauge.use_count();
+  EXPECT_CALL(dispatcher_, post(_)).Times(0);
+  auto count = [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+                  void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    ++*static_cast<int*>(user_data);
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  int counters_seen = 0;
+  int gauges_seen = 0;
+  std::thread thread([&]() {
+    for (int i = 0; i < 2; ++i) {
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+          static_cast<void*>(extension.get()), count, &counters_seen);
+      envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+          static_cast<void*>(extension.get()), count, &gauges_seen);
+    }
+  });
+  thread.join();
+  EXPECT_EQ(2, counters_seen);
+  EXPECT_EQ(2, gauges_seen);
+  EXPECT_EQ(counter_refs, counter.use_count());
+  EXPECT_EQ(gauge_refs, gauge.use_count());
+}
+
+// With a real store, removing a scope while a module iterates off the main thread leaves the
+// iteration snapshot holding the last reference to the scope's counter. Releasing the snapshot
+// posts that one reference to the main thread, which keeps the counter alive until the main thread
+// runs the post and destroys the counter there.
+TEST_F(BootstrapAbiImplTest, IterateOffMainThreadPostsLastReferences) {
+  int counters_destroyed = 0;
+  std::thread::id counter_destroyed_on;
+  Stats::SymbolTableImpl symbol_table;
+  Stats::TestUtil::HookedCounterAllocator alloc(symbol_table, [&]() {
+    counter_destroyed_on = std::this_thread::get_id();
+    ++counters_destroyed;
+  });
+  Stats::ThreadLocalStoreImpl store(alloc);
+  store.rootScope()->counterFromString("root.counter");
+  Stats::ScopeSharedPtr scope = store.createScope("scope.");
+  scope->counterFromString("counter");
+  const size_t num_counters = store.counters().size();
+
+  auto dynamic_module =
+      Extensions::DynamicModules::newDynamicModule(testDataDir() + "/libbootstrap_no_op.so", false);
+  ASSERT_OK(dynamic_module);
+  auto config = newDynamicModuleBootstrapExtensionConfig("test", "config", DefaultMetricsNamespace,
+                                                         std::move(dynamic_module.value()),
+                                                         dispatcher_, context_, store);
+  ASSERT_OK(config);
+  auto extension = std::make_unique<DynamicModuleBootstrapExtension>(config.value());
+  extension->initializeInModuleExtension();
+
+  // The callback for the first counter waits while the test thread removes the scope, as the main
+  // thread may while a module iterates.
+  struct Iteration {
+    absl::Notification first_counter_seen;
+    absl::Notification scope_removed;
+    size_t counters_seen = 0;
+  } iteration;
+  auto on_counter = [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+                       void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    auto* iteration = static_cast<Iteration*>(user_data);
+    if (iteration->counters_seen++ == 0) {
+      iteration->first_counter_seen.Notify();
+      iteration->scope_removed.WaitForNotification();
+    }
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&posted](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  std::thread thread([&]() {
+    envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+        static_cast<void*>(extension.get()), on_counter, &iteration);
+  });
+  iteration.first_counter_seen.WaitForNotification();
+  scope.reset();
+  iteration.scope_removed.Notify();
+  thread.join();
+
+  EXPECT_EQ(num_counters, iteration.counters_seen);
+  ASSERT_NE(nullptr, posted);
+  EXPECT_EQ(0, counters_destroyed);
+  posted();
+  EXPECT_EQ(1, counters_destroyed);
+  EXPECT_EQ(std::this_thread::get_id(), counter_destroyed_on);
 }
 
 // iterate_counters honors a Stop return by ending iteration immediately.
