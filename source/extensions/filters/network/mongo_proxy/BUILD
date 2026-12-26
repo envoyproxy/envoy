@@ -37,6 +37,7 @@ envoy_cc_library(
         "//source/common/common:minimal_logger_lib",
         "//source/common/common:safe_memcpy_lib",
         "//source/common/common:utility_lib",
+        "@abseil-cpp//absl/types:span",
     ],
 )
 
