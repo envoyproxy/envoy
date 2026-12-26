@@ -19,7 +19,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // ZooKeeper Proxy :ref:`configuration overview <config_network_filters_zookeeper_proxy>`.
 // [#extension: envoy.filters.network.zookeeper_proxy]
 
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message ZooKeeperProxy {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.network.zookeeper_proxy.v1alpha1.ZooKeeperProxy";
@@ -68,6 +68,15 @@ message ZooKeeperProxy {
 
   // Whether to emit per opcode decoder error metrics. If not set, it defaults to false.
   bool enable_per_opcode_decoder_error_metrics = 9;
+
+  // Only count these top-level ZooKeeper reply codes in the :ref:`response error counters
+  // <config_network_filters_zookeeper_proxy_stats>`. If omitted or empty, all nonzero codes
+  // count. Codes must be unique and nonzero (``0`` means success).
+  // See `KeeperException.Code <https://zookeeper.apache.org/doc/current/apidocs/zookeeper-server/org/apache/zookeeper/KeeperException.Code.html>`_.
+  repeated int32 response_error_codes = 10 [(validate.rules).repeated = {
+    unique: true
+    items {int32 {not_in: 0}}
+  }];
 }
 
 message LatencyThresholdOverride {

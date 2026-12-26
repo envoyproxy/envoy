@@ -26,7 +26,8 @@ ZooKeeperFilterConfig::ZooKeeperFilterConfig(
     const bool enable_per_opcode_response_bytes_metrics,
     const bool enable_per_opcode_decoder_error_metrics, const bool enable_latency_threshold_metrics,
     const std::chrono::milliseconds default_latency_threshold,
-    const LatencyThresholdOverrideMap& latency_threshold_override_map, Stats::Scope& scope)
+    const LatencyThresholdOverrideMap& latency_threshold_override_map,
+    const Protobuf::RepeatedField<int32_t>& response_error_codes, Stats::Scope& scope)
     : scope_(scope), max_packet_bytes_(max_packet_bytes), stats_(generateStats(stat_prefix, scope)),
       stat_name_set_(scope.symbolTable().makeSet("Zookeeper")),
       stat_prefix_(stat_name_set_->add(stat_prefix)), auth_(stat_name_set_->add("auth")),
@@ -38,7 +39,8 @@ ZooKeeperFilterConfig::ZooKeeperFilterConfig(
       enable_per_opcode_decoder_error_metrics_(enable_per_opcode_decoder_error_metrics),
       enable_latency_threshold_metrics_(enable_latency_threshold_metrics),
       default_latency_threshold_(default_latency_threshold),
-      latency_threshold_override_map_(latency_threshold_override_map) {
+      latency_threshold_override_map_(latency_threshold_override_map),
+      response_error_codes_(response_error_codes.begin(), response_error_codes.end()) {
   // https://zookeeper.apache.org/doc/r3.5.4-beta/zookeeperProgrammers.html#sc_BuiltinACLSchemes
   // lists commons schemes: "world", "auth", "digest", "host", "x509", and
   // "ip". These are used in filter.cc by appending "_rq".
@@ -510,15 +512,25 @@ void ZooKeeperFilter::onResponse(const OpCodes opcode, const int32_t xid, const 
   if (iter != config_->op_code_map_.end()) {
     const ZooKeeperFilterConfig::OpCodeInfo& opcode_info = iter->second;
     opcode_info.resp_counter_->inc();
+    const bool is_error = config_->isResponseError(error);
+    if (is_error) {
+      config_->stats_.response_error_.inc();
+    }
     opcode_latency = opcode_info.latency_name_;
     opname = opcode_info.opname_;
 
     switch (config_->errorBudgetDecision(opcode, latency)) {
     case ErrorBudgetResponseType::Fast:
       opcode_info.resp_fast_counter_->inc();
+      if (is_error) {
+        config_->stats_.response_error_fast_.inc();
+      }
       break;
     case ErrorBudgetResponseType::Slow:
       opcode_info.resp_slow_counter_->inc();
+      if (is_error) {
+        config_->stats_.response_error_slow_.inc();
+      }
       break;
     case ErrorBudgetResponseType::None:
       break;
