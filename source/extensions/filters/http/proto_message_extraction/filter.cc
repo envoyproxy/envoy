@@ -5,7 +5,6 @@
 #include <memory>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "envoy/http/filter.h"
 #include "envoy/http/header_map.h"
@@ -82,6 +81,28 @@ std::string generateRcDetails(absl::string_view filter_name, absl::string_view e
                               absl::string_view error_detail) {
   return absl::StrCat(filter_name, "_", error_type, "{", error_detail, "}");
 }
+
+// Returns the dynamic metadata `{category: {"first": ..., "last": ...}}` after a message with the
+// extracted `fields`. The first message of a direction only has `first`, and `first_fields` keeps a
+// copy of it for the later messages, unless `is_final_message` says that there are none.
+Envoy::Protobuf::Struct buildMetadata(const std::string& category, Envoy::Protobuf::Struct fields,
+                                      bool is_final_message,
+                                      std::unique_ptr<Envoy::Protobuf::Struct>& first_fields) {
+  Envoy::Protobuf::Struct metadata;
+  auto& messages = *(*metadata.mutable_fields())[category].mutable_struct_value()->mutable_fields();
+
+  if (first_fields != nullptr) {
+    *messages["first"].mutable_struct_value() = *first_fields;
+    *messages["last"].mutable_struct_value() = std::move(fields);
+    return metadata;
+  }
+
+  if (!is_final_message) {
+    first_fields = std::make_unique<Envoy::Protobuf::Struct>(fields);
+  }
+  *messages["first"].mutable_struct_value() = std::move(fields);
+  return metadata;
+}
 } // namespace
 
 void Filter::rejectRequest(Envoy::Grpc::Status::GrpcStatus grpc_status, absl::string_view error_msg,
@@ -136,20 +157,13 @@ Envoy::Http::FilterHeadersStatus Filter::decodeHeaders(Envoy::Http::RequestHeade
     return Envoy::Http::FilterHeadersStatus::StopIteration;
   }
 
-  const auto* extractor = filter_config_.findExtractor(*proto_path);
-  if (!extractor) {
+  extractor_ = filter_config_.findExtractor(*proto_path);
+  if (!extractor_) {
     ENVOY_STREAM_LOG(debug,
                      "gRPC method `{}` isn't configured for Proto Message Extraction filter ",
                      *decoder_callbacks_, *proto_path);
     return Envoy::Http::FilterHeadersStatus::Continue;
   }
-
-  // Cast away const for necessary modifications in a controlled context.
-  extractor_ = const_cast<Extractor*>(extractor);
-
-  // The extractor is created per proto path. In case the of previously received proto path, clear
-  // any cached result from the extractor.
-  extractor_->ClearResult();
 
   auto cord_message_data_factory = std::make_unique<CreateMessageDataFunc>(
       []() { return std::make_unique<Protobuf::field_extraction::CordMessageData>(); });
@@ -218,14 +232,8 @@ Filter::HandleDataStatus Filter::handleDecodeData(Envoy::Buffer::Instance& data,
     // Set the request_extraction_done_ to true since we have received a message for extraction.
     request_extraction_done_ = true;
 
-    extractor_->processRequest(*message_data->message());
-
-    const ExtractedMessageResult& result = extractor_->GetResult();
-
-    if (result.request_data.empty()) {
-      return HandleDataStatus(Envoy::Http::FilterDataStatus::StopIterationNoBuffer);
-    }
-    handleRequestExtractionResult(result.request_data);
+    handleRequestExtractionResult(extractor_->processRequest(*message_data->message()),
+                                  message_data->isFinalMessage());
 
     auto buf_convert_status = request_msg_converter_->convertBackToBuffer(std::move(message_data));
     // The message_data is not modified, ConvertBack should return OK.
@@ -234,6 +242,11 @@ Filter::HandleDataStatus Filter::handleDecodeData(Envoy::Buffer::Instance& data,
     data.move(*buf_convert_status.value());
     ENVOY_STREAM_LOG(debug, "decodeData: convert back data size={}", *decoder_callbacks_,
                      data.length());
+  }
+
+  if (end_stream) {
+    // No later message needs them.
+    first_request_fields_.reset();
   }
 
   // Reject the request if  extraction is required but could not
@@ -334,14 +347,8 @@ Filter::HandleDataStatus Filter::handleEncodeData(Envoy::Buffer::Instance& data,
     // Set the response_extraction_done_ to true since we have received a message for extraction.
     response_extraction_done_ = true;
 
-    extractor_->processResponse(*stream_message->message());
-
-    const ExtractedMessageResult& result = extractor_->GetResult();
-
-    if (result.response_data.empty()) {
-      return HandleDataStatus(Envoy::Http::FilterDataStatus::StopIterationNoBuffer);
-    }
-    handleResponseExtractionResult(result.response_data);
+    handleResponseExtractionResult(extractor_->processResponse(*stream_message->message()),
+                                   stream_message->isFinalMessage());
 
     auto buf_convert_status =
         response_msg_converter_->convertBackToBuffer(std::move(stream_message));
@@ -350,6 +357,11 @@ Filter::HandleDataStatus Filter::handleEncodeData(Envoy::Buffer::Instance& data,
     RELEASE_ASSERT(buf_convert_status.ok(), "response message convert back should work");
 
     data.move(*buf_convert_status.value());
+  }
+
+  if (end_stream) {
+    // No later message needs them.
+    first_response_fields_.reset();
   }
 
   // Reject the response if  extraction is required but could not
@@ -365,77 +377,37 @@ Filter::HandleDataStatus Filter::handleEncodeData(Envoy::Buffer::Instance& data,
   return HandleDataStatus(Envoy::Http::FilterDataStatus::Continue);
 }
 
-void Filter::handleRequestExtractionResult(const std::vector<ExtractedMessageMetadata>& result) {
+void Filter::handleRequestExtractionResult(const ExtractedMessageMetadata& result,
+                                           bool is_final_message) {
   RELEASE_ASSERT(extractor_, "`extractor_` should be initialized when extracting fields");
+  RELEASE_ASSERT(result.extracted_message->IsInitialized(),
+                 "`extracted_message` should be initialized");
 
-  Envoy::Protobuf::Struct dest_metadata;
+  const Envoy::Protobuf::Struct dest_metadata =
+      buildMetadata("requests", *result.extracted_message, is_final_message, first_request_fields_);
 
-  auto addResultToMetadata = [&](const std::string& category, const std::string& key,
-                                 const ExtractedMessageMetadata& metadata) {
-    RELEASE_ASSERT(metadata.extracted_message->IsInitialized(),
-                   "`extracted_message` should be initialized");
-
-    auto* category_field = (*dest_metadata.mutable_fields())[category].mutable_struct_value();
-
-    auto* key_field = (*category_field->mutable_fields())[key].mutable_struct_value();
-
-    for (const auto& field : metadata.extracted_message->fields()) {
-      (*key_field->mutable_fields())[field.first] = field.second;
-    }
-  };
-
-  const auto& first_metadata = result[0];
-  addResultToMetadata("requests", "first", first_metadata);
-
-  if (result.size() == 2) {
-    const auto& last_metadata = result[1];
-    addResultToMetadata("requests", "last", last_metadata);
-  }
-
-  if (dest_metadata.fields_size() > 0) {
-    ENVOY_STREAM_LOG(debug, "Injected request dynamic metadata `{}` with `{}`", *decoder_callbacks_,
-                     kFilterName, dest_metadata.DebugString());
-    decoder_callbacks_->streamInfo().setDynamicMetadata(kFilterName, dest_metadata);
-  }
+  ENVOY_STREAM_LOG(debug, "Injected request dynamic metadata `{}` with `{}`", *decoder_callbacks_,
+                   kFilterName, dest_metadata.DebugString());
+  decoder_callbacks_->streamInfo().setDynamicMetadata(kFilterName, dest_metadata);
 }
 
-void Filter::handleResponseExtractionResult(const std::vector<ExtractedMessageMetadata>& result) {
+void Filter::handleResponseExtractionResult(const ExtractedMessageMetadata& result,
+                                            bool is_final_message) {
   RELEASE_ASSERT(extractor_, "`extractor_` should be initialized when extracting fields");
+  RELEASE_ASSERT(result.extracted_message->IsInitialized(),
+                 "`extracted_message` should be initialized");
 
-  Envoy::Protobuf::Struct dest_metadata;
-
-  auto addResultToMetadata = [&](const std::string& category, const std::string& key,
-                                 const ExtractedMessageMetadata& metadata) {
-    RELEASE_ASSERT(metadata.extracted_message->IsInitialized(),
-                   "`extracted_message` should be initialized");
-
-    auto* category_field = (*dest_metadata.mutable_fields())[category].mutable_struct_value();
-
-    auto* key_field = (*category_field->mutable_fields())[key].mutable_struct_value();
-
-    for (const auto& field : metadata.extracted_message->fields()) {
-      (*key_field->mutable_fields())[field.first] = field.second;
-    }
-
-    if (metadata.num_response_items.has_value()) {
-      (*key_field->mutable_fields())["numResponseItems"].set_string_value(
-          std::to_string(*metadata.num_response_items));
-    }
-  };
-
-  const auto& first_metadata = result[0];
-  addResultToMetadata("responses", "first", first_metadata);
-
-  if (result.size() == 2) {
-    const auto& last_metadata = result[1];
-    addResultToMetadata("responses", "last", last_metadata);
+  Envoy::Protobuf::Struct fields = *result.extracted_message;
+  if (result.num_response_items.has_value()) {
+    (*fields.mutable_fields())["numResponseItems"].set_string_value(
+        std::to_string(*result.num_response_items));
   }
+  const Envoy::Protobuf::Struct dest_metadata =
+      buildMetadata("responses", std::move(fields), is_final_message, first_response_fields_);
 
-  if (dest_metadata.fields_size() > 0) {
-    ENVOY_STREAM_LOG(debug, "Injected response dynamic metadata `{}` with `{}`",
-                     *decoder_callbacks_, kFilterName, dest_metadata.DebugString());
-    encoder_callbacks_->streamInfo().setDynamicMetadata(kFilterName, dest_metadata);
-  }
+  ENVOY_STREAM_LOG(debug, "Injected response dynamic metadata `{}` with `{}`", *decoder_callbacks_,
+                   kFilterName, dest_metadata.DebugString());
+  encoder_callbacks_->streamInfo().setDynamicMetadata(kFilterName, dest_metadata);
 }
 
 } // namespace ProtoMessageExtraction
