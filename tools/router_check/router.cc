@@ -73,6 +73,9 @@ const std::string toString(const envoy::config::route::v3::HeaderMatcher& header
   case envoy::config::route::v3::HeaderMatcher::HeaderMatchSpecifierCase::kStringMatch:
     return "string_match." + ::toString(header.string_match().match_pattern_case());
     break;
+  case envoy::config::route::v3::HeaderMatcher::HeaderMatchSpecifierCase::kMultivalueHeaderMatch:
+    return "multivalue_match";
+    break;
   }
   PANIC("reached unexpected code");
 }

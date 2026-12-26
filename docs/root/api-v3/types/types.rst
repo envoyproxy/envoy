@@ -15,6 +15,7 @@ Types
   ../type/http/v3/cookie.proto
   ../type/metadata/v3/metadata.proto
   ../type/matcher/v3/filter_state.proto
+  ../type/matcher/v3/header.proto
   ../type/matcher/v3/metadata.proto
   ../type/matcher/v3/node.proto
   ../type/matcher/v3/number.proto
