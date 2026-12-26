@@ -504,6 +504,7 @@ void SecretManager::compactCallbacks(CacheEntry& entry) {
 
 absl::Status SecretManager::updateAll() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
+  absl::Status status = absl::OkStatus();
   for (auto& [secret_name, entry] : cache_) {
     // Skip entries that are still pending (`cert_context_ == nullptr`); promoting them here would
     // bypass `policy_.onActivated()`, strand waiting handles, and leak `cert_pending_`.
@@ -517,13 +518,17 @@ absl::Status SecretManager::updateAll() {
       auto new_context =
           context_factory_(*stats_scope_, factory_context_, *cert_config, creation_status);
       // Validate status BEFORE mutating `entry->cert_context_` or broadcasting to workers because
-      // `std::make_shared<ServerAsyncContext>` returns a non-null pointer even on failure.
-      RETURN_IF_NOT_OK(creation_status);
+      // `std::make_shared<ServerAsyncContext>` returns a non-null pointer even on failure. The
+      // remaining secrets are still refreshed so they do not keep the previous parent config.
+      if (!creation_status.ok()) {
+        status.Update(creation_status);
+        continue;
+      }
       entry->cert_context_ = std::move(new_context);
       updateContexts(secret_name, CachedCert{entry->cert_context_, entry->hit_state_});
     }
   }
-  return absl::OkStatus();
+  return status;
 }
 
 absl::Status SecretManager::removeCertificateConfig(absl::string_view secret_name,
