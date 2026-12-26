@@ -13,7 +13,6 @@ import "google/protobuf/any.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/wrappers.proto";
 
-import "xds/annotations/v3/status.proto";
 import "xds/type/matcher/v3/matcher.proto";
 
 import "envoy/annotations/deprecation.proto";
@@ -218,8 +217,7 @@ message UdpProxyConfig {
 
     // The match tree to use when resolving route actions for incoming requests.
     // See :ref:`Routing <config_udp_listener_filters_udp_proxy_routing>` for more information.
-    xds.type.matcher.v3.Matcher matcher = 9
-        [(xds.annotations.v3.field_status).work_in_progress = true];
+    xds.type.matcher.v3.Matcher matcher = 9;
   }
 
   // The idle timeout for sessions. Idle is defined as no datagrams between received or sent by
