@@ -2701,6 +2701,98 @@ TEST_F(SubsetLoadBalancerTest, AllowRedundantKeysForSubset) {
   EXPECT_EQ(host_set_.hosts_[3], lb_->chooseHost(&context_6).host);
 }
 
+TEST_F(SubsetLoadBalancerTest, AllowRedundantKeysSelectorFallbackNotShadowedByLongerSelector) {
+  // When allow_redundant_keys is true, LoadBalancerSubsetInfoImpl sorts selectors by descending
+  // key count. A longer selector whose sorted keys share a prefix with a shorter selector (e.g.
+  // {"A", "B", "C"} before {"A", "B"}) must not prevent the shorter selector's fallback_policy
+  // from being registered in the selector map.
+  const std::string yaml = R"EOF(
+  subset_selectors:
+  - keys:
+    - A
+    - B
+    - C
+    fallback_policy: KEYS_SUBSET
+    fallback_keys_subset:
+    - A
+    - B
+  - keys:
+    - A
+    - B
+    fallback_policy: KEYS_SUBSET
+    fallback_keys_subset:
+    - A
+  - keys:
+    - A
+  fallback_policy: ANY_ENDPOINT
+  allow_redundant_keys: true
+  )EOF";
+
+  envoy::extensions::load_balancing_policies::subset::v3::Subset subset_proto_config;
+  TestUtility::loadFromYaml(yaml, subset_proto_config);
+
+  auto actual_subset_info = std::make_unique<LoadBalancerSubsetInfoImpl>(subset_proto_config);
+
+  // Hosts exist for A="a1" with B="b2" (not B="b1") and for A="a2" with B="b1".
+  init({{"tcp://127.0.0.1:80", {{"A", "a1"}, {"B", "b2"}}},
+        {"tcp://127.0.0.1:81", {{"A", "a2"}, {"B", "b1"}}}},
+       {}, std::move(actual_subset_info));
+
+  // Requesting {A: "a1", B: "b1"} has no exact subset match. Selector {"A", "B"} should fall back
+  // via KEYS_SUBSET({"A"}) to host 0 (A="a1"), not jump to cluster-level ANY_ENDPOINT (which would
+  // also select host 1 with A="a2").
+  TestLoadBalancerContext context_ab({{"A", "a1"}, {"B", "b1"}});
+  EXPECT_EQ(host_set_.hosts_[0], lb_->chooseHost(&context_ab).host);
+  EXPECT_EQ(host_set_.hosts_[0], lb_->chooseHost(&context_ab).host);
+  EXPECT_EQ(0U, stats_.lb_subsets_fallback_.value());
+
+  // Chained fallback from {"A", "B", "C"} -> {"A", "B"} -> {"A"} should also land only on host 0.
+  TestLoadBalancerContext context_abc({{"A", "a1"}, {"B", "b1"}, {"C", "c1"}});
+  EXPECT_EQ(host_set_.hosts_[0], lb_->chooseHost(&context_abc).host);
+  EXPECT_EQ(host_set_.hosts_[0], lb_->chooseHost(&context_abc).host);
+  EXPECT_EQ(0U, stats_.lb_subsets_fallback_.value());
+}
+
+TEST_P(SubsetLoadBalancerTest, PrefixSelectorFallbackPreservedWhenLongerSelectorPrecedesShorter) {
+  // Even without allow_redundant_keys, if a longer selector appears before a shorter prefix
+  // selector in config, the shorter selector's fallback_policy must still be applied.
+  EXPECT_CALL(subset_info_, fallbackPolicy())
+      .WillRepeatedly(Return(envoy::config::cluster::v3::Cluster::LbSubsetConfig::ANY_ENDPOINT));
+
+  std::vector<SubsetSelectorPtr> subset_selectors = {
+      makeSelector(
+          {"a", "b", "c"},
+          envoy::config::cluster::v3::Cluster::LbSubsetConfig::LbSubsetSelector::KEYS_SUBSET,
+          {"a", "b"}),
+      makeSelector(
+          {"a", "b"},
+          envoy::config::cluster::v3::Cluster::LbSubsetConfig::LbSubsetSelector::NO_FALLBACK),
+      // Duplicate selector with different fallback_policy must not overwrite the first definition.
+      makeSelector(
+          {"a", "b"},
+          envoy::config::cluster::v3::Cluster::LbSubsetConfig::LbSubsetSelector::ANY_ENDPOINT),
+      makeSelector(
+          {"a"},
+          envoy::config::cluster::v3::Cluster::LbSubsetConfig::LbSubsetSelector::ANY_ENDPOINT)};
+
+  EXPECT_CALL(subset_info_, subsetSelectors()).WillRepeatedly(ReturnRef(subset_selectors));
+
+  init({{"tcp://127.0.0.1:80", {{"a", "a1"}, {"b", "b2"}}},
+        {"tcp://127.0.0.1:81", {{"a", "a2"}, {"b", "b1"}}}});
+
+  // Selector {"a", "b"} has NO_FALLBACK, so missing {a: "a1", b: "b1"} must return nullptr rather
+  // than falling through to cluster-level ANY_ENDPOINT.
+  TestLoadBalancerContext context_ab({{"a", "a1"}, {"b", "b1"}});
+  EXPECT_EQ(nullptr, lb_->chooseHost(&context_ab).host);
+  EXPECT_EQ(0U, stats_.lb_subsets_fallback_.value());
+
+  // Selector {"a"} has ANY_ENDPOINT, so missing {a: "missing"} must initialize subset_any_ and
+  // return a host without incrementing cluster-level fallback.
+  TestLoadBalancerContext context_a({{"a", "missing"}});
+  EXPECT_NE(nullptr, lb_->chooseHost(&context_a).host);
+  EXPECT_EQ(0U, stats_.lb_subsets_fallback_.value());
+}
+
 TEST_P(SubsetLoadBalancerTest, SubsetSelectorDefaultAnyFallbackPerSelector) {
   EXPECT_CALL(subset_info_, fallbackPolicy())
       .WillRepeatedly(Return(envoy::config::cluster::v3::Cluster::LbSubsetConfig::NO_FALLBACK));
