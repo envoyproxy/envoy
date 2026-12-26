@@ -9,6 +9,7 @@
 #include "envoy/common/callback.h"
 #include "envoy/common/optref.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
+#include "envoy/config/core/v3/base.pb.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/dispatcher_thread_deletable.h"
 #include "envoy/event/timer.h"
@@ -283,8 +284,11 @@ private:
    */
   void completePreInit();
 
-  // The PersistentHostSet at `priority`, created if missing. Only valid with persistent partitions.
+  // The PersistentHostSet at `priority`, created if missing and given the local locality, so that
+  // the caller can change it. Only valid with persistent partitions.
   PersistentHostSet& persistentHostSet(uint32_t priority);
+  // Envoy's own locality, if the node has one.
+  OptRef<const envoy::config::core::v3::Locality> localLocality() const;
   // Whether the host sets are PersistentHostSet. The factory is fixed once a host set exists.
   bool usesPersistentHostSets() const;
   // Hands `snapshot`, returned by a PersistentHostSet change, to the priority set with its delta.

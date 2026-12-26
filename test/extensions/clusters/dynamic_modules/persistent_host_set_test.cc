@@ -108,13 +108,13 @@ protected:
     return out;
   }
 
-  // Non-empty buckets keyed by zone. Bucket order is not part of the contract.
-  static std::map<std::string, std::vector<std::string>>
+  // The zone and addresses of each non-empty bucket, in bucket order.
+  static std::vector<std::pair<std::string, std::vector<std::string>>>
   byZone(const HostsPerLocality& per_locality) {
-    std::map<std::string, std::vector<std::string>> out;
+    std::vector<std::pair<std::string, std::vector<std::string>>> out;
     for (const auto& bucket : per_locality.get()) {
       if (!bucket.empty()) {
-        out[bucket.front()->locality().zone()] = addresses(bucket);
+        out.emplace_back(bucket.front()->locality().zone(), addresses(bucket));
       }
     }
     return out;

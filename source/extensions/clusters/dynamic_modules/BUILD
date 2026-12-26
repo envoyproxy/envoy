@@ -23,6 +23,7 @@ envoy_cc_library(
         "//envoy/event:dispatcher_interface",
         "//envoy/event:dispatcher_thread_deletable",
         "//envoy/http:async_client_interface",
+        "//envoy/local_info:local_info_interface",
         "//envoy/stats:stats_interface",
         "//envoy/upstream:load_balancer_interface",
         "//source/common/buffer:buffer_lib",
@@ -58,12 +59,13 @@ envoy_cc_library(
         "//test/extensions/clusters/dynamic_modules:__pkg__",
     ],
     deps = [
+        "//envoy/common:optref_lib",
         "//envoy/upstream:locality_lib",
         "//source/common/common:persistent_hash_map_lib",
         "//source/common/upstream:upstream_includes",
         "//source/common/upstream:upstream_lib",
-        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/functional:function_ref",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
 
