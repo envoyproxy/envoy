@@ -556,6 +556,11 @@ public:
    * @return if the HttpConnectionManager should record per stream route resolution histograms.
    */
   virtual bool recordRouteResolutionStats() const PURE;
+
+  /**
+   * @return whether to emit per-worker request counters.
+   */
+  virtual bool emitPerWorkerStats() const PURE;
   /**
    * @return maximum requests for downstream.
    */
