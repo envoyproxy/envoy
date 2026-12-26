@@ -12,6 +12,7 @@
 #include "source/common/common/logger.h"
 #include "source/common/common/thread.h"
 #include "source/common/config/resource_name.h"
+#include "source/common/config/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
 #include "source/common/runtime/runtime_features.h"
@@ -381,6 +382,17 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
             notifyCallback(*config, alias, thread_local_dispatcher, route_config_updated_cb);
             return;
           }
+        }
+        if (Runtime::runtimeFeatureEnabled("envoy.restart_features.xds_prefix_glob_subscription") &&
+            Envoy::Config::Utility::hasPrefixGlobSuffix(alias)) {
+          // A host of "*" would make the alias the "<route_config_name>/*" glob, which subscribes
+          // to every virtual host of the route configuration. Answer it as not found instead.
+          thread_local_dispatcher.post([route_config_updated_cb] {
+            if (auto callback = route_config_updated_cb.lock()) {
+              (*callback)(false);
+            }
+          });
+          return;
         }
         if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.vhds_answered_alias_cache") &&
             vhdsResourceIdAnswered(alias)) {
