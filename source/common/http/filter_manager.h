@@ -219,6 +219,16 @@ struct ActiveStreamFilterBase : public virtual StreamFilterCallbacks,
   // Whether the filter manager has observed the end of the stream in this direction, no matter
   // which filter positions the end-of-stream marker has reached.
   virtual bool streamObservedEndStream() const PURE;
+  // Whether a filter before this one, in the iteration order of this direction, holds the end of
+  // the stream (see holds_end_stream_), so that it is not this filter's to send on when it resumes
+  // iteration. Always false once the end of the stream has been delivered to this filter, with
+  // per-filter buffer enabled, where observedEndStream() already tells whether the end of the
+  // stream has reached this filter, and when the runtime guard
+  // envoy.reloadable_features.filter_manager_continue_without_held_end_stream is disabled.
+  bool endStreamHeldByEarlierFilter() const;
+  // Whether any filter before this one, in the iteration order of this direction, has
+  // holds_end_stream_ set.
+  virtual bool earlierFilterHoldsEndStream() const PURE;
   virtual bool has1xxHeaders() PURE;
   virtual void do1xxHeaders() PURE;
   virtual void doHeaders(bool end_stream) PURE;
@@ -335,6 +345,19 @@ struct ActiveStreamFilterBase : public virtual StreamFilterCallbacks,
   // Frame deliveries latch this flag (|=) and never clear it; only the data injection APIs,
   // which author the marker rather than record its arrival, may retract it.
   bool observed_end_stream_{};
+  // True while this filter holds the end of the stream: it returned StopIterationNoBuffer for the
+  // data frame that ended the stream, so the frame was neither sent on nor left in the filter
+  // manager's buffer, and the filter has not yet resumed iteration or injected the end of the
+  // stream itself. Until it does, a later filter that resumes iteration (e.g. one that stopped
+  // the headers this filter had already sent on) must not end the stream: the body the holding
+  // filter sends on afterwards would be dropped. The state is kept per filter, not per stream, so
+  // that it is evaluated relative to the position of the resuming filter and goes away with the
+  // filter. Unlike observed_end_stream_, it is maintained and read without per-filter buffer.
+  bool holds_end_stream_{};
+  // True once this filter has injected the end of the stream itself. If it did so from inside the
+  // callback for the frame that ended the stream, it does not hold the end of the stream when that
+  // callback returns StopIterationNoBuffer.
+  bool end_stream_injected_{};
 };
 
 /**
@@ -353,6 +376,7 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   Buffer::InstancePtr createBuffer() override;
   Buffer::InstancePtr& bufferedData() override;
   bool streamObservedEndStream() const override;
+  bool earlierFilterHoldsEndStream() const override;
   bool has1xxHeaders() override { return false; }
   void do1xxHeaders() override { IS_ENVOY_BUG("unexpected 1xx headers"); }
   void doHeaders(bool end_stream) override;
@@ -449,6 +473,7 @@ struct ActiveStreamEncoderFilter : public ActiveStreamFilterBase,
   Buffer::InstancePtr createBuffer() override;
   Buffer::InstancePtr& bufferedData() override;
   bool streamObservedEndStream() const override;
+  bool earlierFilterHoldsEndStream() const override;
   bool has1xxHeaders() override;
   void do1xxHeaders() override;
   void doHeaders(bool end_stream) override;
