@@ -10,6 +10,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/backoff_strategy.h"
 #include "source/common/common/macros.h"
+#include "source/common/config/dependent_type_urls.h"
 #include "source/common/config/resource_name.h"
 #include "source/common/config/utility.h"
 #include "source/common/config/xds_context_params.h"
@@ -391,7 +392,12 @@ void GrpcMuxImpl<S, F, RQ, RS>::genericHandleResponse(const std::string& type_ur
 
   // Watch callbacks may add a type, which invalidates `sub`; the state itself stays put.
   S& sub_state = *sub->second;
-  pausable_ack_queue_.push(sub_state.handleResponse(response_proto));
+  UpdateAck ack = [&]() {
+    ScopedResume resume_dependent_type_urls = pause(Config::dependentTypeUrls(type_url));
+    return sub_state.handleResponse(response_proto);
+  }();
+
+  pausable_ack_queue_.push(std::move(ack));
   if (!watchMapFor(type_url).hasWatches()) {
     // The last watch may have gone during this update, or before the response arrived.
     sub_state.onAllWatchesRemoved();

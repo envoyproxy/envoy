@@ -69,6 +69,7 @@ envoy_cc_extension(
         "//envoy/event:dispatcher_interface",
         "//envoy/grpc:async_client_interface",
         "//source/common/common:macros",
+        "//source/common/config:dependent_type_urls_lib",
         "//source/common/config:xds_context_params_lib",
         "//source/common/config:xds_resource_lib",
         "//source/common/memory:utils_lib",
