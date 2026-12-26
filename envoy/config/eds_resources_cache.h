@@ -3,10 +3,12 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "envoy/common/optref.h"
 #include "envoy/common/pure.h"
 #include "envoy/config/endpoint/v3/endpoint.pb.h"
+#include "envoy/config/subscription.h"
 
 #include "absl/strings/string_view.h"
 
@@ -56,6 +58,16 @@ public:
    */
   virtual void setResource(absl::string_view resource_name,
                            const envoy::config::endpoint::v3::ClusterLoadAssignment& resource) PURE;
+
+  /**
+   * Like setResource(), but skips re-copying the resource when a cached entry already
+   * holds an identical raw payload fingerprint (while still clearing removal callbacks).
+   */
+  virtual void setResource(absl::string_view resource_name,
+                           const envoy::config::endpoint::v3::ClusterLoadAssignment& resource,
+                           std::optional<RawPayloadHash> /*raw_hash*/) {
+    setResource(resource_name, resource);
+  }
 
   /**
    * Removes a resource from the resource cache given the resource name.

@@ -35,6 +35,8 @@ public:
                const std::string& system_version_info));
   MOCK_METHOD(void, onConfigUpdateFailed,
               (Envoy::Config::ConfigUpdateFailureReason reason, const EnvoyException* e));
+  MOCK_METHOD(void, onConfigUpdateUnchanged, (const std::string& version_info), (override));
+  MOCK_METHOD(bool, supportsUnchangedResources, (), (const, override));
 };
 
 class MockXdsConfigTracker : public XdsConfigTracker {
@@ -43,6 +45,7 @@ public:
   ~MockXdsConfigTracker() override;
 
   bool enabled() const override { return enabled_; }
+  bool supportsUnchangedResources() const override { return supports_unchanged_resources_; }
 
   MOCK_METHOD(void, onConfigAccepted,
               (const absl::string_view type_url, const std::vector<DecodedResourcePtr>& resources),
@@ -64,6 +67,7 @@ public:
               (const absl::string_view type_url, absl::string_view resource), (override));
 
   bool enabled_{true};
+  bool supports_unchanged_resources_{false};
 };
 
 class MockXdsConfigTrackerFactory : public XdsConfigTrackerFactory {
@@ -131,6 +135,7 @@ public:
                const std::string& system_version_info));
   MOCK_METHOD(void, onConfigUpdateFailed,
               (Envoy::Config::ConfigUpdateFailureReason reason, const EnvoyException* e));
+  MOCK_METHOD(bool, canSkipUnchangedResource, (absl::string_view resource_name), (const, override));
 };
 
 class MockSubscription : public Subscription {

@@ -169,6 +169,7 @@ public:
 
   void onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
                       const std::string& version_info) override;
+  bool canSkipUnchangedResource(absl::string_view name) const override;
 
   void
   onConfigUpdate(absl::Span<const envoy::service::discovery::v3::Resource* const> added_resources,

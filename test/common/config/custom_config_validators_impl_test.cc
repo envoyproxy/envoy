@@ -271,6 +271,18 @@ TEST_F(CustomConfigValidatorsImplTest, UsesConfigDependentTypeUrl) {
   auto* entry = configs_list.Add();
   *entry = parseConfig(ConfigDependentValidatorConfig);
   CustomConfigValidatorsImpl validators(validation_visitor_, server_, configs_list);
+  EXPECT_TRUE(validators.hasValidatorsForType(endpoint_type_url));
+  EXPECT_FALSE(validators.hasValidatorsForType(type_url_));
+
+  // Base CustomConfigValidators::hasValidatorsForType() defaults to true (fail-safe).
+  class MinimalValidators : public CustomConfigValidators {
+  public:
+    void executeValidators(absl::string_view, const std::vector<DecodedResourcePtr>&) override {}
+    void executeValidators(absl::string_view, const std::vector<DecodedResourcePtr>&,
+                           const Protobuf::RepeatedPtrField<std::string>&) override {}
+  };
+  MinimalValidators minimal;
+  EXPECT_TRUE(minimal.hasValidatorsForType(type_url_));
   {
     const std::vector<DecodedResourcePtr> resources;
     validators.executeValidators(type_url_, resources);

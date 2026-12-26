@@ -35,6 +35,24 @@ enum class ConfigUpdateFailureReason {
 };
 
 /**
+ * Non-cryptographic 128-bit fingerprint (two independently seeded xxHash64 digests plus payload
+ * byte length) of a serialized inner Protobuf::Any payload (type_url + wire bytes), excluding any
+ * outer discovery.v3.Resource wrapper metadata. Intended for fast equality checks on trusted
+ * control-plane payloads; not cryptographically collision-resistant against adversarial inputs.
+ */
+struct RawPayloadHash {
+  size_t size{0};
+  uint64_t hash1{0};
+  uint64_t hash2{0};
+
+  bool operator==(const RawPayloadHash& other) const = default;
+
+  template <typename H> friend H AbslHashValue(H h, const RawPayloadHash& fp) {
+    return H::combine(std::move(h), fp.size, fp.hash1, fp.hash2);
+  }
+};
+
+/**
  * A wrapper for xDS resources that have been deserialized from the wire.
  */
 class DecodedResource {
@@ -82,6 +100,19 @@ public:
    *         running until a replay is accepted.
    */
   virtual bool fromCache() const PURE;
+
+  /**
+   * @return optional fingerprint of the raw serialized inner Any payload before
+   *         deserialization, if available.
+   */
+  virtual std::optional<RawPayloadHash> rawPayloadHash() const { return std::nullopt; }
+
+  /**
+   * @return bool true if this resource's raw wire payload is byte-identical to the previously
+   *         accepted resource of the same name and was not re-decoded. Callers must not invoke
+   *         resource() when isUnchanged() is true.
+   */
+  virtual bool isUnchanged() const { return false; }
 };
 
 using DecodedResourcePtr = std::unique_ptr<DecodedResource>;
@@ -162,6 +193,20 @@ public:
    * @param e supplies any exception data on why the fetch failed. May be nullptr.
    */
   virtual void onConfigUpdateFailed(ConfigUpdateFailureReason reason, const EnvoyException* e) PURE;
+
+  /**
+   * Called when a state-of-the-world update contained only unchanged resources for this watch, so
+   * resource delivery was skipped but subscription-level metadata (such as update_success,
+   * update_time, version, and version_text stats) should still be refreshed.
+   */
+  virtual void onConfigUpdateUnchanged(const std::string& /*version_info*/) {}
+
+  /**
+   * @return true if onConfigUpdate() handles DecodedResource entries where isUnchanged() is true
+   *         (whose resource() must not be invoked), while preserving state-of-the-world presence
+   *         semantics.
+   */
+  virtual bool supportsUnchangedResources() const { return false; }
 };
 
 /**
@@ -232,6 +277,13 @@ public:
    */
   virtual void onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
                               const std::string& version_info) PURE;
+
+  /**
+   * @return true if a byte-identical resource with `name` may skip full protobuf decoding
+   *         because all interested watches already hold the resource (or understand
+   *         DecodedResource::isUnchanged()).
+   */
+  virtual bool canSkipUnchangedResource(absl::string_view /*name*/) const { return false; }
 
   /**
    * Called when a delta configuration update is received.

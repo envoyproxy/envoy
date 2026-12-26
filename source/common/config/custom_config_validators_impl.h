@@ -37,6 +37,10 @@ public:
                          const std::vector<DecodedResourcePtr>& added_resources,
                          const Protobuf::RepeatedPtrField<std::string>& removed_resources) override;
 
+  bool hasValidatorsForType(absl::string_view type_url) const override {
+    return validators_map_.contains(type_url);
+  }
+
 private:
   absl::flat_hash_map<std::string, std::vector<Envoy::Config::ConfigValidatorPtr>> validators_map_;
   const Server::Instance& server_;

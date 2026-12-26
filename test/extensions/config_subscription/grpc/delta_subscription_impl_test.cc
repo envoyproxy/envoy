@@ -388,6 +388,31 @@ TEST_P(DeltaSubscriptionImplInitFetchTimeoutTest, AcceptedReplayDisablesInitFetc
   EXPECT_TRUE(subscription_->onConfigUpdate(refs, {}, "v1").ok());
 }
 
+TEST_P(DeltaSubscriptionImplInitFetchTimeoutTest, OnConfigUpdateUnchangedRefreshesStats) {
+  expectEnableInitFetchTimeoutTimer(std::chrono::milliseconds(1000));
+  startSubscription({"cluster0"});
+
+  const uint64_t attempts_before = stats_.update_attempt_.value();
+  const uint64_t successes_before = stats_.update_success_.value();
+  simTime().setSystemTime(SystemTime(std::chrono::milliseconds(123456)));
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _)).Times(0);
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _)).Times(0);
+  expectDisableInitFetchTimeoutTimer();
+  subscription_->onConfigUpdateUnchanged("v42");
+
+  EXPECT_EQ(attempts_before + 1, stats_.update_attempt_.value());
+  EXPECT_EQ(successes_before + 1, stats_.update_success_.value());
+  EXPECT_EQ(123456UL, stats_.update_time_.value());
+  EXPECT_EQ(HashUtil::xxHash64("v42"), stats_.version_.value());
+  EXPECT_EQ("v42", stats_.version_text_.value());
+
+  EXPECT_CALL(callbacks_, supportsUnchangedResources()).WillOnce(Return(true));
+  EXPECT_TRUE(subscription_->supportsUnchangedResources());
+  EXPECT_CALL(callbacks_, supportsUnchangedResources()).WillOnce(Return(false));
+  EXPECT_FALSE(subscription_->supportsUnchangedResources());
+}
+
 } // namespace
 } // namespace Config
 } // namespace Envoy

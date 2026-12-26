@@ -8,6 +8,7 @@
 #include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/stats/scope.h"
 
+#include "source/common/config/decoded_resource_impl.h"
 #include "source/common/config/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/upstream/cds_api_impl.h"
@@ -558,6 +559,40 @@ TEST_F(CdsApiImplTest, SotwTrackingEnabledAtRuntimeRemovesPreviouslyReceivedClus
   EXPECT_CALL(cm_, clusters()).Times(0);
   EXPECT_CALL(cm_, removeCluster("sotw_cluster_1", false));
   EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("1", {"sotw_cluster_2"}), "1"));
+}
+
+// Unchanged SOTW resources skip cluster add/update while preserving presence, and duplicates
+// still report an error.
+TEST_F(CdsApiImplTest, UnchangedResourceSkipsAddAndRejectsDuplicate) {
+  InSequence s;
+  setSotwTracking(true);
+  setup(false);
+  EXPECT_TRUE(cds_callbacks_->supportsUnchangedResources());
+
+  expectAdd("sotw_cluster_1", "0");
+  EXPECT_CALL(initialized_, ready());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("0", {"sotw_cluster_1"}), "0"));
+
+  // Sending an unchanged resource preserves the cluster without calling addOrUpdateCluster or
+  // removeCluster.
+  auto unchanged = Config::DecodedResourceImpl::unchanged(
+      "sotw_cluster_1", {}, "1", std::nullopt, std::nullopt, Config::RawPayloadHash{10, 1, 2});
+  std::vector<Config::DecodedResourceRef> unchanged_refs{*unchanged};
+  EXPECT_CALL(cm_, addOrUpdateCluster(_, _, _)).Times(0);
+  EXPECT_CALL(cm_, removeCluster(_, _)).Times(0);
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(unchanged_refs, "1"));
+  // No clusters were added, updated, or removed, so versionInfo stays at the last applied version.
+  EXPECT_EQ("0", cds_->versionInfo());
+
+  // Duplicate unchanged cluster names in a single response are rejected.
+  auto dup_unchanged = Config::DecodedResourceImpl::unchanged(
+      "sotw_cluster_1", {}, "2", std::nullopt, std::nullopt, Config::RawPayloadHash{10, 1, 2});
+  std::vector<Config::DecodedResourceRef> dup_refs{*unchanged, *dup_unchanged};
+  EXPECT_CALL(cm_, addOrUpdateCluster(_, _, _)).Times(0);
+  EXPECT_CALL(cm_, removeCluster(_, _)).Times(0);
+  absl::Status status = cds_callbacks_->onConfigUpdate(dup_refs, "2");
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(), testing::HasSubstr("duplicate cluster sotw_cluster_1 found"));
 }
 
 } // namespace
