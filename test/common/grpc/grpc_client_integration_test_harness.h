@@ -490,8 +490,9 @@ public:
 
   virtual void expectExtraHeaders(FakeStream&) {}
 
-  HelloworldRequestPtr createRequest(const TestMetadata& initial_metadata,
-                                     bool expect_upstream_request = true) {
+  HelloworldRequestPtr
+  createRequest(const TestMetadata& initial_metadata, bool expect_upstream_request = true,
+                const std::function<void(Tracing::TraceContext&)>& inject_context_cb = nullptr) {
     auto request = std::make_unique<HelloworldRequest>(dispatcher_helper_);
     EXPECT_CALL(*request, onCreateInitialMetadata(_))
         .WillOnce([&initial_metadata](Http::HeaderMap& headers) {
@@ -512,7 +513,15 @@ public:
         .Times(AtMost(1));
     EXPECT_CALL(*request->child_span_,
                 setTag(Eq(Tracing::Tags::get().Component), Eq(Tracing::Tags::get().Proxy)));
-    EXPECT_CALL(*request->child_span_, injectContext(_, _));
+    if (inject_context_cb) {
+      EXPECT_CALL(*request->child_span_, injectContext(_, _))
+          .WillOnce([&inject_context_cb](Tracing::TraceContext& trace_context,
+                                         const Tracing::UpstreamContext&) {
+            inject_context_cb(trace_context);
+          });
+    } else {
+      EXPECT_CALL(*request->child_span_, injectContext(_, _));
+    }
 
     request->grpc_request_ = grpc_client_->send(*method_descriptor_, request_msg, *request,
                                                 active_span, Http::AsyncClient::RequestOptions());
