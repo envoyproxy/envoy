@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,33 @@ public:
   FilterState::LifeSpan lifeSpan() const override { return life_span_; }
   FilterStateSharedPtr parent() const override { return parent_; }
 
+  // Ensures parent_ is materialized (if life_span_ < TopSpan) and returns it.
+  FilterStateSharedPtr ensureParent();
+
+  // Returns true if this instance directly stores any string or indexed entries (without checking
+  // parent_).
+  bool hasLocalData() const { return !data_storage_.empty() || indexed_count_ > 0; }
+
+  // Local-only lookup helpers (without traversing parent_) returning std::nullopt when absent.
+  bool hasLocalDataWithName(absl::string_view data_name) const;
+  bool hasLocalIndexedData(FilterStateIndex index) const;
+  std::optional<const Object*> getLocalDataReadOnlyGeneric(absl::string_view data_name) const;
+  std::optional<std::shared_ptr<Object>>
+  getLocalDataSharedMutableGeneric(absl::string_view data_name);
+  std::optional<const Object*> getLocalIndexedDataReadOnlyGeneric(FilterStateIndex index) const;
+  std::optional<std::shared_ptr<Object>>
+  getLocalIndexedDataSharedMutableGeneric(FilterStateIndex index);
+  std::optional<const Object*> getLocalIndexedDataReadOnlyCanonical(FilterStateIndex index,
+                                                                    bool& is_canonical) const;
+  std::optional<Object*> getLocalIndexedDataMutableCanonical(FilterStateIndex index,
+                                                             bool& is_canonical);
+
+  // Moves all entries stored directly on this instance into target via target.setData() and
+  // target.setIndexedData()/setIndexedDataGeneric() (preserving canonical indexed status). Empties
+  // local storage before mutating target so re-entrant callbacks from overwritten destructors
+  // observe an already-emptied local state.
+  void moveLocalInto(FilterState& target);
+
 protected:
   void setIndexedDataGeneric(
       FilterStateIndex index, std::shared_ptr<Object> data,
@@ -85,6 +113,9 @@ private:
     StreamSharingMayImpactPooling stream_sharing_{StreamSharingMayImpactPooling::None};
     bool is_canonical_{false};
   };
+
+  const StoredObject* findLocalObject(absl::string_view data_name) const;
+  const StoredObject* findLocalIndexedObject(FilterStateIndex index) const;
 
   FilterStateSharedPtr parent_{};
   const FilterState::LifeSpan life_span_;
