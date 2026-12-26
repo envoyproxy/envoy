@@ -27,6 +27,9 @@ const Http::LowerCaseString& anthropicVersionHeader() {
 constexpr absl::string_view GeminiOnlyKeys[]{Keys::Contents, "systemInstruction",
                                              "system_instruction", Keys::GenerationConfig,
                                              Keys::GenerationConfigSnake};
+// The Interactions API shares `system_instruction` and `generation_config`; these are its own.
+constexpr absl::string_view InteractionsOnlyKeys[]{Keys::Input, "agent", "agent_config",
+                                                   "previous_interaction_id", "continuation_token"};
 // `anthropic_version` and `anthropic_beta` carry the API version and beta flags in the body on
 // hosted providers such as Vertex AI and Bedrock instead of in request headers.
 constexpr absl::string_view AnthropicOnlyKeys[]{"system",   "stop_sequences",    "top_k",
@@ -59,7 +62,7 @@ bool hasOpenAiOnlyRole(const nlohmann::json& messages) {
 // `/v1/messages/count_tokens` and the like take a body shaped like the API they sit under.
 bool isApiSubResource(absl::string_view path) {
   static constexpr absl::string_view ApiPaths[]{"/chat/completions/", "/responses/",
-                                                "/v1/messages/"};
+                                                "/v1/messages/", "/interactions/"};
   return absl::c_any_of(
       ApiPaths, [path](absl::string_view api_path) { return absl::StrContains(path, api_path); });
 }
@@ -82,6 +85,7 @@ LLMProtocol detectLlmProtocol(const Http::RequestHeaderMap& headers, const nlohm
       {"/v1/messages", LLMProtocol::AnthropicMessages},
       {":generateContent", LLMProtocol::GeminiGenerateContent},
       {":streamGenerateContent", LLMProtocol::GeminiGenerateContent},
+      {"/interactions", LLMProtocol::GeminiInteractions},
   };
   const absl::string_view path = Http::PathUtil::removeQueryAndFragment(headers.getPathValue());
   for (const auto& [suffix, protocol] : PathSuffixes) {
@@ -93,6 +97,10 @@ LLMProtocol detectLlmProtocol(const Http::RequestHeaderMap& headers, const nlohm
     return LLMProtocol::Unspecified;
   }
   if (hasAnyKey(json, GeminiOnlyKeys)) {
+    // An Interactions payload, which is detected by its path only, has no `contents`.
+    if (!json.contains(Keys::Contents) && hasAnyKey(json, InteractionsOnlyKeys)) {
+      return LLMProtocol::Unspecified;
+    }
     // `:countTokens` and Gemini's other methods take `contents` too.
     return endsInMethod(path) ? LLMProtocol::Unspecified : LLMProtocol::GeminiGenerateContent;
   }

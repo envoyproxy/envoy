@@ -7,6 +7,7 @@
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/schema/anthropic_messages.h"
 #include "source/extensions/filters/http/ai_protocol_manager/schema/gemini_generate_content.h"
+#include "source/extensions/filters/http/ai_protocol_manager/schema/gemini_interactions.h"
 #include "source/extensions/filters/http/ai_protocol_manager/schema/openai_chat_completions.h"
 
 #include "absl/strings/match.h"
@@ -335,6 +336,17 @@ protected:
   }
 };
 
+// Gemini Interactions: only the payload schema is wired; usage is not extracted yet.
+class GeminiInteractionsAdapter : public NullAdapter {
+public:
+  LLMProtocol protocol() const override { return LLMProtocol::GeminiInteractions; }
+  const PayloadSchema* schema() const override {
+    static const PayloadSchema* interactions_schema =
+        new PayloadSchema(GeminiInteractions::createPayloadSchema());
+    return interactions_schema;
+  }
+};
+
 } // namespace
 
 const LLMProtocolAdapter& AdapterRegistry::get(LLMProtocol protocol) {
@@ -349,6 +361,8 @@ const LLMProtocolAdapter& AdapterRegistry::get(LLMProtocol protocol) {
     CONSTRUCT_ON_FIRST_USE(AnthropicMessagesAdapter);
   case LLMProtocol::GeminiGenerateContent:
     CONSTRUCT_ON_FIRST_USE(GeminiGenerateContentAdapter);
+  case LLMProtocol::GeminiInteractions:
+    CONSTRUCT_ON_FIRST_USE(GeminiInteractionsAdapter);
   case LLMProtocol::Unspecified:
     break;
   }

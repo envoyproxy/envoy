@@ -198,6 +198,7 @@ RouteSelectorFilter::decodeSync(HttpFilters::AiProtocolManager::AiRequest&,
   if (!route.api_key.empty()) {
     switch (route.llm_protocol) {
     case LLMProtocol::GeminiGenerateContent:
+    case LLMProtocol::GeminiInteractions:
       context_.request_headers.setReferenceKey(googleApiKeyHeader(), route.api_key);
       break;
     default:

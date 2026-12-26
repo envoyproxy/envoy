@@ -232,6 +232,82 @@ TEST(SchemaTest, FieldsInThePathCountAsPresent) {
               StatusCodeIs(absl::StatusCode::kInvalidArgument));
 }
 
+// One field of the group has to be set: to a value in the body or, at the root, by the request's
+// path, as a required field is.
+TEST(SchemaTest, AtLeastOneOf) {
+  const Schema schema =
+      Schema::object({
+                         {"model", Schema::string().nullable()},
+                         {"agent", Schema::string().nullable()},
+                         {"target", Schema::object({
+                                                       {"model", Schema::string()},
+                                                       {"agent", Schema::string()},
+                                                   })
+                                        .atLeastOneOf({"model", "agent"})},
+                     })
+          .atLeastOneOf({"model", "agent"});
+  constexpr absl::string_view supplied[] = {"model"};
+
+  // In the body: either field, or both.
+  EXPECT_THAT(schema.validate(nlohmann::json{{"model", "m"}}), IsOk());
+  EXPECT_THAT(schema.validate(nlohmann::json{{"agent", "a"}}), IsOk());
+  EXPECT_THAT(schema.validate(nlohmann::json{{"model", "m"}, {"agent", "a"}}), IsOk());
+  const absl::Status neither = schema.validate(nlohmann::json{{"stream", true}});
+  EXPECT_THAT(neither, StatusCodeIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(neither.message(), "missing required field: model or agent");
+
+  // A null field is not set.
+  EXPECT_THAT(schema.validate(nlohmann::json{{"model", nullptr}}),
+              StatusCodeIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(schema.validate(nlohmann::json{{"model", nullptr}, {"agent", "a"}}), IsOk());
+
+  // A field of the group that the path carries is set, whatever the body holds.
+  EXPECT_THAT(schema.validate(nlohmann::json::object(), "", supplied), IsOk());
+  EXPECT_THAT(schema.validate(nlohmann::json{{"model", nullptr}}, "", supplied), IsOk());
+  constexpr absl::string_view other_field[] = {"stream"};
+  EXPECT_THAT(schema.validate(nlohmann::json::object(), "", other_field),
+              StatusCodeIs(absl::StatusCode::kInvalidArgument));
+
+  // The root alone: a nested object is not excused, and its error names the nested fields.
+  const absl::Status nested =
+      schema.validate(nlohmann::json{{"target", nlohmann::json::object()}}, "", supplied);
+  EXPECT_THAT(nested, StatusCodeIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(nested.message(), "missing required field: target.model or target.agent");
+  EXPECT_THAT(schema.validate(nlohmann::json{{"target", {{"agent", "a"}}}}, "", supplied), IsOk());
+}
+
+// A field of the group that the request's path carries counts as set, at the root alone, as for
+// `atLeastOneOf`.
+TEST(SchemaTest, AtMostOneOfCountsFieldsInThePath) {
+  const Schema schema =
+      Schema::object({
+                         {"model", Schema::string()},
+                         {"agent", Schema::string()},
+                         {"target", Schema::object({
+                                                       {"model", Schema::string()},
+                                                       {"agent", Schema::string()},
+                                                   })
+                                        .atMostOneOf({"model", "agent"})},
+                     })
+          .atMostOneOf({"model", "agent"});
+  constexpr absl::string_view supplied[] = {"model"};
+
+  // The body's `agent` is one field; with the path's `model`, two.
+  EXPECT_THAT(schema.validate(nlohmann::json{{"agent", "a"}}), IsOk());
+  const absl::Status both = schema.validate(nlohmann::json{{"agent", "a"}}, "", supplied);
+  EXPECT_THAT(both, StatusCodeIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(both.message(), "field '' sets mutually exclusive fields: model, agent");
+  // A field in the path and in the body counts once.
+  EXPECT_THAT(schema.validate(nlohmann::json{{"model", "m"}}, "", supplied), IsOk());
+
+  // The root alone: a nested group counts only what its own object holds.
+  EXPECT_THAT(schema.validate(nlohmann::json{{"target", {{"agent", "a"}}}}, "", supplied), IsOk());
+  const absl::Status nested =
+      schema.validate(nlohmann::json{{"target", {{"model", "m"}, {"agent", "a"}}}}, "", supplied);
+  EXPECT_THAT(nested, StatusCodeIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(nested.message(), "field 'target' sets mutually exclusive fields: model, agent");
+}
+
 TEST(SchemaTest, CustomValidator) {
   Schema schema = Schema::string().customValidator([](const nlohmann::json& val) -> absl::Status {
     if (val.get<std::string>().rfind("prefix_", 0) == 0) {

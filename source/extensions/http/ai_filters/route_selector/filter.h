@@ -71,8 +71,8 @@ using RouteSelectorFilterConfigSharedPtr = std::shared_ptr<const RouteSelectorFi
 //
 // For the selected route, this filter:
 // - Strips existing `authorization`, `x-goog-api-key`, and `x-api-key` request headers, and sets
-//   the target route's credential (`x-goog-api-key` for `GEMINI_GENERATE_CONTENT`, `authorization`
-//   otherwise) when configured.
+//   the target route's credential (`x-goog-api-key` for `GEMINI_GENERATE_CONTENT` and
+//   `GEMINI_INTERACTIONS`, `authorization` otherwise) when configured.
 // - Updates `:authority` (`Host`) to the route's `host_and_port`.
 // - Publishes per-attempt filter state (`FilterChain` lifespan) for downstream upstream AI filters
 //   such as `transcoder`:

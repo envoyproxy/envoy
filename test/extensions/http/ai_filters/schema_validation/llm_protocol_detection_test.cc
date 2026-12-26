@@ -160,6 +160,46 @@ TEST(DetectLlmProtocolTest, ResponsesIsDetectedByPathOnly) {
   }
 }
 
+TEST(DetectLlmProtocolTest, InteractionsIsDetectedByPathOnly) {
+  constexpr absl::string_view payload = R"({"model":"gemini-3.8-flash","input":"hi"})";
+  for (const absl::string_view path : {
+           "/v1beta/interactions",
+           "/v1/projects/my-project/locations/global/interactions",
+           "/v1beta1/projects/my-project/locations/us/interactions?alt=json",
+       }) {
+    EXPECT_EQ(detect(path, payload), LLMProtocol::GeminiInteractions) << path;
+  }
+  EXPECT_EQ(detect("/v1beta/interactions/int_1/cancel", "{}"), LLMProtocol::Unspecified);
+  // These keys are also generateContent markers, so `/interactions/` sub-resources are excluded.
+  for (const absl::string_view gemini_marker :
+       {R"({"generation_config":{}})", R"({"system_instruction":"hi"})"}) {
+    EXPECT_EQ(detect("/v1beta/interactions/int_1/cancel", gemini_marker), LLMProtocol::Unspecified)
+        << gemini_marker;
+  }
+  EXPECT_EQ(detect("/generate", payload), LLMProtocol::Unspecified);
+}
+
+// The Interactions API takes `system_instruction` and `generation_config` too, but no `contents`.
+TEST(DetectLlmProtocolTest, InteractionsPayloadWithGeminiMarkersDetectsNothing) {
+  for (const std::string body : {
+           R"({"model":"gemini-3.8-flash","input":"hi","generation_config":{}})",
+           R"({"agent":"deep-research","continuation_token":"token","system_instruction":"hi"})",
+           R"({"agent":"deep-research","system_instruction":"hi"})",
+           R"({"agent_config":{},"system_instruction":"hi"})",
+           R"({"previous_interaction_id":"int_1","generation_config":{}})",
+           R"({"continuation_token":"token","generation_config":{}})",
+       }) {
+    EXPECT_EQ(fromPayload(body), LLMProtocol::Unspecified) << body;
+  }
+  // `contents` is generateContent's alone, whatever else the payload has.
+  for (const std::string body : {
+           R"({"contents":[{"parts":[{"text":"hi"}]}],"generation_config":{}})",
+           R"({"contents":[{"parts":[{"text":"hi"}]}],"generation_config":{},"input":"hi"})",
+       }) {
+    EXPECT_EQ(fromPayload(body), LLMProtocol::GeminiGenerateContent) << body;
+  }
+}
+
 TEST(DetectLlmProtocolTest, ExclusivePayloadMarkers) {
   EXPECT_EQ(fromPayload(R"({"contents":[{"parts":[{"text":"hi"}]}]})"),
             LLMProtocol::GeminiGenerateContent);
