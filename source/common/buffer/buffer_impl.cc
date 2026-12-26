@@ -1,5 +1,6 @@
 #include "source/common/buffer/buffer_impl.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,7 +25,7 @@ thread_local absl::InlinedVector<Slice::StoragePtr,
     OwnedImpl::OwnedImplReservationSlicesOwnerMultiple::free_list_;
 
 uint64_t Slice::prepend(const void* data, uint64_t size) {
-  const uint8_t* src = static_cast<const uint8_t*>(data);
+  const auto src = absl::MakeConstSpan(static_cast<const uint8_t*>(data), size);
   uint64_t copy_size;
   if (dataSize() == 0) {
     // There is nothing in the slice, so put the data at the very end in case the caller
@@ -41,20 +42,23 @@ uint64_t Slice::prepend(const void* data, uint64_t size) {
     copy_size = std::min(size, data_);
     data_ -= copy_size;
   }
-  memcpy(base_ + data_, src + size - copy_size, copy_size); // NOLINT(safe-memcpy)
+  if (copy_size != 0) {
+    const auto suffix = src.last(copy_size);
+    auto dest = absl::MakeSpan(base_, capacity_).subspan(data_, copy_size);
+    std::copy(suffix.begin(), suffix.end(), dest.begin());
+  }
   return copy_size;
 }
 
 void OwnedImpl::addImpl(const void* data, uint64_t size) {
-  const char* src = static_cast<const char*>(data);
+  auto src = absl::MakeConstSpan(static_cast<const uint8_t*>(data), size);
   bool new_slice_needed = slices_.empty();
-  while (size != 0) {
+  while (!src.empty()) {
     if (new_slice_needed) {
-      slices_.emplace_back(Slice(size, account_));
+      slices_.emplace_back(Slice(src.size(), account_));
     }
-    uint64_t copy_size = slices_.back().append(src, size);
-    src += copy_size;
-    size -= copy_size;
+    uint64_t copy_size = slices_.back().append(src.data(), src.size());
+    src.remove_prefix(copy_size);
     length_ += copy_size;
     new_slice_needed = true;
   }
@@ -118,9 +122,9 @@ void OwnedImpl::prepend(Instance& data) {
 
 void OwnedImpl::copyOut(size_t start, uint64_t size, void* data) const {
   uint64_t bytes_to_skip = start;
-  uint8_t* dest = static_cast<uint8_t*>(data);
+  auto dest = absl::MakeSpan(static_cast<uint8_t*>(data), size);
   for (const auto& slice : slices_) {
-    if (size == 0) {
+    if (dest.empty()) {
       break;
     }
     uint64_t data_size = slice.dataSize();
@@ -130,29 +134,31 @@ void OwnedImpl::copyOut(size_t start, uint64_t size, void* data) const {
       bytes_to_skip -= data_size;
       continue;
     }
-    uint64_t copy_size = std::min(size, data_size - bytes_to_skip);
-    memcpy(dest, slice.data() + bytes_to_skip, copy_size); // NOLINT(safe-memcpy)
-    size -= copy_size;
-    dest += copy_size;
+    const auto src = absl::MakeConstSpan(slice.data(), data_size).subspan(bytes_to_skip);
+    const size_t copy_size = std::min(dest.size(), src.size());
+    const auto chunk = src.first(copy_size);
+    std::copy(chunk.begin(), chunk.end(), dest.first(copy_size).begin());
+    dest.remove_prefix(copy_size);
     // Now that we've started copying, there are no bytes left to skip over. If there
     // is any more data to be copied, the next iteration can start copying from the very
     // beginning of the next slice.
     bytes_to_skip = 0;
   }
-  ASSERT(size == 0);
+  ASSERT(dest.empty());
 }
 
 uint64_t OwnedImpl::copyOutToSlices(uint64_t size, Buffer::RawSlice* dest_slices,
                                     uint64_t num_slice) const {
+  const auto destinations = absl::MakeSpan(dest_slices, num_slice);
   uint64_t total_length_to_read = std::min(size, this->length());
   uint64_t num_bytes_read = 0;
   uint64_t num_dest_slices_read = 0;
   uint64_t num_src_slices_read = 0;
   uint64_t dest_slice_offset = 0;
   uint64_t src_slice_offset = 0;
-  while (num_dest_slices_read < num_slice && num_bytes_read < total_length_to_read) {
+  while (num_dest_slices_read < destinations.size() && num_bytes_read < total_length_to_read) {
     const Slice& src_slice = slices_[num_src_slices_read];
-    const Buffer::RawSlice& dest_slice = dest_slices[num_dest_slices_read];
+    const Buffer::RawSlice& dest_slice = destinations[num_dest_slices_read];
     uint64_t left_to_read = total_length_to_read - num_bytes_read;
     uint64_t left_data_size_in_dst_slice = dest_slice.len_ - dest_slice_offset;
     uint64_t left_data_size_in_src_slice = src_slice.dataSize() - src_slice_offset;
@@ -160,8 +166,13 @@ uint64_t OwnedImpl::copyOutToSlices(uint64_t size, Buffer::RawSlice* dest_slices
     // the dest slice available size.
     uint64_t length_to_copy =
         std::min(left_data_size_in_src_slice, std::min(left_data_size_in_dst_slice, left_to_read));
-    memcpy(static_cast<uint8_t*>(dest_slice.mem_) + dest_slice_offset, // NOLINT(safe-memcpy)
-           src_slice.data() + src_slice_offset, length_to_copy);
+    if (length_to_copy != 0) {
+      const auto src = absl::MakeConstSpan(src_slice.data(), src_slice.dataSize())
+                           .subspan(src_slice_offset, length_to_copy);
+      const auto dest = absl::MakeSpan(static_cast<uint8_t*>(dest_slice.mem_), dest_slice.len_)
+                            .subspan(dest_slice_offset, length_to_copy);
+      std::copy(src.begin(), src.end(), dest.begin());
+    }
     src_slice_offset = src_slice_offset + length_to_copy;
     dest_slice_offset = dest_slice_offset + length_to_copy;
     if (src_slice_offset == src_slice.dataSize()) {
@@ -605,25 +616,16 @@ bool OwnedImpl::startsWith(absl::string_view data) const {
     return true;
   }
 
-  const uint8_t* prefix = reinterpret_cast<const uint8_t*>(data.data());
-  size_t size = data.length();
   for (const auto& slice : slices_) {
-    uint64_t slice_size = slice.dataSize();
-    const uint8_t* slice_start = slice.data();
-
-    if (slice_size >= size) {
-      // The remaining size bytes of data are in this slice.
-      return memcmp(prefix, slice_start, size) == 0;
+    const absl::string_view bytes(reinterpret_cast<const char*>(slice.data()), slice.dataSize());
+    if (bytes.size() >= data.size()) {
+      return bytes.substr(0, data.size()) == data;
     }
 
-    // Slice is smaller than data, see if the prefix matches.
-    if (memcmp(prefix, slice_start, slice_size) != 0) {
+    if (data.substr(0, bytes.size()) != bytes) {
       return false;
     }
-
-    // Prefix matched. Continue looking at the next slice.
-    prefix += slice_size;
-    size -= slice_size;
+    data.remove_prefix(bytes.size());
   }
 
   // Less data in slices than length() reported.
