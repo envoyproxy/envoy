@@ -27,7 +27,7 @@ public:
         std::make_shared<::xds::type::matcher::v3::CelMatcher>(cel_matcher_config);
 
     return [cel_matcher = std::move(cel_matcher), &context] {
-      return std::make_unique<CelInputMatcher>(cel_matcher,
+      return std::make_unique<CelInputMatcher>(cel_matcher->expr_match(),
                                                Filters::Common::Expr::getBuilder(context));
     };
   }

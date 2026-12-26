@@ -18,6 +18,8 @@ envoy_cc_library(
         "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/common/expr:evaluator_lib",
         "//source/extensions/matching/http/cel_input:cel_input_lib",
+        "@xds//xds/type/matcher/v3:pkg_cc_proto",
+        "@xds//xds/type/v3:pkg_cc_proto",
     ],
 )
 

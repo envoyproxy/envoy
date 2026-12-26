@@ -219,6 +219,7 @@
 # runtime fraction input matcher
 /*/extensions/matching/input_matchers/runtime_fraction @ravenblackx @sergkir85
 # CEL input matcher
+/*/extensions/matching/input_matchers/cel @tyxia @yanavlasov @wbpcode @zirain
 /*/extensions/matching/input_matchers/cel_matcher @tyxia @yanavlasov
 # dynamic metadata input matcher
 /*/extensions/matching/input_matchers/metadata @vikaschoudhary16 @kyessenov

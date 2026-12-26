@@ -6,12 +6,14 @@
 #include "envoy/config/common/matcher/v3/matcher.pb.validate.h"
 #include "envoy/config/core/v3/address.pb.h"
 #include "envoy/config/core/v3/extension.pb.h"
+#include "envoy/extensions/matching/input_matchers/cel/v3/cel.pb.h"
 #include "envoy/matcher/matcher.h"
 #include "envoy/registry/registry.h"
 
 #include "source/common/matcher/matcher.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/matching/http/cel_input/cel_input.h"
+#include "source/extensions/matching/input_matchers/cel/config.h"
 #include "source/extensions/matching/input_matchers/cel_matcher/config.h"
 #include "source/extensions/matching/input_matchers/cel_matcher/matcher.h"
 
@@ -25,6 +27,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "xds/type/matcher/v3/matcher.pb.validate.h"
+#include "xds/type/v3/typed_struct.pb.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -100,6 +103,13 @@ public:
       break;
     }
 
+    return buildMatcherTreeWithCustomMatch(cel_matcher);
+  }
+
+  // Builds a match tree with a single CEL predicate whose custom matcher is configured with the
+  // given proto, which may be either CEL matcher config type.
+  Matcher::MatchTreeSharedPtr<Envoy::Http::HttpMatchingData>
+  buildMatcherTreeWithCustomMatch(const Protobuf::Message& custom_match_config) {
     xds::type::matcher::v3::Matcher matcher;
     auto* inner_matcher = matcher.mutable_matcher_list()->add_matchers();
     auto* single_predicate = inner_matcher->mutable_predicate()->mutable_single_predicate();
@@ -110,7 +120,7 @@ public:
         single_predicate->mutable_input()->mutable_typed_config()->PackFrom(cel_match_input);
 
     auto* custom_matcher = single_predicate->mutable_custom_match();
-    std::ignore = custom_matcher->mutable_typed_config()->PackFrom(cel_matcher);
+    std::ignore = custom_matcher->mutable_typed_config()->PackFrom(custom_match_config);
 
     xds::type::matcher::v3::Matcher::OnMatch on_match;
     std::string on_match_config = R"EOF(
@@ -599,6 +609,157 @@ TEST_F(CelMatcherTest, MixedFormatExpressions) {
   const auto result1 = matcher_tree1->match(data_);
   EXPECT_TRUE(result1.isMatch());
   EXPECT_NE(result1.action(), nullptr);
+}
+
+// CEL matcher config with CEL runtime options, using the Envoy CelMatcher type.
+class CelConfigMatcherTest : public CelMatcherTest {
+public:
+  Matcher::MatchTreeSharedPtr<Envoy::Http::HttpMatchingData>
+  buildConfigMatcherTree(const std::string& parsed_expr_config,
+                         const envoy::config::core::v3::CelExpressionConfig* cel_config) {
+    envoy::extensions::matching::input_matchers::cel::v3::CelMatcher cel_matcher;
+    ::cel::expr::ParsedExpr parsed_expr;
+    EXPECT_TRUE(Protobuf::TextFormat::ParseFromString(parsed_expr_config, &parsed_expr));
+    *cel_matcher.mutable_expr_match()->mutable_cel_expr_parsed() = parsed_expr;
+    if (cel_config != nullptr) {
+      *cel_matcher.mutable_cel_config() = *cel_config;
+    }
+    return buildMatcherTreeWithCustomMatch(cel_matcher);
+  }
+
+  void setRequestHeader(absl::string_view value) {
+    TestRequestHeaderMapImpl request_headers = default_headers_;
+    buildCustomHeader({{"x-test", std::string(value)}}, request_headers);
+    request_headers_ = request_headers;
+    data_.onRequestHeaders(request_headers_);
+  }
+
+  TestRequestHeaderMapImpl request_headers_;
+};
+
+// Each config type has its own factory.
+TEST_F(CelConfigMatcherTest, FactoryPerConfigType) {
+  using Factories = Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>;
+
+  auto* factory =
+      Factories::getFactoryByType("envoy.extensions.matching.input_matchers.cel.v3.CelMatcher");
+  ASSERT_NE(factory, nullptr);
+  EXPECT_EQ(factory->name(), "envoy.matching.matchers.cel");
+
+  auto* xds_factory = Factories::getFactoryByType("xds.type.matcher.v3.CelMatcher");
+  ASSERT_NE(xds_factory, nullptr);
+  EXPECT_EQ(xds_factory->name(), "envoy.matching.matchers.cel_matcher");
+}
+
+TEST_F(CelConfigMatcherTest, LegacyConfigIgnoresEnvoyRuntimeOptions) {
+  auto* factory = Registry::FactoryRegistry<Envoy::Matcher::InputMatcherFactory>::getFactoryByType(
+      "xds.type.matcher.v3.CelMatcher");
+  ASSERT_NE(factory, nullptr);
+  auto legacy = factory->createEmptyConfigProto();
+  ASSERT_EQ(legacy->GetTypeName(), "xds.type.matcher.v3.CelMatcher");
+
+  envoy::extensions::matching::input_matchers::cel::v3::CelMatcher config;
+  ASSERT_TRUE(Protobuf::TextFormat::ParseFromString(
+      RequestHeaderStringConcatCelString, config.mutable_expr_match()->mutable_cel_expr_parsed()));
+  config.mutable_cel_config()->set_enable_string_concat(true);
+  std::string serialized_config;
+  ASSERT_TRUE(config.SerializeToString(&serialized_config));
+  ASSERT_TRUE(legacy->ParseFromString(serialized_config));
+
+  auto matcher_tree = buildMatcherTreeWithCustomMatch(*legacy);
+  setRequestHeader("ab");
+  EXPECT_THAT(matcher_tree->match(data_), HasNoMatch());
+}
+
+TEST_F(CelConfigMatcherTest, TypedStructRespectsInnerType) {
+  xds::type::v3::TypedStruct typed_struct;
+  typed_struct.set_type_url(
+      "type.googleapis.com/envoy.extensions.matching.input_matchers.cel.v3.CelMatcher");
+  envoy::extensions::matching::input_matchers::cel::v3::CelMatcher cel_matcher;
+  ::cel::expr::ParsedExpr parsed_expr;
+  ASSERT_TRUE(
+      Protobuf::TextFormat::ParseFromString(RequestHeaderStringConcatCelString, &parsed_expr));
+  *cel_matcher.mutable_expr_match()->mutable_cel_expr_parsed() = parsed_expr;
+  cel_matcher.mutable_cel_config()->set_enable_string_concat(true);
+  MessageUtil::jsonConvert(cel_matcher, *typed_struct.mutable_value());
+  auto matcher_tree = buildMatcherTreeWithCustomMatch(typed_struct);
+
+  setRequestHeader("ab");
+  EXPECT_THAT(matcher_tree->match(data_), HasStringAction("match!!"));
+
+  // The same payload contains an unknown field under the legacy xDS type.
+  typed_struct.set_type_url("type.googleapis.com/xds.type.matcher.v3.CelMatcher");
+  EXPECT_THROW_WITH_REGEX(buildMatcherTreeWithCustomMatch(typed_struct), EnvoyException,
+                          "cel_config|celConfig");
+}
+
+TEST_F(CelConfigMatcherTest, StringConcatEnabled) {
+  envoy::config::core::v3::CelExpressionConfig cel_config;
+  cel_config.set_enable_string_concat(true);
+  auto matcher_tree = buildConfigMatcherTree(RequestHeaderStringConcatCelString, &cel_config);
+
+  setRequestHeader("ab");
+  EXPECT_THAT(matcher_tree->match(data_), HasStringAction("match!!"));
+}
+
+TEST_F(CelConfigMatcherTest, StringConcatEnabledNotMatched) {
+  envoy::config::core::v3::CelExpressionConfig cel_config;
+  cel_config.set_enable_string_concat(true);
+  auto matcher_tree = buildConfigMatcherTree(RequestHeaderStringConcatCelString, &cel_config);
+
+  setRequestHeader("ba");
+  EXPECT_THAT(matcher_tree->match(data_), HasNoMatch());
+}
+
+// Without cel_config, string concatenation is not available, the same as with
+// xds.type.matcher.v3.CelMatcher: evaluation fails and the matcher does not match.
+TEST_F(CelConfigMatcherTest, StringConcatDisabledByDefault) {
+  auto matcher_tree = buildConfigMatcherTree(RequestHeaderStringConcatCelString, nullptr);
+
+  setRequestHeader("ab");
+  EXPECT_THAT(matcher_tree->match(data_), HasNoMatch());
+}
+
+TEST_F(CelConfigMatcherTest, StringConcatDisabledInConfig) {
+  envoy::config::core::v3::CelExpressionConfig cel_config;
+  cel_config.set_enable_string_concat(false);
+  auto matcher_tree = buildConfigMatcherTree(RequestHeaderStringConcatCelString, &cel_config);
+
+  setRequestHeader("ab");
+  EXPECT_THAT(matcher_tree->match(data_), HasNoMatch());
+}
+
+TEST_F(CelConfigMatcherTest, StringFunctionsEnabled) {
+  envoy::config::core::v3::CelExpressionConfig cel_config;
+  cel_config.set_enable_string_functions(true);
+  auto matcher_tree = buildConfigMatcherTree(RequestHeaderLowerAsciiCelString, &cel_config);
+
+  setRequestHeader("STAGING");
+  EXPECT_THAT(matcher_tree->match(data_), HasStringAction("match!!"));
+}
+
+// Without cel_config, the string extension functions are not registered, so an expression that
+// calls one is rejected when the matcher is created.
+TEST_F(CelConfigMatcherTest, StringFunctionsDisabledByDefault) {
+  EXPECT_THROW_WITH_REGEX(buildConfigMatcherTree(RequestHeaderLowerAsciiCelString, nullptr),
+                          EnvoyException, ".*No overload found.*lowerAscii.*");
+}
+
+// An expression that does not use the optional functions works without cel_config.
+TEST_F(CelConfigMatcherTest, NoCelConfig) {
+  auto matcher_tree = buildConfigMatcherTree(RequestHeaderEqualsCelString, nullptr);
+
+  setRequestHeader("ab");
+  EXPECT_THAT(matcher_tree->match(data_), HasStringAction("match!!"));
+}
+
+TEST_F(CelConfigMatcherTest, NoCelExpression) {
+  envoy::extensions::matching::input_matchers::cel::v3::CelMatcher cel_matcher;
+  // expr_match is present but holds no expression.
+  cel_matcher.mutable_expr_match();
+  cel_matcher.mutable_cel_config()->set_enable_string_concat(true);
+  EXPECT_THROW_WITH_REGEX(buildMatcherTreeWithCustomMatch(cel_matcher), EnvoyException,
+                          ".*CEL expression not set.*");
 }
 
 } // namespace CelMatcher

@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package envoy.extensions.matching.input_matchers.cel.v3;
+
+import "envoy/config/core/v3/cel.proto";
+
+import "xds/type/v3/cel.proto";
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.matching.input_matchers.cel.v3";
+option java_outer_classname = "CelProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/matching/input_matchers/cel/v3;celv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+
+// [#protodoc-title: CEL input matcher]
+// [#extension: envoy.matching.matchers.cel]
+
+// Matches when a CEL expression evaluates to ``true``. Use it with the
+// :ref:`HttpAttributesCelMatchInput <envoy_v3_api_msg_.xds.type.matcher.v3.HttpAttributesCelMatchInput>`
+// input.
+//
+// It works like :ref:`CelMatcher <envoy_v3_api_msg_.xds.type.matcher.v3.CelMatcher>`, and also
+// lets you set the CEL runtime options for the expression with ``cel_config``. To move from
+// ``xds.type.matcher.v3.CelMatcher``, change the type URL and keep the same field values.
+message CelMatcher {
+  // The parsed or checked CEL expression to evaluate. The matcher matches only when the
+  // expression evaluates to the boolean ``true``. Any other result, including an evaluation
+  // error, is treated as no match.
+  xds.type.v3.CelExpression expr_match = 1 [(validate.rules).message = {required: true}];
+
+  // Free-form description of the CEL expression, for example the original expression text,
+  // used only to help with debugging.
+  string description = 2;
+
+  // CEL runtime options for this expression. Use this to allow string concatenation with ``+``,
+  // the ``string()`` conversion, or the ``replace``, ``split``, ``lowerAscii`` and
+  // ``upperAscii`` string functions. See
+  // :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>`.
+  //
+  // If not set, all of these options are disabled, the same as for
+  // ``xds.type.matcher.v3.CelMatcher``.
+  config.core.v3.CelExpressionConfig cel_config = 3;
+}

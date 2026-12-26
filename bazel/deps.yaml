@@ -184,6 +184,7 @@ cel-cpp:
   - envoy.stat_sinks.wasm
   - envoy.formatter.cel
   - envoy.matching.inputs.cel_data_input
+  - envoy.matching.matchers.cel
   - envoy.matching.matchers.cel_matcher
   - envoy.tracers.opentelemetry
   - envoy.tracers.opentelemetry.samplers.cel
@@ -327,6 +328,7 @@ flatbuffers:
   - envoy.http.ext_proc.processing_request_modifiers.mapped_attribute_builder
   - envoy.stat_sinks.wasm
   - envoy.matching.inputs.cel_data_input
+  - envoy.matching.matchers.cel
   - envoy.matching.matchers.cel_matcher
   - envoy.filters.network.ext_proc
   - envoy.tracers.opentelemetry
