@@ -228,6 +228,11 @@ public:
   virtual SysCallIntResult unlink(const char* pathname) const PURE;
 
   /**
+   * @see man 2 flock
+   */
+  virtual SysCallIntResult flock(os_fd_t fd, int operation) const PURE;
+
+  /**
    * @see man 2 unlink
    */
   virtual SysCallIntResult linkat(os_fd_t olddirfd, const char* oldpath, os_fd_t newdirfd,

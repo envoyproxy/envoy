@@ -325,6 +325,8 @@ SysCallIntResult OsSysCallsImpl::unlink(const char* pathname) const {
   return {rc, rc != -1 ? 0 : ::WSAGetLastError()};
 }
 
+SysCallIntResult OsSysCallsImpl::flock(os_fd_t, int) const { PANIC("not implemented"); }
+
 SysCallIntResult OsSysCallsImpl::linkat(os_fd_t olddirfd, const char* oldpath, os_fd_t newdirfd,
                                         const char* newpath, int flags) const {
   PANIC("not implemented");

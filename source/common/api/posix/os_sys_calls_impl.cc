@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -315,6 +316,11 @@ SysCallIntResult OsSysCallsImpl::open(const char* pathname, int flags, mode_t mo
 
 SysCallIntResult OsSysCallsImpl::unlink(const char* pathname) const {
   const int rc = ::unlink(pathname);
+  return {rc, rc != -1 ? 0 : errno};
+}
+
+SysCallIntResult OsSysCallsImpl::flock(os_fd_t fd, int operation) const {
+  const int rc = ::flock(fd, operation);
   return {rc, rc != -1 ? 0 : errno};
 }
 

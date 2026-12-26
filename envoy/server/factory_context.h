@@ -49,6 +49,9 @@ class Engine;
 }
 
 namespace Server {
+
+class HotRestart;
+
 namespace Configuration {
 
 /**
@@ -208,6 +211,11 @@ public:
    * @return DrainManager& the server-wide drain manager.
    */
   virtual Envoy::Server::DrainManager& drainManager() PURE;
+
+  /**
+   * @return HotRestart& the hot restart implementation of the server.
+   */
+  virtual Envoy::Server::HotRestart& hotRestart() PURE;
 
   /**
    * @return StatsConfig& the servers stats configuration.
