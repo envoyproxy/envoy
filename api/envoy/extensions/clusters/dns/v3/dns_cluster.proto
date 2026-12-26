@@ -22,7 +22,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // Configuration for DNS discovery clusters.
 // [#extension: envoy.clusters.dns]
 
-// [#next-free-field: 12]
+// [#next-free-field: 13]
 message DnsCluster {
   message RefreshRate {
     // Specifies the base interval between refreshes. This parameter is required and must be greater
@@ -110,4 +110,18 @@ message DnsCluster {
   // so that connections to addresses that are no longer resolved are drained as well.
   // Defaults to true.
   google.protobuf.BoolValue skip_draining_on_resolution = 11;
+
+  // If set, a strict DNS endpoint keeps its hosts through DNS resolutions that complete with no
+  // addresses, such as an NXDOMAIN or a NODATA answer from c-ares, until this much time has passed
+  // since the first of them. The first such resolution after that removes the hosts by the host
+  // removal rules, and a resolution that returns addresses ends the hold. If unset, the first such
+  // resolution removes the hosts by the same rules. A failed resolution keeps the hosts whether or
+  // not this is set. It is ignored, with a warning when the cluster is created, when
+  // :ref:`all_addresses_in_single_endpoint <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.all_addresses_in_single_endpoint>`
+  // is true, which selects logical DNS, or when
+  // ``envoy.reloadable_features.enable_new_dns_implementation`` is false. It must be at least 1ms.
+  // See
+  // :ref:`DNS answers with no addresses <arch_overview_service_discovery_dns_empty_response_hold>`.
+  google.protobuf.Duration empty_response_hold_time = 12
+      [(validate.rules).duration = {gte {nanos: 1000000}}];
 }
