@@ -11,6 +11,7 @@
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/listener/v3/udp_listener_config.pb.h"
 #include "envoy/network/connection.h"
+#include "envoy/network/connection_handler.h"
 #include "envoy/network/drain_decision.h"
 #include "envoy/network/filter.h"
 #include "envoy/network/listen_socket.h"
@@ -485,6 +486,20 @@ public:
               ());
 };
 
+class MockActiveUdpListenerFactory : public ActiveUdpListenerFactory {
+public:
+  MockActiveUdpListenerFactory();
+  ~MockActiveUdpListenerFactory() override;
+
+  MOCK_METHOD(ConnectionHandler::ActiveUdpListenerPtr, createActiveUdpListener,
+              (Runtime::Loader&, uint32_t, UdpConnectionHandler&, SocketSharedPtr&&,
+               Event::Dispatcher&, ListenerConfig&));
+  MOCK_METHOD(bool, isTransportConnectionless, (), (const));
+  MOCK_METHOD(const Socket::OptionsSharedPtr&, socketOptions, (), (const));
+  MOCK_METHOD(absl::Status, initializeWorkerRouting, (absl::Span<const ListenSocketFactoryPtr>));
+  MOCK_METHOD(uint32_t, selectForwardedPacketWorker, (const Buffer::Instance&, uint32_t), (const));
+};
+
 class MockUdpListenerConfig : public UdpListenerConfig {
 public:
   MockUdpListenerConfig(uint32_t concurrency = 1);
@@ -496,6 +511,7 @@ public:
   MOCK_METHOD(UdpListenerWorkerRouter&, listenerWorkerRouter, (const Network::Address::Instance&));
   MOCK_METHOD(const envoy::config::listener::v3::UdpListenerConfig&, config, ());
 
+  testing::NiceMock<MockActiveUdpListenerFactory> listener_factory_;
   UdpListenerWorkerRouterPtr udp_listener_worker_router_;
   envoy::config::listener::v3::UdpListenerConfig config_;
 };

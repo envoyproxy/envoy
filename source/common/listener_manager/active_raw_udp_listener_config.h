@@ -19,6 +19,10 @@ public:
   absl::Status initializeWorkerRouting(absl::Span<const Network::ListenSocketFactoryPtr>) override {
     return absl::OkStatus();
   }
+  uint32_t selectForwardedPacketWorker(const Buffer::Instance&,
+                                       uint32_t parent_worker_index) const override {
+    return parent_worker_index;
+  }
 
 private:
   const uint32_t concurrency_;
