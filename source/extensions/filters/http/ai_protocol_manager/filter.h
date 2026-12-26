@@ -165,10 +165,11 @@ private:
 // Feeding first also fails a malformed payload the moment the bad byte arrives,
 // not after the whole upload.
 //
-// Request processing only holds unframed HTTP JSON payloads (`application/json`
-// or a `+json` suffix, excluding gRPC, gRPC-Web, Connect streaming, upgrades,
-// and CONNECT); all other requests pass through untouched on every route. Eligible
-// JSON requests run in one of three modes (RequestMode):
+// Request processing only holds unencoded, unframed HTTP JSON payloads
+// (`application/json` or a `+json` suffix, excluding gRPC, gRPC-Web, Connect
+// streaming, `application/stream+json`, upgrades, CONNECT, and non-identity
+// `Content-Encoding`); all other requests pass through untouched on every
+// route. Eligible JSON requests run in one of three modes (RequestMode):
 // - Strict: a route naming a wire API (`request.llm_protocol`) or a filter
 //   ahead naming `envoy.ai.llm_protocol.request` in filter state. Malformed
 //   JSON is rejected with a 400 so Envoy and the backend cannot read the same
