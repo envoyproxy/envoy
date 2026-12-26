@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -10,6 +11,7 @@
 #include "test/common/buffer/utility.h"
 #include "test/mocks/api/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -595,6 +597,250 @@ TEST_F(OwnedImplTest, MoveDrainTrackersWhenCopying) {
   EXPECT_CALL(done, Call());
   buffer1.drain(1);
   done.Call();
+}
+
+TEST_F(OwnedImplTest, MoveSparseSlicesCoalesces) {
+  // Simulate a body buffered from many small reads: each read commits 1KiB into a 16KiB
+  // slice. Moving those slices into the destination buffer must copy and pack the data
+  // rather than retaining one mostly-empty 16KiB slice per read.
+  Buffer::OwnedImpl buffer;
+  std::string expected;
+  for (int i = 0; i < 16; i++) {
+    Buffer::OwnedImpl read_buffer;
+    auto reservation = read_buffer.reserveForRead();
+    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 1024, static_cast<char>('a' + i));
+    reservation.commit(1024);
+    expectSlices({{1024, 15360, 16384}}, read_buffer);
+    expected.append(1024, static_cast<char>('a' + i));
+    buffer.move(read_buffer);
+    EXPECT_EQ(0, read_buffer.length());
+  }
+  EXPECT_EQ(16384, buffer.length());
+  // The first slice moves into the empty destination as-is (zero-copy pass-through); the
+  // remaining reads pack into its unused space instead of retaining a slice each.
+  expectSlices({{16384, 0, 16384}}, buffer);
+  EXPECT_EQ(expected, buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveDenseSliceTransfersOwnership) {
+  // A read slice that is at least a quarter full is moved as-is even when the destination's last
+  // slice has room for it, while one byte less is copied. The first slice moves into the empty
+  // destination as-is, giving the later slices a destination tail with room.
+  Buffer::OwnedImpl buffer;
+  for (const uint64_t size : {1024, 4095, 4096}) {
+    Buffer::OwnedImpl read_buffer;
+    auto reservation = read_buffer.reserveForRead();
+    std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), size, 'x');
+    reservation.commit(size);
+    buffer.move(read_buffer);
+  }
+  EXPECT_EQ(1024 + 4095 + 4096, buffer.length());
+  expectSlices({{5119, 11265, 16384}, {4096, 12288, 16384}}, buffer);
+  EXPECT_EQ(std::string(1024 + 4095 + 4096, 'x'), buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveSliceBelowCapacityFloorTransfersOwnership) {
+  // A slice below the read-sized capacity floor keeps its move semantics even when it is
+  // sparse and the destination's last slice has room for it.
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+  expectSlices({{1024, 3072, 4096}}, buffer);
+
+  Buffer::OwnedImpl source;
+  source.add(std::string(600, 'x'));
+  expectSlices({{600, 3496, 4096}}, source);
+
+  buffer.move(source);
+  EXPECT_EQ(1624, buffer.length());
+  expectSlices({{1024, 3072, 4096}, {600, 3496, 4096}}, buffer);
+}
+
+// Fills `buffer` with one sparse read slice: 1KiB of data in a 16KiB slice.
+void makeSparseReadBuffer(Buffer::OwnedImpl& buffer, char fill = 'x') {
+  auto reservation = buffer.reserveForRead();
+  std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 1024, fill);
+  reservation.commit(1024);
+}
+
+class TestMemoryAccount : public BufferMemoryAccount {
+public:
+  void charge(uint64_t amount) override { balance_ += amount; }
+  void credit(uint64_t amount) override { balance_ -= amount; }
+  void clearDownstream() override {}
+  void resetDownstream() override {}
+  uint64_t balance_ = 0;
+};
+
+TEST_F(OwnedImplTest, MoveSparseSliceIntoEmptyTransfersOwnership) {
+  // Pass-through moves into an empty destination stay zero-copy even for sparse slices.
+  Buffer::OwnedImpl read_buffer;
+  makeSparseReadBuffer(read_buffer);
+  Buffer::OwnedImpl buffer;
+  buffer.move(read_buffer);
+  EXPECT_EQ(1024, buffer.length());
+  expectSlices({{1024, 15360, 16384}}, buffer);
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceDrainTracker) {
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+
+  Buffer::OwnedImpl read_buffer;
+  makeSparseReadBuffer(read_buffer);
+  testing::MockFunction<void()> tracker;
+  read_buffer.addDrainTracker(tracker.AsStdFunction());
+
+  buffer.move(read_buffer);
+  expectSlices({{2048, 2048, 4096}}, buffer);
+
+  // The tracker transferred to the destination slice and fires only once the packed
+  // data has drained.
+  buffer.drain(1024);
+  EXPECT_CALL(tracker, Call());
+  buffer.drain(1024);
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceMemoryAccounting) {
+  auto dest_account = std::make_shared<TestMemoryAccount>();
+  auto source_account = std::make_shared<TestMemoryAccount>();
+
+  Buffer::OwnedImpl buffer(dest_account);
+  buffer.add(std::string(1024, 'a'));
+  EXPECT_EQ(4096, dest_account->balance_);
+
+  Buffer::OwnedImpl read_buffer(source_account);
+  makeSparseReadBuffer(read_buffer);
+  EXPECT_EQ(16384, source_account->balance_);
+
+  buffer.move(read_buffer);
+  // The sparse slice was packed into the existing destination slice: the source account
+  // is credited for the freed 16KiB slice and the destination account is unchanged.
+  EXPECT_EQ(0, source_account->balance_);
+  EXPECT_EQ(4096, dest_account->balance_);
+
+  buffer.drain(buffer.length());
+  EXPECT_EQ(0, dest_account->balance_);
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceWithLength) {
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+
+  Buffer::OwnedImpl read_buffer;
+  makeSparseReadBuffer(read_buffer);
+  buffer.move(read_buffer, 1024);
+  EXPECT_EQ(0, read_buffer.length());
+  expectSlices({{2048, 2048, 4096}}, buffer);
+  EXPECT_EQ(std::string(1024, 'a') + std::string(1024, 'x'), buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceWithLengthResetTrackersAndAccounting) {
+  auto source_account = std::make_shared<TestMemoryAccount>();
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+
+  Buffer::OwnedImpl read_buffer(source_account);
+  makeSparseReadBuffer(read_buffer);
+  testing::MockFunction<void()> tracker;
+  read_buffer.addDrainTracker(tracker.AsStdFunction());
+  EXPECT_EQ(16384, source_account->balance_);
+
+  // With reset, the tracker fires and the charge is credited during the move, while the
+  // data still packs into the destination slice.
+  EXPECT_CALL(tracker, Call());
+  buffer.move(read_buffer, 1024, /*reset_drain_trackers_and_accounting=*/true);
+  EXPECT_EQ(0, source_account->balance_);
+  expectSlices({{2048, 2048, 4096}}, buffer);
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceIntoPartiallyFullDestination) {
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(3000, 'a'));
+  expectSlices({{3000, 1096, 4096}}, buffer);
+
+  Buffer::OwnedImpl read_buffer;
+  makeSparseReadBuffer(read_buffer);
+  buffer.move(read_buffer);
+  expectSlices({{4024, 72, 4096}}, buffer);
+  EXPECT_EQ(std::string(3000, 'a') + std::string(1024, 'x'), buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceWhenDestinationTailTooSmall) {
+  // When the destination's last slice cannot hold the sparse data, ownership transfers
+  // as before, bounding the slack to that one tail slice.
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(3500, 'a'));
+
+  Buffer::OwnedImpl read_buffer;
+  makeSparseReadBuffer(read_buffer);
+  buffer.move(read_buffer);
+  expectSlices({{3500, 596, 4096}, {1024, 15360, 16384}}, buffer);
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceRuntimeGuardDisabled) {
+  TestScopedStaticReloadableFeaturesRuntime scoped_runtime(
+      {{"buffer_coalesce_sparse_slices", false}});
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+
+  Buffer::OwnedImpl read_buffer;
+  makeSparseReadBuffer(read_buffer);
+  buffer.move(read_buffer);
+  expectSlices({{1024, 3072, 4096}, {1024, 15360, 16384}}, buffer);
+}
+
+TEST_F(OwnedImplTest, MoveSmallSliceRuntimeGuardDisabledStillCoalesces) {
+  // The runtime guard only gates the sparse-slice path: a slice under CopyThreshold
+  // still copies into a non-empty destination with room when the guard is disabled.
+  TestScopedStaticReloadableFeaturesRuntime scoped_runtime(
+      {{"buffer_coalesce_sparse_slices", false}});
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+
+  Buffer::OwnedImpl source;
+  source.add(std::string(100, 'x'));
+  buffer.move(source);
+  EXPECT_EQ(1124, buffer.length());
+  expectSlices({{1124, 2972, 4096}}, buffer);
+  EXPECT_EQ(std::string(1024, 'a') + std::string(100, 'x'), buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveFrontDrainedSparseReadSliceCoalesces) {
+  // Sparseness is judged against the slice's full capacity, including space drained
+  // from the front: this slice holds 1KiB in a 16KiB allocation even though only
+  // 13312 bytes remain from the data start to the end of the allocation.
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+
+  Buffer::OwnedImpl read_buffer;
+  auto reservation = read_buffer.reserveForRead();
+  std::fill_n(static_cast<char*>(reservation.slices()[0].mem_), 4096, 'x');
+  reservation.commit(4096);
+  read_buffer.drain(3072);
+  expectSlices({{1024, 12288, 16384}}, read_buffer);
+
+  buffer.move(read_buffer);
+  EXPECT_EQ(2048, buffer.length());
+  expectSlices({{2048, 2048, 4096}}, buffer);
+  EXPECT_EQ(std::string(1024, 'a') + std::string(1024, 'x'), buffer.toString());
+}
+
+TEST_F(OwnedImplTest, MoveSparseSliceBelowReadSizedFloorTransfersOwnership) {
+  // A sparse 12KiB slice is below the 16KiB capacity floor, so it keeps its move
+  // semantics even though its data occupies less than a quarter of its capacity.
+  Buffer::OwnedImpl buffer;
+  buffer.add(std::string(1024, 'a'));
+  expectSlices({{1024, 3072, 4096}}, buffer);
+
+  Buffer::OwnedImpl source;
+  source.add(std::string(9000, 'x'));
+  source.drain(7976);
+  expectSlices({{1024, 3288, 12288}}, source);
+
+  buffer.move(source);
+  EXPECT_EQ(2048, buffer.length());
+  expectSlices({{1024, 3072, 4096}, {1024, 3288, 12288}}, buffer);
+  EXPECT_EQ(std::string(1024, 'a') + std::string(1024, 'x'), buffer.toString());
 }
 
 TEST_F(OwnedImplTest, PartialMoveDrainTrackers) {

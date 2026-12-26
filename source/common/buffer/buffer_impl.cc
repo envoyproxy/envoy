@@ -5,6 +5,7 @@
 #include <string>
 
 #include "source/common/common/assert.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/container/fixed_array.h"
 #include "event2/buffer.h"
@@ -17,6 +18,20 @@ namespace {
 // TODO(yanavlasov): This may not be optimal for all hardware configurations or traffic patterns and
 // may need to be configurable in the future.
 constexpr uint64_t CopyThreshold = 512;
+
+// A large slice whose data occupies less than 1/SparseSliceDenominator of its capacity is
+// copied into the destination buffer instead of being moved as-is when buffers are merged.
+// Without this, a body buffered from many small reads retains one mostly-empty slice per
+// read (for example 512 bytes of data in a 16KiB slice), so retained capacity can reach
+// ~32x the data size; with it, the worst case for such slices is ~4x. The capacity floor
+// limits this to slices at least as large as a default read slice -- typically socket
+// reads, though any owned slice that large qualifies (for example a large add() that was
+// later drained). Smaller slices keep their existing move semantics, including memory
+// account attribution, and can retain up to nearly 12KiB of slack.
+// TODO(yiyunyao1102): Consider extending this to page-sized (4KiB) slices, which the
+// capacity floor skips and which can still retain up to ~8x their data size.
+// See https://github.com/envoyproxy/envoy/issues/50268.
+constexpr uint64_t SparseSliceDenominator = 4;
 } // namespace
 
 thread_local absl::InlinedVector<Slice::StoragePtr,
@@ -322,14 +337,28 @@ void* OwnedImpl::linearize(uint32_t size) {
 
 void OwnedImpl::coalesceOrAddSlice(Slice&& other_slice) {
   const uint64_t slice_size = other_slice.dataSize();
-  // The `other_slice` content can be coalesced into the existing slice IFF:
+  // The `other_slice` content is copied into this buffer instead of taking ownership of the
+  // slice IFF:
   // 1. The `other_slice` can be coalesced. Immutable slices can not be safely coalesced because
   // their destructors can be arbitrary global side effects.
   // 2. There are existing slices;
-  // 3. The `other_slice` content length is under the CopyThreshold;
-  // 4. There is enough unused space in the existing slice to accommodate the `other_slice` content.
-  if (other_slice.canCoalesce() && !slices_.empty() && slice_size < CopyThreshold &&
-      slices_.back().reservableSize() >= slice_size) {
+  // 3. There is enough unused space in the existing last slice to accommodate it;
+  // 4. Either the content length is under the CopyThreshold, or the slice is sparse
+  // (at least read-sized, with data occupying less than 1/SparseSliceDenominator of its
+  // capacity) and the runtime guard is enabled, in which case retaining the slice would
+  // hold far more memory than the data it contains. The guard is read last so that moves
+  // which cannot use it do not pay the lookup.
+  // Keeping the non-empty requirement preserves zero-copy pass-through moves into an empty
+  // destination; subsequent small reads pack into the first slice's remaining space. Slices
+  // at or above the sparse cut (for example 4KiB in a 16KiB slice) still retain up to
+  // ~SparseSliceDenominator times their data size.
+  if (other_slice.canCoalesce() && !slices_.empty() &&
+      slices_.back().reservableSize() >= slice_size &&
+      (slice_size < CopyThreshold ||
+       (other_slice.capacity() >= Slice::default_slice_size_ &&
+        slice_size * SparseSliceDenominator < other_slice.capacity() &&
+        ENVOY_RUNTIME_FEATURE_ENABLED(
+            "envoy.reloadable_features.buffer_coalesce_sparse_slices")))) {
     // Copy content of the `other_slice`. The `move` methods which call this method effectively
     // drain the source buffer.
     addImpl(other_slice.data(), slice_size);
