@@ -1106,6 +1106,10 @@ void PrioritySetImpl::batchHostUpdate(BatchUpdateCb& callback) {
   // We wrap the update call with a lambda that tracks all the hosts that have been added/removed.
   callback.batchUpdate(scope);
 
+  if (!scope.hasUpdates()) {
+    return;
+  }
+
   // Now that all the updates have been complete, we can compute the diff.
   HostVector net_hosts_added = filterHosts(scope.all_hosts_added_, scope.all_hosts_removed_);
   HostVector net_hosts_removed = filterHosts(scope.all_hosts_removed_, scope.all_hosts_added_);
