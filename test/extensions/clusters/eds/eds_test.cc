@@ -1672,6 +1672,13 @@ public:
     }
   }
 
+  // Adds a locality without any endpoint.
+  void addLocalityWithoutEndpoints(const std::string& region, uint32_t locality_weight) {
+    auto* endpoints = cluster_load_assignment_.add_endpoints();
+    endpoints->mutable_locality()->set_region(region);
+    endpoints->mutable_load_balancing_weight()->set_value(locality_weight);
+  }
+
   // Adds an endpoint in a specific zone (with empty region) for testing local-locality handling.
   void addEndpointInZone(uint32_t port, const std::string& zone, uint32_t locality_weight = 0) {
     auto* endpoints = cluster_load_assignment_.add_endpoints();
@@ -1686,6 +1693,8 @@ public:
     socket_address->set_address("1.2.3.4");
     socket_address->set_port_value(port);
   }
+
+  void resetRingHashClusterLocalityWeighted() { resetRingHashCluster(/*locality_weighted=*/true); }
 
   void resetClusterWithHealthyPanicThreshold(double panic_threshold_percent) {
     resetCluster(fmt::format(R"EOF(
@@ -1714,6 +1723,36 @@ public:
               refresh_delay: 1s
     )EOF",
                              panic_threshold_percent),
+                 Cluster::InitializePhase::Secondary);
+  }
+
+  void resetRingHashCluster(bool locality_weighted = false) {
+    const std::string common_lb_config = R"EOF(
+        common_lb_config:
+          locality_weighted_lb_config: {}
+    )EOF";
+    resetCluster(R"EOF(
+        name: name
+        connect_timeout: 0.25s
+        type: EDS
+        lb_policy: RING_HASH
+        health_checks:
+        - timeout: 1s
+          interval: 1s
+          unhealthy_threshold: 2
+          healthy_threshold: 2
+          http_health_check:
+            path: "/healthcheck"
+        eds_cluster_config:
+          service_name: fare
+          graceful_host_removal: true
+          eds_config:
+            api_config_source:
+              api_type: REST
+              cluster_names:
+              - eds
+              refresh_delay: 1s
+    )EOF" + (locality_weighted ? common_lb_config : ""),
                  Cluster::InitializePhase::Secondary);
   }
 
@@ -1953,6 +1992,90 @@ TEST_F(EdsGracefulHostRemovalTest, RemovedHostsRetainedUntilHealthyPanicThreshol
   EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
   EXPECT_EQ(2UL, hostSet(0).healthyHosts().size());
   EXPECT_EQ(2UL, hostSet(0).excludedHosts().size());
+}
+
+// Validate that once a new host in another priority is healthy, the retained hosts are removed in a
+// single batch update without redundantly rebuilding the already-updated healthy priority, and when
+// both priorities remove retained hosts, the priority with healthy hosts updates first.
+TEST_F(EdsGracefulHostRemovalTest, RetainedHostsRemovedAcrossPrioritiesInSingleBatchUpdate) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace the endpoint of priority 0 with a new endpoint in priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 1);
+  updateEndpoints();
+  ASSERT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority().size());
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
+  EXPECT_THAT(hostAddresses(1), testing::ElementsAre("1.2.3.4:81"));
+  EXPECT_TRUE(hostSet(1).healthyHosts().empty());
+
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:81"));
+  EXPECT_EQ(2UL, cluster_->info()->endpointStats().membership_healthy_.value());
+
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_TRUE(cluster_->prioritySet().batchUpdateActive());
+        EXPECT_GT(cluster_->info()->endpointStats().membership_healthy_.value(), 0UL);
+        return absl::OkStatus();
+      });
+  uint32_t member_update_calls = 0;
+  auto member_update_cb = cluster_->prioritySet().addMemberUpdateCb(
+      [&](const HostVector& hosts_added, const HostVector& hosts_removed) {
+        ++member_update_calls;
+        EXPECT_TRUE(hosts_added.empty());
+        EXPECT_EQ(1UL, hosts_removed.size());
+        return absl::OkStatus();
+      });
+  timer->invokeCallback();
+  // Priority 1 was already updated synchronously when 81 passed HC, so only priority 0 updates.
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(0));
+  EXPECT_EQ(1U, member_update_calls);
+  EXPECT_TRUE(hostSet(0).hosts().empty());
+  EXPECT_THAT(hostAddresses(1), testing::ElementsAre("1.2.3.4:81"));
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
+}
+
+// Validate that when removing retained hosts affects multiple priorities in a batch update,
+// priorities with remaining healthy hosts update before priorities left without usable hosts.
+TEST_F(EdsGracefulHostRemovalTest, RetainedHostsRemovalUpdatesHealthyPriorityFirst) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Empty priority 0 and replace 90 in priority 1 with warming 91 and 92 (warming deficit 2):
+  // priority 1 retains 90 and priority 0 retains 80 using the remaining cluster-wide deficit.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(91, 1);
+  addEndpoint(92, 1);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(retainedHostAddresses(1), testing::ElementsAre("1.2.3.4:90"));
+
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:91"));
+
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_TRUE(cluster_->prioritySet().batchUpdateActive());
+        EXPECT_GT(cluster_->info()->endpointStats().membership_healthy_.value(), 0UL);
+        return absl::OkStatus();
+      });
+  timer->invokeCallback();
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(1, 0));
+  EXPECT_TRUE(hostSet(0).hosts().empty());
+  EXPECT_THAT(hostAddresses(1), testing::ElementsAre("1.2.3.4:91", "1.2.3.4:92"));
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
 }
 
 // Validate that a retained host that fails active health checking is removed, while the other
@@ -2300,7 +2423,7 @@ TEST_F(EdsGracefulHostRemovalTest,
 }
 
 // Validate that degraded advertised endpoints do not count toward reaching healthy_panic_threshold
-// within a priority, so retained healthy hosts stay retained while
+// (either within a priority or across priorities), so retained healthy hosts stay retained while
 // other endpoints are still warming up until strictly healthy capacity reaches the threshold.
 TEST_F(EdsGracefulHostRemovalTest, DegradedAdvertisedHostsDoNotCountTowardHealthyPanicThreshold) {
   initializeCluster();
@@ -2335,6 +2458,25 @@ TEST_F(EdsGracefulHostRemovalTest, DegradedAdvertisedHostsDoNotCountTowardHealth
   EXPECT_THAT(hostAddresses(0),
               testing::ElementsAre("1.2.3.4:81", "1.2.3.4:82", "1.2.3.4:83", "1.2.3.4:84"));
   passActiveHealthCheck(findHost("1.2.3.4:84"));
+
+  // Also validate cross-priority evaluation: empty priority 0 while priority 1 has 1 degraded host
+  // (91) and 1 warming healthy host (92). Because priority 1 has 0/2 < 50% strictly healthy hosts
+  // (cluster warming deficit 2), priority 0 retains 82 and 83 until 92 becomes healthy.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(91, 1, 0, "", 0, "", envoy::config::core::v3::DEGRADED);
+  addEndpoint(92, 1);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83"));
+
+  passActiveHealthCheck(findHost("1.2.3.4:91"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83"));
+
+  passActiveHealthCheck(findHost("1.2.3.4:92"));
+  EXPECT_TRUE(timer->enabled());
+  timer->invokeCallback();
+  EXPECT_TRUE(hostSet(0).hosts().empty());
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
+  EXPECT_EQ(1UL, hostSet(1).degradedHosts().size());
 }
 
 // Validate that removed hosts are not retained when no host in the updated configuration is
@@ -2397,6 +2539,101 @@ TEST_F(EdsGracefulHostRemovalTest, RemovedHostsNotRetainedWhenNewHostHasActiveHe
   EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
 }
 
+// Validate that the retained hosts of a priority without warming hosts of its own are removed by an
+// update that makes a host in another priority healthy, which updates that priority first so that
+// the cluster always has a healthy host.
+TEST_F(EdsGracefulHostRemovalTest, RetainedHostsRemovedWhenUpdateMarksHostHealthy) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  addEndpoint(81, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Remove 80 from priority 0, add warming 82 to priority 1, and mark 81 UNHEALTHY in priority 1:
+  // priority 0 retains 80 while priority 1 is warming up and no advertised host can serve traffic.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 1);
+  addEndpoint(81, 1, 0, "", 0, "", envoy::config::core::v3::UNHEALTHY);
+  updateEndpoints();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_TRUE(hostSet(1).healthyHosts().empty());
+
+  // Mark 81 HEALTHY in priority 1 while 82 is still warming up: priority 1 updates first and
+  // priority 0 removes its retained host since the cluster now has a healthy advertised host.
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_GT(cluster_->info()->endpointStats().membership_healthy_.value(), 0UL);
+        return absl::OkStatus();
+      });
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 1);
+  addEndpoint(81, 1, 0, "", 0, "", envoy::config::core::v3::HEALTHY);
+  updateEndpoints();
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(1, 0));
+  EXPECT_TRUE(hostSet(0).hosts().empty());
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
+}
+
+// Validate that in a multi-priority fallback cluster, rotating endpoints in priority 0 retains
+// priority 0's removed hosts during warm-up until priority 0 reaches the healthy panic threshold
+// even when priority 1 has a healthy fallback host (rather than spilling traffic to priority 1),
+// and rotating priority 1's fallback endpoint retains priority 1's previous host during warm-up
+// even when priority 0 is healthy.
+TEST_F(EdsGracefulHostRemovalTest, MultiPriorityFallbackRetainsPerPriorityIndependently) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  addEndpoint(81, 0);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace priority 0's primary endpoints with warming 82, 83, and 84 while priority 1's fallback
+  // 90 stays healthy: priority 0 retains 80 and 81 until priority 0 reaches the 50% threshold.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0);
+  addEndpoint(83, 0);
+  addEndpoint(84, 0);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  EXPECT_EQ(2UL, hostSet(0).healthyHosts().size());
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
+
+  // 82 passes HC (1/3 = 33% < 50%): 80 and 81 stay retained in priority 0.
+  passActiveHealthCheck(findHost("1.2.3.4:82"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  EXPECT_EQ(3UL, hostSet(0).healthyHosts().size());
+
+  // 83 passes HC (2/3 = 66% >= 50%): 80 and 81 are removed from priority 0 while 84 is still
+  // warming up.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:83"));
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83", "1.2.3.4:84"));
+  EXPECT_EQ(2UL, hostSet(0).healthyHosts().size());
+  passActiveHealthCheck(findHost("1.2.3.4:84"));
+
+  // Now replace priority 1's fallback 90 with warming 91 while priority 0 stays healthy: priority 1
+  // retains 90 until 91 finishes warming up.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0);
+  addEndpoint(83, 0);
+  addEndpoint(84, 0);
+  addEndpoint(91, 1);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(1), testing::ElementsAre("1.2.3.4:90"));
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
+
+  passActiveHealthCheck(findHost("1.2.3.4:91"));
+  EXPECT_TRUE(timer->enabled());
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(1), testing::ElementsAre("1.2.3.4:91"));
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
+}
+
 // Validate that when a subset of endpoints in a priority is replaced and the surviving healthy
 // endpoints are below the healthy panic threshold, the removed hosts stay retained until the
 // priority reaches the healthy panic threshold.
@@ -2435,6 +2672,35 @@ TEST_F(EdsGracefulHostRemovalTest, PartialEndpointReplacementRetainsRemovedHosts
                                                      "1.2.3.4:85", "1.2.3.4:86"));
   EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
   EXPECT_EQ(3UL, hostSet(0).healthyHosts().size());
+}
+
+// Validate that a host moved to another priority is reused, and that the priority it moves to is
+// updated first since it has a healthy host, so that the cluster always has a healthy host.
+TEST_F(EdsGracefulHostRemovalTest, HostMovedToAnotherPriorityReused) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_80 = findHost("1.2.3.4:80");
+
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_GT(cluster_->info()->endpointStats().membership_healthy_.value(), 0UL);
+        return absl::OkStatus();
+      });
+  // Move 80 to priority 1, and add 81 to priority 0.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0);
+  addEndpoint(80, 1);
+  updateEndpoints();
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(1, 0));
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  ASSERT_EQ(1UL, hostSet(1).hosts().size());
+  EXPECT_EQ(host_80, hostSet(1).hosts()[0]);
+  EXPECT_EQ(host_80, findHost("1.2.3.4:80"));
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
 }
 
 // Validate that when the health check address of an endpoint changes, its host is replaced right
@@ -2499,18 +2765,19 @@ TEST_F(EdsGracefulHostRemovalTest, LocalityChangeReplacesHostImmediately) {
 }
 
 // Validate that when the locality and the health check address of an endpoint change, its host is
-// replaced right away, while the other removed hosts are retained until the new host is healthy.
+// replaced right away, while the other removed hosts are retained until the new host is healthy,
+// and keep the weight of their locality while it has no host in the configuration.
 TEST_F(EdsGracefulHostRemovalTest, LocalityAndHealthCheckAddressChangeReplacesHostImmediately) {
   initializeCluster();
-  addEndpoint(80, 0, 8000, "a");
-  addEndpoint(81, 0, 8001, "a");
+  addEndpoint(80, 0, 8000, "a", 100);
+  addEndpoint(81, 0, 8001, "a", 100);
   updateEndpoints();
   passActiveHealthCheckForAllHosts();
   const HostSharedPtr old_host_80 = findHost("1.2.3.4:80");
 
   // Move 80 to locality b with a new health check port, and remove 81.
   cluster_load_assignment_.clear_endpoints();
-  addEndpoint(80, 0, 9000, "b");
+  addEndpoint(80, 0, 9000, "b", 50);
   updateEndpoints();
   EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
@@ -2521,12 +2788,19 @@ TEST_F(EdsGracefulHostRemovalTest, LocalityAndHealthCheckAddressChangeReplacesHo
   ASSERT_EQ(2UL, hosts_per_locality.size());
   EXPECT_EQ("a", hosts_per_locality[0][0]->locality().region());
   EXPECT_EQ("b", hosts_per_locality[1][0]->locality().region());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+
+  // The weight of locality a is kept across updates while the new host is warming up.
+  updateEndpoints();
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
 
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   passActiveHealthCheck(new_host_80);
   timer->invokeCallback();
   EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
   ASSERT_EQ(1UL, hostSet(0).hostsPerLocality().get().size());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(50));
 
   // A subsequent identical update does not rebuild the cluster.
   const uint64_t update_no_rebuild = updateNoRebuildCount();
@@ -2555,6 +2829,104 @@ TEST_F(EdsGracefulHostRemovalTest, HostnameChangeReplacesHostImmediately) {
   EXPECT_EQ("bar", new_host_80->hostname());
   EXPECT_FALSE(new_host_80->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
   EXPECT_EQ(1UL, hostSet(0).degradedHosts().size());
+}
+
+// Validate that when the priority and the health check address of an endpoint change, its host is
+// replaced right away by a new host in the other priority, which then owns the address in the cross
+// priority host map.
+TEST_F(EdsGracefulHostRemovalTest, PriorityAndHealthCheckAddressChangeReplacesHostImmediately) {
+  initializeCluster();
+  addEndpoint(80, 0, 8000);
+  addEndpoint(81, 0, 8001);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr old_host_80 = findHost("1.2.3.4:80");
+
+  // Move 80 to priority 1 with a new health check port, and remove 81.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(80, 1, 9000);
+  updateEndpoints();
+  ASSERT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority().size());
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  EXPECT_THAT(hostAddresses(1), testing::ElementsAre("1.2.3.4:80"));
+  const HostSharedPtr new_host_80 = hostSet(1).hosts()[0];
+  EXPECT_NE(old_host_80, new_host_80);
+  EXPECT_EQ(new_host_80, findHost("1.2.3.4:80"));
+
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(new_host_80);
+  timer->invokeCallback();
+  EXPECT_TRUE(hostSet(0).hosts().empty());
+  EXPECT_EQ(new_host_80, findHost("1.2.3.4:80"));
+}
+
+// Validate that when a host is replaced by a new host in another priority while a priority has a
+// healthy host, the priority with the healthy host is updated first (so the cluster always has a
+// healthy host) and the new host still owns the address in the cross priority host map.
+TEST_F(EdsGracefulHostRemovalTest, HostReplacedInAnotherPriorityOwnsAddress) {
+  initializeCluster();
+  addEndpoint(80, 0, 8000);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_GT(cluster_->info()->endpointStats().membership_healthy_.value(), 0UL);
+        return absl::OkStatus();
+      });
+  // Move 80 to priority 1 with a new health check port, and add 81 to priority 0. Priority 1 has a
+  // healthy host after the update, so priority 1 updates before priority 0.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0);
+  addEndpoint(80, 1, 9000);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(1, 0));
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  EXPECT_THAT(hostAddresses(1), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:90"));
+  const HostSharedPtr new_host_80 = hostSet(1).hosts()[0];
+  EXPECT_EQ(9000U, new_host_80->healthCheckAddress()->ip()->port());
+  EXPECT_EQ(new_host_80, findHost("1.2.3.4:80"));
+}
+
+// Validate that when a host (including a retained host) in priority 1 is replaced by a new host
+// with the same address in priority 0, the new host in priority 0 owns the address in the cross
+// priority host map even though priority 0 updates before priority 1 removes the old host.
+TEST_F(EdsGracefulHostRemovalTest, RetainedHostReplacedInHigherPriorityOwnsAddress) {
+  initializeCluster();
+  addEndpoint(80, 1, 8000);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr old_host_80 = findHost("1.2.3.4:80");
+
+  // Replace 80 in priority 1 with warming 81 so 80 is retained with PENDING_DYNAMIC_REMOVAL in
+  // priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 1);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(1), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_EQ(old_host_80, findHost("1.2.3.4:80"));
+
+  // Re-add 80 in priority 0 with a new health check port while 81 is still warming in priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(80, 0, 9000);
+  addEndpoint(81, 1);
+  updateEndpoints();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(hostAddresses(1), testing::ElementsAre("1.2.3.4:81"));
+  const HostSharedPtr new_host_80 = hostSet(0).hosts()[0];
+  EXPECT_NE(old_host_80, new_host_80);
+  EXPECT_EQ(9000U, new_host_80->healthCheckAddress()->ip()->port());
+  EXPECT_EQ(new_host_80, findHost("1.2.3.4:80"));
+
+  // Subsequent updates reuse new_host_80 in priority 0 rather than recreating it from scratch.
+  updateEndpoints();
+  EXPECT_EQ(new_host_80, hostSet(0).hosts()[0]);
+  EXPECT_EQ(new_host_80, findHost("1.2.3.4:80"));
 }
 
 // Validate that when a retained host is added back, it is reused.
@@ -2602,6 +2974,143 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedHostAddedBackWithNewHealthCheckAddres
   EXPECT_TRUE(hostSet(0).healthyHosts().empty());
 }
 
+// Validate that when a retained host is added back without any other change to its priority, the
+// priority is still rebuilt, so that its locality weights reflect the configuration again.
+TEST_F(EdsGracefulHostRemovalTest, RetainedHostAddedBackUpdatesLocalityWeights) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_80 = findHost("1.2.3.4:80");
+
+  // Replace 80 with 81 in priority 1: 80 is retained in priority 0 with the weight of its locality.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 1, 0, "a", 100);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100));
+
+  // Add 80 back without a locality weight.
+  addEndpoint(80, 0, 0, "a");
+  const uint64_t update_no_rebuild = updateNoRebuildCount();
+  updateEndpoints();
+  EXPECT_EQ(update_no_rebuild, updateNoRebuildCount());
+  ASSERT_EQ(1UL, hostSet(0).hosts().size());
+  EXPECT_EQ(host_80, hostSet(0).hosts()[0]);
+  EXPECT_FALSE(host_80->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(0));
+}
+
+// Validate that a locality with retained hosts whose updated configuration assigns a non-zero
+// weight uses that updated configured weight, whereas a locality with retained hosts whose updated
+// weight is missing or zero preserves its previous non-zero weight until retention ends.
+TEST_F(EdsGracefulHostRemovalTest, LocalityWeightFromConfigurationForLocalitiesWithHosts) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  addEndpoint(90, 0, 0, "b", 100);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace 80 with 81 in locality a, which loses its weight, and replace 90 with warming 91 and
+  // 92 in locality b (routable warming deficit 2) with a new weight of 50. While 80 and 90 are
+  // retained, locality a preserves its previous non-zero weight 100 and locality b uses its
+  // updated non-zero weight 50.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "a");
+  addEndpoint(91, 0, 0, "b", 50);
+  addEndpoint(92, 0, 0, "b", 50);
+  updateEndpoints();
+  EXPECT_EQ(5UL, hostSet(0).hosts().size());
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+
+  // Once 91 in routable locality b passes active health checking (1/2 = 50% >= 50%), retained
+  // hosts 80 and 90 are removed and locality a's configured weight of 0 takes effect.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:91"));
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81", "1.2.3.4:91", "1.2.3.4:92"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(0, 50));
+}
+
+// Validate that when all the hosts of a priority are replaced by hosts warming up in another
+// priority, the retained hosts keep the weights of their localities, even though the updated
+// configuration has no locality weights for their priority.
+TEST_F(EdsGracefulHostRemovalTest, LocalityWeightsKeptWhenAllHostsOfPriorityRetained) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 80);
+  addEndpoint(90, 0, 0, "b", 20);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 1, 0, "a", 80);
+  addEndpoint(91, 1, 0, "b", 20);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:90"));
+  EXPECT_EQ(2UL, hostSet(0).healthyHosts().size());
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(80, 20));
+}
+
+// Validate that the hosts of a priority that is not present in the updated configuration anymore
+// are retained along with the weights of their localities.
+TEST_F(EdsGracefulHostRemovalTest, HostsOfPriorityRemovedFromConfigurationRetained) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 80);
+  addEndpoint(90, 1, 0, "b", 20);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace 80 with warming 81 and 82 in priority 0 (warming deficit 2), and remove priority 1
+  // from the configuration: priority 0 retains 80 and priority 1 retains 90 along with its
+  // locality weight using the remaining cluster-wide warming deficit.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "a", 80);
+  addEndpoint(82, 0, 0, "a", 80);
+  updateEndpoints();
+  ASSERT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority().size());
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(hostAddresses(1), testing::ElementsAre("1.2.3.4:90"));
+  EXPECT_THAT(retainedHostAddresses(1), testing::ElementsAre("1.2.3.4:90"));
+  ASSERT_NE(nullptr, hostSet(1).localityWeights());
+  EXPECT_THAT(*hostSet(1).localityWeights(), testing::ElementsAre(20));
+
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:81"));
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81", "1.2.3.4:82"));
+  EXPECT_TRUE(hostSet(1).hosts().empty());
+}
+
+// Validate that the localities of retained hosts that the updated configuration lists without any
+// host and with a weight of 0 keep their current weights, independently of each other.
+TEST_F(EdsGracefulHostRemovalTest, ZeroWeightEmptyLocalitiesKeepTheirWeights) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  addEndpoint(81, 0, 0, "b", 50);
+  addEndpoint(90, 0, 0, "c", 10);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // List localities a and b without any host and with a weight of 0, and replace 90 with warming
+  // 91..93 in locality c (routable warming deficit 3).
+  cluster_load_assignment_.clear_endpoints();
+  addLocalityWithoutEndpoints("a", 0);
+  addLocalityWithoutEndpoints("b", 0);
+  addEndpoint(91, 0, 0, "c", 10);
+  addEndpoint(92, 0, 0, "c", 10);
+  addEndpoint(93, 0, 0, "c", 10);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0),
+              testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81", "1.2.3.4:90"));
+  ASSERT_EQ(3UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50, 10));
+}
+
 // Validate that with active health checking configured, graceful host removal excludes newly added
 // hosts until their first active health check completes, so that they do not count towards the
 // panic threshold or priority and locality availability while removed hosts are retained.
@@ -2646,6 +3155,99 @@ TEST_F(EdsGracefulHostRemovalTest, NewHostsExcludedUntilFirstHealthCheck) {
               testing::ElementsAre("1.2.3.4:81", "1.2.3.4:82", "1.2.3.4:83", "1.2.3.4:84"));
   EXPECT_TRUE(hostSet(0).excludedHosts().empty());
   EXPECT_EQ(4UL, hostSet(0).healthyHosts().size());
+}
+
+// Validate that when a locality's configured weight drops to 0 while its previous healthy host is
+// retained, its previous non-zero weight is preserved continuously while the priority warms up
+// toward healthy_panic_threshold (even after some hosts in a positive-weight locality become
+// healthy below the threshold), and reverts to 0 once the threshold is reached.
+TEST_F(EdsGracefulHostRemovalTest,
+       ZeroWeightLocalityWithWarmingHostRetainsWeightUntilThresholdReached) {
+  resetRingHashClusterLocalityWeighted();
+  ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_80 = findHost("1.2.3.4:80");
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_80, lb->chooseHost(nullptr).host);
+
+  // Drain locality a (weight omitted / 0) while rolling 80 -> warming 81 in locality a and adding
+  // warming 91..93 in locality b (weight 50). Locality a retains weight 100 so RingHash keeps
+  // routing to retained host 80 while locality b warms up.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "a");
+  addEndpoint(91, 0, 0, "b", 50);
+  addEndpoint(92, 0, 0, "b", 50);
+  addEndpoint(93, 0, 0, "b", 50);
+  updateEndpoints();
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+  lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_80, lb->chooseHost(nullptr).host);
+
+  // When 91 in positive-weight locality b passes active health checking (1/3 = 33% < 50% in
+  // locality b), 80 remains retained and locality a preserves its previous weight of 100 so traffic
+  // continues to be served from locality a alongside 91 until locality b reaches the threshold.
+  const HostSharedPtr host_91 = findHost("1.2.3.4:91");
+  passActiveHealthCheck(host_91);
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+
+  // Once 92 also passes active health checking (2/3 = 66% >= 50%), retained host 80 is removed
+  // while 81 and 93 continue warming up, configured locality weights {0, 50} take effect, and
+  // RingHash routes exclusively to locality b.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  const HostSharedPtr host_92 = findHost("1.2.3.4:92");
+  passActiveHealthCheck(host_92);
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(0),
+              testing::ElementsAre("1.2.3.4:81", "1.2.3.4:91", "1.2.3.4:92", "1.2.3.4:93"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(0, 50));
+  lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  const HostConstSharedPtr chosen = lb->chooseHost(nullptr).host;
+  EXPECT_TRUE(chosen == host_91 || chosen == host_92);
+}
+
+// Validate that when merging a retained locality's weight with a newly configured locality's weight
+// would exceed UINT32_MAX, the effective weights are scaled within UINT32_MAX (avoiding
+// IS_ENVOY_BUG in ThreadAwareLoadBalancerBase::normalizeLocalityWeights), repeated updates do not
+// decay weights, and the exact configured weight is restored once warm-up completes.
+TEST_F(EdsGracefulHostRemovalTest, CombinedLocalityWeightsExceedingUint32MaxScaledDuringWarmup) {
+  resetRingHashClusterLocalityWeighted();
+  ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 3000000000U);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_80 = findHost("1.2.3.4:80");
+
+  // Replace locality a (weight 3,000,000,000) with warming locality b (weight 3,000,000,000): each
+  // update is individually <= UINT32_MAX, and the combined weights are scaled proportionally into
+  // <= UINT32_MAX without firing an ENVOY_BUG.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "b", 3000000000U);
+  updateEndpoints();
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(2147483647U, 2147483647U));
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_80, lb->chooseHost(nullptr).host);
+
+  // A repeated update during warm-up preserves the same scaled weights without cumulative decay.
+  updateEndpoints();
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(2147483647U, 2147483647U));
+
+  // Once 81 finishes warming up and 80 is removed, locality b's exact unscaled configured weight is
+  // restored.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  const HostSharedPtr host_81 = findHost("1.2.3.4:81");
+  passActiveHealthCheck(host_81);
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(3000000000U));
+  lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_81, lb->chooseHost(nullptr).host);
 }
 
 // Validate that pruning an empty non-local locality bucket when removing retained hosts preserves
@@ -2703,6 +3305,180 @@ TEST_F(EdsGracefulHostRemovalTest, LocalLocalityClearedWhenPruningEmptyLocalLoca
   EXPECT_FALSE(hostSet(0).hostsPerLocality().hasLocalLocality());
 }
 
+// Validate that the weight of a zero-weight locality with a retained healthy host and a warming
+// replacement host is applied while the only positive-weight locality of the priority is below the
+// healthy panic threshold and only has degraded hosts, since load balancing prefers the healthy
+// retained host.
+TEST_F(EdsGracefulHostRemovalTest, ZeroWeightLocalityKeepsWeightWhilePositiveLocalityOnlyDegraded) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  addEndpoint(90, 0, 0, "b", 50);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  findHost("1.2.3.4:90")->healthFlagSet(Host::HealthFlag::DEGRADED_ACTIVE_HC);
+
+  // Replace 80 with warming 81 in locality a (weight 0), while locality b (weight 50) has degraded
+  // 90 and warming 91 and 92 (1/3 = 33% < 50% panic threshold).
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "a");
+  addEndpoint(90, 0, 0, "b", 50);
+  addEndpoint(91, 0, 0, "b", 50);
+  addEndpoint(92, 0, 0, "b", 50);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
+  EXPECT_EQ(1UL, hostSet(0).degradedHosts().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+}
+
+// Validate that the weight of a zero-weight locality with a retained healthy host and a warming
+// replacement host is preserved across EDS updates and health changes throughout the entire
+// retention period while positive-weight localities are warming up below the healthy panic
+// threshold, and reverts to 0 once the threshold is reached.
+TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightKeptContinuouslyUntilThresholdReached) {
+  resetRingHashClusterLocalityWeighted();
+  ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  addEndpoint(90, 0, 0, "b", 50);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_80 = findHost("1.2.3.4:80");
+  const HostSharedPtr host_90 = findHost("1.2.3.4:90");
+
+  // Replace 80 with warming 81 in locality a, which loses its weight, while 90 keeps serving in
+  // locality b alongside warming 91 and 92 (1/3 = 33% < 50%): 80 is retained, and locality a
+  // preserves its previous weight of 100 continuously while locality b is below the threshold.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "a");
+  addEndpoint(90, 0, 0, "b", 50);
+  addEndpoint(91, 0, 0, "b", 50);
+  addEndpoint(92, 0, 0, "b", 50);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+
+  // A subsequent update continues to preserve the weight of locality a.
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+
+  // 90 fails active health checking while 81, 91, and 92 are still warming up: retained 80 keeps
+  // serving traffic with locality weight 100.
+  host_90->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
+  health_checker_->runCallbacks(host_90, HealthTransition::Changed, HealthState::Unhealthy);
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_80, lb->chooseHost(nullptr).host);
+
+  // When 91 passes active health checking (1/3 = 33% < 50%), 80 and locality a's weight of 100
+  // remain retained.
+  passActiveHealthCheck(findHost("1.2.3.4:91"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
+
+  // Once 92 also passes active health checking (2/3 = 66% >= 50%), 80 is removed along with the
+  // retained weight of locality a even while 81 is still warming up.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:92"));
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(0),
+              testing::ElementsAre("1.2.3.4:81", "1.2.3.4:90", "1.2.3.4:91", "1.2.3.4:92"));
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(0, 50));
+}
+
+// Validate that with locality weights, a host of another priority in a locality without weight that
+// passes active health checking does not remove the retained hosts of a priority without warming
+// hosts, since locality weighted load balancing does not route traffic to it.
+TEST_F(EdsGracefulHostRemovalTest, ZeroWeightLocalityHostDoesNotRemoveCrossPriorityRetainedHosts) {
+  resetRingHashClusterLocalityWeighted();
+  ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_80 = findHost("1.2.3.4:80");
+
+  // Replace 80 with warming 81 in locality a without weight and warming 91 in locality b in
+  // priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 1, 0, "a");
+  addEndpoint(91, 1, 0, "b", 100);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+
+  // 81 passes active health checking before 91: 80 stays retained, and keeps receiving traffic.
+  passActiveHealthCheck(findHost("1.2.3.4:81"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_80, lb->chooseHost(nullptr).host);
+
+  // Once 91 passes active health checking, 80 is removed.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  const HostSharedPtr host_91 = findHost("1.2.3.4:91");
+  passActiveHealthCheck(host_91);
+  timer->invokeCallback();
+  EXPECT_TRUE(hostSet(0).hosts().empty());
+  lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_91, lb->chooseHost(nullptr).host);
+}
+
+// Validate that with locality weights, a healthy host of another priority in a locality without
+// weight does not prevent the hosts removed from a priority without warming hosts from being
+// retained, since locality weighted load balancing does not route traffic to it.
+TEST_F(EdsGracefulHostRemovalTest, ZeroWeightLocalityHostDoesNotPreventCrossPriorityRetention) {
+  resetRingHashClusterLocalityWeighted();
+  ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  addEndpoint(81, 1, 0, "a", 100);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_80 = findHost("1.2.3.4:80");
+
+  // Remove 80 from priority 0, remove the weight of locality a in priority 1 where 81 stays
+  // healthy, and add warming 91 in locality b in priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 1, 0, "a");
+  addEndpoint(91, 1, 0, "b", 100);
+  updateEndpoints();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_80, lb->chooseHost(nullptr).host);
+}
+
+// Validate that when no priority has healthy hosts, a priority with degraded hosts is updated
+// before a priority left without usable hosts, so that the cluster always has a usable host.
+TEST_F(EdsGracefulHostRemovalTest, DegradedPriorityUpdatedBeforePriorityWithoutUsableHosts) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  findHost("1.2.3.4:90")->healthFlagSet(Host::HealthFlag::DEGRADED_ACTIVE_HC);
+
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_GT(cluster_->info()->endpointStats().membership_degraded_.value(), 0UL);
+        return absl::OkStatus();
+      });
+  // Remove 80 from priority 0 and add draining 91 to priority 1: no host is warming up, so 80 is
+  // not retained.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(90, 1);
+  addEndpoint(91, 1, 0, "", 0, "", envoy::config::core::v3::DRAINING);
+  updateEndpoints();
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(1, 0));
+  EXPECT_TRUE(hostSet(0).hosts().empty());
+  EXPECT_EQ(1UL, hostSet(1).degradedHosts().size());
+}
+
 // Validate that an empty assignment (e.g. when the assignment times out) removes the retained hosts
 // right away, since no host is warming up anymore.
 TEST_F(EdsGracefulHostRemovalTest, EmptyAssignmentRemovesRetainedHosts) {
@@ -2719,6 +3495,39 @@ TEST_F(EdsGracefulHostRemovalTest, EmptyAssignmentRemovesRetainedHosts) {
   cluster_load_assignment_.clear_endpoints();
   updateEndpoints();
   EXPECT_TRUE(hostSet(0).hosts().empty());
+}
+
+// Validate that a new priority without hosts (e.g. between priorities with hosts) is created with
+// the updated configuration, and notified to the callbacks of the priority set and therefore to the
+// load balancers.
+TEST_F(EdsGracefulHostRemovalTest, NewPriorityWithoutHostsCreatedWithConfiguration) {
+  resetRingHashCluster();
+  ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
+  initializeCluster();
+  addEndpoint(80, 0);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_80 = findHost("1.2.3.4:80");
+
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        return absl::OkStatus();
+      });
+  // Enable weighted priority health, and add 82 to priority 2, leaving priority 1 without hosts.
+  cluster_load_assignment_.mutable_policy()->set_weighted_priority_health(true);
+  addEndpoint(82, 2);
+  updateEndpoints();
+  ASSERT_EQ(3UL, cluster_->prioritySet().hostSetsPerPriority().size());
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(0, 1, 2));
+  for (uint32_t priority = 0; priority < 3; ++priority) {
+    EXPECT_TRUE(hostSet(priority).weightedPriorityHealth());
+    EXPECT_EQ(140U, hostSet(priority).overprovisioningFactor());
+  }
+  EXPECT_TRUE(hostSet(1).hosts().empty());
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_80, lb->chooseHost(nullptr).host);
 }
 
 // Validate that a health change only reloads the healthy hosts of the priority of the host.
@@ -2938,6 +3747,102 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedHostsRemovedWhenWarmupEndsBelowPanicT
   EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
 }
 
+// Validate that cross-priority retention for a priority without warming hosts of its own keeps
+// removed hosts until another priority reaches the healthy panic threshold.
+TEST_F(EdsGracefulHostRemovalTest, CrossPriorityRetentionUsesHealthyPanicThreshold) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Empty priority 0 and add 4 warming endpoints in priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  for (uint32_t port = 91; port <= 94; ++port) {
+    addEndpoint(port, 1);
+  }
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+
+  // 91 passes HC in priority 1 (1/4 = 25% < 50%): 80 stays retained in priority 0.
+  passActiveHealthCheck(findHost("1.2.3.4:91"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+
+  // 92 passes HC in priority 1 (2/4 = 50% >= 50%): priority 1 already updated when 92 passed HC,
+  // and priority 0 removes 80 while 93 and 94 continue warming up.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:92"));
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_GT(cluster_->info()->endpointStats().membership_healthy_.value(), 0UL);
+        return absl::OkStatus();
+      });
+  timer->invokeCallback();
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(0));
+  EXPECT_TRUE(hostSet(0).hosts().empty());
+  EXPECT_EQ(2UL, hostSet(1).healthyHosts().size());
+}
+
+// Validate that cross-priority retention is bounded by the remaining cluster-wide warming deficit,
+// preferring own-warming priorities first, then freshly removed healthy hosts over previously
+// retained hosts in priority order.
+TEST_F(EdsGracefulHostRemovalTest, CrossPriorityRetentionCappedByClusterWarmingDeficit) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  addEndpoint(81, 0);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace priority 0 with a single warming host (82, deficit 1) and remove priority 1: priority
+  // 0 consumes the single cluster deficit to retain 80, dropping 81 and priority 1's 90.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_TRUE(hostSet(1).hosts().empty());
+
+  // Complete warming, restore 80, 81 in priority 0 and 90 in priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(80, 0);
+  addEndpoint(81, 0);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Shift to priority 2 with 2 warming hosts (100, 101; deficit 2): freshly removed hosts are
+  // retained in priority order (80, 81 from priority 0), dropping 90 from priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(100, 2);
+  addEndpoint(101, 2);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  EXPECT_TRUE(hostSet(1).hosts().empty());
+  EXPECT_THAT(hostAddresses(2), testing::ElementsAre("1.2.3.4:100", "1.2.3.4:101"));
+
+  // Add a 3rd warming host in priority 2 and let 100 pass HC below the 50% panic threshold
+  // (1/3 = 33% < 50%), then churn to priority 3 with 2 warming hosts (110, 111; deficit 2):
+  // freshly removed 100 in priority 2 is preferred over previously retained hosts in priority 0,
+  // keeping 100 (P2) and 80 (P0) while evicting 81 (P0).
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(100, 2);
+  addEndpoint(101, 2);
+  addEndpoint(102, 2);
+  updateEndpoints();
+  passActiveHealthCheck(findHost("1.2.3.4:100"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(110, 3);
+  addEndpoint(111, 3);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_TRUE(hostSet(1).hosts().empty());
+  EXPECT_THAT(retainedHostAddresses(2), testing::ElementsAre("1.2.3.4:100"));
+  EXPECT_THAT(hostAddresses(3), testing::ElementsAre("1.2.3.4:110", "1.2.3.4:111"));
+}
+
 // Validate that if a reload was deferred during an active batch update, a subsequent single-host
 // health transition reloads all priorities rather than taking the single-priority fast path.
 TEST_F(EdsGracefulHostRemovalTest,
@@ -3123,9 +4028,10 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightPreservedUntilRetainedH
 }
 
 // Validate that when a locality remains present in EDS during an endpoint rotation but
-// intentionally omits load_balancing_weight, its previous weight is not restored (and cannot leak
-// permanently after retained hosts are dropped).
-TEST_F(EdsGracefulHostRemovalTest, OmittedLocalityWeightNotRestoredDuringRotation) {
+// intentionally omits load_balancing_weight, its previous weight is preserved while its retained
+// host is kept during warm-up and cleanly reverts to 0 (with no leak or subsequent rebuild) once
+// retained hosts are dropped.
+TEST_F(EdsGracefulHostRemovalTest, OmittedLocalityWeightRevertedToZeroAfterRetainedHostsRemoved) {
   initializeCluster();
   addEndpoint(80, 0, 0, "loc_a", 70);
   addEndpoint(81, 0, 0, "loc_b", 30);
@@ -3133,10 +4039,13 @@ TEST_F(EdsGracefulHostRemovalTest, OmittedLocalityWeightNotRestoredDuringRotatio
   passActiveHealthCheckForAllHosts();
 
   // Keep loc_a in the assignment with a new warming endpoint 82 while omitting its
-  // load_balancing_weight (meaning weight 0), and rotate loc_b to warming endpoint 83.
+  // load_balancing_weight (meaning weight 0), and rotate loc_b to warming endpoints 83 and 84
+  // (routable warming deficit 2). Both 80 and 81 are retained and loc_a preserves weight 70 while
+  // 80 is retained.
   cluster_load_assignment_.clear_endpoints();
   addEndpoint(82, 0, 0, "loc_a", 0);
   addEndpoint(83, 0, 0, "loc_b", 30);
+  addEndpoint(84, 0, 0, "loc_b", 30);
   updateEndpoints();
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
   ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
@@ -3144,15 +4053,15 @@ TEST_F(EdsGracefulHostRemovalTest, OmittedLocalityWeightNotRestoredDuringRotatio
   for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
     const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
     if (region == "loc_a") {
-      EXPECT_EQ(0U, (*hostSet(0).localityWeights())[i]);
+      EXPECT_EQ(70U, (*hostSet(0).localityWeights())[i]);
     } else {
       EXPECT_EQ("loc_b", region);
       EXPECT_EQ(30U, (*hostSet(0).localityWeights())[i]);
     }
   }
 
-  // Once 83 passes HC (1/2 = 50%), 80 and 81 are dropped while loc_a still has endpoint 82.
-  // Verify loc_a keeps weight 0 (no leaked stale weight 70).
+  // Once 83 passes HC (1/2 = 50% of routable loc_b), 80 and 81 are dropped while loc_a still has
+  // endpoint 82. Verify loc_a cleanly reverts to weight 0 (no leaked stale weight 70).
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   passActiveHealthCheck(findHost("1.2.3.4:83"));
   timer->invokeCallback();
@@ -3319,6 +4228,83 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightsRescaledOnPartialDropT
   const uint64_t update_no_rebuild = updateNoRebuildCount();
   updateEndpoints();
   EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
+}
+
+// Validate that priority update ordering evaluates post-retention effective locality weights, so a
+// priority whose retained host keeps its previous positive locality weight (even though the
+// updated configuration sets that locality's weight to 0) updates ahead of a priority without
+// usable hosts.
+TEST_F(EdsGracefulHostRemovalTest, PriorityOrderingUsesEffectiveLocalityWeightsForRetainedHosts) {
+  resetRingHashClusterLocalityWeighted();
+  ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 100);
+  cluster_load_assignment_.mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_health_check_config()
+      ->set_disable_active_health_check(true);
+  addEndpoint(90, 1, 0, "a", 100);
+  updateEndpoints();
+  passActiveHealthCheck(findHost("1.2.3.4:90"));
+  const HostSharedPtr host_90 = findHost("1.2.3.4:90");
+
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_GT(cluster_->info()->endpointStats().membership_healthy_.value(), 0UL);
+        return absl::OkStatus();
+      });
+
+  // Replace non-retained 80 in priority 0 with draining 81, and replace 90 in priority 1 with
+  // warming 91 in locality a (configured weight 0) and warming 92 in locality b (weight 100).
+  // Retained 90 has effective locality weight 100, so priority 1 updates ahead of priority 0.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "a", 100, "", envoy::config::core::v3::DRAINING);
+  addEndpoint(91, 1, 0, "a", 0);
+  addEndpoint(92, 1, 0, "b", 100);
+  updateEndpoints();
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(1, 0));
+  EXPECT_THAT(retainedHostAddresses(1), testing::ElementsAre("1.2.3.4:90"));
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_90, lb->chooseHost(nullptr).host);
+}
+
+// Validate that a removed host whose locality weight was 0 before the update and remains 0 in the
+// updated configuration is not retained, preventing an unroutable zero-weight priority from
+// claiming priority health and starving healthy lower priorities.
+TEST_F(EdsGracefulHostRemovalTest, RemovedHostInAlwaysZeroWeightLocalityNotRetained) {
+  resetRingHashClusterLocalityWeighted();
+  ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
+  initializeCluster();
+  addEndpoint(80, 0, 0, "a", 0);
+  addEndpoint(90, 0, 0, "b", 100);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+  const HostSharedPtr host_90 = findHost("1.2.3.4:90");
+
+  std::vector<uint32_t> updated_priorities;
+  auto priority_update_cb = cluster_->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const HostVector&, const HostVector&) {
+        updated_priorities.push_back(priority);
+        EXPECT_GT(cluster_->info()->endpointStats().membership_healthy_.value(), 0UL);
+        return absl::OkStatus();
+      });
+
+  // Move healthy 90 to priority 1 alongside warming 91 and 92 (1/3 = 33% < 50%), and replace 80 in
+  // priority 0 with warming 81 in locality a (weight 0). 80 was unroutable before the update and
+  // would remain unroutable if retained, so it is removed immediately and traffic fails over to 90.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "a", 0);
+  addEndpoint(90, 1, 0, "b", 100);
+  addEndpoint(91, 1, 0, "b", 100);
+  addEndpoint(92, 1, 0, "b", 100);
+  updateEndpoints();
+  EXPECT_THAT(updated_priorities, testing::ElementsAre(1, 0));
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
+  EXPECT_EQ(host_90, lb->chooseHost(nullptr).host);
 }
 
 // Verifies that if an endpoint is moved to a new priority, the active hc status is preserved.
