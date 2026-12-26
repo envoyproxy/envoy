@@ -27,6 +27,7 @@ MockClientContextConfig::MockClientContextConfig() {
 
   ON_CALL(*this, serverNameIndication()).WillByDefault(testing::ReturnRef(sni_));
   ON_CALL(*this, cipherSuites()).WillByDefault(testing::ReturnRef(ciphers_));
+  ON_CALL(*this, sslConfCommands()).WillByDefault(testing::ReturnRefOfCopy(SslConfCommands{}));
   ON_CALL(*this, ecdhCurves()).WillByDefault(testing::ReturnRef(curves_));
   ON_CALL(*this, minProtocolVersion()).WillByDefault(testing::Return(0));
   ON_CALL(*this, maxProtocolVersion()).WillByDefault(testing::Return(0));
@@ -48,6 +49,7 @@ MockServerContextConfig::MockServerContextConfig() {
   capabilities_.provides_sigalgs = true;
 
   ON_CALL(*this, cipherSuites()).WillByDefault(testing::ReturnRef(ciphers_));
+  ON_CALL(*this, sslConfCommands()).WillByDefault(testing::ReturnRefOfCopy(SslConfCommands{}));
   ON_CALL(*this, ecdhCurves()).WillByDefault(testing::ReturnRef(curves_));
   ON_CALL(*this, minProtocolVersion()).WillByDefault(testing::Return(0));
   ON_CALL(*this, maxProtocolVersion()).WillByDefault(testing::Return(0));

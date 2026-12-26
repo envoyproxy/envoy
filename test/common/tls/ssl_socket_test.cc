@@ -7,6 +7,7 @@
 #include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
+#include "envoy/extensions/transport_sockets/tls/v3/common.pb.validate.h"
 #include "envoy/network/transport_socket.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -192,6 +193,8 @@ public:
   }
   const std::string& expectedServerStats() const { return expected_server_stats_; }
   bool expectSuccess() const { return expect_success_; }
+  bool expectResumableSession() const { return expect_resumable_session_; }
+  void setExpectResumableSession(bool value) { expect_resumable_session_ = value; }
   Network::Address::IpVersion version() const { return version_; }
   const std::optional<TlsParameters::TlsProtocol>& clientTlsVersion() const {
     return client_tls_version_;
@@ -235,6 +238,7 @@ protected:
 
 private:
   const bool expect_success_;
+  bool expect_resumable_session_{true};
   const Network::Address::IpVersion version_;
 
   std::string expected_server_stats_;
@@ -944,8 +948,8 @@ void testUtil(const TestUtilOptions& options) {
       std::string ocsp_response{reinterpret_cast<const char*>(response_head), response_len};
       EXPECT_EQ(options.expectedOcspResponse(), ocsp_response);
 
-      // By default, the session is not created with session resumption. With TLS 1.2, the client
-      // sees a session ID but the server doesn't. TLS 1.3 has no session ID on the client. A
+      // With TLS 1.2, the client sees a session ID for a resumable session but the server
+      // doesn't. TLS 1.3 has no session ID on the client. A
       // TLS 1.3 server has no session ID with BoringSSL, but OpenSSL creates one when it sends a
       // ticket.
       if (client_connection->ssl()->tlsVersion() == "TLSv1.3") {
@@ -953,7 +957,7 @@ void testUtil(const TestUtilOptions& options) {
         EXPECT_EQ(SSL_SELECT(true, false), server_connection->ssl()->sessionId().empty());
       } else {
         EXPECT_EQ(EMPTY_STRING, server_connection->ssl()->sessionId());
-        EXPECT_NE(EMPTY_STRING, client_connection->ssl()->sessionId());
+        EXPECT_EQ(options.expectResumableSession(), !client_connection->ssl()->sessionId().empty());
       }
 
       server_connection->close(Network::ConnectionCloseType::NoFlush);
@@ -1373,11 +1377,9 @@ void testUtilV2(const TestUtilOptionsV2& options) {
 
       const uint16_t tls_version = SSL_version(client_ssl_socket);
       if (SSL3_VERSION <= tls_version && tls_version <= TLS1_2_VERSION) {
-        // Prior to TLS 1.3, one should be able to resume the session. With TLS
-        // 1.3, tickets come after the handshake and the SSL_SESSION on the
-        // client is a dummy object.
+        // TLS 1.3 tickets arrive after the handshake, so only check earlier versions here.
         SSL_SESSION* client_ssl_session = SSL_get_session(client_ssl_socket);
-        EXPECT_TRUE(SSL_SESSION_is_resumable(client_ssl_session));
+        EXPECT_EQ(options.expectResumableSession(), SSL_SESSION_is_resumable(client_ssl_session));
       }
       server_connection->close(Network::ConnectionCloseType::NoFlush);
       client_connection->close(Network::ConnectionCloseType::NoFlush);
@@ -2763,6 +2765,39 @@ constexpr absl::string_view kTls13WithRsaOnly = R"EOF(
     - rsa_pss_rsae_sha256)EOF";
 
 } // namespace
+
+#ifdef ENVOY_SSL_OPENSSL
+// A client can offer TLS 1.3 signatures but only RSA ciphers for TLS 1.2.
+// MaxProtocol must constrain both paths through the certificate selector.
+TEST_P(SslSocketTest, SslConfCommandsMaxProtocolSelectsRsaForTls12) {
+  const std::string client = keyPreferenceClientCtxYaml("server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_3
+    cipher_suites:
+    - ECDHE-RSA-AES128-GCM-SHA256
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pkcs1_sha256)EOF",
+                                                        TEST_SAN_DNS_RSA_1_CERT_256_HASH);
+  const std::string server =
+      absl::StrCat(keyPreferenceServerCtxYaml({"san_dns_ecdsa_1", "san_dns_rsa_1"}), R"EOF(
+  tls_params:
+    tls_maximum_protocol_version: TLSv1_3
+    ssl_conf_commands:
+    - name: MaxProtocol
+      value: TLSv1.2
+)EOF");
+  TestScopedRuntime scoped_runtime;
+  for (const auto* enabled : {"false", "true"}) {
+    SCOPED_TRACE(enabled);
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.tls_certificate_key_preference", enabled}});
+    TestUtilOptions options(client, server, true, version_);
+    options.setExpectResumableSession(false);
+    testUtil(options.setExpectedSni("server1.example.com"));
+  }
+}
+#endif
 
 // Of the certificates for a server name, a client gets the ECDSA one with the largest curve that it
 // supports, if that is P-384 or larger, or else the RSA one with the largest key, if the client
@@ -6367,6 +6402,35 @@ TEST_P(SslSocketTest, TicketSessionResumption) {
                               version_);
 }
 
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, SslConfCommandsDisableDownstreamSessionResumption) {
+  const std::string server = R"EOF(
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+)EOF";
+  const std::string with_commands = absl::StrCat(server, R"EOF(
+    tls_params:
+      ssl_conf_commands:
+      - name: Groups
+        value: P-256
+)EOF");
+  const std::string client = "common_tls_context: {}";
+  testSupportForSessionResumption(with_commands, client, /*expect_stateless=*/false,
+                                  /*expect_stateful=*/false, version_);
+  // Both contexts use the same certificate and ticket key. A ticket from the
+  // original context must not resume a connection under the new policy.
+  testTicketSessionResumption(server, {}, with_commands, {}, client, /*expect_reuse=*/false,
+                              version_);
+}
+#endif
+
 // Validates that when a session is resumed, the server can still read the SNI from the
 // connection. Retrieving the SNI relies on `SSL_get_servername()` returning the requested
 // server name for resumed sessions, which must hold for both BoringSSL and the OpenSSL
@@ -8680,6 +8744,64 @@ TEST_P(SslSocketTest, CipherSuites) {
   }
   client_params->clear_cipher_suites();
 }
+
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, SslConfCommandsNegotiateTls13IndependentlyOfTls12) {
+  using envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+  envoy::config::listener::v3::Listener listener;
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server;
+  auto* cert = server.mutable_common_tls_context()->add_tls_certificates();
+  cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  TestUtility::loadFromYamlAndValidate(R"EOF(
+    cipher_suites:
+      - ECDHE-RSA-AES256-GCM-SHA384
+    ssl_conf_commands:
+      - name: Groups
+        value: "X25519:P-256"
+      - name: Ciphersuites
+        value: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
+  )EOF",
+                                       *server.mutable_common_tls_context()->mutable_tls_params());
+  updateFilterChain(server, *listener.add_filter_chains());
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  auto* params = client.mutable_common_tls_context()->mutable_tls_params();
+  params->set_tls_minimum_protocol_version(TlsParameters::TLSv1_3);
+  params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_3);
+  auto* command = params->add_ssl_conf_commands();
+  command->set_name("Ciphersuites");
+  for (const auto* suite : {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"}) {
+    command->set_value(suite);
+    TestUtilOptionsV2 options(listener, client, true, version_);
+    testUtilV2(options.setExpectedProtocolVersion("TLSv1.3").setExpectedCiphersuite(suite));
+  }
+
+  command->set_value("TLS_CHACHA20_POLY1305_SHA256");
+  TestUtilOptionsV2 rejected(listener, client, false, version_);
+  testUtilV2(rejected.setExpectedServerStats("ssl.connection_error"));
+
+  // Only the server restricts TLS 1.3 cipher suites now. The groups still need to overlap.
+  command->set_name("Groups");
+  command->set_value("P-384");
+  TestUtilOptionsV2 no_shared_group(listener, client, false, version_);
+  testUtilV2(no_shared_group.setExpectedServerStats("ssl.connection_error"));
+
+  command->set_value("P-256");
+  TestUtilOptionsV2 shared_group(listener, client, true, version_);
+  testUtilV2(shared_group.setExpectedProtocolVersion("TLSv1.3"));
+
+  params->clear_ssl_conf_commands();
+  params->set_tls_minimum_protocol_version(TlsParameters::TLSv1_2);
+  params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_2);
+  TestUtilOptionsV2 legacy(listener, client, true, version_);
+  legacy.setExpectResumableSession(false);
+  testUtilV2(legacy.setExpectedProtocolVersion("TLSv1.2").setExpectedCiphersuite(
+      "ECDHE-RSA-AES256-GCM-SHA384"));
+}
+#endif
 
 TEST_P(SslSocketTest, CipherSuitesWithPolicy) {
   envoy::config::listener::v3::Listener listener;

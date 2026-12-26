@@ -37,6 +37,7 @@ public:
   // Ssl::ContextConfig
   const std::string& alpnProtocols() const override { return alpn_protocols_; }
   const std::string& cipherSuites() const override { return *cipher_suites_; }
+  const SslConfCommands& sslConfCommands() const override { return ssl_conf_commands_; }
   const std::string& ecdhCurves() const override { return ecdh_curves_; }
   const std::string& signatureAlgorithms() const override { return signature_algorithms_; }
   std::optional<envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy>
@@ -119,6 +120,7 @@ private:
 
   const std::string alpn_protocols_;
   const std::shared_ptr<const std::string> cipher_suites_;
+  SslConfCommands ssl_conf_commands_;
   const std::string ecdh_curves_;
   const std::string signature_algorithms_;
 

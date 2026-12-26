@@ -33,9 +33,15 @@ public:
   virtual const std::string& alpnProtocols() const PURE;
 
   /**
-   * The ':' delimited list of supported cipher suites
+   * The ':' delimited list of supported cipher suites for TLS 1.2 and earlier.
    */
   virtual const std::string& cipherSuites() const PURE;
+
+  using SslConfCommands =
+      std::vector<envoy::extensions::transport_sockets::tls::v3::TlsParameters::SslConfCommand>;
+
+  /** OpenSSL configuration commands in the order specified by the caller. */
+  virtual const SslConfCommands& sslConfCommands() const PURE;
 
   /**
    * The ':' delimited list of supported ECDH curves.

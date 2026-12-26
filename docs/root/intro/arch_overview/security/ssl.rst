@@ -9,7 +9,45 @@ clusters. Support is sufficient for Envoy to perform standard edge proxy duties 
 services as well as to initiate connections with external services that have advanced TLS
 requirements (TLS1.2, SNI, etc.). Envoy supports the following TLS features:
 
-* **Configurable ciphers**: Each TLS listener and client can specify the ciphers that it supports.
+* **Configurable ciphers**: Each TLS listener and client can use
+  :ref:`cipher_suites <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.cipher_suites>`
+  to configure cipher suites for TLS 1.2 and earlier.
+* **OpenSSL configuration commands**: On OpenSSL builds, each listener or upstream cluster can
+  set an ordered list of
+  :ref:`ssl_conf_commands <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.ssl_conf_commands>`
+  in ``common_tls_context.tls_params``. For example, the following configuration selects key
+  exchange groups and limits TLS 1.3 cipher suites to AES-GCM. It keeps a separate cipher list
+  for TLS 1.2.
+
+  .. code-block:: yaml
+
+    tls_params:
+      tls_maximum_protocol_version: TLSv1_3
+      cipher_suites:
+        - ECDHE-RSA-AES256-GCM-SHA384
+      ssl_conf_commands:
+        - name: Groups
+          value: "X25519:P-256"
+        - name: Ciphersuites
+          value: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
+
+  Envoy accepts ``Ciphersuites``, ``Groups``, ``Curves``, ``SignatureAlgorithms``,
+  ``ClientSignatureAlgorithms``, ``MinProtocol`` and ``MaxProtocol``. It passes these commands
+  to `SSL_CONF_cmd <https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/>`_ in configuration
+  file mode. Names are case insensitive and may repeat. The linked OpenSSL version
+  determines which values it accepts. Use Envoy's TLS certificate and validation fields
+  for private keys, certificates and trusted CAs.
+
+  Commands run after the common TLS parameters and before the custom handshaker callback
+  and compliance policy. Envoy rejects unsupported commands and errors applying or
+  finalizing the list. BoringSSL builds reject non-empty lists.
+
+  .. attention::
+
+    Configuring any command disables both stateful and stateless downstream session
+    resumption. Each downstream connection performs a full handshake. Omit the list
+    to preserve the existing behavior.
+
 * **Client certificates**: Upstream/client connections can present a client certificate in addition
   to server certificate verification.
 * **Certificate verification and pinning**: Certificate verification options include basic chain

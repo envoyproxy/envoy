@@ -18,6 +18,8 @@
 #include "source/common/tls/ssl_handshaker.h"
 #include "source/common/tls/utility.h"
 
+#include "absl/algorithm/container.h"
+#include "absl/strings/match.h"
 #include "absl/strings/strip.h"
 #include "openssl/crypto.h"
 #include "openssl/ssl.h"
@@ -268,6 +270,36 @@ ContextConfigImpl::ContextConfigImpl(
   }
   capabilities_ = handshaker_factory->capabilities();
   sslctx_cb_ = handshaker_factory->sslctxCb(handshaker_factory_context);
+
+  const auto& commands = config.tls_params().ssl_conf_commands();
+  if (!commands.empty()) {
+#ifdef ENVOY_SSL_OPENSSL
+    // Keep certificate selection, OCSP and peer verification under Envoy's control.
+    // OpenSSL configuration file command names are case insensitive.
+    static constexpr absl::string_view kSupportedCommands[] = {
+        "Ciphersuites", "Groups",     "Curves", "SignatureAlgorithms", "ClientSignatureAlgorithms",
+        "MinProtocol",  "MaxProtocol"};
+    for (int i = 0; i < commands.size(); ++i) {
+      const auto& command = commands[i];
+      if (command.name().empty() || command.name().find('\0') != std::string::npos ||
+          command.value().find('\0') != std::string::npos) {
+        creation_status = absl::InvalidArgumentError(
+            "ssl_conf_commands requires non-empty names and disallows embedded NUL bytes");
+        return;
+      }
+      if (absl::c_none_of(kSupportedCommands, [&command](absl::string_view name) {
+            return absl::EqualsIgnoreCase(name, command.name());
+          })) {
+        creation_status = absl::InvalidArgumentError(
+            fmt::format("Unsupported command in ssl_conf_commands[{}]", i));
+        return;
+      }
+    }
+    ssl_conf_commands_.assign(commands.begin(), commands.end());
+#else
+    creation_status = absl::InvalidArgumentError("ssl_conf_commands requires an OpenSSL build");
+#endif
+  }
 }
 
 absl::StatusOr<Ssl::CertificateValidationContextConfigPtr>

@@ -283,3 +283,22 @@ cat >> "$1" <<'EOF'
 #define SSL_R_TLSV1_ALERT_CERTIFICATE_REQUIRED 10015
 #endif
 EOF
+
+# Apply OpenSSL configuration commands without exposing OpenSSL types to callers.
+cat >> "$1" <<'EOF'
+#ifndef ENVOY_OPENSSL_SSL_CONF_COMMAND_H
+#define ENVOY_OPENSSL_SSL_CONF_COMMAND_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct {
+  const char* name;
+  const char* value;
+} SSL_CONF_COMMAND;
+
+int SSL_CTX_apply_conf_commands(SSL_CTX*, const SSL_CONF_COMMAND*, size_t, size_t*);
+#ifdef __cplusplus
+}
+#endif
+#endif  // ENVOY_OPENSSL_SSL_CONF_COMMAND_H
+EOF

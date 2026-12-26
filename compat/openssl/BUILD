@@ -700,6 +700,7 @@ mapping_func_filegroup(
         "SSL_clear",
         "SSL_connect",
         "SSL_CTX_add_extra_chain_cert",
+        "SSL_CTX_apply_conf_commands",
         "SSL_CTX_check_private_key",
         "SSL_CTX_free",
         "SSL_CTX_get_cert_store",

@@ -243,9 +243,10 @@ ServerContextImpl::ServerContextImpl(
     }
   }
 
-  // Disable session resumption if the certificate validator can't reflect everything that affects
-  // whether a peer certificate is accepted in the session context ID.
-  const bool supports_session_resumption = cert_validator_->supportsSessionResumption();
+  // The session context ID does not capture the policy applied by SSL_CONF_cmd.
+  // Use the same opt-out as validators that cannot represent their full policy.
+  const bool supports_session_resumption =
+      config.sslConfCommands().empty() && cert_validator_->supportsSessionResumption();
 
   // Compute the session context ID hash. We use all the certificate identities,
   // since we should have a common ID for session resumption no matter what cert
