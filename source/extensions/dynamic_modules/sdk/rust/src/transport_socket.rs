@@ -4,12 +4,17 @@
 //! modules. A transport socket performs I/O and participates in connection lifecycle for TCP
 //! connections in Envoy.
 
+use crate::abi::{
+  envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override,
+  envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size,
+};
 use crate::{
   abi,
   bytes_to_module_buffer,
   drop_wrapped_c_void_ptr,
   ffi_export,
   wrap_into_c_void_ptr,
+  EnvoyBuffer,
 };
 #[cfg(any(test, feature = "mock"))]
 use mockall::*;
@@ -300,6 +305,64 @@ pub trait EnvoyTransportSocket {
   /// bytes in `bytes_processed`, which feeds the connection stats and, for writes, resets the TCP
   /// proxy idle timer.
   fn add_wire_bytes(&self, bytes_received: u64, bytes_sent: u64);
+  /// Returns the server name the caller of an upstream connection asked this socket to use, such
+  /// as the SNI tcp_proxy takes from the `envoy.network.upstream_server_name` filter state, or
+  /// `None` when it set none. An empty override also reads as `None`. It is not the server name a
+  /// downstream client requested. Envoy does not validate the name, so a module refuses a name it
+  /// cannot send rather than truncating it. `None` does not mean the module sends no server name.
+  /// The module then uses the name it is configured with. This SDK does not expose the host's name.
+  ///
+  /// This and the other TLS option getters read the options Envoy created the upstream socket
+  /// with, which never change, and may be called from any hook of the socket, including
+  /// [`TransportSocketFactoryConfig::new_transport_socket`]. A downstream socket has none. Envoy
+  /// keys the connection pool on these fields, as it does for the TLS transport socket. Envoy does
+  /// not run the module's handshake, so the module owns applying and enforcing them. The bytes
+  /// borrow from the handle, so copy them to keep them past the current hook.
+  fn get_server_name_override<'a>(&'a self) -> Option<EnvoyBuffer<'a>>;
+  /// Returns the subject alternative names the caller asked this socket to verify the peer
+  /// certificate against, such as those tcp_proxy takes from the
+  /// `envoy.network.upstream_subject_alt_names` filter state. It is empty when the caller set none.
+  /// See [`EnvoyTransportSocket::get_server_name_override`].
+  ///
+  /// A module that terminates TLS or otherwise authenticates the peer, and gets a non-empty list,
+  /// requires the peer to present a certificate that chains to a trust anchor the module is
+  /// configured with and whose subject alternative names include at least one entry, in addition
+  /// to the module's own configured validation. The list constrains names only, so a module with no
+  /// trust anchor fails the handshake rather than matching names on a certificate it did not
+  /// verify. Only an explicit setting of the module that accepts untrusted certificates may skip
+  /// this. A module that cannot apply the list fails the handshake. The list applies to a resumed
+  /// session too, so a module that resumes sessions verifies the peer again on resumption or never
+  /// resumes a session across different server names or lists. An empty list means no override. A
+  /// module that sets `implements_secure_transport` and does not apply a non-empty list leaves the
+  /// connection without the verification the caller asked for, including the
+  /// `auto_san_validation` that the dynamic forward proxy cluster turns on by default, so such a
+  /// module applies the list or fails the handshake. A module that never authenticates the peer,
+  /// such as a plain byte transform, may ignore the list.
+  ///
+  /// Each entry is a name to find among the certificate's subject alternative names, never a
+  /// pattern. A DNS name of the certificate matches an entry without regard to case, and may carry
+  /// one asterisk in its left-most label, which may stand for part of that label. Every other name
+  /// type of the certificate is compared byte for byte with the text form Envoy gives it, with an
+  /// IP address as dotted or colon text. Envoy does not validate the entries, which are bytes and
+  /// may be empty. A module never matches an empty entry, and refuses the handshake on an entry it
+  /// cannot compare in full, such as one holding a NUL byte, rather than truncating it. When Envoy
+  /// reports names but then fails to hand them over, this returns one empty entry, so a module
+  /// that applies the list refuses every peer.
+  fn get_verify_subject_alt_names_override<'a>(&'a self) -> Vec<EnvoyBuffer<'a>>;
+  /// Returns the application protocols the caller asked this socket to offer in place of any it is
+  /// configured with, such as those tcp_proxy takes from the `envoy.network.application_protocols`
+  /// filter state. It is empty when the caller set none. See
+  /// [`EnvoyTransportSocket::get_server_name_override`].
+  ///
+  /// Envoy does not validate the entries. A module refuses the connection on an empty entry or an
+  /// entry longer than 255 bytes, rather than writing a length that does not fit an ALPN protocol
+  /// name's one length byte.
+  fn get_alpn_override<'a>(&'a self) -> Vec<EnvoyBuffer<'a>>;
+  /// Returns the application protocols this socket offers when neither the caller nor its own
+  /// configuration names any. An HTTP connection pool sets them to the protocols it speaks, such
+  /// as `h2`. It is empty when none are set. Envoy does not validate the entries, as described for
+  /// [`EnvoyTransportSocket::get_alpn_override`].
+  fn get_alpn_fallback<'a>(&'a self) -> Vec<EnvoyBuffer<'a>>;
 }
 
 /// Envoy transport socket handle implemented with ABI callbacks into Envoy.
@@ -356,6 +419,35 @@ impl EnvoyTransportSocketImpl {
     } else {
       None
     }
+  }
+
+  /// Shared body for the TLS option list callbacks. Returns `None` when Envoy reports entries and
+  /// then fails to fill them, so each getter chooses how to read that.
+  fn get_option_list(
+    &self,
+    size: unsafe extern "C" fn(abi::envoy_dynamic_module_type_transport_socket_envoy_ptr) -> usize,
+    fill: unsafe extern "C" fn(
+      abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+      *mut abi::envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool,
+  ) -> Option<Vec<EnvoyBuffer<'_>>> {
+    // SAFETY: `size` is one of the TLS option size callbacks, which only read the options of the
+    // socket behind `self.raw`, and that pointer is valid for the current hook.
+    let count = unsafe { size(self.raw) };
+    if count == 0 {
+      return Some(Vec::new());
+    }
+    let mut buffers: Vec<EnvoyBuffer> = Vec::with_capacity(count);
+    // SAFETY: `EnvoyBuffer` is `repr(C)` with the layout of
+    // `envoy_dynamic_module_type_envoy_buffer`, and the vector has room for `count` entries.
+    // The options never change, so Envoy fills exactly the `count` entries it just reported.
+    if !unsafe { fill(self.raw, buffers.as_mut_ptr().cast()) } {
+      return None;
+    }
+    // SAFETY: the fill succeeded, so Envoy initialized the first `count` entries, which fit the
+    // capacity reserved above.
+    unsafe { buffers.set_len(count) };
+    Some(buffers)
   }
 }
 
@@ -519,6 +611,54 @@ impl EnvoyTransportSocket for EnvoyTransportSocketImpl {
         bytes_sent,
       );
     }
+  }
+
+  fn get_server_name_override(&self) -> Option<EnvoyBuffer<'_>> {
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    // SAFETY: `self.raw` is valid for the current hook, and `result` is a live out parameter.
+    let available = unsafe {
+      abi::envoy_dynamic_module_callback_transport_socket_get_server_name_override(
+        self.raw,
+        &mut result,
+      )
+    };
+    if !available || result.ptr.is_null() || result.length == 0 {
+      return None;
+    }
+    // SAFETY: the buffer points into the socket's options, which outlive the handle's borrow.
+    Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) })
+  }
+
+  fn get_verify_subject_alt_names_override(&self) -> Vec<EnvoyBuffer<'_>> {
+    // A list Envoy reported but did not hand over reads as one empty entry, which a module never
+    // matches, so a module that applies the list fails closed rather than seeing no override.
+    self
+      .get_option_list(
+        envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size,
+        envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override,
+      )
+      .unwrap_or_else(|| vec![EnvoyBuffer::default()])
+  }
+
+  fn get_alpn_override(&self) -> Vec<EnvoyBuffer<'_>> {
+    self
+      .get_option_list(
+        abi::envoy_dynamic_module_callback_transport_socket_get_alpn_override_size,
+        abi::envoy_dynamic_module_callback_transport_socket_get_alpn_override,
+      )
+      .unwrap_or_default()
+  }
+
+  fn get_alpn_fallback(&self) -> Vec<EnvoyBuffer<'_>> {
+    self
+      .get_option_list(
+        abi::envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size,
+        abi::envoy_dynamic_module_callback_transport_socket_get_alpn_fallback,
+      )
+      .unwrap_or_default()
   }
 }
 

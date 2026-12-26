@@ -42,6 +42,7 @@ envoy_extension_cc_dyn_module_test(
         "//envoy/event:file_event_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/network:io_socket_error_lib",
+        "//source/common/network:transport_socket_options_lib",
         "//source/common/network:utility_lib",
         "//source/extensions/dynamic_modules:abi_impl",
         "//source/extensions/transport_sockets/dynamic_modules:abi_impl",
@@ -75,6 +76,7 @@ envoy_extension_cc_dyn_module_test(
     },
     deps = [
         "//source/extensions/dynamic_modules:abi_impl",
+        "//source/extensions/filters/network/set_filter_state:config",
         "//source/extensions/filters/network/tcp_proxy:config",
         "//source/extensions/transport_sockets/dynamic_modules:config",
         "//source/extensions/transport_sockets/raw_buffer:config",

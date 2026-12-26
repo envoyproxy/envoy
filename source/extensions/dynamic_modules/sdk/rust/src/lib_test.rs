@@ -15569,6 +15569,187 @@ fn test_envoy_transport_socket_impl_add_wire_bytes() {
   assert_eq!(*STUB_TRANSPORT_SOCKET_WIRE_BYTES.lock().unwrap(), (5, 7));
 }
 
+// The TLS option stubs serve these values to the stub pointer. Each field has its own values and
+// length, so a getter that reads another field fails.
+const STUB_TLS_SERVER_NAME: &[u8] = b"backend.example.com";
+const STUB_TLS_SANS: [&[u8]; 2] = [b"spiffe://cluster.local/ns/a/sa/b", b"backend.example.com"];
+const STUB_TLS_ALPN_OVERRIDE: [&[u8]; 3] = [b"h2", b"http/1.1", b"custom-proto"];
+const STUB_TLS_ALPN_FALLBACK: [&[u8]; 1] = [b"fallback-proto"];
+
+// A socket whose server name is set but empty, and whose lists report entries the fill then
+// refuses, so the getters' guards on both run.
+fn stub_transport_socket_refusing_envoy_ptr(
+) -> abi::envoy_dynamic_module_type_transport_socket_envoy_ptr {
+  2 as abi::envoy_dynamic_module_type_transport_socket_envoy_ptr
+}
+
+// A socket whose server name callback reports a value but hands back a null pointer.
+fn stub_transport_socket_null_name_envoy_ptr(
+) -> abi::envoy_dynamic_module_type_transport_socket_envoy_ptr {
+  3 as abi::envoy_dynamic_module_type_transport_socket_envoy_ptr
+}
+
+fn stub_tls_option_list_size(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+  list: &[&[u8]],
+) -> usize {
+  if envoy_ptr.is_null() {
+    0
+  } else {
+    list.len()
+  }
+}
+
+fn stub_tls_option_list_fill(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+  list: &[&[u8]],
+  result_array: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  if envoy_ptr != stub_transport_socket_envoy_ptr() {
+    return false;
+  }
+  for (i, entry) in list.iter().enumerate() {
+    unsafe {
+      *result_array.add(i) = abi::envoy_dynamic_module_type_envoy_buffer {
+        ptr: entry.as_ptr() as *const _,
+        length: entry.len(),
+      };
+    }
+  }
+  true
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_transport_socket_get_server_name_override(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  if envoy_ptr.is_null() {
+    return false;
+  }
+  if envoy_ptr == stub_transport_socket_null_name_envoy_ptr() {
+    unsafe {
+      *result = abi::envoy_dynamic_module_type_envoy_buffer {
+        ptr: std::ptr::null(),
+        length: STUB_TLS_SERVER_NAME.len(),
+      };
+    }
+    return true;
+  }
+  let value: &[u8] = if envoy_ptr == stub_transport_socket_envoy_ptr() {
+    STUB_TLS_SERVER_NAME
+  } else {
+    b""
+  };
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: value.as_ptr() as *const _,
+      length: value.len(),
+    };
+  }
+  true
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+) -> usize {
+  stub_tls_option_list_size(envoy_ptr, &STUB_TLS_SANS)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+  result_array: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  stub_tls_option_list_fill(envoy_ptr, &STUB_TLS_SANS, result_array)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_transport_socket_get_alpn_override_size(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+) -> usize {
+  stub_tls_option_list_size(envoy_ptr, &STUB_TLS_ALPN_OVERRIDE)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_transport_socket_get_alpn_override(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+  result_array: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  stub_tls_option_list_fill(envoy_ptr, &STUB_TLS_ALPN_OVERRIDE, result_array)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+) -> usize {
+  stub_tls_option_list_size(envoy_ptr, &STUB_TLS_ALPN_FALLBACK)
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_transport_socket_get_alpn_fallback(
+  envoy_ptr: abi::envoy_dynamic_module_type_transport_socket_envoy_ptr,
+  result_array: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  stub_tls_option_list_fill(envoy_ptr, &STUB_TLS_ALPN_FALLBACK, result_array)
+}
+
+fn tls_option_list_bytes<'a>(list: &'a [EnvoyBuffer<'_>]) -> Vec<&'a [u8]> {
+  list.iter().map(|entry| entry.as_slice()).collect()
+}
+
+#[test]
+fn test_envoy_transport_socket_impl_tls_options() {
+  let envoy = EnvoyTransportSocketImpl::new(stub_transport_socket_envoy_ptr());
+  assert_eq!(
+    envoy.get_server_name_override().as_deref(),
+    Some(STUB_TLS_SERVER_NAME)
+  );
+  assert_eq!(
+    tls_option_list_bytes(&envoy.get_verify_subject_alt_names_override()),
+    STUB_TLS_SANS
+  );
+  assert_eq!(
+    tls_option_list_bytes(&envoy.get_alpn_override()),
+    STUB_TLS_ALPN_OVERRIDE
+  );
+  assert_eq!(
+    tls_option_list_bytes(&envoy.get_alpn_fallback()),
+    STUB_TLS_ALPN_FALLBACK
+  );
+}
+
+#[test]
+fn test_envoy_transport_socket_impl_tls_options_unset() {
+  let unset = EnvoyTransportSocketImpl::new(std::ptr::null_mut());
+  assert!(unset.get_server_name_override().is_none());
+  assert!(unset.get_verify_subject_alt_names_override().is_empty());
+  assert!(unset.get_alpn_override().is_empty());
+  assert!(unset.get_alpn_fallback().is_empty());
+
+  // An empty server name reads as none, and an ALPN fill that fails after a nonzero size yields
+  // no entries rather than uninitialized ones.
+  let refusing = EnvoyTransportSocketImpl::new(stub_transport_socket_refusing_envoy_ptr());
+  assert!(refusing.get_server_name_override().is_none());
+  assert!(refusing.get_alpn_override().is_empty());
+  assert!(refusing.get_alpn_fallback().is_empty());
+
+  // A null pointer reads as none even when the callback reports a value and a length.
+  let null_name = EnvoyTransportSocketImpl::new(stub_transport_socket_null_name_envoy_ptr());
+  assert!(null_name.get_server_name_override().is_none());
+}
+
+// A SAN fill that fails after a nonzero size must not read as no override, which would let a module
+// skip verification. It reads as one empty entry, which a module never matches.
+#[test]
+fn test_envoy_transport_socket_impl_san_fill_failure_fails_closed() {
+  let refusing = EnvoyTransportSocketImpl::new(stub_transport_socket_refusing_envoy_ptr());
+  let sans = refusing.get_verify_subject_alt_names_override();
+  assert_eq!(sans.len(), 1);
+  assert!(sans[0].as_slice().is_empty());
+}
+
 // =============================================================================
 // Cluster Specifier FFI stubs and unit tests
 // =============================================================================

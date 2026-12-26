@@ -228,6 +228,50 @@ TEST_P(DynamicModuleTransportSocketIntegrationTest, UpstreamXorTransform) {
   tcp_client->close();
 }
 
+// The listener sets the upstream SNI, SAN list and ALPN in filter state before tcp_proxy, which
+// hands them to the cluster's socket as its TLS options. The socket reads them when it is created
+// and writes them as a line ahead of the proxied bytes. tcp_proxy sets no ALPN fallback.
+TEST_P(DynamicModuleTransportSocketIntegrationTest, UpstreamSocketReadsTlsOptions) {
+  config_helper_.addNetworkFilter(R"EOF(
+name: envoy.filters.network.set_filter_state
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
+  on_new_connection:
+  - object_key: envoy.network.upstream_server_name
+    format_string:
+      text_format_source:
+        inline_string: "backend.example.com"
+  - object_key: envoy.network.upstream_subject_alt_names
+    format_string:
+      text_format_source:
+        inline_string: "spiffe://cluster.local/ns/a/sa/b,backend.example.com"
+  - object_key: envoy.network.application_protocols
+    format_string:
+      text_format_source:
+        inline_string: "h2,http/1.1"
+)EOF");
+  initializeWithUpstreamSocket("tls_options");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->connected());
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  const std::string expected =
+      "sni=backend.example.com;sans=spiffe://cluster.local/ns/a/sa/b|backend.example.com;"
+      "alpn=h2|http/1.1;fallback=\nhello";
+  ASSERT_TRUE(tcp_client->write("hello", false));
+  std::string upstream_data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(expected.size(), &upstream_data));
+  EXPECT_EQ(expected, upstream_data);
+
+  ASSERT_TRUE(tcp_client->write("", true));
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+  ASSERT_TRUE(fake_upstream_connection->close());
+  tcp_client->waitForHalfClose();
+  tcp_client->close();
+}
+
 // Large transfers exercise the read and write loops across multiple I/O operations, including the
 // write buffer length check.
 TEST_P(DynamicModuleTransportSocketIntegrationTest, DownstreamLargeData) {

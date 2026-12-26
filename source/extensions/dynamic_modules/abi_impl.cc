@@ -3313,6 +3313,33 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_transport_socket_get_upstream_conn
 WEAK_STUB_VOID(envoy_dynamic_module_callback_transport_socket_add_wire_bytes,
                envoy_dynamic_module_type_transport_socket_envoy_ptr, uint64_t, uint64_t)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_transport_socket_get_server_name_override, false,
+          envoy_dynamic_module_type_transport_socket_envoy_ptr,
+          envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(size_t,
+          envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size,
+          0, envoy_dynamic_module_type_transport_socket_envoy_ptr)
+
+WEAK_STUB(bool,
+          envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override,
+          false, envoy_dynamic_module_type_transport_socket_envoy_ptr,
+          envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(size_t, envoy_dynamic_module_callback_transport_socket_get_alpn_override_size, 0,
+          envoy_dynamic_module_type_transport_socket_envoy_ptr)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_transport_socket_get_alpn_override, false,
+          envoy_dynamic_module_type_transport_socket_envoy_ptr,
+          envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(size_t, envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size, 0,
+          envoy_dynamic_module_type_transport_socket_envoy_ptr)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_transport_socket_get_alpn_fallback, false,
+          envoy_dynamic_module_type_transport_socket_envoy_ptr,
+          envoy_dynamic_module_type_envoy_buffer*)
+
 // Stats sink snapshot callbacks. Real implementations live in
 // source/extensions/stat_sinks/dynamic_modules/abi_impl.cc when the stats sink extension is linked.
 
