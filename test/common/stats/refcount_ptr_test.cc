@@ -23,7 +23,7 @@ using DerivedSharedString = RefcountPtr<RefcountedString>;
 TEST(RefcountPtr, Constructors) {
   SharedString rp1; // Default constructor.
   EXPECT_FALSE(rp1);
-  rp1 = new RefcountedString("Hello"); // Assign from pointer.
+  rp1 = SharedString::make("Hello"); // Assign a new object.
   EXPECT_EQ(1, rp1.use_count());
   SharedString rp2(rp1); // Copy-constructor.
   EXPECT_EQ(2, rp1.use_count());
@@ -44,7 +44,7 @@ TEST(RefcountPtr, Constructors) {
   EXPECT_FALSE(rp2); // NOLINT -- ditto
   EXPECT_TRUE(rp3);
   EXPECT_TRUE(rp1);
-  SharedString rp4(new RefcountedString("Hello, World!")); // Construct from pointer.
+  SharedString rp4 = SharedString::make("Hello, World!"); // Construct a new object.
   EXPECT_EQ(*rp4, *rp3);
   EXPECT_NE(rp4, rp3);
   DerivedSharedString rp5(rp4); // Construct across hierarchies.
@@ -57,13 +57,13 @@ TEST(RefcountPtr, Constructors) {
 }
 
 TEST(RefcountPtr, Operators) {
-  RefcountedString* ptr = new RefcountedString("Hello, World!");
-  SharedString shared(ptr);
+  SharedString shared = SharedString::make("Hello, World!");
+  RefcountedString* ptr = shared.get();
   EXPECT_TRUE(shared);
   EXPECT_EQ(13, shared->size());
   RefcountedString& ref = *shared;
   EXPECT_EQ(&ref, ptr);
-  SharedString shared2(new RefcountedString("Hello, World!"));
+  SharedString shared2 = SharedString::make("Hello, World!");
   EXPECT_NE(&ref, shared2.get());
   SharedString shared3(shared2);
   EXPECT_EQ(shared2, shared3);
@@ -84,7 +84,7 @@ TEST(RefcountPtr, ThreadedCopyDropChurn) {
   const uint32_t num_threads = 8;
   const uint32_t iters = 500;
   for (uint32_t iter = 0; iter < iters; ++iter) {
-    SharedString shared(new RefcountedString("Hello"));
+    SharedString shared = SharedString::make("Hello");
     absl::Notification go;
     std::vector<Thread::ThreadPtr> threads;
     for (uint32_t i = 0; i < num_threads; ++i) {

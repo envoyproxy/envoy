@@ -52,8 +52,9 @@ IsolatedStoreImpl::IsolatedStoreImpl(SymbolTable& symbol_table)
       }),
       histograms_([this](const TagUtility::TagStatNameJoiner& joiner,
                          Histogram::Unit unit) -> HistogramSharedPtr {
-        return {new HistogramImpl(joiner.nameWithTags(), unit, *this, joiner.tagExtractedName(),
-                                  tagSpanFromOpt(joiner.effectiveTags()))};
+        return RefcountPtr<HistogramImpl>::make(joiner.nameWithTags(), unit, *this,
+                                                joiner.tagExtractedName(),
+                                                tagSpanFromOpt(joiner.effectiveTags()));
       }),
       text_readouts_([this](const TagUtility::TagStatNameJoiner& joiner,
                             TextReadout::Type) -> TextReadoutSharedPtr {
