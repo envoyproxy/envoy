@@ -1102,6 +1102,59 @@ FcdsSharedFilterChainManager::findThreadLocalFilterChain(const std::string& name
   return nullptr;
 }
 
+namespace {
+
+// A filter chain of FCDS. The connections of a worker own the version that they use, since an
+// update can replace it while they remain open. The main thread deletes it, since its filters own
+// objects of the main thread.
+class FcdsFilterChain : public Network::DrainableFilterChain,
+                        public Event::DispatcherThreadDeletable,
+                        public std::enable_shared_from_this<FcdsFilterChain> {
+public:
+  static Network::DrainableFilterChainSharedPtr
+  create(Network::DrainableFilterChainSharedPtr&& filter_chain,
+         Event::Dispatcher& main_thread_dispatcher) {
+    return std::shared_ptr<FcdsFilterChain>(
+        new FcdsFilterChain(std::move(filter_chain)),
+        [&main_thread_dispatcher](FcdsFilterChain* filter_chain) {
+          if (Thread::MainThread::isMainOrTestThread()) {
+            delete filter_chain;
+          } else {
+            main_thread_dispatcher.deleteInDispatcherThread(
+                Event::DispatcherThreadDeletableConstPtr(filter_chain));
+          }
+        });
+  }
+
+  // Network::FilterChain
+  const Network::DownstreamTransportSocketFactory& transportSocketFactory() const override {
+    return filter_chain_->transportSocketFactory();
+  }
+  std::chrono::milliseconds transportSocketConnectTimeout() const override {
+    return filter_chain_->transportSocketConnectTimeout();
+  }
+  const Filter::NetworkFilterFactoriesList& networkFilterFactories() const override {
+    return filter_chain_->networkFilterFactories();
+  }
+  absl::string_view name() const override { return filter_chain_->name(); }
+  bool addedViaApi() const override { return filter_chain_->addedViaApi(); }
+  const Network::FilterChainInfoSharedPtr& filterChainInfo() const override {
+    return filter_chain_->filterChainInfo();
+  }
+  std::shared_ptr<const void> ownerForConnections() const override { return shared_from_this(); }
+
+  // Network::DrainableFilterChain
+  void startDraining() override { filter_chain_->startDraining(); }
+
+private:
+  explicit FcdsFilterChain(Network::DrainableFilterChainSharedPtr&& filter_chain)
+      : filter_chain_(std::move(filter_chain)) {}
+
+  const Network::DrainableFilterChainSharedPtr filter_chain_;
+};
+
+} // namespace
+
 FcdsContextCreator::FcdsContextCreator(
     Server::Configuration::ServerFactoryContext& server_context,
     const ::envoy::config::listener::v3::FilterChain* const filter_chain)
@@ -1299,7 +1352,8 @@ absl::Status FcdsSharedFilterChainManager::onFilterChainUpdated(const FilterChai
                                             context.transportSocketFactoryContext());
   auto filter_chain_or_error = builder.buildFilterChain(proto, context, true);
   RETURN_IF_NOT_OK(filter_chain_or_error.status());
-  Network::DrainableFilterChainSharedPtr filter_chain = std::move(filter_chain_or_error).value();
+  Network::DrainableFilterChainSharedPtr filter_chain = FcdsFilterChain::create(
+      std::move(filter_chain_or_error).value(), server_context_.mainThreadDispatcher());
   state.warming_filter_chain_ = filter_chain;
 
   context.initialize(

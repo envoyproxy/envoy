@@ -2993,6 +2993,53 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChain) {
   handler_.reset();
 }
 
+// A filter chain that can be replaced while its connections remain open.
+class OwnedFilterChain : public NiceMock<Network::MockFilterChain> {
+public:
+  std::shared_ptr<const void> ownerForConnections() const override { return owner_; }
+
+  std::shared_ptr<const void> owner_{std::make_shared<int>()};
+};
+
+// The connections of a listener own the filter chain that they use until they are destroyed.
+TEST_F(ConnectionHandlerTest, TcpListenerConnectionsOwnFilterChain) {
+  uint64_t listener_tag = 1;
+  Network::TcpListenerCallbacks* listener_callbacks;
+  auto listener = new NiceMock<Network::MockListener>();
+  TestListener* test_listener =
+      addListener(listener_tag, true, false, "test_listener", listener, &listener_callbacks);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  OwnedFilterChain filter_chain;
+  ON_CALL(filter_chain, transportSocketFactory)
+      .WillByDefault(ReturnPointee(std::shared_ptr<Network::DownstreamTransportSocketFactory>{
+          Network::Test::createRawBufferDownstreamSocketFactory()}));
+  ON_CALL(filter_chain, networkFilterFactories)
+      .WillByDefault(ReturnPointee(std::make_shared<Filter::NetworkFilterFactoriesList>()));
+  const std::weak_ptr<const void> owner = filter_chain.owner_;
+
+  Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
+  EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(&filter_chain));
+  auto* server_connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(server_connection));
+  EXPECT_CALL(factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
+  EXPECT_CALL(*access_log_, log(_, _));
+  listener_callbacks->onAccept(Network::ConnectionSocketPtr{connection});
+  EXPECT_EQ(1UL, handler_->numConnections());
+
+  // The update that replaces the filter chain releases it, and the connection still owns it.
+  filter_chain.owner_.reset();
+  EXPECT_FALSE(owner.expired());
+
+  server_connection->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  dispatcher_.clearDeferredDeleteList();
+  EXPECT_EQ(0UL, handler_->numConnections());
+  EXPECT_TRUE(owner.expired());
+
+  EXPECT_CALL(*listener, onDestroy());
+  handler_.reset();
+}
+
 // `removeListeners` and `removeFilterChains` are posted from main thread. The two post actions are
 // triggered by two timers. In some corner cases, the two timers have the same expiration time
 // point. Thus `removeListeners` may be executed prior to `removeFilterChains`. This test case
