@@ -21,6 +21,7 @@ namespace Envoy {
  *   SIGFPE
  *   SIGILL
  *   SIGSEGV
+ *   SIGTRAP
  *
  * Upon intercepting the signal the following actions are taken:
  *
@@ -119,7 +120,7 @@ private:
    * The object will contain an array of struct sigactions with the same number
    * of elements that are in this array.
    */
-  static constexpr int FATAL_SIGS[] = {SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV};
+  static constexpr int FATAL_SIGS[] = {SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
   /**
    * Return the memory size we actually map including two guard pages.
    */

@@ -297,6 +297,10 @@ environment. Upstream Envoy builds are unaffected when no host toolchain is regi
 
 With the default Clang toolchain, Envoy is automatically linked against libc++. No additional configuration is needed.
 
+Linux builds enable the [fast hardening mode](https://libcxx.llvm.org/Hardening.html) of libc++ in `.bazelrc`. A failed check,
+such as an out-of-bounds index into a `std::vector`, stops the process. To opt out, build with
+`--cxxopt=-U_LIBCPP_HARDENING_MODE`.
+
 For remote execution or Docker sandbox builds, use `--config=remote-clang` or `--config=docker-clang` respectively.
 
 ## Using a compiler toolchain in a non-standard location

@@ -78,6 +78,7 @@ TEST(SignalsTest, SignalDescription) {
   EXPECT_STREQ(SignalAction::signalDescription(SIGFPE), "Floating point exception");
   EXPECT_STREQ(SignalAction::signalDescription(SIGILL), "Illegal instruction");
   EXPECT_STREQ(SignalAction::signalDescription(SIGABRT), "Aborted");
+  EXPECT_STREQ(SignalAction::signalDescription(SIGTRAP), "Trace/breakpoint trap");
   EXPECT_STREQ(SignalAction::signalDescription(12345), "Unknown signal");
 }
 
@@ -157,6 +158,24 @@ TEST(SignalsDeathTest, AbortDeathTest) {
   SignalAction actions;
   EXPECT_DEATH([]() -> void { abort(); }(), "backtrace.*Abort(ed)?");
 }
+
+TEST(SignalsDeathTest, TrapDeathTest) {
+  SignalAction actions;
+  EXPECT_DEATH([]() -> void { raise(SIGTRAP); }(), "backtrace.*[Tt]rap");
+}
+
+#if defined(_LIBCPP_HARDENING_MODE) && _LIBCPP_HARDENING_MODE == _LIBCPP_HARDENING_MODE_FAST
+// A failed libc++ check executes a trap instruction. This raises `SIGTRAP` on `aarch64` and
+// `SIGILL` on `x86_64`, and both must log a backtrace.
+TEST(SignalsDeathTest, LibcxxHardeningDeathTest) {
+  SignalAction actions;
+  std::vector<int> values(1);
+  // Keep the index unknown to the compiler, and inside of the allocated capacity.
+  values.reserve(8);
+  volatile size_t index = 4;
+  EXPECT_DEATH(values[index] = 1, "backtrace.*([Tt]rap|Illegal)");
+}
+#endif
 
 TEST(SignalsDeathTest, RestoredPreviousHandlerDeathTest) {
   SignalAction action;
