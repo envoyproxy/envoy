@@ -21,6 +21,10 @@ public:
   // EdsResourcesCache
   void setResource(absl::string_view resource_name,
                    const envoy::config::endpoint::v3::ClusterLoadAssignment& resource) override;
+  void setResource(absl::string_view resource_name,
+                   const envoy::config::endpoint::v3::ClusterLoadAssignment& resource,
+                   absl::string_view version) override;
+  std::string resourceVersion(absl::string_view resource_name) const override;
   void removeResource(absl::string_view resource_name) override;
   OptRef<const envoy::config::endpoint::v3::ClusterLoadAssignment>
   getResource(absl::string_view resource_name, EdsResourceRemovalCallback* removal_cb) override;
@@ -31,13 +35,15 @@ public:
   void disableExpiryTimer(absl::string_view resource_name) override;
 
 private:
-  // The value of the map, holds the resource and the removal callbacks.
+  // The value of the map, holds the resource, its version and the removal callbacks.
   struct ResourceData {
     ArenaWrappedProto<envoy::config::endpoint::v3::ClusterLoadAssignment> resource_;
+    std::string version_;
     std::vector<EdsResourceRemovalCallback*> removal_cbs_;
 
-    ResourceData(const envoy::config::endpoint::v3::ClusterLoadAssignment& resource)
-        : resource_(resource) {}
+    ResourceData(const envoy::config::endpoint::v3::ClusterLoadAssignment& resource,
+                 absl::string_view version)
+        : resource_(resource), version_(version) {}
   };
   // A map between a resource name and its ResourceData.
   absl::flat_hash_map<std::string, ResourceData> resources_map_;
