@@ -644,8 +644,10 @@ HttpConnectionManagerConfig::HttpConnectionManagerConfig(
 
   // Initialize the forward client cert matcher if configured.
   if (config.has_forward_client_cert_matcher()) {
-    forward_client_cert_matcher_ = createForwardClientCertMatcher(
-        config.forward_client_cert_matcher(), context_.serverFactoryContext());
+    auto matcher_or_error = createForwardClientCertMatcher(config.forward_client_cert_matcher(),
+                                                           context_.serverFactoryContext());
+    SET_AND_RETURN_IF_NOT_OK(matcher_or_error.status(), creation_status);
+    forward_client_cert_matcher_ = std::move(matcher_or_error.value());
   }
 
   if (config.has_add_user_agent() && config.add_user_agent().value()) {
