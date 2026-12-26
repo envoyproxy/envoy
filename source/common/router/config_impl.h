@@ -40,6 +40,7 @@
 #include "source/common/router/metadatamatchcriteria_impl.h"
 #include "source/common/router/per_filter_config.h"
 #include "source/common/router/retry_policy_impl.h"
+#include "source/common/router/route_index.h"
 #include "source/common/router/route_specifier_impl.h"
 #include "source/common/router/router_ratelimit.h"
 #include "source/common/router/tls_context_match_criteria_impl.h"
@@ -564,7 +565,8 @@ public:
   VirtualHostMatchResult
   getRouteFromRoutes(const RouteCallback& cb, const RouteMatchContext& route_match_context,
                      const StreamInfo::StreamInfo& stream_info, uint64_t random_value,
-                     absl::Span<const RouteEntryImplBaseConstSharedPtr> routes) const;
+                     absl::Span<const RouteEntryImplBaseConstSharedPtr> routes,
+                     const RouteIndex* index = nullptr) const;
 
   VirtualHostConstSharedPtr virtualHost() const { return shared_virtual_host_; }
   RouteSpecifierSpan routeSpecifiers() const { return route_specifiers_; }
@@ -580,6 +582,8 @@ private:
   SslRequirements ssl_requirements_;
 
   absl::InlinedVector<RouteEntryImplBaseConstSharedPtr, 2> routes_;
+  // Narrows down which of routes_ can match a path. Null if there is no index.
+  std::unique_ptr<RouteIndex> route_index_;
   Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> matcher_;
 };
 

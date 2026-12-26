@@ -75,6 +75,7 @@ envoy_cc_test_library(
         "//test/test_common:environment_lib",
         "//test/test_common:registry_lib",
         "//test/test_common:status_utility_lib",
+        "//test/test_common:test_random_generator_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
@@ -874,6 +875,14 @@ envoy_proto_library(
     deps = [
         "//test/fuzz:common_proto",
         "@envoy_api//envoy/extensions/filters/http/router/v3:pkg",
+    ],
+)
+
+envoy_cc_test(
+    name = "route_index_test",
+    srcs = ["route_index_test.cc"],
+    deps = [
+        "//source/common/router:route_index_lib",
     ],
 )
 

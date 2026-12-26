@@ -32,6 +32,19 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "route_index_lib",
+    srcs = ["route_index.cc"],
+    hdrs = ["route_index.h"],
+    deps = [
+        "//source/common/common:radix_tree_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+envoy_cc_library(
     name = "config_lib",
     srcs = ["config_impl.cc"],
     hdrs = ["config_impl.h"],
@@ -46,6 +59,7 @@ envoy_cc_library(
         ":per_filter_config_lib",
         ":retry_policy_lib",
         ":retry_state_lib",
+        ":route_index_lib",
         ":route_specifier_lib",
         ":router_ratelimit_lib",
         ":tls_context_match_criteria_lib",
