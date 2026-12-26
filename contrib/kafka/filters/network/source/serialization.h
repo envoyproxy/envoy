@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <deque>
 #include <format>
 #include <memory>
 #include <optional>
@@ -350,7 +351,7 @@ private:
 
 /**
  * Deserializer of string value.
- * First reads length (INT16) and then allocates the buffer of given length.
+ * First reads length (INT16) and then the given number of bytes.
  *
  * From Kafka documentation:
  * First the length N is given as an INT16.
@@ -380,7 +381,7 @@ private:
 
 /**
  * Deserializer of compact string value.
- * First reads length (UNSIGNED_VARINT) and then allocates the buffer of given length.
+ * First reads length (UNSIGNED_VARINT) and then the given number of bytes.
  *
  * From Kafka documentation:
  * First the length N + 1 is given as an UNSIGNED_VARINT.
@@ -406,7 +407,7 @@ private:
 
 /**
  * Deserializer of nullable string value.
- * First reads length (INT16) and then allocates the buffer of given length.
+ * First reads length (INT16) and then the given number of bytes.
  * If length was -1, buffer allocation is omitted and deserializer is immediately ready (returning
  * null value).
  *
@@ -441,7 +442,7 @@ private:
 
 /**
  * Deserializer of nullable compact string value.
- * First reads length (UNSIGNED_VARINT) and then allocates the buffer of given length.
+ * First reads length (UNSIGNED_VARINT) and then the given number of bytes.
  * If length was 0, buffer allocation is omitted and deserializer is immediately ready (returning
  * null value).
  *
@@ -470,7 +471,7 @@ private:
 
 /**
  * Deserializer of bytes value.
- * First reads length (INT32) and then allocates the buffer of given length.
+ * First reads length (INT32) and then the given number of bytes.
  *
  * From Kafka documentation:
  * First the length N is given as an INT32. Then N bytes follow.
@@ -497,7 +498,7 @@ private:
 
 /**
  * Deserializer of compact bytes value.
- * First reads length (UNSIGNED_VARINT32) and then allocates the buffer of given length.
+ * First reads length (UNSIGNED_VARINT32) and then the given number of bytes.
  *
  * From Kafka documentation:
  * First the length N+1 is given as an UNSIGNED_VARINT32. Then N bytes follow.
@@ -524,7 +525,7 @@ private:
 
 /**
  * Deserializer of nullable bytes value.
- * First reads length (INT32) and then allocates the buffer of given length.
+ * First reads length (INT32) and then the given number of bytes.
  * If length was -1, buffer allocation is omitted and deserializer is immediately ready (returning
  * null value).
  *
@@ -556,7 +557,7 @@ private:
 
 /**
  * Deserializer of nullable compact bytes value.
- * First reads length (UNSIGNED_VARINT32) and then allocates the buffer of given length.
+ * First reads length (UNSIGNED_VARINT32) and then the given number of bytes.
  * If length was 0, buffer allocation is omitted and deserializer is immediately ready (returning
  * null value).
  *
@@ -585,9 +586,63 @@ private:
 };
 
 /**
+ * Deserializers of the elements of an array.
+ *
+ * The length of an array is provided by the peer, so the deserializers are created only when there
+ * is data for them, instead of allocating all of them upfront.
+ * @param DeserializerType underlying deserializer type. Every element needs at least one byte.
+ */
+template <typename DeserializerType> class ArrayElementsDeserializer {
+public:
+  using ResponseType = typename DeserializerType::result_type;
+
+  /**
+   * Sets the number of elements in the array.
+   */
+  void setLength(const uint32_t length) { length_ = length; }
+
+  /**
+   * Submit data to be processed by the elements.
+   * @param data bytes to be processed, will be updated if any have been consumed.
+   * @return number of bytes consumed.
+   */
+  uint32_t feed(absl::string_view& data) {
+    uint32_t consumed{0};
+    while (!data.empty() && !ready()) {
+      if (elements_.empty() || elements_.back().ready()) {
+        elements_.emplace_back();
+      }
+      consumed += elements_.back().feed(data);
+    }
+    return consumed;
+  }
+
+  /**
+   * Whether all the elements are ready.
+   */
+  bool ready() const {
+    return elements_.size() == length_ && (elements_.empty() || elements_.back().ready());
+  }
+
+  std::vector<ResponseType> get() const {
+    std::vector<ResponseType> result{};
+    result.reserve(elements_.size());
+    for (const DeserializerType& element : elements_) {
+      result.push_back(element.get());
+    }
+    return result;
+  }
+
+private:
+  uint32_t length_{0};
+  // The elements are never moved.
+  std::deque<DeserializerType> elements_;
+};
+
+/**
  * Deserializer for array of objects of the same type.
  *
- * First reads the length of the array, then initializes N underlying deserializers of type
+ * First reads the length of the array, then feeds N underlying deserializers of type
  * DeserializerType. After the last of N deserializers is ready, the results of each of them are
  * gathered and put in a vector.
  * @param DeserializerType underlying deserializer type.
@@ -616,7 +671,7 @@ public:
     if (!length_consumed_) {
       required_ = length_buf_.get();
       if (required_ >= 0) {
-        children_ = std::vector<DeserializerType>(required_);
+        elements_.setLength(required_);
       } else {
         ExceptionUtil::throwEnvoyException(absl::StrCat("invalid ARRAY length: ", required_));
       }
@@ -627,45 +682,28 @@ public:
       return length_consumed;
     }
 
-    uint32_t child_consumed{0};
-    for (DeserializerType& child : children_) {
-      child_consumed += child.feed(data);
-    }
+    const uint32_t elements_consumed = elements_.feed(data);
+    ready_ = elements_.ready();
 
-    bool children_ready_ = true;
-    for (DeserializerType& child : children_) {
-      children_ready_ &= child.ready();
-    }
-    ready_ = children_ready_;
-
-    return length_consumed + child_consumed;
+    return length_consumed + elements_consumed;
   }
 
   bool ready() const override { return ready_; }
 
-  std::vector<ResponseType> get() const override {
-    std::vector<ResponseType> result{};
-    result.reserve(children_.size());
-    for (const DeserializerType& child : children_) {
-      const ResponseType child_result = child.get();
-      result.push_back(child_result);
-    }
-    return result;
-  }
+  std::vector<ResponseType> get() const override { return elements_.get(); }
 
 private:
   Int32Deserializer length_buf_;
   bool length_consumed_{false};
   int32_t required_;
-  std::vector<DeserializerType> children_;
-  bool children_setup_{false};
+  ArrayElementsDeserializer<DeserializerType> elements_;
   bool ready_{false};
 };
 
 /**
  * Deserializer for compact array of objects of the same type.
  *
- * First reads the length of the array, then initializes N underlying deserializers of type
+ * First reads the length of the array, then feeds N underlying deserializers of type
  * DeserializerType. After the last of N deserializers is ready, the results of each of them are
  * gathered and put in a vector.
  * @param DeserializerType underlying deserializer type.
@@ -695,7 +733,7 @@ public:
     if (!length_consumed_) {
       const uint32_t required = length_buf_.get();
       if (required >= 1) {
-        children_ = std::vector<DeserializerType>(required - 1);
+        elements_.setLength(required - 1);
       } else {
         ExceptionUtil::throwEnvoyException(
             absl::StrCat("invalid COMPACT_ARRAY length: ", required));
@@ -707,44 +745,27 @@ public:
       return length_consumed;
     }
 
-    uint32_t child_consumed{0};
-    for (DeserializerType& child : children_) {
-      child_consumed += child.feed(data);
-    }
+    const uint32_t elements_consumed = elements_.feed(data);
+    ready_ = elements_.ready();
 
-    bool children_ready_ = true;
-    for (DeserializerType& child : children_) {
-      children_ready_ &= child.ready();
-    }
-    ready_ = children_ready_;
-
-    return length_consumed + child_consumed;
+    return length_consumed + elements_consumed;
   }
 
   bool ready() const override { return ready_; }
 
-  std::vector<ResponseType> get() const override {
-    std::vector<ResponseType> result{};
-    result.reserve(children_.size());
-    for (const DeserializerType& child : children_) {
-      const ResponseType child_result = child.get();
-      result.push_back(child_result);
-    }
-    return result;
-  }
+  std::vector<ResponseType> get() const override { return elements_.get(); }
 
 private:
   VarUInt32Deserializer length_buf_;
   bool length_consumed_{false};
-  std::vector<DeserializerType> children_;
-  bool children_setup_{false};
+  ArrayElementsDeserializer<DeserializerType> elements_;
   bool ready_{false};
 };
 
 /**
  * Deserializer for nullable array of objects of the same type.
  *
- * First reads the length of the array, then initializes N underlying deserializers of type
+ * First reads the length of the array, then feeds N underlying deserializers of type
  * DeserializerType. After the last of N deserializers is ready, the results of each of them are
  * gathered and put in a vector.
  * @param DeserializerType underlying deserializer type.
@@ -775,7 +796,7 @@ public:
       required_ = length_buf_.get();
 
       if (required_ >= 0) {
-        children_ = std::vector<DeserializerType>(required_);
+        elements_.setLength(required_);
       }
       if (required_ == NULL_ARRAY_LENGTH) {
         ready_ = true;
@@ -792,31 +813,17 @@ public:
       return length_consumed;
     }
 
-    uint32_t child_consumed{0};
-    for (DeserializerType& child : children_) {
-      child_consumed += child.feed(data);
-    }
+    const uint32_t elements_consumed = elements_.feed(data);
+    ready_ = elements_.ready();
 
-    bool children_ready_ = true;
-    for (DeserializerType& child : children_) {
-      children_ready_ &= child.ready();
-    }
-    ready_ = children_ready_;
-
-    return length_consumed + child_consumed;
+    return length_consumed + elements_consumed;
   }
 
   bool ready() const override { return ready_; }
 
   NullableArray<ResponseType> get() const override {
     if (NULL_ARRAY_LENGTH != required_) {
-      std::vector<ResponseType> result{};
-      result.reserve(children_.size());
-      for (const DeserializerType& child : children_) {
-        const ResponseType child_result = child.get();
-        result.push_back(child_result);
-      }
-      return result;
+      return elements_.get();
     } else {
       return std::nullopt;
     }
@@ -828,15 +835,14 @@ private:
   Int32Deserializer length_buf_;
   bool length_consumed_{false};
   int32_t required_;
-  std::vector<DeserializerType> children_;
-  bool children_setup_{false};
+  ArrayElementsDeserializer<DeserializerType> elements_;
   bool ready_{false};
 };
 
 /**
  * Deserializer for compact nullable array of objects of the same type.
  *
- * First reads the length of the array, then initializes N underlying deserializers of type
+ * First reads the length of the array, then feeds N underlying deserializers of type
  * DeserializerType. After the last of N deserializers is ready, the results of each of them are
  * gathered and put in a vector.
  * @param DeserializerType underlying deserializer type.
@@ -868,7 +874,7 @@ public:
 
       // Length is unsigned, so we never throw exceptions.
       if (required >= 1) {
-        children_ = std::vector<DeserializerType>(required - 1);
+        elements_.setLength(required - 1);
       } else {
         ready_ = true;
       }
@@ -880,31 +886,17 @@ public:
       return length_consumed;
     }
 
-    uint32_t child_consumed{0};
-    for (DeserializerType& child : children_) {
-      child_consumed += child.feed(data);
-    }
+    const uint32_t elements_consumed = elements_.feed(data);
+    ready_ = elements_.ready();
 
-    bool children_ready_ = true;
-    for (DeserializerType& child : children_) {
-      children_ready_ &= child.ready();
-    }
-    ready_ = children_ready_;
-
-    return length_consumed + child_consumed;
+    return length_consumed + elements_consumed;
   }
 
   bool ready() const override { return ready_; }
 
   NullableArray<ResponseType> get() const override {
     if (NULL_ARRAY_LENGTH != length_buf_.get()) {
-      std::vector<ResponseType> result{};
-      result.reserve(children_.size());
-      for (const DeserializerType& child : children_) {
-        const ResponseType child_result = child.get();
-        result.push_back(child_result);
-      }
-      return result;
+      return elements_.get();
     } else {
       return std::nullopt;
     }
@@ -915,8 +907,7 @@ private:
 
   VarUInt32Deserializer length_buf_;
   bool length_consumed_{false};
-  std::vector<DeserializerType> children_;
-  bool children_setup_{false};
+  ArrayElementsDeserializer<DeserializerType> elements_;
   bool ready_{false};
 };
 

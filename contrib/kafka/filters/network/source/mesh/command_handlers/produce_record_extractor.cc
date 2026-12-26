@@ -154,15 +154,17 @@ OutboundRecord RecordExtractorImpl::extractRecord(const std::string& topic, cons
     throw EnvoyException(std::format("invalid header count in record for [{}-{}]: {}", topic,
                                      partition, headers_count));
   }
+  // The header count is provided by the client, so do not allocate the headers upfront.
   std::vector<Header> headers;
-  headers.reserve(headers_count);
   for (int32_t i = 0; i < headers_count; ++i) {
     const absl::string_view header_key = extractByteArray(data);
     const absl::string_view header_value = extractByteArray(data);
     headers.emplace_back(header_key, header_value);
   }
 
-  if (data == expected_end_of_record) {
+  // Both views end where the batch ends. Compare the positions and not the contents, as that would
+  // read the rest of the batch for every record.
+  if (data.data() == expected_end_of_record.data()) {
     // We have consumed everything nicely.
     return OutboundRecord{topic, partition, key, value, headers};
   } else {

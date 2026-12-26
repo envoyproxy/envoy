@@ -1,3 +1,4 @@
+#include <limits>
 #include <optional>
 
 #include "test/test_common/utility.h"
@@ -546,6 +547,42 @@ TEST(NullableCompactArrayDeserializer, ShouldConsumeCorrectAmountOfDataForLargeI
   const NullableArray<int32_t> value{raw};
   serializeCompactThenDeserializeAndCheckEquality<
       NullableCompactArrayDeserializer<Int32Deserializer>>(value);
+}
+
+// The length is provided by the peer, so nothing can be allocated for elements or bytes that have
+// not been received.
+
+template <typename DeserializerType> void feedMaxLength(const bool compact) {
+  // given
+  DeserializerType testee;
+  Buffer::OwnedImpl buffer;
+  uint32_t written = compact ? encoder.encodeCompact(std::numeric_limits<uint32_t>::max(), buffer)
+                             : encoder.encode(std::numeric_limits<int32_t>::max(), buffer);
+  written += encoder.encode(static_cast<int32_t>(42), buffer);
+  absl::string_view data = {getRawData(buffer), written};
+
+  // when
+  const uint32_t consumed = testee.feed(data);
+
+  // then
+  EXPECT_EQ(consumed, written);
+  EXPECT_FALSE(testee.ready());
+}
+
+TEST(ArrayDeserializers, ShouldNotAllocateMissingElements) {
+  feedMaxLength<ArrayDeserializer<Int32Deserializer>>(false);
+  feedMaxLength<NullableArrayDeserializer<Int32Deserializer>>(false);
+  feedMaxLength<CompactArrayDeserializer<Int32Deserializer>>(true);
+  feedMaxLength<NullableCompactArrayDeserializer<Int32Deserializer>>(true);
+}
+
+TEST(BytesDeserializers, ShouldNotAllocateMissingBytes) {
+  feedMaxLength<BytesDeserializer>(false);
+  feedMaxLength<NullableBytesDeserializer>(false);
+  feedMaxLength<CompactBytesDeserializer>(true);
+  feedMaxLength<NullableCompactBytesDeserializer>(true);
+  feedMaxLength<CompactStringDeserializer>(true);
+  feedMaxLength<NullableCompactStringDeserializer>(true);
 }
 
 // Nullable struct.
