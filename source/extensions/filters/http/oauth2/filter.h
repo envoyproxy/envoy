@@ -623,12 +623,11 @@ DecryptResult decrypt(absl::string_view encrypted, absl::string_view secret);
  * Encrypt an OAuth2 cookie plaintext.
  *
  * Dispatches on the runtime flag ``envoy.reloadable_features.oauth2_use_gcm_encryption``:
- * when true the ciphertext is produced with AES-256-GCM and carries a ``gcm.`` marker, and
- * when false (the default during the migration window) the ciphertext is produced with the
- * legacy AES-256-CBC format with no marker. The default exists so that newly upgraded
- * instances stay wire-compatible with older instances during a rolling upgrade; operators
- * must flip this flag to true cluster-wide to be protected against CVE-2026-47775. The flag
- * and the CBC encrypt path are scheduled for removal.
+ * when true (the default) the ciphertext is produced with AES-256-GCM and carries a ``gcm.``
+ * marker, and when false the ciphertext is produced with the legacy AES-256-CBC format with no
+ * marker. Setting the flag to false keeps cookies readable for older instances that only know
+ * CBC, but leaves them exposed to CVE-2026-47775. The flag and the CBC encrypt path are
+ * scheduled for removal.
  */
 std::string encrypt(absl::string_view plaintext, absl::string_view secret,
                     Random::RandomGenerator& random);

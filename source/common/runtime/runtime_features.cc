@@ -221,6 +221,13 @@ RUNTIME_GUARD(envoy_reloadable_features_oauth2_client_retries_respect_user_retry
 // false once their cookie TTL has elapsed and no legacy cookies remain in circulation.
 // TODO: flip the default to false and remove the flag once the migration window has elapsed.
 RUNTIME_GUARD(envoy_reloadable_features_oauth2_legacy_cbc_decrypt_compat);
+// OAuth2 filter cookie encryption: when true (the default), encrypt() emits AES-256-GCM ciphertexts
+// with a "gcm." marker; when false, it emits the legacy AES-256-CBC format with no marker, which is
+// exposed to CVE-2026-47775. Instances without the fix for that CVE (first released in 1.35.13,
+// 1.36.9, 1.37.5, 1.38.3 and 1.39.0) cannot read GCM cookies, so operators who still run them next
+// to newer ones should set this flag to false until all of them are upgraded.
+// TODO: remove the flag and the CBC encrypt path once the migration window has elapsed.
+RUNTIME_GUARD(envoy_reloadable_features_oauth2_use_gcm_encryption);
 RUNTIME_GUARD(envoy_reloadable_features_oauth2_use_scheme_from_token_endpoint_uri);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_no_recreate_stream);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_require_route_match);
@@ -388,13 +395,6 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_srds_partial_acceptance);
 // descriptor_value fields by default.
 FALSE_RUNTIME_GUARD(
     envoy_reloadable_features_enable_formatter_for_ratelimit_action_descriptor_value);
-// OAuth2 filter cookie encryption: when true, encrypt() emits AES-256-GCM ciphertexts with a
-// "gcm." marker; when false (the default), it emits the legacy AES-256-CBC format with no
-// marker. The default is false so that newly upgraded instances stay wire-compatible with
-// older instances during a rolling upgrade. Operators must flip this flag to true (cluster-wide,
-// after the rollout is complete) to be protected against CVE-2026-47775.
-// TODO: flip the default to true and remove the flag once the migration window has elapsed.
-FALSE_RUNTIME_GUARD(envoy_reloadable_features_oauth2_use_gcm_encryption);
 // Used to track if runtime is initialized.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_runtime_initialized);
 // TODO(alyssawilk, renjietang) figure out what to do with this for optimal defaults

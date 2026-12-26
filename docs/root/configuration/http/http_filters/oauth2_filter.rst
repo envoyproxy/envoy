@@ -350,6 +350,24 @@ client and the user is sent back to the authorization endpoint on every request.
 to split such a token across multiple cookies. Envoy rejoins them on each request before validating the tokens, so the
 upstream still receives each token as a single cookie.
 
+Cookie encryption
+-----------------
+
+Unless :ref:`disable_token_encryption <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.disable_token_encryption>`
+is set, the filter encrypts the token cookies. The ``CodeVerifier`` cookie is always encrypted. The key is derived from
+:ref:`hmac_secret <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Credentials.hmac_secret>`.
+New cookies are encrypted with AES-256-GCM and their value starts with ``gcm.``.
+
+Envoy instances older than 1.35.13, 1.36.9, 1.37.5 or 1.38.3, depending on the release line, only know the AES-256-CBC format
+and cannot read these cookies. If such an instance shares its ``hmac_secret`` with newer ones, set the runtime guard
+``envoy.reloadable_features.oauth2_use_gcm_encryption`` to ``false`` on the newer instances until every instance is upgraded.
+Cookies encrypted with AES-256-CBC are exposed to
+`CVE-2026-47775 <https://github.com/envoyproxy/envoy/security/advisories/GHSA-396h-jpq4-vc7p>`_.
+
+Cookies that older instances encrypted with AES-256-CBC are still accepted, which keeps existing sessions but also keeps the
+affected decryption code reachable. Once the ``oauth_legacy_cbc_decrypt`` counter stops increasing, set the runtime guard
+``envoy.reloadable_features.oauth2_legacy_cbc_decrypt_compat`` to ``false`` to refuse them.
+
 Statistics
 ----------
 
@@ -365,6 +383,7 @@ The OAuth2 filter outputs statistics in the ``<stat_prefix>.`` namespace.
   oauth_unauthorization_rq, Counter, Total unauthorized requests.
   oauth_refreshtoken_success, Counter, Total successful requests for update access token using by refresh token
   oauth_refreshtoken_failure, Counter, Total failed requests for update access token using by refresh token
+  oauth_legacy_cbc_decrypt, Counter, Total cookies decrypted with the legacy AES-256-CBC fallback
   oauth_token_cookie_chunked, Counter, Total token cookies that were split across multiple cookies
   oauth_token_cookie_reassembled, Counter, Total token cookies rejoined from their chunks
   oauth_token_cookie_malformed_chunks, Counter, Total chunked token cookies discarded as malformed

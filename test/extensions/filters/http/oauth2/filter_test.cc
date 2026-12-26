@@ -69,14 +69,15 @@ static const std::string TEST_ENCODED_STATE_WITHOUT_FLOW_ID =
     "fQ";
 static const std::string TEST_CODE_VERIFIER = "Fc1bBwAAAAAVzVsHAAAAABXNWwcAAAAAFc1bBwAAAAA";
 static const std::string TEST_ENCRYPTED_CODE_VERIFIER =
-    "Fc1bBwAAAAAVzVsHAAAAABjf6i_Hvf8T2dEuEhPhhDNMlp16az-0dxisL-TzJKaZjOMF8nov_pG377FHmpKcsA";
+    "gcm.Fc1bBwAAAAAVzVsHPRwWz7oO0Rf93LZmQQnyQl492uv1aBELPVLJZhn50QSpVkmu0Wjf8JbLffov9WHB8gsfMOplED"
+    "N7jHs";
 static const std::string TEST_CODE_CHALLENGE = "YRQaBq_UpkWzfr6JvtNnh7LMfmPVcIKVYdV98ugwmLY";
 static const std::string TEST_ENCRYPTED_ACCESS_TOKEN =
-    "Fc1bBwAAAAAVzVsHAAAAAHDCo6XWwdgw5IYsxjfymIQ"; //"access_code"
+    "gcm.Fc1bBwAAAAAVzVsHGhxEyIsKzzXT-ZJVKbCQRF-H0ZgbXRTUOMe9"; //"access_code"
 static const std::string TEST_ENCRYPTED_ID_TOKEN =
-    "Fc1bBwAAAAAVzVsHAAAAAJohQ-XDfnYLdgIQ2yJfRZQ"; //"some-id-token"
+    "gcm.Fc1bBwAAAAAVzVsHCBBKyNUQ9HvI8pxVVY9mXgsPIXGbhOn480yQPxc"; //"some-id-token"
 static const std::string TEST_ENCRYPTED_REFRESH_TOKEN =
-    "Fc1bBwAAAAAVzVsHAAAAAERBBlyQ3ASXvDHzyIRDhLwvl1w07AKhjwBz1s4wJGX8"; //"some-refresh-token"
+    "gcm.Fc1bBwAAAAAVzVsHCBBKyNUL9TDO-IRYFivuYXoS4JB70E6NaJeRfnF1UmDO0A"; //"some-refresh-token"
 static const std::string TEST_HMAC_SECRET = "asdf_token_secret_fdsa";
 
 static const std::string TEST_RSA_PRIVATE_KEY_PEM =
@@ -637,7 +638,7 @@ public:
         {Http::Headers::get().Cookie.get(),
          absl::StrCat(cookie_names.bearer_token_, "=" + TEST_ENCRYPTED_ACCESS_TOKEN)},
         {Http::Headers::get().Cookie.get(),
-         absl::StrCat(cookie_names.oauth_hmac_, "=oMh0+qk68Y4ya4JGQqT+Ja1Y1X58Sc8iATRxPPPG5Yc=")},
+         absl::StrCat(cookie_names.oauth_hmac_, "=EdMV7Fj5VNspixOtsVekbkCwvWnrC2F2/0cbHNFRbJU=")},
     };
 
     auto cookie_validator =
@@ -3740,7 +3741,7 @@ TEST_F(OAuth2Test, CookieValidatorWithCookieDomain) {
       {Http::Headers::get().Cookie.get(),
        absl::StrCat(cookie_names.bearer_token_, "=", TEST_ENCRYPTED_ACCESS_TOKEN)},
       {Http::Headers::get().Cookie.get(),
-       absl::StrCat(cookie_names.oauth_hmac_, "=PHLtlCLTIjfuAocmHmW8QzM3YSTRF6L+E3o6a1+TiS4=")},
+       absl::StrCat(cookie_names.oauth_hmac_, "=nqgujs+2rw+IcOnC2mDZgTndr3G/I9eMq26/CbfJUao=")},
   };
 
   auto cookie_validator =
@@ -3772,7 +3773,7 @@ TEST_F(OAuth2Test, CookieValidatorSame) {
       {Http::Headers::get().Cookie.get(),
        absl::StrCat(cookie_names.bearer_token_, "=", TEST_ENCRYPTED_ACCESS_TOKEN)},
       {Http::Headers::get().Cookie.get(),
-       absl::StrCat(cookie_names.oauth_hmac_, "=eYef0itomg0CAjYygAfCLwmS2s1DaiL+N1Ql5V48o4o=")},
+       absl::StrCat(cookie_names.oauth_hmac_, "=bWQ2QttH8VKDksIaYg0kudCPkoZ9BqCKUvx0aSTvcCQ=")},
   };
 
   auto cookie_validator = std::make_shared<OAuth2CookieValidator>(test_time_, cookie_names, "");
@@ -3803,7 +3804,7 @@ TEST_F(OAuth2Test, CookieValidatorSame) {
       {Http::Headers::get().Cookie.get(),
        absl::StrCat(cookie_names.bearer_token_, "=", TEST_ENCRYPTED_ACCESS_TOKEN)},
       {Http::Headers::get().Cookie.get(),
-       absl::StrCat(cookie_names.oauth_hmac_, "=VSTrKslW8ZNUqwgP+6Ocm1+7+NcF8GG/e1dqKsq14rc=")},
+       absl::StrCat(cookie_names.oauth_hmac_, "=3/I18yOJD0PiJmlGqfO1wInIDffOz8RY704MMWrJzn8=")},
   };
 
   cookie_validator->setParams(request_headers_second, TEST_HMAC_SECRET);
@@ -3828,7 +3829,7 @@ TEST_F(OAuth2Test, CookieValidatorInvalidExpiresAt) {
       {Http::Headers::get().Cookie.get(), "OauthExpires=notanumber"},
       {Http::Headers::get().Cookie.get(), "BearerToken=" + TEST_ENCRYPTED_ACCESS_TOKEN},
       {Http::Headers::get().Cookie.get(), "OauthHMAC="
-                                          "042KfjoL8OTsm8r4l6IO5dlxjzkaTDSyCaAibGI00bM="},
+                                          "UjLCRQKSj5llcqKuQQATG9+LMG9wcUnJz/601fhhAGM="},
   };
 
   auto cookie_validator = std::make_shared<OAuth2CookieValidator>(
@@ -4560,11 +4561,11 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensUseRefreshTokenAndRefreshToke
       "dGVzdCIsIm5iZiI6MTcwNzQxNDYzNSwiZXhwIjoyNTU0NDE2MDAwLCJpYXQiOjE3MDc0MTQ2MzYsImlzcyI6ImRvdG5l"
       "dC11c2VyLWp3dHMifQ.LaGOw6x0-m7r-WzxgCIdPnAfp0O1hy6mW4klq9Vs2XM";
   const std::string encrypted_refresh_token =
-      "Fc1bBwAAAAAVzVsHAAAAANmnPnluIb9exn3WlbkgaDHNTVoZUE-1O8H_"
-      "amXtsHZWG04QXuzJxsFxxe58HpCeWYx7QYi886mP3fCWDBrOJZ4DkwJjQXtvp9VdmKhCr1qCYQ9mSdv6GY50g-aOOr-"
-      "x1wXNGCfnURYA48u2BulYuHqG2FzNAfbPo8uNO0IS3CUNE3C9gLcs4gHq9AjMwXVe3PLxV0ihrcXCUVp0ao9R2k2Ki1V"
-      "LZpaH6ntay0IUJft2hjvq3lVvtCakEH0LYmzx9G0MGwaqiaeeFBNQyCY9iji5BOAfFezKnLKAvsYn2egVDHEFXCCSUW2"
-      "3YEA57eGNDrs1PIZXRvLrjyJCiBE-0Iiq74MgHSG6usBK21wks8VOGyIy3qRkz-LcmgLX9ZB1lA";
+      "gcm.Fc1bBwAAAAAVzVsHHgZtxZo-8z_z9L15biXIO1EV0tn9RBtwCWbjERHT4B25djL1vXrn--boUfjob31g0LFezfeR"
+      "3kjhHFq4CzMReYZxeA1MibFFASL70hHQn-yOKIEstY5yh61svIjNkPqjcys6FxH1DhnSgSp667aazyNin1nvJLqxHNbx"
+      "ncMwE_p2CY8z397Ym8kMkGdfjZcj1smEkqqN66uN35O3mplP3cJyLqomwlBdLOJwmwxbrBqQV9jjW9p9uAWrOl2Nng_q"
+      "4E6AuLNUfndKXJvrXpkf45-TfFxDxmWxV18fqC6lQB9ncOX7jPuFTOMOXrozkT-BJW0u-KkEx4-sNCu4G9fZdBquqx2S"
+      "WR_aQr0PAVN3Q-dT82SRjTCRaK9p9a4BzfSOIhlyEMyqHDy9Ot8";
 
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
@@ -4626,11 +4627,11 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensUseRefreshTokenAndExpiredRefr
       "dGVzdCIsIm5iZiI6MTcwNzQxNDYzNSwiZXhwIjoyNTU0NDE2MDAwLCJpYXQiOjE3MDc0MTQ2MzYsImlzcyI6ImRvdG5l"
       "dC11c2VyLWp3dHMifQ.LaGOw6x0-m7r-WzxgCIdPnAfp0O1hy6mW4klq9Vs2XM";
   const std::string encrypted_refresh_token =
-      "Fc1bBwAAAAAVzVsHAAAAANmnPnluIb9exn3WlbkgaDHNTVoZUE-1O8H_"
-      "amXtsHZWG04QXuzJxsFxxe58HpCeWYx7QYi886mP3fCWDBrOJZ4DkwJjQXtvp9VdmKhCr1qCYQ9mSdv6GY50g-aOOr-"
-      "x1wXNGCfnURYA48u2BulYuHqG2FzNAfbPo8uNO0IS3CUNE3C9gLcs4gHq9AjMwXVe3PLxV0ihrcXCUVp0ao9R2k2Ki1V"
-      "LZpaH6ntay0IUJft2hjvq3lVvtCakEH0LYmzx9G0MGwaqiaeeFBNQyCY9iji5BOAfFezKnLKAvsYn2egVDHEFXCCSUW2"
-      "3YEA57eGNDrs1PIZXRvLrjyJCiBE-0Iiq74MgHSG6usBK21wks8VOGyIy3qRkz-LcmgLX9ZB1lA";
+      "gcm.Fc1bBwAAAAAVzVsHHgZtxZo-8z_z9L15biXIO1EV0tn9RBtwCWbjERHT4B25djL1vXrn--boUfjob31g0LFezfeR"
+      "3kjhHFq4CzMReYZxeA1MibFFASL70hHQn-yOKIEstY5yh61svIjNkPqjcys6FxH1DhnSgSp667aazyNin1nvJLqxHNbx"
+      "ncMwE_p2CY8z397Ym8kMkGdfjZcj1smEkqqN66uN35O3mplP3cJyLqomwlBdLOJwmwxbrBqQV9jjW9p9uAWrOl2Nng_q"
+      "4E6AuLNUfndKXJvrXpkf45-TfFxDxmWxV18fqC6lQB9ncOX7jPuFTOMOXrozkT-BJW0u-KkEx4-sNCu4G9fZdBquqx2S"
+      "WR_aQr0PAVN3Q-dT82SRjTCRaK9p9a4BzfSOIhlyEMyqHDy9Ot8";
 
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
@@ -4691,10 +4692,9 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensUseRefreshTokenAndNoExpClaimI
       "eyJSb2xlIjoiQWRtaW4iLCJJc3N1ZXIiOiJJc3N1ZXIiLCJVc2VybmFtZSI6IkphdmFJblVzZSIsImlhdCI6MTcwODA2"
       "NDcyOH0.92H-X2Oa4ECNmFLZBWBHP0BJyEHDprLkEIc2JBJYwkI";
   const std::string encrypted_refresh_token =
-      "Fc1bBwAAAAAVzVsHAAAAANmnPnluIb9exn3WlbkgaDE7Qej3gaQyBPqvzoNiSVn8-sv2lmZF7nT3OVnBe7X-KK-"
-      "jOOVaiHesGNEsPt5F0CmkMytmf-t0VMASmnC8FhgnCsRkf2XHL_"
-      "z18YGJTvbHgc6QDdKUDwGuMTL048BdQYelXZ9nwtNchSkbZIa8yUf5wrZtEvFpOzE-brHaI3LOWmHaQ27h_"
-      "lm5eH0qKwMy_jXZMXhxzO_-Rrz9XBlVwIMP";
+      "gcm.Fc1bBwAAAAAVzVsHHgZtxZo-8z_z9L15biXIO1EV0ZOaTzAPOUeYXzTx-iqGZC-e537Jhb7Gf97aaBl4h4lrwuqE"
+      "5EudNgSwSTMRWIVnbCwupcBaCwn42lTTpeyOKIcarrBHqY1Uh7WDheqjcys6C0nwHhnShRRIqaOKyHthoVmnIpv2W7ab"
+      "g4UhS9p-WY0m69fdnuAHqhB-h84oqv2VuZmz47ae1J6N0p1e4PJfHYtDNDD2Zz3Drz5DrqUs-mCx";
 
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
@@ -4757,11 +4757,11 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensIdTokenExpiresInFromJwt) {
       "dGVzdCIsIm5iZiI6MTcwNzQxNDYzNSwiZXhwIjoyNTU0NDE2MDAwLCJpYXQiOjE3MDc0MTQ2MzYsImlzcyI6ImRvdG5l"
       "dC11c2VyLWp3dHMifQ.LaGOw6x0-m7r-WzxgCIdPnAfp0O1hy6mW4klq9Vs2XM";
   const std::string encrypted_id_token =
-      "Fc1bBwAAAAAVzVsHAAAAANmnPnluIb9exn3WlbkgaDHNTVoZUE-1O8H_"
-      "amXtsHZWG04QXuzJxsFxxe58HpCeWYx7QYi886mP3fCWDBrOJZ4DkwJjQXtvp9VdmKhCr1qCYQ9mSdv6GY50g-aOOr-"
-      "x1wXNGCfnURYA48u2BulYuHqG2FzNAfbPo8uNO0IS3CUNE3C9gLcs4gHq9AjMwXVe3PLxV0ihrcXCUVp0ao9R2k2Ki1V"
-      "LZpaH6ntay0IUJft2hjvq3lVvtCakEH0LYmzx9G0MGwaqiaeeFBNQyCY9iji5BOAfFezKnLKAvsYn2egVDHEFXCCSUW2"
-      "3YEA57eGNDrs1PIZXRvLrjyJCiBE-0Iiq74MgHSG6usBK21wks8VOGyIy3qRkz-LcmgLX9ZB1lA";
+      "gcm.Fc1bBwAAAAAVzVsHHgZtxZo-8z_z9L15biXIO1EV0tn9RBtwCWbjERHT4B25djL1vXrn--boUfjob31g0LFezfeR"
+      "3kjhHFq4CzMReYZxeA1MibFFASL70hHQn-yOKIEstY5yh61svIjNkPqjcys6FxH1DhnSgSp667aazyNin1nvJLqxHNbx"
+      "ncMwE_p2CY8z397Ym8kMkGdfjZcj1smEkqqN66uN35O3mplP3cJyLqomwlBdLOJwmwxbrBqQV9jjW9p9uAWrOl2Nng_q"
+      "4E6AuLNUfndKXJvrXpkf45-TfFxDxmWxV18fqC6lQB9ncOX7jPuFTOMOXrozkT-BJW0u-KkEx4-sNCu4G9fZdBquqx2S"
+      "WR_aQr0PAVN3Q-dT82SRjTCRaK9p9a4BzfSOIhlyEMyqHDy9Ot8";
 
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
@@ -4839,11 +4839,11 @@ TEST_F(OAuth2Test, OAuthAccessTokenSuccessWithTokensIdTokenUsesAccessTokenExpiry
       "dGVzdCIsIm5iZiI6MTcwNzQxNDYzNSwiZXhwIjoyNTU0NDE2MDAwLCJpYXQiOjE3MDc0MTQ2MzYsImlzcyI6ImRvdG5l"
       "dC11c2VyLWp3dHMifQ.LaGOw6x0-m7r-WzxgCIdPnAfp0O1hy6mW4klq9Vs2XM";
   const std::string encrypted_id_token =
-      "Fc1bBwAAAAAVzVsHAAAAANmnPnluIb9exn3WlbkgaDHNTVoZUE-1O8H_"
-      "amXtsHZWG04QXuzJxsFxxe58HpCeWYx7QYi886mP3fCWDBrOJZ4DkwJjQXtvp9VdmKhCr1qCYQ9mSdv6GY50g-aOOr-"
-      "x1wXNGCfnURYA48u2BulYuHqG2FzNAfbPo8uNO0IS3CUNE3C9gLcs4gHq9AjMwXVe3PLxV0ihrcXCUVp0ao9R2k2Ki1V"
-      "LZpaH6ntay0IUJft2hjvq3lVvtCakEH0LYmzx9G0MGwaqiaeeFBNQyCY9iji5BOAfFezKnLKAvsYn2egVDHEFXCCSUW2"
-      "3YEA57eGNDrs1PIZXRvLrjyJCiBE-0Iiq74MgHSG6usBK21wks8VOGyIy3qRkz-LcmgLX9ZB1lA";
+      "gcm.Fc1bBwAAAAAVzVsHHgZtxZo-8z_z9L15biXIO1EV0tn9RBtwCWbjERHT4B25djL1vXrn--boUfjob31g0LFezfeR"
+      "3kjhHFq4CzMReYZxeA1MibFFASL70hHQn-yOKIEstY5yh61svIjNkPqjcys6FxH1DhnSgSp667aazyNin1nvJLqxHNbx"
+      "ncMwE_p2CY8z397Ym8kMkGdfjZcj1smEkqqN66uN35O3mplP3cJyLqomwlBdLOJwmwxbrBqQV9jjW9p9uAWrOl2Nng_q"
+      "4E6AuLNUfndKXJvrXpkf45-TfFxDxmWxV18fqC6lQB9ncOX7jPuFTOMOXrozkT-BJW0u-KkEx4-sNCu4G9fZdBquqx2S"
+      "WR_aQr0PAVN3Q-dT82SRjTCRaK9p9a4BzfSOIhlyEMyqHDy9Ot8";
 
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
@@ -4904,11 +4904,11 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensExpiredIdToken) {
       "dGVzdCIsIm5iZiI6MTcwNzQxNDYzNSwiZXhwIjoyNTU0NDE2MDAwLCJpYXQiOjE3MDc0MTQ2MzYsImlzcyI6ImRvdG5l"
       "dC11c2VyLWp3dHMifQ.LaGOw6x0-m7r-WzxgCIdPnAfp0O1hy6mW4klq9Vs2XM";
   const std::string encrypted_id_token =
-      "Fc1bBwAAAAAVzVsHAAAAANmnPnluIb9exn3WlbkgaDHNTVoZUE-1O8H_"
-      "amXtsHZWG04QXuzJxsFxxe58HpCeWYx7QYi886mP3fCWDBrOJZ4DkwJjQXtvp9VdmKhCr1qCYQ9mSdv6GY50g-aOOr-"
-      "x1wXNGCfnURYA48u2BulYuHqG2FzNAfbPo8uNO0IS3CUNE3C9gLcs4gHq9AjMwXVe3PLxV0ihrcXCUVp0ao9R2k2Ki1V"
-      "LZpaH6ntay0IUJft2hjvq3lVvtCakEH0LYmzx9G0MGwaqiaeeFBNQyCY9iji5BOAfFezKnLKAvsYn2egVDHEFXCCSUW2"
-      "3YEA57eGNDrs1PIZXRvLrjyJCiBE-0Iiq74MgHSG6usBK21wks8VOGyIy3qRkz-LcmgLX9ZB1lA";
+      "gcm.Fc1bBwAAAAAVzVsHHgZtxZo-8z_z9L15biXIO1EV0tn9RBtwCWbjERHT4B25djL1vXrn--boUfjob31g0LFezfeR"
+      "3kjhHFq4CzMReYZxeA1MibFFASL70hHQn-yOKIEstY5yh61svIjNkPqjcys6FxH1DhnSgSp667aazyNin1nvJLqxHNbx"
+      "ncMwE_p2CY8z397Ym8kMkGdfjZcj1smEkqqN66uN35O3mplP3cJyLqomwlBdLOJwmwxbrBqQV9jjW9p9uAWrOl2Nng_q"
+      "4E6AuLNUfndKXJvrXpkf45-TfFxDxmWxV18fqC6lQB9ncOX7jPuFTOMOXrozkT-BJW0u-KkEx4-sNCu4G9fZdBquqx2S"
+      "WR_aQr0PAVN3Q-dT82SRjTCRaK9p9a4BzfSOIhlyEMyqHDy9Ot8";
 
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
@@ -4971,10 +4971,9 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensNoExpClaimInIdToken) {
       "eyJSb2xlIjoiQWRtaW4iLCJJc3N1ZXIiOiJJc3N1ZXIiLCJVc2VybmFtZSI6IkphdmFJblVzZSIsImlhdCI6MTcwODA2"
       "NDcyOH0.92H-X2Oa4ECNmFLZBWBHP0BJyEHDprLkEIc2JBJYwkI";
   const std::string encrypted_id_token =
-      "Fc1bBwAAAAAVzVsHAAAAANmnPnluIb9exn3WlbkgaDE7Qej3gaQyBPqvzoNiSVn8-sv2lmZF7nT3OVnBe7X-KK-"
-      "jOOVaiHesGNEsPt5F0CmkMytmf-t0VMASmnC8FhgnCsRkf2XHL_"
-      "z18YGJTvbHgc6QDdKUDwGuMTL048BdQYelXZ9nwtNchSkbZIa8yUf5wrZtEvFpOzE-brHaI3LOWmHaQ27h_"
-      "lm5eH0qKwMy_jXZMXhxzO_-Rrz9XBlVwIMP";
+      "gcm.Fc1bBwAAAAAVzVsHHgZtxZo-8z_z9L15biXIO1EV0ZOaTzAPOUeYXzTx-iqGZC-e537Jhb7Gf97aaBl4h4lrwuqE"
+      "5EudNgSwSTMRWIVnbCwupcBaCwn42lTTpeyOKIcarrBHqY1Uh7WDheqjcys6C0nwHhnShRRIqaOKyHthoVmnIpv2W7ab"
+      "g4UhS9p-WY0m69fdnuAHqhB-h84oqv2VuZmz47ae1J6N0p1e4PJfHYtDNDD2Zz3Drz5DrqUs-mCx";
 
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
@@ -5048,7 +5047,7 @@ TEST_F(OAuth2Test, CookieValidatorInTransition) {
       {Http::Headers::get().Cookie.get(), "BearerToken=" + TEST_ENCRYPTED_ACCESS_TOKEN},
       {Http::Headers::get().Cookie.get(), "IdToken=" + TEST_ENCRYPTED_ID_TOKEN},
       {Http::Headers::get().Cookie.get(), "RefreshToken=" + TEST_ENCRYPTED_REFRESH_TOKEN},
-      {Http::Headers::get().Cookie.get(), "OauthHMAC=eK7Kw2VqlnZJiz93KTnZqUar3ajNAe+ubmosGFkyL4I="},
+      {Http::Headers::get().Cookie.get(), "OauthHMAC=Jvzj+SS8kwDus4SKNosPLJO2In7ImLds+PH6HxM3hkw="},
   };
 
   auto cookie_validator = std::make_shared<OAuth2CookieValidator>(
@@ -5069,7 +5068,7 @@ TEST_F(OAuth2Test, CookieValidatorInTransition) {
       {Http::Headers::get().Cookie.get(), "RefreshToken=" + TEST_ENCRYPTED_REFRESH_TOKEN},
       {Http::Headers::get().Cookie.get(),
        "OauthHMAC="
-       "NzhhZWNhYzM2NTZhOTY3NjQ5OGIzZjc3MjkzOWQ5YTk0NmFiZGRhOGNkMDFlZmFlNmU2YTJjMTg1OTMyMmY4Mg=="},
+       "MjZmY2UzZjkyNGJjOTMwMGVlYjM4NDhhMzY4YjBmMmM5M2I2MjI3ZWM4OThiNzZjZjhmMWZhMWYxMzM3ODY0Yw=="},
   };
   cookie_validator->setParams(request_headers_hexbase64, "mock-secret");
 
@@ -5452,7 +5451,7 @@ TEST_F(OAuth2Test, OAuthTestSetCookiesAfterRefreshAccessTokenNoNewRefreshToken) 
 
   std::string legit_refresh_token = "legit_refresh_token";
   std::string encrypted_refresh_token =
-      "Fc1bBwAAAAAVzVsHAAAAAOh8bHz59OyZPtKMgiX5FWJMyTXqsPjbf1j-Ao8fn1tb";
+      "gcm.Fc1bBwAAAAAVzVsHFxpAxIwm4jPa75JDUwD1ZXQZ9YvJCaGBV2_lPa9TUKXcr3A";
   // the third request to the oauth filter with URI parameters.
   Http::TestRequestHeaderMapImpl request_headers{
       {Http::Headers::get().Path.get(), "/original_path?var1=1&var2=2"},
@@ -5558,9 +5557,11 @@ TEST_F(OAuth2Test, OAuthTestSetCookiesAfterRefreshAccessTokenWithBasicAuth) {
   const std::string access_token = "accessToken";
   const std::string id_token = "idToken";
   const std::string refresh_token = "refreshToken";
-  const std::string encrypted_id_token = "Fc1bBwAAAAAVzVsHAAAAAPD4z8oLeVyvkfTcl_cw198";
-  const std::string encrypted_access_token = "Fc1bBwAAAAAVzVsHAAAAAGUINzc06x19yQYjN4Kb-YA";
-  const std::string encrypted_refresh_token = "Fc1bBwAAAAAVzVsHAAAAACWUO4LpH2VJBN_6jSUWDPg";
+  const std::string encrypted_id_token = "gcm.Fc1bBwAAAAAVzVsHEhtzwpMc_sqAPIacWTFrc2PGHX5o9e4";
+  const std::string encrypted_access_token =
+      "gcm.Fc1bBwAAAAAVzVsHGhxEyIsKxDnX-JmEtPZM1ZjagEYDut-PgICi";
+  const std::string encrypted_refresh_token =
+      "gcm.Fc1bBwAAAAAVzVsHCRpB350K-ALT9pJemRMR7sX4Kqre-8myOGIegg";
 
   // Filter should continue decoding because the tokens are refreshed.
   EXPECT_CALL(decoder_callbacks_, continueDecoding());
@@ -7142,6 +7143,9 @@ TEST_F(OAuth2Test, DecryptTokenDecryptionFails) {
  * After the fix: decryptToken detects the invalid plaintext and returns the original ciphertext.
  */
 TEST_F(OAuth2Test, DecryptTokenSpuriousSuccessReturnsOriginalInput) {
+  // The spurious success is specific to CBC, which has no authentication tag.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.oauth2_use_gcm_encryption", "false"}});
   // Encrypt a string containing bytes that are not valid HTTP header field values
   // (null byte, control chars, high bytes). This ciphertext decrypts correctly under the filter's
   // key, so EVP_DecryptFinal_ex succeeds, but the resulting plaintext fails headerValueIsValid.
@@ -7167,6 +7171,9 @@ TEST_F(OAuth2Test, DecryptTokenSpuriousSuccessReturnsOriginalInput) {
  * After the fix: decodeHeaders continues gracefully and returns a redirect to the OAuth server.
  */
 TEST_F(OAuth2Test, GarbagePlaintextCookieDoesNotCrash) {
+  // The spurious success is specific to CBC, which has no authentication tag.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.oauth2_use_gcm_encryption", "false"}});
   // Create a ciphertext that decrypts (under the filter's key) to binary bytes that are not valid
   // HTTP header field values, simulating the spurious-success case.
   const std::string binary_plaintext("\x00\x01\x02\xff", 4);
@@ -7230,17 +7237,15 @@ static const std::string TEST_KNOWN_GCM_ENCRYPTED_ACCESS_TOKEN =
 
 /**
  * Test fixture parameterized on whether envoy.reloadable_features.oauth2_use_gcm_encryption is
- * enabled. Each TEST_P below runs twice: once with the flag at the default (false, ``encrypt()``
- * emits AES-256-CBC) and once with the flag turned on (true, ``encrypt()`` emits AES-256-GCM
- * with the ``gcm.`` marker). The behaviors asserted here must hold in both cipher modes.
+ * enabled. Each TEST_P below runs twice: once with the flag at the default (true, ``encrypt()``
+ * emits AES-256-GCM with the ``gcm.`` marker) and once with the flag turned off (false,
+ * ``encrypt()`` emits AES-256-CBC). The behaviors asserted here must hold in both cipher modes.
  */
 class OAuth2CipherModeTest : public OAuth2Test, public ::testing::WithParamInterface<bool> {
 public:
   void SetUp() override {
-    if (useGcm()) {
-      scoped_runtime_.mergeValues(
-          {{"envoy.reloadable_features.oauth2_use_gcm_encryption", "true"}});
-    }
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.oauth2_use_gcm_encryption", useGcm() ? "true" : "false"}});
   }
   bool useGcm() const { return GetParam(); }
 
@@ -7346,6 +7351,22 @@ TEST_P(OAuth2CipherModeTest, GcmPrefixedGarbageAboveSizeBoundFailsCleanly) {
   const std::string garbage = "gcm.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
   EXPECT_LOG_CONTAINS("error", "failed to decrypt token",
                       { EXPECT_EQ(decryptTokenForTest(garbage), garbage); });
+}
+
+/**
+ * With no runtime overrides, encrypt() must emit AES-256-GCM, so that a default deployment does not
+ * issue cookies that are exposed to CVE-2026-47775, and legacy CBC cookies must still decrypt, so
+ * that existing sessions survive the upgrade.
+ */
+TEST_F(OAuth2Test, DefaultConfigEncryptsWithGcmAndAcceptsLegacyCbc) {
+  const std::string plaintext = "some_access_token_value";
+  const std::string ciphertext = encryptTokenForTest(plaintext);
+  EXPECT_TRUE(absl::StartsWith(ciphertext, "gcm."));
+  EXPECT_EQ(decryptTokenForTest(ciphertext), plaintext);
+  EXPECT_EQ(0, config_->stats().oauth_legacy_cbc_decrypt_.value());
+
+  EXPECT_EQ(decryptTokenForTest(TEST_LEGACY_CBC_ENCRYPTED_ACCESS_TOKEN), TEST_LEGACY_CBC_PLAINTEXT);
+  EXPECT_EQ(1, config_->stats().oauth_legacy_cbc_decrypt_.value());
 }
 
 /**

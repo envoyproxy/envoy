@@ -55,8 +55,8 @@ static const std::string TEST_GCM_ENCRYPTED_CODE_VERIFIER =
 // OauthIntegrationTest is parameterized on the existing (IpVersion, gRPC client type) pair plus
 // a third dimension: whether envoy.reloadable_features.oauth2_use_gcm_encryption is enabled.
 // The flag is applied as a runtime override in initialize() so that every TEST_P defined on
-// this fixture is exercised once with the filter emitting legacy AES-256-CBC cookies (the
-// default) and once with it emitting AES-256-GCM cookies (the post-CVE-2026-47775 cipher).
+// this fixture is exercised once with the filter emitting legacy AES-256-CBC cookies and once with
+// it emitting AES-256-GCM cookies (the default, and the post-CVE-2026-47775 cipher).
 class OauthIntegrationTest : public HttpIntegrationTest,
                              public Grpc::BaseGrpcClientIntegrationParamTest,
                              public testing::TestWithParam<
@@ -159,10 +159,8 @@ public:
   void initialize() override {
     use_lds_ = false; // required for grpc lds
     setUpstreamProtocol(Http::CodecType::HTTP2);
-    if (useGcm()) {
-      config_helper_.addRuntimeOverride("envoy.reloadable_features.oauth2_use_gcm_encryption",
-                                        "true");
-    }
+    config_helper_.addRuntimeOverride("envoy.reloadable_features.oauth2_use_gcm_encryption",
+                                      useGcm() ? "true" : "false");
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       // Add the static cluster to serve LDS.
       auto* lds_cluster = bootstrap.mutable_static_resources()->add_clusters();
@@ -1098,7 +1096,7 @@ TEST_P(OauthPostMigrationIntegrationTest, GcmCodeVerifierAccepted) {
                        TEST_GCM_ENCRYPTED_CODE_VERIFIER);
 }
 
-// Default config (oauth2_use_gcm_encryption=false, oauth2_legacy_cbc_decrypt_compat=true): a
+// Default oauth2_legacy_cbc_decrypt_compat=true, with either value of oauth2_use_gcm_encryption: a
 // legacy AES-256-CBC code_verifier cookie must be accepted via the CBC fallback so that
 // rolling-upgrade sessions established on older instances continue to work.
 TEST_P(OauthIntegrationTest, LegacyCbcCodeVerifierAcceptedByDefault) {
