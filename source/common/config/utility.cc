@@ -1,6 +1,7 @@
 #include "source/common/config/utility.h"
 
 #include <optional>
+#include <vector>
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
@@ -15,7 +16,9 @@
 #include "source/common/common/assert.h"
 #include "source/common/protobuf/utility.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 
 namespace Envoy {
 namespace Config {
@@ -408,6 +411,76 @@ absl::Status Utility::validateTerminalFilters(const std::string& name,
                                                   name, filter_type, filter_chain_type, extra));
   }
   return absl::OkStatus();
+}
+
+absl::Status Utility::validateResourceCollection(
+    const envoy::config::core::v3::ResourceCollection& resource_collection) {
+  if (resource_collection.individual_resources().empty() &&
+      resource_collection.collection_resources().empty()) {
+    return absl::InvalidArgumentError(
+        "at least one of individual_resources or collection_resources must be non-empty.");
+  }
+  if (isWildcardResourceCollection(resource_collection)) {
+    return absl::OkStatus();
+  }
+
+  // Individual and collection entries have disjoint forms, so one set catches all duplicates.
+  absl::flat_hash_set<absl::string_view> seen;
+  for (const std::string& name : resource_collection.individual_resources()) {
+    if (name.empty()) {
+      return absl::InvalidArgumentError("individual_resources must not contain empty entries.");
+    }
+    if (name == Wildcard || absl::EndsWith(name, "/*")) {
+      return absl::InvalidArgumentError(
+          fmt::format("individual_resources entry '{}' must not be '*' or end in '/*'; use "
+                      "collection_resources instead.",
+                      name));
+    }
+    if (!seen.insert(name).second) {
+      return absl::InvalidArgumentError(
+          fmt::format("individual_resources contains duplicate entry '{}'.", name));
+    }
+  }
+  for (const std::string& name : resource_collection.collection_resources()) {
+    if (name.empty()) {
+      return absl::InvalidArgumentError("collection_resources must not contain empty entries.");
+    }
+    if (name == Wildcard) {
+      return absl::InvalidArgumentError(
+          "'*' must be the only entry in individual_resources and collection_resources.");
+    }
+    if (!absl::EndsWith(name, "/*")) {
+      return absl::InvalidArgumentError(
+          fmt::format("collection_resources entry '{}' is a list collection, which is not "
+                      "currently supported.",
+                      name));
+    }
+    if (name == "/*") {
+      return absl::InvalidArgumentError(
+          "collection_resources entry '/*' must have a non-empty prefix.");
+    }
+    if (!seen.insert(name).second) {
+      return absl::InvalidArgumentError(
+          fmt::format("collection_resources contains duplicate entry '{}'.", name));
+    }
+  }
+  return absl::OkStatus();
+}
+
+bool Utility::isWildcardResourceCollection(
+    const envoy::config::core::v3::ResourceCollection& resource_collection) {
+  return resource_collection.individual_resources().empty() &&
+         resource_collection.collection_resources().size() == 1 &&
+         resource_collection.collection_resources()[0] == Wildcard;
+}
+
+absl::flat_hash_set<std::string> Utility::resourceCollectionNames(
+    const envoy::config::core::v3::ResourceCollection& resource_collection) {
+  absl::flat_hash_set<std::string> names(resource_collection.individual_resources().begin(),
+                                         resource_collection.individual_resources().end());
+  names.insert(resource_collection.collection_resources().begin(),
+               resource_collection.collection_resources().end());
+  return names;
 }
 
 } // namespace Config

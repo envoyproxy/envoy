@@ -3,6 +3,7 @@
 #include <string>
 
 #include "envoy/config/route/v3/route.pb.h"
+#include "envoy/config/route/v3/route.pb.validate.h"
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/server/filter_config.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
@@ -144,6 +145,33 @@ vhds:
     return config_update_info;
   }
 
+  // Creates and initializes a VHDS subscription, expecting it to start with `expected_resources`.
+  void expectSubscriptionStartsWith(const envoy::config::route::v3::RouteConfiguration& rc,
+                                    const absl::flat_hash_set<std::string>& expected_resources) {
+    testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+    auto subscription_or = VhdsSubscription::createVhdsSubscription(
+        rc, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+    ASSERT_OK(subscription_or.status());
+    VhdsSubscriptionPtr vhds_subscription = std::move(subscription_or.value());
+
+    Envoy::Config::MockSubscription* mock_subscription =
+        factory_context_.cluster_manager_.subscription_factory_.subscription_;
+    ASSERT_NE(nullptr, mock_subscription);
+    {
+      testing::InSequence s;
+      EXPECT_CALL(*mock_subscription,
+                  accept(absl::flat_hash_set<std::string>{absl::StrCat("my_route/", "*")}));
+      EXPECT_CALL(*mock_subscription, start(expected_resources));
+    }
+    init_watcher_.expectReady().Times(0);
+    init_manager_.initialize(init_watcher_);
+    ::testing::Mock::VerifyAndClearExpectations(mock_subscription);
+    ::testing::Mock::VerifyAndClearExpectations(&init_watcher_);
+
+    // Destroying the subscription marks its init target ready.
+    init_watcher_.expectReady();
+  }
+
   envoy::config::route::v3::RouteConfiguration
   routeConfiguration(const RouteConfigUpdateReceiver& receiver) {
     envoy::config::route::v3::RouteConfiguration route_config;
@@ -151,6 +179,15 @@ vhds:
       EXPECT_OK(MessageUtil::unpackTo(receiver.configInfo().value().config_, route_config));
     }
     return route_config;
+  }
+
+  std::vector<std::string> vhostNames(const RouteConfigUpdateReceiver& receiver) {
+    std::vector<std::string> names;
+    const auto route_config = routeConfiguration(receiver);
+    for (const auto& vhost : route_config.virtual_hosts()) {
+      names.push_back(vhost.name());
+    }
+    return names;
   }
 
   ProtoTraitsImpl proto_traits_;
@@ -931,6 +968,182 @@ vhds:
     vhds_callbacks->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::FetchTimedout,
                                          nullptr);
   }
+}
+
+TEST_F(VhdsTest, WithoutDefaultResourcesStartsWithNoDefaultResources) {
+  expectSubscriptionStartsWith(
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(default_vhds_config_),
+      {});
+}
+
+TEST_F(VhdsTest, EmptyDefaultResourcesIsRejected) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {}\n");
+  ASSERT_TRUE(route_config.vhds().has_default_resources());
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  EXPECT_FALSE(subscription_or.ok());
+  EXPECT_THAT(subscription_or.status().message(),
+              ::testing::HasSubstr("at least one of individual_resources or collection_resources"));
+}
+
+TEST_F(VhdsTest, DefaultResourcesAreSubscribedOnStart) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ +
+      "  default_resources: {individual_resources: [my_route/vhost1, my_route/vhost2]}\n");
+  expectSubscriptionStartsWith(route_config, {"my_route/vhost1", "my_route/vhost2"});
+}
+
+TEST_F(VhdsTest, DefaultResourcesWithoutRouteConfigPrefixAreSubscribedVerbatim) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ +
+      "  default_resources: {individual_resources: [custom/vhost1, vhost2]}\n");
+  expectSubscriptionStartsWith(route_config, {"custom/vhost1", "vhost2"});
+}
+
+TEST_F(VhdsTest, DuplicateDefaultResourcesAreRejected) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {individual_resources: [vhost1, vhost1]}\n");
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  EXPECT_FALSE(subscription_or.ok());
+  EXPECT_THAT(subscription_or.status().message(), ::testing::HasSubstr("duplicate entry 'vhost1'"));
+}
+
+TEST_F(VhdsTest, DefaultResourcesPrefixedCollectionIsSubscribedOnStart) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {individual_resources: [my_route/vhost1], "
+                             "collection_resources: [\"my_route/foo/*\"]}\n");
+  EXPECT_NO_THROW(TestUtility::validate(route_config));
+  expectSubscriptionStartsWith(route_config, {"my_route/foo/*", "my_route/vhost1"});
+}
+
+TEST_F(VhdsTest, DefaultResourcesOverlappingPrefixedCollectionIsSubscribedOnStart) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {individual_resources: [my_route/foo/bar], "
+                             "collection_resources: [\"my_route/foo/*\"]}\n");
+  EXPECT_NO_THROW(TestUtility::validate(route_config));
+  expectSubscriptionStartsWith(route_config, {"my_route/foo/*", "my_route/foo/bar"});
+}
+
+TEST_F(VhdsTest, DefaultResourcesRejectsEmptyResource) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {individual_resources: [vhost1, \"\"]}\n");
+  EXPECT_THROW_WITH_REGEX(TestUtility::validate(route_config), EnvoyException,
+                          "IndividualResources.*value length must be at least 1");
+}
+
+TEST_F(VhdsTest, DefaultResourcesSingleWildcardIsSubscribedVerbatim) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {collection_resources: [\"*\"]}\n");
+  EXPECT_NO_THROW(TestUtility::validate(route_config));
+  expectSubscriptionStartsWith(route_config, {"*"});
+}
+
+TEST_F(VhdsTest, DefaultResourcesRouteConfigCollectionIsSubscribedVerbatim) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {collection_resources: [\"my_route/*\"]}\n");
+  EXPECT_NO_THROW(TestUtility::validate(route_config));
+  expectSubscriptionStartsWith(route_config, {"my_route/*"});
+}
+
+TEST_F(VhdsTest, DefaultResourcesCollectionInIndividualResourcesIsRejected) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {individual_resources: [\"my_route/*\"]}\n");
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  EXPECT_FALSE(subscription_or.ok());
+  EXPECT_THAT(subscription_or.status().message(),
+              ::testing::HasSubstr("must not be '*' or end in '/*'"));
+}
+
+TEST_F(VhdsTest, DefaultResourcesListCollectionIsRejected) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {collection_resources: [my_route/list]}\n");
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  EXPECT_FALSE(subscription_or.ok());
+  EXPECT_THAT(subscription_or.status().message(),
+              ::testing::HasSubstr("list collection, which is not currently supported"));
+}
+
+TEST_F(VhdsTest, DefaultResourcesWildcardWithOtherResourcesIsRejected) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {individual_resources: [vhost1], "
+                             "collection_resources: [\"*\"]}\n");
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  EXPECT_FALSE(subscription_or.ok());
+  EXPECT_THAT(subscription_or.status().message(),
+              ::testing::HasSubstr("'*' must be the only entry in"));
+}
+
+TEST_F(VhdsTest, RdsUpdateChangingDefaultResourcesRestartsSubscriptionWithNewResources) {
+  auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {individual_resources: [my_route/vhost1]}\n");
+  RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
+
+  // Land the initial VHDS fetch so that the receiver is initialized.
+  const auto added_resources =
+      buildAddedResources({buildVirtualHost("my_route/vhost1", "vhost1.com")});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      decoded_resources.refvec_, {}, "1"));
+  ASSERT_FALSE(config_update_info->configWarming());
+
+  // A changed default_resources replaces the subscription, which starts with the new resources.
+  auto mock_subscription = std::make_unique<NiceMock<Envoy::Config::MockSubscription>>();
+  Envoy::Config::MockSubscription* mock_subscription_ptr = mock_subscription.get();
+  EXPECT_CALL(factory_context_.cluster_manager_.subscription_factory_,
+              subscriptionFromConfigSource(_, _, _, _, _, _))
+      .WillOnce([&mock_subscription](const envoy::config::core::v3::ConfigSource&,
+                                     absl::string_view, Stats::Scope&,
+                                     Envoy::Config::SubscriptionCallbacks&,
+                                     Envoy::Config::OpaqueResourceDecoderSharedPtr,
+                                     const Envoy::Config::SubscriptionOptions&) {
+        return absl::StatusOr<Envoy::Config::SubscriptionPtr>(std::move(mock_subscription));
+      });
+  EXPECT_CALL(*mock_subscription_ptr, accept(absl::flat_hash_set<std::string>{"my_route/*"}));
+  EXPECT_CALL(*mock_subscription_ptr,
+              start(absl::flat_hash_set<std::string>{"my_route/vhost2", "my_route/vhost3"}));
+
+  auto updated_route_config = route_config;
+  auto* default_resources = updated_route_config.mutable_vhds()->mutable_default_resources();
+  default_resources->clear_individual_resources();
+  default_resources->add_individual_resources("my_route/vhost2");
+  default_resources->add_individual_resources("my_route/vhost3");
+  EXPECT_OK(config_update_info->onRdsUpdate(updated_route_config, "2"));
+  // The virtual host of the replaced subscription stays in the routing table.
+  EXPECT_THAT(vhostNames(*config_update_info), ::testing::ElementsAre("my_route/vhost1"));
+}
+
+TEST_F(VhdsTest, RdsUpdateWithUnchangedDefaultResourcesKeepsSubscription) {
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      default_vhds_config_ + "  default_resources: {individual_resources: [my_route/vhost1]}\n");
+  RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
+
+  const auto added_resources =
+      buildAddedResources({buildVirtualHost("my_route/vhost1", "vhost1.com")});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      decoded_resources.refvec_, {}, "1"));
+  ASSERT_FALSE(config_update_info->configWarming());
+
+  EXPECT_CALL(factory_context_.cluster_manager_.subscription_factory_,
+              subscriptionFromConfigSource(_, _, _, _, _, _))
+      .Times(0);
+  auto updated_route_config = route_config;
+  auto* rds_vhost = updated_route_config.add_virtual_hosts();
+  rds_vhost->set_name("vhost_rds1");
+  rds_vhost->add_domains("vhost.rds.first");
+  EXPECT_OK(config_update_info->onRdsUpdate(updated_route_config, "2"));
 }
 
 TEST_F(VhdsTest, WaitForWarmOnInitFalsePublishesStaticVirtualHostsBeforeVhdsUpdate) {
