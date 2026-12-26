@@ -52,7 +52,7 @@ enum class Result {
                                   // counted as a request level failure, which a successful
                                   // connection does not reset. The http router reports
                                   // an alt-response timeout as LocalOriginTimeout instead,
-                                  // including for a bodyless CONNECT or upgrade.
+                                  // including for a CONNECT or upgrade without a body.
   LocalOriginRequestComplete,     // The upstream response finished (end_stream was received, with
                                   // any status), or an HTTP upstream forwarded its response
                                   // headers. Only a response that came through the upstream codec

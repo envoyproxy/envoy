@@ -649,7 +649,7 @@ private:
   // Result to report when an upstream request times out. Only a timeout after the last request
   // byte was sent upstream (or, for CONNECT and upgrades without a body, after the headers) and
   // before the first response byte is request level. A timeout under the alt response is always
-  // connection level, bodyless CONNECT and upgrades included.
+  // connection level, CONNECT and upgrades without a body included.
   Upstream::Outlier::Result timeoutResult(UpstreamRequest& upstream_request);
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
