@@ -8,6 +8,7 @@ request {
     headers { key: ":method" value: "POST" }
     headers { key: ":path" value: "/mcp" }
     headers { key: "content-type" value: "application/json" }
+    headers { key: "accept" value: "application/json, text/event-stream" }
     headers { key: "mcp-protocol-version" value: "2026-07-28" }
     headers { key: "mcp-method" value: "notifications/cancelled" }
   }

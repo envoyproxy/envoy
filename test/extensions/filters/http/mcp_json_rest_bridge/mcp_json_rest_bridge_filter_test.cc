@@ -94,7 +94,11 @@ tool_config:
 TEST_F(McpJsonRestBridgeFilterTest, InitializeRequestReturnsServerInfoLocalResponse) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "test-host"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   // It should return StopIteration because body is needed for POST requests.
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
@@ -169,7 +173,10 @@ TEST_F(McpJsonRestBridgeFilterTest, NotMcpRequestResponsePassThrough) {
 TEST_F(McpJsonRestBridgeFilterTest, NotificationsInitializedMethodReturnsAcceptedHttpCode) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   // It should return StopIteration because body is needed for POST requests.
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
@@ -206,7 +213,10 @@ TEST_F(McpJsonRestBridgeFilterTest, PerRouteOnlyNoOpMode) {
 
   // With per_route_only enabled and no per-route config, a request to "/mcp" should pass through
   // instead of matching the hardcoded fallback path.
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::Continue);
 
@@ -229,7 +239,10 @@ TEST_F(McpJsonRestBridgeFilterTest, PerRouteOnlyWithEmptyPerRouteConfigMatchesFa
 
   // Since per-route config is present, per_route_only does not skip it. The empty per-route config
   // has a fallback to /mcp, so it should match.
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 }
@@ -248,7 +261,10 @@ TEST_F(McpJsonRestBridgeFilterTest, PerRouteOnlyWithExplicitPerRouteConfigWorks)
   EXPECT_CALL(decoder_callbacks_, mostSpecificPerFilterConfig())
       .WillRepeatedly(Return(per_route_config.get()));
 
-  request_headers_ = {{":method", "POST"}, {":path", "/explicit_mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/explicit_mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -264,7 +280,10 @@ TEST_F(McpJsonRestBridgeFilterTest, PerRouteOnlyWithExplicitPerRouteConfigWorks)
 TEST_F(McpJsonRestBridgeFilterTest, MissingMethodFieldReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -308,7 +327,10 @@ TEST_F(McpJsonRestBridgeFilterTest, MissingMethodFieldReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, UnsupportedMethodReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -361,7 +383,9 @@ TEST_F(McpJsonRestBridgeFilterTest, StatelessServerDiscoverReturnsLocalDiscovery
                       {":path", "/mcp"},
                       {":authority", "test-host"},
                       {"mcp-method", "server/discover"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -411,7 +435,11 @@ TEST_F(McpJsonRestBridgeFilterTest, NonStatelessServerDiscoverFallsBackToUnsuppo
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "test-host"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -450,7 +478,9 @@ protected:
                         {":path", "/mcp"},
                         {":authority", "test-host"},
                         {"mcp-method", "server/discover"},
-                        {"mcp-protocol-version", "2026-07-28"}};
+                        {"mcp-protocol-version", "2026-07-28"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
               Http::FilterHeadersStatus::StopIteration);
 
@@ -503,7 +533,9 @@ TEST_F(McpJsonRestBridgeFilterTest, StatelessInitializeIsRejectedAsUnsupportedMe
                       {":path", "/mcp"},
                       {":authority", "test-host"},
                       {"mcp-method", "initialize"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -548,7 +580,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
                       {":path", "/mcp"},
                       {":authority", "test-host"},
                       {"mcp-method", "notifications/initialized"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -600,7 +634,11 @@ TEST_F(McpJsonRestBridgeFilterTest, LegacyInitializeStillServedWhenStatelessProt
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "test-host"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -638,7 +676,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "test-host"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -665,7 +707,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
 TEST_F(McpJsonRestBridgeFilterTest, NonStringMethodReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -709,7 +754,10 @@ TEST_F(McpJsonRestBridgeFilterTest, NonStringMethodReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, MissingIdFieldReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -753,7 +801,10 @@ TEST_F(McpJsonRestBridgeFilterTest, IdFieldWithNonNumericStringIsAccepted) {
   ASSERT_OK(makeFilter());
 
   // Now that string IDs are valid, a non-numeric string ID should pass validation.
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -784,7 +835,10 @@ TEST_F(McpJsonRestBridgeFilterTest, IdFieldWithNonNumericStringIsAccepted) {
 TEST_F(McpJsonRestBridgeFilterTest, IdFieldWithFloatReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -816,7 +870,10 @@ TEST_F(McpJsonRestBridgeFilterTest, IdFieldWithFloatReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, UnsupportedNotificationReturnsBadRequest) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -839,7 +896,10 @@ TEST_F(McpJsonRestBridgeFilterTest, UnsupportedNotificationReturnsBadRequest) {
 TEST_F(McpJsonRestBridgeFilterTest, NotificationsInitializedWithIdReturnsUnsupportedMethodError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -862,7 +922,10 @@ TEST_F(McpJsonRestBridgeFilterTest, NotificationsInitializedWithIdReturnsUnsuppo
 TEST_F(McpJsonRestBridgeFilterTest, NotificationsInitializedWithNullIdReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -881,7 +944,10 @@ TEST_F(McpJsonRestBridgeFilterTest, NotificationsInitializedWithNullIdReturnsErr
 TEST_F(McpJsonRestBridgeFilterTest, InvalidInputJsonReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -938,7 +1004,10 @@ TEST_F(McpJsonRestBridgeFilterTest, HeadersOnlyPostRequestReturnsParseError) {
       decoder_callbacks_.stream_info_,
       setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge", ProtoEq(expected_metadata)));
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/true),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -963,7 +1032,10 @@ TEST_F(McpJsonRestBridgeFilterTest, EmptyRequestBodyReturnsParseError) {
 
   // The body is still expected, so decodeHeaders() must not reply yet.
   EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -991,7 +1063,10 @@ TEST_F(McpJsonRestBridgeFilterTest, EmptyRequestBodyReturnsParseError) {
 TEST_F(McpJsonRestBridgeFilterTest, InvalidProtocolVersionParamsReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -1042,7 +1117,10 @@ TEST_F(McpJsonRestBridgeFilterTest, InvalidProtocolVersionParamsReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallRedirectUrlAndBodyToBackendResponseRewriteToJsonRpc) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {"content-type", "application/json"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/test-codelab","key":{"displayName":"display-key"}}}})json");
   request_headers_.setContentLength(request_body.toString().size());
@@ -1135,7 +1213,8 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallStatelessResponseIncludesResultType)
                       {"content-type", "application/json"},
                       {"mcp-method", "tools/call"},
                       {"mcp-name", "create_api_key"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"accept", "application/json, text/event-stream"}};
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/test-codelab","key":{"displayName":"display-key"}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -1253,7 +1332,9 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListStatelessResponsePassesThroughResul
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-method", "tools/list"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1301,7 +1382,9 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListStatelessMatchingMcpMethodHeaderPro
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-method", "tools/list"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1321,7 +1404,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListStatelessMissingMcpMethodHeaderRetu
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1365,7 +1451,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {"mcp-method", "tools/call"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-method", "tools/call"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1413,7 +1503,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
                       {":path", "/mcp"},
                       {"mcp-method", "tools/list"},
                       {"mcp-method", "tools/list"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1441,7 +1533,9 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallStatelessMatchingMcpNameHeaderProce
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
                       {"mcp-name", "list_api_keys"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1461,7 +1555,11 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallStatelessMissingMcpNameHeaderReturn
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {"mcp-method", "tools/call"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-method", "tools/call"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1508,7 +1606,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
-                      {"mcp-name", "get_api_key"}};
+                      {"mcp-name", "get_api_key"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1553,7 +1653,9 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallStatelessMissingParamsNameReturnsHe
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
-                      {"mcp-name", "list_api_keys"}};
+                      {"mcp-name", "list_api_keys"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1613,9 +1715,14 @@ TEST_F(McpJsonRestBridgeFilterTest,
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"},           {":path", "/mcp"},
-                      {"mcp-method", "tools/call"},  {"mcp-name", "list_api_keys"},
-                      {"mcp-name", "list_api_keys"}, {"mcp-protocol-version", "2026-07-28"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-method", "tools/call"},
+                      {"mcp-name", "list_api_keys"},
+                      {"mcp-name", "list_api_keys"},
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1644,7 +1751,9 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallStatelessBase64EncodedMcpNameHeader
                       {"mcp-method", "tools/call"},
                       // spellchecker:off
                       {"mcp-name", "=?base64?bGlzdF9hcGlfa2V5cw==?="},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   // spellchecker:off
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1668,7 +1777,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
-                      {"mcp-name", "=?base64?%%%%?="}};
+                      {"mcp-name", "=?base64?%%%%?="},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1715,7 +1826,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
-                      {"mcp-name", "=?base64?bGlzdF9hcGlfa2V5cw=?="}};
+                      {"mcp-name", "=?base64?bGlzdF9hcGlfa2V5cw=?="},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1762,7 +1875,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
-                      {"mcp-name", "=?base64?bGlzdF9hcGlfa2V5cw?="}};
+                      {"mcp-name", "=?base64?bGlzdF9hcGlfa2V5cw?="},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1810,7 +1925,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
                       // spellchecker:off
-                      {"mcp-name", "=?base64?bGlzdF9hcGlfa2V5cw=="}};
+                      {"mcp-name", "=?base64?bGlzdF9hcGlfa2V5cw=="},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   // spellchecker:off
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -1902,7 +2019,9 @@ TEST_P(McpNameHeaderDecodingTest, ValidatesDecodedMcpNameHeader) {
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
                       {"mcp-name", test_case.mcp_name_header},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -1986,7 +2105,9 @@ mcp_param_headers:
     request_headers_ = {{":method", "POST"},
                         {":path", "/mcp"},
                         {"mcp-method", "tools/call"},
-                        {"mcp-name", std::string(tool_name)}};
+                        {"mcp-name", std::string(tool_name)},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     if (stateless) {
       request_headers_.addCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
     }
@@ -2349,7 +2470,9 @@ TEST_F(McpParamHeaderTest, ToolsListIgnoresParamHeaders) {
                       {":path", "/mcp"},
                       {"mcp-method", "tools/list"},
                       {"mcp-protocol-version", "2026-07-28"},
-                      {"mcp-param-region", "us-west1"}};
+                      {"mcp-param-region", "us-west1"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -2445,8 +2568,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
        ToolsCallLegacyProtocolVersionWithoutMcpHeadersProcessesRequest) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":path", "/mcp"}, {":method", "POST"}, {"mcp-protocol-version", "2025-11-25"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"},
+                      {"mcp-protocol-version", "2025-11-25"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -2465,7 +2591,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallMaxVersionWithoutStatelessMetaSkips
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -2483,7 +2612,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
        ToolsCallStatelessMetaWithLegacyMaxVersionSkipsHeaderValidation) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -2500,7 +2632,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithoutHttpRuleBody) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test-codelab","pageSize":1}}})json");
 
@@ -2522,7 +2657,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithoutHttpRuleBody) {
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithEscapedQueryParamKey) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test-codelab","page size":1}}})json");
 
@@ -2543,7 +2681,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithEscapedQueryParamKey) {
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithHeaderCookiesParams) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test","pageSize":1,"header":"header_value","cookie":"cookie_value","header_2":"header_2_value","cookie_2":"cookie_2_value"}}})json");
 
@@ -2570,7 +2711,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithHeaderCookiesParams) {
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithHeaderOnlyParams) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   // Only header arguments are present, no cookie arguments.
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test","header":"hval","header_2":"hval2"}}})json");
@@ -2596,7 +2740,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithHeaderOnlyParams) {
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithCookieOnlyParams) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   // Only cookie arguments are present, no header arguments.
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test","cookie":"cval","cookie_2":"cval2"}}})json");
@@ -2622,7 +2769,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithCookieOnlyParams) {
 TEST_F(McpJsonRestBridgeFilterTest, ToolNameNotFoundReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -2667,7 +2817,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolNameNotFoundReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, InvalidToolNameReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -2717,7 +2870,10 @@ TEST_F(McpJsonRestBridgeFilterTest, InvalidToolNameReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, UnknownToolReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -2766,7 +2922,10 @@ TEST_F(McpJsonRestBridgeFilterTest, UnknownToolReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, ToolParamsNotFoundReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -2810,7 +2969,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolParamsNotFoundReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallMissingRequiredArgReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -2864,7 +3026,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallMissingRequiredArgReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallPathTraversalRejectedReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -2931,7 +3096,10 @@ tool_config:
                             proto_config_);
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -2981,7 +3149,10 @@ tool_config:
 TEST_F(McpJsonRestBridgeFilterTest, ToolArgumentsMustBeObjectReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -3032,7 +3203,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolArgumentsMustBeObjectReturnsError) {
 TEST_F(McpJsonRestBridgeFilterTest, OptionalToolArguments) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"get_api_key"}})json");
 
@@ -3066,7 +3240,10 @@ TEST_F(McpJsonRestBridgeFilterTest, OptionalToolArguments) {
 TEST_F(McpJsonRestBridgeFilterTest, BackendErrorReturnsToolCallError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
 
@@ -3196,7 +3373,10 @@ TEST_F(McpJsonRestBridgeFilterTest, BackendForbiddenPreserves403Status) {
 TEST_F(McpJsonRestBridgeFilterTest, RejectInvalidUtf8BackendResponse) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -3270,7 +3450,10 @@ TEST_F(McpJsonRestBridgeFilterTest, RejectInvalidUtf8BackendResponse) {
 TEST_F(McpJsonRestBridgeFilterTest, ToolListRewritePathForRequestAndTranslateResponse) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3346,7 +3529,10 @@ tool_config:
   filter_->setDecoderFilterCallbacks(decoder_callbacks_);
   filter_->setEncoderFilterCallbacks(encoder_callbacks_);
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3373,7 +3559,10 @@ tool_config:
 TEST_F(McpJsonRestBridgeFilterTest, EncodeDataReturnsStopIterationNoBufferWhenNotEndOfStream) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {"content-type", "application/json"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/test-codelab","key":{"displayName":"display-key"}}}})json");
   request_headers_.setContentLength(request_body.toString().size());
@@ -3407,7 +3596,10 @@ TEST_F(McpJsonRestBridgeFilterTest, EncodeDataReturnsStopIterationNoBufferWhenNo
 TEST_F(McpJsonRestBridgeFilterTest, ToolListWithNumericStringId) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3437,7 +3629,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolListWithNumericStringId) {
 TEST_F(McpJsonRestBridgeFilterTest, ErrorToolListResponseReturnsServerError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3490,7 +3685,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ErrorToolListResponseReturnsServerError) {
 TEST_F(McpJsonRestBridgeFilterTest, InvalidToolListResponseReturnsServerError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3543,7 +3741,10 @@ TEST_F(McpJsonRestBridgeFilterTest, InvalidToolListResponseReturnsServerError) {
 TEST_F(McpJsonRestBridgeFilterTest, InvalidResponseStatusCodeReturnsServerError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3596,7 +3797,10 @@ TEST_F(McpJsonRestBridgeFilterTest, InvalidResponseStatusCodeReturnsServerError)
 TEST_F(McpJsonRestBridgeFilterTest, QueryParamsFromMcpPathIsIgnored) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp?foo=bar"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp?foo=bar"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3630,7 +3834,8 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithTransferEncodingChunkedRemovesCo
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"content-type", "application/json"},
-                      {"transfer-encoding", "chunked"}};
+                      {"transfer-encoding", "chunked"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/test-codelab","key":{"displayName":"display-key"}}}})json");
 
@@ -3665,7 +3870,11 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallWithTransferEncodingChunkedRemovesCo
 TEST_F(McpJsonRestBridgeFilterTest, ProtocolVersionFallsBackToLatestSupportedWhenNotSupported) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "test-host"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3694,8 +3903,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
        NotificationsInitializedUnsupportedProtocolVersionReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":path", "/mcp"}, {":method", "POST"}, {"mcp-protocol-version", "unsupported-version"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"},
+                      {"mcp-protocol-version", "unsupported-version"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -3740,8 +3952,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
        NotificationsInitializedSupportedProtocolVersionProcessRequest) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":path", "/mcp"}, {":method", "POST"}, {"mcp-protocol-version", "2025-11-25"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"},
+                      {"mcp-protocol-version", "2025-11-25"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -3761,8 +3976,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
 TEST_F(McpJsonRestBridgeFilterTest, ToolsListUnsupportedProtocolVersionReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":path", "/mcp"}, {":method", "POST"}, {"mcp-protocol-version", "unsupported-version"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"},
+                      {"mcp-protocol-version", "unsupported-version"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3805,8 +4023,11 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListUnsupportedProtocolVersionReturnsEr
 TEST_F(McpJsonRestBridgeFilterTest, ToolsListSupportedProtocolVersionProcessRequest) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":path", "/mcp"}, {":method", "POST"}, {"mcp-protocol-version", "2025-11-25"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"},
+                      {"mcp-protocol-version", "2025-11-25"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3831,8 +4052,11 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListSupportedProtocolVersionProcessRequ
 TEST_F(McpJsonRestBridgeFilterTest, ToolsCallUnsupportedProtocolVersionReturnsError) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":path", "/mcp"}, {":method", "POST"}, {"mcp-protocol-version", "unsupported-version"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"},
+                      {"mcp-protocol-version", "unsupported-version"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3865,8 +4089,11 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallUnsupportedProtocolVersionReturnsEr
 TEST_F(McpJsonRestBridgeFilterTest, ToolsCallSupportedProtocolVersionProcessRequest) {
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":path", "/mcp"}, {":method", "POST"}, {"mcp-protocol-version", "2025-11-25"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"},
+                      {"mcp-protocol-version", "2025-11-25"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -3884,6 +4111,8 @@ TEST_F(McpJsonRestBridgeFilterTest, InitializeRequestIgnoreProtocolVersionHeader
   // The MCP version header is not checked for initialize request.
   request_headers_ = {{":path", "/mcp"},
                       {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"},
                       {"mcp-protocol-version", "unsupported-version"},
                       {":authority", "test-host"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
@@ -3919,7 +4148,10 @@ max_request_body_size:
                             proto_config_);
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -3956,7 +4188,10 @@ tool_config:
                             proto_config_);
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {"content-type", "application/json"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/test","key":{"displayName":"display-key"}}}})json");
   request_headers_.setContentLength(request_body.toString().size());
@@ -4025,7 +4260,10 @@ tool_config:
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly204EmitsSyntheticSuccessResult) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
@@ -4080,7 +4318,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly204EmitsSyntheticSuccessR
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly5xxEmitsSyntheticErrorResult) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
@@ -4135,7 +4376,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly5xxEmitsSyntheticErrorRes
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly401PreservesStatusAndSetsMetadata) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
@@ -4190,7 +4434,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly401PreservesStatusAndSets
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolsListHeadersOnly204EmitsSyntheticServerError) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
   {
@@ -4237,7 +4484,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListHeadersOnly204EmitsSyntheticServerE
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolsListHeadersOnly5xxEmitsSyntheticServerError) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
   {
@@ -4284,7 +4534,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListHeadersOnly5xxEmitsSyntheticServerE
 
 TEST_F(McpJsonRestBridgeFilterTest, OperationFailedHeadersOnlyDoesNotOverwriteMetadata) {
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -4327,7 +4580,10 @@ tool_config:
                             proto_config_);
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {"content-type", "application/json"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/test","key":{"displayName":"display-key"}}}})json");
   request_headers_.setContentLength(request_body.toString().size());
@@ -4370,7 +4626,10 @@ tool_config:
   }
 
   void sendToolsCallRequest(bool is_stateless_request = false) {
-    request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
 
     if (is_stateless_request) {
       request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
@@ -4983,7 +5242,9 @@ TEST_F(McpJsonRestBridgeFilterTest, TraceContextExtractionDisabled) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5045,7 +5306,9 @@ TEST_F(TraceContextExtractionTest, AllTraceHeadersInMeta) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5073,7 +5336,9 @@ TEST_F(TraceContextExtractionTest, TraceParentOnlyInMetaRemovesTracestateButNotB
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5099,7 +5364,9 @@ TEST_F(TraceContextExtractionTest, NoTraceParentInMeta) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5127,7 +5394,9 @@ TEST_F(TraceContextExtractionTest, BaggageOnlyInMeta) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5155,7 +5424,9 @@ TEST_F(TraceContextExtractionTest, InvalidTraceparentInMeta) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5183,7 +5454,9 @@ TEST_F(TraceContextExtractionTest, EmptyTraceparentInMeta) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5211,7 +5484,9 @@ TEST_F(TraceContextExtractionTest, InvalidTracestateInMeta) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5237,7 +5512,9 @@ TEST_F(TraceContextExtractionTest, InvalidBaggageInMeta) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5265,7 +5542,9 @@ TEST_F(TraceContextExtractionTest, TraceParentAndTracestateInMetaLeavesBaggageIn
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5289,7 +5568,10 @@ TEST_F(TraceContextExtractionTest, TraceParentAndTracestateInMetaLeavesBaggageIn
 }
 
 TEST_F(TraceContextExtractionTest, TraceHeadersInMetaNoOriginalHeaders) {
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5317,7 +5599,9 @@ TEST_F(TraceContextExtractionTest, NoMetaInRequest) {
                       {":path", "/mcp"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5346,7 +5630,9 @@ TEST_F(TraceContextExtractionTest, TraceContextNotExtractedForInitialize) {
                       {":authority", "test-host"},
                       {"traceparent", "00-old-traceparent-00"},
                       {"tracestate", "old-tracestate"},
-                      {"baggage", "old-baggage"}};
+                      {"baggage", "old-baggage"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5522,6 +5808,7 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListPerRouteConfig) {
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
 
@@ -5573,6 +5860,7 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalEmpty) {
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
 
@@ -5625,7 +5913,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallPerRouteConfig) {
   EXPECT_CALL(decoder_callbacks_, requestHeaders())
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
 
@@ -5659,7 +5950,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallPerRouteConfigOverridesStaticTool) 
   EXPECT_CALL(decoder_callbacks_, requestHeaders())
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
-  request_headers_ = {{":path", "/mcp"}, {":method", "POST"}};
+  request_headers_ = {{":path", "/mcp"},
+                      {":method", "POST"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
 
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
@@ -5692,7 +5986,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListPerRouteConfigOverridesStaticConfig
   EXPECT_CALL(decoder_callbacks_, requestHeaders())
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -5707,7 +6004,10 @@ TEST_F(McpJsonRestBridgeFilterTest, EncodeTrailersWithBufferedBodyToolsList) {
   ASSERT_OK(makeFilter());
 
   // Simulate a tools/list request to set state.
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   filter_->decodeHeaders(request_headers_, /*end_stream=*/false);
   Buffer::OwnedImpl request_body(R"json({"jsonrpc":"2.0","id":12,"method":"tools/list"})json");
   filter_->decodeData(request_body, /*end_stream=*/true);
@@ -5739,7 +6039,10 @@ TEST_F(McpJsonRestBridgeFilterTest, EncodeTrailersWithBufferedBodyToolsCall) {
   ASSERT_OK(makeFilter());
 
   // Simulate a tools/call request to set state.
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   filter_->decodeHeaders(request_headers_, /*end_stream=*/false);
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":345,"method":"tools/call","params":{"name":"get_api_key"}})json");
@@ -5791,6 +6094,7 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalPerRouteConfig) {
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
 
@@ -5850,6 +6154,7 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalStatelessResponseIncludesResul
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
   request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
@@ -5917,6 +6222,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
   request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
@@ -5986,6 +6292,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
   request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
@@ -6059,6 +6366,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setHost("a.com");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
@@ -6128,6 +6436,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setHost("a.com");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
@@ -6194,6 +6503,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setHost("a.com");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
@@ -6244,6 +6554,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
   request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
@@ -6287,6 +6598,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
   request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
@@ -6331,6 +6643,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
 
@@ -6375,6 +6688,7 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalNoDescription) {
       .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
 
   request_headers_.setMethod("POST");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "application/json, text/event-stream");
   request_headers_.setPath("/mcp");
   request_headers_.setContentType("application/json");
 
@@ -6425,7 +6739,10 @@ TEST_F(McpJsonRestBridgeFilterTest, DefaultClearRouteCacheIsTrue) {
 TEST_F(McpJsonRestBridgeFilterTest, DisabledClearRouteCacheDoesNotClearForToolCall) {
   proto_config_.set_disable_clear_route_cache(true);
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {"content-type", "application/json"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/test-project","key":{"displayName":"display-key"}}}})json");
   request_headers_.setContentLength(request_body.toString().size());
@@ -6442,7 +6759,10 @@ TEST_F(McpJsonRestBridgeFilterTest, DisabledClearRouteCacheDoesNotClearForToolCa
 TEST_F(McpJsonRestBridgeFilterTest, DisabledClearRouteCacheDoesNotClearForToolsList) {
   proto_config_.set_disable_clear_route_cache(true);
   ASSERT_OK(makeFilter());
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   Buffer::OwnedImpl request_body(R"json({"jsonrpc":"2.0","id":123,"method":"tools/list"})json");
 
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache()).Times(0);
@@ -6459,7 +6779,10 @@ TEST_F(McpJsonRestBridgeFilterTest, StatelessToolsCallWithoutMcpProtocolVersionH
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6499,7 +6822,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-protocol-version", "2026-07-28"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6523,8 +6848,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":method", "POST"}, {":path", "/mcp"}, {"mcp-protocol-version", "2025-11-25"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-protocol-version", "2025-11-25"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6548,8 +6876,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":method", "POST"}, {":path", "/mcp"}, {"mcp-protocol-version", "1900-01-01"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-protocol-version", "1900-01-01"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6586,8 +6917,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":method", "POST"}, {":path", "/mcp"}, {"mcp-protocol-version", "2025-11-25"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-protocol-version", "2025-11-25"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6611,8 +6945,11 @@ TEST_F(McpJsonRestBridgeFilterTest,
       "2026-07-28");
   ASSERT_OK(makeFilter());
 
-  request_headers_ = {
-      {":method", "POST"}, {":path", "/mcp"}, {"mcp-protocol-version", "2026-07-28"}};
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6639,7 +6976,9 @@ TEST_F(McpJsonRestBridgeFilterTest, StatelessToolsCallWithoutProtocolVersionMeta
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
                       {"mcp-name", "create_api_key"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6667,7 +7006,9 @@ TEST_F(McpJsonRestBridgeFilterTest,
                       {":path", "/mcp"},
                       {"mcp-method", "tools/call"},
                       {"mcp-name", "create_api_key"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6705,7 +7046,8 @@ protected:
                         {"content-type", "application/json"},
                         {"mcp-method", "tools/call"},
                         {"mcp-name", "create_api_key"},
-                        {"mcp-protocol-version", "2026-07-28"}};
+                        {"mcp-protocol-version", "2026-07-28"},
+                        {"accept", "application/json, text/event-stream"}};
   }
 };
 
@@ -6757,7 +7099,9 @@ TEST_F(StatelessClientCapabilitiesTest,
   request_headers_ = {{":method", "POST"},
                       {":path", "/mcp"},
                       {"mcp-method", "resources/list"},
-                      {"mcp-protocol-version", "2026-07-28"}};
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
@@ -6796,6 +7140,539 @@ TEST_P(StatelessNonObjectClientCapabilitiesTest, NonObjectClientCapabilitiesRetu
 
 INSTANTIATE_TEST_SUITE_P(NonObjectValues, StatelessNonObjectClientCapabilitiesTest,
                          testing::Values("null", "true", "0", R"("elicitation")", "[]"));
+
+TEST_F(McpJsonRestBridgeFilterTest, MissingContentTypeReturnsUnsupportedMediaType) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"accept", "application/json, text/event-stream"}};
+
+  Protobuf::Struct expected_metadata;
+  MessageUtil::loadFromJson(
+      R"json({"status": "mcp_json_rest_bridge_http_request_unsupported_media_type"})json",
+      expected_metadata);
+  EXPECT_CALL(
+      decoder_callbacks_.stream_info_,
+      setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge", ProtoEq(expected_metadata)));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::UnsupportedMediaType),
+                             StrEq("Unsupported Media Type: Content-Type must be application/json"),
+                             _, Eq(Grpc::Status::WellKnownGrpcStatus::InvalidArgument),
+                             StrEq("mcp_json_rest_bridge_http_request_unsupported_media_type")));
+
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  response_headers_ = {{":status", "415"}, {"content-type", "text/plain"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+  Buffer::OwnedImpl response_body("Unsupported Media Type: Content-Type must be application/json");
+  EXPECT_EQ(filter_->encodeData(response_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+  EXPECT_THAT(response_body.toString(),
+              StrEq("Unsupported Media Type: Content-Type must be application/json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NonJsonContentTypeReturnsUnsupportedMediaType) {
+  for (const absl::string_view content_type :
+       {"text/plain", "application/json-patch+json", "application/xml"}) {
+    ASSERT_OK(makeFilter());
+
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {":authority", "test-host"},
+                        {"content-type", std::string(content_type)},
+                        {"accept", "application/json, text/event-stream"}};
+
+    EXPECT_CALL(decoder_callbacks_,
+                sendLocalReply(Eq(Http::Code::UnsupportedMediaType), _, _,
+                               Eq(Grpc::Status::WellKnownGrpcStatus::InvalidArgument),
+                               StrEq("mcp_json_rest_bridge_http_request_unsupported_media_type")));
+
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::StopIteration);
+  }
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, ContentTypeWithCharsetAndWildcardAcceptIsAccepted) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "APPLICATION/JSON; charset=utf-8"},
+                      {"accept", "*/*"}};
+
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_filter_initialize")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, MissingOrPartialAcceptHeaderReturnsNotAcceptable) {
+  const std::vector<Http::TestRequestHeaderMapImpl> invalid_headers = {
+      {{":method", "POST"},
+       {":path", "/mcp"},
+       {":authority", "test-host"},
+       {"content-type", "application/json"}},
+      {{":method", "POST"},
+       {":path", "/mcp"},
+       {":authority", "test-host"},
+       {"content-type", "application/json"},
+       {"accept", "application/json"}},
+      {{":method", "POST"},
+       {":path", "/mcp"},
+       {":authority", "test-host"},
+       {"content-type", "application/json"},
+       {"accept", "text/event-stream"}},
+      {{":method", "POST"},
+       {":path", "/mcp"},
+       {":authority", "test-host"},
+       {"content-type", "application/json"},
+       {"accept", "text/plain"}},
+  };
+
+  for (const auto& headers : invalid_headers) {
+    ASSERT_OK(makeFilter());
+    request_headers_ = headers;
+
+    Protobuf::Struct expected_metadata;
+    MessageUtil::loadFromJson(
+        R"json({"status": "mcp_json_rest_bridge_http_request_not_acceptable"})json",
+        expected_metadata);
+    EXPECT_CALL(
+        decoder_callbacks_.stream_info_,
+        setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge", ProtoEq(expected_metadata)));
+    EXPECT_CALL(
+        decoder_callbacks_,
+        sendLocalReply(Eq(Http::Code::NotAcceptable),
+                       StrEq("Not Acceptable: Accept header must include application/json and "
+                             "text/event-stream"),
+                       _, Eq(Grpc::Status::WellKnownGrpcStatus::InvalidArgument),
+                       StrEq("mcp_json_rest_bridge_http_request_not_acceptable")));
+
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::StopIteration);
+
+    response_headers_ = {{":status", "406"}, {"content-type", "text/plain"}};
+    EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue);
+  }
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, SplitAcceptHeadersAreAccepted) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json"},
+                      {"accept", "text/event-stream"}};
+
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_filter_initialize")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, DuplicateJsonKeysAllowedByDefault) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+  EXPECT_THAT(request_headers_.getPathValue(), StrEq("/v1/apiKeys"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, DuplicateTopLevelJsonKeyReturnsParseError) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Protobuf::Struct expected_metadata;
+  MessageUtil::loadFromJson(
+      R"json({"status": "mcp_json_rest_bridge_request_duplicate_json_keys"})json",
+      expected_metadata);
+  EXPECT_CALL(
+      decoder_callbacks_.stream_info_,
+      setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge", ProtoEq(expected_metadata)));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::BadRequest),
+                             StrEq(R"json({"code":-32700,"message":"Duplicate JSON key"})json"), _,
+                             _, StrEq("mcp_json_rest_bridge_request_duplicate_json_keys")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+
+  response_headers_ = {{":status", "400"}, {"content-type", "text/plain"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl response_body(R"json({"code":-32700,"message":"Duplicate JSON key"})json");
+  EXPECT_EQ(filter_->encodeData(response_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+  EXPECT_EQ(
+      nlohmann::json::parse(response_body.toString()),
+      nlohmann::json::parse(
+          R"json({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Duplicate JSON key"}})json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, DuplicateNestedJsonKeyReturnsParseError) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::BadRequest),
+                             StrEq(R"json({"code":-32700,"message":"Duplicate JSON key"})json"), _,
+                             _, StrEq("mcp_json_rest_bridge_request_duplicate_json_keys")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_THAT(request_headers_.getPathValue(), StrEq("/mcp"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, SameKeyInDistinctNestedScopesIsAccepted) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_api_key","arguments":{"parent":"projects/p","key":{"name":"k1","items":[{"id":1},{"id":2}]}}}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+  EXPECT_THAT(request_headers_.getPathValue(), StrEq("/v1/projects/p/apiKeys"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, PerRouteRejectDuplicateKeysOverridesGlobalFalse) {
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  TestUtility::loadFromYaml(R"yaml(
+reject_duplicate_keys: true
+tool_config:
+  - tools:
+      - name: get_api_key
+        http_rule:
+          get: "/v1/apiKeys"
+)yaml",
+                            per_route_proto);
+  auto per_route_config = McpJsonRestBridgePerRouteConfig::create(per_route_proto);
+  ASSERT_OK(per_route_config);
+  EXPECT_CALL(decoder_callbacks_, mostSpecificPerFilterConfig())
+      .WillRepeatedly(Return(per_route_config->get()));
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::BadRequest),
+                             StrEq(R"json({"code":-32700,"message":"Duplicate JSON key"})json"), _,
+                             _, StrEq("mcp_json_rest_bridge_request_duplicate_json_keys")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_THAT(request_headers_.getPathValue(), StrEq("/mcp"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, PerRouteRejectDuplicateKeysFalseOverridesGlobalTrue) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  TestUtility::loadFromYaml(R"yaml(
+reject_duplicate_keys: false
+tool_config:
+  - tools:
+      - name: get_api_key
+        http_rule:
+          get: "/v1/apiKeys"
+)yaml",
+                            per_route_proto);
+  auto per_route_config = McpJsonRestBridgePerRouteConfig::create(per_route_proto);
+  ASSERT_OK(per_route_config);
+  EXPECT_CALL(decoder_callbacks_, mostSpecificPerFilterConfig())
+      .WillRepeatedly(Return(per_route_config->get()));
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+  EXPECT_THAT(request_headers_.getPathValue(), StrEq("/v1/apiKeys"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, PerRouteRejectDuplicateKeysAppliesOnEmptyPerRouteEndpoint) {
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  per_route_proto.mutable_reject_duplicate_keys()->set_value(true);
+  auto per_route_config = McpJsonRestBridgePerRouteConfig::create(per_route_proto);
+  ASSERT_OK(per_route_config);
+  EXPECT_CALL(decoder_callbacks_, mostSpecificPerFilterConfig())
+      .WillRepeatedly(Return(per_route_config->get()));
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::BadRequest),
+                             StrEq(R"json({"code":-32700,"message":"Duplicate JSON key"})json"), _,
+                             _, StrEq("mcp_json_rest_bridge_request_duplicate_json_keys")));
+  Buffer::OwnedImpl dup_body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(dup_body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, PerRouteWithoutRejectDuplicateKeysInheritsGlobalTrue) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  TestUtility::loadFromYaml(R"yaml(
+tool_config:
+  - tools:
+      - name: get_api_key
+        http_rule:
+          get: "/v1/apiKeys"
+)yaml",
+                            per_route_proto);
+  auto per_route_config = McpJsonRestBridgePerRouteConfig::create(per_route_proto);
+  ASSERT_OK(per_route_config);
+  EXPECT_CALL(decoder_callbacks_, mostSpecificPerFilterConfig())
+      .WillRepeatedly(Return(per_route_config->get()));
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::BadRequest),
+                             StrEq(R"json({"code":-32700,"message":"Duplicate JSON key"})json"), _,
+                             _, StrEq("mcp_json_rest_bridge_request_duplicate_json_keys")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, DuplicateKeysEdgeCasesReturnParseError) {
+  proto_config_.mutable_reject_duplicate_keys()->set_value(true);
+
+  const std::vector<absl::string_view> duplicate_bodies = {
+      // Duplicate key inside an object nested in an array.
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_api_key","arguments":{"items":[{"a":1,"a":2}]}}})json",
+      // Unicode-escaped duplicate key (\u006e == 'n').
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"\u006eame":"safe","name":"get_api_key"}})json",
+      // Empty duplicate keys.
+      R"json({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_api_key","arguments":{"":1,"":2}}})json",
+      // Duplicate key followed by trailing malformed JSON still rejects as duplicate key.
+      R"json({"a":1,"a":2,broken)json",
+  };
+
+  for (const absl::string_view raw_body : duplicate_bodies) {
+    ASSERT_OK(makeFilter());
+
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {":authority", "test-host"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::StopIteration);
+    EXPECT_CALL(decoder_callbacks_,
+                sendLocalReply(Eq(Http::Code::BadRequest),
+                               StrEq(R"json({"code":-32700,"message":"Duplicate JSON key"})json"),
+                               _, _, StrEq("mcp_json_rest_bridge_request_duplicate_json_keys")));
+
+    Buffer::OwnedImpl body(raw_body);
+    EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+              Http::FilterDataStatus::StopIterationNoBuffer)
+        << raw_body;
+  }
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, EndStreamPostChecksContentTypeAndAcceptBeforeEmptyBody) {
+  ASSERT_OK(makeFilter());
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::UnsupportedMediaType), _, _,
+                             Eq(Grpc::Status::WellKnownGrpcStatus::InvalidArgument),
+                             StrEq("mcp_json_rest_bridge_http_request_unsupported_media_type")));
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::StopIteration);
+
+  ASSERT_OK(makeFilter());
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"}};
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::NotAcceptable), _, _,
+                             Eq(Grpc::Status::WellKnownGrpcStatus::InvalidArgument),
+                             StrEq("mcp_json_rest_bridge_http_request_not_acceptable")));
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::StopIteration);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, UnmatchedPathAndPerRouteOnlyWithoutHeadersContinue) {
+  ASSERT_OK(makeFilter());
+  request_headers_ = {{":method", "POST"}, {":path", "/other"}, {":authority", "test-host"}};
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+
+  proto_config_.set_per_route_only(true);
+  ASSERT_OK(makeFilter());
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "test-host"}};
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, MissingOrInvalidJsonRpcVersionReturnsInvalidRequest) {
+  const std::vector<std::string> invalid_bodies = {
+      R"json({"id":1,"method":"tools/call","params":{"name":"get_api_key"}})json",
+      R"json({"jsonrpc":"1.0","id":1,"method":"tools/call","params":{"name":"get_api_key"}})json",
+      R"json({"jsonrpc":2.0,"id":1,"method":"tools/call","params":{"name":"get_api_key"}})json",
+  };
+
+  for (const std::string& raw_body : invalid_bodies) {
+    ASSERT_OK(makeFilter());
+
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {":authority", "test-host"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::StopIteration);
+
+    EXPECT_CALL(
+        decoder_callbacks_,
+        sendLocalReply(
+            Eq(Http::Code::OK),
+            StrEq(R"json({"code":-32600,"message":"Invalid or missing jsonrpc version"})json"), _,
+            _, StrEq("mcp_json_rest_bridge_request_jsonrpc_version_invalid")));
+
+    Buffer::OwnedImpl body(raw_body);
+    EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+              Http::FilterDataStatus::StopIterationNoBuffer);
+    EXPECT_THAT(request_headers_.getPathValue(), StrEq("/mcp"));
+
+    response_headers_ = {{":status", "200"}, {"content-type", "text/plain"}};
+    EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::StopIteration);
+    Buffer::OwnedImpl response_body(
+        R"json({"code":-32600,"message":"Invalid or missing jsonrpc version"})json");
+    EXPECT_EQ(filter_->encodeData(response_body, /*end_stream=*/true),
+              Http::FilterDataStatus::Continue);
+    EXPECT_EQ(
+        nlohmann::json::parse(response_body.toString()),
+        nlohmann::json::parse(
+            R"json({"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid or missing jsonrpc version"}})json"));
+  }
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NotificationMissingJsonRpcVersionReturnsBadRequest) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {":authority", "test-host"},
+                      {"content-type", "application/json"},
+                      {"accept", "application/json, text/event-stream"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  EXPECT_CALL(
+      decoder_callbacks_,
+      sendLocalReply(
+          Eq(Http::Code::BadRequest),
+          StrEq(R"json({"code":-32600,"message":"Invalid or missing jsonrpc version"})json"), _, _,
+          StrEq("mcp_json_rest_bridge_request_jsonrpc_version_invalid")));
+
+  Buffer::OwnedImpl body(R"json({"method":"notifications/initialized"})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
 
 } // namespace
 } // namespace McpJsonRestBridge

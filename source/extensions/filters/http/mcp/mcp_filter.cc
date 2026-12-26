@@ -32,6 +32,7 @@
 #include "source/common/tracing/tracing_validation.h"
 #include "source/extensions/filters/common/mcp/constants.h"
 #include "source/extensions/filters/common/mcp/filter_state.h"
+#include "source/extensions/filters/common/mcp/request_validation.h"
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
 #include "absl/cleanup/cleanup.h"
@@ -255,53 +256,7 @@ bool McpFilter::isValidMcpSseRequest(const Http::RequestHeaderMap& headers) cons
 }
 
 bool McpFilter::isValidMcpPostRequest(const Http::RequestHeaderMap& headers) const {
-  // Check if this is a POST request with JSON content.
-  // Content-Type is JSON if it is exactly "application/json" or starts with
-  // "application/json" (case-insensitively) followed by ';', ' ', '\t', or ','
-  // (for parameters like charset or coalesced Content-Type headers).
-  // This rejects related but distinct types like application/json-patch+json.
-  const absl::string_view content_type = headers.getContentTypeValue();
-  const auto& json_ct = Http::Headers::get().ContentTypeValues.Json;
-  bool is_json_content_type =
-      absl::StartsWithIgnoreCase(content_type, json_ct) &&
-      (content_type.size() == json_ct.size() || content_type[json_ct.size()] == ';' ||
-       content_type[json_ct.size()] == ' ' || content_type[json_ct.size()] == '\t' ||
-       content_type[json_ct.size()] == ',');
-  bool is_post_request =
-      headers.getMethodValue() == Http::Headers::get().MethodValues.Post && is_json_content_type;
-
-  if (!is_post_request) {
-    return false;
-  }
-
-  const auto& accepts = headers.get(Http::CustomHeaders::get().Accept);
-  if (accepts.empty()) {
-    return false;
-  }
-
-  // Check for Accept header containing text/event-stream and application/json
-  bool has_sse = false;
-  bool has_json = false;
-
-  for (size_t i = 0; i < accepts.size(); ++i) {
-    const absl::string_view value = accepts[i]->value().getStringView();
-    if (absl::StrContains(value, "*/*")) {
-      has_sse = true;
-      has_json = true;
-    }
-    if (!has_sse &&
-        absl::StrContains(value, Http::Headers::get().ContentTypeValues.TextEventStream)) {
-      has_sse = true;
-    }
-    if (!has_json && absl::StrContains(value, Http::Headers::get().ContentTypeValues.Json)) {
-      has_json = true;
-    }
-    if (has_sse && has_json) {
-      return true;
-    }
-  }
-
-  return false;
+  return Filters::Common::Mcp::isValidMcpPostRequest(headers);
 }
 
 envoy::extensions::filters::http::mcp::v3::Mcp::TrafficMode McpFilter::trafficMode() {

@@ -103,7 +103,7 @@ enum CacheScope {
 //   - Body: {"data": "updated value"}
 //     (Only the "payload" field from arguments is used as the body. Other arguments not in the
 //     path, like 'resource_id', become query parameters.)
-// [#next-free-field: 9]
+// [#next-free-field: 10]
 message McpJsonRestBridge {
   // Where to store parsed MCP request attributes.
   enum RequestStorageMode {
@@ -162,6 +162,12 @@ message McpJsonRestBridge {
 
   // When set to true, the filter will take no action unless per-route config is available.
   bool per_route_only = 8;
+
+  // When true, reject requests that contain duplicate JSON keys at any nesting
+  // level with HTTP ``400 Bad Request`` and a JSON-RPC ``-32700`` parse error.
+  // RFC 8259 Section 4 states that names within an object SHOULD be unique.
+  // Defaults to false (last-key-wins).
+  google.protobuf.BoolValue reject_duplicate_keys = 9;
 }
 
 // Options for trace context extraction.
@@ -494,6 +500,15 @@ message HttpRule {
 }
 
 // Per-route override configuration for the MCP JSON REST Bridge filter.
+//
+// .. note::
+//   Setting ``McpJsonRestBridgePerRoute`` on a route replaces the global ``tool_config`` with
+//   ``tool_config`` from this message (if ``tool_config`` is empty, the route matches only an
+//   empty ``/mcp`` endpoint rather than inheriting the global ``tool_config``).
 message McpJsonRestBridgePerRoute {
   repeated ServerToolConfig tool_config = 1;
+
+  // Overrides the global ``reject_duplicate_keys`` setting for this route.
+  // If not set, the global setting is used.
+  google.protobuf.BoolValue reject_duplicate_keys = 2;
 }

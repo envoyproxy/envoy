@@ -1,0 +1,20 @@
+config {
+  reject_duplicate_keys { value: true }
+  tool_config {
+    tools {
+      name: "create_note"
+      http_rule { post: "/v1/notes" body: "*" }
+    }
+  }
+}
+request {
+  headers {
+    headers { key: ":method" value: "POST" }
+    headers { key: ":path" value: "/mcp" }
+    headers { key: "content-type" value: "application/json" }
+    headers { key: "accept" value: "application/json, text/event-stream" }
+  }
+  http_body {
+    data: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"create_note","arguments":{"text":"hi"}}}'
+  }
+}
