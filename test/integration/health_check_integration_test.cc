@@ -1,10 +1,14 @@
+#include <algorithm>
 #include <memory>
+#include <optional>
 
 #include "envoy/config/core/v3/health_check.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/tls.pb.h"
 #include "envoy/type/v3/range.pb.h"
 
 #include "source/common/common/hex.h"
+#include "source/common/network/socket_impl.h"
+#include "source/common/network/utility.h"
 #include "source/common/upstream/health_discovery_service.h"
 #include "source/common/upstream/multi_health_checker.h"
 
@@ -582,6 +586,52 @@ public:
     cleanUpXdsConnection();
   }
 
+  static bool dualStackAvailable() {
+    const auto versions = TestEnvironment::getIpVersionsForTest();
+    return std::find(versions.begin(), versions.end(), Network::Address::IpVersion::v4) !=
+               versions.end() &&
+           std::find(versions.begin(), versions.end(), Network::Address::IpVersion::v6) !=
+               versions.end();
+  }
+
+  void setUpDualStackEndpointWithOnlyIpv6Listening(uint32_t cluster_idx) {
+    auto& cluster_data = clusters_[cluster_idx];
+    auto config = upstreamConfig();
+    config.upstream_protocol_ = upstream_protocol_;
+    uint32_t port = 0;
+    // Hold the IPv4 loopback port with a bound socket that never listens, so the IPv4 attempt is
+    // refused deterministically rather than reaching whatever else might listen on that port.
+    // Retry with a new IPv6 port if the IPv4 one is already taken.
+    for (int attempt = 0; attempt < 10 && ipv4_port_holder_ == nullptr; ++attempt) {
+      cluster_data.host_upstream_ =
+          std::make_unique<FakeUpstream>(0, Network::Address::IpVersion::v6, config);
+      port = cluster_data.host_upstream_->localAddress()->ip()->port();
+      const auto ipv4_address = Network::Utility::parseInternetAddressNoThrow("127.0.0.1", port);
+      auto socket = std::make_unique<Network::SocketImpl>(
+          Network::Socket::Type::Stream, ipv4_address, nullptr, Network::SocketCreationOptions{});
+      if (socket->bind(ipv4_address).return_value_ == 0) {
+        ipv4_port_holder_ = std::move(socket);
+      }
+    }
+    ASSERT_NE(nullptr, ipv4_port_holder_) << "could not reserve a matching IPv4 loopback port";
+    cluster_data.cluster_ = ConfigHelper::buildStaticCluster(cluster_data.name_, port, "127.0.0.1");
+    auto* endpoint = cluster_data.cluster_.mutable_load_assignment()
+                         ->mutable_endpoints(0)
+                         ->mutable_lb_endpoints(0)
+                         ->mutable_endpoint();
+    // buildStaticCluster() sets an explicit health check address, which wins over the endpoint's
+    // address list.
+    endpoint->mutable_health_check_config()->clear_address();
+    auto* additional_address =
+        endpoint->add_additional_addresses()->mutable_address()->mutable_socket_address();
+    additional_address->set_address("::1");
+    additional_address->set_port_value(port);
+  }
+
+  // Bound but not listening, so connections to it are refused. See
+  // setUpDualStackEndpointWithOnlyIpv6Listening().
+  Network::SocketPtr ipv4_port_holder_;
+
   // Adds a TCP active health check specifier to the given cluster, and waits for the first health
   // check probe to be received.
   void initTcpHealthCheck(uint32_t cluster_idx) {
@@ -603,9 +653,9 @@ public:
         FakeRawConnection::waitForInexactMatch("Ping")));
   }
 
-  void
-  initProxyProtoHealthCheck(uint32_t cluster_idx,
-                            envoy::config::core::v3::ProxyProtocolConfig proxy_protocol_config) {
+  void initProxyProtoHealthCheck(
+      uint32_t cluster_idx, envoy::config::core::v3::ProxyProtocolConfig proxy_protocol_config,
+      std::optional<Network::Address::IpVersion> expected_address_version = std::nullopt) {
     auto& cluster_data = clusters_[cluster_idx];
     auto health_check = addHealthCheck(cluster_data.cluster_);
     health_check->mutable_tcp_health_check()->mutable_send()->set_text("50696E67"); // "Ping"
@@ -624,9 +674,11 @@ public:
         cluster_data.host_upstream_->waitForRawConnection(cluster_data.host_fake_raw_connection_));
     if (proxy_protocol_config.version() ==
         envoy::config::core::v3::ProxyProtocolConfig_Version_V1) {
-      ASSERT_TRUE(
-          cluster_data.host_fake_raw_connection_->waitForData([](const std::string& data) -> bool {
-            if (GetParam() == Network::Address::IpVersion::v4) {
+      ASSERT_TRUE(cluster_data.host_fake_raw_connection_->waitForData(
+          [expected_address_version](const std::string& data) -> bool {
+            const Network::Address::IpVersion version =
+                expected_address_version.value_or(GetParam());
+            if (version == Network::Address::IpVersion::v4) {
               return data.find("Ping") != std::string::npos &&
                      data.find("PROXY TCP4 127.0.0.1 127.0.0.1") != std::string::npos;
             }
@@ -725,6 +777,45 @@ TEST_P(TcpHealthCheckIntegrationTest, SingleEndpointTimeoutTcp) {
   test_server_->waitForCounter("cluster.cluster_1.health_check.failure", Ge(1));
   EXPECT_EQ(0, test_server_->counter("cluster.cluster_1.health_check.success")->value());
   EXPECT_EQ(1, test_server_->counter("cluster.cluster_1.health_check.failure")->value());
+}
+
+TEST_P(TcpHealthCheckIntegrationTest, HappyEyeballsFallsBackToAdditionalAddress) {
+  if (GetParam() != Network::Address::IpVersion::v4 || !dualStackAvailable()) {
+    GTEST_SKIP() << "needs IPv4 and IPv6 loopback; runs once, in the IPv4 variant";
+  }
+  const uint32_t cluster_idx = 0;
+  initialize();
+  ASSERT_NO_FATAL_FAILURE(setUpDualStackEndpointWithOnlyIpv6Listening(cluster_idx));
+  initTcpHealthCheck(cluster_idx);
+
+  AssertionResult result = clusters_[cluster_idx].host_fake_raw_connection_->write("Pong");
+  RELEASE_ASSERT(result, result.message());
+
+  test_server_->waitForCounter("cluster.cluster_1.health_check.success", Ge(1));
+  test_server_->waitForGauge("cluster.cluster_1.membership_healthy", Eq(1));
+  // The refused IPv4 attempt is absorbed by happy eyeballs; it is not a health check failure.
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_1.health_check.failure")->value());
+  // Health check attempts are not upstream traffic and must not affect traffic-aware intervals.
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_1.upstream_cx_total")->value());
+}
+
+TEST_P(TcpHealthCheckIntegrationTest, HappyEyeballsProxyProtocolV1UsesWinningAddress) {
+  if (GetParam() != Network::Address::IpVersion::v4 || !dualStackAvailable()) {
+    GTEST_SKIP() << "needs IPv4 and IPv6 loopback; runs once, in the IPv4 variant";
+  }
+  const uint32_t cluster_idx = 0;
+  initialize();
+  ASSERT_NO_FATAL_FAILURE(setUpDualStackEndpointWithOnlyIpv6Listening(cluster_idx));
+
+  envoy::config::core::v3::ProxyProtocolConfig proxy_protocol_config;
+  proxy_protocol_config.set_version(envoy::config::core::v3::ProxyProtocolConfig_Version_V1);
+  initProxyProtoHealthCheck(cluster_idx, proxy_protocol_config, Network::Address::IpVersion::v6);
+
+  AssertionResult result = clusters_[cluster_idx].host_fake_raw_connection_->write("Pong");
+  RELEASE_ASSERT(result, result.message());
+
+  test_server_->waitForCounter("cluster.cluster_1.health_check.success", Ge(1));
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_1.health_check.failure")->value());
 }
 
 class GrpcHealthCheckIntegrationTest : public Event::TestUsingSimulatedTime,

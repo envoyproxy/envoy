@@ -40,6 +40,7 @@ envoy_cc_test(
         "//test/mocks/upstream:host_mocks",
         "//test/mocks/upstream:transport_socket_match_mocks",
         "//test/test_common:status_utility_lib",
+        "//test/test_common:utility_lib",
     ],
 )
 

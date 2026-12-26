@@ -550,6 +550,19 @@ createUpstreamLocalAddressSelector(
   return selector_or_error.value();
 }
 
+bool addressListsEqual(const HostDescription::SharedConstAddressVector& lhs,
+                       const HostDescription::SharedConstAddressVector& rhs) {
+  if (lhs == rhs) {
+    return true;
+  }
+  if (lhs == nullptr || rhs == nullptr) {
+    return false;
+  }
+  return std::equal(lhs->begin(), lhs->end(), rhs->begin(), rhs->end(),
+                    [](const Network::Address::InstanceConstSharedPtr& a,
+                       const Network::Address::InstanceConstSharedPtr& b) { return *a == *b; });
+}
+
 } // namespace
 
 // Allow disabling ALPN checks for transport sockets. See
@@ -650,6 +663,8 @@ HostDescriptionImpl::HostDescriptionImpl(
     : HostDescriptionImplBase(cluster, hostname, dest_address, endpoint_metadata, locality_metadata,
                               locality, health_check_config, priority, creation_status),
       sorted_address_list_or_null_(makeSortedAddressListOrNull(*cluster, address_list)),
+      sorted_health_check_address_list_or_null_(
+          makeHealthCheckAddressListOrNull(health_check_config, sorted_address_list_or_null_)),
       address_(dest_address),
       address_list_or_null_(makeAddressListOrNull(dest_address, address_list)),
       health_check_address_(resolveHealthCheckAddress(health_check_config, dest_address)),
@@ -709,6 +724,23 @@ HostDescriptionImplBase::makeSortedAddressListOrNull(const ClusterInfo& cluster,
       Network::HappyEyeballsConnectionProvider::sortAddresses(address_list, happy_eyeballs_config));
 }
 
+HostDescription::SharedConstAddressVector HostDescriptionImplBase::makeHealthCheckAddressListOrNull(
+    const envoy::config::endpoint::v3::Endpoint::HealthCheckConfig& health_check_config,
+    const SharedConstAddressVector& sorted_address_list) {
+  if (sorted_address_list == nullptr || health_check_config.has_address()) {
+    return {};
+  }
+  if (health_check_config.port_value() == 0) {
+    return sorted_address_list;
+  }
+  auto health_check_addresses = std::make_shared<AddressVector>();
+  health_check_addresses->reserve(sorted_address_list->size());
+  for (const auto& address : *sorted_address_list) {
+    health_check_addresses->push_back(resolveHealthCheckAddress(health_check_config, address));
+  }
+  return health_check_addresses;
+}
+
 Network::UpstreamTransportSocketFactory& HostDescriptionImplBase::resolveTransportSocketFactory(
     const Network::Address::InstanceConstSharedPtr& dest_address,
     const envoy::config::core::v3::Metadata* endpoint_metadata,
@@ -763,16 +795,23 @@ void HostImplBase::setEdsHealthFlag(envoy::config::core::v3::HealthStatus health
   }
 }
 
-Host::CreateConnectionData HostImplBase::createHealthCheckConnection(
+Host::CreateConnectionData HostImplBase::createHealthCheckConnectionImpl(
     Event::Dispatcher& dispatcher,
     Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
-    const envoy::config::core::v3::Metadata* metadata) const {
+    const envoy::config::core::v3::Metadata* metadata,
+    const Network::Address::InstanceConstSharedPtr& health_check_address,
+    const SharedConstAddressVector& sorted_health_check_address_list) const {
   Network::UpstreamTransportSocketFactory& factory =
       (metadata != nullptr)
-          ? resolveTransportSocketFactory(healthCheckAddress(), metadata, transport_socket_options)
+          ? resolveTransportSocketFactory(health_check_address, metadata, transport_socket_options)
           : transportSocketFactory();
-  return createConnection(dispatcher, cluster(), healthCheckAddress(), {}, factory, nullptr,
-                          transport_socket_options, shared_from_this());
+  return createConnection(
+      dispatcher, cluster(), health_check_address,
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.health_check_happy_eyeballs")
+          ? sorted_health_check_address_list
+          : nullptr,
+      factory, nullptr, transport_socket_options, shared_from_this(),
+      /*count_additional_connection_attempts=*/false);
 }
 
 Host::CreateConnectionData HostImplBase::createOrcaReportingConnection(
@@ -861,7 +900,7 @@ Host::CreateConnectionData HostImplBase::createConnection(
     Network::UpstreamTransportSocketFactory& socket_factory,
     const Network::ConnectionSocket::OptionsSharedPtr& options,
     Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
-    HostDescriptionConstSharedPtr host) {
+    HostDescriptionConstSharedPtr host, bool count_additional_connection_attempts) {
   auto source_address_selector = cluster.getUpstreamLocalAddressSelector();
 
   std::optional<Network::Address::InstanceConstSharedPtr> proxy_address =
@@ -899,9 +938,9 @@ Host::CreateConnectionData HostImplBase::createConnection(
         upstream_local_address.socket_options_, connection_transport_socket_options);
   } else if (sorted_address_list != nullptr && sorted_address_list->size() > 1) {
     ENVOY_LOG(debug, "Upstream using happy eyeballs config.");
-    connection = std::make_unique<Network::HappyEyeballsConnectionImpl>(
+    connection = Network::HappyEyeballsConnectionImpl::create(
         dispatcher, sorted_address_list, source_address_selector, socket_factory,
-        transport_socket_options, host, options);
+        transport_socket_options, host, options, count_additional_connection_attempts);
   } else {
     auto upstream_local_address = source_address_selector->getUpstreamLocalAddress(
         address, options, makeOptRefFromPtr(transport_socket_options.get()));
@@ -2762,6 +2801,12 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     const bool health_check_address_changed =
         (health_checker_ != nullptr && existing_host_found &&
          *existing_host->healthCheckAddress() != *host->healthCheckAddress());
+    // The health check address list is immutable on HostImpl, so replace the host when it changes,
+    // e.g. when an additional address or an explicit health check address is added.
+    const bool health_check_address_list_changed =
+        (health_checker_ != nullptr && existing_host_found &&
+         !addressListsEqual(existing_host->sortedHealthCheckAddressListOrNull(),
+                            host->sortedHealthCheckAddressListOrNull()));
     bool locality_changed = false;
     locality_changed =
         (existing_host_found && (!LocalityEqualTo()(host->locality(), existing_host->locality())));
@@ -2781,7 +2826,8 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
         (existing_host_found && health_checker_ != nullptr &&
          host->hostnameForHealthChecks() != existing_host->hostnameForHealthChecks());
     const bool hostname_changed = endpoint_hostname_changed || health_check_hostname_changed;
-    const bool skip_inplace_host_update = health_check_address_changed || locality_changed ||
+    const bool skip_inplace_host_update = health_check_address_changed ||
+                                          health_check_address_list_changed || locality_changed ||
                                           active_health_check_flag_changed || hostname_changed;
 
     // When there is a match and we decided to do in-place update, we potentially update the

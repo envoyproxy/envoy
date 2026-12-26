@@ -42,11 +42,36 @@ LogicalHost::LogicalHost(
       sorted_address_list_or_null_(makeSortedAddressListOrNull(*cluster, address_list)) {
   health_check_address_ =
       resolveHealthCheckAddress(lb_endpoint.endpoint().health_check_config(), address);
+  sorted_health_check_address_list_or_null_ = makeHealthCheckAddressListOrNull(
+      lb_endpoint.endpoint().health_check_config(), sorted_address_list_or_null_);
 }
 
 Network::Address::InstanceConstSharedPtr LogicalHost::healthCheckAddress() const {
   absl::MutexLock lock(address_lock_);
   return health_check_address_;
+}
+
+HostDescription::SharedConstAddressVector LogicalHost::sortedHealthCheckAddressListOrNull() const {
+  absl::MutexLock lock(address_lock_);
+  return sorted_health_check_address_list_or_null_;
+}
+
+Upstream::Host::CreateConnectionData LogicalHost::createHealthCheckConnection(
+    Event::Dispatcher& dispatcher,
+    Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
+    const envoy::config::core::v3::Metadata* metadata) const {
+  // Snapshot the health check address and list together so a concurrent setNewAddresses()
+  // cannot pair the address from one resolution with the list from another.
+  Network::Address::InstanceConstSharedPtr health_check_address;
+  SharedConstAddressVector sorted_health_check_address_list_or_null;
+  {
+    absl::MutexLock lock(address_lock_);
+    health_check_address = health_check_address_;
+    sorted_health_check_address_list_or_null = sorted_health_check_address_list_or_null_;
+  }
+  return createHealthCheckConnectionImpl(dispatcher, std::move(transport_socket_options), metadata,
+                                         health_check_address,
+                                         sorted_health_check_address_list_or_null);
 }
 
 void LogicalHost::setNewAddresses(const Network::Address::InstanceConstSharedPtr& address,
@@ -62,12 +87,15 @@ void LogicalHost::setNewAddresses(const Network::Address::InstanceConstSharedPtr
   }
   SharedConstAddressVector sorted_address_list =
       makeSortedAddressListOrNull(cluster(), address_list);
+  SharedConstAddressVector sorted_health_check_address_list =
+      makeHealthCheckAddressListOrNull(health_check_config, sorted_address_list);
   {
     absl::MutexLock lock(address_lock_);
     address_ = address;
     address_list_or_null_ = std::move(shared_address_list);
     sorted_address_list_or_null_ = std::move(sorted_address_list);
     health_check_address_ = std::move(health_check_address);
+    sorted_health_check_address_list_or_null_ = std::move(sorted_health_check_address_list);
   }
 }
 
