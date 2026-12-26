@@ -1,12 +1,16 @@
 //! Integration test module for health checker dynamic modules.
 //!
 //! A single `.so` registers a health checker factory that dispatches by `health_checker_name`. The
-//! configured mode ("healthy"/"degraded"/"unhealthy"/"timeout"/"double") controls what the session
-//! reports. On each interval the session exercises every host accessor and then reports from a
-//! separate thread, mirroring how a real module would do its check off the main thread.
+//! configured mode, one of those `parse_mode` lists, controls what the session reports. On each
+//! interval the session exercises every host accessor. Most modes report from a thread that the
+//! first interval starts, mirroring how a real module would do its check off the main thread. The
+//! timeout modes never report, and the "inline" and "on_destroy" modes report from a hook on the
+//! main thread.
 
 use envoy_proxy_dynamic_modules_rust_sdk::health_checker::*;
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 declare_all_init_functions!(init, health_checker: new_health_checker_config_fn);
 
@@ -25,6 +29,12 @@ enum Mode {
   Metadata,
   // Sets metadata on every interval and never reports, so the timeout resolves the check.
   MetadataTimeout,
+  // Reports healthy from the interval hook itself, so the report is queued when the hook returns.
+  Inline,
+  // Reports healthy from another thread until the session is destroyed.
+  Repeat,
+  // Reports healthy only while the session is destroyed.
+  OnDestroy,
 }
 
 fn parse_mode(config: &[u8]) -> Mode {
@@ -35,6 +45,9 @@ fn parse_mode(config: &[u8]) -> Mode {
     "double" => Mode::Double,
     "metadata" => Mode::Metadata,
     "metadata_timeout" => Mode::MetadataTimeout,
+    "inline" => Mode::Inline,
+    "repeat" => Mode::Repeat,
+    "on_destroy" => Mode::OnDestroy,
     _ => Mode::Healthy,
   }
 }
@@ -61,6 +74,8 @@ impl HealthCheckerConfig for TestHealthCheckerConfig {
     Box::new(TestHealthCheckerSession {
       mode: self.mode,
       thread: None,
+      stop: Arc::new(AtomicBool::new(false)),
+      destroy_reporter: None,
     })
   }
 }
@@ -70,10 +85,18 @@ struct TestHealthCheckerSession {
   // The reporting thread is joined on drop so it never outlives the session (and thus the checker
   // and dispatcher it posts to).
   thread: Option<std::thread::JoinHandle<()>>,
+  // Ends the reporting thread of the repeat mode.
+  stop: Arc<AtomicBool>,
+  // Set by the on_destroy mode.
+  destroy_reporter: Option<Reporter>,
 }
 
 impl Drop for TestHealthCheckerSession {
   fn drop(&mut self) {
+    if let Some(reporter) = self.destroy_reporter.take() {
+      reporter.report(HostHealth::Healthy);
+    }
+    self.stop.store(true, Ordering::Relaxed);
     if let Some(handle) = self.thread.take() {
       let _ = handle.join();
     }
@@ -108,8 +131,8 @@ impl HealthCheckerSession for TestHealthCheckerSession {
       _ => {},
     }
 
-    // Kick off the check once; the interval keeps firing but a single report is enough to drive the
-    // test, and a single joinable thread keeps teardown deterministic.
+    // Start at most one thread, although the interval keeps firing, so that teardown has a single
+    // thread to join.
     if self.thread.is_some() {
       return;
     }
@@ -121,6 +144,20 @@ impl HealthCheckerSession for TestHealthCheckerSession {
       Mode::Double => {
         self.thread = Some(std::thread::spawn(move || {
           reporter.report(HostHealth::Healthy);
+          reporter.report(HostHealth::Healthy);
+        }));
+      },
+      Mode::Inline => reporter.report(HostHealth::Healthy),
+      Mode::OnDestroy => self.destroy_reporter = Some(reporter),
+      Mode::Repeat => {
+        let stop = self.stop.clone();
+        self.thread = Some(std::thread::spawn(move || {
+          while !stop.load(Ordering::Relaxed) {
+            reporter.report(HostHealth::Healthy);
+            // Keeps the queue of the main thread short.
+            std::thread::sleep(std::time::Duration::from_micros(100));
+          }
+          // The session is being destroyed and waits for this thread.
           reporter.report(HostHealth::Healthy);
         }));
       },

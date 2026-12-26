@@ -5,22 +5,34 @@ namespace Extensions {
 namespace LoadBalancingPolicies {
 namespace PeakEwma {
 
-Upstream::LoadBalancerPtr PeakEwmaCreator::operator()(
-    Upstream::LoadBalancerParams /* params */, OptRef<const Upstream::LoadBalancerConfig> lb_config,
-    const Upstream::ClusterInfo& cluster_info, const Upstream::PrioritySet& priority_set,
-    Runtime::Loader& runtime, Envoy::Random::RandomGenerator& random, TimeSource& time_source) {
-
-  const auto* config = dynamic_cast<const TypedPeakEwmaLbConfig*>(lb_config.ptr());
+Upstream::LoadBalancerPtr PeakEwmaLbFactory::create(Upstream::LoadBalancerParams params) {
+  const auto* config = dynamic_cast<const TypedPeakEwmaLbConfig*>(lb_config_.ptr());
   if (config == nullptr) {
     ENVOY_LOG(error, "Peak EWMA load balancer config is required");
     return nullptr;
   }
 
+  // A worker load balancer reads only the priority set it is built on. The main thread priority set
+  // belongs to the thread aware load balancer.
   return std::make_unique<PeakEwmaLoadBalancer>(
-      priority_set, nullptr, cluster_info.lbStats(), runtime, random,
-      PROTOBUF_PERCENT_TO_ROUNDED_INTEGER_OR_DEFAULT(cluster_info.lbConfig(),
+      params.priority_set, params.local_priority_set, cluster_info_.lbStats(), runtime_, random_,
+      PROTOBUF_PERCENT_TO_ROUNDED_INTEGER_OR_DEFAULT(cluster_info_.lbConfig(),
                                                      healthy_panic_threshold, 100, 50),
-      cluster_info, time_source, config->lb_config_);
+      cluster_info_, time_source_, config->lb_config_);
+}
+
+Upstream::ThreadAwareLoadBalancerPtr
+Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
+                const Upstream::ClusterInfo& cluster_info,
+                const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
+                Envoy::Random::RandomGenerator& random, TimeSource& time_source) {
+  const auto* config = dynamic_cast<const TypedPeakEwmaLbConfig*>(lb_config.ptr());
+  const PeakEwmaLbProto default_config;
+  const size_t max_samples =
+      maxSamplesPerHost(config != nullptr ? config->lb_config_ : default_config);
+  return std::make_unique<PeakEwmaThreadAwareLoadBalancer>(
+      std::make_shared<PeakEwmaLbFactory>(lb_config, cluster_info, runtime, random, time_source),
+      priority_set, max_samples);
 }
 
 /**

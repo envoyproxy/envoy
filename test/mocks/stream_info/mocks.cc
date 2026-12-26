@@ -268,6 +268,12 @@ MockStreamInfo::MockStreamInfo()
   });
   ON_CALL(*this, virtualHostSharedPtr())
       .WillByDefault([this]() -> Router::VirtualHostConstSharedPtr { return virtual_host_; });
+  ON_CALL(*this, setShouldDisableRequestBodyBuffering(_)).WillByDefault([this](bool disable) {
+    should_disable_request_body_buffering_ = disable;
+  });
+  ON_CALL(*this, shouldDisableRequestBodyBuffering()).WillByDefault([this]() {
+    return should_disable_request_body_buffering_;
+  });
 }
 
 MockStreamInfo::~MockStreamInfo() = default;
