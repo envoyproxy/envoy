@@ -468,6 +468,32 @@ TEST_F(RedisCallForeignTest, ProtocolErrorOnMalformedReplyCompletesSynchronously
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
 }
 
+TEST_F(RedisCallForeignTest, ZeroLengthFirstReadDoesNotBypassFirstByteCheck) {
+  // Regression coverage for a bug where the first-byte RESP-type check was gated on
+  // `decoder_ == nullptr` instead of its own "have I checked yet" flag. A data.length() == 0
+  // first call would skip the `if (data.length() > 0)` guard around the check but still construct
+  // decoder_ unconditionally right below it; a later call with real but non-RESP bytes would then
+  // find decoder_ already non-null and skip the whole block -- including the check -- letting a
+  // non-RESP reply (e.g. an HTTP error page from a misconfigured upstream) get fed straight into
+  // decode() as if it were valid RESP2.
+  std::string result_buffer;
+  auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
+  ASSERT_NE(upstream_callbacks, nullptr);
+
+  ::Envoy::Buffer::OwnedImpl empty;
+  upstream_callbacks->onUpstreamData(empty, false);
+  EXPECT_EQ(delivery_count_, 0); // Nothing decided yet; the empty read is just ignored.
+
+  // 'H' (as in "HTTP/1.1 500 ...") is not a valid RESP2 type marker.
+  ::Envoy::Buffer::OwnedImpl non_resp("HTTP/1.1 500 Internal Server Error\r\n");
+  EXPECT_CALL(connection_, close(Network::ConnectionCloseType::NoFlush));
+  upstream_callbacks->onUpstreamData(non_resp, false);
+
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
+            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
+}
+
 TEST_F(RedisCallForeignTest, MalformedBytesAfterValidReplyDeliverFirstResultNotFailure) {
   // Unlike ProtocolErrorOnMalformedReplyCompletesSynchronously above (no valid reply ever
   // decoded), this feeds a complete, valid reply immediately followed, in the same read, by
@@ -635,6 +661,30 @@ TEST_F(RedisCallForeignTest, ContextDestroyedAfterPoolReadyClosesConnection) {
   context_.reset();
 
   // Silent cancellation: the connection is closed, but no result is delivered to the guest.
+  EXPECT_EQ(delivery_count_, 0);
+}
+
+TEST_F(RedisCallForeignTest, ContextDestructionCloseReentrantlyInvokesOnEventButIsSafe) {
+  // Mirrors TimeoutCloseReentrantlyInvokesOnEventButIsSafe below, but for
+  // cancelOutstandingRedisCalls() (invoked from ~Context()) rather than onRedisCallTimeout():
+  // close() synchronously re-enters onEvent()/deferredFailure() on the very handler that's being
+  // torn down as part of destroying this Context. cancelOutstandingRedisCalls() disables the
+  // timer, sets completing_, and nulls conn_data_ *before* calling close(), so the reentrant
+  // onEvent() sees conn_data_ already null and returns immediately -- it never reaches
+  // deferredFailure(), so no completion is ever posted through a Context that's mid-destruction.
+  std::string result_buffer;
+  auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
+  ASSERT_NE(upstream_callbacks, nullptr);
+
+  EXPECT_CALL(connection_, close(Network::ConnectionCloseType::NoFlush))
+      .WillOnce(testing::InvokeWithoutArgs([upstream_callbacks] {
+        upstream_callbacks->onEvent(Network::ConnectionEvent::LocalClose);
+      }));
+
+  context_.reset();
+
+  // Silent cancellation: the connection is closed, but no result is delivered to the guest, even
+  // though close() synchronously fired a reentrant close event.
   EXPECT_EQ(delivery_count_, 0);
 }
 

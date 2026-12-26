@@ -1018,6 +1018,11 @@ struct Context::RedisCallHandler
   Tcp::ConnectionPool::ConnectionDataPtr conn_data_;
   ::Envoy::Extensions::NetworkFilters::Common::Redis::DecoderPtr decoder_;
   uint64_t received_bytes_ = 0; // Checked against kMaxRedisResponseBytes before each decode().
+  // Set once the first-byte RESP-type check has run (or been skipped because decoder_ already
+  // existed from a prior call), so a data.length() == 0 call can't let a later call bypass it:
+  // decoder_ == nullptr is not a safe proxy for "never checked", since decoder_ is constructed
+  // unconditionally right after the check regardless of whether data.length() was 0.
+  bool checked_first_byte_ = false;
   Event::TimerPtr timer_;
   // Guards against a timer racing a just-posted completion, and against decode() reporting a
   // second, unsolicited reply on the same connection.
@@ -1102,21 +1107,22 @@ void Context::RedisCallHandler::onUpstreamData(::Envoy::Buffer::Instance& data, 
     context_->onRedisCallFailure(call_id_); // May destroy *this*; nothing may follow.
     return;
   }
-  if (decoder_ == nullptr) {
-    if (data.length() > 0) {
-      static constexpr char kValidRespTypeBytes[] = "+-:$*_#,(!=%~>|";
-      uint8_t first_byte;
-      data.copyOut(0, 1, &first_byte);
-      if (absl::string_view(kValidRespTypeBytes).find(static_cast<char>(first_byte)) ==
-          absl::string_view::npos) {
-        if (conn_data_ != nullptr) {
-          conn_data_->connection().close(Network::ConnectionCloseType::NoFlush);
-          conn_data_ = nullptr;
-        }
-        context_->onRedisCallFailure(call_id_); // May destroy *this*; nothing may follow.
-        return;
+  if (!checked_first_byte_ && data.length() > 0) {
+    checked_first_byte_ = true;
+    static constexpr char kValidRespTypeBytes[] = "+-:$*_#,(!=%~>|";
+    uint8_t first_byte;
+    data.copyOut(0, 1, &first_byte);
+    if (absl::string_view(kValidRespTypeBytes).find(static_cast<char>(first_byte)) ==
+        absl::string_view::npos) {
+      if (conn_data_ != nullptr) {
+        conn_data_->connection().close(Network::ConnectionCloseType::NoFlush);
+        conn_data_ = nullptr;
       }
+      context_->onRedisCallFailure(call_id_); // May destroy *this*; nothing may follow.
+      return;
     }
+  }
+  if (decoder_ == nullptr) {
     decoder_ =
         std::make_unique<::Envoy::Extensions::NetworkFilters::Common::Redis::DecoderImpl>(*this);
   }
@@ -1636,7 +1642,15 @@ void Context::cancelOutstandingRedisCalls() {
     if (handler.cancel_handle_ != nullptr) {
       handler.cancel_handle_->cancel(Tcp::ConnectionPool::CancelPolicy::Default);
     } else if (handler.conn_data_ != nullptr) {
-      handler.conn_data_->connection().close(Network::ConnectionCloseType::NoFlush);
+      // Disable the timer, mark completing_, and null conn_data_ (moving it to a local to still
+      // close it) *before* calling close(), so that if close() synchronously re-enters onEvent(),
+      // it sees conn_data_ already null and returns immediately instead of calling
+      // deferredFailure(), which would post a completion through this Context while it's mid-
+      // destruction.
+      handler.timer_->disableTimer();
+      handler.completing_ = true;
+      auto conn_data = std::move(handler.conn_data_);
+      conn_data->connection().close(Network::ConnectionCloseType::NoFlush);
     }
   }
 }
