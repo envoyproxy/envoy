@@ -50,7 +50,9 @@ enum class Result {
   LocalOriginRequestTimeout,      // The upstream accepted the request but timed out before
                                   // responding. With split_external_local_origin_errors this is
                                   // counted as a request level failure, which a successful
-                                  // connection does not reset.
+                                  // connection does not reset. The http router reports
+                                  // an alt-response timeout as LocalOriginTimeout instead,
+                                  // including for a bodyless CONNECT or upgrade.
   LocalOriginRequestComplete,     // The upstream response finished (end_stream was received, with
                                   // any status), or an HTTP upstream forwarded its response
                                   // headers. Only a response that came through the upstream codec

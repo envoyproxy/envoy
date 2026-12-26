@@ -1714,7 +1714,7 @@ Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_reques
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
   // An alt-response timeout is an expected one (for example a long poll), so it stays connection
-  // level.
+  // level, even for a bodyless CONNECT or upgrade.
   if (timeout_response_code_ != Http::Code::GatewayTimeout) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
