@@ -5,6 +5,8 @@
 
 #endif
 
+#include "source/common/common/base64.h"
+
 #include "test/common/grpc/grpc_client_integration_test_harness.h"
 #include "test/test_common/test_runtime.h"
 
@@ -581,6 +583,30 @@ TEST_P(GrpcClientIntegrationTest, RequestClientInitialMetadata) {
       {Http::LowerCaseString("baz"), "blah"},
   };
   auto request = createRequest(initial_metadata);
+  request->sendReply();
+  dispatcher_helper_.runDispatcher();
+}
+
+// Demonstrates https://github.com/envoyproxy/envoy/issues/49627. Despite
+// grpc-trace-bin header already containing a base64-encoded value, EnvoyGrpc
+// and GoogleGrpc both base64-encode it a second time.
+TEST_P(GrpcClientIntegrationTest, TracerInjectedGrpcTraceBinIsDoubleEncoded) {
+  initialize();
+  const std::string raw_trace_bin("\0foo", 4);
+  const std::string single_encoded = Base64::encode(raw_trace_bin.data(), raw_trace_bin.size());
+
+  auto request = createRequest(empty_metadata_, /*expect_upstream_request=*/true,
+                               [&single_encoded](Tracing::TraceContext& trace_context) {
+                                 trace_context.set("grpc-trace-bin", single_encoded);
+                               });
+
+  const std::string wire_trace_bin = stream_headers_->get_("grpc-trace-bin");
+  // BUG(https://github.com/envoyproxy/envoy/issues/49627): Wire value is double-Base64-encoded, so
+  // decoding once yields single_encoded instead of raw_trace_bin.
+  EXPECT_EQ(Base64::decodeWithoutPadding(wire_trace_bin), single_encoded);
+  EXPECT_EQ(Base64::decodeWithoutPadding(Base64::decodeWithoutPadding(wire_trace_bin)),
+            raw_trace_bin);
+
   request->sendReply();
   dispatcher_helper_.runDispatcher();
 }
