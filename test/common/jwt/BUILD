@@ -17,6 +17,11 @@ envoy_cc_test_library(
     ],
 )
 
+envoy_cc_test_library(
+    name = "ml_dsa_test_vectors_lib",
+    hdrs = ["ml_dsa_test_vectors.h"],
+)
+
 envoy_cc_test(
     name = "check_audience_test",
     srcs = ["check_audience_test.cc"],
@@ -144,6 +149,18 @@ envoy_cc_test(
         ":test_common_lib",
         "//source/common/jwt:jwt_lib",
         "//test/test_common:utility_lib",
+    ],
+)
+
+envoy_cc_test(
+    name = "verify_jwk_akp_test",
+    srcs = ["verify_jwk_akp_test.cc"],
+    deps = [
+        ":ml_dsa_test_vectors_lib",
+        ":test_common_lib",
+        "//source/common/jwt:jwt_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

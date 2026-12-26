@@ -6,6 +6,7 @@
 
 #include <algorithm>
 
+#include "source/common/jwt/jwks.h"
 #include "source/common/jwt/struct_utils.h"
 #include "source/common/protobuf/protobuf.h"
 
@@ -25,7 +26,12 @@ bool isImplemented(absl::string_view alg) {
       {"RS384"}, {"RS512"}, {"PS256"}, {"PS384"}, {"PS512"}, {"EdDSA"},
   };
 
+#ifdef ENVOY_SSL_OPENSSL
+  // The OpenSSL compatibility layer does not provide ML-DSA.
   return implemented_algs.contains(alg);
+#else
+  return implemented_algs.contains(alg) || isMlDsaAlg(alg);
+#endif
 }
 
 } // namespace
