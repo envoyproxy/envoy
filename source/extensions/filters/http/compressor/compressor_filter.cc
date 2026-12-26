@@ -4,7 +4,9 @@
 #include <optional>
 
 #include "envoy/compression/compressor/config.h"
+#include "envoy/http/filter.h"
 #include "envoy/registry/registry.h"
+#include "envoy/stream_info/filter_state.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/config/utility.h"
@@ -197,6 +199,7 @@ CompressorFilterConfig::ResponseDirectionConfig::ResponseDirectionConfig(
               ? proto_config.response_direction_config().disable_on_etag_header()
               : proto_config.disable_on_etag_header()),
       weaken_etag_on_compress_(proto_config.response_direction_config().weaken_etag_on_compress()),
+      disable_on_local_reply_(proto_config.response_direction_config().disable_on_local_reply()),
       remove_accept_encoding_header_(
           proto_config.has_response_direction_config()
               ? proto_config.response_direction_config().remove_accept_encoding_header()
@@ -403,13 +406,24 @@ bool isResponseCodeCompressible(const Http::ResponseHeaderMap& headers,
   return config.isResponseCodeCompressible(response_code.value());
 }
 
+Http::LocalErrorStatus CompressorFilter::onLocalReply(const LocalReplyData&) {
+  is_local_reply_ = true;
+  return Http::LocalErrorStatus::Continue;
+}
+
 Http::FilterHeadersStatus CompressorFilter::encodeHeaders(Http::ResponseHeaderMap& headers,
                                                           bool end_stream) {
+  const auto& config = config_->responseDirectionConfig();
+  // Return early before eligibility checks, Vary insertion, and status header stamping.
+  if (config.disableOnLocalReply() && isLocalReply()) {
+    config.stats().not_compressed_.inc();
+    return Http::FilterHeadersStatus::Continue;
+  }
+
   // Ensure per-route config is initialized for encoder path as well.
   if (per_route_config_ == nullptr) {
     initPerRouteConfig();
   }
-  const auto& config = config_->responseDirectionConfig();
 
   if (config.statusHeaderEnabled()) {
     return encodeHeadersWithStatusHeader(headers, end_stream, config, per_route_config_);
@@ -630,6 +644,11 @@ CompressorFilter::chooseEncoding(const Http::ResponseHeaderMap& headers) const {
     // If "gzip" is not excluded from the decision process then it will take precedence over
     // "deflate" and the resulting response won't be compressed at all.
     if (!filter_config->responseDirectionConfig().isContentTypeAllowed(headers)) {
+      continue;
+    }
+
+    // Exclude compressors disabled on local replies so they do not overshadow an enabled sibling.
+    if (filter_config->responseDirectionConfig().disableOnLocalReply() && isLocalReply()) {
       continue;
     }
 
@@ -987,6 +1006,20 @@ StreamInfo::StreamInfo& CompressorFilter::streamInfo() const {
   }
   ASSERT(decoder_callbacks_ != nullptr);
   return decoder_callbacks_->streamInfo();
+}
+
+bool CompressorFilter::isLocalReply() const {
+  // Set by onLocalReply() for direct HCM and downstream filter local replies.
+  if (is_local_reply_) {
+    return true;
+  }
+  // Set by ActiveStreamFilterBase::sendLocalReply() and copied downstream by the router; catches
+  // forwarded upstream-filter and composite-wrapped local replies that bypass onLocalReply().
+  if (decoder_callbacks_ != nullptr &&
+      streamInfo().filterState()->hasIndexedData(StreamInfo::FilterStateIndex::LocalReplyOwner)) {
+    return true;
+  }
+  return false;
 }
 
 } // namespace Compressor

@@ -30,6 +30,7 @@ envoy_extension_cc_test(
         },
     },
     deps = [
+        "//envoy/stream_info:filter_state_interface",
         "//source/extensions/compression/gzip/compressor:config",
         "//source/extensions/filters/http/compressor:compressor_filter_lib",
         "//test/mocks/compression/compressor:compressor_mocks",
