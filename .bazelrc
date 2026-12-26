@@ -165,6 +165,10 @@ build:gcc --copt=-Wno-error=uninitialized
 # `dynamic_cast` it cannot prove non-null.
 build:gcc --copt=-Wno-error=nonnull
 build:gcc --copt=-Wno-error=stringop-overflow
+# Since protobuf 38, `RepeatedPtrField::GetArena()` may resolve the arena at a negative offset into
+# the containing message. GCC cannot prove a standalone `RepeatedPtrField` (eg a local copy that is
+# later `Add()`ed to) never takes that path, and reports it as out of bounds.
+build:gcc --copt=-Wno-error=array-bounds
 build:gcc --cxxopt=-Wno-missing-requires
 build:gcc --cxxopt=-Wno-dangling-reference
 build:gcc --cxxopt=-Wno-nonnull-compare

@@ -55,7 +55,8 @@ public:
   EnvoyGoogleAsyncClientImplTest()
       : api_(Api::createApiForTest(stats_store_)),
         dispatcher_(api_->allocateDispatcher("test_thread")), scope_(stats_store_.rootScope()),
-        method_descriptor_(helloworld::Greeter::descriptor()->FindMethodByName("SayHello")),
+        method_descriptor_(Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
+            "helloworld.Greeter.SayHello")),
         stat_names_(scope_->symbolTable()) {
 
     ON_CALL(context_, api()).WillByDefault(testing::ReturnRef(*api_));

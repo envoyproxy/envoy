@@ -33,7 +33,8 @@ public:
                     .grpcAsyncClientManager()
                     .getOrCreateRawAsyncClient(grpc_service, context.scope(), true)
                     .value()),
-        method_descriptor_(helloworld::Greeter::descriptor()->FindMethodByName("SayHello")) {}
+        method_descriptor_(Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
+            "helloworld.Greeter.SayHello")) {}
 
   // AsyncStreamCallbacks
   void onReceiveMessage(ResponsePtr&&) override { filter_callback_->onComplete(); }
