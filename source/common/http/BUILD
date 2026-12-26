@@ -76,6 +76,9 @@ envoy_cc_library(
     hdrs = ["sidestream_watermark.h"],
     deps = [
         "//envoy/http:async_client_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/runtime:runtime_features_lib",
+        "@abseil-cpp//absl/container:inlined_vector",
     ],
 )
 
@@ -220,6 +223,7 @@ envoy_cc_library(
         "//envoy/stats:timespan_interface",
         "//source/common/common:linked_object",
         "//source/common/conn_pool:conn_pool_base_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:timespan_lib",
         "//source/common/upstream:upstream_lib",
     ],
@@ -346,6 +350,7 @@ envoy_cc_library(
         "//source/common/http/matching:inputs_lib",
         "//source/common/local_reply:local_reply_lib",
         "//source/common/matcher:matcher_lib",
+        "@abseil-cpp//absl/base:core_headers",
         "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
     ],
 )
@@ -591,6 +596,7 @@ envoy_cc_library(
         "//envoy/http:filter_interface",
         "//envoy/http:header_map_interface",
         "//envoy/http:query_params_interface",
+        "//envoy/network:connection_interface",
         "//envoy/stream_info:stream_info_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",

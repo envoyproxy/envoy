@@ -78,6 +78,7 @@ public:
   SpanPtr startSpan(const Config& config, TraceContext& trace_context,
                     const StreamInfo::StreamInfo& stream_info,
                     Tracing::Decision tracing_decision) override;
+  bool usesParentSamplingAllowed() const override { return driver_->usesParentSamplingAllowed(); }
 
   DriverSharedPtr driverForTest() const { return driver_; }
 

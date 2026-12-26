@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "envoy/config/common/mutation_rules/v3/mutation_rules.pb.h"
 #include "envoy/config/core/v3/base.pb.h"
@@ -31,6 +32,7 @@
 #include "source/common/network/upstream_subject_alt_names.h"
 #include "source/common/network/utility.h"
 #include "source/common/network/win32_redirect_records_option_impl.h"
+#include "source/common/protobuf/protobuf.h"
 #include "source/common/router/config_impl.h"
 #include "source/common/router/context_impl.h"
 #include "source/common/router/debug_config.h"
@@ -426,6 +428,40 @@ TEST_F(RouterTest, MissingRequiredHeaders) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
   expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  // The response completes synchronously while decoding headers, so no response timer is created.
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.removeMethod();
+
+  EXPECT_CALL(encoder, encodeHeaders(_, _))
+      .WillOnce([](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+        return Http::HeaderUtility::checkRequiredRequestHeaders(headers);
+      });
+  // The upstream codec filter's local reply flows through the upstream filter chain and is
+  // forwarded to the downstream by the router like an upstream response.
+  EXPECT_CALL(callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, false))
+      .WillOnce([](Http::ResponseHeaderMap& headers, bool) {
+        EXPECT_EQ("503", headers.getStatusValue());
+      });
+  EXPECT_CALL(callbacks_, encodeData(BufferString("missing required header: :method"), true));
+  router_->decodeHeaders(headers, true);
+  EXPECT_EQ("filter_removed_required_request_headers{missing_required_header:_:method}",
+            callbacks_.details());
+  router_->onDestroy();
+}
+
+// With the runtime guard disabled, the upstream codec filter's local reply goes straight to the
+// downstream filter manager, and the response timer is still created when the request completes.
+TEST_F(RouterTest, MissingRequiredHeadersUpstreamFilterLocalReplyViaFilterChainDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain",
+        "false"}});
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
   expectResponseTimerCreate();
 
   Http::TestRequestHeaderMapImpl headers;
@@ -441,6 +477,7 @@ TEST_F(RouterTest, MissingRequiredHeaders) {
       sendLocalReply(Http::Code::ServiceUnavailable, Eq("missing required header: :method"), _, _,
                      "filter_removed_required_request_headers{missing_required_header:_:method}"))
       .WillOnce([] {});
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, _)).Times(0);
   router_->decodeHeaders(headers, true);
   router_->onDestroy();
 }
@@ -523,6 +560,46 @@ TEST_F(RouterTest, PoolFailureDueToConnectTimeout) {
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
   EXPECT_EQ(callbacks_.details(),
             "upstream_reset_before_response_started{connection_timeout|connect_timeout}");
+}
+
+// A pending request timeout is reported as a connection timeout, but neither outlier detection nor
+// the host's error stats count it, since it does not show that the host failed.
+TEST_F(RouterTest, PoolFailureDueToPendingTimeout) {
+  // The pool queues the request, and the pending request timeout fires after newStream returns.
+  Http::ConnectionPool::Callbacks* conn_pool_callbacks = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::StreamDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        conn_pool_callbacks = &callbacks;
+        return &cancellable_;
+      });
+  expectResponseTimerCreate();
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_, putResult(_, _))
+      .Times(0);
+
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "503"}, {"content-length", "91"}, {"content-type", "text/plain"}};
+  EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), false));
+  EXPECT_CALL(callbacks_, encodeData(_, true));
+  EXPECT_CALL(callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamConnectionFailure));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  ASSERT_NE(nullptr, conn_pool_callbacks);
+  EXPECT_CALL(cancellable_, cancel(_)).Times(0);
+  conn_pool_callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                                     "pending request timeout",
+                                     cm_.thread_local_cluster_.conn_pool_.host_);
+  EXPECT_TRUE(verifyHostUpstreamStats(0, 0));
+  EXPECT_EQ(callbacks_.details(),
+            "upstream_reset_before_response_started{connection_timeout|pending_request_timeout}");
+  // The access log still names the host whose pool timed the request out.
+  ASSERT_NE(nullptr, callbacks_.stream_info_.upstreamInfo());
+  EXPECT_EQ(cm_.thread_local_cluster_.conn_pool_.host_,
+            callbacks_.stream_info_.upstreamInfo()->upstreamHost());
 }
 
 TEST_F(RouterTest, Http1Upstream) {
@@ -1334,6 +1411,44 @@ TEST_F(RouterTest, EnvoyUpstreamServiceTime) {
   EXPECT_TRUE(verifyHostUpstreamStats(1, 0));
 }
 
+// With envoy.reloadable_features.preserve_downstream_keepalive enabled, the router removes the
+// upstream's Keep-Alive header from a response to an HTTP/1.1 downstream, and with it disabled the
+// header reaches the connection manager. The guard is read for every request, so a runtime change
+// applies to the next one.
+TEST_F(RouterTest, UpstreamKeepAliveFollowsPreserveDownstreamKeepAliveGuard) {
+  TestScopedRuntime scoped_runtime;
+  ON_CALL(callbacks_.stream_info_, protocol()).WillByDefault(Return(Http::Protocol::Http11));
+  const auto upstream_keep_alive_reaches_downstream = [this]() -> bool {
+    recreateFilter();
+    NiceMock<Http::MockRequestEncoder> encoder;
+    Http::ResponseDecoder* response_decoder = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http11);
+    expectResponseTimerCreate();
+
+    Http::TestRequestHeaderMapImpl headers;
+    HttpTestUtility::addDefaultHeaders(headers);
+    router_->decodeHeaders(headers, true);
+
+    bool has_keep_alive = false;
+    EXPECT_CALL(callbacks_, encodeHeaders_(_, true))
+        .WillOnce([&has_keep_alive](Http::ResponseHeaderMap& response_headers, bool) {
+          has_keep_alive = response_headers.KeepAlive() != nullptr;
+        });
+    response_decoder->decodeHeaders(Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{
+                                        {":status", "200"}, {"keep-alive", "timeout=5"}}),
+                                    true);
+    router_->onDestroy();
+    return has_keep_alive;
+  };
+
+  EXPECT_FALSE(upstream_keep_alive_reaches_downstream());
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.preserve_downstream_keepalive", "false"}});
+  EXPECT_TRUE(upstream_keep_alive_reaches_downstream());
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.preserve_downstream_keepalive", "true"}});
+  EXPECT_FALSE(upstream_keep_alive_reaches_downstream());
+}
+
 // Test that x-envoy-degraded header causes ExtOriginRequestDegraded to be reported
 TEST_F(RouterTest, OutlierDetectionDegradedHeaderWithSuccessResponse) {
   NiceMock<Http::MockRequestEncoder> encoder;
@@ -1822,14 +1937,181 @@ TEST_F(RouterTest, ResetDuringEncodeHeaders) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(Upstream::Outlier::Result::LocalOriginConnectFailed, _))
       .Times(0);
-  // The reset will be converted into a local reply.
-  EXPECT_CALL(callbacks_, sendLocalReply(Http::Code::ServiceUnavailable, Eq(""), _, _,
-                                         "upstream_reset_before_response_started{remote_reset}"))
-      .WillOnce([] {});
+  // The reset will be converted into an upstream codec filter local reply, which flows through
+  // the upstream filter chain and is forwarded to the downstream by the router.
+  // The local reply did not come from the upstream host, so it is not reported to outlier
+  // detection.
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::ExtOriginRequestFailed, _))
+      .Times(0);
+  EXPECT_CALL(callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, true))
+      .WillOnce([](Http::ResponseHeaderMap& headers, bool) {
+        EXPECT_EQ("503", headers.getStatusValue());
+      });
   router_->decodeHeaders(headers, true);
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
+  EXPECT_EQ("upstream_reset_before_response_started{remote_reset}", callbacks_.details());
   router_->onDestroy();
+}
+
+// Requests whose upstream streams share one upstream connection, as the streams of an HTTP/2 or
+// HTTP/3 connection do, and are reset when that connection goes away.
+class RouterConnectionResetTest : public RouterTest {
+public:
+  // Starts a new upstream connection for the requests that follow. The pool hands every stream on
+  // a connection that connection's filter state.
+  void newUpstreamConnection() {
+    upstream_stream_info_.filter_state_ = std::make_shared<StreamInfo::FilterStateImpl>(
+        StreamInfo::FilterState::LifeSpan::Connection);
+  }
+
+  // Sends a request on a new router filter over the current upstream connection, then resets its
+  // upstream stream with the reason before any response arrives.
+  void sendAndResetRequest(Http::StreamResetReason reason, Http::Code code,
+                           absl::string_view details) {
+    recreateFilter();
+    NiceMock<Http::MockRequestEncoder>& encoder = encoders_.emplace_back();
+    Http::ResponseDecoder* response_decoder = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http2);
+    expectResponseTimerCreate();
+    Http::TestRequestHeaderMapImpl headers;
+    HttpTestUtility::addDefaultHeaders(headers);
+    router_->decodeHeaders(headers, true);
+    // Each request still gets its own local reply, whether or not outlier detection counts it.
+    auto local_replies = std::make_shared<int>(0);
+    EXPECT_CALL(callbacks_, sendLocalReply(code, _, _, _, Eq(details)))
+        .WillOnce([this,
+                   local_replies](Http::Code reply_code, absl::string_view body,
+                                  std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                                  const std::optional<Grpc::Status::GrpcStatus> grpc_status,
+                                  absl::string_view reply_details) {
+          ++*local_replies;
+          callbacks_.sendLocalReply_(reply_code, body, modify_headers, grpc_status, reply_details);
+        })
+        .RetiresOnSaturation();
+    encoder.stream_.resetStream(reason);
+    EXPECT_EQ(1, *local_replies);
+    router_->onDestroy();
+  }
+
+  void expectOutlierResults(int connect_successes, int connect_failures) {
+    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+                putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, _))
+        .Times(connect_successes);
+    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+                putResult(Upstream::Outlier::Result::LocalOriginConnectFailed, _))
+        .Times(connect_failures);
+  }
+
+  // Turns on counting each upstream connection termination once, which is off by default.
+  void countConnectionTerminationOnce() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.outlier_detection_count_connection_termination_once",
+          "true"}});
+  }
+
+  bool connectionMarkedCounted() const {
+    return upstream_stream_info_.filter_state_->hasDataWithName(
+        "envoy.router.outlier_detection_connection_termination_counted");
+  }
+
+  static constexpr absl::string_view ConnectionTerminationDetails =
+      "upstream_reset_before_response_started{connection_termination}";
+
+  TestScopedRuntime scoped_runtime_;
+  std::list<NiceMock<Http::MockRequestEncoder>> encoders_;
+};
+
+// One close that resets three streams of one upstream connection counts as one failure.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsOncePerUpstreamConnection) {
+  countConnectionTerminationOnce();
+  expectOutlierResults(3, 1);
+  newUpstreamConnection();
+  for (int i = 0; i < 3; ++i) {
+    sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                        Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  }
+  EXPECT_TRUE(connectionMarkedCounted());
+}
+
+// The termination of each upstream connection counts once.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsOncePerEachUpstreamConnection) {
+  countConnectionTerminationOnce();
+  expectOutlierResults(4, 2);
+  for (int connection = 0; connection < 2; ++connection) {
+    newUpstreamConnection();
+    sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                        Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+    sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                        Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  }
+}
+
+// By default, every stream that the close resets counts.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsEveryStreamByDefault) {
+  expectOutlierResults(2, 2);
+  newUpstreamConnection();
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+}
+
+// By default, a connection termination leaves the connection unmarked.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationLeavesNoMarkerByDefault) {
+  expectOutlierResults(1, 1);
+  newUpstreamConnection();
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  EXPECT_FALSE(connectionMarkedCounted());
+}
+
+// An object of another type under the marker's name, as config could set, is replaced by the
+// marker, so the close still counts once.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationReplacesOtherObjectUnderMarkerName) {
+  class OtherObject : public StreamInfo::FilterState::Object {};
+  countConnectionTerminationOnce();
+  expectOutlierResults(2, 1);
+  newUpstreamConnection();
+  upstream_stream_info_.filter_state_->setData(
+      "envoy.router.outlier_detection_connection_termination_counted",
+      std::make_shared<OtherObject>(), StreamInfo::FilterState::LifeSpan::Connection);
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  EXPECT_EQ(nullptr, upstream_stream_info_.filter_state_->getDataReadOnly<OtherObject>(
+                         "envoy.router.outlier_detection_connection_termination_counted"));
+}
+
+// A protocol error can reset one stream of a connection that stays open, so each counts.
+TEST_F(RouterConnectionResetTest, ProtocolErrorCountsEveryStream) {
+  countConnectionTerminationOnce();
+  expectOutlierResults(2, 2);
+  newUpstreamConnection();
+  sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
+                      "upstream_reset_before_response_started{protocol_error}");
+  sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
+                      "upstream_reset_before_response_started{protocol_error}");
+}
+
+// Only a connection termination marks the connection or goes uncounted once it is marked, so a
+// refused stream before the counted termination, as an HTTP/2 upstream refuses the streams a
+// GOAWAY leaves out, and a protocol error after it each count.
+TEST_F(RouterConnectionResetTest, OtherResetReasonsCountAroundConnectionTermination) {
+  countConnectionTerminationOnce();
+  expectOutlierResults(3, 3);
+  newUpstreamConnection();
+  sendAndResetRequest(Http::StreamResetReason::RemoteRefusedStreamReset,
+                      Http::Code::ServiceUnavailable,
+                      "upstream_reset_before_response_started{remote_refused_stream_reset}");
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  EXPECT_TRUE(connectionMarkedCounted());
+  sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
+                      "upstream_reset_before_response_started{protocol_error}");
 }
 
 TEST_F(RouterTest, UpstreamTimeoutAllStatsEmission) {
@@ -3580,7 +3862,9 @@ TEST_F(RouterTest, RetryRequestDuringBodyCompleteBetweenAttempts) {
   router_->retry_state_->expectResetRetry();
   encoder1.stream_.resetStream(Http::StreamResetReason::RemoteReset);
 
-  // Complete request while there is no upstream request.
+  // Complete request while there is no upstream request. The global timeout is armed during the
+  // backoff.
+  expectResponseTimerCreate();
   const std::string body2("body2");
   Buffer::OwnedImpl buf2(body2);
   router_->decodeData(buf2, true);
@@ -3631,7 +3915,9 @@ TEST_F(RouterTest, RetryRequestDuringBodyTrailerBetweenAttempts) {
   router_->retry_state_->expectResetRetry();
   encoder1.stream_.resetStream(Http::StreamResetReason::RemoteReset);
 
-  // Complete request while there is no upstream request.
+  // Complete request while there is no upstream request. The global timeout is armed during the
+  // backoff.
+  expectResponseTimerCreate();
   Http::TestRequestTrailerMapImpl trailers{{"some", "trailer"}};
   router_->decodeTrailers(trailers);
 
@@ -3655,6 +3941,81 @@ TEST_F(RouterTest, RetryRequestDuringBodyTrailerBetweenAttempts) {
       });
   response_decoder->decodeHeaders(std::move(response_headers), true);
   EXPECT_TRUE(verifyHostUpstreamStats(1, 1));
+}
+
+// The global timeout armed when the request completes during a retry backoff ends the request with
+// a 504, and the pending retry is not started.
+TEST_F(RouterTest, RetryRequestDuringBodyCompleteBetweenAttemptsGlobalTimeout) {
+  Buffer::OwnedImpl decoding_buffer;
+  EXPECT_CALL(callbacks_, decodingBuffer()).WillRepeatedly(Return(&decoding_buffer));
+  EXPECT_CALL(callbacks_, addDecodedData(_, true))
+      .WillRepeatedly([&](Buffer::Instance& data, bool) { decoding_buffer.move(data); });
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  Buffer::OwnedImpl buf1("body1");
+  EXPECT_CALL(*router_->retry_state_, enabled()).Times(2).WillRepeatedly(Return(true));
+  router_->decodeData(buf1, false);
+
+  router_->retry_state_->expectResetRetry();
+  encoder1.stream_.resetStream(Http::StreamResetReason::RemoteReset);
+
+  expectResponseTimerCreate();
+  Buffer::OwnedImpl buf2("body2");
+  router_->decodeData(buf2, true);
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _)).Times(0);
+  EXPECT_CALL(callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout));
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "504"}, {"content-length", "24"}, {"content-type", "text/plain"}};
+  EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), false));
+  EXPECT_CALL(callbacks_, encodeData(_, true));
+  response_timeout_->invokeCallback();
+  EXPECT_EQ(callbacks_.details(), "response_timeout");
+  EXPECT_TRUE(verifyHostUpstreamStats(0, 1));
+  EXPECT_EQ(1U,
+            callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
+  // No attempt was in flight when the timeout fired.
+  EXPECT_EQ(0U,
+            cm_.thread_local_cluster_.cluster_.info_->trafficStats()->upstream_rq_timeout_.value());
+}
+
+// An attempt reset synchronously while sending a header only request leaves a retry waiting for its
+// backoff timer when the request completes. The global timeout is still armed.
+TEST_F(RouterTest, RetryImmediateResetOnEndStreamGlobalTimeout) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::StreamDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        router_->retry_state_->expectResetRetry();
+        callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                absl::string_view(), cm_.thread_local_cluster_.conn_pool_.host_);
+        return nullptr;
+      });
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "connect-failure"},
+                                         {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _)).Times(0);
+  EXPECT_CALL(callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout));
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "504"}, {"content-length", "24"}, {"content-type", "text/plain"}};
+  EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), false));
+  EXPECT_CALL(callbacks_, encodeData(_, true));
+  response_timeout_->invokeCallback();
+  EXPECT_EQ(callbacks_.details(), "response_timeout");
+  EXPECT_EQ(0U,
+            callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
 }
 
 // Test retrying a request, when the first attempt fails while the client
@@ -4615,6 +4976,67 @@ TEST_F(RouterTest, RetryUpstreamPerTryTimeout) {
   EXPECT_EQ(1UL, route_stats_context_impl_->stats().upstream_rq_retry_success_.value());
 }
 
+// A pending request timeout is retried as a connection timeout reset. The retry state learns the
+// host, so that a retry may avoid it, but outlier detection and the host's error stats do not.
+TEST_F(RouterTest, RetryUpstreamPendingTimeout) {
+  Http::ConnectionPool::Callbacks* conn_pool_callbacks;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::StreamDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        conn_pool_callbacks = &callbacks;
+        return nullptr;
+      });
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "connect-failure"},
+                                         {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+
+  const Upstream::HostDescriptionConstSharedPtr host = cm_.thread_local_cluster_.conn_pool_.host_;
+  EXPECT_CALL(*router_->retry_state_, onHostAttempted(host));
+  EXPECT_CALL(*router_->retry_state_,
+              shouldRetryReset(Http::StreamResetReason::ConnectionTimeout, _, _, _))
+      .WillOnce([this](const Http::StreamResetReason, RetryState::Http3Used,
+                       RetryState::DoRetryResetCallback callback, bool) {
+        router_->retry_state_->callback_ = [callback]() { callback(false); };
+        return RetryStatus::Yes;
+      });
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_, putResult(_, _))
+      .Times(0);
+  conn_pool_callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                                     "pending request timeout", host);
+  testing::Mock::VerifyAndClearExpectations(
+      &cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_);
+  EXPECT_TRUE(verifyHostUpstreamStats(0, 0));
+
+  Http::ResponseDecoder* response_decoder = nullptr;
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  response_decoder->decodeHeaders(std::move(response_headers), true);
+  EXPECT_TRUE(verifyHostUpstreamStats(1, 0));
+  EXPECT_EQ(1UL,
+            cm_.thread_local_cluster_.cluster_.info_->trafficStats()->upstream_rq_retry_.value());
+}
+
 // Asserts that onHostAttempted is *not* called when the upstream connection fails in such
 // a way that no host is present.
 TEST_F(RouterTest, RetryUpstreamConnectionFailure) {
@@ -4845,6 +5267,80 @@ TEST_F(RouterTest, RetryUpstream5xx) {
   EXPECT_EQ(1UL, callbacks_.route_->virtual_host_->virtual_cluster_.stats()
                      .upstream_rq_retry_success_.value());
   EXPECT_EQ(1UL, route_stats_context_impl_->stats().upstream_rq_retry_success_.value());
+}
+
+class ScopedLrsSkipIdleClustersRuntime {
+protected:
+  explicit ScopedLrsSkipIdleClustersRuntime(bool skip_idle_clusters) {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", skip_idle_clusters ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+class RouterHostLoadUpdatesTest : public testing::WithParamInterface<bool>,
+                                  private ScopedLrsSkipIdleClustersRuntime,
+                                  public RouterTest {
+protected:
+  RouterHostLoadUpdatesTest() : ScopedLrsSkipIdleClustersRuntime(GetParam()) {}
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, RouterHostLoadUpdatesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
+
+// Validate that an error and a success charged to the upstream host each mark the host load
+// updates of its cluster (see Upstream::HostLoadUpdates) if
+// envoy.restart_features.lrs_skip_idle_clusters is enabled, and do not mark them otherwise.
+TEST_P(RouterHostLoadUpdatesTest, ErrorAndSuccessMarkHostLoadUpdates) {
+  const bool mark_host_load_updates = GetParam();
+  Upstream::HostLoadUpdates& host_load_updates =
+      cm_.thread_local_cluster_.conn_pool_.host_->cluster_.host_load_updates_;
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  EXPECT_TRUE(verifyHostUpstreamStats(0, 0));
+  EXPECT_FALSE(host_load_updates.take());
+
+  // The 5xx response is charged to the host as an error.
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(503)));
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+  EXPECT_TRUE(verifyHostUpstreamStats(0, 1));
+  EXPECT_EQ(mark_host_load_updates, host_load_updates.take());
+
+  // The retry gets a normal response, which is charged to the host as a success.
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+  expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  Http::ResponseHeaderMapPtr response_headers2(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  response_decoder->decodeHeaders(std::move(response_headers2), true);
+  EXPECT_TRUE(verifyHostUpstreamStats(1, 1));
+  EXPECT_EQ(mark_host_load_updates, host_load_updates.take());
 }
 
 // Verify that upstream_rq_retry_backoff_exponential_ is incremented when the retry
@@ -6665,6 +7161,235 @@ TEST_P(RouterShadowingTest, ShadowStatsSkippedOnLocalReply) {
   router_->onDestroy();
 }
 
+TEST_P(RouterShadowingTest, ShadowRetryPolicyAndTimeout) {
+  envoy::config::route::v3::RouteAction::RequestMirrorPolicy config;
+  config.set_cluster("foo");
+  config.mutable_runtime_fraction()->set_runtime_key("bar");
+  config.mutable_retry_policy()->set_retry_on("5xx");
+  config.mutable_retry_policy()->mutable_num_retries()->set_value(2);
+  config.mutable_timeout()->set_seconds(3);
+  std::shared_ptr<ShadowPolicyImpl> policy = THROW_OR_RETURN_VALUE(
+      ShadowPolicyImpl::create(config, factory_context_), std::shared_ptr<ShadowPolicyImpl>);
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(policy);
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(makeShadowPolicy("fizz", "", "bar"));
+  ON_CALL(callbacks_, streamId()).WillByDefault(Return(43));
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("bar", testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(0)),
+                     43))
+      .Times(2)
+      .WillRepeatedly(Return(true));
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  NiceMock<Http::MockAsyncClient> client;
+  NiceMock<Http::MockAsyncClientOngoingRequest> foo_request(&client);
+  NiceMock<Http::MockAsyncClientOngoingRequest> fizz_request(&client);
+  EXPECT_CALL(*shadow_writer_, streamingShadow_("foo", _, _))
+      .WillOnce([&](const std::string&, Http::RequestHeaderMapPtr& shadow_headers,
+                    const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_EQ(std::chrono::milliseconds(3000), options.timeout);
+        EXPECT_EQ(nullptr, shadow_headers->EnvoyExpectedRequestTimeoutMs());
+        EXPECT_EQ(policy->retryPolicy(), options.parsed_retry_policy);
+        EXPECT_EQ(2U, options.parsed_retry_policy->numRetries());
+        EXPECT_TRUE(options.buffer_body_for_retry);
+        return &foo_request;
+      });
+  // A mirror without its own retry policy and timeout keeps the primary request timeout and is
+  // not retried.
+  EXPECT_CALL(*shadow_writer_, streamingShadow_("fizz", _, _))
+      .WillOnce([&](const std::string&, Http::RequestHeaderMapPtr& shadow_headers,
+                    const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_EQ(std::chrono::milliseconds(10), options.timeout);
+        EXPECT_EQ("10", shadow_headers->getEnvoyExpectedRequestTimeoutMsValue());
+        EXPECT_EQ(nullptr, options.parsed_retry_policy);
+        EXPECT_FALSE(options.retry_policy.has_value());
+        EXPECT_FALSE(options.buffer_body_for_retry);
+        return &fizz_request;
+      });
+
+  router_->decodeHeaders(headers, false);
+
+  EXPECT_CALL(foo_request, removeWatermarkCallbacks());
+  EXPECT_CALL(foo_request, cancel());
+  EXPECT_CALL(fizz_request, removeWatermarkCallbacks());
+  EXPECT_CALL(fizz_request, cancel());
+  router_->onDestroy();
+}
+
+// With respect_expected_rq_timeout, the router keeps the timeout headers of the primary request,
+// which the mirror router would honor. A mirror with its own timeout or retry policy does not get
+// them, so that the per try timeout of the primary request does not bound all its attempts.
+TEST_P(RouterShadowingTest, ShadowTimeoutDropsPrimaryTimeoutHeaders) {
+  shadow_writer_ = new MockShadowWriter();
+  config_ = std::make_shared<FilterConfig>(
+      factory_context_, *stats_store_.rootScope(), pool_.add("test"), *stats_store_.rootScope(),
+      cm_, runtime_, random_, ShadowWriterPtr{shadow_writer_}, true, false, false,
+      true /* respect_expected_rq_timeout */, false, false, false,
+      Protobuf::RepeatedPtrField<std::string>{}, test_time_.timeSystem(), http_context_,
+      router_context_);
+  router_ = std::make_unique<RouterTestFilter>(config_, config_->default_stats_);
+  router_->setDecoderFilterCallbacks(callbacks_);
+  router_->downstream_connection_.stream_info_.downstream_connection_info_provider_
+      ->setLocalAddress(host_address_);
+  router_->downstream_connection_.stream_info_.downstream_connection_info_provider_
+      ->setRemoteAddress(Network::Utility::parseInternetAddressAndPortNoThrow("1.2.3.4:80"));
+
+  envoy::config::route::v3::RouteAction::RequestMirrorPolicy config;
+  config.set_cluster("foo");
+  config.mutable_runtime_fraction()->set_runtime_key("bar");
+  config.mutable_timeout()->set_seconds(3);
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(THROW_OR_RETURN_VALUE(
+      ShadowPolicyImpl::create(config, factory_context_), std::shared_ptr<ShadowPolicyImpl>));
+  envoy::config::route::v3::RouteAction::RequestMirrorPolicy retry_config;
+  retry_config.set_cluster("baz");
+  retry_config.mutable_runtime_fraction()->set_runtime_key("bar");
+  retry_config.mutable_retry_policy()->set_retry_on("5xx");
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(THROW_OR_RETURN_VALUE(
+      ShadowPolicyImpl::create(retry_config, factory_context_), std::shared_ptr<ShadowPolicyImpl>));
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(makeShadowPolicy("fizz", "", "bar"));
+  ON_CALL(callbacks_, streamId()).WillByDefault(Return(43));
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("bar", testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(0)),
+                     43))
+      .Times(3)
+      .WillRepeatedly(Return(true));
+  // The primary request has a global timeout of 50ms and a per try timeout of 20ms, so its
+  // x-envoy-expected-rq-timeout-ms header is rewritten to 20.
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-expected-rq-timeout-ms", "50"},
+                                         {"x-envoy-upstream-rq-timeout-ms", "60"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "20"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  NiceMock<Http::MockAsyncClient> client;
+  NiceMock<Http::MockAsyncClientOngoingRequest> foo_request(&client);
+  NiceMock<Http::MockAsyncClientOngoingRequest> baz_request(&client);
+  NiceMock<Http::MockAsyncClientOngoingRequest> fizz_request(&client);
+  EXPECT_CALL(*shadow_writer_, streamingShadow_("foo", _, _))
+      .WillOnce([&](const std::string&, Http::RequestHeaderMapPtr& shadow_headers,
+                    const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_EQ(std::chrono::milliseconds(3000), options.timeout);
+        EXPECT_EQ(nullptr, shadow_headers->EnvoyExpectedRequestTimeoutMs());
+        EXPECT_EQ(nullptr, shadow_headers->EnvoyUpstreamRequestTimeoutMs());
+        return &foo_request;
+      });
+  // A mirror with a retry policy and no timeout keeps the global timeout of the primary request
+  // for all its attempts.
+  EXPECT_CALL(*shadow_writer_, streamingShadow_("baz", _, _))
+      .WillOnce([&](const std::string&, Http::RequestHeaderMapPtr& shadow_headers,
+                    const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_EQ(std::chrono::milliseconds(50), options.timeout);
+        EXPECT_EQ(nullptr, shadow_headers->EnvoyExpectedRequestTimeoutMs());
+        EXPECT_EQ(nullptr, shadow_headers->EnvoyUpstreamRequestTimeoutMs());
+        return &baz_request;
+      });
+  EXPECT_CALL(*shadow_writer_, streamingShadow_("fizz", _, _))
+      .WillOnce([&](const std::string&, Http::RequestHeaderMapPtr& shadow_headers,
+                    const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_EQ(std::chrono::milliseconds(50), options.timeout);
+        EXPECT_EQ("20", shadow_headers->getEnvoyExpectedRequestTimeoutMsValue());
+        EXPECT_EQ("60", shadow_headers->getEnvoyUpstreamRequestTimeoutMsValue());
+        return &fizz_request;
+      });
+
+  router_->decodeHeaders(headers, false);
+
+  EXPECT_CALL(foo_request, removeWatermarkCallbacks());
+  EXPECT_CALL(foo_request, cancel());
+  EXPECT_CALL(baz_request, removeWatermarkCallbacks());
+  EXPECT_CALL(baz_request, cancel());
+  EXPECT_CALL(fizz_request, removeWatermarkCallbacks());
+  EXPECT_CALL(fizz_request, cancel());
+  router_->onDestroy();
+}
+
+// A header-only mirror with a retry policy has no body to buffer. A timeout of 0 disables the
+// mirror timeout and still drops the timeout headers of the primary request, while the header
+// mutations of the mirror can set them.
+TEST_P(RouterShadowingTest, ShadowHeaderOnlyZeroTimeoutAndTimeoutHeaderMutation) {
+  shadow_writer_ = new MockShadowWriter();
+  config_ = std::make_shared<FilterConfig>(
+      factory_context_, *stats_store_.rootScope(), pool_.add("test"), *stats_store_.rootScope(),
+      cm_, runtime_, random_, ShadowWriterPtr{shadow_writer_}, true, false, false,
+      true /* respect_expected_rq_timeout */, false, false, false,
+      Protobuf::RepeatedPtrField<std::string>{}, test_time_.timeSystem(), http_context_,
+      router_context_);
+  router_ = std::make_unique<RouterTestFilter>(config_, config_->default_stats_);
+  router_->setDecoderFilterCallbacks(callbacks_);
+  router_->downstream_connection_.stream_info_.downstream_connection_info_provider_
+      ->setLocalAddress(host_address_);
+  router_->downstream_connection_.stream_info_.downstream_connection_info_provider_
+      ->setRemoteAddress(Network::Utility::parseInternetAddressAndPortNoThrow("1.2.3.4:80"));
+
+  envoy::config::route::v3::RouteAction::RequestMirrorPolicy config;
+  config.set_cluster("foo");
+  config.mutable_runtime_fraction()->set_runtime_key("bar");
+  config.mutable_retry_policy()->set_retry_on("5xx");
+  config.mutable_timeout()->set_seconds(0);
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(THROW_OR_RETURN_VALUE(
+      ShadowPolicyImpl::create(config, factory_context_), std::shared_ptr<ShadowPolicyImpl>));
+  envoy::config::route::v3::RouteAction::RequestMirrorPolicy mutation_config;
+  mutation_config.set_cluster("baz");
+  mutation_config.mutable_runtime_fraction()->set_runtime_key("bar");
+  mutation_config.mutable_retry_policy()->set_retry_on("5xx");
+  TestUtility::loadFromYaml(R"EOF(
+append:
+  header:
+    key: "x-envoy-upstream-rq-timeout-ms"
+    value: "500"
+  append_action: "OVERWRITE_IF_EXISTS_OR_ADD"
+)EOF",
+                            *mutation_config.add_request_headers_mutations());
+  callbacks_.route_->route_entry_.shadow_policies_.push_back(
+      THROW_OR_RETURN_VALUE(ShadowPolicyImpl::create(mutation_config, factory_context_),
+                            std::shared_ptr<ShadowPolicyImpl>));
+  ON_CALL(callbacks_, streamId()).WillByDefault(Return(43));
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("bar", testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(0)),
+                     43))
+      .Times(2)
+      .WillRepeatedly(Return(true));
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-expected-rq-timeout-ms", "50"},
+                                         {"x-envoy-upstream-rq-timeout-ms", "60"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  EXPECT_CALL(*shadow_writer_, shadow_("foo", _, _))
+      .WillOnce([&](const std::string&, Http::RequestMessagePtr& request,
+                    const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_EQ(std::chrono::milliseconds(0), options.timeout);
+        EXPECT_EQ(nullptr, request->headers().EnvoyExpectedRequestTimeoutMs());
+        EXPECT_EQ(nullptr, request->headers().EnvoyUpstreamRequestTimeoutMs());
+        EXPECT_NE(nullptr, options.parsed_retry_policy);
+        EXPECT_FALSE(options.buffer_body_for_retry);
+      });
+  EXPECT_CALL(*shadow_writer_, shadow_("baz", _, _))
+      .WillOnce([&](const std::string&, Http::RequestMessagePtr& request,
+                    const Http::AsyncClient::RequestOptions& options) {
+        EXPECT_EQ(std::chrono::milliseconds(50), options.timeout);
+        EXPECT_EQ(nullptr, request->headers().EnvoyExpectedRequestTimeoutMs());
+        EXPECT_EQ("500", request->headers().getEnvoyUpstreamRequestTimeoutMsValue());
+        EXPECT_FALSE(options.buffer_body_for_retry);
+      });
+
+  router_->decodeHeaders(headers, true);
+  router_->onDestroy();
+}
+
 TEST_P(RouterShadowingTest, ShadowWithHeaderManipulation) {
   const std::vector<std::string> mutation_yamls = {
       R"EOF(
@@ -8062,8 +8787,11 @@ TEST_F(RouterTest, AutoHostRewriteEnabled) {
         return Http::okStatus();
       });
 
-  EXPECT_CALL(callbacks_, sendLocalReply(Http::Code::ServiceUnavailable, _, _, _, _)).WillOnce([] {
-  });
+  EXPECT_CALL(callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, true))
+      .WillOnce([](Http::ResponseHeaderMap& headers, bool) {
+        EXPECT_EQ("503", headers.getStatusValue());
+      });
   EXPECT_CALL(callbacks_.route_->route_entry_, autoHostRewrite()).WillOnce(Return(true));
   EXPECT_CALL(callbacks_.route_->route_entry_, appendXfh()).WillOnce(Return(true));
   router_->decodeHeaders(incoming_headers, true);
@@ -9073,6 +9801,358 @@ TEST_F(RouterTest, OrcaLoadReportSkipsEntriesNotInterestedInOrca) {
   response_decoder->decodeHeaders(std::move(response_headers), true);
 }
 
+// Verify that the response headers report the status and the time since the request was sent, only
+// to the host LB policy data that opts in, and only once.
+TEST_F(RouterTest, UpstreamRequestResultOnResponseHeaders) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  auto other_data =
+      std::make_unique<Upstream::MockHostLbPolicyData>(/*receives_orca_load_report=*/false);
+  auto* other_data_raw_ptr = other_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(other_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(30));
+
+  EXPECT_CALL(*other_data_raw_ptr, onUpstreamRequestResult(_)).Times(0);
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::optional<uint64_t>(200), result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(30), result.latency);
+      });
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers), true);
+}
+
+// Verify that an attempt the router retries on its response headers is reported, and so is the
+// retry.
+TEST_F(RouterTest, UpstreamRequestResultForEachRetriedAttempt) {
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+
+  router_->retry_state_->expectHeadersRetry();
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::optional<uint64_t>(503), result.response_code);
+      });
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::optional<uint64_t>(200), result.response_code);
+      });
+  Http::ResponseHeaderMapPtr response_headers2(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers2), true);
+}
+
+// Verify that an attempt that times out before its response headers reports no status and the time
+// since the request was sent.
+TEST_F(RouterTest, UpstreamRequestResultOnPerTryTimeout) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "5"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(3));
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(5));
+
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(5), result.latency);
+      });
+  per_try_timeout_->invokeCallback();
+}
+
+// Verify that an attempt the host resets before its response headers reports no status and the
+// time since the request was sent.
+TEST_F(RouterTest, UpstreamRequestResultOnUpstreamReset) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(10));
+
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(10), result.latency);
+      });
+  encoder.stream_.resetStream(Http::StreamResetReason::RemoteReset);
+}
+
+// Verify that the latency runs from the last request byte, so a slow upload does not count against
+// the host.
+TEST_F(RouterTest, UpstreamRequestResultTimedFromTheWholeRequest) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(20));
+  expectResponseTimerCreate();
+  Buffer::OwnedImpl data("request body");
+  router_->decodeData(data, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(10));
+
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::optional<uint64_t>(200), result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(10), result.latency);
+      });
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers), true);
+}
+
+// Verify that a response that arrives before the whole request was sent is timed from the request
+// headers.
+TEST_F(RouterTest, UpstreamRequestResultOnResponseBeforeRequestEnd) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(5));
+
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::optional<uint64_t>(200), result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(5), result.latency);
+      });
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  response_decoder->decodeHeaders(std::move(response_headers), false);
+  router_->onDestroy();
+}
+
+// Verify that a CONNECT the host resets before answering is reported, timed from the request
+// headers, since its body waits for the host's answer.
+TEST_F(RouterTest, UpstreamRequestResultOnConnectReset) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setMethod("CONNECT");
+  headers.removePath();
+  router_->decodeHeaders(headers, false);
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(5));
+
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(5), result.latency);
+      });
+  encoder.stream_.resetStream(Http::StreamResetReason::RemoteReset);
+}
+
+// Verify that a hedged attempt cancelled by the response of another attempt reports no status and
+// the time since its request was sent, after the winner reports its response.
+TEST_F(RouterTest, UpstreamRequestResultForCancelledHedge) {
+  enableHedgeOnPerTryTimeout();
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder1 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder1 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder1, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-upstream-rq-per-try-timeout-ms", "5"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(3));
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  router_->retry_state_->expectHedgedPerTryTimeoutRetry();
+  per_try_timeout_->invokeCallback();
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  expectPerTryTimerCreate();
+  router_->retry_state_->callback_();
+  EXPECT_EQ(2U, router_->upstreamRequests().size());
+  test_time_.advanceTimeWait(std::chrono::milliseconds(2));
+
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::optional<uint64_t>(200), result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(5), result.latency);
+      })
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(2), result.latency);
+      });
+  EXPECT_CALL(*router_->retry_state_, wouldRetryFromHeaders(_, _, _))
+      .WillOnce(Return(RetryState::RetryDecision::NoRetry));
+  EXPECT_CALL(encoder2.stream_, resetStream(_));
+  response_decoder1->decodeHeaders(
+      Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, true);
+  EXPECT_EQ(0U, router_->upstreamRequests().size());
+}
+
+// Verify that an attempt the client abandons during the upload is not reported, since the host
+// never had the whole request.
+TEST_F(RouterTest, UpstreamRequestResultNotReportedForDisconnectDuringUpload) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_)).Times(0);
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(10));
+  router_->onDestroy();
+}
+
+// Verify that an attempt the client abandons after the whole request was sent reports no status and
+// the time since then.
+TEST_F(RouterTest, UpstreamRequestResultOnDisconnectAfterRequest) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  test_time_.advanceTimeWait(std::chrono::milliseconds(7));
+
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+        EXPECT_EQ(std::chrono::milliseconds(7), result.latency);
+      });
+  router_->onDestroy();
+}
+
+// Verify that an attempt that never sent a request byte to the host is not reported.
+TEST_F(RouterTest, UpstreamRequestResultNotReportedWithoutRequestSent) {
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto* result_data_raw_ptr = result_data.get();
+  cm_.thread_local_cluster_.conn_pool_.host_->addLbPolicyData(std::move(result_data));
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::StreamDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure, "",
+                                cm_.thread_local_cluster_.conn_pool_.host_);
+        return nullptr;
+      });
+  EXPECT_CALL(*result_data_raw_ptr, onUpstreamRequestResult(_)).Times(0);
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+}
+
 // Verify that RemoteResetNoError after response headers have been sent downstream
 // (downstream_response_started_ = true) resets the downstream stream without error flags.
 TEST_F(RouterTest, RemoteResetNoErrorAfterResponseStarted) {
@@ -9584,6 +10664,320 @@ TEST_F(RouterTest, RetryStatePerAttemptHooksAndResponseHeaderModification) {
   response_decoder->decodeHeaders(std::move(response_headers2), true);
 }
 
+TEST_F(RouterTest,
+       RetryRefreshesAutoSniAndClearsStaleRouterAutoSniWhenSwitchingToNonAutoSniCluster) {
+  envoy::config::core::v3::UpstreamHttpProtocolOptions upstream_options;
+  upstream_options.set_auto_sni(true);
+  upstream_options.set_auto_san_validation(true);
+  cm_.thread_local_cluster_.cluster_.info_->upstream_http_protocol_options_ = upstream_options;
+  callbacks_.route_->route_entry_.retry_policy_->refresh_cluster_on_retry_ = true;
+
+  NiceMock<Upstream::MockThreadLocalCluster> fallback_cluster;
+  fallback_cluster.cluster_.info_->name_ = "fallback_no_auto_sni";
+  fallback_cluster.cluster_.info_->upstream_http_protocol_options_ = std::nullopt;
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  setRequestMetadata({{"model", "model-a"}});
+  Http::TestRequestHeaderMapImpl headers{{":authority", "model-a.example.com"},
+                                         {"x-envoy-retry-on", "5xx"},
+                                         {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setHost("model-a.example.com");
+  router_->decodeHeaders(headers, true);
+
+  ASSERT_NE(nullptr, router_->upstreamTransportSocketOptions());
+  EXPECT_EQ("model-a.example.com",
+            router_->upstreamTransportSocketOptions()->serverNameOverride().value_or(""));
+  EXPECT_THAT(router_->upstreamTransportSocketOptions()->verifySubjectAltNameListOverride(),
+              testing::ElementsAre("model-a.example.com"));
+
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(503)));
+  ASSERT(response_decoder);
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  EXPECT_CALL(*router_->retry_state_, onRetryAttempt(_, Ref(callbacks_.stream_info_)))
+      .WillOnce([](Http::RequestHeaderMap& request_headers,
+                   StreamInfo::StreamInfo& downstream_stream_info) {
+        request_headers.setHost("10.0.0.1:443");
+        Protobuf::Struct lb_meta;
+        (*lb_meta.mutable_fields())["model"].set_string_value("model-b");
+        downstream_stream_info.setDynamicMetadata(Envoy::Config::MetadataFilters::get().ENVOY_LB,
+                                                  lb_meta);
+      });
+  EXPECT_CALL(callbacks_.downstream_callbacks_, refreshRouteCluster()).WillOnce([this]() {
+    callbacks_.route_->route_entry_.cluster_name_ = "fallback_no_auto_sni";
+  });
+  EXPECT_CALL(cm_, getThreadLocalCluster(absl::string_view("fallback_no_auto_sni")))
+      .WillOnce(Return(&fallback_cluster));
+  EXPECT_CALL(fallback_cluster, chooseHost(_))
+      .WillOnce([&](Upstream::LoadBalancerContext* lb_context) -> Upstream::HostSelectionResponse {
+        // Stale Attempt 1 router-generated SNI/SAN must be cleared when switching to a cluster
+        // without auto_sni / auto_san_validation.
+        EXPECT_EQ(nullptr, lb_context->upstreamTransportSocketOptions());
+        auto verify_retry_criteria = [](const Router::MetadataMatchCriteria* retry_criteria) {
+          ASSERT_NE(nullptr, retry_criteria);
+          ASSERT_FALSE(retry_criteria->metadataMatchCriteria().empty());
+          EXPECT_EQ("model-b",
+                    retry_criteria->metadataMatchCriteria()[0]->value().value().string_value());
+        };
+        verify_retry_criteria(lb_context->metadataMatchCriteria());
+        return Upstream::HostSelectionResponse{fallback_cluster.lb_.host_};
+      });
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  EXPECT_CALL(
+      fallback_cluster.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+  EXPECT_CALL(fallback_cluster.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, fallback_cluster.conn_pool_.host_, upstream_stream_info_,
+                              Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder2, encodeHeaders(_, true));
+
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  Http::ResponseHeaderMapPtr response_headers2(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  EXPECT_CALL(fallback_cluster.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  response_decoder->decodeHeaders(std::move(response_headers2), true);
+}
+
+TEST_F(RouterTest, RetryRefreshTransportAndLbRuntimeGuardDisabledPreservesInitialState) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.router_refresh_transport_and_lb_on_retry", "false"}});
+  recreateFilter();
+
+  envoy::config::core::v3::UpstreamHttpProtocolOptions upstream_options;
+  upstream_options.set_auto_sni(true);
+  cm_.thread_local_cluster_.cluster_.info_->upstream_http_protocol_options_ = upstream_options;
+
+  callbacks_.route_->route_entry_.retry_policy_->refresh_cluster_on_retry_ = true;
+  ON_CALL(callbacks_.stream_info_, shouldSchemeMatchUpstream()).WillByDefault(Return(true));
+
+  auto ssl_ctx = std::make_shared<NiceMock<Ssl::MockClientContext>>();
+  NiceMock<Network::MockTransportSocketFactory> tls_socket_factory;
+  ON_CALL(tls_socket_factory, sslCtx()).WillByDefault(Return(ssl_ctx));
+  ON_CALL(*cm_.thread_local_cluster_.lb_.host_, transportSocketFactory())
+      .WillByDefault(ReturnRef(tls_socket_factory));
+  ON_CALL(*cm_.thread_local_cluster_.conn_pool_.host_, transportSocketFactory())
+      .WillByDefault(ReturnRef(tls_socket_factory));
+
+  NiceMock<Upstream::MockThreadLocalCluster> plaintext_cluster;
+  plaintext_cluster.cluster_.info_->name_ = "plaintext_fallback";
+  plaintext_cluster.lb_.host_->cluster_.name_ = "plaintext_fallback";
+  plaintext_cluster.conn_pool_.host_->cluster_.name_ = "plaintext_fallback";
+
+  Protobuf::Struct initial_lb_meta;
+  (*initial_lb_meta.mutable_fields())["model"].set_string_value("model-a");
+  callbacks_.stream_info_.setDynamicMetadata(Envoy::Config::MetadataFilters::get().ENVOY_LB,
+                                             initial_lb_meta);
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_, chooseHost(_))
+      .WillOnce(
+          [this](Upstream::LoadBalancerContext* lb_context) -> Upstream::HostSelectionResponse {
+            auto verify_initial_criteria = [](const Router::MetadataMatchCriteria* criteria) {
+              ASSERT_NE(nullptr, criteria);
+              ASSERT_FALSE(criteria->metadataMatchCriteria().empty());
+              EXPECT_EQ("model-a",
+                        criteria->metadataMatchCriteria()[0]->value().value().string_value());
+            };
+            verify_initial_criteria(lb_context->metadataMatchCriteria());
+            return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
+          });
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{":authority", "model-a.example.com"},
+                                         {"x-envoy-retry-on", "5xx"},
+                                         {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setHost("model-a.example.com");
+  EXPECT_CALL(encoder1, encodeHeaders(_, true))
+      .WillOnce([](const Http::RequestHeaderMap& encoded_headers, bool) {
+        EXPECT_EQ("https", encoded_headers.getSchemeValue());
+        return Http::okStatus();
+      });
+  router_->decodeHeaders(headers, true);
+
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(503)));
+  ASSERT(response_decoder);
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  EXPECT_CALL(*router_->retry_state_, onRetryAttempt(_, Ref(callbacks_.stream_info_)))
+      .WillOnce([](Http::RequestHeaderMap& request_headers,
+                   StreamInfo::StreamInfo& downstream_stream_info) {
+        request_headers.setHost("model-b.example.com");
+        Protobuf::Struct lb_meta;
+        (*lb_meta.mutable_fields())["model"].set_string_value("model-b");
+        downstream_stream_info.setDynamicMetadata(Envoy::Config::MetadataFilters::get().ENVOY_LB,
+                                                  lb_meta);
+      });
+  EXPECT_CALL(callbacks_.downstream_callbacks_, refreshRouteCluster()).WillOnce([this]() {
+    callbacks_.route_->route_entry_.cluster_name_ = "plaintext_fallback";
+  });
+  EXPECT_CALL(cm_, getThreadLocalCluster(absl::string_view("plaintext_fallback")))
+      .WillOnce(Return(&plaintext_cluster));
+  EXPECT_CALL(plaintext_cluster, chooseHost(_))
+      .WillOnce([&](Upstream::LoadBalancerContext* lb_context) -> Upstream::HostSelectionResponse {
+        auto verify_cached_criteria = [](const Router::MetadataMatchCriteria* criteria) {
+          ASSERT_NE(nullptr, criteria);
+          ASSERT_FALSE(criteria->metadataMatchCriteria().empty());
+          EXPECT_EQ("model-a",
+                    criteria->metadataMatchCriteria()[0]->value().value().string_value());
+        };
+        verify_cached_criteria(lb_context->metadataMatchCriteria());
+        return Upstream::HostSelectionResponse{plaintext_cluster.lb_.host_};
+      });
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  EXPECT_CALL(
+      plaintext_cluster.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
+  EXPECT_CALL(plaintext_cluster.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, plaintext_cluster.conn_pool_.host_, upstream_stream_info_,
+                              Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder2, encodeHeaders(_, true))
+      .WillOnce([](const Http::RequestHeaderMap& encoded_headers, bool) {
+        // Guard disabled: :scheme stays "https" from Attempt 1 even on plaintext fallback cluster.
+        EXPECT_EQ("https", encoded_headers.getSchemeValue());
+        return Http::okStatus();
+      });
+
+  router_->retry_state_->callback_();
+  ASSERT_NE(nullptr, router_->upstreamTransportSocketOptions());
+  EXPECT_EQ("model-a.example.com",
+            router_->upstreamTransportSocketOptions()->serverNameOverride().value_or(""));
+
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, HedgedRetryPreservesAutoSniAndTransportSocketOptions) {
+  envoy::config::core::v3::UpstreamHttpProtocolOptions upstream_options;
+  upstream_options.set_auto_sni(true);
+  upstream_options.set_auto_san_validation(true);
+  cm_.thread_local_cluster_.cluster_.info_->upstream_http_protocol_options_ = upstream_options;
+  enableHedgeOnPerTryTimeout();
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder1 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder1 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder1, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
+                        std::optional<uint64_t>(std::nullopt)))
+      .Times(2);
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{":authority", "model-a.example.com"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "5"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setHost("model-a.example.com");
+  router_->decodeHeaders(headers, true);
+
+  ASSERT_NE(nullptr, router_->upstreamTransportSocketOptions());
+  EXPECT_EQ("model-a.example.com",
+            router_->upstreamTransportSocketOptions()->serverNameOverride().value_or(""));
+  EXPECT_THAT(router_->upstreamTransportSocketOptions()->verifySubjectAltNameListOverride(),
+              testing::ElementsAre("model-a.example.com"));
+
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
+  router_->retry_state_->expectHedgedPerTryTimeoutRetry();
+  per_try_timeout_->invokeCallback();
+
+  EXPECT_CALL(*router_->retry_state_, onRetryAttempt(_, Ref(callbacks_.stream_info_)))
+      .WillOnce([](Http::RequestHeaderMap& request_headers, StreamInfo::StreamInfo&) {
+        request_headers.setHost("model-b.example.com");
+      });
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  Http::ResponseDecoder* response_decoder2 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder2 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder2, encodeHeaders(_, true));
+  expectPerTryTimerCreate();
+
+  router_->retry_state_->callback_();
+
+  // Hedged retries keep earlier attempts in flight, so FilterState SNI/SAN and
+  // transport_socket_options_ remain pinned to Attempt 1.
+  const auto* sni =
+      callbacks_.stream_info_.filterState()
+          ->getIndexedDataReadOnly<StreamInfo::FilterStateIndex::UpstreamServerName>();
+  ASSERT_NE(nullptr, sni);
+  EXPECT_EQ("model-a.example.com", sni->value());
+  const auto* san =
+      callbacks_.stream_info_.filterState()
+          ->getIndexedDataReadOnly<StreamInfo::FilterStateIndex::UpstreamSubjectAltNames>();
+  ASSERT_NE(nullptr, san);
+  EXPECT_THAT(san->value(), testing::ElementsAre("model-a.example.com"));
+  ASSERT_NE(nullptr, router_->upstreamTransportSocketOptions());
+  EXPECT_EQ("model-a.example.com",
+            router_->upstreamTransportSocketOptions()->serverNameOverride().value_or(""));
+  EXPECT_THAT(router_->upstreamTransportSocketOptions()->verifySubjectAltNameListOverride(),
+              testing::ElementsAre("model-a.example.com"));
+
+  EXPECT_CALL(encoder1.stream_, resetStream(_));
+  EXPECT_CALL(encoder2.stream_, resetStream(_));
+  router_->onDestroy();
+}
+
 TEST_F(RouterTest, DeferredLocalReplyOnUpstreamAbortInvokesOnResponseHeadersOutOfStack) {
   NiceMock<Http::MockRequestEncoder> encoder1;
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
@@ -9705,6 +11099,229 @@ TEST_F(RouterTest, NoHealthyUpstreamOnRetryInvokesOnRetryCompleteBeforeOnRespons
       });
 
   router_->retry_state_->callback_();
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, DisableRequestBodyBufferingSkipsDecodingBufferAndInitiatesRetry) {
+  for (bool with_trailers : {false, true}) {
+    SCOPED_TRACE(with_trailers ? "with_trailers" : "without_trailers");
+    callbacks_.stream_info_.setShouldDisableRequestBodyBuffering(true);
+    ON_CALL(callbacks_, bufferLimit()).WillByDefault(Return(4));
+
+    NiceMock<Http::MockRequestEncoder> encoder1;
+    Http::ResponseDecoder* response_decoder = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+    expectResponseTimerCreate();
+
+    Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"},
+                                           {"x-envoy-internal", "true"}};
+    HttpTestUtility::addDefaultHeaders(headers);
+    router_->decodeHeaders(headers, false);
+    ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+    // Router must not buffer body in FilterManager::decodingBuffer() or trigger buffer overflow
+    // even when payload exceeds bufferLimit().
+    EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+    EXPECT_CALL(*router_->retry_state_, onRetryComplete(_)).Times(0);
+    EXPECT_CALL(encoder1, encodeData(BufferString("hello world"), !with_trailers));
+    Buffer::OwnedImpl body("hello world");
+    router_->decodeData(body, !with_trailers);
+    EXPECT_EQ(0U, cm_.thread_local_cluster_.cluster_.info_->traffic_stats_
+                      ->retry_or_shadow_abandoned_.value());
+
+    Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "yes"}};
+    if (with_trailers) {
+      EXPECT_CALL(encoder1, encodeTrailers(HeaderMapEqualRef(&trailers)));
+      router_->decodeTrailers(trailers);
+    }
+
+    router_->retry_state_->expectHeadersRetry();
+    Http::ResponseHeaderMapPtr response_headers1(
+        new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+    response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+    NiceMock<Http::MockRequestEncoder> encoder2;
+    Http::ResponseDecoder* response_decoder2 = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder2, &response_decoder2, Http::Protocol::Http10);
+    // Without decodingBuffer(), Attempt 2 sends end_stream on headers (or headers + trailers) so
+    // an upstream HTTP filter can inject the pre-buffered body.
+    EXPECT_CALL(encoder2, encodeHeaders(_, !with_trailers));
+    EXPECT_CALL(encoder2, encodeData(_, _)).Times(0);
+    if (with_trailers) {
+      EXPECT_CALL(encoder2, encodeTrailers(HeaderMapEqualRef(&trailers)));
+    }
+    router_->retry_state_->callback_();
+
+    EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+        .WillOnce(Return(RetryStatus::No));
+    EXPECT_CALL(*router_->retry_state_, onRetryComplete(Ref(callbacks_.stream_info_)));
+    EXPECT_CALL(callbacks_, encodeHeaders_(_, true));
+    Http::ResponseHeaderMapPtr response_headers2(
+        new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+    response_decoder2->decodeHeaders(std::move(response_headers2), true);
+    router_->onDestroy();
+    recreateFilter();
+  }
+}
+
+TEST_F(RouterTest, DisableRequestBodyBufferingFailsClosedOnMidUploadReset) {
+  callbacks_.stream_info_.setShouldDisableRequestBodyBuffering(true);
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+  EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+  EXPECT_CALL(encoder1, encodeData(BufferString("chunk1"), false));
+  Buffer::OwnedImpl chunk1("chunk1");
+  router_->decodeData(chunk1, false);
+
+  // Attempt 1 resets before downstream end-of-stream: must fail closed without retrying.
+  EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _)).Times(0);
+  EXPECT_CALL(*router_->retry_state_, onRetryComplete(Ref(callbacks_.stream_info_)));
+  EXPECT_CALL(callbacks_, sendLocalReply(Http::Code::ServiceUnavailable, _, _, _, _));
+  encoder1.stream_.resetStream(Http::StreamResetReason::ConnectionTermination);
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, DisableRequestBodyBufferingFailsClosedOnMidUploadRetriableHeaders) {
+  callbacks_.stream_info_.setShouldDisableRequestBodyBuffering(true);
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+  EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+  EXPECT_CALL(encoder1, encodeData(BufferString("chunk1"), false));
+  Buffer::OwnedImpl chunk1("chunk1");
+  router_->decodeData(chunk1, false);
+
+  // Attempt 1 returns retriable 503 headers before downstream end-of-stream: must fail closed
+  // without retrying and forward the 503 downstream.
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _)).Times(0);
+  EXPECT_CALL(*router_->retry_state_, onRetryComplete(Ref(callbacks_.stream_info_)));
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, true));
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, DisableRequestBodyBufferingSkipsRedirectForBodyRequest) {
+  callbacks_.stream_info_.setShouldDisableRequestBodyBuffering(true);
+  enableRedirects();
+  sendRequest(false);
+
+  EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+  EXPECT_CALL(original_encoder_, encodeData(BufferString("body"), true));
+  Buffer::OwnedImpl body("body");
+  router_->decodeData(body, true);
+
+  // Because body buffering was skipped, internal redirect must fail closed instead of recreating
+  // the stream with an empty body.
+  EXPECT_CALL(callbacks_, recreateStream(_)).Times(0);
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, true));
+  response_decoder_->decodeHeaders(std::move(redirect_headers_), true);
+  EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
+                    .counter("upstream_internal_redirect_failed_total")
+                    .value());
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, DisableRequestBodyBufferingAllowsRedirectForBodylessRequest) {
+  callbacks_.stream_info_.setShouldDisableRequestBodyBuffering(true);
+  enableRedirects();
+  sendRequest(/*end_stream=*/true);
+
+  EXPECT_CALL(callbacks_, recreateStream(_)).WillOnce(Return(true));
+  response_decoder_->decodeHeaders(std::move(redirect_headers_), true);
+  EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
+                    .counter("upstream_internal_redirect_succeeded_total")
+                    .value());
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, DisableRequestBodyBufferingSkipsDecodingBufferReplayOnRetry) {
+  callbacks_.stream_info_.setShouldDisableRequestBodyBuffering(true);
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+  // Even if decodingBuffer() is populated (e.g., by an earlier downstream filter), retries must
+  // not replay it when shouldDisableRequestBodyBuffering() is true.
+  Buffer::OwnedImpl decoding_buffer("body");
+  ON_CALL(callbacks_, decodingBuffer()).WillByDefault(Return(&decoding_buffer));
+  EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+  EXPECT_CALL(encoder1, encodeData(BufferString("body"), true));
+  Buffer::OwnedImpl body("body");
+  router_->decodeData(body, true);
+
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers1(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers1), true);
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  Http::ResponseDecoder* response_decoder2 = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder2, &response_decoder2, Http::Protocol::Http10);
+  EXPECT_CALL(encoder2, encodeHeaders(_, true));
+  EXPECT_CALL(encoder2, encodeData(_, _)).Times(0);
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(encoder2.stream_, resetStream(_));
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, DisableRequestBodyBufferingAllowsSyncResetRetryOnFinalDataChunk) {
+  callbacks_.stream_info_.setShouldDisableRequestBodyBuffering(true);
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "reset"},
+                                         {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  ON_CALL(*router_->retry_state_, enabled()).WillByDefault(Return(true));
+
+  // A synchronous reset while forwarding the final downstream data chunk occurs before
+  // onRequestComplete(), but downstream end-of-stream has already been received so retry proceeds.
+  EXPECT_CALL(callbacks_, addDecodedData(_, _)).Times(0);
+  router_->retry_state_->expectResetRetry();
+  EXPECT_CALL(encoder1, encodeData(BufferString("body"), true))
+      .WillOnce(Invoke([&encoder1](Buffer::Instance&, bool) {
+        encoder1.stream_.resetStream(Http::StreamResetReason::ConnectionTermination);
+      }));
+  Buffer::OwnedImpl body("body");
+  router_->decodeData(body, true);
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  Http::ResponseDecoder* response_decoder2 = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder2, &response_decoder2, Http::Protocol::Http10);
+  EXPECT_CALL(encoder2, encodeHeaders(_, true));
+  EXPECT_CALL(encoder2, encodeData(_, _)).Times(0);
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(encoder2.stream_, resetStream(_));
   router_->onDestroy();
 }
 

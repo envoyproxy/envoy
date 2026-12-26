@@ -51,14 +51,14 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
-  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
-  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
-  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
-  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
-  _TS_5: &ts-docker-shas envoyproxy/toolshed/actions/docker/shas@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
-  _TS_6: &ts-pr envoyproxy/toolshed/actions/github/pr@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
-  _TS_7: &ts-upload-diff envoyproxy/toolshed/actions/upload/diff@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_5: &ts-docker-shas envoyproxy/toolshed/actions/docker/shas@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_6: &ts-pr envoyproxy/toolshed/actions/github/pr@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_7: &ts-upload-diff envoyproxy/toolshed/actions/upload/diff@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   COMMITTER_NAME: dependency-envoy[bot]
   COMMITTER_EMAIL: 148525496+dependency-envoy[bot]@users.noreply.github.com
 
@@ -204,7 +204,7 @@ jobs:
         } >> "$GITHUB_STEP_SUMMARY"
       shell: bash
     - name: Upload dependency report
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: deps-report
         path: ${{ runner.temp }}/deps-report.md

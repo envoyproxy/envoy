@@ -12,6 +12,7 @@
 #include "source/common/http/headers.h"
 #include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/filters/http/oauth2/oauth.h"
 
 namespace Envoy {
@@ -45,7 +46,8 @@ public:
 
   virtual void asyncRefreshAccessToken(const std::string& refresh_token,
                                        const std::string& client_id, const std::string& secret,
-                                       AuthType auth_type = AuthType::UrlEncodedBody) PURE;
+                                       AuthType auth_type = AuthType::UrlEncodedBody,
+                                       const std::string& scopes = "") PURE;
 
   virtual void setCallbacks(FilterCallbacks& callbacks) PURE;
   virtual void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) PURE;
@@ -82,7 +84,8 @@ public:
                            const std::string& code_verifier, AuthType auth_type) override;
 
   void asyncRefreshAccessToken(const std::string& refresh_token, const std::string& client_id,
-                               const std::string& secret, AuthType auth_type) override;
+                               const std::string& secret, AuthType auth_type,
+                               const std::string& scopes) override;
 
   void setCallbacks(FilterCallbacks& callbacks) override { parent_ = &callbacks; }
   void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
@@ -136,7 +139,9 @@ private:
   void handleRefreshTokenFailure(bool is_request_dispatched);
 
   Http::RequestMessagePtr createPostRequest() {
-    auto request = Http::Utility::prepareHeaders(uri_);
+    auto request = Http::Utility::prepareHeaders(
+        uri_, Runtime::runtimeFeatureEnabled(
+                  "envoy.reloadable_features.oauth2_use_scheme_from_token_endpoint_uri"));
     request->headers().setReferenceMethod(Http::Headers::get().MethodValues.Post);
     request->headers().setReferenceContentType(
         Http::Headers::get().ContentTypeValues.FormUrlEncoded);

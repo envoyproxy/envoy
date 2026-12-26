@@ -226,7 +226,7 @@ message DeltaDiscoveryRequest {
   // ``resource_names_unsubscribe`` list simply means that no resources are to be
   // added or removed to the resource list.
   // *Like* state-of-the-world xDS, the server must send updates for all tracked
-  // resources, but can also send updates for resources the client has not subscribed to.
+  // resources.
   //
   // .. note::
   //   The server must respond with all resources listed in ``resource_names_subscribe``,

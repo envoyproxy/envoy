@@ -13,6 +13,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using ::testing::_;
 using ::testing::Contains;
 using ::testing::Return;
 using ::testing::ReturnRef;
@@ -510,6 +511,124 @@ TEST_F(PerEndpointMetricsTest, SanitizedObservabilityName) {
 
   EXPECT_THAT(getMetric("cluster.observability_name.endpoint.127.0.0.1_80.c1", counters).tags(),
               Contains(Stats::Tag{"envoy.cluster_name", "observability_name"}));
+}
+
+class HostUtilityLoadStatsTest : public testing::TestWithParam<bool> {
+protected:
+  HostUtilityLoadStatsTest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", GetParam() ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, HostUtilityLoadStatsTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
+
+// Verify that chargeRequestIssued/Success/Error update the expected HostStats counters/gauges and
+// mark ClusterInfo::hostLoadUpdates() if and only if envoy.restart_features.lrs_skip_idle_clusters
+// is enabled.
+TEST_P(HostUtilityLoadStatsTest, ChargeRequestStatsAndMarkHostLoadUpdates) {
+  auto cluster = std::make_shared<NiceMock<MockClusterInfo>>();
+  HostSharedPtr host = makeTestHost(cluster, "tcp://127.0.0.1:80");
+  HostLoadUpdates& host_load_updates = cluster->host_load_updates_;
+  const bool mark_expected = GetParam();
+
+  EXPECT_FALSE(host_load_updates.take());
+
+  HostUtility::chargeRequestIssued(*host);
+  EXPECT_EQ(1U, host->stats().rqTotal().value());
+  EXPECT_EQ(1U, host->stats().rq_active_.value());
+  EXPECT_EQ(0U, host->stats().rqSuccess().value());
+  EXPECT_EQ(0U, host->stats().rqError().value());
+  EXPECT_EQ(mark_expected, host_load_updates.take());
+
+  HostUtility::chargeRequestSuccess(*host);
+  EXPECT_EQ(1U, host->stats().rqTotal().value());
+  EXPECT_EQ(1U, host->stats().rq_active_.value());
+  EXPECT_EQ(1U, host->stats().rqSuccess().value());
+  EXPECT_EQ(0U, host->stats().rqError().value());
+  EXPECT_EQ(mark_expected, host_load_updates.take());
+
+  HostUtility::chargeRequestError(*host);
+  EXPECT_EQ(1U, host->stats().rqTotal().value());
+  EXPECT_EQ(1U, host->stats().rq_active_.value());
+  EXPECT_EQ(1U, host->stats().rqSuccess().value());
+  EXPECT_EQ(1U, host->stats().rqError().value());
+  EXPECT_EQ(mark_expected, host_load_updates.take());
+}
+
+// Verify that latchRequestIssued/Success/Error return and clear the pending counter deltas without
+// marking ClusterInfo::hostLoadUpdates().
+TEST_P(HostUtilityLoadStatsTest, LatchRequestStatsDoesNotMarkHostLoadUpdates) {
+  auto cluster = std::make_shared<NiceMock<MockClusterInfo>>();
+  HostSharedPtr host = makeTestHost(cluster, "tcp://127.0.0.1:80");
+  HostLoadUpdates& host_load_updates = cluster->host_load_updates_;
+
+  HostUtility::chargeRequestIssued(*host);
+  HostUtility::chargeRequestIssued(*host);
+  HostUtility::chargeRequestSuccess(*host);
+  HostUtility::chargeRequestError(*host);
+  HostUtility::chargeRequestError(*host);
+  HostUtility::chargeRequestError(*host);
+  host_load_updates.take();
+
+  EXPECT_EQ(2U, HostUtility::latchRequestIssued(*host));
+  EXPECT_EQ(1U, HostUtility::latchRequestSuccess(*host));
+  EXPECT_EQ(3U, HostUtility::latchRequestError(*host));
+  EXPECT_FALSE(host_load_updates.take());
+
+  // Latching again returns 0 while leaving total counter values intact.
+  EXPECT_EQ(0U, HostUtility::latchRequestIssued(*host));
+  EXPECT_EQ(0U, HostUtility::latchRequestSuccess(*host));
+  EXPECT_EQ(0U, HostUtility::latchRequestError(*host));
+  EXPECT_EQ(2U, host->stats().rqTotal().value());
+  EXPECT_EQ(1U, host->stats().rqSuccess().value());
+  EXPECT_EQ(3U, host->stats().rqError().value());
+  EXPECT_FALSE(host_load_updates.take());
+}
+
+// ORCA load reports and upstream request results each reach only the LB policy data entries that
+// opt into them.
+TEST(HostUtilityTest, LbPolicyDataReceivesOnlyWhatItOptsInto) {
+  NiceMock<MockHostDescription> host;
+  auto orca_only =
+      std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
+                                             /*receives_upstream_request_result=*/false);
+  auto result_only = std::make_unique<MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto both = std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
+                                                     /*receives_upstream_request_result=*/true);
+  MockHostLbPolicyData* orca_only_ptr = orca_only.get();
+  MockHostLbPolicyData* result_only_ptr = result_only.get();
+  MockHostLbPolicyData* both_ptr = both.get();
+  host.addLbPolicyData(std::move(orca_only));
+  host.addLbPolicyData(std::move(result_only));
+  host.addLbPolicyData(std::move(both));
+
+  std::vector<HostLbPolicyData*> orca_recipients;
+  HostUtility::forEachOrcaLoadReportRecipient(
+      host, [&orca_recipients](HostLbPolicyData& data) { orca_recipients.push_back(&data); });
+  EXPECT_EQ((std::vector<HostLbPolicyData*>{orca_only_ptr, both_ptr}), orca_recipients);
+
+  EXPECT_CALL(*orca_only_ptr, onUpstreamRequestResult(_)).Times(0);
+  for (MockHostLbPolicyData* data : {result_only_ptr, both_ptr}) {
+    EXPECT_CALL(*data, onUpstreamRequestResult(_))
+        .WillOnce([](const UpstreamRequestResult& result) {
+          EXPECT_EQ(std::optional<uint64_t>(204), result.response_code);
+          EXPECT_EQ(std::chrono::milliseconds(3), result.latency);
+        });
+  }
+  HostUtility::reportUpstreamRequestResult(host, {204, std::chrono::milliseconds(3)});
+  EXPECT_TRUE(HostUtility::receivesUpstreamRequestResult(host));
+
+  NiceMock<MockHostDescription> orca_only_host;
+  orca_only_host.addLbPolicyData(std::make_unique<MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/true, /*receives_upstream_request_result=*/false));
+  EXPECT_FALSE(HostUtility::receivesUpstreamRequestResult(orca_only_host));
 }
 
 } // namespace

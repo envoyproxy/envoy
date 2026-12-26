@@ -50,7 +50,8 @@ HttpConnPoolImplBase::HttpConnPoolImplBase(
     : Envoy::ConnectionPool::ConnPoolImplBase(
           host, priority, dispatcher, options,
           wrapTransportSocketOptions(transport_socket_options, protocols), state, overload_manager),
-      random_generator_(random_generator) {
+      random_generator_(random_generator),
+      http2_only_(protocols.size() == 1 && protocols[0] == Http::Protocol::Http2) {
   ASSERT(!protocols.empty());
 }
 

@@ -1,0 +1,11 @@
+{
+  "contrib": {
+    "security_posture": "requires_trusted_downstream_and_upstream"
+  },
+  "unused": {
+    "security_posture": "unknown"
+  },
+  "safe": {
+    "security_posture": "requires_trusted_downstream_and_upstream"
+  }
+}

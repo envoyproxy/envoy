@@ -25,6 +25,7 @@
 #include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/upstream/host_utility.h"
 
 namespace Envoy {
 namespace Router {
@@ -38,17 +39,55 @@ UpstreamCodecFilter::ScopedEncodingTracker::~ScopedEncodingTracker() {
   filter_->calling_encode_ = false;
 }
 
+// Upstream HTTP filter local replies reset the upstream stream before the local reply is encoded
+// back through the upstream filter chain, so the watermark callbacks below may fire after the
+// upstream has been cleared.
 void UpstreamCodecFilter::onBelowWriteBufferLowWatermark() {
-  callbacks_->clusterInfo()->trafficStats()->upstream_flow_control_resumed_reading_total_.inc();
-  callbacks_->upstreamCallbacks()->upstream()->readDisable(false);
+  // Absorb lows matching highs that arrived while no upstream stream existed (pre-onPoolReady or
+  // post-clearRequestEncoder) first, so they do not decrement upstream_read_disable_count_ and
+  // prematurely resume upstream reads that are still paused by another active high watermark.
+  if (unapplied_high_watermarks_ > 0) {
+    --unapplied_high_watermarks_;
+    return;
+  }
+  // Skip if the upstream stream has already been cleared (e.g. during reset/teardown) or no
+  // readDisable(true) is currently applied, avoiding null dereferences and unmatched resumes.
+  auto upstream = callbacks_->upstreamCallbacks()->upstream();
+  if (!upstream.has_value() || upstream_read_disable_count_ == 0) {
+    return;
+  }
+  --upstream_read_disable_count_;
+  if (const auto cluster_info = callbacks_->upstreamCallbacks()->upstreamClusterInfo()) {
+    cluster_info->trafficStats()->upstream_flow_control_resumed_reading_total_.inc();
+  }
+  // Balance a prior readDisable(true); the codec (H2/H3) or underlying Network::Connection (H1)
+  // resumes upstream reads once all active readDisable(true) calls have been balanced.
+  upstream->readDisable(false);
 }
 
 void UpstreamCodecFilter::onAboveWriteBufferHighWatermark() {
-  callbacks_->clusterInfo()->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
-  callbacks_->upstreamCallbacks()->upstream()->readDisable(true);
+  // Upstream encoder filters can raise a high watermark before onPoolReady() attaches the upstream
+  // stream (or after clearRequestEncoder() clears it). Record it as unapplied so its matching low
+  // is absorbed later instead of unwinding an active readDisable(true).
+  auto upstream = callbacks_->upstreamCallbacks()->upstream();
+  if (!upstream.has_value()) {
+    ++unapplied_high_watermarks_;
+    return;
+  }
+  // UpstreamCodecFilter is the sole owner of upstream->readDisable() and these stats so downstream
+  // backpressure and upstream encoder backpressure compose without double-pausing or
+  // double-counting.
+  if (const auto cluster_info = callbacks_->upstreamCallbacks()->upstreamClusterInfo()) {
+    cluster_info->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
+  }
+  ++upstream_read_disable_count_;
+  // Pause reads from upstream. If called multiple times, either the codec (H2/H3) or the
+  // underlying Network::Connection (H1) handles reference counting.
+  upstream->readDisable(true);
 }
 
 void UpstreamCodecFilter::onDestroy() {
+  reportResultWithoutResponseToLbPolicyData();
   callbacks_->removeDownstreamWatermarkCallbacks(*this);
   // An upstream filter ended the response before the codec saw end of stream. Reset the codec
   // stream so it drops its callbacks into the soon-to-be-freed GenericUpstream.
@@ -92,7 +131,8 @@ Http::FilterHeadersStatus UpstreamCodecFilter::decodeHeaders(Http::RequestHeader
   if (!status.ok() || deferred_reset_.has_value()) {
     // It is possible that encodeHeaders() fails. This can happen if filters or other extensions
     // erroneously remove required headers.
-    callbacks_->streamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::DownstreamProtocolError);
+    callbacks_->upstreamCallbacks()->localReplyStreamInfo().setResponseFlag(
+        StreamInfo::CoreResponseFlag::DownstreamProtocolError);
     const std::string details =
         !deferred_reset_.has_value()
             ? absl::StrCat(
@@ -176,6 +216,75 @@ Http::FilterMetadataStatus UpstreamCodecFilter::decodeMetadata(Http::MetadataMap
   return Http::FilterMetadataStatus::Continue;
 }
 
+void UpstreamCodecFilter::onHostSelected(const Upstream::HostDescriptionConstSharedPtr& host) {
+  host_receives_upstream_request_result_ =
+      Upstream::HostUtility::receivesUpstreamRequestResult(*host);
+}
+
+Upstream::HostDescriptionConstSharedPtr UpstreamCodecFilter::upstreamRequestResultHost() {
+  if (!host_receives_upstream_request_result_) {
+    return nullptr;
+  }
+  return callbacks_->upstreamCallbacks()->upstreamStreamInfo().upstreamInfo()->upstreamHost();
+}
+
+void UpstreamCodecFilter::reportResponseToLbPolicyData(const Http::ResponseHeaderMap& headers) {
+  const Upstream::HostDescriptionConstSharedPtr host = upstreamRequestResultHost();
+  if (host == nullptr) {
+    return;
+  }
+  const uint64_t response_code = Http::Utility::getResponseStatus(headers);
+  if (Http::CodeUtility::is1xx(response_code) &&
+      response_code != enumToInt(Http::Code::SwitchingProtocols)) {
+    return;
+  }
+  final_response_headers_received_ = true;
+  const StreamInfo::UpstreamTiming& timing = upstreamTiming();
+  // The TCP and UDP upstreams synthesize their response before the codec sends the request headers,
+  // so that response is not the host's.
+  if (!timing.first_upstream_tx_byte_sent_.has_value()) {
+    return;
+  }
+  // Timing from the last request byte keeps a slow upload from counting against the host. A
+  // response that arrives before the whole request was sent is timed from the request headers.
+  const MonotonicTime request_sent_time =
+      timing.last_upstream_tx_byte_sent_.value_or(timing.first_upstream_tx_byte_sent_.value());
+  Upstream::HostUtility::reportUpstreamRequestResult(
+      *host,
+      {response_code, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          timing.first_upstream_rx_byte_received_.value() - request_sent_time)});
+}
+
+void UpstreamCodecFilter::reportResultWithoutResponseToLbPolicyData() {
+  // The codecs pass an informational status they do not handle, such as 105, as response headers,
+  // which stamps the response timing. So only this flag says whether final response headers
+  // arrived.
+  if (!host_receives_upstream_request_result_ || final_response_headers_received_) {
+    return;
+  }
+  const OptRef<Http::UpstreamStreamFilterCallbacks> upstream_callbacks =
+      callbacks_->upstreamCallbacks();
+  const StreamInfo::UpstreamTiming& timing = upstreamTiming();
+  // While Envoy holds the body of a CONNECT or upgrade request until the host answers, the request
+  // headers are all the host can get, so the attempt is timed from them.
+  const std::optional<MonotonicTime>& request_sent_time =
+      upstream_callbacks->pausedForConnect() || upstream_callbacks->pausedForWebsocketUpgrade() ||
+              upstream_callbacks->pausedForGenericUpgrade()
+          ? timing.first_upstream_tx_byte_sent_
+          : timing.last_upstream_tx_byte_sent_;
+  // An attempt that ended before the whole request was sent, such as on an upstream filter local
+  // reply, a client disconnect or a host reset during the upload, is not reported, since its time
+  // would include the rest of the upload.
+  if (!request_sent_time.has_value()) {
+    return;
+  }
+  Upstream::HostUtility::reportUpstreamRequestResult(
+      *upstreamRequestResultHost(),
+      {std::nullopt,
+       std::chrono::duration_cast<std::chrono::nanoseconds>(
+           callbacks_->dispatcher().timeSource().monotonicTime() - request_sent_time.value())});
+}
+
 bool UpstreamCodecFilter::maybeHandleDeferredReset() {
   if (!deferred_reset_.has_value()) {
     return false;
@@ -227,6 +336,7 @@ void UpstreamCodecFilter::CodecBridge::decodeHeaders(Http::ResponseHeaderMapPtr&
   // byte.
   filter_.upstreamTiming().onFirstUpstreamRxByteReceived(
       filter_.callbacks_->dispatcher().timeSource());
+  filter_.reportResponseToLbPolicyData(*headers);
 
   if (filter_.callbacks_->upstreamCallbacks()->pausedForConnect() &&
       ((Http::CodeUtility::is2xx(Http::Utility::getResponseStatus(*headers))))) {

@@ -13,11 +13,7 @@ namespace Envoy {
 namespace Http {
 
 bool hasBothAddressFamilies(Upstream::HostConstSharedPtr host) {
-  Upstream::HostDescription::SharedConstAddressVector list_ = host->addressListOrNull();
-  if (!list_ || list_->size() < 2 || !(*list_)[0]->ip() || !(*list_)[1]->ip()) {
-    return false;
-  }
-  return (*list_)[0]->ip()->version() != (*list_)[1]->ip()->version();
+  return Http3::findAlternateFamilyAddress(*host) != nullptr;
 }
 
 namespace {
@@ -47,7 +43,7 @@ ConnectivityGrid::WrapperCallbacks::WrapperCallbacks(ConnectivityGrid& grid,
       next_attempt_timer_(
           grid_.dispatcher_.createTimer([this]() -> void { onNextAttemptTimer(); })),
       stream_options_(options) {
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.use_response_decoder_handle")) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.use_response_decoder_handle")) {
     decoder_handle_ = decoder.createResponseDecoderHandle();
   }
 
@@ -112,6 +108,17 @@ bool ConnectivityGrid::WrapperCallbacks::shouldAttemptSecondHttp3Connection() {
   if (grid_.destroying_) {
     return false;
   }
+  // Don't start a new attempt if the caller's ResponseDecoder is no longer alive (for example,
+  // after a concurrent TCP attempt succeeded and the request completed while primary HTTP/3
+  // remained pending). When ResponseDecoderHandle is disabled, fall back to checking whether the
+  // caller has already been notified.
+  if (decoder_handle_ != nullptr) {
+    if (!decoder_handle_->get().has_value()) {
+      return false;
+    }
+  } else if (hasNotifiedCaller()) {
+    return false;
+  }
   // Make sure each wrapper callbacks only tries HTTP/3 alternate addresses
   // once.
   if (has_tried_http3_alternate_address_) {
@@ -139,17 +146,31 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
             describePool(attempt->pool()), host != nullptr ? host->hostname() : "unknown");
   grid_.dispatcher_.deferredDelete(attempt->removeFromList(connection_attempts_));
 
+  const bool connect_failure =
+      reason == ConnectionPool::PoolFailureReason::LocalConnectionFailure ||
+      reason == ConnectionPool::PoolFailureReason::RemoteConnectionFailure ||
+      reason == ConnectionPool::PoolFailureReason::Timeout;
+  if (connect_failure) {
+    last_connect_failure_ = {reason, std::string(transport_failure_reason), host};
+  }
+
   if (grid_.isPoolHttp3(attempt->pool())) {
+    // A pending timeout does not show that HTTP/3 fails to connect.
+    if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
+      http3_attempt_pending_timeout_ = true;
+    }
     if (shouldAttemptSecondHttp3Connection()) {
       attemptSecondHttp3Connection();
       // Return - the above attempt will handle everything else.
       return;
     }
     // HTTP/3 is only marked as failing if both the initial and any secondary
-    // attempt have both failed (i.e. the only remaining attempts are TCP).
-    if (connection_attempts_.empty() ||
-        (connection_attempts_.size() == 1 &&
-         &connection_attempts_.front()->pool() == grid_.http2_pool_.get())) {
+    // attempt have both failed (i.e. the only remaining attempts are TCP), and
+    // neither ended with a pending timeout.
+    if (!http3_attempt_pending_timeout_ &&
+        (connection_attempts_.empty() ||
+         (connection_attempts_.size() == 1 &&
+          &connection_attempts_.front()->pool() == grid_.http2_pool_.get()))) {
       http3_attempt_failed_ = true;
     }
   }
@@ -169,7 +190,19 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
   }
 
   // If this point is reached, all pools have been tried. Pass the pool failure up to the
-  // original caller, if the caller hasn't already been notified.
+  // original caller, if the caller hasn't already been notified. A pending timeout does not show
+  // that the host failed, so when this last attempt timed out in the queue, the latest connect
+  // failure of another attempt is the one reported.
+  if (reason == ConnectionPool::PoolFailureReason::PendingTimeout &&
+      last_connect_failure_.has_value()) {
+    const std::string details =
+        fmt::format("{} (with other attempt failure reason {}, {}: {})",
+                    last_connect_failure_->details, static_cast<int>(reason),
+                    grid_.isPoolHttp3(attempt->pool()) ? "QUIC" : "TCP", transport_failure_reason);
+    prev_pool_failure_reason_.reset();
+    signalFailureAndDeleteSelf(last_connect_failure_->reason, details, last_connect_failure_->host);
+    return;
+  }
   signalFailureAndDeleteSelf(reason, transport_failure_reason, host);
 }
 

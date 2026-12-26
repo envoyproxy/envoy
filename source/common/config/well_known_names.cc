@@ -125,6 +125,10 @@ TagNameValues::TagNameValues() {
   addRe2(SSL_CURVE, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.curves(\.(<CIPHER>))$)",
          ".ssl.curves.");
 
+  // listener.[<address>.]ssl.hello_retry_requests.(<curve>)
+  addRe2(SSL_CURVE, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.hello_retry_requests(\.(<CIPHER>))$)",
+         ".ssl.hello_retry_requests.");
+
   // Signing algorithms and ciphers have the same pattern so they use the same regex.
   // listener.[<address>.]ssl.sigalgs.(<algorithm>)
   addRe2(SSL_SIGALG, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.sigalgs(\.(<CIPHER>))$)",
@@ -163,6 +167,9 @@ TagNameValues::TagNameValues() {
   // cluster.<cluster_name>.health_check.name.(<health_check_name>.)*
   addRe2(HEALTH_CHECK_NAME, R"(^cluster\.<TAG_VALUE>\.health_check(\.name\.(<TAG_VALUE>))\..+)",
          ".health_check.");
+
+  // cluster.[<cluster_name>.]transport_socket.(<transport_socket_match>.)match_total
+  addTokenized(TRANSPORT_SOCKET_MATCH, "cluster.*.transport_socket.$.match_total");
 
   // cluster.[<cluster_name>.[<alt_prefix>.]]zone.(<from_zone>.)<to_zone>.*
   addTokenized(UPSTREAM_FROM_ZONE, "cluster.**.zone.$.*.**");

@@ -3,7 +3,6 @@
 #include <string>
 
 #include "source/common/config/well_known_names.h"
-#include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -87,6 +86,16 @@ void setHealthFlag(Upstream::Host::HealthFlag flag, const Host& host, std::strin
     }
     break;
   }
+  }
+}
+
+void forEachLbPolicyDataIf(const HostDescription& host, bool (HostLbPolicyData::*receives)() const,
+                           absl::FunctionRef<void(HostLbPolicyData&)> callback) {
+  for (size_t i = 0; i < host.lbPolicyDataCount(); ++i) {
+    OptRef<HostLbPolicyData> data = host.lbPolicyDataAt(i);
+    if (data.has_value() && ((*data).*receives)()) {
+      callback(*data);
+    }
   }
 }
 
@@ -241,12 +250,51 @@ void HostUtility::forEachHostMetric(
 
 void HostUtility::forEachOrcaLoadReportRecipient(
     const HostDescription& host, absl::FunctionRef<void(HostLbPolicyData&)> callback) {
-  for (size_t i = 0; i < host.lbPolicyDataCount(); ++i) {
-    OptRef<HostLbPolicyData> data = host.lbPolicyDataAt(i);
-    if (data.has_value() && data->receivesOrcaLoadReport()) {
-      callback(*data);
-    }
-  }
+  forEachLbPolicyDataIf(host, &HostLbPolicyData::receivesOrcaLoadReport, callback);
+}
+
+void HostUtility::reportUpstreamRequestResult(const HostDescription& host,
+                                              const UpstreamRequestResult& result) {
+  forEachLbPolicyDataIf(
+      host, &HostLbPolicyData::receivesUpstreamRequestResult,
+      [&result](HostLbPolicyData& data) { data.onUpstreamRequestResult(result); });
+}
+
+bool HostUtility::receivesUpstreamRequestResult(const HostDescription& host) {
+  bool receives = false;
+  forEachLbPolicyDataIf(host, &HostLbPolicyData::receivesUpstreamRequestResult,
+                        [&receives](HostLbPolicyData&) { receives = true; });
+  return receives;
+}
+
+// The host stat is updated first and the host load updates of the cluster are marked second, see
+// HostLoadUpdates.
+void HostUtility::chargeRequestIssued(const HostDescription& host) {
+  host.stats().rq_total_.inc();
+  host.stats().rq_active_.inc();
+  host.cluster().hostLoadUpdates().mark();
+}
+
+void HostUtility::chargeRequestSuccess(const HostDescription& host) {
+  host.stats().rq_success_.inc();
+  host.cluster().hostLoadUpdates().mark();
+}
+
+void HostUtility::chargeRequestError(const HostDescription& host) {
+  host.stats().rq_error_.inc();
+  host.cluster().hostLoadUpdates().mark();
+}
+
+uint64_t HostUtility::latchRequestIssued(const HostDescription& host) {
+  return host.stats().rq_total_.latch();
+}
+
+uint64_t HostUtility::latchRequestSuccess(const HostDescription& host) {
+  return host.stats().rq_success_.latch();
+}
+
+uint64_t HostUtility::latchRequestError(const HostDescription& host) {
+  return host.stats().rq_error_.latch();
 }
 
 } // namespace Upstream

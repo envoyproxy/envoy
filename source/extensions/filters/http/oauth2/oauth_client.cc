@@ -96,7 +96,8 @@ void OAuth2ClientImpl::asyncGetAccessToken(const std::string& auth_code,
         encoded_cb_url, code_verifier);
     break;
   case AuthType::PrivateKeyJwt:
-    // For private_key_jwt, the secret parameter contains the pre-built JWT assertion.
+  case AuthType::ClientAssertion:
+    // The secret parameter contains the JWT assertion, whether built locally or externally issued.
     body = fmt::format(
         UrlBodyTemplateWithAssertionForAuthCode, auth_code,
         Http::Utility::PercentEncoding::encode(client_id, WwwFormUrlEncodedReservedCharacters),
@@ -114,7 +115,8 @@ void OAuth2ClientImpl::asyncGetAccessToken(const std::string& auth_code,
 
 void OAuth2ClientImpl::asyncRefreshAccessToken(const std::string& refresh_token,
                                                const std::string& client_id,
-                                               const std::string& secret, AuthType auth_type) {
+                                               const std::string& secret, AuthType auth_type,
+                                               const std::string& scopes) {
   ASSERT(state_ == OAuthState::Idle);
   state_ = OAuthState::PendingAccessTokenByRefreshToken;
 
@@ -149,13 +151,22 @@ void OAuth2ClientImpl::asyncRefreshAccessToken(const std::string& refresh_token,
         Http::Utility::PercentEncoding::encode(client_id, WwwFormUrlEncodedReservedCharacters));
     break;
   case AuthType::PrivateKeyJwt:
-    // For private_key_jwt, the secret parameter contains the pre-built JWT assertion.
+  case AuthType::ClientAssertion:
+    // The secret parameter contains the JWT assertion, whether built locally or externally issued.
     body = fmt::format(
         UrlBodyTemplateWithAssertionForRefreshToken,
         Http::Utility::PercentEncoding::encode(refresh_token, WwwFormUrlEncodedReservedCharacters),
         Http::Utility::PercentEncoding::encode(client_id, WwwFormUrlEncodedReservedCharacters),
         Http::Utility::PercentEncoding::encode(secret, WwwFormUrlEncodedReservedCharacters));
     break;
+  }
+
+  // RFC 6749 section 6 allows `scope` on a refresh request. Some providers (e.g. Microsoft Entra
+  // ID when the client is also the resource) reject the request without it. Use the same full
+  // percent-encoding as the authorization request so that spaces (the scope delimiter) and literal
+  // `%` characters survive form-decoding at the token endpoint.
+  if (!scopes.empty()) {
+    absl::StrAppend(&body, "&scope=", Http::Utility::PercentEncoding::urlEncode(scopes));
   }
 
   request->body().add(body);

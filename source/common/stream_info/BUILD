@@ -9,6 +9,15 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_library(
+    name = "internal_connection_tunnel_state_lib",
+    hdrs = ["internal_connection_tunnel_state.h"],
+    deps = [
+        "//envoy/http:header_map_interface",
+        "//envoy/stream_info:filter_state_interface",
+    ],
+)
+
+envoy_cc_library(
     name = "stream_info_lib",
     hdrs = ["stream_info_impl.h"],
     deps = [
@@ -91,5 +100,18 @@ envoy_cc_library(
     hdrs = ["bool_accessor_impl.h"],
     deps = [
         "//envoy/stream_info:bool_accessor_interface",
+    ],
+)
+
+envoy_cc_library(
+    name = "uuid_object_lib",
+    hdrs = ["uuid_object_impl.h"],
+    deps = [
+        "//envoy/common:hashable_interface",
+        "//envoy/stream_info:filter_state_interface",
+        "//source/common/common:hash_lib",
+        "//source/common/common:random_generator_lib",
+        "//source/common/protobuf",
+        "@abseil-cpp//absl/strings",
     ],
 )

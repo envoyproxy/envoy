@@ -1,5 +1,8 @@
 #pragma once
 
+#include <chrono>
+#include <optional>
+
 #include "envoy/common/conn_pool.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/network/connection.h"
@@ -208,6 +211,9 @@ public:
   const Upstream::HostConstSharedPtr& host() const { return host_; }
   // Called if this pool is likely to be picked soon, to determine if it's worth preconnecting.
   bool maybePreconnectImpl(float global_preconnect_ratio);
+  // Creates exactly one connection whatever the demand, for a caller that wants it idle in the
+  // pool. See Http::ConnectionPool::Instance::openIdleConnection().
+  OpenIdleConnectionResult openIdleConnectionImpl();
 
   // Closes and destroys all connections. This must be called in the destructor of
   // derived classes because the derived ActiveClient will downcast parent_ to a more
@@ -341,6 +347,12 @@ protected:
   ConnectionPool::Cancellable*
   addPendingStream(Envoy::ConnectionPool::PendingStreamPtr&& pending_stream) {
     PendingStream& stream = *pending_stream;
+    if (pending_rq_timeout_.has_value()) {
+      // The stream owns its timer, and every path that takes it out of the queue destroys it.
+      stream.timeout_timer_ =
+          dispatcher_.createTimer([this, &stream]() { onPendingStreamTimeout(stream); });
+      stream.timeout_timer_->enableTimer(*pending_rq_timeout_);
+    }
     LinkedList::moveIntoListBack(std::move(pending_stream), pending_streams_);
     pending_stream_queue_->add(stream, {dispatcher_.timeSource().monotonicTime()});
     ASSERT(pending_stream_queue_->size() == pending_streams_.size());
@@ -391,7 +403,13 @@ private:
   // Prerequisite: the given clients shouldn't be idle.
   void drainClients(std::list<ActiveClientPtr>& clients);
 
+  // Fails a stream that waited in the pending queue for the cluster's pending request timeout.
+  void onPendingStreamTimeout(PendingStream& stream);
+
   void assertCapacityCountsAreCorrect();
+  // Instantiates a client and adds it and its stream capacity to the pool. Returns false if the
+  // client could not be created.
+  bool createNewClient();
   void updateQueueOverloadedGauge();
   void clearQueueOverloadedGauge();
   size_t pendingStreamCount() const;
@@ -404,6 +422,8 @@ private:
   std::list<PendingStreamPtr> pending_streams_;
   // Non-owning policy that determines the order in which pending streams are dispatched.
   PendingStreamQueuePtr pending_stream_queue_;
+  // The cluster's bound on how long a stream may wait in the pending queue, if any.
+  const std::optional<std::chrono::milliseconds> pending_rq_timeout_;
   bool queue_overloaded_{false};
 
   // The number of streams that can be immediately dispatched from the current

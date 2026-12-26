@@ -194,6 +194,7 @@ envoy_cc_library(
         "//envoy/server:guarddog_interface",
         "//envoy/server/overload:overload_manager_interface",
         "//envoy/stats:stats_interface",
+        "@abseil-cpp//absl/container:flat_hash_set",
     ],
 )
 
@@ -233,6 +234,7 @@ envoy_cc_library(
         "//envoy/api:api_interface",
         "//envoy/config:typed_config_interface",
         "//envoy/config:typed_metadata_interface",
+        "//envoy/config:worker_config_update_notifier_interface",
         "//envoy/config:xds_manager_interface",
         "//envoy/grpc:context_interface",
         "//envoy/http:codes_interface",
