@@ -1568,7 +1568,7 @@ fn test_envoy_dynamic_module_on_listener_filter_callbacks() {
   struct TestListenerFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for TestListenerFilter {
     fn on_accept(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
     ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
       ON_ACCEPT_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1576,7 +1576,7 @@ fn test_envoy_dynamic_module_on_listener_filter_callbacks() {
     }
 
     fn on_data(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
       _data_length: usize,
     ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
@@ -1584,11 +1584,11 @@ fn test_envoy_dynamic_module_on_listener_filter_callbacks() {
       abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
     }
 
-    fn max_read_bytes(&mut self, _envoy_filter: &mut ELF) -> usize {
+    fn max_read_bytes(&self, _envoy_filter: &mut ELF) -> usize {
       128
     }
 
-    fn on_close(&mut self, _envoy_filter: &mut ELF) {
+    fn on_close(&self, _envoy_filter: &mut ELF) {
       ON_CLOSE_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
   }
@@ -1619,6 +1619,73 @@ fn test_envoy_dynamic_module_on_listener_filter_callbacks() {
   assert!(ON_ACCEPT_CALLED.load(std::sync::atomic::Ordering::SeqCst));
   assert!(ON_DATA_CALLED.load(std::sync::atomic::Ordering::SeqCst));
   assert!(ON_CLOSE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+// Envoy answers `EnvoyListenerFilter::max_read_bytes` with the module's own `max_read_bytes` hook
+// on the same filter, so a hook that asks Envoy for the limit runs another hook of the filter it is
+// already in. The hooks take a shared reference, so the nested hook does not make a second mutable
+// reference to the filter, and the outer hook reads what the nested one wrote. Run under Miri this
+// test also checks that no hook aliases another's reference to the filter.
+#[test]
+fn test_listener_reentrant_max_read_bytes_is_observed_by_the_outer_hook() {
+  thread_local! {
+    static FILTER_PTR: std::cell::Cell<abi::envoy_dynamic_module_type_listener_filter_module_ptr> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+    static OUTER_SAW: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+  }
+
+  struct ReentrantFilter {
+    limit: std::cell::Cell<usize>,
+  }
+  impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for ReentrantFilter {
+    fn on_data(
+      &self,
+      _envoy_filter: &mut ELF,
+      _data_length: usize,
+    ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+      self.limit.set(0);
+      // Re-enter through the FFI trampoline, as Envoy does for `max_read_bytes`.
+      let from_envoy = envoy_dynamic_module_on_listener_filter_get_max_read_bytes(
+        std::ptr::null_mut(),
+        FILTER_PTR.with(std::cell::Cell::get),
+      );
+      assert_eq!(from_envoy, 1);
+      OUTER_SAW.set(self.limit.get());
+      abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+    }
+
+    fn max_read_bytes(&self, _envoy_filter: &mut ELF) -> usize {
+      self.limit.set(self.limit.get() + 1);
+      self.limit.get()
+    }
+  }
+
+  struct ReentrantFilterConfig;
+  impl<ELF: EnvoyListenerFilter> ListenerFilterConfig<ELF> for ReentrantFilterConfig {
+    fn new_listener_filter(&self, _envoy: &mut ELF) -> Box<dyn ListenerFilter<ELF>> {
+      Box::new(ReentrantFilter {
+        limit: std::cell::Cell::new(usize::MAX),
+      })
+    }
+  }
+
+  let mut filter_config = ReentrantFilterConfig;
+  let filter = listener::envoy_dynamic_module_on_listener_filter_new_impl(
+    &mut EnvoyListenerFilterImpl {
+      raw: std::ptr::null_mut(),
+    },
+    &mut filter_config,
+  );
+  FILTER_PTR.set(filter);
+
+  assert_eq!(
+    envoy_dynamic_module_on_listener_filter_on_data(std::ptr::null_mut(), filter, 4),
+    abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+  );
+  envoy_dynamic_module_on_listener_filter_destroy(filter);
+
+  // The nested hook's write, not the zero the outer hook stored before the call.
+  assert_eq!(OUTER_SAW.with(std::cell::Cell::get), 1);
 }
 
 // =============================================================================
@@ -8413,7 +8480,7 @@ fn test_catch_unwind_listener_filter_panic() {
   struct PanicFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for PanicFilter {
     fn on_accept(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
     ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
       panic!("intentional panic in on_accept");
@@ -8994,7 +9061,7 @@ fn test_catch_unwind_listener_on_data_panic() {
   struct PanicFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for PanicFilter {
     fn on_data(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
       _data_length: usize,
     ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
@@ -9015,6 +9082,75 @@ fn test_catch_unwind_listener_on_data_panic() {
     abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration,
   );
   assert!(LISTENER_CLOSE_SOCKET_CALLED.get());
+}
+
+// A panic in `max_read_bytes` answered from inside `on_accept` or `on_data` is caught by the
+// wrapper's own `max_read_bytes`, so the outer hook returns normally. It must still fail closed,
+// since the filter is poisoned and the connection would otherwise stay up.
+#[test]
+fn test_catch_unwind_listener_hook_fails_closed_when_a_nested_hook_panics() {
+  thread_local! {
+    static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+
+  struct NestedPanicFilter;
+  impl NestedPanicFilter {
+    fn ask_envoy_for_the_limit(&self, envoy_filter: &mut listener::EnvoyListenerFilterImpl) {
+      // Re-enter through the same shared wrapper, as the FFI trampoline does.
+      let wrapper = unsafe {
+        &*(WRAPPER_PTR.with(std::cell::Cell::get) as *const CatchUnwind<NestedPanicFilter>)
+      };
+      assert_eq!(ListenerFilter::max_read_bytes(wrapper, envoy_filter), 0);
+    }
+  }
+  impl ListenerFilter<listener::EnvoyListenerFilterImpl> for NestedPanicFilter {
+    fn on_accept(
+      &self,
+      envoy_filter: &mut listener::EnvoyListenerFilterImpl,
+    ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+      self.ask_envoy_for_the_limit(envoy_filter);
+      abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+    }
+
+    fn on_data(
+      &self,
+      envoy_filter: &mut listener::EnvoyListenerFilterImpl,
+      _data_length: usize,
+    ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+      self.ask_envoy_for_the_limit(envoy_filter);
+      abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+    }
+
+    fn max_read_bytes(&self, _envoy_filter: &mut listener::EnvoyListenerFilterImpl) -> usize {
+      panic!("intentional panic in max_read_bytes");
+    }
+  }
+
+  type Hook = fn(
+    &CatchUnwind<NestedPanicFilter>,
+    &mut listener::EnvoyListenerFilterImpl,
+  ) -> abi::envoy_dynamic_module_type_on_listener_filter_status;
+
+  let hooks: [Hook; 2] = [
+    |wrapper, envoy_filter| ListenerFilter::on_accept(wrapper, envoy_filter),
+    |wrapper, envoy_filter| ListenerFilter::on_data(wrapper, envoy_filter, 256),
+  ];
+
+  for hook in hooks {
+    LISTENER_CLOSE_SOCKET_CALLED.set(false);
+    let mut envoy_filter = listener::EnvoyListenerFilterImpl {
+      raw: std::ptr::null_mut(),
+    };
+    let wrapper = CatchUnwind::new(NestedPanicFilter);
+    WRAPPER_PTR.set(&wrapper as *const _ as *const std::ffi::c_void);
+
+    assert_eq!(
+      hook(&wrapper, &mut envoy_filter),
+      abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration,
+    );
+    assert!(LISTENER_CLOSE_SOCKET_CALLED.get());
+  }
 }
 
 #[test]
@@ -13054,7 +13190,7 @@ fn test_listener_filter_callout_done_with_null_buffers_yields_empty_vecs() {
   struct TestListenerFilter;
   impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for TestListenerFilter {
     fn on_http_callout_done(
-      &mut self,
+      &self,
       _envoy_filter: &mut ELF,
       _callout_id: u64,
       _result: abi::envoy_dynamic_module_type_http_callout_result,
