@@ -85,11 +85,13 @@ absl::StatusOr<uint32_t> OrcaLoadReportHandler::calculateWeightFromOrcaReport(
 
   double utilization =
       getUtilizationFromOrcaReport(orca_load_report, metric_names_for_computing_utilization);
-  // If there are errors, then increase utilization to lower the weight.
-  utilization += error_utilization_penalty * orca_load_report.eps() / qps;
-
   if (utilization <= 0) {
     return absl::InvalidArgumentError("Utilization must be positive");
+  }
+
+  // If there are errors, then increase utilization to lower the weight.
+  if (orca_load_report.eps() > 0 && error_utilization_penalty > 0) {
+    utilization += error_utilization_penalty * orca_load_report.eps() / qps;
   }
 
   // Calculate the weight.

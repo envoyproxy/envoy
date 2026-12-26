@@ -152,6 +152,45 @@ TEST(OrcaLoadReportHandlerTest, CalculateWeightFromOrcaReport_ErrorPenalty) {
   ASSERT_THAT(result, IsOkAndHolds(1428));
 }
 
+TEST(OrcaLoadReportHandlerTest, CalculateWeightFromOrcaReport_NoUtilizationWithErrorPenalty) {
+  xds::data::orca::v3::OrcaLoadReport report;
+  report.set_rps_fractional(100);
+  report.set_eps(1);
+  auto result =
+      OrcaLoadReportHandler::calculateWeightFromOrcaReport(report, {"named_metrics.foo"}, 1.0);
+  EXPECT_EQ(result.status(), absl::InvalidArgumentError("Utilization must be positive"));
+}
+
+TEST(OrcaLoadReportHandlerTest, CalculateWeightFromOrcaReport_NegativeUtilizationWithErrorPenalty) {
+  xds::data::orca::v3::OrcaLoadReport report;
+  report.set_rps_fractional(100);
+  report.set_eps(100);
+  report.set_cpu_utilization(-0.5);
+  auto result =
+      OrcaLoadReportHandler::calculateWeightFromOrcaReport(report, {"named_metrics.foo"}, 1.0);
+  EXPECT_EQ(result.status(), absl::InvalidArgumentError("Utilization must be positive"));
+}
+
+TEST(OrcaLoadReportHandlerTest, CalculateWeightFromOrcaReport_NegativeEpsIgnored) {
+  xds::data::orca::v3::OrcaLoadReport report;
+  report.set_rps_fractional(1000);
+  report.set_eps(-500);
+  report.set_application_utilization(0.5);
+  auto result =
+      OrcaLoadReportHandler::calculateWeightFromOrcaReport(report, {"named_metrics.foo"}, 1.0);
+  ASSERT_THAT(result, IsOkAndHolds(2000));
+}
+
+TEST(OrcaLoadReportHandlerTest, CalculateWeightFromOrcaReport_ZeroErrorPenalty) {
+  xds::data::orca::v3::OrcaLoadReport report;
+  report.set_rps_fractional(1000);
+  report.set_eps(100);
+  report.set_application_utilization(0.5);
+  auto result =
+      OrcaLoadReportHandler::calculateWeightFromOrcaReport(report, {"named_metrics.foo"}, 0.0);
+  ASSERT_THAT(result, IsOkAndHolds(2000));
+}
+
 // ============================================================
 // OrcaHostLbPolicyData tests
 // ============================================================
@@ -265,6 +304,34 @@ TEST(OrcaHostLbPolicyDataTest, OnOrcaLoadReport_ErrorPreservesState) {
   EXPECT_EQ(data.onOrcaLoadReport(report, mock_stream_info),
             absl::InvalidArgumentError("QPS must be positive"));
   // State should be preserved.
+  EXPECT_EQ(data.weight_.load(), 42);
+  EXPECT_EQ(data.non_empty_since_.load(), MonotonicTime(std::chrono::seconds(1)));
+  EXPECT_EQ(data.last_update_time_.load(), MonotonicTime(std::chrono::seconds(10)));
+}
+
+TEST(OrcaHostLbPolicyDataTest, OnOrcaLoadReport_ZeroUtilizationWithErrorsPreservesState) {
+  OrcaWeightManagerConfig config;
+  config.metric_names_for_computing_utilization = {"named_metrics.foo"};
+  config.error_utilization_penalty = 1.0;
+  config.blackout_period = std::chrono::milliseconds(10000);
+  config.weight_expiration_period = std::chrono::milliseconds(180000);
+  config.weight_update_period = std::chrono::milliseconds(1000);
+
+  Event::SimulatedTimeSystem time_system;
+  time_system.setMonotonicTime(MonotonicTime(std::chrono::seconds(30)));
+
+  auto handler = std::make_shared<OrcaLoadReportHandler>(config, time_system);
+  OrcaHostLbPolicyData data(handler, 42,
+                            /*non_empty_since=*/MonotonicTime(std::chrono::seconds(1)),
+                            /*last_update_time=*/MonotonicTime(std::chrono::seconds(10)));
+
+  xds::data::orca::v3::OrcaLoadReport report;
+  report.set_rps_fractional(100);
+  report.set_eps(1);
+
+  Envoy::StreamInfo::MockStreamInfo mock_stream_info;
+  EXPECT_EQ(data.onOrcaLoadReport(report, mock_stream_info),
+            absl::InvalidArgumentError("Utilization must be positive"));
   EXPECT_EQ(data.weight_.load(), 42);
   EXPECT_EQ(data.non_empty_since_.load(), MonotonicTime(std::chrono::seconds(1)));
   EXPECT_EQ(data.last_update_time_.load(), MonotonicTime(std::chrono::seconds(10)));
