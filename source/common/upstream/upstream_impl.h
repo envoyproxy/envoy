@@ -1136,7 +1136,9 @@ public:
 
   void createNetworkFilterChain(Network::Connection&) const override;
   std::vector<Http::Protocol>
-  upstreamHttpProtocol(std::optional<Http::Protocol> downstream_protocol) const override;
+  upstreamHttpProtocol(std::optional<Http::Protocol> downstream_protocol) const final;
+  absl::InlinedVector<Http::Protocol, 3>
+  upstreamHttpProtocolInlined(std::optional<Http::Protocol> downstream_protocol) const override;
 
   // Http::FilterChainFactory
   bool createFilterChain(Http::FilterChainFactoryCallbacks& callbacks) const override {

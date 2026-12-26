@@ -145,6 +145,7 @@ envoy_cc_library(
         "//source/common/upstream:priority_conn_pool_map_impl_lib",
         "//source/common/upstream:upstream_lib",
         "//source/server:generic_factory_context_lib",
+        "@abseil-cpp//absl/functional:function_ref",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
@@ -180,6 +181,7 @@ envoy_cc_library(
         "//envoy/upstream:resource_manager_interface",
         "//envoy/upstream:upstream_interface",
         "//source/common/common:debug_recursion_checker_lib",
+        "@abseil-cpp//absl/functional:function_ref",
     ],
 )
 

@@ -78,6 +78,46 @@ void addOptionsIfNotNull(Network::Socket::OptionsSharedPtr& options,
   }
 }
 
+Network::Socket::OptionsSharedPtr
+buildUpstreamOptions(const Network::ConnectionSocket::OptionsSharedPtr* downstream_options,
+                     const Network::Socket::OptionsSharedPtr& context_upstream_options) {
+  const bool has_downstream = downstream_options != nullptr && *downstream_options != nullptr &&
+                              !(*downstream_options)->empty();
+  const bool has_context =
+      context_upstream_options != nullptr && !context_upstream_options->empty();
+  if (!has_downstream && !has_context) {
+    return nullptr;
+  }
+  auto upstream_options = std::make_shared<Network::Socket::Options>();
+  if (has_downstream) {
+    addOptionsIfNotNull(upstream_options, *downstream_options);
+  }
+  if (has_context) {
+    addOptionsIfNotNull(upstream_options, context_upstream_options);
+  }
+  return upstream_options;
+}
+
+struct ScratchHashKeyGuard {
+  static constexpr size_t kMaxRetainedCapacity = 4096;
+
+  explicit ScratchHashKeyGuard(std::vector<uint8_t>& scratch) : scratch_(scratch) {
+    key_.swap(scratch_);
+    key_.clear();
+  }
+  ScratchHashKeyGuard(const ScratchHashKeyGuard&) = delete;
+  ScratchHashKeyGuard& operator=(const ScratchHashKeyGuard&) = delete;
+  ScratchHashKeyGuard(ScratchHashKeyGuard&&) = delete;
+  ScratchHashKeyGuard& operator=(ScratchHashKeyGuard&&) = delete;
+  ~ScratchHashKeyGuard() {
+    if (key_.capacity() > scratch_.capacity() && key_.capacity() <= kMaxRetainedCapacity) {
+      scratch_.swap(key_);
+    }
+  }
+  std::vector<uint8_t>& scratch_;
+  std::vector<uint8_t> key_;
+};
+
 // Helper function to make sure each protocol in expected_protocols is present
 // in protocols (only used for an ASSERT in debug builds)
 bool contains(const std::vector<Http::Protocol>& protocols,
@@ -1153,8 +1193,8 @@ ThreadLocalCluster* ClusterManagerImpl::getThreadLocalCluster(absl::string_view 
 void ClusterManagerImpl::maybePreconnect(
     ThreadLocalClusterManagerImpl::ClusterEntry& cluster_entry,
     const ClusterConnectivityState& state,
-    std::function<ConnectionPool::Instance*()> pick_preconnect_pool) {
-  auto peekahead_ratio = cluster_entry.info()->peekaheadRatio();
+    absl::FunctionRef<ConnectionPool::Instance*()> pick_preconnect_pool) {
+  auto peekahead_ratio = cluster_entry.infoRef().peekaheadRatio();
   if (peekahead_ratio <= 1.0) {
     return;
   }
@@ -1192,6 +1232,11 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpConnPool(
     return std::nullopt;
   }
 
+  // Fast path: skip allocating the preconnect closure when predictive preconnect is disabled.
+  if (cluster_info_->peekaheadRatio() <= 1.0) {
+    return HttpPoolData(nullptr, pool);
+  }
+
   HttpPoolData data(
       [this, priority, protocol, context]() -> void {
         // Now that a new stream is being established, attempt to preconnect.
@@ -1215,6 +1260,10 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::tcpConnPool(
   auto pool = tcpConnPoolImpl(host, priority, context);
   if (pool == nullptr) {
     return std::nullopt;
+  }
+
+  if (cluster_info_->peekaheadRatio() <= 1.0) {
+    return TcpPoolData(nullptr, pool);
   }
 
   TcpPoolData data(
@@ -2288,7 +2337,7 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::~ClusterEntry()
 
 Http::ConnectionPool::Instance*
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpConnPoolImpl(
-    HostConstSharedPtr host, ResourcePriority priority,
+    const HostConstSharedPtr& host, ResourcePriority priority,
     std::optional<Http::Protocol> downstream_protocol, LoadBalancerContext* context) {
   if (!host) {
     return nullptr;
@@ -2297,30 +2346,33 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpConnPoolImp
   // We could do better here, and always use the ALPN pool and simply make sure
   // we end up on a connection of the correct protocol, but for simplicity we're
   // starting with something simpler.
-  auto upstream_protocols = host->cluster().upstreamHttpProtocol(downstream_protocol);
-  std::vector<uint8_t> hash_key;
+  const auto upstream_protocols = host->cluster().upstreamHttpProtocolInlined(downstream_protocol);
+  ScratchHashKeyGuard hash_key_guard(parent_.scratch_hash_key_);
+  std::vector<uint8_t>& hash_key = hash_key_guard.key_;
   hash_key.reserve(upstream_protocols.size());
   for (auto protocol : upstream_protocols) {
     hash_key.push_back(uint8_t(protocol));
   }
 
-  std::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>
-      alternate_protocol_options =
-          host->cluster().httpProtocolOptions().alternateProtocolsCacheOptions();
-  Network::Socket::OptionsSharedPtr upstream_options(std::make_shared<Network::Socket::Options>());
+  // Use the socket options for computing connection pool hash key, if any, without allocating
+  // a merged options vector unless a new pool actually needs to be created.
+  const Network::ConnectionSocket::OptionsSharedPtr* downstream_options = nullptr;
+  Network::Socket::OptionsSharedPtr context_upstream_options;
   if (context) {
-    // Inherit socket options from downstream connection, if set.
     if (context->downstreamConnection()) {
-      addOptionsIfNotNull(upstream_options, context->downstreamConnection()->socketOptions());
+      downstream_options = &context->downstreamConnection()->socketOptions();
+      if (*downstream_options != nullptr) {
+        for (const auto& option : **downstream_options) {
+          option->hashKey(hash_key);
+        }
+      }
     }
-    addOptionsIfNotNull(upstream_options, context->upstreamSocketOptions());
-  }
-
-  // Use the socket options for computing connection pool hash key, if any.
-  // This allows socket options to control connection pooling so that connections with
-  // different options are not pooled together.
-  for (const auto& option : *upstream_options) {
-    option->hashKey(hash_key);
+    context_upstream_options = context->upstreamSocketOptions();
+    if (context_upstream_options != nullptr) {
+      for (const auto& option : *context_upstream_options) {
+        option->hashKey(hash_key);
+      }
+    }
   }
 
   bool have_transport_socket_options = false;
@@ -2341,9 +2393,15 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpConnPoolImp
   // function. Otherwise, we'd need to capture a few of these variables by value.
   ConnPoolsContainer::ConnPools::PoolOptRef pool =
       container.pools_->getPool(priority, hash_key, [&]() {
+        std::vector<Http::Protocol> protocols(upstream_protocols.begin(), upstream_protocols.end());
+        std::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>
+            alternate_protocol_options =
+                host->cluster().httpProtocolOptions().alternateProtocolsCacheOptions();
+        Network::Socket::OptionsSharedPtr upstream_options =
+            buildUpstreamOptions(downstream_options, context_upstream_options);
         auto pool = parent_.parent_.factory_.allocateConnPool(
-            parent_.thread_local_dispatcher_, host, priority, upstream_protocols,
-            alternate_protocol_options, !upstream_options->empty() ? upstream_options : nullptr,
+            parent_.thread_local_dispatcher_, host, priority, protocols, alternate_protocol_options,
+            upstream_options,
             have_transport_socket_options ? context->upstreamTransportSocketOptions() : nullptr,
             parent_.parent_.time_source_, parent_.cluster_manager_state_, quic_info_,
             parent_.getNetworkObserverRegistry());
@@ -2392,11 +2450,18 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::httpConnPoolIsIdle(
 
 HostSelectionResponse ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::chooseHost(
     LoadBalancerContext* context) {
-  auto cross_priority_host_map = priority_set_.crossPriorityHostMap();
-  auto override_result = HostUtility::selectOverrideHost(cross_priority_host_map.get(),
-                                                         override_host_statuses_, context);
-  if (override_result.host != nullptr) {
-    return {std::move(override_result.host)};
+  HostUtility::OverrideHostSelectionResult override_result;
+  OptRef<const LoadBalancerContext::OverrideHost> override_host;
+  if (context != nullptr) {
+    override_host = context->overrideHostToSelect();
+    if (override_host.has_value()) {
+      auto cross_priority_host_map = priority_set_.crossPriorityHostMap();
+      override_result = HostUtility::selectOverrideHost(cross_priority_host_map.get(),
+                                                        override_host_statuses_, *override_host);
+      if (override_result.host != nullptr) {
+        return {std::move(override_result.host)};
+      }
+    }
   }
 
   if (!override_result.strict) {
@@ -2414,23 +2479,25 @@ HostSelectionResponse ClusterManagerImpl::ThreadLocalClusterManagerImpl::Cluster
   HostSelectionResponse response{nullptr};
   // Only apply the custom failure status when the destination is missing from
   // available endpoints, not when it exists but is unhealthy.
-  if (override_result.status == HostUtility::OverrideHostSelectionStatus::NotFound) {
-    if (context != nullptr) {
-      if (auto override_host = context->overrideHostToSelect(); override_host.has_value()) {
-        response.failure_status = override_host->status_on_strict_destination_not_found;
-      }
-    }
+  if (override_result.status == HostUtility::OverrideHostSelectionStatus::NotFound &&
+      override_host.has_value()) {
+    response.failure_status = override_host->status_on_strict_destination_not_found;
   }
   return response;
 }
 
 HostConstSharedPtr ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::peekAnotherHost(
     LoadBalancerContext* context) {
-  auto cross_priority_host_map = priority_set_.crossPriorityHostMap();
-  auto override_result = HostUtility::selectOverrideHost(cross_priority_host_map.get(),
-                                                         override_host_statuses_, context);
-  if (override_result.host != nullptr) {
-    return std::move(override_result.host);
+  if (context != nullptr) {
+    OptRef<const LoadBalancerContext::OverrideHost> override_host = context->overrideHostToSelect();
+    if (override_host.has_value()) {
+      auto cross_priority_host_map = priority_set_.crossPriorityHostMap();
+      auto override_result = HostUtility::selectOverrideHost(
+          cross_priority_host_map.get(), override_host_statuses_, *override_host);
+      if (override_result.host != nullptr) {
+        return std::move(override_result.host);
+      }
+    }
   }
   // TODO(wbpcode): should we do strict mode check of override host here?
   return lb_->peekAnotherHost(context);
@@ -2438,23 +2505,30 @@ HostConstSharedPtr ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEnt
 
 Tcp::ConnectionPool::Instance*
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::tcpConnPoolImpl(
-    HostConstSharedPtr host, ResourcePriority priority, LoadBalancerContext* context) {
-  // Inherit socket options from downstream connection, if set.
-  std::vector<uint8_t> hash_key = {uint8_t(priority)};
+    const HostConstSharedPtr& host, ResourcePriority priority, LoadBalancerContext* context) {
+  ScratchHashKeyGuard hash_key_guard(parent_.scratch_hash_key_);
+  std::vector<uint8_t>& hash_key = hash_key_guard.key_;
+  hash_key.push_back(uint8_t(priority));
 
-  // Use downstream connection socket options for computing connection pool hash key, if any.
-  // This allows socket options to control connection pooling so that connections with
-  // different options are not pooled together.
-  Network::Socket::OptionsSharedPtr upstream_options(std::make_shared<Network::Socket::Options>());
+  // Use downstream connection socket options for computing connection pool hash key, if any,
+  // without allocating a merged options vector unless a new pool actually needs to be created.
+  const Network::ConnectionSocket::OptionsSharedPtr* downstream_options = nullptr;
+  Network::Socket::OptionsSharedPtr context_upstream_options;
   if (context) {
     if (context->downstreamConnection()) {
-      addOptionsIfNotNull(upstream_options, context->downstreamConnection()->socketOptions());
+      downstream_options = &context->downstreamConnection()->socketOptions();
+      if (*downstream_options != nullptr) {
+        for (const auto& option : **downstream_options) {
+          option->hashKey(hash_key);
+        }
+      }
     }
-    addOptionsIfNotNull(upstream_options, context->upstreamSocketOptions());
-  }
-
-  for (const auto& option : *upstream_options) {
-    option->hashKey(hash_key);
+    context_upstream_options = context->upstreamSocketOptions();
+    if (context_upstream_options != nullptr) {
+      for (const auto& option : *context_upstream_options) {
+        option->hashKey(hash_key);
+      }
+    }
   }
 
   // If configured, use the downstream connection id in pool hash key
@@ -2477,12 +2551,13 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::tcpConnPoolImpl
   TcpConnPoolsContainer& container = container_iter->second;
   auto pool_iter = container.pools_.find(hash_key);
   if (pool_iter == container.pools_.end()) {
+    Network::Socket::OptionsSharedPtr upstream_options =
+        buildUpstreamOptions(downstream_options, context_upstream_options);
     bool inserted;
     std::tie(pool_iter, inserted) = container.pools_.emplace(
         hash_key,
         parent_.parent_.factory_.allocateTcpConnPool(
-            parent_.thread_local_dispatcher_, host, priority,
-            !upstream_options->empty() ? upstream_options : nullptr,
+            parent_.thread_local_dispatcher_, host, priority, upstream_options,
             have_transport_socket_options ? context->upstreamTransportSocketOptions() : nullptr,
             parent_.cluster_manager_state_, cluster_info_->tcpPoolIdleTimeout()));
     ASSERT(inserted);
