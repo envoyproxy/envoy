@@ -17,6 +17,7 @@ MockDnsCacheResourceManager::~MockDnsCacheResourceManager() = default;
 
 MockDnsCache::MockDnsCache() {
   ON_CALL(*this, canCreateDnsRequest_()).WillByDefault(Return(nullptr));
+  ON_CALL(*this, takeDnsRequest()).WillByDefault(Return(nullptr));
 }
 MockDnsCache::~MockDnsCache() = default;
 

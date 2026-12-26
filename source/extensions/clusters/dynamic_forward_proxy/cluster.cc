@@ -525,12 +525,14 @@ Cluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
   }
 
   // If the host is not found, the DFP cluster can now do asynchronous lookup.
-  Upstream::ResourceAutoIncDecPtr handle = cluster->dns_cache_->canCreateDnsRequest();
+  ResourceLimit* pending_requests = cluster->dns_cache_->takeDnsRequest();
 
   // Return an immediate failure if there's too many requests already.
-  if (!handle) {
+  if (pending_requests == nullptr) {
     return {nullptr, "dns_cache_pending_requests_overflow"};
   }
+  auto pending_dns_request =
+      std::make_unique<PendingDnsRequest>(cluster->dns_cache_, *pending_requests);
 
   // Attempt to load the host from cache. Generally this will result in async
   // resolution so create a DFPHostSelectionHandle to handle this.
@@ -547,7 +549,7 @@ Cluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
     // call onLoadDnsCacheComplete and onAsyncHostSelection unless the
     // resolution is canceled by the stream.
     cancelable->setHandle(std::move(result.handle_));
-    cancelable->setAutoDec(std::move(handle));
+    cancelable->setPendingDnsRequest(std::move(pending_dns_request));
     pending_host_selection_handles_.insert(cancelable.get());
     return Upstream::HostSelectionResponse{nullptr, std::move(cancelable)};
   case Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Overflow:

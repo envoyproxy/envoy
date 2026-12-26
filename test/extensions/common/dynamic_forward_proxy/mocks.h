@@ -63,6 +63,7 @@ public:
   MOCK_METHOD((void), iterateHostMap, (IterateHostMapCb));
   MOCK_METHOD((std::optional<const DnsHostInfoSharedPtr>), getHost, (absl::string_view));
   MOCK_METHOD(Upstream::ResourceAutoIncDec*, canCreateDnsRequest_, ());
+  MOCK_METHOD(ResourceLimit*, takeDnsRequest, ());
   MOCK_METHOD(void, forceRefreshHosts, ());
   MOCK_METHOD(void, setIpVersionToRemove, (std::optional<Network::Address::IpVersion>));
   MOCK_METHOD(std::optional<Network::Address::IpVersion>, getIpVersionToRemove, ());

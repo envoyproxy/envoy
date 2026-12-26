@@ -278,6 +278,14 @@ public:
   virtual Upstream::ResourceAutoIncDecPtr canCreateDnsRequest() PURE;
 
   /**
+   * Like canCreateDnsRequest(), but the caller releases the request with dec() on the returned
+   * limit instead of through an RAII handle.
+   * @return the pending request limit the request was counted against, or nullptr if the request
+   * was not allowed.
+   */
+  virtual ResourceLimit* takeDnsRequest() PURE;
+
+  /**
    * Force a DNS refresh of all known hosts, ignoring any ongoing failure or success timers. This
    * can be used in response to network changes which might alter DNS responses, for example.
    */
