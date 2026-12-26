@@ -403,7 +403,7 @@ local_cluster_rate_limit: {}
 
   NiceMock<Upstream::MockPrioritySet> priority_set;
   const auto* local_cluster = context.cluster_manager_.active_clusters_.at("local_cluster").get();
-  EXPECT_CALL(*local_cluster, prioritySet()).WillOnce(ReturnRef(priority_set));
+  EXPECT_CALL(*local_cluster, prioritySet()).WillRepeatedly(ReturnRef(priority_set));
 
   EXPECT_OK(factory.createRouteSpecificFilterConfig(*proto_config, context,
                                                     ProtobufMessage::getNullValidationVisitor()));
@@ -453,7 +453,7 @@ local_cluster_rate_limit: {}
 
   NiceMock<Upstream::MockPrioritySet> priority_set;
   const auto* local_cluster = context.cluster_manager_.active_clusters_.at("local_cluster").get();
-  EXPECT_CALL(*local_cluster, prioritySet()).WillOnce(ReturnRef(priority_set));
+  EXPECT_CALL(*local_cluster, prioritySet()).WillRepeatedly(ReturnRef(priority_set));
 
   auto config_or_error = factory.createRouteSpecificFilterConfig(
       *proto_config, context, ProtobufMessage::getNullValidationVisitor());
