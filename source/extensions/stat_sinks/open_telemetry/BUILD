@@ -41,6 +41,7 @@ envoy_cc_library(
         "//source/common/common:logger_lib",
         "//source/common/common:matchers_lib",
         "//source/common/grpc:async_client_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:stat_match_input_lib",
         "//source/extensions/tracers/opentelemetry/resource_detectors:resource_detector_lib",
         "@abseil-cpp//absl/container:flat_hash_map",

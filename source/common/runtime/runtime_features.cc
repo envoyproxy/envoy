@@ -226,6 +226,7 @@ RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_no_recreate_stream);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_require_route_match);
 RUNTIME_GUARD(envoy_reloadable_features_orca_accept_unpadded_base64);
 RUNTIME_GUARD(envoy_reloadable_features_orca_weight_manager_use_named_metrics_first);
+RUNTIME_GUARD(envoy_reloadable_features_otlp_stat_sink_large_values_as_double);
 // When enabled, outlier detection counts the streams that one upstream connection close resets with
 // ConnectionTermination as one locally originated failure instead of one per stream. Disabled by
 // default because success rate and failure percentage detection then lose the failures of the
