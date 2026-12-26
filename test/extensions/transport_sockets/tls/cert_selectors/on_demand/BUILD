@@ -30,6 +30,7 @@ envoy_extension_cc_test(
         "//envoy/common:callback",
         "//envoy/common:exception_lib",
         "//envoy/common:optref_lib",
+        "//envoy/config:subscription_interface",
         "//envoy/event:dispatcher_interface",
         "//envoy/init:manager_interface",
         "//envoy/secret:secret_provider_interface",

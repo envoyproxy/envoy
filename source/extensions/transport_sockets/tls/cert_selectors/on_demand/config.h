@@ -60,21 +60,24 @@ using ConfigProto =
     envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config;
 using UpdateCb = std::function<absl::Status(absl::string_view, const Ssl::TlsCertificateConfig&)>;
 using RemoveCb = std::function<absl::Status(absl::string_view)>;
+using FailureCb = std::function<void(absl::string_view)>;
 
 class AsyncContextConfig : public Event::DeferredDeletable {
 public:
   AsyncContextConfig(absl::string_view cert_name,
                      Server::Configuration::ServerFactoryContext& factory_context,
                      const envoy::config::core::v3::ConfigSource& config_source,
-                     OptRef<Init::Manager> init_manager, UpdateCb update_cb, RemoveCb remove_cb);
+                     OptRef<Init::Manager> init_manager, UpdateCb update_cb, RemoveCb remove_cb,
+                     FailureCb failure_cb);
   const std::optional<Ssl::TlsCertificateConfigImpl>& certConfig() const { return cert_config_; }
 
   // Event::DeferredDeletable
   void deleteIsPending() override {
-    // Unregister callbacks immediately so no further update/remove callbacks from the same xDS
-    // batch can fire for an evicted secret before deferred deletion completes.
+    // Unregister callbacks immediately so no further update/remove/failure callbacks from the same
+    // xDS batch can fire for an evicted secret before deferred deletion completes.
     update_cb_handle_.reset();
     remove_cb_handle_.reset();
+    failure_cb_handle_.reset();
   }
 
 private:
@@ -88,6 +91,8 @@ private:
   Common::CallbackHandlePtr update_cb_handle_;
   RemoveCb remove_cb_;
   Common::CallbackHandlePtr remove_cb_handle_;
+  FailureCb failure_cb_;
+  Common::CallbackHandlePtr failure_cb_handle_;
 };
 using AsyncContextConfigConstPtr = std::unique_ptr<AsyncContextConfig>;
 
@@ -169,6 +174,12 @@ public:
    */
   absl::Status removeCertificateConfig(absl::string_view secret_name,
                                        std::optional<uint64_t> expected_generation = std::nullopt);
+
+  /**
+   * Delete the cached state for the secret if its subscription failed before the secret
+   * arrived, failing any pending connections. The next request subscribes again.
+   */
+  void onCertificateFetchFailure(absl::string_view secret_name, uint64_t expected_generation);
 
   /**
    * Retrieve the thread local certificate and record a hit for `tenant_id` when bounded eviction
