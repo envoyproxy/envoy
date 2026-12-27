@@ -20,6 +20,8 @@ envoy_cc_library(
         "//source/common/grpc:common_lib",
         "//source/common/protobuf",
         "//source/common/runtime:runtime_features_lib",
+        "//source/extensions/config_subscription/grpc:alias_map_lib",
+        "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
     ],
 )

@@ -3,6 +3,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "envoy/common/exception.h"
 #include "envoy/config/custom_config_validators.h"
@@ -15,9 +16,11 @@
 #include "source/common/common/logger.h"
 #include "source/common/config/resource_name.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/extensions/config_subscription/grpc/alias_map.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Config {
@@ -207,6 +210,29 @@ private:
   void forgetWatch(Watch* watch);
   void forgetAccept(Watch* watch);
 
+  // A pending alias route collected during delta routing and recorded in alias_map_ once
+  // validators and delivery succeed. Both views point into the Resource in added_resources.
+  struct PendingAlias {
+    absl::string_view canonical_;
+    // The exact alias when is_prefix_glob_ is false, or the "<prefix>" namespace when true.
+    absl::string_view key_;
+    bool is_prefix_glob_{false};
+  };
+
+  // Adds to 'interested' the watches that should receive the delta resource 'resource' because of
+  // its aliases: the watches of the subscription keys (exact aliases or covering "<prefix>/*"
+  // globs) recorded for its name before, and those matching the aliases it carries. For a resource
+  // that carries a payload, appends its watched aliases to 'pending_aliases' to be recorded in
+  // alias_map_ once validators and delivery succeed; a payload-less one (an unresolved alias) is
+  // delivered but not recorded.
+  void addAliasRoutedWatches(const envoy::service::discovery::v3::Resource& resource,
+                             absl::flat_hash_set<Watch*>& interested,
+                             std::vector<PendingAlias>& pending_aliases) const;
+  // Adds to 'interested' the watches of the subscription keys recorded for the canonical name
+  // 'name'.
+  void addWatchesOfRecordedAliases(absl::string_view name,
+                                   absl::flat_hash_set<Watch*>& interested) const;
+
   // Returns true if 'watch' is still referenced by any watch_interest_ entry. Used only by the
   // removeWatch() debug assertion that enforces the drain-first contract.
   bool watchTrackedInInterest(Watch* watch);
@@ -264,6 +290,11 @@ private:
   // Parallel to watch_interest_: maps a name prefix P (from a "P/*" pattern) to the watches that
   // accept every resource named "P/...".
   absl::flat_hash_map<std::string, absl::flat_hash_set<Watch*>> accept_prefix_watches_;
+
+  // Delta only. Maps canonical names to watched subscription keys (exact aliases or "<prefix>/*"
+  // keys in watch_interest_) for routing alias-less updates and removals. Affects routing only;
+  // keys are forgotten in findRemovals() and canonical names on server removal.
+  AliasMap alias_map_;
 
   // Last delivered resource per explicitly watched name; an entry exists only while
   // watch_interest_ has the name.

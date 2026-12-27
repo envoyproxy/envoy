@@ -59,40 +59,51 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
     } else if (it = ambiguous_resource_state_.find(a); it != ambiguous_resource_state_.end()) {
       requested_resource_state_.insert_or_assign(a, ResourceState::withVersion(it->second));
       ambiguous_resource_state_.erase(it);
+    } else if (auto alias_it = alias_resource_state_.find(a);
+               alias_it != alias_resource_state_.end()) {
+      // Its recorded aliases are kept: if we lose interest in its name, it stays tracked while any
+      // of them is interesting.
+      requested_resource_state_.insert_or_assign(a, ResourceState::withVersion(alias_it->second));
+      alias_resource_state_.erase(alias_it);
     } else {
       requested_resource_state_.insert_or_assign(a, ResourceState::waitingForServer());
     }
     ASSERT(requested_resource_state_.contains(a));
-    ASSERT(!wildcard_resource_state_.contains(a));
-    ASSERT(prefixGlobBucketFor(a) == nullptr || !prefixGlobBucketFor(a)->contains(a));
-    ASSERT(!ambiguous_resource_state_.contains(a));
+    assertSingleState(a);
     // If interest in a resource is removed-then-added (all before a discovery request
     // can be sent), we must treat it as a "new" addition: our user may have forgotten its
     // copy of the resource after instructing us to remove it, and need to be reminded of it.
     names_removed_.erase(a);
     names_added_.insert(a);
   }
+  // Aliases we lost interest in by name. They are forgotten after the globs and the wildcard are
+  // handled below, so that the fate of their canonical resources does not depend on the order of
+  // cur_removed.
+  std::vector<absl::string_view> removed_aliases;
   for (const auto& r : cur_removed) {
     auto actually_erased = false;
     // The resource we have lost the interest in could also come from our wildcard subscription. We
     // just don't know it at this point. Instead of removing it outright, mark the resource as not
     // interesting to us any more and the server will send us an update. A resource covered by an
-    // active "<prefix>/*" glob is kept as a glob resource instead. If neither covers it then there
-    // is no ambiguity and just drop the resource.
+    // active "<prefix>/*" glob, by its name, or by an interesting alias is kept under that instead.
+    // If none covers it then there is no ambiguity and just drop the resource.
     if (auto it = requested_resource_state_.find(r); it != requested_resource_state_.end()) {
-      // Wildcard and glob resources always have a version. If our requested resource has no
+      // Wildcard, glob and alias resources always have a version. If our requested resource has no
       // version, it won't be one of them then. If r is Wildcard or a glob itself, then it never has
       // a version attached to it, so it will not be kept.
+      std::optional<std::string> version;
       if (!it->second.isWaitingForServer()) {
-        if (PrefixGlobBucket* bucket = prefixGlobBucketFor(r); bucket != nullptr) {
-          // Unlike the wildcard, a "<prefix>/*" glob covers a resource by its name alone, so the
-          // server won't send the resource again and it is simply kept as a glob resource.
-          bucket->insert_or_assign(it->first, it->second.version());
-        } else if (requested_resource_state_.contains(Wildcard)) {
-          ambiguous_resource_state_.insert_or_assign(it->first, it->second.version());
-        }
+        version = it->second.version();
       }
       requested_resource_state_.erase(it);
+      if (version.has_value()) {
+        const bool relocated =
+            relocateResource(r, std::move(*version), WildcardFallback::Ambiguous);
+        if (!relocated && ttl_.contains(r)) {
+          // A TTL left behind would later fire an empty update for a resource we no longer track.
+          ttl_.clear(r);
+        }
+      }
       actually_erased = true;
     }
     ASSERT(!requested_resource_state_.contains(r));
@@ -105,6 +116,11 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
     if (actually_erased) {
       names_removed_.insert(r);
       in_initial_legacy_wildcard_ = false;
+      // Defer forgetting this alias until all of cur_removed (including "*" and globs) is applied,
+      // so relocating any orphaned canonical resources sees the final subscription state.
+      if (alias_map_.hasAlias(r)) {
+        removed_aliases.push_back(r);
+      }
     }
   }
   // This runs after the loop above, so it sees whether "*" is still subscribed once this update is
@@ -116,6 +132,11 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
   // cache, except those still covered by an active "<prefix>/*" glob.
   if (cur_removed.contains(Wildcard)) {
     dropWildcardResources();
+  }
+  // Relocate resources whose last interesting alias was dropped (dropped "<prefix>/*" keys were
+  // already forgotten by dropRemovedPrefixGlobs() above, so forgetAlias() is a no-op for them).
+  for (const absl::string_view alias : removed_aliases) {
+    relocateOrphanedAliasedResources(alias_map_.forgetAlias(alias));
   }
 }
 
@@ -133,29 +154,16 @@ void DeltaSubscriptionState::dropRemovedPrefixGlobs(
   }
 
   if (requested_resource_state_.contains(Wildcard)) {
-    // The resources under the prefixes are still covered by "*", so keep their versions as
-    // wildcard resources. The ambiguous ones under the prefixes stay ambiguous for the same reason.
-    for (const absl::string_view prefix : dropped_prefixes) {
-      auto bucket_it = prefix_glob_resource_state_.find(prefix);
-      for (auto& [name, version] : bucket_it->second) {
-        wildcard_resource_state_.insert_or_assign(name, std::move(version));
-      }
-      prefix_glob_resource_state_.erase(bucket_it);
-    }
+    // Everything under the prefixes is still covered by "*", so no TTL is dropped. The ambiguous
+    // resources under the prefixes stay ambiguous for the same reason.
+    relocateDroppedPrefixGlobResources(dropped_prefixes);
     return;
   }
-
-  // Nothing covers the resources under the prefixes any more, so drop their versions, including
-  // the ambiguous ones, which were only ambiguous because of these globs. A TTL left behind would
-  // later fire an empty update for a resource we no longer track.
+  // A TTL left behind would later fire an empty update for a resource we no longer track.
   const auto scoped_update = ttl_.scopedTtlUpdate();
-  for (const absl::string_view prefix : dropped_prefixes) {
-    auto bucket_it = prefix_glob_resource_state_.find(prefix);
-    for (const auto& [name, _] : bucket_it->second) {
-      ttl_.clear(name);
-    }
-    prefix_glob_resource_state_.erase(bucket_it);
-  }
+  relocateDroppedPrefixGlobResources(dropped_prefixes);
+  // Drop the ambiguous resources under the prefixes, which were only ambiguous because of these
+  // globs.
   absl::erase_if(ambiguous_resource_state_, [this, &dropped_prefixes](const auto& entry) {
     if (!dropped_prefixes.contains(Utility::resourceNamespace(entry.first))) {
       return false;
@@ -165,19 +173,42 @@ void DeltaSubscriptionState::dropRemovedPrefixGlobs(
   });
 }
 
-void DeltaSubscriptionState::dropWildcardResources() {
-  // A TTL left behind would later fire an empty update for a resource we no longer track.
-  const auto scoped_update = ttl_.scopedTtlUpdate();
-  for (auto& [name, version] : wildcard_resource_state_) {
-    // This is where the resources received via "*" before a covering glob was added finally move
-    // to the bucket of that glob.
-    if (PrefixGlobBucket* bucket = prefixGlobBucketFor(name); bucket != nullptr) {
-      bucket->insert_or_assign(name, std::move(version));
-    } else {
+void DeltaSubscriptionState::relocateDroppedPrefixGlobResources(
+    const absl::flat_hash_set<absl::string_view>& dropped_prefixes) {
+  // Erase the buckets first, so that their resources are relocated as no longer covered by them.
+  std::vector<std::pair<std::string, std::string>> dropped_resources;
+  for (const absl::string_view prefix : dropped_prefixes) {
+    auto bucket_it = prefix_glob_resource_state_.find(prefix);
+    for (auto& [name, version] : bucket_it->second) {
+      dropped_resources.emplace_back(name, std::move(version));
+    }
+    prefix_glob_resource_state_.erase(bucket_it);
+  }
+  // Forget the dropped "<prefix>/*" subscription keys before relocating, so that a resource of the
+  // buckets doesn't move to alias_resource_state_ because of one of them.
+  for (const absl::string_view prefix : dropped_prefixes) {
+    relocateOrphanedAliasedResources(alias_map_.forgetAlias(absl::StrCat(prefix, "/*")));
+  }
+  // Resources still covered by "*" keep their versions as wildcard resources.
+  for (auto& [name, version] : dropped_resources) {
+    if (!relocateResource(name, std::move(version), WildcardFallback::Wildcard)) {
       ttl_.clear(name);
     }
   }
-  wildcard_resource_state_.clear();
+}
+
+void DeltaSubscriptionState::dropWildcardResources() {
+  // A TTL left behind would later fire an empty update for a resource we no longer track.
+  const auto scoped_update = ttl_.scopedTtlUpdate();
+  absl::node_hash_map<std::string, std::string> dropped_resources;
+  dropped_resources.swap(wildcard_resource_state_);
+  for (auto& [name, version] : dropped_resources) {
+    // This is where the resources received via "*" before a covering glob was added finally move
+    // to the bucket of that glob.
+    if (!relocateResource(name, std::move(version), WildcardFallback::Wildcard)) {
+      ttl_.clear(name);
+    }
+  }
   // The ambiguous resources under an active glob stay ambiguous.
   absl::erase_if(ambiguous_resource_state_, [this](const auto& entry) {
     if (isCoveredByPrefixGlob(entry.first)) {
@@ -277,6 +308,11 @@ bool DeltaSubscriptionState::isHeartbeatResource(
     return resource.version() == itr->second;
   }
 
+  if (const auto itr = alias_resource_state_.find(resource.name());
+      itr != alias_resource_state_.end()) {
+    return resource.version() == itr->second;
+  }
+
   return false;
 }
 
@@ -294,6 +330,20 @@ void DeltaSubscriptionState::handleGoodResponse(
     if (enable_prefix_glob_subscription_ && Utility::hasPrefixGlobSuffix(resource.name())) {
       throwEnvoyExceptionOrPanic(fmt::format(
           "resource name {} ending in '/*' is a glob collection, not a resource", resource.name()));
+    }
+    // Neither can an alias, which names the resource it resolves to: "/*" is reserved for glob
+    // collection selectors (TP4). Accepting one would also make the alias ambiguous with the
+    // "<prefix>/*" key that alias_map_ records for a glob-covered alias. With prefix globs
+    // disabled, such an alias is a plain name.
+    if (enable_prefix_glob_subscription_) {
+      for (const absl::string_view alias : resource.aliases()) {
+        if (Utility::hasPrefixGlobSuffix(alias)) {
+          throwEnvoyExceptionOrPanic(
+              fmt::format("alias {} of resource {} ending in '/*' is a glob collection, not a "
+                          "resource",
+                          alias, resource.name()));
+        }
+      }
     }
     if (isHeartbeatResource(resource)) {
       continue;
@@ -329,8 +379,11 @@ void DeltaSubscriptionState::handleGoodResponse(
   auto non_heartbeat_resources_span = absl::MakeConstSpan(
       message.resources().data(), last_non_heartbeat - message.resources().begin());
   // A subscribed "<prefix>/*" glob in removed_resources tells that the collection is empty now, so
-  // the resources we hold under it are removed too. The glob itself stays in the list, as it
-  // completes the initial fetch of the watches subscribed to it.
+  // the resources we hold whose canonical names are under it are removed too. A flat-named
+  // resource answering a glob-covered alias is removed by its canonical name, not by "<prefix>/*":
+  // the glob collection is defined by resource names, and an emptied glob says nothing about a
+  // resource that merely has an alias under it (it may still answer other aliases). The glob
+  // itself stays in the list, as it completes the initial fetch of the watches subscribed to it.
   const std::vector<std::string> glob_members_removed =
       removedPrefixGlobMembers(message.removed_resources(), names_added_removed);
   Protobuf::RepeatedPtrField<std::string> expanded_removed_resources;
@@ -424,6 +477,10 @@ std::vector<std::string> DeltaSubscriptionState::removedPrefixGlobMembers(
   for (const auto& [name, _] : ambiguous_resource_state_) {
     collect(name);
   }
+  // A resource received in answer to an alias before the glob covering its own name was added.
+  for (const auto& [name, _] : alias_resource_state_) {
+    collect(name);
+  }
   // Keep the order of the removals deterministic.
   std::sort(members.begin(), members.end());
   return members;
@@ -462,6 +519,11 @@ DeltaSubscriptionState::getNextRequestInternal() {
         }
       }
       for (auto const& [resource_name, resource_version] : ambiguous_resource_state_) {
+        (*request->mutable_initial_resource_versions())[resource_name] = resource_version;
+      }
+      // Resources tracked through an alias are reported under their canonical names, so the server
+      // need not resend them for the still-subscribed aliases.
+      for (auto const& [resource_name, resource_version] : alias_resource_state_) {
         (*request->mutable_initial_resource_versions())[resource_name] = resource_version;
       }
     }
@@ -529,19 +591,30 @@ void DeltaSubscriptionState::addResourceStateFromServer(
     // It is a resource that we requested explicitly.
     maybe_resource->setVersion(resource.version());
     setResourceTtl(resource);
-    ASSERT(requested_resource_state_.contains(resource.name()));
-    ASSERT(!wildcard_resource_state_.contains(resource.name()));
-    ASSERT(!ambiguous_resource_state_.contains(resource.name()));
-  } else if (PrefixGlobBucket* bucket = prefixGlobBucketFor(resource.name()); bucket != nullptr) {
+    // Its answered aliases keep it tracked if we lose interest in its name.
+    recordInterestingAliases(resource);
+    assertSingleState(resource.name());
+    return;
+  }
+  // Record the answered aliases first, even when the resource is tracked anyway (it is covered by
+  // a glob or the wildcard, or it answered another alias before), so that it stays tracked for as
+  // long as any of them is interesting.
+  const bool answered_alias = recordInterestingAliases(resource);
+  if (PrefixGlobBucket* bucket = prefixGlobBucketFor(resource.name()); bucket != nullptr) {
     // It is a resource that is a part of an active "<prefix>/*" subscription. It may have been
-    // received via the wildcard or have been ambiguous before, which this resolves.
+    // received via the wildcard or an alias or have been ambiguous before, which this resolves.
     bucket->insert_or_assign(resource.name(), resource.version());
     setResourceTtl(resource);
     wildcard_resource_state_.erase(resource.name());
     ambiguous_resource_state_.erase(resource.name());
-    ASSERT(!requested_resource_state_.contains(resource.name()));
-    ASSERT(!wildcard_resource_state_.contains(resource.name()));
-    ASSERT(!ambiguous_resource_state_.contains(resource.name()));
+    alias_resource_state_.erase(resource.name());
+  } else if (answered_alias || alias_resource_state_.contains(resource.name())) {
+    // It is a resource sent under its canonical name in answer to an interesting alias. This takes
+    // precedence over the wildcard, so it stays tracked while the alias is interesting.
+    alias_resource_state_.insert_or_assign(resource.name(), resource.version());
+    setResourceTtl(resource);
+    wildcard_resource_state_.erase(resource.name());
+    ambiguous_resource_state_.erase(resource.name());
   } else if (requested_resource_state_.contains(Wildcard)) {
     // It is a resource that is a part of our wildcard request.
     wildcard_resource_state_.insert_or_assign(resource.name(), resource.version());
@@ -549,26 +622,112 @@ void DeltaSubscriptionState::addResourceStateFromServer(
     // The resource could be ambiguous before, but now the ambiguity
     // is resolved.
     ambiguous_resource_state_.erase(resource.name());
-    ASSERT(!requested_resource_state_.contains(resource.name()));
-    ASSERT(wildcard_resource_state_.contains(resource.name()));
-    ASSERT(!ambiguous_resource_state_.contains(resource.name()));
   }
-  // Otherwise, we are not subscribed to wildcard or a covering glob, so we only take resources that
-  // we explicitly requested and ignore the others.
+  // Otherwise, we are not subscribed to wildcard, a covering glob or an answered alias, so we only
+  // take resources that we explicitly requested and ignore the others.
   // NOTE: This is not gonna work for xdstp resources with glob resource matching.
+  assertSingleState(resource.name());
+}
+
+bool DeltaSubscriptionState::recordInterestingAliases(
+    const envoy::service::discovery::v3::Resource& resource) {
+  // A response for an alias that could not be resolved carries no resource and is named after the
+  // alias, so there is no canonical resource to track.
+  if (!resource.has_resource() || resource.aliases().empty()) {
+    return false;
+  }
+  // Keys are only added, never replaced (see AliasMap): a later update may list fewer aliases.
+  bool answered_alias = false;
+  for (const absl::string_view alias : resource.aliases()) {
+    // Interest in its own name or in "*" is handled by the other state maps.
+    if (alias == resource.name() || alias == Wildcard) {
+      continue;
+    }
+    // An alias may be both requested by name and covered by a glob; record both keys, so that the
+    // resource stays tracked until we lose interest in both.
+    if (requested_resource_state_.contains(alias)) {
+      alias_map_.add(resource.name(), alias);
+      answered_alias = true;
+    }
+    if (isCoveredByPrefixGlob(alias)) {
+      alias_map_.add(resource.name(), absl::StrCat(Utility::resourceNamespace(alias), "/*"));
+      answered_alias = true;
+    }
+  }
+  return answered_alias;
+}
+
+void DeltaSubscriptionState::relocateOrphanedAliasedResources(absl::Span<const std::string> names) {
+  for (const absl::string_view name : names) {
+    ASSERT(!alias_map_.aliasesFor(name).has_value());
+    // A resource requested by its name or covered by a glob doesn't depend on its aliases.
+    auto state = alias_resource_state_.find(name);
+    if (state == alias_resource_state_.end()) {
+      continue;
+    }
+    std::string version = std::move(state->second);
+    alias_resource_state_.erase(state);
+    // As with a requested resource we lost interest in, such a resource could also come from our
+    // wildcard subscription, so keep its version as ambiguous then.
+    if (!relocateResource(name, std::move(version), WildcardFallback::Ambiguous)) {
+      // A TTL left behind would later fire an empty update for a resource we no longer track.
+      ttl_.clear(std::string(name));
+    }
+  }
+}
+
+bool DeltaSubscriptionState::relocateResource(absl::string_view name, std::string version,
+                                              WildcardFallback wildcard_fallback) {
+  ASSERT(!requested_resource_state_.contains(name));
+  if (PrefixGlobBucket* bucket = prefixGlobBucketFor(name); bucket != nullptr) {
+    // Unlike the wildcard, a "<prefix>/*" glob covers a resource by its name alone, so the server
+    // won't send the resource again and it is simply kept as a glob resource.
+    bucket->insert_or_assign(name, std::move(version));
+  } else if (alias_map_.aliasesFor(name).has_value()) {
+    // It still answers an interesting alias, which the server won't send again either.
+    alias_resource_state_.insert_or_assign(name, std::move(version));
+  } else if (requested_resource_state_.contains(Wildcard)) {
+    if (wildcard_fallback == WildcardFallback::Wildcard) {
+      wildcard_resource_state_.insert_or_assign(name, std::move(version));
+    } else {
+      ambiguous_resource_state_.insert_or_assign(name, std::move(version));
+    }
+  } else {
+    // Nothing covers it anymore; the caller drops it and clears its TTL.
+    assertSingleState(name);
+    return false;
+  }
+  assertSingleState(name);
+  return true;
 }
 
 bool DeltaSubscriptionState::removeResourceStateFromServer(absl::string_view resource_name) {
+  // The resource is gone, so it no longer answers any alias. Removal by canonical name is the only
+  // way the server removes an aliased resource; if it comes back, it must answer its aliases anew
+  // to be tracked through them.
+  alias_map_.forgetCanonical(resource_name);
   // What to do when a resource is removed depends on whether it is a resource that we explicitly
-  // requested or reaches us via the wildcard or "<prefix>/*" subscription.
+  // requested or reaches us via the wildcard, "<prefix>/*" subscription or an alias.
   if (auto maybe_resource = getRequestedResourceState(resource_name); maybe_resource.has_value()) {
     maybe_resource->setAsWaitingForServer();
     return true;
   }
   const bool erased_from_glob = takePrefixGlobResourceVersion(resource_name).has_value();
   return (wildcard_resource_state_.erase(resource_name) +
-          ambiguous_resource_state_.erase(resource_name)) > 0 ||
+          ambiguous_resource_state_.erase(resource_name) +
+          alias_resource_state_.erase(resource_name)) > 0 ||
          erased_from_glob;
+}
+
+void DeltaSubscriptionState::assertSingleState(absl::string_view name) const {
+  ASSERT(stateCount(name) <= 1, fmt::format("resource {} is tracked in several state maps", name));
+}
+
+size_t DeltaSubscriptionState::stateCount(absl::string_view name) const {
+  const PrefixGlobBucket* bucket = prefixGlobBucketFor(name);
+  return requested_resource_state_.contains(name) + wildcard_resource_state_.contains(name) +
+         (bucket != nullptr && bucket->contains(name)) + ambiguous_resource_state_.contains(name) +
+         alias_resource_state_.contains(name);
 }
 
 void DeltaSubscriptionState::setResourceTtl(
