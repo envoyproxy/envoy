@@ -54,6 +54,72 @@ TEST_P(AdminInstanceTest, MutatesErrorWithGet) {
                       EXPECT_EQ(Http::Code::MethodNotAllowed, getCallback(path, header_map, data)));
 }
 
+TEST_P(AdminInstanceTest, MutatesErrorWithCrossSitePost) {
+  const std::string path("/healthcheck/fail");
+  const std::vector<std::vector<std::pair<std::string, std::string>>> cross_site_headers{
+      {{"sec-fetch-site", "cross-site"}},
+      {{"sec-fetch-site", "same-site"}},
+      {{"sec-fetch-site", "cross-site"}, {"origin", "http://127.0.0.1:9901"}},
+      {{"origin", "http://attacker.example"}},
+      {{"origin", "http://127.0.0.1:8080"}},
+      {{"origin", "http://127.0.0.1"}},
+      {{"origin", "null"}},
+      {{"origin", ""}},
+  };
+  EXPECT_CALL(server_, failHealthcheck(_)).Times(0);
+  for (const auto& headers : cross_site_headers) {
+    Buffer::OwnedImpl data;
+    Http::TestResponseHeaderMapImpl header_map;
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":authority", "127.0.0.1:9901"}};
+    for (const auto& [name, value] : headers) {
+      request_headers_.addCopy(name, value);
+    }
+    EXPECT_LOG_CONTAINS("error",
+                        "admin path \"" + path + "\" mutates state, rejecting a cross-site request",
+                        EXPECT_EQ(Http::Code::Forbidden, postCallback(path, header_map, data)));
+    EXPECT_EQ("Cross-site requests are not allowed.", data.toString());
+  }
+}
+
+TEST_P(AdminInstanceTest, MutatesWithSameOriginPost) {
+  const std::vector<std::vector<std::pair<std::string, std::string>>> allowed_headers{
+      {},
+      {{"sec-fetch-site", "same-origin"}, {"origin", "http://admin.example:9901"}},
+      {{"sec-fetch-site", "none"}},
+      {{"origin", "http://admin.example:9901"}},
+      {{"origin", "https://Admin.Example:9901"}},
+  };
+  EXPECT_CALL(server_, failHealthcheck(true)).Times(allowed_headers.size());
+  for (const auto& headers : allowed_headers) {
+    Buffer::OwnedImpl data;
+    Http::TestResponseHeaderMapImpl header_map;
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":authority", "admin.example:9901"}};
+    for (const auto& [name, value] : headers) {
+      request_headers_.addCopy(name, value);
+    }
+    EXPECT_EQ(Http::Code::OK, postCallback("/healthcheck/fail", header_map, data));
+  }
+}
+
+// Only requests that change the state are checked.
+TEST_P(AdminInstanceTest, CrossSiteGet) {
+  Buffer::OwnedImpl data;
+  Http::TestResponseHeaderMapImpl header_map;
+  request_headers_.addCopy("sec-fetch-site", "cross-site");
+  EXPECT_EQ(Http::Code::OK, getCallback("/server_info", header_map, data));
+}
+
+TEST_P(AdminInstanceTest, CrossSitePostWithoutRuntimeGuard) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.admin_reject_cross_site_mutations", "false"}});
+  Buffer::OwnedImpl data;
+  Http::TestResponseHeaderMapImpl header_map;
+  request_headers_.addCopy("sec-fetch-site", "cross-site");
+  EXPECT_CALL(server_, failHealthcheck(true));
+  EXPECT_EQ(Http::Code::OK, postCallback("/healthcheck/fail", header_map, data));
+}
+
 // A graceful drain notifies the listeners that draining has begun, so that connection-level drain
 // logic (Network::Connection::onDrain()) applies to connections on -- and accepted by -- the
 // listeners covered by the drain. DrainManagerImpl deliberately does not do this itself: its

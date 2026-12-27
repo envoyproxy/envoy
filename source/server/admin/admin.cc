@@ -21,6 +21,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/fmt.h"
+#include "source/common/common/macros.h"
 #include "source/common/common/matchers.h"
 #include "source/common/common/mutex_tracer_impl.h"
 #include "source/common/common/utility.h"
@@ -36,11 +37,14 @@
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/request_id/uuid/config.h"
 #include "source/server/admin/utils.h"
 
+#include "absl/strings/match.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "spdlog/spdlog.h"
 
@@ -402,6 +406,30 @@ private:
   Buffer::OwnedImpl response_;
 };
 
+const Http::LowerCaseString& secFetchSiteHeader() {
+  CONSTRUCT_ON_FIRST_USE(Http::LowerCaseString, "sec-fetch-site");
+}
+
+// Browsers add the Sec-Fetch-Site and Origin headers to POST requests. Returns true if one of them
+// shows that a page of another site sent the request. Other clients do not send these headers.
+bool isCrossSiteRequest(const Http::RequestHeaderMap& headers) {
+  const auto fetch_site = headers.get(secFetchSiteHeader());
+  if (!fetch_site.empty()) {
+    // "none" means that the user started the request, and not a page.
+    const absl::string_view value = fetch_site[0]->value().getStringView();
+    return value != "same-origin" && value != "none";
+  }
+  // Browsers do not send Sec-Fetch-Site over plain HTTP, unless the host is localhost.
+  const auto origin = headers.get(Http::CustomHeaders::get().Origin);
+  if (origin.empty()) {
+    return false;
+  }
+  // The value is "null" or "scheme://host[:port]".
+  const std::pair<absl::string_view, absl::string_view> scheme_and_host =
+      absl::StrSplit(origin[0]->value().getStringView(), absl::MaxSplits("://", 1));
+  return !absl::EqualsIgnoreCase(scheme_and_host.second, headers.getHostValue());
+}
+
 } // namespace
 
 Admin::RequestPtr Admin::makeStaticTextRequest(absl::string_view response, Http::Code code) {
@@ -447,6 +475,14 @@ Admin::RequestPtr AdminImpl::makeRequest(AdminStream& admin_stream) const {
           return Admin::makeStaticTextRequest(
               fmt::format("Method {} not allowed, POST required.", method),
               Http::Code::MethodNotAllowed);
+        }
+        if (Runtime::runtimeFeatureEnabled(
+                "envoy.reloadable_features.admin_reject_cross_site_mutations") &&
+            isCrossSiteRequest(admin_stream.getRequestHeaders())) {
+          ENVOY_LOG(error, "admin path \"{}\" mutates state, rejecting a cross-site request",
+                    handler.prefix_);
+          return Admin::makeStaticTextRequest("Cross-site requests are not allowed.",
+                                              Http::Code::Forbidden);
         }
       }
 
