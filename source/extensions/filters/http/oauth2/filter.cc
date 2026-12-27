@@ -47,6 +47,15 @@ namespace {
 Http::RegisterCustomInlineHeader<Http::CustomInlineHeaderRegistry::Type::RequestHeaders>
     authorization_handle(Http::CustomHeaders::get().Authorization);
 
+Http::ResponseHeaderMapPtr createRedirectHeaders() {
+  auto headers = Http::ResponseHeaderMapImpl::create();
+  headers->setStatus(enumToInt(Http::Code::Found));
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.oauth2_redirect_no_store")) {
+    headers->addReference(Http::CustomHeaders::get().CacheControl, "no-store");
+  }
+  return headers;
+}
+
 // Cryptographically safe HMAC comparison of two string views.
 bool safeStringViewEqual(absl::string_view s1, absl::string_view s2) {
   if (s1.length() != s2.length()) {
@@ -1175,10 +1184,8 @@ Http::FilterHeadersStatus OAuth2Filter::decodeHeaders(Http::RequestHeaderMap& he
 
       // Since the user is already logged in, we don't need to exchange the auth code for tokens.
       // Instead, we redirect the user back to the original request URL.
-      Http::ResponseHeaderMapPtr response_headers{
-          Http::createHeaderMap<Http::ResponseHeaderMapImpl>(
-              {{Http::Headers::get().Status, std::to_string(enumToInt(Http::Code::Found))},
-               {Http::Headers::get().Location, result.original_request_url_}})};
+      auto response_headers = createRedirectHeaders();
+      response_headers->setLocation(result.original_request_url_);
       addFlowCookieDeletionHeaders(*response_headers, flow_id_);
       decoder_callbacks_->encodeHeaders(std::move(response_headers), true, REDIRECT_RACE);
       return Http::FilterHeadersStatus::StopIteration;
@@ -1440,8 +1447,7 @@ std::string OAuth2Filter::decryptToken(absl::string_view encrypted_token) const 
 }
 
 void OAuth2Filter::redirectToOAuthServer(Http::RequestHeaderMap& headers) {
-  Http::ResponseHeaderMapPtr response_headers{Http::createHeaderMap<Http::ResponseHeaderMapImpl>(
-      {{Http::Headers::get().Status, std::to_string(enumToInt(Http::Code::Found))}})};
+  auto response_headers = createRedirectHeaders();
   // Construct the correct scheme. We default to https since this is a requirement for OAuth to
   // succeed. However, if a downstream client explicitly declares the "http" scheme for whatever
   // reason, we also use "http" when constructing our redirect uri to the authorization server.
@@ -1557,8 +1563,7 @@ void OAuth2Filter::redirectToOAuthServer(Http::RequestHeaderMap& headers) {
  * Modifies the state of the filter by adding response headers to the decoder_callbacks
  */
 Http::FilterHeadersStatus OAuth2Filter::signOutUser(const Http::RequestHeaderMap& headers) const {
-  Http::ResponseHeaderMapPtr response_headers{Http::createHeaderMap<Http::ResponseHeaderMapImpl>(
-      {{Http::Headers::get().Status, std::to_string(enumToInt(Http::Code::Found))}})};
+  auto response_headers = createRedirectHeaders();
   const CookieNames& cookie_names = config_->cookieNames();
 
   // Map cookie names to their respective paths from configuration.
@@ -1788,8 +1793,7 @@ void OAuth2Filter::finishGetAccessTokenFlow() {
     return;
   }
 
-  Http::ResponseHeaderMapPtr response_headers{Http::createHeaderMap<Http::ResponseHeaderMapImpl>(
-      {{Http::Headers::get().Status, std::to_string(enumToInt(Http::Code::Found))}})};
+  auto response_headers = createRedirectHeaders();
 
   setOAuthResponseCookies(*response_headers, getEncodedToken());
   // Delete the csrf and code_verifier cookies after a successful OAuth flow.
