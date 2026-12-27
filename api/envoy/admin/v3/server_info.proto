@@ -62,7 +62,7 @@ message ServerInfo {
   bool hot_restart_initializing = 8;
 }
 
-// [#next-free-field: 45]
+// [#next-free-field: 46]
 message CommandLineOptions {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.admin.v2alpha.CommandLineOptions";
@@ -212,6 +212,9 @@ message CommandLineOptions {
 
   // See :option:`--enable-core-dump` for details.
   bool enable_core_dump = 37;
+
+  // See :option:`--deny-exec` for details.
+  bool deny_exec = 45;
 
   // See :option:`--stats-tag` for details.
   repeated string stats_tag = 38;

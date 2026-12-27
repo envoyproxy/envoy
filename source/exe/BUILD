@@ -263,7 +263,10 @@ envoy_cc_linux_library(
     deps = [
         ":platform_header_lib",
         "//source/common/common:thread_lib",
+        "//source/common/common:utility_lib",
         "//source/common/filesystem:filesystem_lib",
+        "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

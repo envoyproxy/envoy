@@ -113,7 +113,7 @@ TEST_F(OptionsImplTest, AllOptions) {
       "--log-path "
       "/foo/bar "
       "--disable-hot-restart --cpuset-threads --allow-unknown-static-fields "
-      "--reject-unknown-dynamic-fields --base-id 5 "
+      "--reject-unknown-dynamic-fields --base-id 5 --deny-exec "
       "--use-dynamic-base-id --base-id-path /foo/baz "
       "--stats-tag foo:bar --stats-tag baz:bar "
       "--socket-path /foo/envoy_domain_socket --socket-mode 644");
@@ -139,6 +139,8 @@ TEST_F(OptionsImplTest, AllOptions) {
   EXPECT_EQ(std::chrono::seconds(90), options->parentShutdownTime());
   EXPECT_TRUE(options->hotRestartDisabled());
   EXPECT_TRUE(options->cpusetThreadsEnabled());
+  EXPECT_TRUE(options->denyExecEnabled());
+  EXPECT_TRUE(options->toCommandLineOptions()->deny_exec());
   EXPECT_TRUE(options->allowUnknownStaticFields());
   EXPECT_TRUE(options->rejectUnknownDynamicFields());
   EXPECT_EQ(5U, options->baseId());
@@ -337,6 +339,7 @@ TEST_F(OptionsImplTest, DefaultParams) {
   EXPECT_EQ(0U, options->statsTags().size());
   EXPECT_FALSE(options->hotRestartDisabled());
   EXPECT_FALSE(options->cpusetThreadsEnabled());
+  EXPECT_FALSE(options->denyExecEnabled());
   EXPECT_EQ(0U, options->fileBufferMaxSizeKB());
 
   // Validate that CommandLineOptions is constructed correctly with default params.

@@ -164,6 +164,7 @@ public:
   bool signalHandlingEnabled() const override { return signal_handling_enabled_; }
   bool mutexTracingEnabled() const override { return mutex_tracing_enabled_; }
   bool coreDumpEnabled() const override { return core_dump_enabled_; }
+  bool denyExecEnabled() const override { return deny_exec_enabled_; }
   const Stats::TagVector& statsTags() const override { return stats_tags_; }
   bool cpusetThreadsEnabled() const override { return cpuset_threads_; }
   const std::vector<std::string>& disabledExtensions() const override {
@@ -232,6 +233,7 @@ private:
   bool signal_handling_enabled_{true};
   bool mutex_tracing_enabled_{false};
   bool core_dump_enabled_{false};
+  bool deny_exec_enabled_{false};
   bool cpuset_threads_{false};
   std::vector<std::string> disabled_extensions_;
   Stats::TagVector stats_tags_;
