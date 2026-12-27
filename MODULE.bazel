@@ -634,7 +634,7 @@ oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
 oci.pull(
     name = "distroless_base_nossl",
     # tag: nonroot
-    digest = "sha256:e6b0f82595aa1edde72c8054de7a9dca30f0f8f54820c37a167c0ddfc21c5c67",
+    digest = "sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b",
     image = "gcr.io/distroless/base-nossl-debian13",
     platforms = [
         "linux/amd64",
