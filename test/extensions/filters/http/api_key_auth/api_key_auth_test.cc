@@ -821,6 +821,33 @@ TEST_F(FilterTest, HideCredentialsNoPathWithQueryKeySource) {
   EXPECT_EQ(request_headers.Path(), nullptr);
 }
 
+TEST_F(FilterTest, HideCredentialsQueryKeySourcePreservesQueryEncoding) {
+  const std::string config_yaml = R"EOF(
+  credentials:
+  - key: key1
+    client: user1
+  key_sources:
+  - query: "api_key"
+  forwarding:
+    header: "x-client-id"
+    hide_credentials: true
+  )EOF";
+
+  setup(config_yaml, {});
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "GET"},
+      {":path", "/data?api_key=key1&next=x%26admin%3Dtrue%23f"},
+      {":authority", "host"}};
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, true));
+  EXPECT_EQ(stats_.counterFromString("stats.api_key_auth.allowed").value(), 1);
+  EXPECT_EQ(request_headers.get_("x-client-id"), "user1");
+  // The key parameter is removed in place: the rest of the query string keeps its original
+  // encoding, so decoded delimiters cannot be injected into the forwarded path.
+  EXPECT_EQ(request_headers.get_(":path"), "/data?next=x%26admin%3Dtrue%23f");
+}
+
 } // namespace ApiKeyAuth
 } // namespace HttpFilters
 } // namespace Extensions
