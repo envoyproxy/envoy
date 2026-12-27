@@ -431,6 +431,9 @@ following are the command line options that Envoy supports.
   do not work with this flag. Loading shared libraries is not affected. With hot restart, the flag has to be
   passed to each new Envoy process; the hot restarter script itself is not restricted.
 
+  As a side effect of Landlock, the process can not move or hard link files into another directory. Envoy itself
+  does not do this, but extensions might.
+
   Envoy does not start if the kernel does not support Landlock (added in Linux 5.13), if Landlock is disabled, or
   if a sandbox, for example the seccomp profile of a container, blocks its system calls.
 
