@@ -120,6 +120,21 @@ protected:
     return handleResponse(message);
   }
 
+  UpdateAck deliverDiscoveryResponseExpectingRemoved(
+      std::vector<std::pair<std::string, std::string>> added_resources,
+      std::vector<std::string> removed_resources, const std::string& version_info,
+      std::vector<std::string> expected_removed) {
+    envoy::service::discovery::v3::DeltaDiscoveryResponse message;
+    *message.mutable_resources() = populateRepeatedResource(added_resources);
+    *message.mutable_removed_resources() = populateRepeatedString(removed_resources);
+    message.set_system_version_info(version_info);
+    EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+        .WillOnce([&expected_removed](const auto&, const auto& removed, const auto&) {
+          EXPECT_THAT(removed, testing::ElementsAreArray(expected_removed));
+        });
+    return handleResponse(message);
+  }
+
   UpdateAck deliverBadDiscoveryResponse(
       const Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource>& added_resources,
       const Protobuf::RepeatedPtrField<std::string>& removed_resources,
@@ -699,6 +714,404 @@ TEST_F(DeltaSubscriptionStateTestBlank, IgnoreSuperfluousResources) {
   EXPECT_TRUE(req->resource_names_unsubscribe().empty());
   EXPECT_THAT(req->initial_resource_versions(),
               UnorderedElementsAre(Pair("foo", "1"), Pair("bar", "1")));
+}
+
+class AliasDeltaSubscriptionStateTest : public DeltaSubscriptionStateTestBlank {
+protected:
+  struct Added {
+    std::string name_;
+    std::string version_;
+    std::vector<std::string> aliases_;
+    bool has_resource_{true};
+    std::optional<int64_t> ttl_s_{};
+  };
+
+  static Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource>
+  resources(const std::vector<Added>& added) {
+    Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> ret;
+    for (const auto& a : added) {
+      auto* resource = ret.Add();
+      resource->set_name(a.name_);
+      resource->set_version(a.version_);
+      for (const auto& alias : a.aliases_) {
+        resource->add_aliases(alias);
+      }
+      if (a.has_resource_) {
+        resource->mutable_resource();
+      }
+      if (a.ttl_s_.has_value()) {
+        resource->mutable_ttl()->set_seconds(*a.ttl_s_);
+      }
+    }
+    return ret;
+  }
+
+  // Delivers resources without TTLs.
+  void deliver(const std::vector<Added>& added, const std::vector<std::string>& removed = {}) {
+    EXPECT_CALL(*ttl_timer_, disableTimer());
+    deliverDiscoveryResponse(resources(added), populateRepeatedString(removed), "d");
+  }
+
+  // Delivers resources without TTLs, and expects the removed names passed on.
+  void deliverExpectingRemoved(const std::vector<Added>& added,
+                               const std::vector<std::string>& removed,
+                               const std::vector<std::string>& expected_removed) {
+    EXPECT_CALL(*ttl_timer_, disableTimer());
+    envoy::service::discovery::v3::DeltaDiscoveryResponse message;
+    *message.mutable_resources() = resources(added);
+    *message.mutable_removed_resources() = populateRepeatedString(removed);
+    message.set_system_version_info("d");
+    EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+        .WillOnce([expected_removed](const auto&, const auto& got_removed, const auto&) {
+          EXPECT_THAT(got_removed, testing::ElementsAreArray(expected_removed));
+        });
+    EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Ok, handleResponse(message).error_detail_.code());
+  }
+
+  // The initial_resource_versions sent on a new stream.
+  Protobuf::Map<std::string, std::string> initialVersionsAfterReconnect() {
+    markStreamFresh(true);
+    return getNextRequestAckless()->initial_resource_versions();
+  }
+};
+
+TEST_F(AliasDeltaSubscriptionStateTest, ResourceAnsweringRequestedAliasKeepsVersion) {
+  updateSubscriptionInterest({"alias"}, {});
+  getNextRequestAckless();
+  deliver({{"canonical", "1", {"alias"}}, {"unrelated", "1", {"other_alias"}}});
+
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("alias"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("canonical", "1")));
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UpdateWithoutAliasesKeepsVersion) {
+  updateSubscriptionInterest({"alias"}, {});
+  getNextRequestAckless();
+  deliver({{"canonical", "1", {"alias"}}});
+  deliver({{"canonical", "2", {}}});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("canonical", "2")));
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, RemovedAliasAnsweredResourceIsDropped) {
+  updateSubscriptionInterest({"alias"}, {});
+  getNextRequestAckless();
+  deliver({{"canonical", "1", {"alias"}}});
+  deliver({}, {"canonical"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+
+  // It is not tracked anymore, so an update without aliases is ignored.
+  deliver({{"canonical", "2", {}}});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnresolvedAliasIsNotTracked) {
+  updateSubscriptionInterest({"alias"}, {});
+  getNextRequestAckless();
+  deliver({{"not_found", "1", {"alias"}, /*has_resource=*/false}});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnsubscribingAliasDropsResourceAndTtl) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+  updateSubscriptionInterest({"alias", "other"}, {});
+  getNextRequestAckless();
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(resources({{"canonical", "1", {"alias"}, true, 1}}), {}, "d1",
+                             "nonce1");
+  }
+
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {"alias"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, ResourceKeptUntilLastAliasIsUnsubscribed) {
+  updateSubscriptionInterest({"alias1", "alias2", "other"}, {});
+  getNextRequestAckless();
+  deliver({{"canonical", "1", {"alias1"}}});
+  // The second alias arrives on a later update.
+  deliver({{"canonical", "2", {"alias2"}}});
+
+  updateSubscriptionInterest({}, {"alias1"});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("canonical", "2")));
+
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {"alias2"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnsubscribingWildcardKeepsAliasAnsweredResourceAndTtl) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+  updateSubscriptionInterest({WildcardStr, "alias"}, {});
+  getNextRequestAckless();
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(
+        resources({{"canonical", "1", {"alias"}, true, 1}, {"wild1", "1", {}}}), {}, "d1",
+        "nonce1");
+  }
+
+  EXPECT_CALL(*ttl_timer_, enabled());
+  updateSubscriptionInterest({}, {WildcardStr});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("canonical", "1")));
+
+  // The TTL is still running.
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce([](const auto& added, const auto& removed, const auto&) {
+        EXPECT_TRUE(added.empty());
+        EXPECT_THAT(removed, testing::ElementsAre("canonical"));
+      });
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  time_system.setSystemTime(std::chrono::seconds(2));
+  ttl_timer_->invokeCallback();
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnsubscribingAliasWithWildcardMakesResourceAmbiguous) {
+  updateSubscriptionInterest({WildcardStr, "alias"}, {});
+  getNextRequestAckless();
+  deliver({{"canonical", "1", {"alias"}}});
+
+  // It could also come from the wildcard subscription.
+  updateSubscriptionInterest({}, {"alias"});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("canonical", "1")));
+
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {WildcardStr});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnsubscribingWildcardAndAliasTogetherDropsResource) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+  updateSubscriptionInterest({WildcardStr, "alias"}, {});
+  getNextRequestAckless();
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(resources({{"canonical", "1", {"alias"}, true, 1}}), {}, "d1",
+                             "nonce1");
+  }
+
+  // The wildcard pass keeps the TTL of the alias-answered resource, then the alias pass drops it.
+  EXPECT_CALL(*ttl_timer_, enabled());
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {WildcardStr, "alias"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+
+  // Nothing is left behind as ambiguous either.
+  updateSubscriptionInterest({WildcardStr}, {});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, RequestingCanonicalNameKeepsVersion) {
+  updateSubscriptionInterest({"alias"}, {});
+  getNextRequestAckless();
+  deliver({{"canonical", "1", {"alias"}}});
+
+  updateSubscriptionInterest({"canonical"}, {});
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("alias", "canonical"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("canonical", "1")));
+
+  deliver({{"canonical", "2", {"alias"}}});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("canonical", "2")));
+
+  // Requested by its own name, it no longer depends on the alias.
+  updateSubscriptionInterest({}, {"alias"});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("canonical", "2")));
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, HeartbeatAndTtlOfAliasAnsweredResource) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+  updateSubscriptionInterest({"alias"}, {});
+  getNextRequestAckless();
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(resources({{"canonical", "1", {"alias"}, true, 1}}), {}, "d1",
+                             "nonce1");
+  }
+  {
+    // A heartbeat for the canonical name refreshes the TTL and is not passed on.
+    EXPECT_CALL(*ttl_timer_, enabled());
+    deliverDiscoveryResponse(resources({{"canonical", "1", {}, false, 1}}), {}, "d2", "nonce2",
+                             true, 0);
+  }
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce([](const auto& added, const auto& removed, const auto&) {
+        EXPECT_TRUE(added.empty());
+        EXPECT_THAT(removed, testing::ElementsAre("canonical"));
+      });
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  time_system.setSystemTime(std::chrono::seconds(2));
+  ttl_timer_->invokeCallback();
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnsubscribingPromotedCanonicalKeepsItForAlias) {
+  updateSubscriptionInterest({"alias"}, {});
+  getNextRequestAckless();
+  deliver({{"canonical", "1", {"alias"}}});
+  updateSubscriptionInterest({"canonical"}, {});
+  getNextRequestAckless();
+
+  // "alias" is still requested, and the server won't send the resource again for it.
+  updateSubscriptionInterest({}, {"canonical"});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("canonical", "1")));
+
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {"alias"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, MultiGlobAliasedResourceIsSentOnceOnReconnect) {
+  updateSubscriptionInterest({"ns1/*", "ns2/*"}, {});
+  getNextRequestAckless();
+  deliver({{"flat", "1", {"ns1/a", "ns2/b"}}, {"unrelated", "1", {"ns3/c"}}});
+  // Two recorded keys, but a single alias_resource_state_ entry; ns3/* is not subscribed.
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("flat", "1")));
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UpdateAndHeartbeatWithoutAliasesKeepGlobAliasedVersion) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  deliver({{"flat", "1", {"ns1/a"}}});
+  deliver({{"flat", "2", {}}});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("flat", "2")));
+
+  // A heartbeat is matched against alias_resource_state_ and keeps the version.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverDiscoveryResponse(resources({{"flat", "2", {}, /*has_resource=*/false}}), {}, "d",
+                           std::nullopt, true, 0);
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("flat", "2")));
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, TtlExpiryRemovesGlobAliasedResource) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(resources({{"flat", "1", {"ns1/a"}, true, 1}}), {}, "d1", "nonce1");
+  }
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce([](const auto& added, const auto& removed, const auto&) {
+        EXPECT_TRUE(added.empty());
+        EXPECT_THAT(removed, testing::ElementsAre("flat"));
+      });
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  time_system.setSystemTime(std::chrono::seconds(2));
+  ttl_timer_->invokeCallback();
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, CanonicalRemovalDropsGlobAliasedResource) {
+  updateSubscriptionInterest({"ns1/*", "ns2/*"}, {});
+  getNextRequestAckless();
+  deliver({{"flat", "1", {"ns1/a", "ns2/b"}}});
+  deliver({}, {"flat"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+
+  // The aliases are gone with the resource, so an update without aliases is ignored.
+  deliver({{"flat", "2", {}}});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, EmptiedGlobDoesNotDropFlatAliasedResource) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  deliver({{"flat", "1", {"ns1/a"}}});
+
+  // "<prefix>/*" in removed_resources does not implicitly remove flat-named resources held through
+  // a glob-covered alias; the server removes them by their canonical name.
+  deliverExpectingRemoved({}, {"ns1/*"}, {"ns1/*"});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("flat", "1")));
+
+  // Removing by canonical name drops it and its aliases.
+  deliver({}, {"flat"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnsubscribingExactAliasKeepsGlobCoveredResourceAndTtl) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+  updateSubscriptionInterest({"ns1/*", "ns1/a"}, {});
+  getNextRequestAckless();
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(resources({{"flat", "1", {"ns1/a"}, true, 1}}), {}, "d1", "nonce1");
+  }
+
+  // ns1/* still covers ns1/a, so neither the version nor the TTL is touched.
+  updateSubscriptionInterest({}, {"ns1/a"});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("flat", "1")));
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce([](const auto& added, const auto& removed, const auto&) {
+        EXPECT_TRUE(added.empty());
+        EXPECT_THAT(removed, testing::ElementsAre("flat"));
+      });
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  time_system.setSystemTime(std::chrono::seconds(2));
+  ttl_timer_->invokeCallback();
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnsubscribingExactAliasThenGlobDropsResource) {
+  updateSubscriptionInterest({"ns1/*", "ns1/a"}, {});
+  getNextRequestAckless();
+  deliver({{"flat", "1", {"ns1/a"}}});
+
+  updateSubscriptionInterest({}, {"ns1/a"});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("flat", "1")));
+
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {"ns1/*"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, UnsubscribingGlobThenExactAliasDropsResource) {
+  updateSubscriptionInterest({"ns1/*", "ns1/a"}, {});
+  getNextRequestAckless();
+  deliver({{"flat", "1", {"ns1/a"}}});
+
+  // ns1/a is still requested by its name.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {"ns1/*"});
+  EXPECT_THAT(initialVersionsAfterReconnect(), UnorderedElementsAre(Pair("flat", "1")));
+
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {"ns1/a"});
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
+}
+
+TEST_F(AliasDeltaSubscriptionStateTest, GlobAliasIsRejected) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  for (const std::string alias : {"ns1/*", "/*"}) {
+    UpdateAck ack = deliverDiscoveryResponse(resources({{"flat", "1", {alias}}}), {}, "d1",
+                                             std::nullopt, false);
+    EXPECT_EQ(fmt::format("alias {} of resource flat ending in '/*' is a glob collection, not a "
+                          "resource",
+                          alias),
+              ack.error_detail_.message());
+  }
+  EXPECT_TRUE(initialVersionsAfterReconnect().empty());
 }
 
 class DeltaSubscriptionStateTestWithResources : public DeltaSubscriptionStateTestBase {
@@ -1642,6 +2055,432 @@ TEST_F(VhdsDeltaSubscriptionStateTest, ResourceTTL) {
   // Heartbeat update should not be propagated to the subscription callback.
   EXPECT_CALL(*ttl_timer_, enabled());
   deliverDiscoveryResponse(create_resource_with_ttl(false), {}, "debug1", "nonce1", true, 1);
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobTracksSingleLevelResourceVersions) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+
+  // Only the single-level matches under ns1 are tracked.
+  deliverSimpleDiscoveryResponse(
+      {{"ns1/a", "1"}, {"ns1/b", "2"}, {"ns1/sub/c", "3"}, {"ns2/d", "4"}, {"e", "5"}}, {}, "d1");
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_THAT(req->initial_resource_versions(),
+              UnorderedElementsAre(Pair("ns1/a", "1"), Pair("ns1/b", "2")));
+
+  deliverSimpleDiscoveryResponse({}, {"ns1/a"}, "d2");
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns1/b", "2")));
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobResourceHeartbeatAndTtl) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
+  auto* resource = resources.Add();
+  resource->set_name("ns1/a");
+  resource->set_version("1");
+  resource->mutable_resource();
+  resource->mutable_ttl()->set_seconds(1);
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(_, _));
+    deliverDiscoveryResponse(resources, {}, "d1", "n1", true, 1);
+  }
+
+  // A body-less resource at the tracked version is a heartbeat, not an update.
+  resource->clear_resource();
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    deliverDiscoveryResponse(resources, {}, "d2", "n2", true, 0);
+  }
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce([](const auto& added, const auto& removed, const auto&) {
+        EXPECT_TRUE(added.empty());
+        EXPECT_THAT(removed, testing::ElementsAre("ns1/a"));
+      });
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  time_system.setSystemTime(std::chrono::seconds(2));
+  ttl_timer_->invokeCallback();
+
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_TRUE(req->initial_resource_versions().empty());
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingPrefixGlobDropsItsResourcesAndTtls) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+
+  updateSubscriptionInterest({"ns1/*", "ns2/*"}, {});
+  getNextRequestAckless();
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
+  for (const std::string name : {"ns1/a", "ns2/b"}) {
+    auto* resource = resources.Add();
+    resource->set_name(name);
+    resource->set_version("1");
+    resource->mutable_resource();
+  }
+  resources[0].mutable_ttl()->set_seconds(1);
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(resources, {}, "d1", "n1", true, 2);
+  }
+
+  // The TTL of ns1/a is dropped with ns1/*, so no TTL is left.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {"ns1/*"});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("ns1/*"));
+
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns2/*"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns2/b", "1")));
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobKeepsUnsubscribedExplicitNameItCovers) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  deliverSimpleDiscoveryResponse({{"ns1/a", "1"}}, {}, "d1");
+
+  // The version received via ns1/* carries over to the explicit subscription.
+  updateSubscriptionInterest({"ns1/a"}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/a"));
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*", "ns1/a"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns1/a", "1")));
+
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
+  auto* resource = resources.Add();
+  resource->set_name("ns1/a");
+  resource->set_version("2");
+  resource->mutable_resource();
+  resource->mutable_ttl()->set_seconds(1);
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(resources, {}, "d2", "n2", true, 1);
+  }
+
+  // ns1/* covers ns1/a by its name, so ns1/a is kept with its version and TTL without the server
+  // sending it again.
+  updateSubscriptionInterest({}, {"ns1/a"});
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("ns1/a"));
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns1/a", "2")));
+
+  // A body-less ns1/a at the kept version is a heartbeat.
+  resource->clear_resource();
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    deliverDiscoveryResponse(resources, {}, "d3", "n3", true, 0);
+  }
+
+  // The kept TTL still expires ns1/a.
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce([](const auto& added, const auto& removed, const auto&) {
+        EXPECT_TRUE(added.empty());
+        EXPECT_THAT(removed, testing::ElementsAre("ns1/a"));
+      });
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  time_system.setSystemTime(std::chrono::seconds(2));
+  ttl_timer_->invokeCallback();
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, WildcardKeepsUnsubscribedExplicitNameAmbiguous) {
+  updateSubscriptionInterest({WildcardStr, "foo"}, {});
+  getNextRequestAckless();
+  deliverSimpleDiscoveryResponse({{"foo", "1"}}, {}, "d1");
+
+  // Only a glob covers a resource by its name; under "*" the resource is still ambiguous, and so
+  // is dropped with the wildcard.
+  updateSubscriptionInterest({}, {"foo"});
+  getNextRequestAckless();
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({"ns1/*"}, {WildcardStr});
+  getNextRequestAckless();
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_TRUE(req->initial_resource_versions().empty());
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingPrefixGlobDropsAmbiguousResourcesUnderIt) {
+  updateSubscriptionInterest({"ns1/*", "ns1/a", "other"}, {});
+  getNextRequestAckless();
+  deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"other", "2"}}, {}, "d1");
+  updateSubscriptionInterest({}, {"ns1/a"});
+  getNextRequestAckless();
+
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {"ns1/*"});
+  getNextRequestAckless();
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("other"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("other", "2")));
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingWildcardMovesCoveredResourcesToPrefixGlob) {
+  updateSubscriptionInterest({WildcardStr, "ns1/c"}, {});
+  getNextRequestAckless();
+  deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"ns2/b", "2"}, {"ns1/c", "3"}}, {}, "d1");
+
+  // ns1/a stays a wildcard resource when ns1/* is added, and ns1/c becomes ambiguous.
+  updateSubscriptionInterest({"ns1/*"}, {"ns1/c"});
+  getNextRequestAckless();
+
+  // Only what ns1/* still covers is kept.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {WildcardStr});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre(WildcardStr));
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_THAT(req->initial_resource_versions(),
+              UnorderedElementsAre(Pair("ns1/a", "1"), Pair("ns1/c", "3")));
+
+  // ns1/a is now tracked under ns1/*, so a body-less resource at its version is a heartbeat.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverDiscoveryResponse(populateRepeatedResource({{"ns1/a", "1"}}), {}, "d2", "n2", true, 0);
+  deliverSimpleDiscoveryResponse({}, {"ns1/a", "ns1/c"}, "d3");
+  markStreamFresh(true);
+  EXPECT_TRUE(getNextRequestAckless()->initial_resource_versions().empty());
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingPrefixGlobKeepsResourcesCoveredByWildcard) {
+  updateSubscriptionInterest({WildcardStr, "ns1/*"}, {});
+  getNextRequestAckless();
+  deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"ns2/b", "2"}}, {}, "d1");
+
+  // No timer update: no TTL is dropped.
+  updateSubscriptionInterest({}, {"ns1/*"});
+  getNextRequestAckless();
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  // A lone wildcard is sent in the legacy form.
+  EXPECT_TRUE(req->resource_names_subscribe().empty());
+  EXPECT_THAT(req->initial_resource_versions(),
+              UnorderedElementsAre(Pair("ns1/a", "1"), Pair("ns2/b", "2")));
+
+  // ns1/a is a wildcard resource again, so it is dropped with the wildcard.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({"other"}, {WildcardStr});
+  getNextRequestAckless();
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("other"));
+  EXPECT_TRUE(req->initial_resource_versions().empty());
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobInRemovedResourcesKeepsSubscription) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  // A server lists the glob in removed_resources when nothing matches it.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Ok,
+            deliverDiscoveryResponseExpectingRemoved({}, {"ns1/*"}, "d1", {"ns1/*"})
+                .error_detail_.code());
+  EXPECT_FALSE(subscriptionUpdatePending());
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_TRUE(req->initial_resource_versions().empty());
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobInRemovedResourcesClearsCollection) {
+  updateSubscriptionInterest({"ns1/*", "ns1/b", "ns2/*"}, {});
+  getNextRequestAckless();
+  deliverSimpleDiscoveryResponse(
+      {{"ns1/a", "1"}, {"ns1/b", "2"}, {"ns1/c", "3"}, {"ns1/sub/d", "4"}, {"ns2/e", "5"}}, {},
+      "d1");
+
+  // The members of ns1/* are removed with it, except ns1/b which is also subscribed by name.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  EXPECT_EQ(
+      Grpc::Status::WellKnownGrpcStatus::Ok,
+      deliverDiscoveryResponseExpectingRemoved({}, {"ns1/*"}, "d2", {"ns1/*", "ns1/a", "ns1/c"})
+          .error_detail_.code());
+  EXPECT_FALSE(subscriptionUpdatePending());
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*", "ns1/b", "ns2/*"));
+  EXPECT_THAT(req->initial_resource_versions(),
+              UnorderedElementsAre(Pair("ns1/b", "2"), Pair("ns2/e", "5")));
+
+  // The glob is still subscribed, so a later member is tracked again.
+  deliverSimpleDiscoveryResponse({{"ns1/f", "6"}}, {}, "d3");
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->initial_resource_versions(),
+              UnorderedElementsAre(Pair("ns1/b", "2"), Pair("ns1/f", "6"), Pair("ns2/e", "5")));
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobInRemovedResourcesClearsWildcardAndAmbiguous) {
+  updateSubscriptionInterest({WildcardStr, "ns1/c"}, {});
+  getNextRequestAckless();
+  deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"ns1/c", "2"}, {"ns2/b", "3"}}, {}, "d1");
+  // ns1/c becomes ambiguous and ns1/a stays a wildcard resource once ns1/* is added.
+  updateSubscriptionInterest({}, {"ns1/c"});
+  getNextRequestAckless();
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+
+  // ns1/a is updated in the same response, so it is left to that update.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Ok,
+            deliverDiscoveryResponseExpectingRemoved({{"ns1/a", "4"}}, {"ns1/*"}, "d2",
+                                                     {"ns1/*", "ns1/c"})
+                .error_detail_.code());
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->initial_resource_versions(),
+              UnorderedElementsAre(Pair("ns1/a", "4"), Pair("ns2/b", "3")));
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobInRemovedResourcesClearsMemberTtls) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
+  auto* resource = resources.Add();
+  resource->set_name("ns1/a");
+  resource->set_version("1");
+  resource->mutable_resource();
+  resource->mutable_ttl()->set_seconds(1);
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(_, _));
+    deliverDiscoveryResponse(resources, {}, "d1", "n1", true, 1);
+  }
+
+  // No TTL is left once ns1/a is removed with ns1/*.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverDiscoveryResponse({}, populateRepeatedString({"ns1/*"}), "d2");
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobNamedResourceIsRejected) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  for (const std::string name : {"ns1/*", "/*"}) {
+    UpdateAck ack = deliverDiscoveryResponse(
+        populateRepeatedResource({{name, "1"}, {"ns1/a", "1"}}), {}, "d1", std::nullopt, false);
+    EXPECT_EQ(
+        fmt::format("resource name {} ending in '/*' is a glob collection, not a resource", name),
+        ack.error_detail_.message());
+  }
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_TRUE(req->initial_resource_versions().empty());
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, EmptyPrefixGlobIsNotSubscribed) {
+  EXPECT_ENVOY_BUG(updateSubscriptionInterest({"/*"}, {}),
+                   "the \"/*\" glob is invalid and is not subscribed to");
+  updateSubscriptionInterest({"ns1/*"}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+
+  // Unsubscribing it is a no-op.
+  updateSubscriptionInterest({}, {"/*"});
+  EXPECT_FALSE(subscriptionUpdatePending());
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobDoesNotMatchEmptyId) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  deliverSimpleDiscoveryResponse({{"ns1/", "1"}, {"ns1/a", "2"}}, {}, "d1");
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns1/a", "2")));
+}
+
+TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank,
+       UnsubscribingLegacyWildcardMovesCoveredResourcesToPrefixGlob) {
+  // The first request is the legacy wildcard.
+  EXPECT_TRUE(getNextRequestAckless()->resource_names_subscribe().empty());
+  deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"ns2/b", "2"}}, {}, "d1");
+
+  updateSubscriptionInterest({"ns1/*"}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({}, {WildcardStr});
+  getNextRequestAckless();
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns1/a", "1")));
+}
+
+class PrefixGlobDisabledDeltaSubscriptionStateTest : public DeltaSubscriptionStateTestBase {
+public:
+  PrefixGlobDisabledDeltaSubscriptionStateTest() : DeltaSubscriptionStateTestBase(TypeUrl) {
+    // The flag is read when the state is created, so recreate it.
+    scoped_runtime_.mergeValues({{"envoy.restart_features.xds_prefix_glob_subscription", "false"}});
+    ttl_timer_ = new Event::MockTimer(&dispatcher_);
+    state_ = std::make_unique<Envoy::Config::XdsMux::DeltaSubscriptionState>(
+        TypeUrl, callbacks_, dispatcher_, XdsConfigTrackerOptRef(), true);
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+TEST_F(PrefixGlobDisabledDeltaSubscriptionStateTest, PrefixGlobIsPlainResourceName) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  deliverSimpleDiscoveryResponse({{"ns1/*", "1"}, {"ns1/a", "2"}}, {}, "d1");
+
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns1/*", "1")));
+
+  // Unsubscribing it drops no other resource.
+  updateSubscriptionInterest({}, {"ns1/*"});
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("ns1/*"));
+}
+
+TEST_F(PrefixGlobDisabledDeltaSubscriptionStateTest, PrefixGlobAliasIsPlainAlias) {
+  updateSubscriptionInterest({"ns1/*"}, {});
+  getNextRequestAckless();
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
+  auto* resource = resources.Add();
+  resource->set_name("canonical");
+  resource->set_version("1");
+  resource->add_aliases("ns1/*");
+  resource->mutable_resource();
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  // Not NACKed: with prefix globs disabled, "ns1/*" is a plain requested alias.
+  deliverDiscoveryResponse(resources, {}, "d1");
+
+  markStreamFresh(true);
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("canonical", "1")));
 }
 
 } // namespace

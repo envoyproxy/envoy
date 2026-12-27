@@ -210,10 +210,23 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "alias_map_lib",
+    hdrs = ["alias_map.h"],
+    deps = [
+        "//envoy/common:optref_lib",
+        "//source/common/common:assert_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_library(
     name = "watch_map_lib",
     srcs = ["watch_map.cc"],
     hdrs = ["watch_map.h"],
     deps = [
+        ":alias_map_lib",
         "//envoy/config:custom_config_validators_interface",
         "//envoy/config:subscription_interface",
         "//envoy/config:xds_config_tracker_interface",
@@ -229,6 +242,7 @@ envoy_cc_library(
         "//source/common/config:xds_resource_lib",
         "//source/common/protobuf",
         "//source/common/runtime:runtime_features_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
     ],

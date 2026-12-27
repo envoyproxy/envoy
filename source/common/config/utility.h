@@ -28,6 +28,8 @@
 #include "source/common/version/api_version.h"
 #include "source/common/version/api_version_struct.h"
 
+#include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
 #include "udpa/type/v1/typed_struct.pb.h"
 #include "xds/type/v3/typed_struct.pb.h"
 
@@ -35,6 +37,8 @@ namespace Envoy {
 namespace Config {
 
 constexpr absl::string_view Wildcard = "*";
+// A "<prefix>/*" glob with an empty prefix, which is invalid in a non-xdstp subscription.
+constexpr absl::string_view EmptyPrefixGlob = "/*";
 
 /**
  * Constant Api Type Values, used by envoy::config::core::v3::ApiConfigSource.
@@ -519,6 +523,35 @@ public:
     }
     return buildJitteredExponentialBackOffStrategy(std::nullopt, random, default_base_interval_ms,
                                                    default_max_interval_ms);
+  }
+
+  // Returns true if `name` is a non-xdstp name ending in "/*", including the invalid empty-prefix
+  // glob "/*". Such a name never refers to an individual resource.
+  static bool hasPrefixGlobSuffix(absl::string_view name) {
+    return !absl::StartsWith(name, "xdstp:") && absl::EndsWith(name, "/*");
+  }
+
+  // Returns true if `name` is a non-xdstp "<prefix>/*" single-level glob with a non-empty prefix.
+  static bool isPrefixGlob(absl::string_view name) {
+    return name.size() > 2 && hasPrefixGlobSuffix(name);
+  }
+
+  // Returns the "<prefix>" of a "<prefix>/*" glob, or empty if `name` is not a prefix glob.
+  static absl::string_view prefixGlobNamespace(absl::string_view name) {
+    return isPrefixGlob(name) ? name.substr(0, name.size() - 2) : absl::string_view();
+  }
+
+  // Returns the non-empty part before the last '/' of a non-xdstp resource name whose last segment
+  // is non-empty, or empty if there is none (e.g. "foo", "/foo", "foo/" or an xdstp URI).
+  static absl::string_view resourceNamespace(absl::string_view resource_name) {
+    if (absl::StartsWith(resource_name, "xdstp:")) {
+      return {};
+    }
+    const auto pos = resource_name.find_last_of('/');
+    if (pos == absl::string_view::npos || pos == 0 || pos == resource_name.size() - 1) {
+      return {};
+    }
+    return resource_name.substr(0, pos);
   }
 
 private:

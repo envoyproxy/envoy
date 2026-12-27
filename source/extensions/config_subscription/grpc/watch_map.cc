@@ -69,7 +69,7 @@ public:
   }
 
   // Whether the resource was delivered to a watch that failed to apply it.
-  bool rejected(const std::string& resource_name) const {
+  bool rejected(absl::string_view resource_name) const {
     return rejected_resources_.contains(resource_name);
   }
 
@@ -138,6 +138,59 @@ void WatchMap::forgetAccept(Watch* watch) {
       it->second.erase(watch);
       if (it->second.empty()) {
         accept_prefix_watches_.erase(it);
+      }
+    }
+  }
+}
+
+void WatchMap::addWatchesOfRecordedAliases(absl::string_view name,
+                                           absl::flat_hash_set<Watch*>& interested) const {
+  const auto aliases = alias_map_.aliasesFor(name);
+  if (!aliases.has_value()) {
+    return;
+  }
+  for (const absl::string_view alias : aliases.ref()) {
+    // A recorded subscription key (exact alias or "<prefix>/*" glob) is always watched:
+    // findRemovals() forgets it with its last watch.
+    if (auto it = watch_interest_.find(alias); it != watch_interest_.end()) {
+      interested.insert(it->second.begin(), it->second.end());
+    }
+  }
+}
+
+void WatchMap::addAliasRoutedWatches(const envoy::service::discovery::v3::Resource& resource,
+                                     absl::flat_hash_set<Watch*>& interested,
+                                     std::vector<PendingAlias>& pending_aliases) const {
+  // The resource answered watched aliases before. A later update or heartbeat may carry only the
+  // canonical name, so route it by the recorded subscription keys too (the keys are a union, see
+  // AliasMap).
+  addWatchesOfRecordedAliases(resource.name(), interested);
+  for (const absl::string_view alias : resource.aliases()) {
+    // Only explicit interest in the alias (by exact name or a covering "<prefix>/*" glob) counts:
+    // wildcard and accept() routing already match the canonical name. "*" is never an alias, and
+    // "/*" is reserved for glob selectors when prefix globs are enabled.
+    if (alias == resource.name() || alias == Wildcard ||
+        (enable_prefix_glob_subscription_ && Utility::hasPrefixGlobSuffix(alias))) {
+      continue;
+    }
+    if (auto it = watch_interest_.find(alias); it != watch_interest_.end()) {
+      interested.insert(it->second.begin(), it->second.end());
+      // A response for an alias that could not be resolved carries no resource, so there is no
+      // canonical resource whose later updates should follow the alias.
+      if (resource.has_resource()) {
+        pending_aliases.push_back({resource.name(), alias, /*is_prefix_glob=*/false});
+      }
+    }
+    if (enable_prefix_glob_subscription_ && !prefix_glob_interest_.empty()) {
+      if (const absl::string_view ns = Utility::resourceNamespace(alias); !ns.empty()) {
+        if (auto it = prefix_glob_interest_.find(ns); it != prefix_glob_interest_.end()) {
+          interested.insert(it->second.begin(), it->second.end());
+          // Record the "<prefix>/*" key (built from 'ns' once accepted), not the alias: it is the
+          // name the watches subscribed to, so findRemovals() forgets it with its last watch.
+          if (resource.has_resource()) {
+            pending_aliases.push_back({resource.name(), ns, /*is_prefix_glob=*/true});
+          }
+        }
       }
     }
   }
@@ -320,6 +373,17 @@ absl::flat_hash_set<Watch*> WatchMap::watchesInterestedIn(const std::string& res
       ret.insert(watch);
     }
   }
+  // A non-xdstp resource "<prefix>/<id>" also reaches the watches subscribed to "<prefix>/*". Like
+  // the xdstp glob collections of xRFC TP1, the match is one level only: "a/b/c" matches "a/b/*"
+  // but not "a/*", and "a/" (an empty id) matches nothing.
+  if (!prefix_glob_interest_.empty() && !is_xdstp) {
+    const absl::string_view ns = Utility::resourceNamespace(resource_name);
+    if (!ns.empty()) {
+      if (auto it = prefix_glob_interest_.find(ns); it != prefix_glob_interest_.end()) {
+        ret.insert(it->second.begin(), it->second.end());
+      }
+    }
+  }
   return ret;
 }
 
@@ -456,8 +520,11 @@ void WatchMap::onConfigUpdate(
   // resources the watch map is interested in. Reserve the correct amount of
   // space for the vector for the good case.
   decoded_resources.reserve(added_resources.size());
+  std::vector<PendingAlias> pending_aliases;
   for (const auto* r : added_resources) {
-    const absl::flat_hash_set<Watch*>& interested_in_r = watchesInterestedIn(r->name());
+    // A set, so a watch that matches the name and/or several aliases gets r only once.
+    absl::flat_hash_set<Watch*> interested_in_r = watchesInterestedIn(r->name());
+    addAliasRoutedWatches(*r, interested_in_r, pending_aliases);
     // If there are no watches, then we don't need to decode. If there are watches, they should all
     // be for the same resource type, so we can just use the callbacks of the first watch to decode.
     if (interested_in_r.empty()) {
@@ -471,7 +538,11 @@ void WatchMap::onConfigUpdate(
   }
   absl::flat_hash_map<Watch*, Protobuf::RepeatedPtrField<std::string>> per_watch_removed;
   for (const auto& r : removed_resources) {
-    const absl::flat_hash_set<Watch*>& interested_in_r = watchesInterestedIn(r);
+    absl::flat_hash_set<Watch*> interested_in_r = watchesInterestedIn(r);
+    // removed_resources carries no aliases and always identifies resources by canonical name, so
+    // also notify the watches that subscribed to the resource by an alias (or covering glob)
+    // through alias_map_.
+    addWatchesOfRecordedAliases(r, interested_in_r);
     for (const auto& interested_watch : interested_in_r) {
       *per_watch_removed[interested_watch].Add() = r;
     }
@@ -523,6 +594,24 @@ void WatchMap::onConfigUpdate(
     }
   }
 
+  // Update alias_map_ only after validators pass and delivery runs: skip aliases for resources
+  // rejected by a watch or keys dropped during delivery, and forget removed canonical names.
+  for (const auto& pending : pending_aliases) {
+    if (delivery.rejected(pending.canonical_)) {
+      continue;
+    }
+    if (pending.is_prefix_glob_) {
+      if (prefix_glob_interest_.contains(pending.key_)) {
+        alias_map_.add(pending.canonical_, absl::StrCat(pending.key_, "/*"));
+      }
+    } else if (watch_interest_.contains(pending.key_)) {
+      alias_map_.add(pending.canonical_, pending.key_);
+    }
+  }
+  for (const absl::string_view r : removed_resources) {
+    alias_map_.forgetCanonical(r);
+  }
+
   if (replay_enabled_) {
     for (const auto& resource : decoded_resources) {
       if (!delivery.rejected(resource->name())) {
@@ -564,6 +653,14 @@ WatchMap::findAdditions(const absl::flat_hash_set<std::string>& newly_added_to_w
                         Watch* watch) {
   absl::flat_hash_set<std::string> newly_added_to_subscription;
   for (const auto& name : newly_added_to_watch) {
+    if (enable_prefix_glob_subscription_ && name == EmptyPrefixGlob) {
+      // A glob with an empty prefix is invalid, so it is never subscribed to.
+      IS_ENVOY_BUG("WatchMap: the \"/*\" glob is invalid and is not subscribed to");
+      continue;
+    }
+    if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(name)) {
+      prefix_glob_interest_[Utility::prefixGlobNamespace(name)].insert(watch);
+    }
     auto entry = watch_interest_.find(name);
     if (entry == watch_interest_.end()) {
       newly_added_to_subscription.insert(name);
@@ -583,6 +680,19 @@ WatchMap::findRemovals(const absl::flat_hash_set<std::string>& newly_removed_fro
                        Watch* watch) {
   absl::flat_hash_set<std::string> newly_removed_from_subscription;
   for (const auto& name : newly_removed_from_watch) {
+    if (enable_prefix_glob_subscription_ && name == EmptyPrefixGlob) {
+      // findAdditions() never subscribed to it.
+      continue;
+    }
+    if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(name)) {
+      if (auto it = prefix_glob_interest_.find(Utility::prefixGlobNamespace(name));
+          it != prefix_glob_interest_.end()) {
+        it->second.erase(watch);
+        if (it->second.empty()) {
+          prefix_glob_interest_.erase(it);
+        }
+      }
+    }
     auto entry = watch_interest_.find(name);
     RELEASE_ASSERT(
         entry != watch_interest_.end(),
@@ -592,6 +702,11 @@ WatchMap::findRemovals(const absl::flat_hash_set<std::string>& newly_removed_fro
     if (entry->second.empty()) {
       watch_interest_.erase(entry);
       cached_resources_.erase(name);
+      // No watch is left to receive resources through this subscription key. Since alias_map_
+      // records both exact aliases and "<prefix>/*" keys under the name that was subscribed to,
+      // this one lookup covers both kinds of unsubscribe. The returned canonical names need no
+      // handling here: the map affects routing only.
+      alias_map_.forgetAlias(name);
       newly_removed_from_subscription.insert(name);
     }
   }
