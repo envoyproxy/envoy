@@ -226,9 +226,16 @@ void Mutations::mutateRequestHeaders(Http::RequestHeaderMap& headers,
     return;
   }
 
-  // Mutate query parameters.
+  // Mutate query parameters. Parse without percent-decoding so that parameters this filter
+  // does not touch are re-serialized byte-for-byte; values added by mutations are URL-encoded
+  // when they are stored. Decoding the parameters and then re-serializing them with
+  // replaceQueryString() would emit characters such as '&' and '#' unescaped, which lets a
+  // crafted query string split itself into extra parameters or move content into the fragment
+  // (the same decoded-query round-trip injection addressed for the JWT extractor's query
+  // parameter removal). This mirrors ext_authz, which also parses the query string raw and
+  // URL-encodes only the values it sets.
   Http::Utility::QueryParamsMulti params =
-      Http::Utility::QueryParamsMulti::parseAndDecodeQueryString(headers.getPathValue());
+      Http::Utility::QueryParamsMulti::parseQueryString(headers.getPathValue());
   for (const auto& mutation : query_query_parameter_mutations_) {
     mutation->mutateQueryParameter(params, context, stream_info);
   }
