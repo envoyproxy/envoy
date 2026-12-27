@@ -498,7 +498,7 @@ void DecoderImpl::parseSlice(const Buffer::RawSlice& slice) {
       pending_value_stack_.push_front({pending_value_root_.get(), 0});
       pending_value_stack_depth_ = 1;
       const char c = buffer[0];
-      if (std::isalnum(c) || std::isspace(c) || c == '"' || c == '\'') {
+      if (absl::ascii_isalnum(c) || absl::ascii_isspace(c) || c == '"' || c == '\'') {
         pending_value_stack_.front().value_->type(RespType::Array);
         state_ = State::InlineStart;
       } else {
@@ -607,7 +607,7 @@ void DecoderImpl::parseSlice(const Buffer::RawSlice& slice) {
       ENVOY_LOG(trace, "parse slice: InlineStart: {}", buffer[0]);
       if (buffer[0] == '\r') {
         state_ = State::LF;
-      } else if (std::isspace(buffer[0])) {
+      } else if (absl::ascii_isspace(buffer[0])) {
         // Discard whitespace
       } else {
         RespValuePtr pending_value = std::make_unique<RespValue>();
@@ -644,7 +644,7 @@ void DecoderImpl::parseSlice(const Buffer::RawSlice& slice) {
       ENVOY_LOG(trace, "parse slice: InlineDelimiter: {}", buffer[0]);
       if (buffer[0] == '\r') {
         state_ = State::LF;
-      } else if (std::isspace(buffer[0])) {
+      } else if (absl::ascii_isspace(buffer[0])) {
         state_ = State::InlineStart;
       } else {
         throw ProtocolError("unbalanced quotes in request");
@@ -662,7 +662,7 @@ void DecoderImpl::parseSlice(const Buffer::RawSlice& slice) {
         pending_value_stack_.pop_front();
         --pending_value_stack_depth_;
         state_ = State::LF;
-      } else if (std::isspace(buffer[0])) {
+      } else if (absl::ascii_isspace(buffer[0])) {
         pending_value_stack_.pop_front();
         --pending_value_stack_depth_;
         state_ = State::InlineStart;
@@ -742,7 +742,7 @@ void DecoderImpl::parseSlice(const Buffer::RawSlice& slice) {
     case State::InlineStringQuotedEscapeHex: {
       ENVOY_LOG(trace, "parse slice: InlineStringQuotedEscapeHex: {}", buffer[0]);
 
-      if (!std::isxdigit(buffer[0])) {
+      if (!absl::ascii_isxdigit(buffer[0])) {
         state_ = State::InlineStringQuoted;
         break;
       }

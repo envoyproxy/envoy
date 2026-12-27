@@ -29,6 +29,7 @@
 #include "source/common/runtime/runtime_features.h"
 
 #include "absl/container/node_hash_set.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -1127,7 +1128,7 @@ void Utility::extractHostPathFromUri(const absl::string_view& uri, absl::string_
 
 std::string Utility::localPathFromFilePath(const absl::string_view& file_path) {
   if (file_path.size() >= 3 && file_path[1] == ':' && file_path[2] == '/' &&
-      std::isalpha(file_path[0])) {
+      absl::ascii_isalpha(file_path[0])) {
     return std::string(file_path);
   }
   return absl::StrCat("/", file_path);

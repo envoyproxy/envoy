@@ -2,6 +2,8 @@
 
 #include "envoy/extensions/upstreams/http/v3/http_protocol_options.pb.h"
 
+#include "absl/strings/ascii.h"
+
 #include "source/common/common/empty_string.h"
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
@@ -212,7 +214,7 @@ std::string Utility::normalizePath(absl::string_view original_path) {
 }
 
 bool isReservedChar(const char c) {
-  return std::isalnum(c) || RESERVED_CHARS.find(c) != std::string::npos;
+  return absl::ascii_isalnum(c) || RESERVED_CHARS.find(c) != std::string::npos;
 }
 
 void Utility::encodeCharacter(unsigned char c, std::string& result) {

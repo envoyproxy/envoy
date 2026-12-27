@@ -2,6 +2,8 @@
 
 #include <string>
 
+#include "absl/strings/ascii.h"
+
 namespace Envoy {
 namespace Http {
 namespace Http1 {
@@ -10,11 +12,11 @@ std::string ProperCaseHeaderKeyFormatter::format(absl::string_view key) const {
 
   bool should_capitalize = true;
   for (char& c : copy) {
-    if (should_capitalize && isalpha(c)) {
-      c = static_cast<char>(toupper(c));
+    if (should_capitalize && absl::ascii_isalpha(c)) {
+      c = static_cast<char>(absl::ascii_toupper(c));
     }
 
-    should_capitalize = !isalpha(c) && !isdigit(c);
+    should_capitalize = !absl::ascii_isalpha(c) && !absl::ascii_isdigit(c);
   }
 
   return copy;

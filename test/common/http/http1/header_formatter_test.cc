@@ -19,6 +19,11 @@ TEST(ProperCaseHeaderKeyFormatterTest, Formatting) {
 
   const std::string single_character = "a";
   EXPECT_EQ(formatter.format(single_character), "A");
+
+  // Bytes >= 0x80 are never letters or digits, regardless of the platform's ctype tables
+  // for negative char values: they are passed through and they reset capitalization.
+  const std::string high_bytes = "x\x85y-z";
+  EXPECT_EQ(formatter.format(high_bytes), "X\x85Y-Z");
 }
 } // namespace Http1
 } // namespace Http
