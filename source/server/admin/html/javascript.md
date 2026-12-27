@@ -11,6 +11,10 @@ generates a .cc file with `constexpr absl::string_view` objects defined to hold
 the file contents. These are inlined into an HTML response for the admin and
 stats pages.
 
+The pages have a `Content-Security-Policy` header. Browsers run only the script
+elements that start with `AdminHtmlUtil::scriptTag()`, and they do not run inline
+event handlers such as `onclick`.
+
 ### Disabling
 
 To reduce binary bloat for users that do need the HTML functionality on their

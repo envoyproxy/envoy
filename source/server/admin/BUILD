@@ -112,8 +112,11 @@ envoy_cc_library(
         "//envoy/buffer:buffer_interface",
         "//envoy/http:header_map_interface",
         "//envoy/server:admin_interface",
+        "//source/common/common:macros",
+        "//source/common/common:random_generator_lib",
         "//source/common/html:utility_lib",
         "//source/common/http:headers_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 

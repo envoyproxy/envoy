@@ -1,7 +1,10 @@
 #include "source/server/admin/admin_html_util.h"
 
+#include "source/common/common/macros.h"
+#include "source/common/common/random_generator.h"
 #include "source/common/html/utility.h"
 #include "source/common/http/headers.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/server/admin/html/admin_html_gen.h"
 
 #include "absl/strings/str_replace.h"
@@ -59,6 +62,7 @@ public:
     map_["admin.css"] = AdminCss;
     map_["active_stats.js"] = AdminActiveStatsJs;
     map_["histograms.js"] = histogram_js_;
+    map_["submit_on_change.js"] = AdminSubmitOnChangeJs;
     map_["active_params.html"] = AdminActiveParamsHtml;
   }
 
@@ -86,6 +90,10 @@ struct ProviderContainer {
 
 ProviderContainer& getProviderContainer() { MUTABLE_CONSTRUCT_ON_FIRST_USE(ProviderContainer); }
 
+const Http::LowerCaseString& contentSecurityPolicyHeader() {
+  CONSTRUCT_ON_FIRST_USE(Http::LowerCaseString, "content-security-policy");
+}
+
 } // namespace
 
 absl::string_view AdminHtmlUtil::getResource(absl::string_view resource_name, std::string& buf) {
@@ -100,9 +108,19 @@ AdminHtmlUtil::setResourceProvider(std::unique_ptr<ResourceProvider> resource_pr
   return prev;
 }
 
-void AdminHtmlUtil::renderHead(Http::ResponseHeaderMap& response_headers,
-                               Buffer::Instance& response) {
+std::string AdminHtmlUtil::renderHead(Http::ResponseHeaderMap& response_headers,
+                                      Buffer::Instance& response) {
   response_headers.setReferenceContentType(Http::Headers::get().ContentTypeValues.Html);
+  std::string nonce = Random::RandomUtility::uuid();
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.admin_html_content_security_policy")) {
+    // Pages from the same origin may show the admin pages in a frame. This is for dashboards that
+    // serve the admin console on a sub-path.
+    response_headers.setCopy(contentSecurityPolicyHeader(),
+                             absl::StrCat("script-src 'nonce-", nonce,
+                                          "'; object-src 'none'; base-uri 'none'; "
+                                          "frame-ancestors 'self'"));
+  }
   std::string buf1, buf2;
   response.addFragments({"<!DOCTYPE html>\n"
                          "<html lang='en'>\n"
@@ -111,6 +129,11 @@ void AdminHtmlUtil::renderHead(Http::ResponseHeaderMap& response_headers,
                                              {{"@FAVICON@", EnvoyFavicon}}),
                          "<style>\n", getResource("admin.css", buf2), "</style>\n"});
   response.add("</head>\n<body>\n");
+  return nonce;
+}
+
+std::string AdminHtmlUtil::scriptTag(absl::string_view nonce) {
+  return absl::StrCat("<script nonce='", nonce, "'>\n");
 }
 
 void AdminHtmlUtil::renderTableBegin(Buffer::Instance& response) {
@@ -135,10 +158,9 @@ void AdminHtmlUtil::renderHandlerParam(Buffer::Instance& response, absl::string_
     }
   }
 
-  std::string on_change;
-  if (submit_on_change) {
-    on_change = absl::StrCat(" onchange='", path, ".submit()'");
-  }
+  // The page has a Content-Security-Policy header, so the event handler can't be inline. See
+  // submit_on_change.js.
+  const absl::string_view on_change = submit_on_change ? " data-submit-on-change" : "";
 
   switch (type) {
   case Admin::ParamDescriptor::Type::Boolean:

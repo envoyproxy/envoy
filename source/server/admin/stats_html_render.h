@@ -47,6 +47,7 @@ private:
   bool json_histograms_{false};
   bool first_histogram_{true};
   const bool sanitize_html_stats_names_{false};
+  const std::string script_tag_;
 };
 
 } // namespace Server

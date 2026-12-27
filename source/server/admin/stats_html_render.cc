@@ -26,8 +26,8 @@ StatsHtmlRender::StatsHtmlRender(Http::ResponseHeaderMap& response_headers,
       json_histograms_(!active_ &&
                        params.histogram_buckets_mode_ == Utility::HistogramBucketsMode::Detailed),
       sanitize_html_stats_names_(
-          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.sanitize_html_stats_names")) {
-  AdminHtmlUtil::renderHead(response_headers, response);
+          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.sanitize_html_stats_names")),
+      script_tag_(AdminHtmlUtil::scriptTag(AdminHtmlUtil::renderHead(response_headers, response))) {
 }
 
 void StatsHtmlRender::finalize(Buffer::Instance& response) {
@@ -47,14 +47,14 @@ void StatsHtmlRender::setupStatsPage(const Admin::UrlHandler& url_handler,
     response.add(AdminHtmlUtil::getResource("active_params.html", buf));
   }
   AdminHtmlUtil::renderTableEnd(response);
-  std::string buf;
+  std::string buf, buf2;
+  response.addFragments({script_tag_, AdminHtmlUtil::getResource("submit_on_change.js", buf),
+                         AdminHtmlUtil::getResource("histograms.js", buf2)});
   if (active_) {
-    std::string buf2;
-    response.addFragments({"<script>\n", AdminHtmlUtil::getResource("histograms.js", buf),
-                           AdminHtmlUtil::getResource("active_stats.js", buf2), "</script>\n"});
+    std::string buf3;
+    response.addFragments({AdminHtmlUtil::getResource("active_stats.js", buf3), "</script>\n"});
   } else {
-    response.addFragments(
-        {"<script>\n", AdminHtmlUtil::getResource("histograms.js", buf), "</script>\n<pre>\n"});
+    response.add("</script>\n<pre>\n");
   }
 }
 
@@ -106,7 +106,8 @@ void StatsHtmlRender::generate(Buffer::Instance& response, const std::string& na
     // blocking rendering until that is parsed.
     if (first_histogram_) {
       first_histogram_ = false;
-      response.add("</pre>\n<div id='histograms'></div>\n<script>\nconst supportedPercentiles = ");
+      response.addFragments(
+          {"</pre>\n<div id='histograms'></div>\n", script_tag_, "const supportedPercentiles = "});
       {
         StatsJsonRender::populateSupportedPercentiles(*streamer.makeRootArray());
       }
@@ -114,7 +115,7 @@ void StatsHtmlRender::generate(Buffer::Instance& response, const std::string& na
       // The first histogram will share the first script tag with the histogram
       // div and supportedPercentiles array constants.
     } else {
-      response.add("<script>\n");
+      response.add(script_tag_);
     }
     response.add("renderHistogram(histogramDiv, supportedPercentiles,\n");
     // JSON sanitization does not escape '<', so a stat name containing

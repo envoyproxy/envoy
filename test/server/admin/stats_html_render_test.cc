@@ -4,11 +4,14 @@
 #include "test/server/admin/stats_render_test_base.h"
 #include "test/test_common/test_runtime.h"
 
+#include "absl/strings/str_split.h"
+#include "absl/strings/strip.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 using testing::EndsWith;
 using testing::HasSubstr;
+using testing::Not;
 using testing::StartsWith;
 
 namespace Envoy {
@@ -30,6 +33,14 @@ const Admin::UrlHandler handler() {
 
 class StatsHtmlRenderTest : public StatsRenderTestBase {
 protected:
+  // Returns the start tag of the scripts that the Content-Security-Policy header allows.
+  std::string scriptTag() {
+    const std::string policy = response_headers_.get_("content-security-policy");
+    const std::vector<std::string> parts = absl::StrSplit(policy, '\'');
+    EXPECT_THAT(policy, StartsWith("script-src 'nonce-"));
+    return absl::StrCat("<script nonce='", absl::StripPrefix(parts[1], "nonce-"), "'>\n");
+  }
+
   Http::Utility::QueryParamsMulti query_params_;
 };
 
@@ -77,8 +88,9 @@ TEST_F(StatsHtmlRenderTest, HistogramStreamingDetailed) {
   response_.drain(response_.length());
 
   renderer.generate(response_, "h1", populateHistogram("h1", {200, 300, 300}));
-  EXPECT_THAT(response_.toString(), StartsWith("</pre>\n<div id='histograms'></div>\n"
-                                               "<script>\nconst supportedPercentiles = ["));
+  EXPECT_THAT(response_.toString(),
+              StartsWith(absl::StrCat("</pre>\n<div id='histograms'></div>\n", scriptTag(),
+                                      "const supportedPercentiles = [")));
   EXPECT_THAT(response_.toString(),
               HasSubstr("\nconst histogramDiv = document.getElementById('histograms');\n"
                         "renderHistogram(histogramDiv, supportedPercentiles,\n"
@@ -87,9 +99,10 @@ TEST_F(StatsHtmlRenderTest, HistogramStreamingDetailed) {
   response_.drain(response_.length());
 
   renderer.generate(response_, "h2", populateHistogram("h2", {200, 300, 300}));
-  EXPECT_THAT(response_.toString(),
-              StartsWith("<script>\nrenderHistogram(histogramDiv, supportedPercentiles,\n"
-                         "{\"name\":\"h2\",\"totals\":[{\"lower_bound\":"));
+  EXPECT_THAT(
+      response_.toString(),
+      StartsWith(absl::StrCat(scriptTag(), "renderHistogram(histogramDiv, supportedPercentiles,\n"
+                                           "{\"name\":\"h2\",\"totals\":[{\"lower_bound\":")));
   EXPECT_THAT(response_.toString(), EndsWith("\n</script>\n"));
   response_.drain(response_.length());
 
@@ -101,7 +114,20 @@ TEST_F(StatsHtmlRenderTest, RenderActive) {
   params_.format_ = StatsFormat::ActiveHtml;
   StatsHtmlRender renderer(response_headers_, response_, params_);
   renderer.setupStatsPage(handler(), params_, response_);
-  EXPECT_THAT(response_.toString(), HasSubstr("<script>"));
+  EXPECT_THAT(response_.toString(), HasSubstr(scriptTag()));
+  EXPECT_THAT(response_.toString(), HasSubstr("submitOnChange"));
+  EXPECT_THAT(response_.toString(), HasSubstr("nameStatsMap"));
+  EXPECT_THAT(response_.toString(), Not(HasSubstr("<script>")));
+}
+
+TEST_F(StatsHtmlRenderTest, RenderHtml) {
+  params_.format_ = StatsFormat::Html;
+  StatsHtmlRender renderer(response_headers_, response_, params_);
+  renderer.setupStatsPage(handler(), params_, response_);
+  EXPECT_THAT(response_.toString(), HasSubstr(scriptTag()));
+  EXPECT_THAT(response_.toString(), HasSubstr("submitOnChange"));
+  EXPECT_THAT(response_.toString(), Not(HasSubstr("nameStatsMap")));
+  EXPECT_THAT(response_.toString(), Not(HasSubstr("<script>")));
 }
 
 TEST_F(StatsHtmlRenderTest, SanitizeNameInString) {
