@@ -6,6 +6,7 @@
 #include "source/extensions/filters/network/thrift_proxy/framed_transport_impl.h"
 #include "source/extensions/filters/network/thrift_proxy/twitter_protocol_impl.h"
 
+#include "test/extensions/filters/network/thrift_proxy/mocks.h"
 #include "test/extensions/filters/network/thrift_proxy/utility.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/utility.h"
@@ -117,6 +118,14 @@ public:
 
   void addUpgradeMessage(Buffer::Instance& buffer, int32_t seq_id = 100) {
     addMessageStart(buffer, TwitterProtocolImpl::upgradeMethodName(), MessageType::Call, seq_id);
+  }
+
+  // Adds a struct with 64 levels of nested structs, one level more than allowed.
+  void addExcessiveNesting(Buffer::Instance& buffer) {
+    for (int i = 0; i < 64; i++) {
+      buffer.writeByte(FieldType::Struct);
+      buffer.writeBEInt<int16_t>(1);
+    }
   }
 
   // Mutates the given TwitterProtocolImpl to be in the upgraded state for processing request
@@ -335,6 +344,33 @@ TEST_F(TwitterProtocolTest, RequestUpgradeSequence) {
 
   EXPECT_TRUE(proto.upgraded().has_value());
   EXPECT_TRUE(proto.upgraded().value());
+}
+
+// Tests that the upgrade request, which is stored as a generic object, cannot be nested too deeply.
+TEST_F(TwitterProtocolTest, UpgradeRequestNestingLimit) {
+  TwitterProtocolImpl proto;
+  Buffer::OwnedImpl buffer;
+  clearMetadata();
+  addUpgradeMessage(buffer);
+  addExcessiveNesting(buffer);
+
+  DecoderEventHandlerSharedPtr handler = proto.upgradeRequestDecoder();
+  testing::NiceMock<MockDecoderCallbacks> callbacks;
+  DecoderStateMachine machine(proto, metadata_, *handler, callbacks);
+  EXPECT_THROW_WITH_MESSAGE(machine.run(buffer), EnvoyException,
+                            "thrift nesting depth exceeds limit 64");
+}
+
+// Tests that the request header, which is stored as a generic object, cannot be nested too deeply.
+TEST_F(TwitterProtocolTest, RequestHeaderNestingLimit) {
+  TwitterProtocolImpl proto;
+  upgradeRequestProto(proto);
+
+  Buffer::OwnedImpl buffer;
+  addExcessiveNesting(buffer);
+  clearMetadata();
+  EXPECT_THROW_WITH_MESSAGE(proto.readMessageBegin(buffer, *metadata_), EnvoyException,
+                            "thrift nesting depth exceeds limit 64");
 }
 
 // Tests happy path attemptUpgrade/completeUpgrade sequence

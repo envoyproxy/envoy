@@ -128,6 +128,7 @@ envoy_cc_library(
         ":stats_lib",
         ":transport_interface",
         "//source/common/buffer:buffer_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/extensions/filters/network/thrift_proxy/filters:filter_interface",
     ],
 )

@@ -312,6 +312,9 @@ RUNTIME_GUARD(envoy_reloadable_features_tap_honor_tap_enabled);
 RUNTIME_GUARD(envoy_reloadable_features_tcp_tunnel_allow_upstream_half_close);
 RUNTIME_GUARD(envoy_reloadable_features_tcp_upstream_no_error_reset_after_end_stream);
 RUNTIME_GUARD(envoy_reloadable_features_test_feature_true);
+// Limit Thrift decoding to 64 open aggregate values, including the root struct. Disable to
+// restore acceptance of deeper messages.
+RUNTIME_GUARD(envoy_reloadable_features_thrift_decoder_nesting_limit);
 RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_stats_scope);
 RUNTIME_GUARD(envoy_reloadable_features_tls_distinct_unnamed_certificate_names);
 RUNTIME_GUARD(envoy_reloadable_features_tls_ecdsa_selection_check_supported_versions);
