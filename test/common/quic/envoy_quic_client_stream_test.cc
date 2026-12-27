@@ -1044,7 +1044,8 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResetWhilePending) {
 
 // Once WebTransport is negotiated, QUICHE creates the upstream session when the WebTransport
 // CONNECT is written. On a 2xx response, mayInitializeWebTransportState() consults the response
-// decoder for the paired downstream session; with none available it must NOT install a bridge.
+// decoder for the paired downstream session; with none available it must NOT install a bridge, and
+// installs a visitor which refuses server-initiated streams instead.
 TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseWithoutDownstreamDoesNotBridge) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
@@ -1058,6 +1059,26 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseWithoutDownstreamDo
   // downstream session. The decoder reports none, so no bridge is installed.
   EXPECT_CALL(stream_decoder_, downstreamWebTransportSession())
       .WillOnce(testing::Return(OptRef<Http::WebTransportSession>{}));
+  EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false));
+  receiveWebTransportResponse("200");
+
+  // The connection is closed in TearDown() while the stream is still open, which resets it.
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+}
+
+TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseWithDeadDownstreamDoesNotBridge) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+
+  negotiateWebTransport();
+  EXPECT_NE(writeWebTransportConnect(), nullptr);
+
+  // The downstream session exists but its QUICHE session is gone: nothing to bridge to.
+  NiceMock<Http::MockWebTransportSession> downstream_session;
+  ON_CALL(downstream_session, rawWebTransportSession()).WillByDefault(testing::Return(nullptr));
+  EXPECT_CALL(downstream_session, setWebTransportVisitor(_)).Times(0);
+  EXPECT_CALL(stream_decoder_, downstreamWebTransportSession())
+      .WillOnce(testing::Return(OptRef<Http::WebTransportSession>(downstream_session)));
   EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false));
   receiveWebTransportResponse("200");
 

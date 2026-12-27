@@ -643,8 +643,8 @@ TEST(WebTransportSessionBridgeTest, ForwardsIncomingUnidirectionalStream) {
   h.bridge.OnIncomingUnidirectionalStreamAvailable();
 }
 
-// If the peer session cannot open a matching stream, the accepted local stream is reset (and no
-// bridge/visitor is wired).
+// If the peer session cannot open a matching stream, the accepted local stream is reset and sent
+// STOP_SENDING (and no bridge/visitor is wired).
 TEST(WebTransportSessionBridgeTest, ResetsLocalStreamWhenPeerCannotOpen) {
   SessionBridgeHarness h;
   NiceMock<MockWebTransportStream> local_stream;
@@ -654,9 +654,110 @@ TEST(WebTransportSessionBridgeTest, ResetsLocalStreamWhenPeerCannotOpen) {
       .WillOnce(Return(nullptr));
   EXPECT_CALL(h.peer_session, OpenOutgoingBidirectionalStream()).WillOnce(Return(nullptr));
   EXPECT_CALL(local_stream, ResetWithUserCode(0));
+  EXPECT_CALL(local_stream, SendStopSending(0));
   EXPECT_CALL(local_stream, SetVisitor(_)).Times(0);
 
   h.bridge.OnIncomingBidirectionalStreamAvailable();
+}
+
+TEST(WebTransportSessionBridgeTest, StopsAcceptingWhenSessionClosesMidDrain) {
+  SessionBridgeHarness h;
+  NiceMock<MockWebTransportStream> first_local;
+  NiceMock<MockWebTransportStream> first_peer;
+  // Keep the stream visitors alive so the bridge's start() pump runs.
+  std::unique_ptr<webtransport::StreamVisitor> local_visitor;
+  std::unique_ptr<webtransport::StreamVisitor> peer_visitor;
+  EXPECT_CALL(first_local, SetVisitor(_))
+      .WillOnce(
+          [&](std::unique_ptr<webtransport::StreamVisitor> v) { local_visitor = std::move(v); });
+  EXPECT_CALL(first_peer, SetVisitor(_))
+      .WillOnce(
+          [&](std::unique_ptr<webtransport::StreamVisitor> v) { peer_visitor = std::move(v); });
+
+  // Only the first queued stream may be accepted; a second Accept call would fail the test.
+  EXPECT_CALL(h.local_session, AcceptIncomingBidirectionalStream()).WillOnce(Return(&first_local));
+  EXPECT_CALL(h.peer_session, OpenOutgoingBidirectionalStream()).WillOnce(Return(&first_peer));
+  // Bridging the first stream (its start() pump) synchronously closes the session.
+  EXPECT_CALL(first_peer, CanWrite()).WillRepeatedly([&h]() {
+    h.bridge.OnSessionClosed(0, "closed during drain");
+    return false;
+  });
+
+  h.bridge.OnIncomingBidirectionalStreamAvailable();
+  EXPECT_FALSE(h.state->downstreamAlive());
+}
+
+TEST(WebTransportSessionBridgeTest, InstallBridgeSkipsDrainWhenVisitorDropped) {
+  NiceMock<Http::MockWebTransportSession> downstream;
+  NiceMock<Http::MockWebTransportSession> upstream;
+  NiceMock<MockRawWebTransportSession> downstream_raw;
+  NiceMock<MockRawWebTransportSession> upstream_raw;
+  ON_CALL(downstream, rawWebTransportSession()).WillByDefault(Return(&downstream_raw));
+  ON_CALL(upstream, rawWebTransportSession()).WillByDefault(Return(&upstream_raw));
+  // Default mock actions drop both visitors, which clears the shared state on destruction.
+  EXPECT_CALL(downstream, setWebTransportVisitor(_));
+  EXPECT_CALL(upstream, setWebTransportVisitor(_));
+  // So no destroyed bridge is ever driven.
+  EXPECT_CALL(downstream_raw, AcceptIncomingBidirectionalStream()).Times(0);
+  EXPECT_CALL(downstream_raw, AcceptIncomingUnidirectionalStream()).Times(0);
+  EXPECT_CALL(upstream_raw, AcceptIncomingBidirectionalStream()).Times(0);
+  EXPECT_CALL(upstream_raw, AcceptIncomingUnidirectionalStream()).Times(0);
+
+  WebTransportSessionBridge::installBridge(downstream, upstream);
+}
+
+TEST(WebTransportSessionBridgeTest, RejectingVisitorRefusesQueuedAndLaterStreams) {
+  NiceMock<Http::MockWebTransportSession> session;
+  NiceMock<MockRawWebTransportSession> raw;
+  ON_CALL(session, rawWebTransportSession()).WillByDefault(Return(&raw));
+  std::unique_ptr<webtransport::SessionVisitor> visitor;
+  EXPECT_CALL(session, setWebTransportVisitor(_))
+      .WillOnce([&](std::unique_ptr<webtransport::SessionVisitor> v) { visitor = std::move(v); });
+
+  NiceMock<MockWebTransportStream> queued_bidi;
+  NiceMock<MockWebTransportStream> queued_uni;
+  NiceMock<MockWebTransportStream> later_bidi;
+  EXPECT_CALL(raw, AcceptIncomingBidirectionalStream())
+      .WillOnce(Return(&queued_bidi))
+      .WillOnce(Return(nullptr))
+      .WillOnce(Return(&later_bidi))
+      .WillOnce(Return(nullptr));
+  EXPECT_CALL(raw, AcceptIncomingUnidirectionalStream())
+      .WillOnce(Return(&queued_uni))
+      .WillOnce(Return(nullptr));
+  EXPECT_CALL(queued_bidi, ResetWithUserCode(0));
+  EXPECT_CALL(queued_bidi, SendStopSending(0));
+  // A unidirectional stream has no write side to reset.
+  EXPECT_CALL(queued_uni, ResetWithUserCode(_)).Times(0);
+  EXPECT_CALL(queued_uni, SendStopSending(0));
+  EXPECT_CALL(queued_bidi, SetVisitor(_)).Times(0);
+  EXPECT_CALL(queued_uni, SetVisitor(_)).Times(0);
+
+  // Streams queued before installation are refused right away.
+  WebTransportSessionBridge::installRejectingVisitor(session);
+  ASSERT_NE(visitor, nullptr);
+
+  // As are streams which arrive later.
+  EXPECT_CALL(later_bidi, ResetWithUserCode(0));
+  EXPECT_CALL(later_bidi, SendStopSending(0));
+  visitor->OnIncomingBidirectionalStreamAvailable();
+
+  // Once the session closes, nothing more is accepted.
+  visitor->OnSessionClosed(0, "");
+  visitor->OnIncomingBidirectionalStreamAvailable();
+  visitor->OnIncomingUnidirectionalStreamAvailable();
+  visitor->OnSessionReady();
+  visitor->OnDatagramReceived("ignored");
+  visitor->OnCanCreateNewOutgoingBidirectionalStream();
+  visitor->OnCanCreateNewOutgoingUnidirectionalStream();
+}
+
+TEST(WebTransportSessionBridgeTest, RejectingVisitorNoOpWithoutRawSession) {
+  NiceMock<Http::MockWebTransportSession> session;
+  ON_CALL(session, rawWebTransportSession()).WillByDefault(Return(nullptr));
+  EXPECT_CALL(session, setWebTransportVisitor(_)).Times(0);
+
+  WebTransportSessionBridge::installRejectingVisitor(session);
 }
 
 // A datagram received on the local session is forwarded to the peer session.

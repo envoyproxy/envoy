@@ -1446,6 +1446,10 @@ TEST_F(EnvoyQuicServerSessionTest, OutgoingBidirectionalStreamCreatedForWebTrans
   ASSERT_NE(nullptr, stream);
   EXPECT_TRUE(quic::test::QuicSessionPeer::IsStreamCreated(&envoy_quic_session_, stream->id()));
   EXPECT_EQ(nullptr, dynamic_cast<EnvoyQuicServerStream*>(stream));
+
+  // The codec's watermark callbacks must skip it.
+  http_connection_->onUnderlyingConnectionAboveWriteBufferHighWatermark();
+  http_connection_->onUnderlyingConnectionBelowWriteBufferLowWatermark();
 }
 
 // Running out of stream credit is a normal condition, not a bug: return nullptr rather than

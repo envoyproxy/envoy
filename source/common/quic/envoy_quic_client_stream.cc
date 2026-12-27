@@ -584,11 +584,13 @@ void EnvoyQuicClientStream::mayInitializeWebTransportState(uint64_t status_code)
     return;
   }
   Http::ResponseDecoder* decoder = getResponseDecoder();
-  if (decoder == nullptr) {
-    return;
-  }
-  OptRef<Http::WebTransportSession> downstream_session = decoder->downstreamWebTransportSession();
-  if (!downstream_session.has_value()) {
+  OptRef<Http::WebTransportSession> downstream_session =
+      decoder != nullptr ? decoder->downstreamWebTransportSession()
+                         : OptRef<Http::WebTransportSession>();
+  if (!downstream_session.has_value() || downstream_session->rawWebTransportSession() == nullptr) {
+    // Nothing to bridge to (e.g. an HTTP/1 or HTTP/2 downstream): refuse streams the server opens
+    // rather than leaving them queued behind the QUICHE default visitor until the CONNECT closes.
+    WebTransportSessionBridge::installRejectingVisitor(*this);
     return;
   }
 
