@@ -8,11 +8,15 @@
 
 #include "source/exe/platform_impl.h"
 
+#include "test/mocks/api/mocks.h"
 #include "test/mocks/common.h"
+#include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+
+using testing::Return;
 
 namespace Envoy {
 
@@ -51,6 +55,77 @@ TEST(PlatformImplDeathTest, DenyExec) {
         _exit(errno == EACCES ? 0 : 3);
       },
       ::testing::ExitedWithCode(0), "");
+}
+
+// Exercises the system calls without a kernel. The strict mocks also verify that nothing is called
+// after a failure, and that the file descriptor of the ruleset is closed.
+class DenyExecSysCallTest : public testing::Test {
+protected:
+  void expectCreateRuleset(Api::SysCallIntResult result) {
+    EXPECT_CALL(linux_os_sys_calls_, landlock_create_ruleset(testing::NotNull(), 8, 0))
+        .WillOnce(Return(result));
+  }
+  void expectSetNoNewPrivs(Api::SysCallIntResult result) {
+    EXPECT_CALL(linux_os_sys_calls_, prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+        .WillOnce(Return(result));
+  }
+  void expectRestrictSelf(Api::SysCallIntResult result) {
+    EXPECT_CALL(linux_os_sys_calls_, landlock_restrict_self(RulesetFd, 0)).WillOnce(Return(result));
+  }
+  void expectCloseRuleset() {
+    EXPECT_CALL(os_sys_calls_, close(RulesetFd)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+  }
+
+  static constexpr int RulesetFd = 1234;
+  testing::InSequence sequence_;
+  PlatformImpl platform_;
+  testing::StrictMock<Api::MockLinuxOsSysCalls> linux_os_sys_calls_;
+  testing::StrictMock<Api::MockOsSysCalls> os_sys_calls_;
+  TestThreadsafeSingletonInjector<Api::LinuxOsSysCallsImpl> linux_injector_{&linux_os_sys_calls_};
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector_{&os_sys_calls_};
+};
+
+TEST_F(DenyExecSysCallTest, Success) {
+  expectCreateRuleset({RulesetFd, 0});
+  expectSetNoNewPrivs({0, 0});
+  expectRestrictSelf({0, 0});
+  expectCloseRuleset();
+  EXPECT_TRUE(platform_.denyExec().ok());
+}
+
+TEST_F(DenyExecSysCallTest, LandlockIsNotSupported) {
+  for (const int error : {ENOSYS, EOPNOTSUPP, EPERM}) {
+    expectCreateRuleset({-1, error});
+    const absl::Status status = platform_.denyExec();
+    EXPECT_TRUE(absl::IsUnimplemented(status));
+    EXPECT_THAT(status.message(), testing::HasSubstr("cannot create a Landlock ruleset"));
+  }
+}
+
+TEST_F(DenyExecSysCallTest, CreateRulesetFails) {
+  expectCreateRuleset({-1, EMFILE});
+  const absl::Status status = platform_.denyExec();
+  EXPECT_TRUE(absl::IsInternal(status));
+  EXPECT_THAT(status.message(), testing::HasSubstr("cannot create a Landlock ruleset"));
+}
+
+TEST_F(DenyExecSysCallTest, SetNoNewPrivsFails) {
+  expectCreateRuleset({RulesetFd, 0});
+  expectSetNoNewPrivs({-1, EINVAL});
+  expectCloseRuleset();
+  const absl::Status status = platform_.denyExec();
+  EXPECT_TRUE(absl::IsInternal(status));
+  EXPECT_THAT(status.message(), testing::HasSubstr("cannot set no_new_privs"));
+}
+
+TEST_F(DenyExecSysCallTest, RestrictSelfFails) {
+  expectCreateRuleset({RulesetFd, 0});
+  expectSetNoNewPrivs({0, 0});
+  expectRestrictSelf({-1, E2BIG});
+  expectCloseRuleset();
+  const absl::Status status = platform_.denyExec();
+  EXPECT_TRUE(absl::IsInternal(status));
+  EXPECT_THAT(status.message(), testing::HasSubstr("cannot enforce the Landlock ruleset"));
 }
 #else
 TEST(PlatformImpl, DenyExecIsNotSupported) {

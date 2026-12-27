@@ -425,5 +425,6 @@ envoy_cc_library(
     deps = [
         "//envoy/filesystem:filesystem_interface",
         "//envoy/thread:thread_interface",
+        "@abseil-cpp//absl/status",
     ],
 )

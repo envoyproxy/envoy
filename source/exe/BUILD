@@ -262,6 +262,7 @@ envoy_cc_linux_library(
     srcs = ["linux/platform_impl.cc"],
     deps = [
         ":platform_header_lib",
+        "//source/common/api:os_sys_calls_lib",
         "//source/common/common:thread_lib",
         "//source/common/common:utility_lib",
         "//source/common/filesystem:filesystem_lib",
