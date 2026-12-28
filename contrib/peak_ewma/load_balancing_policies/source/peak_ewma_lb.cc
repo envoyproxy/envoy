@@ -6,7 +6,6 @@
 #include "envoy/upstream/upstream.h"
 
 #include "source/common/common/assert.h"
-#include "source/common/common/thread.h"
 #include "source/common/common/utility.h"
 #include "source/common/protobuf/utility.h"
 
@@ -45,6 +44,38 @@ void GlobalHostStats::setActiveRequestsStat(double active_requests) {
   active_requests_stat_.set(static_cast<uint64_t>(active_requests));
 }
 
+size_t maxSamplesPerHost(const Config& config) {
+  return config.has_max_samples_per_host() ? config.max_samples_per_host().value() : 1000;
+}
+
+// Host data attachment implementation.
+
+PeakEwmaHostDataAttacher::PeakEwmaHostDataAttacher(const Upstream::PrioritySet& priority_set,
+                                                   size_t max_samples, TimeSource& time_source)
+    : priority_set_(priority_set), max_samples_(max_samples), time_source_(time_source) {}
+
+void PeakEwmaHostDataAttacher::initialize() {
+  for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
+    attachToHosts(host_set->hosts());
+  }
+
+  priority_update_cb_ =
+      priority_set_.addPriorityUpdateCb([this](uint32_t, const Upstream::HostVector& hosts_added,
+                                               const Upstream::HostVector&) -> absl::Status {
+        attachToHosts(hosts_added);
+        return absl::OkStatus();
+      });
+}
+
+void PeakEwmaHostDataAttacher::attachToHosts(const Upstream::HostVector& hosts) {
+  for (const auto& host_ptr : hosts) {
+    if (!host_ptr->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value()) {
+      host_ptr->addLbPolicyData(
+          std::make_unique<PeakEwmaHostLbPolicyData>(max_samples_, time_source_));
+    }
+  }
+}
+
 // Peak EWMA Load Balancer Implementation.
 
 PeakEwmaLoadBalancer::PeakEwmaLoadBalancer(
@@ -67,39 +98,16 @@ PeakEwmaLoadBalancer::PeakEwmaLoadBalancer(
       tau_nanos_(config_proto_.has_decay_time()
                      ? DurationUtil::durationToMilliseconds(config_proto_.decay_time()) * 1000000LL
                      : kDefaultDecayTimeSeconds * 1000000000LL) {
+
+  // The priority set is this worker's own, so this callback runs on this worker.
   priority_update_cb_ = priority_set_.addPriorityUpdateCb(
-      [this](uint32_t, const Upstream::HostVector&, const Upstream::HostVector& hosts_removed) {
+      [this](uint32_t, const Upstream::HostVector&,
+             const Upstream::HostVector& hosts_removed) -> absl::Status {
         for (const auto& host : hosts_removed) {
           all_host_stats_.erase(host);
         }
+        return absl::OkStatus();
       });
-}
-
-size_t maxSamplesPerHost(const Config& config) {
-  return config.has_max_samples_per_host() ? config.max_samples_per_host().value() : 1000;
-}
-
-void addPeakEwmaLbPolicyDataToHosts(const Upstream::HostVector& hosts, size_t max_samples,
-                                    TimeSource& time_source) {
-  for (const auto& host_ptr : hosts) {
-    if (!host_ptr->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value()) {
-      host_ptr->addLbPolicyData(
-          std::make_unique<PeakEwmaHostLbPolicyData>(max_samples, time_source));
-    }
-  }
-}
-
-absl::Status PeakEwmaThreadAwareLoadBalancer::initialize() {
-  ASSERT_IS_MAIN_OR_TEST_THREAD();
-  for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
-    addPeakEwmaLbPolicyDataToHosts(host_set->hosts(), max_samples_, time_source_);
-  }
-  priority_update_cb_ = priority_set_.addPriorityUpdateCb(
-      [this](uint32_t, const Upstream::HostVector& hosts_added, const Upstream::HostVector&) {
-        ASSERT_IS_MAIN_OR_TEST_THREAD();
-        addPeakEwmaLbPolicyDataToHosts(hosts_added, max_samples_, time_source_);
-      });
-  return wrapped_->initialize();
 }
 
 PeakEwmaHostLbPolicyData* PeakEwmaLoadBalancer::getPeakEwmaData(Upstream::HostConstSharedPtr host) {

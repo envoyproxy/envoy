@@ -27,7 +27,7 @@ namespace AiProtocolManager {
 // DOM node.
 //
 // OFFSET INVARIANT: the cursor reports absolute offsets into the stream fed to
-// it, and the BufferManager offloads the body verbatim from offset 0 -- so the
+// it, and the IngestionBufferManager offloads the body verbatim from offset 0 -- so the
 // recorded offsets are directly usable against that buffer, with no mapping
 // table. Feeding a modified, reordered, or partial stream silently produces
 // references that point at the wrong bytes.

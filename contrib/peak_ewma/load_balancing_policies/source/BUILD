@@ -26,7 +26,6 @@ envoy_cc_library(
         "//test/extensions/load_balancing_policies/peak_ewma:__pkg__",
     ],
     deps = [
-        "//source/common/common:thread_lib",
         "//source/common/common:utility_lib",
         "//source/common/config:utility_lib",
         "//source/common/runtime:runtime_lib",
@@ -44,7 +43,8 @@ envoy_cc_contrib_extension(
     deps = [
         ":peak_ewma_lb_lib",
         "//envoy/registry",
-        "//source/extensions/load_balancing_policies/common:factory_base",
+        "//envoy/server:factory_context_interface",
+        "//source/common/upstream:load_balancer_factory_base_lib",
         "@envoy_api//contrib/envoy/extensions/load_balancing_policies/peak_ewma/v3alpha:pkg_cc_proto",
     ],
 )

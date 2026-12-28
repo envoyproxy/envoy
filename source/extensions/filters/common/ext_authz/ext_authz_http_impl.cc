@@ -9,7 +9,7 @@
 
 #include "source/common/common/enum_to_int.h"
 #include "source/common/common/fmt.h"
-#include "source/common/common/matchers.h"
+#include "source/common/common/utility.h"
 #include "source/common/http/async_client_impl.h"
 #include "source/common/http/codes.h"
 #include "source/common/http/utility.h"
@@ -49,8 +49,7 @@ ResponsePtr errorResponse() {
 // Static matcher that never matches anything. Used for matchers that are not applicable
 // in certain response contexts (e.g., upstream headers for denied responses).
 const MatcherSharedPtr& neverMatchingMatcher() {
-  CONSTRUCT_ON_FIRST_USE(MatcherSharedPtr, std::make_shared<HeaderKeyMatcher>(
-                                               std::vector<Matchers::StringMatcherPtr>{}));
+  CONSTRUCT_ON_FIRST_USE(MatcherSharedPtr, std::make_shared<HeaderKeyMatcher>());
 }
 
 // SuccessResponse used for creating either DENIED or OK authorization responses.
@@ -216,54 +215,37 @@ ClientConfig::ClientConfig(
 MatcherSharedPtr
 ClientConfig::toClientMatchersOnSuccess(const envoy::type::matcher::v3::ListStringMatcher& list,
                                         Server::Configuration::CommonFactoryContext& context) {
-  std::vector<Matchers::StringMatcherPtr> matchers(
-      CheckRequestUtils::createStringMatchers(list, context));
-  return std::make_shared<HeaderKeyMatcher>(std::move(matchers));
+  return std::make_shared<HeaderKeyMatcher>(list, context);
 }
 
 MatcherSharedPtr
 ClientConfig::toDynamicMetadataMatchers(const envoy::type::matcher::v3::ListStringMatcher& list,
                                         Server::Configuration::CommonFactoryContext& context) {
-  std::vector<Matchers::StringMatcherPtr> matchers(
-      CheckRequestUtils::createStringMatchers(list, context));
-  return std::make_shared<HeaderKeyMatcher>(std::move(matchers));
+  return std::make_shared<HeaderKeyMatcher>(list, context);
 }
 
 MatcherSharedPtr
 ClientConfig::toClientMatchers(const envoy::type::matcher::v3::ListStringMatcher& list,
                                Server::Configuration::CommonFactoryContext& context) {
-  std::vector<Matchers::StringMatcherPtr> matchers(
-      CheckRequestUtils::createStringMatchers(list, context));
-
   // If list is empty, all authorization response headers, except Host, should be added to
   // the client response.
-  if (matchers.empty()) {
-    envoy::type::matcher::v3::StringMatcher matcher;
-    matcher.set_exact(Http::Headers::get().Host.get());
-    matchers.push_back(std::make_unique<Matchers::StringMatcherImpl>(matcher, context));
-
-    return std::make_shared<NotHeaderKeyMatcher>(std::move(matchers));
+  if (list.patterns().empty()) {
+    const std::vector<Http::LowerCaseString> keys{Http::Headers::get().Host};
+    return std::make_shared<NotHeaderKeyMatcher>(list, context, keys);
   }
 
   // If not empty, all user defined matchers and default matcher's list will
   // be used instead.
-  std::vector<Http::LowerCaseString> keys{
+  const std::vector<Http::LowerCaseString> keys{
       {Http::Headers::get().Status, Http::Headers::get().ContentLength,
        Http::Headers::get().WWWAuthenticate, Http::Headers::get().Location}};
-
-  for (const auto& key : keys) {
-    envoy::type::matcher::v3::StringMatcher matcher;
-    matcher.set_exact(key.get());
-    matchers.push_back(std::make_unique<Matchers::StringMatcherImpl>(matcher, context));
-  }
-
-  return std::make_shared<HeaderKeyMatcher>(std::move(matchers));
+  return std::make_shared<HeaderKeyMatcher>(list, context, keys);
 }
 
 MatcherSharedPtr
 ClientConfig::toUpstreamMatchers(const envoy::type::matcher::v3::ListStringMatcher& list,
                                  Server::Configuration::CommonFactoryContext& context) {
-  return std::make_unique<HeaderKeyMatcher>(CheckRequestUtils::createStringMatchers(list, context));
+  return std::make_shared<HeaderKeyMatcher>(list, context);
 }
 
 RawHttpClientImpl::RawHttpClientImpl(Upstream::ClusterManager& cm, ClientConfigSharedPtr config)

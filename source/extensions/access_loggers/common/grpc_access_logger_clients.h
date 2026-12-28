@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <optional>
 
@@ -33,9 +34,10 @@ public:
 protected:
   GrpcAccessLogClient(const Grpc::RawAsyncClientSharedPtr& client,
                       const Protobuf::MethodDescriptor& service_method,
-                      OptRef<const envoy::config::core::v3::RetryPolicy> retry_policy)
+                      OptRef<const envoy::config::core::v3::RetryPolicy> retry_policy,
+                      std::optional<std::chrono::milliseconds> timeout = std::nullopt)
       : client_(client), service_method_(service_method),
-        opts_(createRequestOptionsForRetry(retry_policy)) {}
+        opts_(createRequestOptions(retry_policy, timeout)) {}
 
   Grpc::AsyncClient<LogRequest, LogResponse> client_;
   const Protobuf::MethodDescriptor& service_method_;
@@ -43,8 +45,12 @@ protected:
 
 private:
   Http::AsyncClient::RequestOptions
-  createRequestOptionsForRetry(OptRef<const envoy::config::core::v3::RetryPolicy> retry_policy) {
+  createRequestOptions(OptRef<const envoy::config::core::v3::RetryPolicy> retry_policy,
+                       std::optional<std::chrono::milliseconds> timeout) {
     auto opt = Http::AsyncClient::RequestOptions();
+    if (timeout.has_value()) {
+      opt.setTimeout(timeout);
+    }
 
     if (!retry_policy) {
       return opt;
@@ -66,8 +72,9 @@ public:
   UnaryGrpcAccessLogClient(const Grpc::RawAsyncClientSharedPtr& client,
                            const Protobuf::MethodDescriptor& service_method,
                            OptRef<const envoy::config::core::v3::RetryPolicy> retry_policy,
-                           AsyncRequestCallbacksFactory callback_factory)
-      : GrpcAccessLogClient<LogRequest, LogResponse>(client, service_method, retry_policy),
+                           AsyncRequestCallbacksFactory callback_factory,
+                           std::optional<std::chrono::milliseconds> timeout = std::nullopt)
+      : GrpcAccessLogClient<LogRequest, LogResponse>(client, service_method, retry_policy, timeout),
         callbacks_factory_(callback_factory) {}
 
   bool isConnected() override { return false; }

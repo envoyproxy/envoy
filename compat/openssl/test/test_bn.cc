@@ -2,6 +2,9 @@
 #include <openssl/bn.h>
 #include <openssl/mem.h>
 
+#include <cstdint>
+#include <vector>
+
 TEST(BNTest, BN) {
   BN_free(nullptr);
 
@@ -71,4 +74,17 @@ TEST(BNTest, test_BN_cmp_word) {
   ASSERT_EQ(1, BN_cmp_word(one.get(), 0));
   ASSERT_EQ(1, BN_cmp_word(two.get(), 0));
   ASSERT_EQ(1, BN_cmp_word(two.get(), 1));
+}
+
+TEST(BNTest, test_BN_bn2binpad) {
+  bssl::UniquePtr<BIGNUM> bn{BN_new()};
+  ASSERT_TRUE(BN_set_word(bn.get(), 0x0102));
+
+  // Padded with leading zeros to the length asked for, which is what it returns.
+  uint8_t out[4];
+  ASSERT_EQ(4, BN_bn2binpad(bn.get(), out, sizeof(out)));
+  EXPECT_EQ((std::vector<uint8_t>{0, 0, 1, 2}), std::vector<uint8_t>(out, out + sizeof(out)));
+
+  // And fails if it does not fit.
+  EXPECT_EQ(-1, BN_bn2binpad(bn.get(), out, 1));
 }

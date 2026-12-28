@@ -253,11 +253,18 @@ void HostUtility::forEachOrcaLoadReportRecipient(
   forEachLbPolicyDataIf(host, &HostLbPolicyData::receivesOrcaLoadReport, callback);
 }
 
-void HostUtility::reportUpstreamRequestOutcome(const HostDescription& host,
-                                               const UpstreamRequestOutcome& outcome) {
+void HostUtility::reportUpstreamRequestResult(const HostDescription& host,
+                                              const UpstreamRequestResult& result) {
   forEachLbPolicyDataIf(
-      host, &HostLbPolicyData::receivesUpstreamRequestOutcome,
-      [&outcome](HostLbPolicyData& data) { data.onUpstreamRequestOutcome(outcome); });
+      host, &HostLbPolicyData::receivesUpstreamRequestResult,
+      [&result](HostLbPolicyData& data) { data.onUpstreamRequestResult(result); });
+}
+
+bool HostUtility::receivesUpstreamRequestResult(const HostDescription& host) {
+  bool receives = false;
+  forEachLbPolicyDataIf(host, &HostLbPolicyData::receivesUpstreamRequestResult,
+                        [&receives](HostLbPolicyData&) { receives = true; });
+  return receives;
 }
 
 // The host stat is updated first and the host load updates of the cluster are marked second, see

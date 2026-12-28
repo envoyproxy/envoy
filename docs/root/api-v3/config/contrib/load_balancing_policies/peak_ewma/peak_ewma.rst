@@ -26,17 +26,13 @@ slowdowns (and fails back when performance recovers).
 In scenarios where all upstream hosts have similar request latency, Peak EWMA behaves
 equivalently to equal-weighted least request load balancing (using P2C selection).
 
-The router records a round-trip time (RTT) sample for every attempt of an upstream HTTP request
-that it sends to a host. The sample runs from when the whole request was sent, or from the request
+Envoy records a round-trip time (RTT) sample for every attempt of an upstream HTTP request that
+the router, or a TCP proxy tunnel with upstream HTTP filters, sends to a host. The sample runs from when the whole request was sent, or from the request
 headers when the response arrives first, until the host's response headers arrive. When no response
 headers arrive, it runs from when the whole request was sent until the attempt ends, such as on a
 timeout, a reset or a client cancel, and an attempt that ends before the whole request was sent
 records no sample. Retried attempts and cancelled hedges count too. Traffic that Envoy does
 not send as HTTP requests, such as plain TCP proxy connections, records no samples.
-
-The policy records samples only as a cluster's own load balancing policy. As the child of another
-policy, such as subset, override host, host allowlist or load-aware locality, it records none and
-balances on active requests alone.
 
 .. important::
 

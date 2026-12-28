@@ -19,7 +19,6 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/common/base64.h"
-#include "source/common/common/byte_order.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/hex.h"
 #include "source/common/common/utility.h"
@@ -27,6 +26,7 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/utility.h"
+#include "source/common/tls/cert_compression.h"
 #include "source/common/tls/cert_validator/factory.h"
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
@@ -164,6 +164,13 @@ ServerContextImpl::ServerContextImpl(
     return;
   }
 
+  const CertCompression::Algorithms cert_compression =
+      CertCompression::enabledAlgorithms(config.certificateCompression(), /*quic=*/false);
+  for (const Ssl::TlsContext& ctx : tls_contexts_) {
+    CertCompression::registerAlgorithms(ctx.ssl_ctx_.get(), CertCompression::Mode::Compress,
+                                        cert_compression);
+  }
+
   // Validate certificate-level tls_params so bad values are rejected at config load rather than
   // failing every handshake. Validation happens here, and not while parsing the shared certificate
   // config, because client contexts ignore tls_params and must not be rejected for it.
@@ -236,15 +243,21 @@ ServerContextImpl::ServerContextImpl(
     }
   }
 
+  // Disable session resumption if the certificate validator can't reflect everything that affects
+  // whether a peer certificate is accepted in the session context ID.
+  const bool supports_session_resumption = cert_validator_->supportsSessionResumption();
+
   // Compute the session context ID hash. We use all the certificate identities,
   // since we should have a common ID for session resumption no matter what cert
   // is used. We do this early because it can fail.
   // TODO(kuat): TLS selectors do not support resumption, so session ID is not populated.
   if (!tls_certificates.empty()) {
-    absl::StatusOr<SessionContextID> id_or_error =
-        generateHashForSessionContextId(config.serverNames());
+    absl::StatusOr<SessionContextID> id_or_error = generateHashForSessionContextId(config);
     SET_AND_RETURN_IF_NOT_OK(id_or_error.status(), creation_status);
-    session_context_id_ = *id_or_error;
+    // Leaving the ID unset also makes QUIC refuse resumption.
+    if (supports_session_resumption) {
+      session_context_id_ = *id_or_error;
+    }
   }
 
   for (uint32_t i = 0; i < tls_contexts_.size(); ++i) {
@@ -267,7 +280,7 @@ ServerContextImpl::ServerContextImpl(
 
     // If the handshaker handles session tickets natively, don't call
     // `SSL_CTX_set_tlsext_ticket_key_cb`.
-    if (config.disableStatelessSessionResumption()) {
+    if (config.disableStatelessSessionResumption() || !supports_session_resumption) {
       SSL_CTX_set_options(ctx.ssl_ctx_.get(), SSL_OP_NO_TICKET);
     } else if (!session_ticket_keys_.empty() && !config.capabilities().handles_session_resumption) {
       SSL_CTX_set_tlsext_ticket_key_cb(
@@ -283,7 +296,7 @@ ServerContextImpl::ServerContextImpl(
           });
     }
 
-    if (config.disableStatefulSessionResumption()) {
+    if (config.disableStatefulSessionResumption() || !supports_session_resumption) {
       SSL_CTX_set_session_cache_mode(ctx.ssl_ctx_.get(), SSL_SESS_CACHE_OFF);
     }
 
@@ -340,6 +353,7 @@ enum class SessionContextIdField : uint8_t {
   IssuerDigest = 5,
   CertificateValidationDigest = 6,
   ServerName = 7,
+  RequireClientCertificate = 8,
 };
 
 // Hashes a field of the session context ID. With prefix_type_and_length, the type and the length
@@ -347,23 +361,14 @@ enum class SessionContextIdField : uint8_t {
 void updateDigestForSessionContextIdField(bssl::ScopedEVP_MD_CTX& md, bool prefix_type_and_length,
                                           SessionContextIdField field, const void* data,
                                           size_t length) {
-  int rc;
-  if (prefix_type_and_length) {
-    const uint8_t field_type = static_cast<uint8_t>(field);
-    rc = EVP_DigestUpdate(md.get(), &field_type, sizeof(field_type));
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
-    const uint64_t field_length = toEndianness<ByteOrder::BigEndian>(static_cast<uint64_t>(length));
-    rc = EVP_DigestUpdate(md.get(), &field_length, sizeof(field_length));
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
-  }
-  rc = EVP_DigestUpdate(md.get(), data, length);
-  RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+  Utility::updateDigestForSessionIdField(md, prefix_type_and_length, static_cast<uint8_t>(field),
+                                         data, length);
 }
 
 } // namespace
 
 absl::StatusOr<ServerContextImpl::SessionContextID>
-ServerContextImpl::generateHashForSessionContextId(const std::vector<std::string>& server_names) {
+ServerContextImpl::generateHashForSessionContextId(const Envoy::Ssl::ServerContextConfig& config) {
   const bool prefix_type_and_length = Runtime::runtimeFeatureEnabled(
       "envoy.reloadable_features.unambiguous_tls_session_context_id");
   uint8_t hash_buffer[EVP_MAX_MD_SIZE];
@@ -464,9 +469,19 @@ ServerContextImpl::generateHashForSessionContextId(const std::vector<std::string
     cert_validator_->updateDigestForSessionId(md, hash_buffer, hash_length);
   }
 
+  // Hash whether a client certificate is required, so that a session established without a client
+  // certificate cannot be resumed after a client certificate becomes required.
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.tls_session_context_id_covers_client_validation")) {
+    const bool require_client_certificate = config.requireClientCertificate();
+    updateDigestForSessionContextIdField(
+        md, prefix_type_and_length, SessionContextIdField::RequireClientCertificate,
+        &require_client_certificate, sizeof(require_client_certificate));
+  }
+
   // Hash configured SNIs for this context, so that sessions cannot be resumed across different
   // filter chains, even when using the same server certificate.
-  for (const auto& name : server_names) {
+  for (const auto& name : config.serverNames()) {
     updateDigestForSessionContextIdField(
         md, prefix_type_and_length, SessionContextIdField::ServerName, name.data(), name.size());
   }

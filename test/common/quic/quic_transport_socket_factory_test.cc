@@ -847,6 +847,22 @@ TEST_F(QuicClientTransportSocketFactoryTest, FailClosedWhenCertificateCannotBeIn
                    "Failed to install client certificate chain for QUIC");
 }
 
+// Settings which cannot be applied to the QUICHE SSL context should be unreachable, because the TLS
+// context for TCP validates them, so it is an ENVOY_BUG; the factory fails closed.
+TEST_F(QuicClientTransportSocketFactoryTest, FailClosedWhenTlsParamsCannotBeApplied) {
+  initialize();
+  ON_CALL(*context_config_, capabilities()).WillByDefault(Return(Ssl::HandshakerCapabilities{}));
+  context_config_->curves_ = "not-a-curve";
+
+  Ssl::ClientContextSharedPtr ssl_context{new NiceMock<Ssl::MockClientContext>()};
+  EXPECT_CALL(context_.server_context_.ssl_context_manager_, createSslClientContext(_, _))
+      .WillOnce(Return(ssl_context));
+  ASSERT_TRUE(update_callback_().ok());
+
+  EXPECT_ENVOY_BUG(EXPECT_EQ(nullptr, factory_->getCryptoConfig()),
+                   "Failed to apply TLS parameters for QUIC: Failed to initialize ECDH curves");
+}
+
 // A `trusted_ca` delivered over SDS is not resolved yet when the listener is configured, so a
 // filter chain that requires a client certificate is accepted and the trust anchor is checked when
 // the secret arrives and the SSL context is created. Handshakes are rejected in the meantime.

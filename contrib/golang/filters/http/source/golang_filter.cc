@@ -135,6 +135,9 @@ Http::FilterTrailersStatus Filter::encodeTrailers(Http::ResponseTrailerMap& trai
 }
 
 void Filter::onStreamComplete() {
+  if (bypass_go_) {
+    return;
+  }
   // We reuse the same flag for both onStreamComplete & log to save the space,
   // since they are exclusive and serve for the access log purpose.
   req_->is_golang_processing_log = 1;
@@ -178,6 +181,9 @@ void Filter::onDestroy() {
 
 // access_log is executed before the log of the stream filter
 void Filter::log(const Formatter::Context& log_context, const StreamInfo::StreamInfo&) {
+  if (bypass_go_) {
+    return;
+  }
   uint64_t req_header_num = 0;
   uint64_t req_header_bytes = 0;
   uint64_t req_trailer_num = 0;
@@ -249,6 +255,10 @@ GolangStatus Filter::doHeadersGo(ProcessorState& state, Http::RequestOrResponseH
   ENVOY_LOG(debug, "golang filter passing header to golang, state: {}, end_stream: {}",
             state.stateStr(), end_stream);
 
+  if (bypass_go_) {
+    return GolangStatus::Continue;
+  }
+
   initRequest();
 
   auto s = dynamic_cast<processState*>(&state);
@@ -281,6 +291,10 @@ bool Filter::doDataGo(ProcessorState& state, Buffer::Instance& data, bool end_st
   state.processData(end_stream);
 
   Buffer::Instance& buffer = state.doDataList.push(data);
+
+  if (bypass_go_) {
+    return state.handleDataGolangStatus(GolangStatus::Continue);
+  }
 
   auto s = dynamic_cast<processState*>(&state);
   auto status = dynamic_lib_->envoyGoFilterOnHttpData(
@@ -333,6 +347,10 @@ bool Filter::doTrailerGo(ProcessorState& state, Http::HeaderMap& trailers) {
   ENVOY_LOG(debug, "golang filter passing trailers to golang, state: {}", state.stateStr());
 
   state.processTrailer();
+
+  if (bypass_go_) {
+    return state.handleTrailerGolangStatus(GolangStatus::Continue);
+  }
 
   auto s = dynamic_cast<processState*>(&state);
   auto status = dynamic_lib_->envoyGoFilterOnHttpHeader(s, 1, trailers.size(), trailers.byteSize());
@@ -514,6 +532,13 @@ Filter::sendLocalReply(ProcessorState& state, Http::Code response_code, std::str
 
 CAPIStatus Filter::sendPanicReply(ProcessorState& state, absl::string_view details) {
   config_->stats().panic_error_.inc();
+  if (config_->continueOnPanic()) {
+    // A plugin that panics on every request no longer ends them, so this summary is sampled. The
+    // Go shim still logs each panic with its stack trace.
+    ENVOY_LOG_EVERY_POW_2(error, "[go_plugin_http][{}] {}", config_->pluginName(),
+                          absl::StrCat("filter paniced, continuing with error details: ", details));
+    return continueAfterPanic(state);
+  }
   ENVOY_LOG(error, "[go_plugin_http][{}] {}", config_->pluginName(),
             absl::StrCat("filter paniced with error details: ", details));
   // We choose not to pass along the details in the response because
@@ -542,9 +567,59 @@ CAPIStatus Filter::continueStatus(ProcessorState& state, GolangStatus status) {
   auto weak_ptr = weak_from_this();
   postToWorker([this, &state, weak_ptr, status] {
     if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
+      // A continued panic may already have finished the callback that this Continue was for.
+      if (bypass_go_ && !state.isProcessingInGo()) {
+        ENVOY_LOG(debug, "golang filter ignores a continue after a continued panic");
+        return;
+      }
       continueStatusInternal(state, status);
     } else {
       ENVOY_LOG(debug, "golang filter has gone or destroyed in continueStatus event");
+    }
+  });
+  return CAPIStatus::CAPIOK;
+}
+
+// The shim reports a panic with Go still on the stack, as Running (recovered in the callback or
+// a goroutine) or LocalReply (delayed to the next callback). Both leave the state in a Processing
+// phase, so posting a Continue resumes the stream just like an async Continue from Go.
+CAPIStatus Filter::continueAfterPanic(ProcessorState& state) {
+  if (hasDestroyed()) {
+    ENVOY_LOG(debug, "golang filter has been destroyed");
+    return CAPIStatus::CAPIFilterIsDestroy;
+  }
+  if (!state.isProcessingInGo()) {
+    ENVOY_LOG(debug, "golang filter is not processing Go");
+    return CAPIStatus::CAPINotInGo;
+  }
+
+  // Set before the post, so that a callback the worker runs in the meantime, such as an early
+  // response in the other direction, does not call Go either.
+  bypass_go_ = true;
+
+  auto weak_ptr = weak_from_this();
+  postToWorker([this, &state, weak_ptr] {
+    auto self = weak_ptr.lock();
+    if (self == nullptr || hasDestroyed()) {
+      ENVOY_LOG(debug, "golang filter has gone or destroyed in continueAfterPanic event");
+      return;
+    }
+    // The plugin may have continued or sent a local reply itself before it panicked.
+    if (!state.isProcessingInGo()) {
+      return;
+    }
+    config_->stats().panic_continued_.inc();
+    continueStatusInternal(state, GolangStatus::Continue);
+    if (hasDestroyed()) {
+      return;
+    }
+    // continueStatusInternal leaves trailers that arrived with no body waiting in WaitingData
+    // (its TODO). Pass them on, so a panic does not stall the stream until it times out.
+    if (state.filterState() == FilterState::WaitingData && state.isBufferDataEmpty() &&
+        state.trailers != nullptr) {
+      if (doTrailerGo(state, *state.trailers)) {
+        state.continueProcessing();
+      }
     }
   });
   return CAPIStatus::CAPIOK;
@@ -1802,6 +1877,8 @@ FilterConfig::FilterConfig(
     : plugin_name_(proto_config.plugin_name()), so_id_(proto_config.library_id()),
       so_path_(proto_config.library_path()), plugin_config_(proto_config.plugin_config()),
       concurrency_(context.serverFactoryContext().options().concurrency()),
+      continue_on_panic_(proto_config.panic_policy() ==
+                         envoy::extensions::filters::http::golang::v3alpha::Config::CONTINUE),
       stats_(GolangFilterStats::generateStats(stats_prefix, context.scope())), dso_lib_(dso_lib),
       // The metrics that the Go plugin defines itself are named by the plugin alone and are not
       // related to the stat prefix of this filter, so they live in a scope of their own that is

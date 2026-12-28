@@ -34,7 +34,6 @@ namespace {
 class PeakEwmaTestPeer;
 } // namespace
 
-class PeakEwmaLoadBalancerFactory;
 class PeakEwmaLoadBalancer;
 class Cost;
 
@@ -57,35 +56,26 @@ private:
 };
 
 /**
- * @return the size of the RTT sample ring buffer per host that the config asks for.
+ * @return the per-host RTT ring size that the config asks for.
  */
 size_t maxSamplesPerHost(const Config& config);
 
 /**
- * Attaches PeakEwmaHostLbPolicyData to each of the hosts that lacks it.
+ * Attaches PeakEwmaHostLbPolicyData to every host of the cluster's main thread priority set, and
+ * to each host a later update adds. Every worker shares the same Host objects and
+ * HostDescription::addLbPolicyData is not thread safe, so the data is attached on the main thread
+ * before the cluster manager hands a host to the workers.
  */
-void addPeakEwmaLbPolicyDataToHosts(const Upstream::HostVector& hosts, size_t max_samples,
-                                    TimeSource& time_source);
-
-/**
- * Thread-aware load balancer of a cluster's own Peak EWMA policy. It attaches
- * PeakEwmaHostLbPolicyData to the cluster's hosts on the main thread, before the hosts reach the
- * workers, and otherwise delegates to the wrapped load balancer.
- */
-class PeakEwmaThreadAwareLoadBalancer : public Upstream::ThreadAwareLoadBalancer {
+class PeakEwmaHostDataAttacher {
 public:
-  PeakEwmaThreadAwareLoadBalancer(Upstream::ThreadAwareLoadBalancerPtr wrapped,
-                                  const Upstream::PrioritySet& priority_set, size_t max_samples,
-                                  TimeSource& time_source)
-      : wrapped_(std::move(wrapped)), priority_set_(priority_set), max_samples_(max_samples),
-        time_source_(time_source) {}
+  PeakEwmaHostDataAttacher(const Upstream::PrioritySet& priority_set, size_t max_samples,
+                           TimeSource& time_source);
 
-  // Upstream::ThreadAwareLoadBalancer
-  Upstream::LoadBalancerFactorySharedPtr factory() override { return wrapped_->factory(); }
-  absl::Status initialize() override;
+  void initialize();
 
 private:
-  const Upstream::ThreadAwareLoadBalancerPtr wrapped_;
+  void attachToHosts(const Upstream::HostVector& hosts);
+
   const Upstream::PrioritySet& priority_set_;
   const size_t max_samples_;
   TimeSource& time_source_;
@@ -95,12 +85,13 @@ private:
 /**
  * Peak EWMA Load Balancer Implementation.
  *
- * Uses host-attached atomic ring buffers for RTT sample storage. The router records an RTT
- * sample for every upstream request attempt into its host. Load balancing uses Power of Two
- * Choices algorithm with latency-aware cost function.
+ * Uses host-attached atomic ring buffers for RTT sample storage. Envoy records an RTT sample
+ * into the host for each attempt of an upstream HTTP request. Each worker's chooseHost() processes
+ * these samples to update EWMA values. Load balancing uses Power of Two Choices
+ * algorithm with latency-aware cost function.
  *
  * Architecture:
- * - The router records RTT samples in host-attached ring buffers (lock-free)
+ * - Upstream request results record RTT samples in host-attached ring buffers (lock-free)
  * - Aggregation happens lazily inline in chooseHost() when the interval elapses
  * - P2C selection uses current EWMA + active requests for cost calculation
  */
@@ -120,6 +111,7 @@ public:
 private:
   friend struct GlobalHostStats;
 
+  // Host data lookup. The thread aware load balancer attaches the data on the main thread.
   PeakEwmaHostLbPolicyData* getPeakEwmaData(Upstream::HostConstSharedPtr host);
 
   // Inline aggregation - processes host-attached sample data.
@@ -154,7 +146,7 @@ private:
   absl::flat_hash_map<Upstream::HostConstSharedPtr, std::unique_ptr<GlobalHostStats>>
       all_host_stats_;
 
-  // Priority set callback for removing the stats of removed hosts.
+  // Priority set callback that drops the stats of removed hosts.
   ::Envoy::Common::CallbackHandlePtr priority_update_cb_;
 
   // EWMA calculation constants.

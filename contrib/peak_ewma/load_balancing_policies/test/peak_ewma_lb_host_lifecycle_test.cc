@@ -50,8 +50,11 @@ protected:
   }
 
   void createLoadBalancer() {
-    // The thread-aware load balancer attaches the host data on the main thread.
-    addPeakEwmaLbPolicyDataToHosts(hosts_, maxSamplesPerHost(config_), time_source_);
+    // The thread aware load balancer attaches host data on the main thread before any worker
+    // load balancer exists.
+    host_data_attacher_ = std::make_unique<PeakEwmaHostDataAttacher>(
+        priority_set_, maxSamplesPerHost(config_), time_source_);
+    host_data_attacher_->initialize();
     lb_ = std::make_unique<PeakEwmaLoadBalancer>(priority_set_, nullptr, *stats_, runtime_, random_,
                                                  50, *cluster_info_, time_source_, config_);
   }
@@ -69,6 +72,7 @@ protected:
   NiceMock<MockTimeSystem> time_source_;
 
   std::vector<Upstream::HostSharedPtr> hosts_;
+  std::unique_ptr<PeakEwmaHostDataAttacher> host_data_attacher_;
   std::unique_ptr<PeakEwmaLoadBalancer> lb_;
   envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma config_;
 };
@@ -88,7 +92,7 @@ TEST_F(PeakEwmaHostLifecycleTest, DestructorPreservesHostPolicyData) {
 
   for (const auto& host : hosts_) {
     EXPECT_TRUE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value())
-        << "Host should have lbPolicyData before LB destruction";
+        << "Host should have lbPolicyData after LB creation";
   }
 
   lb_.reset();
@@ -147,9 +151,8 @@ TEST_F(PeakEwmaHostLifecycleTest, DestructorDoesNotCrash) {
 // Coverage tests
 // ============================================================================
 
-// A host's policy data is not synchronized, so a worker load balancer never attaches it. The
-// thread-aware load balancer attaches it on the main thread.
-TEST_F(PeakEwmaHostLifecycleTest, WorkerLoadBalancerDoesNotAttachPolicyData) {
+// Coverage: hosts added via the main thread priority update callback get policy data attached.
+TEST_F(PeakEwmaHostLifecycleTest, HostAddedViaCallbackGetsPolicyData) {
   createLoadBalancer();
 
   auto address = std::make_shared<Network::Address::Ipv4Instance>("10.0.0.100", 9090);
@@ -161,7 +164,8 @@ TEST_F(PeakEwmaHostLifecycleTest, WorkerLoadBalancerDoesNotAttachPolicyData) {
   host_set_->healthy_hosts_.push_back(new_host);
   host_set_->runCallbacks(added_hosts, {});
 
-  EXPECT_FALSE(new_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+  EXPECT_TRUE(new_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value())
+      << "Newly added host should have lbPolicyData";
 }
 
 // Coverage: chooseHost works after removing a host.

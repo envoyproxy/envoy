@@ -5,7 +5,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <utility>
 
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/timer.h"
@@ -39,7 +38,6 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/uint32_accessor_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
-#include "source/common/upstream/host_utility.h"
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
 
 namespace Envoy {
@@ -182,7 +180,9 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
       route_local_reply_through_filter_chain_(
           Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain") &&
-          parent_.routeUpstreamLocalReplyThroughFilterChain()) {
+          parent_.routeUpstreamLocalReplyThroughFilterChain()),
+      propagate_watermarks_through_filter_manager_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.upstream_filter_manager_watermark_propagation")) {
   // Get tracing config once and reuse it.
   auto tracing_config = parent_.callbacks()->tracingConfig();
 
@@ -299,8 +299,6 @@ void UpstreamRequest::cleanUp() {
 
   clearRequestEncoder();
 
-  reportOutcomeWithoutResponseToLbPolicyData();
-
   // If desired, fire the per-try histogram when the UpstreamRequest
   // completes. An upstream filter local reply never reached the upstream host,
   // so skip recording the per-try timeout budget for it.
@@ -334,9 +332,9 @@ void UpstreamRequest::cleanUp() {
   upstreamLog(AccessLog::AccessLogType::UpstreamEnd);
 
   while (downstream_data_disabled_ != 0) {
+    --downstream_data_disabled_;
     parent_.callbacks()->onDecoderFilterBelowWriteBufferLowWatermark();
     parent_.cluster()->trafficStats()->upstream_flow_control_drained_total_.inc();
-    --downstream_data_disabled_;
   }
   // The upstream HTTP filter chain callbacks own headers/trailers while they are traversing the
   // filter chain. Make sure to not delete them immediately when the stream ends, as the stream
@@ -366,7 +364,9 @@ void UpstreamRequest::decode1xxHeaders(Http::ResponseHeaderMapPtr&& headers) {
 
   ASSERT(Http::HeaderUtility::isSpecial1xx(*headers));
   addResponseHeadersStat(headers->byteSize(), headers->size());
-  maybeHandleDeferredReadDisable();
+  if (!propagate_watermarks_through_filter_manager_) {
+    maybeHandleDeferredReadDisable();
+  }
   parent_.onUpstream1xxHeaders(std::move(headers), *this);
 }
 
@@ -412,7 +412,9 @@ void UpstreamRequest::decodeHeaders(Http::ResponseHeaderMapPtr&& headers, bool e
   }
   stream_info_.setResponseCode(static_cast<uint32_t>(response_code));
 
-  maybeHandleDeferredReadDisable();
+  if (!propagate_watermarks_through_filter_manager_) {
+    maybeHandleDeferredReadDisable();
+  }
   ASSERT(headers.get());
 
   parent_.onUpstreamHeaders(response_code, std::move(headers), *this, end_stream);
@@ -424,14 +426,21 @@ void UpstreamRequest::maybeHandleDeferredReadDisable() {
   // resets it when the upstream is released (for example before an upstream filter local reply is
   // encoded).
   ASSERT(upstream_ != nullptr || deferred_read_disabling_count_ == 0);
-  for (; deferred_read_disabling_count_ > 0; --deferred_read_disabling_count_) {
-    // If the deferred read disabling count hasn't been cancelled out by read
-    // enabling count so far, stop the upstream from reading the rest response.
-    // Because readDisable keeps track of how many time it is called with
-    // "true" or "false", here it has to be called with "true" the same number
-    // of times as it would be called with "false" in the future.
-    parent_.cluster()->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
-    upstream_->readDisable(true);
+  if (!propagate_watermarks_through_filter_manager_) {
+    for (; deferred_read_disabling_count_ > 0; --deferred_read_disabling_count_) {
+      parent_.cluster()->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
+      upstream_->readDisable(true);
+    }
+    return;
+  }
+  while (deferred_read_disabling_count_ > 0 && !cleaned_up_) {
+    // Forward each uncancelled deferred downstream high watermark through the upstream filter
+    // manager so UpstreamCodecFilter pauses upstream reads (and updates its flow-control stats)
+    // and any other subscribed upstream filters can pause injecting response data. Each deferred
+    // high watermark must be forwarded individually so high/low watermark counts stay balanced with
+    // future callLowWatermarkCallbacks() calls.
+    --deferred_read_disabling_count_;
+    filter_manager_->callHighWatermarkCallbacks();
   }
 }
 
@@ -737,32 +746,6 @@ void UpstreamRequest::recordConnectionPoolCallbackLatency() {
       start_time_, parent_.callbacks()->dispatcher().timeSource());
 }
 
-void UpstreamRequest::reportOutcomeWithoutResponseToLbPolicyData() {
-  // The host is null while the connection pool request is pending.
-  if (upstream_host_ == nullptr || upstream_host_->lbPolicyDataCount() == 0) {
-    return;
-  }
-  const StreamInfo::UpstreamTiming& timing =
-      std::as_const(stream_info_).upstreamInfo()->upstreamTiming();
-  // A CONNECT or upgrade request holds its body until the host answers, so its headers are the
-  // whole request the host can get before then.
-  const std::optional<MonotonicTime>& request_sent_time =
-      paused_for_connect_ || paused_for_websocket_ || paused_for_generic_upgrade_
-          ? timing.first_upstream_tx_byte_sent_
-          : timing.last_upstream_tx_byte_sent_;
-  // Response headers that reached the codec filter were reported or deliberately skipped there. An
-  // attempt that ended before the whole request was sent, such as on an upstream filter local
-  // reply or a client disconnect during the upload, says nothing about the host.
-  if (timing.first_upstream_rx_byte_received_.has_value() || !request_sent_time.has_value()) {
-    return;
-  }
-  Upstream::HostUtility::reportUpstreamRequestOutcome(
-      *upstream_host_,
-      {std::nullopt, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         parent_.callbacks()->dispatcher().timeSource().monotonicTime() -
-                         request_sent_time.value())});
-}
-
 void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,
                                     absl::string_view transport_failure_reason,
                                     Upstream::HostDescriptionConstSharedPtr host) {
@@ -776,6 +759,7 @@ void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,
     case ConnectionPool::PoolFailureReason::LocalConnectionFailure:
       return Http::StreamResetReason::LocalConnectionFailure;
     case ConnectionPool::PoolFailureReason::Timeout:
+    case ConnectionPool::PoolFailureReason::PendingTimeout:
       return Http::StreamResetReason::ConnectionTimeout;
     }
     PANIC_DUE_TO_CORRUPT_ENUM;
@@ -783,8 +767,17 @@ void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,
 
   stream_info_.upstreamInfo()->setUpstreamTransportFailureReason(transport_failure_reason);
 
+  if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
+    // A long wait in the pool's queue does not show that the host failed. The retry state still
+    // learns the host, so a retry can avoid it, but upstream_host_ stays unset, which keeps the
+    // reset out of outlier detection and the host's error stats, as for a pending request that the
+    // route timeout ends. The TCP proxy's upstream HTTP filters mode reads that unset host to tell
+    // this reset from a connect timeout.
+    parent_.onUpstreamHostSelected(host, false);
+  } else {
+    onUpstreamHostSelected(host, false);
+  }
   // Mimic an upstream reset.
-  onUpstreamHostSelected(host, false);
   onResetStream(reset_reason, transport_failure_reason);
 }
 
@@ -928,8 +921,8 @@ void UpstreamRequest::clearRequestEncoder() {
     parent_.callbacks()->removeDownstreamWatermarkCallbacks(downstream_watermark_manager_);
   }
   // Drop read disables deferred for the upstream being released. Response headers can still arrive
-  // afterwards from an upstream filter local reply, and must not call readDisable() on a null
-  // upstream.
+  // afterwards from an upstream filter local reply, and must not forward stale watermarks for the
+  // cleared upstream.
   deferred_read_disabling_count_ = 0;
   upstream_.reset();
 }
@@ -938,29 +931,39 @@ void UpstreamRequest::readDisableOrDefer(bool disable) {
   if (disable) {
     // See comments on deferred_read_disabling_count_ for when we do and don't defer.
     if (parent_.downstreamResponseStarted()) {
-      // The downstream connection is overrun. Pause reads from upstream.
-      // If there are multiple calls to readDisable either the codec (H2) or the
-      // underlying Network::Connection (H1) will handle reference counting.
-      parent_.cluster()->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
-      upstream_->readDisable(disable);
+      if (!propagate_watermarks_through_filter_manager_) {
+        parent_.cluster()->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
+        upstream_->readDisable(disable);
+        return;
+      }
+      // The downstream connection is overrun. Forward the high watermark through the upstream
+      // filter manager so UpstreamCodecFilter pauses reads from upstream and any other subscribed
+      // upstream filters can pause injecting response data.
+      filter_manager_->callHighWatermarkCallbacks();
     } else {
       ++deferred_read_disabling_count_;
     }
     return;
   }
 
-  // One source of connection blockage has buffer available.
+  // One source of downstream blockage has buffer available.
   if (deferred_read_disabling_count_ > 0) {
-    ASSERT(!parent_.downstreamResponseStarted());
-    // Cancel out an existing deferred read disabling.
+    ASSERT(propagate_watermarks_through_filter_manager_ || !parent_.downstreamResponseStarted());
+    // Cancel out an existing deferred high watermark (either before the response starts or
+    // reentrantly while maybeHandleDeferredReadDisable() is draining remaining deferred counts).
     --deferred_read_disabling_count_;
     return;
   }
   ASSERT(parent_.downstreamResponseStarted());
-  // Pass this on to the stream, which
-  // will resume reads if this was the last remaining high watermark.
-  parent_.cluster()->trafficStats()->upstream_flow_control_resumed_reading_total_.inc();
-  upstream_->readDisable(disable);
+  if (!propagate_watermarks_through_filter_manager_) {
+    parent_.cluster()->trafficStats()->upstream_flow_control_resumed_reading_total_.inc();
+    upstream_->readDisable(disable);
+    return;
+  }
+  // Forward the low watermark through the upstream filter manager so UpstreamCodecFilter balances
+  // its upstream readDisable() count and any other subscribed upstream filters can resume injecting
+  // response data.
+  filter_manager_->callLowWatermarkCallbacks();
 }
 
 void UpstreamRequest::DownstreamWatermarkManager::onAboveWriteBufferHighWatermark() {
@@ -973,19 +976,52 @@ void UpstreamRequest::DownstreamWatermarkManager::onBelowWriteBufferLowWatermark
   parent_.readDisableOrDefer(false);
 }
 
+void UpstreamRequest::syncUpstreamWatermarkDepth() {
+  // Converge UpstreamFilterManager's upstream watermark depth to downstream_data_disabled_ rather
+  // than forwarding a single high/low edge. Because disable/enableDataFromDownstreamForFlowControl
+  // updates downstream_data_disabled_ before notifying the downstream filter manager, a downstream
+  // callback may reentrantly toggle the opposite watermark or trigger cleanUp(). Stepping toward
+  // the current target keeps subscribed upstream filters balanced across reentrancy, and checking
+  // !cleaned_up_ suppresses fanout during cleanUp() -> destroyFilters() so filters unwinding their
+  // own watermarks in onDestroy() cannot notify sibling filters or underflow the count.
+  while (!cleaned_up_ &&
+         filter_manager_->upstreamHighWatermarkCount() < downstream_data_disabled_) {
+    filter_manager_->callUpstreamHighWatermarkCallbacks();
+  }
+  while (!cleaned_up_ &&
+         filter_manager_->upstreamHighWatermarkCount() > downstream_data_disabled_) {
+    filter_manager_->callUpstreamLowWatermarkCallbacks();
+  }
+}
+
 void UpstreamRequest::disableDataFromDownstreamForFlowControl() {
   parent_.cluster()->trafficStats()->upstream_flow_control_backed_up_total_.inc();
-  parent_.callbacks()->onDecoderFilterAboveWriteBufferHighWatermark();
+  if (!propagate_watermarks_through_filter_manager_) {
+    parent_.callbacks()->onDecoderFilterAboveWriteBufferHighWatermark();
+    ++downstream_data_disabled_;
+    return;
+  }
   ++downstream_data_disabled_;
+  parent_.callbacks()->onDecoderFilterAboveWriteBufferHighWatermark();
+  syncUpstreamWatermarkDepth();
 }
 
 void UpstreamRequest::enableDataFromDownstreamForFlowControl() {
   parent_.cluster()->trafficStats()->upstream_flow_control_drained_total_.inc();
-  parent_.callbacks()->onDecoderFilterBelowWriteBufferLowWatermark();
+  if (!propagate_watermarks_through_filter_manager_) {
+    parent_.callbacks()->onDecoderFilterBelowWriteBufferLowWatermark();
+    ASSERT(downstream_data_disabled_ != 0);
+    if (downstream_data_disabled_ > 0) {
+      --downstream_data_disabled_;
+    }
+    return;
+  }
   ASSERT(downstream_data_disabled_ != 0);
   if (downstream_data_disabled_ > 0) {
     --downstream_data_disabled_;
   }
+  parent_.callbacks()->onDecoderFilterBelowWriteBufferLowWatermark();
+  syncUpstreamWatermarkDepth();
 }
 
 Http::RequestHeaderMapOptRef UpstreamRequestFilterManagerCallbacks::requestHeaders() {
@@ -1013,6 +1049,11 @@ OptRef<const Tracing::Config> UpstreamRequestFilterManagerCallbacks::tracingConf
 OptRef<Http::WebTransportSession>
 UpstreamRequestFilterManagerCallbacks::downstreamWebTransportSession() {
   return upstream_request_.parent_.callbacks()->webTransportSession();
+}
+
+Upstream::ClusterInfoConstSharedPtr
+UpstreamRequestFilterManagerCallbacks::upstreamClusterInfo() const {
+  return upstream_request_.parent_.cluster();
 }
 
 Tracing::Span& UpstreamRequestFilterManagerCallbacks::activeSpan() {

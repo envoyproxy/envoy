@@ -229,7 +229,10 @@ The dynamic metadata namespace is ``envoy.reverse_tunnel.lifecycle``. The emitte
 ``initiator_connection_id``, ``fd``, ``socket_state``, and, when relevant, ``handoff_kind`` or
 ``close_reason``. ``worker`` is the acceptor's own worker thread, while ``initiator_worker_id`` and
 ``initiator_connection_id`` are the worker and connection identifiers advertised by the initiator in
-the handshake (empty when the initiator does not advertise them).
+the handshake (empty when the initiator does not advertise them). Envoy's initiator advertises its
+per-connection UUID (``connection_key`` in the initiator's lifecycle logs), so the two sides can be
+joined on ``initiator_connection_id`` = ``connection_key`` (along with ``initiator_worker_id`` =
+``worker_id``).
 
 **Socket state values** (the ``socket_state`` field):
 
@@ -741,16 +744,20 @@ metadata namespace and can be referenced using the ``%DYNAMIC_METADATA(envoy.rev
      - The resolved address of the specific upstream host that this connection targets.
    * - ``connection_key``
      - string
-     - A unique identifier for this specific reverse tunnel connection instance. Useful for
-       correlating handshake and close events for the same connection.
+     - A per-connection UUID uniquely identifying this reverse tunnel connection instance. Useful for
+       correlating handshake and close events for the same connection, and advertised in the
+       handshake so it matches ``initiator_connection_id`` in the acceptor's lifecycle logs as well
+       as the ``envoy.reverse_tunnel.initiator_connection_id`` filter state on both the initiator's
+       accepted ``rc://`` listener connection and the acceptor.
    * - ``worker_id``
      - string
      - The initiator worker thread that opened this connection, as the worker dispatcher name
        (e.g. ``worker_2``). Distinguishes tunnels originating from different workers.
    * - ``connection_id``
      - string
-     - The initiator's per-connection identifier for this connection. Combined with ``worker_id``,
-       distinguishes individual tunnels from the same initiator instance.
+     - The initiator's numeric Envoy connection ID (``Network::Connection::id()``) for this
+       connection (empty if no connection was established). Useful for correlating with Envoy
+       debug logs and ``%CONNECTION_ID%``.
    * - ``error``
      - string
      - The error message describing the failure reason. Empty string on non-failure events.

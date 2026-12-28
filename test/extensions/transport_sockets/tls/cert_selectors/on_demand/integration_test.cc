@@ -836,6 +836,10 @@ TEST_P(OnDemandIntegrationTest, SecretAddRemove) {
   // Remove.
   removeSecret(stream, "server");
   test_server_->waitForGauge(onDemandStat("cert_active"), Eq(0));
+  // cert_active tracks the main-thread cache. Wait for both the addition and removal broadcasts
+  // to complete on all workers before reconnecting, so a stale cached certificate cannot suppress
+  // the new SDS request.
+  test_server_->waitForCounter(onDemandStat("cert_updated"), Eq(2));
 
   // Request again.
   auto conn2 = createClientConnection();

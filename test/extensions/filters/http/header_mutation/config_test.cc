@@ -346,6 +346,48 @@ TEST(FactoryTest, FormattersNotInheritedByRouteTest) {
               HasStatusMessage("Not supported field in StreamInfo: COMMAND_EXTENSION"));
 }
 
+TEST(FactoryTest, RequestCookieRulesTest) {
+  testing::NiceMock<Server::Configuration::MockFactoryContext> mock_factory_context;
+  HeaderMutationFactoryConfig factory;
+  Server::Configuration::ExtraFactoryContext extra_context{
+      mock_factory_context.messageValidationVisitor(), "",
+      makeOptRef<Init::Manager>(mock_factory_context.init_manager_)};
+
+  const std::string config = R"EOF(
+  mutations:
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - prefix: "a"
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+  )EOF";
+
+  ProtoConfig proto_config;
+  TestUtility::loadFromYaml(config, proto_config);
+  TestUtility::validate(proto_config);
+  EXPECT_TRUE(
+      factory.createFilterFactoryFromProto(proto_config, "test", mock_factory_context).ok());
+
+  PerRouteProtoConfig per_route_proto_config;
+  TestUtility::loadFromYaml(config, per_route_proto_config);
+  EXPECT_TRUE(factory
+                  .createHttpFilterRouteConfig(per_route_proto_config,
+                                               mock_factory_context.server_factory_context_,
+                                               extra_context)
+                  .ok());
+
+  // A list must have at least one pattern.
+  ProtoConfig empty_list_config;
+  TestUtility::loadFromYaml(R"EOF(
+  mutations:
+    request_cookie_rules:
+      allowed_cookies: {}
+  )EOF",
+                            empty_list_config);
+  EXPECT_THROW(TestUtility::validate(empty_list_config), EnvoyException);
+}
 } // namespace
 } // namespace HeaderMutation
 } // namespace HttpFilters

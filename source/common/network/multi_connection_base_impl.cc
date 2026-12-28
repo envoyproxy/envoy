@@ -346,6 +346,21 @@ std::optional<uint64_t> MultiConnectionBaseImpl::congestionWindowInBytes() const
   return connections_[0]->congestionWindowInBytes();
 }
 
+std::optional<uint64_t> MultiConnectionBaseImpl::writeBufferLength() const {
+  if (!connect_finished_) {
+    // As in ConnectionImpl, a closed connection reports nothing, since its deferred writes will
+    // never be sent.
+    if (connections_[0]->state() == Connection::State::Closed) {
+      return {};
+    }
+    // Writes are deferred, so report the deferred write buffer, as aboveHighWatermark() does.
+    return post_connect_state_.write_buffer_.has_value()
+               ? post_connect_state_.write_buffer_.value()->length()
+               : 0;
+  }
+  return connections_[0]->writeBufferLength();
+}
+
 void MultiConnectionBaseImpl::addConnectionCallbacks(ConnectionCallbacks& cb) {
   if (connect_finished_) {
     connections_[0]->addConnectionCallbacks(cb);

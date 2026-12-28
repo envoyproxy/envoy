@@ -378,6 +378,7 @@ envoy_cc_library(
     external_deps = ["ssl"],
     deps = [
         ":assert_lib",
+        ":safe_memcpy_lib",
         "//envoy/common:random_generator_interface",
     ],
 )

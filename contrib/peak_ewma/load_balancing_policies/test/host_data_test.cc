@@ -15,12 +15,12 @@ protected:
   PeakEwmaHostLbPolicyData host_data_{kTestMaxSamples, time_system_};
 };
 
-TEST_F(HostDataTest, UpstreamRequestOutcomeRecordsLatencyAsRttSample) {
-  EXPECT_TRUE(host_data_.receivesUpstreamRequestOutcome());
+TEST_F(HostDataTest, UpstreamRequestResultRecordsLatencyAsRttSample) {
+  EXPECT_TRUE(host_data_.receivesUpstreamRequestResult());
   time_system_.setMonotonicTime(MonotonicTime(std::chrono::seconds(5)));
 
-  host_data_.onUpstreamRequestOutcome({200, std::chrono::microseconds(1500)});
-  host_data_.onUpstreamRequestOutcome({std::nullopt, std::chrono::milliseconds(30)});
+  host_data_.onUpstreamRequestResult({200, std::chrono::microseconds(1500)});
+  host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::milliseconds(30)});
 
   EXPECT_EQ(host_data_.getNewSampleRange().second, 2);
   EXPECT_EQ(host_data_.rtt_samples_[0].load(), 1.5);

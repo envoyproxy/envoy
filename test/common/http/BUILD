@@ -730,6 +730,14 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "lower_case_string_test",
+    srcs = ["lower_case_string_test.cc"],
+    deps = [
+        "//envoy/http:lower_case_string",
+    ],
+)
+
+envoy_cc_test(
     name = "metadata_interface_test",
     srcs = ["metadata_interface_test.cc"],
     deps = [

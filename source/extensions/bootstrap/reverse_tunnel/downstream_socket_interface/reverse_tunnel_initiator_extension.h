@@ -124,6 +124,9 @@ public:
    */
   Random::RandomGenerator& randomGenerator() const { return context_.api().randomGenerator(); }
 
+  // Used to access upstream clusters.
+  Upstream::ClusterManager& clusterManager() const { return context_.clusterManager(); }
+
   /**
    * @return the configured upper bound on the per-host reconnect backoff, in milliseconds.
    */
@@ -170,7 +173,7 @@ public:
   void emitAccessLog(TimeSource& time_source, const std::string& event, const std::string& node_id,
                      const std::string& cluster_id, const std::string& tenant_id,
                      const std::string& upstream_cluster, const std::string& host_address,
-                     const std::string& connection_key, const std::string& worker_id,
+                     absl::string_view connection_key, const std::string& worker_id,
                      const std::string& connection_id, const std::string& error_message);
 
   /**

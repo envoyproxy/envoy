@@ -272,7 +272,7 @@ def envoy_gencontent(
         name = "%s_json" % name,
         srcs = srcs,
         yaml_srcs = yaml_srcs,
-        **json_kwargs
+        **json_kwargs,
     )
     envoy_py_data(
         name = "%s_data" % name,

@@ -11,9 +11,9 @@ PeakEwmaHostLbPolicyData::PeakEwmaHostLbPolicyData(size_t max_samples, TimeSourc
   // Vectors are initialized with max_samples atomic elements, each default-initialized to 0
 }
 
-void PeakEwmaHostLbPolicyData::onUpstreamRequestOutcome(
-    const Upstream::UpstreamRequestOutcome& outcome) {
-  const double rtt_ms = std::chrono::duration<double, std::milli>(outcome.latency).count();
+void PeakEwmaHostLbPolicyData::onUpstreamRequestResult(
+    const Upstream::UpstreamRequestResult& result) {
+  const double rtt_ms = std::chrono::duration<double, std::milli>(result.latency).count();
   const uint64_t timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     time_source_.monotonicTime().time_since_epoch())
                                     .count();

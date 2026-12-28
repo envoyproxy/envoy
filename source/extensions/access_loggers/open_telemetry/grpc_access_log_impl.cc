@@ -6,8 +6,8 @@
 #include "envoy/local_info/local_info.h"
 
 #include "source/common/config/utility.h"
+#include "source/common/grpc/status.h"
 #include "source/common/grpc/typed_async_client.h"
-#include "source/common/protobuf/utility.h"
 #include "source/extensions/access_loggers/common/grpc_access_logger_clients.h"
 #include "source/extensions/access_loggers/open_telemetry/otlp_log_utils.h"
 
@@ -24,6 +24,8 @@ namespace OpenTelemetry {
 namespace {
 using opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest;
 using opentelemetry::proto::collector::logs::v1::ExportLogsServiceResponse;
+
+constexpr std::chrono::seconds ExportWarningLogInterval{10};
 } // namespace
 
 GrpcAccessLoggerImpl::GrpcAccessLoggerImpl(
@@ -43,23 +45,68 @@ GrpcAccessLoggerImpl::GrpcAccessLoggerImpl(
     Server::Configuration::ServerFactoryContext& context,
     const ::Envoy::Extensions::Tracers::OpenTelemetry::ResourceProvider& resource_provider)
     : GrpcAccessLogger(
-          config.common_config(), dispatcher, scope, std::nullopt,
+          getBufferFlushInterval(config), getBufferSizeBytes(config), dispatcher, scope,
+          std::nullopt,
           std::make_unique<Common::UnaryGrpcAccessLogClient<ExportLogsServiceRequest,
                                                             ExportLogsServiceResponse>>(
               client,
               *Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
                   "opentelemetry.proto.collector.logs.v1.LogsService.Export"),
-              GrpcCommon::optionalRetryPolicy(config.common_config()), genOTelCallbacksFactory())),
+              GrpcCommon::optionalRetryPolicy(config.common_config()), genOTelCallbacksFactory(),
+              getGrpcRequestTimeout(config))),
       stats_({ALL_GRPC_ACCESS_LOGGER_STATS(POOL_COUNTER_PREFIX(
-          scope, absl::StrCat(OtlpAccessLogStatsPrefix, config.stat_prefix())))}) {
+          scope, absl::StrCat(OtlpAccessLogStatsPrefix, config.stat_prefix())))}),
+      failure_log_throttle_(dispatcher.timeSource(), ExportWarningLogInterval),
+      partial_success_log_throttle_(dispatcher.timeSource(), ExportWarningLogInterval) {
   root_ = initOtlpMessageRoot(message_, config, context, resource_provider);
+}
+
+void GrpcAccessLoggerImpl::OTelLogRequestCallbacks::onSuccess(
+    Grpc::ResponsePtr<ExportLogsServiceResponse>&& resp, Tracing::Span&) {
+  const int64_t rejected_log_records =
+      (resp && resp->has_partial_success()) ? resp->partial_success().rejected_log_records() : 0;
+  if (resp && resp->has_partial_success()) {
+    const std::string& error_message = resp->partial_success().error_message();
+    if ((rejected_log_records != 0 || !error_message.empty()) &&
+        partial_success_log_throttle_.shouldLog()) {
+      ENVOY_LOG(warn,
+                "OTLP gRPC access log export partial success: {} of {} log records rejected: {}",
+                rejected_log_records, sending_log_entries_,
+                error_message.empty() ? "empty message" : error_message);
+    }
+  }
+  if (rejected_log_records <= 0) {
+    stats_.logs_written_.add(sending_log_entries_);
+  } else if (static_cast<uint64_t>(rejected_log_records) > sending_log_entries_) {
+    // For the unexpected case where partial rejected log entries are more than
+    // sending log entries, we just regard all of them are dropped.
+    stats_.logs_dropped_.add(sending_log_entries_);
+  } else {
+    const uint64_t rejected = static_cast<uint64_t>(rejected_log_records);
+    stats_.logs_dropped_.add(rejected);
+    stats_.logs_written_.add(sending_log_entries_ - rejected);
+  }
+
+  deletion_(this);
+}
+
+void GrpcAccessLoggerImpl::OTelLogRequestCallbacks::onFailure(Grpc::Status::GrpcStatus status,
+                                                              const std::string& message,
+                                                              Tracing::Span&) {
+  if (failure_log_throttle_.shouldLog()) {
+    ENVOY_LOG(warn, "OTLP gRPC access log export failed (status={}, dropped={}): {}",
+              Grpc::Utility::grpcStatusToString(status), sending_log_entries_, message);
+  }
+  stats_.logs_dropped_.add(sending_log_entries_);
+  deletion_(this);
 }
 
 std::function<GrpcAccessLoggerImpl::OTelLogRequestCallbacks&()>
 GrpcAccessLoggerImpl::genOTelCallbacksFactory() {
   return [this]() -> OTelLogRequestCallbacks& {
     auto callback = std::make_unique<OTelLogRequestCallbacks>(
-        this->stats_, this->batched_log_entries_, [this](OTelLogRequestCallbacks* p) {
+        this->stats_, this->failure_log_throttle_, this->partial_success_log_throttle_,
+        this->batched_log_entries_, [this](OTelLogRequestCallbacks* p) {
           if (this->callbacks_.contains(p)) {
             this->callbacks_.erase(p);
           }

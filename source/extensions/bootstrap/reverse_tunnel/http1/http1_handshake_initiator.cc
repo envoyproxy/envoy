@@ -26,22 +26,21 @@ Http1HandshakeInitiator::Http1HandshakeInitiator(InitiatorHandshakeCallbacks& ca
                                                  Http1InitiatorFramingConstSharedPtr framing)
     : callbacks_(callbacks), framing_(std::move(framing)) {}
 
-absl::Status Http1HandshakeInitiator::start(std::optional<int64_t> initiation_time_ms) {
+void Http1HandshakeInitiator::start(std::optional<int64_t> initiation_time_ms) {
   createCodec();
   const Http::RequestHeaderMapPtr headers = buildRequestHeaders(initiation_time_ms);
 
   // Encode via HTTP/1 codec.
   Http::RequestEncoder& request_encoder = http1_client_codec_->newStream(*this);
   const Http::Status encode_status = request_encoder.encodeHeaders(*headers, true);
-  if (!encode_status.ok()) {
-    ENVOY_LOG(error, "RCConnectionWrapper: encodeHeaders failed: {}", encode_status.message());
-    terminal_reported_ = true;
-    callbacks_.onHandshakeDone(HandshakeOutcome::failure(HandshakeFailureReason::encodeError()),
-                               std::nullopt);
-    return absl::InternalError(absl::StrCat("handshake encode failed: ", encode_status.message()));
+  if (encode_status.ok()) {
+    return;
   }
 
-  return absl::OkStatus();
+  ENVOY_LOG(error, "RCConnectionWrapper: encodeHeaders failed: {}", encode_status.message());
+  terminal_reported_ = true;
+  callbacks_.onHandshakeDone(HandshakeOutcome::failure(HandshakeFailureReason::encodeError()),
+                             std::nullopt);
 }
 
 void Http1HandshakeInitiator::createCodec() {
@@ -102,7 +101,7 @@ Http1HandshakeInitiator::buildRequestHeaders(std::optional<int64_t> initiation_t
   const Http::LowerCaseString& worker_id_hdr = reverseTunnelWorkerIdHeader();
   const Http::LowerCaseString& connection_id_hdr = reverseTunnelConnectionIdHeader();
   headers->addCopy(worker_id_hdr, connection.dispatcher().name());
-  headers->addCopy(connection_id_hdr, absl::StrCat(connection.id()));
+  headers->addCopy(connection_id_hdr, callbacks_.reverseConnectionId());
 
   using HeaderValueOption = envoy::config::core::v3::HeaderValueOption;
   const auto apply_header = [&headers](const Http::LowerCaseString& key, absl::string_view value,

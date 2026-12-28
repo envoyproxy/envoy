@@ -17,7 +17,7 @@ impl HttpContext for TestGrpcStream {
       "bogus service string",
       "service",
       "method",
-      vec![("source", b"grpc_stream")],
+      vec![("source", b"grpc_stream"), ("traceparent", b"plugin")],
     ) {
       Err(Status::ParseFailure) => error!("expected bogus service parse failure"),
       Ok(_) => error!("unexpected bogus service string OK"),
@@ -28,7 +28,7 @@ impl HttpContext for TestGrpcStream {
       "cluster",
       "service",
       "bad method",
-      vec![("source", b"grpc_stream")],
+      vec![("source", b"grpc_stream"), ("traceparent", b"plugin")],
     ) {
       Err(Status::InternalFailure) => error!("expected bogus method call failure"),
       Ok(_) => error!("unexpected bogus method call OK"),
@@ -39,7 +39,7 @@ impl HttpContext for TestGrpcStream {
       "cluster",
       "service",
       "method",
-      vec![("source", b"grpc_stream")],
+      vec![("source", b"grpc_stream"), ("traceparent", b"plugin")],
     ) {
       Ok(_) => error!("cluster call succeeded"),
       Err(_) => error!("cluster call rejected"),

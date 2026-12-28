@@ -18,6 +18,7 @@
 #include "contrib/peak_ewma/load_balancing_policies/source/config.h"
 #include "gtest/gtest.h"
 
+using testing::_;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
@@ -157,90 +158,6 @@ TEST_F(PeakEwmaConfigTest, CreateThreadAwareLoadBalancer) {
   EXPECT_NE(peak_ewma_lb, nullptr);
 }
 
-// The thread-aware load balancer of a cluster's own policy attaches the host data on the main
-// thread, to the existing hosts and to each host an update adds, sized by max_samples_per_host.
-TEST_F(PeakEwmaConfigTest, ThreadAwareLoadBalancerAttachesHostData) {
-  auto host = std::make_shared<NiceMock<Upstream::MockHost>>();
-  auto* host_set = priority_set_.getMockHostSet(0);
-  host_set->hosts_ = {host};
-  ON_CALL(priority_set_, hostSetsPerPriority()).WillByDefault(ReturnRef(priority_set_.host_sets_));
-
-  Factory factory;
-  NiceMock<Server::Configuration::MockUpstreamFactoryContext> context;
-  envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma proto_config;
-  proto_config.mutable_max_samples_per_host()->set_value(7);
-  auto config_result = factory.createLoadBalancerConfig(context, proto_config);
-  ASSERT_TRUE(config_result.ok());
-  auto talb = factory.create(OptRef<const Upstream::LoadBalancerConfig>(*config_result.value()),
-                             *cluster_info_, priority_set_, runtime_, random_, time_source_);
-  ASSERT_TRUE(talb->initialize().ok());
-
-  auto data = host->typedLbPolicyData<PeakEwmaHostLbPolicyData>();
-  ASSERT_TRUE(data.has_value());
-  EXPECT_EQ(7, data->max_samples_);
-
-  auto added_host = std::make_shared<NiceMock<Upstream::MockHost>>();
-  priority_set_.runUpdateCallbacks(0, {added_host}, {});
-  priority_set_.runUpdateCallbacks(0, {added_host}, {});
-  EXPECT_EQ(1U, added_host->lbPolicyDataCount());
-  EXPECT_TRUE(added_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
-}
-
-// A worker's load balancer reads its own thread's priority set, which gets a host only after the
-// main thread attached the host's data.
-TEST_F(PeakEwmaConfigTest, WorkerLoadBalancerReadsItsOwnPrioritySet) {
-  Factory factory;
-  NiceMock<Server::Configuration::MockUpstreamFactoryContext> context;
-  envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma proto_config;
-  auto config_result = factory.createLoadBalancerConfig(context, proto_config);
-  ASSERT_TRUE(config_result.ok());
-  auto talb = factory.create(OptRef<const Upstream::LoadBalancerConfig>(*config_result.value()),
-                             *cluster_info_, priority_set_, runtime_, random_, time_source_);
-  ASSERT_TRUE(talb->initialize().ok());
-
-  NiceMock<Upstream::MockPrioritySet> worker_priority_set;
-  EXPECT_CALL(priority_set_, addPriorityUpdateCb(testing::_)).Times(0);
-  EXPECT_CALL(worker_priority_set, addPriorityUpdateCb(testing::_)).Times(testing::AtLeast(1));
-  auto lb = talb->factory()->create({worker_priority_set, nullptr});
-  EXPECT_NE(lb, nullptr);
-}
-
-// A composite policy such as subset builds its child inside every thread's load balancer, after the
-// hosts reached the workers, so a child policy attaches no host data.
-TEST_F(PeakEwmaConfigTest, ChildPolicyAttachesNoHostData) {
-  auto host = std::make_shared<NiceMock<Upstream::MockHost>>();
-  auto* host_set = priority_set_.getMockHostSet(0);
-  host_set->hosts_ = {host};
-  ON_CALL(priority_set_, hostSetsPerPriority()).WillByDefault(ReturnRef(priority_set_.host_sets_));
-
-  Factory factory;
-  NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma proto_config;
-  auto config_result = factory.loadConfig(context, proto_config);
-  ASSERT_TRUE(config_result.ok());
-  auto talb = factory.create(OptRef<const Upstream::LoadBalancerConfig>(*config_result.value()),
-                             *cluster_info_, priority_set_, runtime_, random_, time_source_);
-  ASSERT_TRUE(talb->initialize().ok());
-
-  auto added_host = std::make_shared<NiceMock<Upstream::MockHost>>();
-  priority_set_.runUpdateCallbacks(0, {added_host}, {});
-  EXPECT_EQ(0U, host->lbPolicyDataCount());
-  EXPECT_EQ(0U, added_host->lbPolicyDataCount());
-}
-
-// A ring buffer of zero samples would divide by zero on every recorded attempt.
-TEST_F(PeakEwmaConfigTest, ZeroMaxSamplesPerHostIsRejected) {
-  Factory factory;
-  NiceMock<Server::Configuration::MockServerFactoryContext> server_context;
-  NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
-  envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma proto_config;
-  proto_config.mutable_max_samples_per_host()->set_value(0);
-  EXPECT_EQ("peak_ewma: max_samples_per_host must be greater than 0",
-            factory.loadConfig(server_context, proto_config).status().message());
-  EXPECT_EQ("peak_ewma: max_samples_per_host must be greater than 0",
-            factory.createLoadBalancerConfig(upstream_context, proto_config).status().message());
-}
-
 TEST_F(PeakEwmaConfigTest, CreateWithNullConfig) {
   Factory factory;
 
@@ -272,6 +189,19 @@ TEST_F(PeakEwmaConfigTest, ConfigValidation) {
   EXPECT_EQ(config2.lb_config_.decay_time().seconds(), 300);
 }
 
+// The RTT ring of each host needs at least one slot.
+TEST_F(PeakEwmaConfigTest, ZeroMaxSamplesPerHostIsRejected) {
+  Factory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context;
+  NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
+  envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma proto_config;
+  proto_config.mutable_max_samples_per_host()->set_value(0);
+  EXPECT_EQ("peak_ewma: max_samples_per_host must be greater than 0",
+            factory.loadConfig(server_context, proto_config).status().message());
+  EXPECT_EQ("peak_ewma: max_samples_per_host must be greater than 0",
+            factory.createLoadBalancerConfig(upstream_context, proto_config).status().message());
+}
+
 TEST_F(PeakEwmaConfigTest, MultipleLoadBalancerInstances) {
   Factory factory;
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
@@ -294,6 +224,94 @@ TEST_F(PeakEwmaConfigTest, MultipleLoadBalancerInstances) {
   EXPECT_NE(lb1, nullptr);
   EXPECT_NE(lb2, nullptr);
   EXPECT_NE(lb1.get(), lb2.get()); // Should be different instances
+}
+
+// The thread aware load balancer attaches host data on the main thread, to the hosts present at
+// initialize() and to each host a later main thread update adds.
+TEST_F(PeakEwmaConfigTest, InitializeAttachesHostDataOnMainThread) {
+  Factory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto config_result = factory.loadConfig(context, PeakEwmaLbProto());
+  ASSERT_TRUE(config_result.ok());
+
+  auto host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.getMockHostSet(0)->hosts_ = {host};
+  auto p1_host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.getMockHostSet(1)->hosts_ = {p1_host};
+
+  auto talb = factory.create(OptRef<const Upstream::LoadBalancerConfig>(*config_result.value()),
+                             *cluster_info_, priority_set_, runtime_, random_, time_source_);
+  EXPECT_FALSE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+  ASSERT_TRUE(talb->initialize().ok());
+  ASSERT_TRUE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+  EXPECT_EQ(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>()->rtt_samples_.size(), 1000);
+  EXPECT_TRUE(p1_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+
+  auto added_host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.getMockHostSet(1)->hosts_.push_back(added_host);
+  priority_set_.getMockHostSet(1)->runCallbacks({added_host}, {});
+  EXPECT_TRUE(added_host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+
+  // A host that an update adds again keeps the data it already has.
+  priority_set_.getMockHostSet(1)->runCallbacks({added_host}, {});
+  EXPECT_EQ(added_host->lbPolicyDataCount(), 1);
+}
+
+// The thread aware load balancer sizes each host's RTT ring from the configured
+// max_samples_per_host.
+TEST_F(PeakEwmaConfigTest, InitializeSizesHostDataFromConfig) {
+  Factory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  PeakEwmaLbProto proto;
+  proto.mutable_max_samples_per_host()->set_value(10);
+  auto config_result = factory.loadConfig(context, proto);
+  ASSERT_TRUE(config_result.ok());
+
+  auto host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.getMockHostSet(0)->hosts_ = {host};
+
+  auto talb = factory.create(OptRef<const Upstream::LoadBalancerConfig>(*config_result.value()),
+                             *cluster_info_, priority_set_, runtime_, random_, time_source_);
+  ASSERT_TRUE(talb->initialize().ok());
+  ASSERT_TRUE(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value());
+  EXPECT_EQ(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>()->max_samples_, 10);
+  EXPECT_EQ(host->typedLbPolicyData<PeakEwmaHostLbPolicyData>()->rtt_samples_.size(), 10);
+  EXPECT_FALSE(talb->factory()->recreateOnHostChangeDeprecated());
+}
+
+// A worker load balancer picks from the worker's own priority set and never adds host data, since
+// every worker shares the hosts and HostDescription::addLbPolicyData is not thread safe.
+TEST_F(PeakEwmaConfigTest, WorkerLoadBalancerUsesWorkerPrioritySetAndAddsNoHostData) {
+  Factory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto config_result = factory.loadConfig(context, PeakEwmaLbProto());
+  ASSERT_TRUE(config_result.ok());
+
+  auto main_host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.getMockHostSet(0)->hosts_ = {main_host};
+  priority_set_.getMockHostSet(0)->healthy_hosts_ = {main_host};
+
+  auto talb = factory.create(OptRef<const Upstream::LoadBalancerConfig>(*config_result.value()),
+                             *cluster_info_, priority_set_, runtime_, random_, time_source_);
+  ASSERT_TRUE(talb->initialize().ok());
+
+  // A host can be in the worker priority set when the worker load balancer is built, or reach it
+  // later through a worker side priority update. Neither path attaches host data.
+  NiceMock<Upstream::MockPrioritySet> worker_priority_set;
+  auto worker_host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  EXPECT_CALL(*worker_host, addLbPolicyData(_)).Times(0);
+  worker_priority_set.getMockHostSet(0)->hosts_ = {worker_host};
+  worker_priority_set.getMockHostSet(0)->healthy_hosts_ = {worker_host};
+
+  Upstream::LoadBalancerParams params{worker_priority_set, nullptr};
+  auto lb = talb->factory()->create(params);
+  ASSERT_NE(lb, nullptr);
+  EXPECT_EQ(lb->chooseHost(nullptr).host, worker_host);
+
+  auto added_host = std::make_shared<NiceMock<Upstream::MockHost>>();
+  EXPECT_CALL(*added_host, addLbPolicyData(_)).Times(0);
+  worker_priority_set.getMockHostSet(0)->hosts_.push_back(added_host);
+  worker_priority_set.getMockHostSet(0)->runCallbacks({added_host}, {});
 }
 
 } // namespace

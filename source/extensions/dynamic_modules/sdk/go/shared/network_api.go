@@ -41,6 +41,17 @@ type NetworkFilter interface {
 	// OnBelowWriteBufferLowWatermark is called when the connection write buffer drops from above
 	// the high watermark to below the low watermark again.
 	OnBelowWriteBufferLowWatermark()
+
+	// OnWriteBufferDrained is called after a write to the transport socket leaves the connection's
+	// own write buffer empty, once NetworkFilterHandle.EnableWriteBufferDrainedEvents has been
+	// called. Bytes a write filter is still holding are not in that buffer.
+	//
+	// Envoy delivers it on the worker thread from its event loop, after the write and any callback
+	// it ran inside have returned, so it never runs inside another callback of this filter. Writes
+	// that empty the buffer before it runs raise it once. It is called only if, when it runs, the
+	// buffer is still empty and the connection is still open, and not once both directions have
+	// ended, as far as this filter has seen.
+	OnWriteBufferDrained()
 }
 
 type EmptyNetworkFilter struct {
@@ -68,6 +79,9 @@ func (p *EmptyNetworkFilter) OnAboveWriteBufferHighWatermark() {
 }
 
 func (p *EmptyNetworkFilter) OnBelowWriteBufferLowWatermark() {
+}
+
+func (p *EmptyNetworkFilter) OnWriteBufferDrained() {
 }
 
 // NetworkFilterFactory is the factory interface for creating network filters.
