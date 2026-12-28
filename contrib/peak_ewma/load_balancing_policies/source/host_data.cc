@@ -1,5 +1,7 @@
 #include "contrib/peak_ewma/load_balancing_policies/source/host_data.h"
 
+#include "source/common/common/assert.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace LoadBalancingPolicies {
@@ -8,12 +10,22 @@ namespace PeakEwma {
 PeakEwmaHostLbPolicyData::PeakEwmaHostLbPolicyData(size_t max_samples, TimeSource& time_source)
     : max_samples_(max_samples), rtt_samples_(max_samples), timestamps_(max_samples),
       time_source_(time_source) {
+  // Factory::loadConfig rejects a zero max_samples_per_host.
+  ASSERT(max_samples > 0);
   // Vectors are initialized with max_samples atomic elements, each default-initialized to 0
 }
 
 void PeakEwmaHostLbPolicyData::onUpstreamRequestResult(
     const Upstream::UpstreamRequestResult& result) {
   const double rtt_ms = std::chrono::duration<double, std::milli>(result.latency).count();
+  // Without a response status the latency says how long Envoy waited, which is short when the host
+  // resets right away, so such a sample only raises an EWMA the host already has.
+  if (!result.response_code.has_value()) {
+    const double ewma_ms = getEwmaRtt();
+    if (ewma_ms <= 0.0 || rtt_ms < ewma_ms) {
+      return;
+    }
+  }
   const uint64_t timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     time_source_.monotonicTime().time_since_epoch())
                                     .count();

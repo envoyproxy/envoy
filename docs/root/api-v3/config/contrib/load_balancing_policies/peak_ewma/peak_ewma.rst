@@ -26,22 +26,23 @@ slowdowns (and fails back when performance recovers).
 In scenarios where all upstream hosts have similar request latency, Peak EWMA behaves
 equivalently to equal-weighted least request load balancing (using P2C selection).
 
-Envoy records a round-trip time (RTT) sample for every attempt of an upstream HTTP request that
-the router, or a TCP proxy tunnel with upstream HTTP filters, sends to a host. The sample runs from when the whole request was sent, or from the request
-headers when the response arrives first, until the host's response headers arrive. When no response
-headers arrive, it runs from when the whole request was sent until the attempt ends, such as on a
-timeout, a reset or a client cancel, and an attempt that ends before the whole request was sent
-records no sample. Retried attempts and cancelled hedges count too. Traffic that Envoy does
-not send as HTTP requests, such as plain TCP proxy connections, records no samples.
+Envoy records a round-trip time (RTT) sample for the attempts of upstream HTTP requests that the
+router sends to a host, and that a TCP proxy tunnel sends when the
+``envoy.restart_features.upstream_http_filters_with_tcp_proxy`` runtime flag is on. The sample runs
+from when the whole request was sent, or from the request headers when the response arrives first,
+until the host's final response headers arrive. When no final response headers arrive, it runs from
+when the whole request was sent until the attempt ends, such as on a timeout, a reset or a client
+cancel, and counts only when it is at least the host's current EWMA, so a host that resets requests
+right away does not look fast. An attempt that ends before the whole request was sent records no
+sample. Retried attempts and cancelled hedges count too. Traffic that Envoy does not send as HTTP
+requests, such as plain TCP proxy connections, records no samples.
 
 .. important::
 
   Peak EWMA considers latency and load when making routing decisions. It does **not** handle
   unhealthy hosts or error responses directly. This is especially critical because upstream hosts
   that fast-fail (return errors quickly) may appear to have low latency, causing Peak EWMA to send
-  them a greater proportion of traffic — exactly the opposite of what you want. The same holds for
-  hosts that reset requests quickly, since an attempt without response headers records the time
-  until it ended.
+  them a greater proportion of traffic — exactly the opposite of what you want.
 
   Always configure Envoy's :ref:`health checking <arch_overview_health_checking>` and
   :ref:`outlier detection <arch_overview_outlier_detection>` to automatically remove failing

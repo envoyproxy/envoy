@@ -17,14 +17,14 @@ namespace PeakEwma {
  * Host-attached atomic ring buffer for RTT samples.
  *
  * Stores RTT samples and EWMA state directly in Host objects using atomic variables
- * for thread-safe access. Envoy records a sample for each attempt of an upstream HTTP request, and
- * the load balancers fold the samples into the EWMA.
+ * for thread-safe access. Envoy records samples for the attempts of upstream HTTP requests to the
+ * host, and the load balancers fold the samples into the EWMA.
  */
 struct PeakEwmaHostLbPolicyData : public Upstream::HostLbPolicyData {
   bool receivesOrcaLoadReport() const override { return false; }
   bool receivesUpstreamRequestResult() const override { return true; }
-  // Records the attempt's latency, whether or not final response headers arrived, as an RTT
-  // sample.
+  // Records the attempt's latency as an RTT sample. An attempt without final response headers is
+  // recorded only when it raises the host's current EWMA.
   void onUpstreamRequestResult(const Upstream::UpstreamRequestResult& result) override;
 
   PeakEwmaHostLbPolicyData(size_t max_samples, TimeSource& time_source);
@@ -32,7 +32,7 @@ struct PeakEwmaHostLbPolicyData : public Upstream::HostLbPolicyData {
   // Configurable buffer size (replaces kMaxSamples constant)
   const size_t max_samples_;
 
-  // Atomic ring buffer for RTT samples (lock-free writes from the router on any thread)
+  // Atomic ring buffer for RTT samples (lock-free writes from any thread)
   std::vector<std::atomic<double>> rtt_samples_;
   std::vector<std::atomic<uint64_t>> timestamps_;
 
@@ -44,7 +44,7 @@ struct PeakEwmaHostLbPolicyData : public Upstream::HostLbPolicyData {
   std::atomic<double> current_ewma_ms_{0.0};
   std::atomic<uint64_t> last_update_timestamp_{0};
 
-  // Lock-free sample recording (called from the router on any thread)
+  // Lock-free sample recording (called from any thread)
   void recordRttSample(double rtt_ms, uint64_t timestamp_ns);
 
   // Get range of new samples to process (called during load balancer aggregation)

@@ -24,8 +24,8 @@ Upstream::LoadBalancerPtr PeakEwmaLbFactory::create(Upstream::LoadBalancerParams
 absl::StatusOr<Upstream::LoadBalancerConfigPtr>
 Factory::loadConfig(Server::Configuration::ServerFactoryContext&, const Protobuf::Message& config) {
   const auto& typed_config = dynamic_cast<const PeakEwmaLbProto&>(config);
-  // Nothing checks a load balancing policy config against its proto rules, and the RTT ring of
-  // each host needs at least one slot.
+  // The cluster does not check a load balancing policy config against its proto rules, so the
+  // lower bound of the RTT ring of each host is checked here.
   if (typed_config.has_max_samples_per_host() && typed_config.max_samples_per_host().value() == 0) {
     return absl::InvalidArgumentError("peak_ewma: max_samples_per_host must be greater than 0");
   }
