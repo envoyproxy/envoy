@@ -395,6 +395,22 @@ bool isDisallowedForwardedQueryParam(absl::string_view param) {
       [param](absl::string_view disallowed) { return absl::EqualsIgnoreCase(param, disallowed); });
 }
 
+std::string decodeFormQueryComponent(absl::string_view encoded) {
+  std::string with_spaces(encoded);
+  std::replace(with_spaces.begin(), with_spaces.end(), '+', ' ');
+  return Http::Utility::PercentEncoding::decode(with_spaces);
+}
+
+Http::Utility::QueryParamsMulti parseAndDecodeFormQueryString(absl::string_view url) {
+  const size_t start = url.find('?');
+  if (start == absl::string_view::npos) {
+    return {};
+  }
+  std::string query(url.substr(start + 1));
+  std::replace(query.begin(), query.end(), '+', ' ');
+  return Http::Utility::QueryParamsMulti::parseParameters(query, 0, /*decode_params=*/true);
+}
+
 Http::Utility::QueryParamsMulti buildAutorizationQueryParams(
     const envoy::extensions::filters::http::oauth2::v3::OAuth2Config& proto_config) {
   auto query_params =
@@ -1523,11 +1539,19 @@ void OAuth2Filter::redirectToOAuthServer(Http::RequestHeaderMap& headers) {
   auto query_params = config_->authorizationQueryParams();
 
   if (!config_->forwardAuthorizationQueryParameters().empty()) {
-    const auto incoming_query_params =
-        Http::Utility::QueryParamsMulti::parseAndDecodeQueryString(headers.getPathValue());
+    const auto incoming_query_params = parseAndDecodeFormQueryString(headers.getPathValue());
     for (const auto& param : config_->forwardAuthorizationQueryParameters()) {
       const auto value = incoming_query_params.getFirstValueView(param);
       if (value.has_value() && !value->empty()) {
+        std::vector<std::string> keys_to_remove;
+        for (const auto& [existing_key, _] : query_params.data()) {
+          if (decodeFormQueryComponent(existing_key) == param) {
+            keys_to_remove.push_back(existing_key);
+          }
+        }
+        for (const auto& key : keys_to_remove) {
+          query_params.remove(key);
+        }
         query_params.overwrite(Http::Utility::PercentEncoding::urlEncode(param),
                                Http::Utility::PercentEncoding::urlEncode(*value));
       }
