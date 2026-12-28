@@ -2008,9 +2008,8 @@ TEST_P(ExtAuthzHttpIntegrationTest, Http5xxResponsePropagatedToClient) {
   EXPECT_EQ(body, response_->body());
   EXPECT_EQ(absl::StrCat(body.size()), response_->headers().getContentLengthValue());
   EXPECT_THAT(response_->headers(), ContainsHeader("x-error-detail", "backend down"));
-  EXPECT_TRUE(response_->headers()
-                  .get(Http::LowerCaseString("x-envoy-auth-headers-to-remove"))
-                  .empty());
+  EXPECT_TRUE(
+      response_->headers().get(Http::LowerCaseString("x-envoy-auth-headers-to-remove")).empty());
   test_server_->waitForCounter("http.config_test.ext_authz.error", Eq(1));
 
   cleanup();
