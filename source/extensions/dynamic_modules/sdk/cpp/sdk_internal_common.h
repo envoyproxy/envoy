@@ -69,8 +69,9 @@ inline void logAbiException(const char* function_name, const char* what) {
 // Whether to log the std::bad_alloc that a hook just threw, which is a refused allocation when the
 // module is at its memory limit. Such a module can fail a hook on every request, so only the first,
 // the second, the fourth and so on are logged, while the module's memory statistics count every
-// refusal. The count is hidden, so that each module keeps its own rather than sharing the first
-// copy that the dynamic linker finds.
+// refusal. A std::bad_array_new_length is a bug in the module, so the barriers log each one. The
+// count is hidden, so that each module keeps its own rather than sharing the first copy that the
+// dynamic linker finds.
 [[gnu::visibility("hidden")]] inline bool shouldLogRefusedAllocation() {
   static std::atomic<uint64_t> refused{0};
   const uint64_t count = refused.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -85,6 +86,8 @@ auto failClosed(const char* function_name, Fail&& fail_closed, Body&& body) noex
     -> decltype(body()) {
   try {
     return body();
+  } catch (const std::bad_array_new_length& e) {
+    logAbiException(function_name, e.what());
   } catch (const std::bad_alloc& e) {
     if (shouldLogRefusedAllocation()) {
       logAbiException(function_name, e.what());
@@ -101,6 +104,8 @@ auto failClosed(const char* function_name, Fail&& fail_closed, Body&& body) noex
 template <class Body> void failClosedVoid(const char* function_name, Body&& body) noexcept {
   try {
     body();
+  } catch (const std::bad_array_new_length& e) {
+    logAbiException(function_name, e.what());
   } catch (const std::bad_alloc& e) {
     if (shouldLogRefusedAllocation()) {
       logAbiException(function_name, e.what());

@@ -416,10 +416,10 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
     let available = credit.load(Ordering::Relaxed) + bytes;
     let batch = self.batch.load(Ordering::Relaxed);
     if available > 2 * batch {
-      // Return the credit beyond two batches to the pool, so that idle slots hold little of it.
-      // The slot keeps a batch, so that small frees return credit about once per batch, or the
-      // size just freed up to two batches, so that an allocation of that size can be made again
-      // from the slot.
+      // Return the credit beyond what the slot keeps to the pool, so that idle slots hold little
+      // of it. The slot keeps a batch, so that small frees return credit about once per batch, or
+      // the size just freed up to two batches, so that an allocation of that size can be made
+      // again from it.
       let kept = bytes.clamp(batch, 2 * batch);
       credit.store(kept, Ordering::Relaxed);
       self.reserved.0.fetch_sub(available - kept, Ordering::Relaxed);
@@ -916,7 +916,7 @@ mod tests {
       for _ in 0 .. 4 {
         scope.spawn(|| {
           while !stop.load(Ordering::Relaxed) {
-            // Larger than a batch, so that every allocation reserves from the pool.
+            // Larger than two batches, so that every allocation reserves from the pool.
             let memory = unsafe { allocator.alloc(layout(256 << 10)) };
             if memory.is_null() {
               refused.fetch_add(1, Ordering::Relaxed);

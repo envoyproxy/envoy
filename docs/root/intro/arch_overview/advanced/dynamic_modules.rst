@@ -185,7 +185,8 @@ Error handling (C++ SDK)
 --------------------------
 The C++ SDK catches every exception that a callback throws at the ABI boundary and logs it, so an
 exception never unwinds into Envoy. It logs a ``std::bad_alloc`` only the first, second, fourth and
-each later power of two times. An HTTP filter fails closed much as the Rust SDK guard does.
+each later power of two times, apart from a ``std::bad_array_new_length``. An HTTP filter fails
+closed much as the Rust SDK guard does.
 After a request-path, response-path or asynchronous callback throws, the SDK does not call the
 filter again and returns the stop status of each later callback that has one and that the
 configuration did not disable, and it ends the stream once. A request-path callback sends a 500

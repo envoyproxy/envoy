@@ -353,7 +353,7 @@ TEST_F(MemoryTrackingTest, RejectedLimitRefusesNothing) {
   for (int i = 0; i < 4; ++i) {
     threads.emplace_back([&] {
       while (!stop.load()) {
-        // Larger than a batch, so that every allocation reserves from the pool.
+        // Larger than two batches, so that every allocation reserves from the pool.
         void* memory = ::operator new(256 << 10, std::nothrow);
         if (memory == nullptr) {
           refused.fetch_add(1);

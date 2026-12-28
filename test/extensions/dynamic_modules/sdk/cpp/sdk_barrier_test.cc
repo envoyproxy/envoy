@@ -59,6 +59,17 @@ TEST(FailClosedTest, ThrottlesTheLogOfRefusedAllocations) {
   EXPECT_EQ(before_other + 3, logged_lines);
 }
 
+// A new expression with a bad array length is a bug in the module rather than a refused
+// allocation, so the barrier logs each one although the exception derives from std::bad_alloc.
+TEST(FailClosedTest, LogsEveryBadArrayNewLength) {
+  const uint64_t before = logged_lines;
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(42, failClosed("t", 42, []() -> int { throw std::bad_array_new_length(); }));
+    failClosedVoid("t", []() { throw std::bad_array_new_length(); });
+  }
+  EXPECT_EQ(before + 6, logged_lines);
+}
+
 TEST(FailClosedVoidTest, SwallowsExceptionAndDoesNotPropagate) {
   bool ran = false;
   failClosedVoid("t", [&]() {
