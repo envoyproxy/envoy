@@ -544,10 +544,12 @@ inline void uncharge(size_t slot, int64_t bytes) {
   const int64_t available = credit.load(std::memory_order_relaxed) + bytes;
   const int64_t batch_bytes = batch.load(std::memory_order_relaxed);
   if (available > 2 * batch_bytes) {
-    // Return the credit beyond two batches to the pool, so that idle slots hold little of it while
-    // an allocation of up to two batches that the thread frees can be made again from its slot.
-    credit.store(2 * batch_bytes, std::memory_order_relaxed);
-    reserved.value.fetch_sub(available - 2 * batch_bytes, std::memory_order_relaxed);
+    // Return the credit beyond two batches to the pool, so that idle slots hold little of it. The
+    // slot keeps a batch, so that small frees return credit about once per batch, or the size just
+    // freed up to two batches, so that an allocation of that size can be made again from the slot.
+    const int64_t kept = std::clamp(bytes, batch_bytes, 2 * batch_bytes);
+    credit.store(kept, std::memory_order_relaxed);
+    reserved.value.fetch_sub(available - kept, std::memory_order_relaxed);
   } else {
     credit.store(available, std::memory_order_relaxed);
   }

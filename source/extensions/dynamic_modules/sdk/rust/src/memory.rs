@@ -416,14 +416,13 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
     let available = credit.load(Ordering::Relaxed) + bytes;
     let batch = self.batch.load(Ordering::Relaxed);
     if available > 2 * batch {
-      // Return the credit beyond two batches to the pool, so that idle slots hold little of it
-      // while an allocation of up to two batches that the thread frees can be made again from its
-      // slot.
-      credit.store(2 * batch, Ordering::Relaxed);
-      self
-        .reserved
-        .0
-        .fetch_sub(available - 2 * batch, Ordering::Relaxed);
+      // Return the credit beyond two batches to the pool, so that idle slots hold little of it.
+      // The slot keeps a batch, so that small frees return credit about once per batch, or the
+      // size just freed up to two batches, so that an allocation of that size can be made again
+      // from the slot.
+      let kept = bytes.clamp(batch, 2 * batch);
+      credit.store(kept, Ordering::Relaxed);
+      self.reserved.0.fetch_sub(available - kept, Ordering::Relaxed);
     } else {
       credit.store(available, Ordering::Relaxed);
     }
@@ -1134,6 +1133,37 @@ mod tests {
           );
         }
       }
+    }
+  }
+
+  #[test]
+  fn small_frees_return_credit_to_the_pool_once_per_batch() {
+    let _serialized = serialize_slot_tests();
+    for limit_bytes in [None, Some(16 << 20)] {
+      let allocator = TrackingAllocator::new(System);
+      if let Some(limit_bytes) = limit_bytes {
+        assert!(allocator.set_limit(limit(limit_bytes)));
+      }
+      let batch = allocator.batch.load(Ordering::Relaxed);
+      let blocks: Vec<*mut u8> = (0 .. 16 * batch / 64)
+        .map(|_| unsafe { allocator.alloc(layout(64)) })
+        .collect();
+      let before = allocator.reserved.0.load(Ordering::Relaxed);
+      let mut reserved = before;
+      let mut returns = 0;
+      for block in blocks {
+        unsafe { allocator.dealloc(block, layout(64)) };
+        let now = allocator.reserved.0.load(Ordering::Relaxed);
+        returns += i64::from(now != reserved);
+        reserved = now;
+      }
+      // Each return to the pool hands back more than a batch, so the frees update the shared
+      // reserved bytes about once per batch freed rather than on every free.
+      assert!(
+        returns * batch <= before - reserved + batch,
+        "limit {limit_bytes:?}: {returns} returns of {} bytes",
+        before - reserved
+      );
     }
   }
 

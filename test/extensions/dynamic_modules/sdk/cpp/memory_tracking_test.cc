@@ -477,6 +477,32 @@ TEST_F(MemoryTrackingTest, RecurringAllocationOfUpToTwoBatchesStaysInItsSlot) {
   }
 }
 
+// Each return of credit to the pool hands back more than a batch, so a thread that frees many small
+// allocations updates the shared reserved bytes about once per batch freed rather than on every free.
+TEST_F(MemoryTrackingTest, SmallFreesReturnCreditToThePoolOncePerBatch) {
+  for (const uint64_t limit_bytes : {uint64_t{0}, allocatedBytes() + (16 << 20)}) {
+    SCOPED_TRACE(limit_bytes);
+    ASSERT_TRUE(setMemoryLimit(limit_bytes));
+    const uint64_t batch = limit_bytes == 0
+                               ? CreditBatch
+                               : std::clamp<uint64_t>(limit_bytes / 8192, 1 << 10, CreditBatch);
+    std::vector<void*> blocks(16 * batch / 64);
+    for (void*& block : blocks) {
+      block = ::operator new(64);
+    }
+    const uint64_t before = reservedBytes();
+    uint64_t reserved = before;
+    uint64_t returns = 0;
+    for (void* block : blocks) {
+      ::operator delete(block);
+      const uint64_t now = reservedBytes();
+      returns += now != reserved;
+      reserved = now;
+    }
+    EXPECT_LE(returns * batch, before - reserved + batch) << returns << " returns";
+  }
+}
+
 TEST_F(MemoryTrackingTest, CreditStaysBoundedWhenAnotherThreadFrees) {
   std::vector<void*> blocks(256);
   std::atomic<bool> allocated{false};
