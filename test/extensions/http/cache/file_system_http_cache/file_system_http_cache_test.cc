@@ -903,6 +903,54 @@ TEST_F(FileSystemHttpCacheTestWithMockFiles, InsertAbortsOnFailureToLinkFile) {
   EXPECT_EQ(false_callbacks_called_, 1);
 }
 
+// Regression test: the insert queue is self-owned and can finish, destroying the
+// FileInsertContext, from inside the final commit callback. The commit must not touch the
+// context after that callback runs.
+TEST_F(FileSystemHttpCacheTestWithMockFiles, FinalCommitCallbackMayDestroyInsertContext) {
+  auto inserter = testInserter();
+  EXPECT_CALL(*mock_async_file_manager_, createAnonymousFile(_, _, _));
+  EXPECT_CALL(*mock_async_file_handle_, write(_, _, _, _)).Times(5);
+  EXPECT_CALL(*mock_async_file_manager_, stat(_, _, _));
+  EXPECT_CALL(*mock_async_file_manager_, unlink(_, _, _));
+  EXPECT_CALL(*mock_async_file_handle_, createHardLink(_, _, _));
+  inserter->insertHeaders(response_headers_, metadata_, expect_true_callback_, false);
+  mock_async_file_manager_->nextActionCompletes(
+      absl::StatusOr<AsyncFileHandle>(mock_async_file_handle_));
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(
+      absl::StatusOr<size_t>(CacheFileFixedBlock::size()));
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<size_t>(headers_size_));
+  pumpDispatcher();
+  EXPECT_EQ(true_callbacks_called_, 1);
+  const absl::string_view body = "woop";
+  inserter->insertBody(Buffer::OwnedImpl(body), expect_true_callback_, false);
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<size_t>(body.size()));
+  pumpDispatcher();
+  EXPECT_EQ(true_callbacks_called_, 2);
+  bool final_callback_ran = false;
+  inserter->insertTrailers(response_trailers_, [&inserter, &final_callback_ran](bool result) {
+    EXPECT_TRUE(result);
+    final_callback_ran = true;
+    inserter->onDestroy();
+    inserter.reset();
+  });
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<size_t>(trailers_size_));
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(
+      absl::StatusOr<size_t>(CacheFileFixedBlock::size()));
+  pumpDispatcher();
+  struct stat stat_result = {};
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<struct stat>{stat_result});
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(absl::OkStatus());
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(absl::OkStatus());
+  pumpDispatcher();
+  EXPECT_TRUE(final_callback_ran);
+  EXPECT_EQ(inserter.get(), nullptr);
+}
+
 TEST_F(FileSystemHttpCacheTestWithMockFiles, UpdateHeadersAbortsIfFileOpenFailed) {
   time_system_.advanceTimeWait(Seconds(3601));
   Http::TestResponseHeaderMapImpl response_headers{

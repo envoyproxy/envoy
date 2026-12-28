@@ -262,11 +262,13 @@ void FileInsertContext::commitCreateHardLink() {
           return;
         }
         ENVOY_LOG(debug, "created cache file {}", cache_->generateFilename(key_));
-        succeedCurrentAction();
         uint64_t file_size = header_block_.offsetToTrailers() + header_block_.trailerSize();
         cache_->trackFileAdded(file_size);
         // By clearing cleanup before destructor, we prevent logging an error.
         cleanup_ = nullptr;
+        // succeedCurrentAction() can destroy this FileInsertContext (the self-owned insert queue
+        // finishes here), so it must be the last member access in this lambda.
+        succeedCurrentAction();
       });
   ASSERT(queued.ok(), queued.status().ToString());
   cancel_action_in_flight_ = std::move(queued.value());
