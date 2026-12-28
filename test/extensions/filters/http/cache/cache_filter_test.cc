@@ -1059,6 +1059,39 @@ TEST_F(CacheFilterTest, SuccessfulValidationWithFilterDestroyedDuringContinueEnc
   }
 }
 
+// An uncacheable response has no insert queue, so disconnecting the filter aborts the upstream
+// request, which deletes it. encodeData() ends the downstream stream and destroys the filter, the
+// same way a downstream reset does in production.
+TEST_F(CacheFilterTest, UpstreamBodyEndStreamMayDestroyFilterWithoutInsert) {
+  request_headers_.setHost("UpstreamBodyEndStreamMayDestroyFilter");
+  response_headers_.setReferenceKey(Http::CustomHeaders::get().CacheControl, "no-store");
+  CacheFilterSharedPtr filter = makeFilter(simple_cache_);
+  testDecodeRequestMiss(0, filter);
+  receiveUpstreamHeaders(0, response_headers_, false);
+
+  EXPECT_CALL(decoder_callbacks_,
+              encodeData(testing::Property(&Buffer::Instance::toString, testing::Eq("abc")), true))
+      .WillOnce([&filter](Buffer::Instance&, bool) { filter->onDestroy(); });
+  Buffer::OwnedImpl body("abc");
+  mock_upstreams_callbacks_[0].get().onData(body, true);
+  ::testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+}
+
+TEST_F(CacheFilterTest, UpstreamTrailersMayDestroyFilterWithoutInsert) {
+  request_headers_.setHost("UpstreamTrailersMayDestroyFilter");
+  response_headers_.setReferenceKey(Http::CustomHeaders::get().CacheControl, "no-store");
+  CacheFilterSharedPtr filter = makeFilter(simple_cache_);
+  testDecodeRequestMiss(0, filter);
+  receiveUpstreamHeaders(0, response_headers_, false);
+  receiveUpstreamBody(0, "abc", false);
+
+  EXPECT_CALL(decoder_callbacks_, encodeTrailers_(testing::_))
+      .WillOnce([&filter](Http::ResponseTrailerMap&) { filter->onDestroy(); });
+  mock_upstreams_callbacks_[0].get().onTrailers(std::make_unique<Http::TestResponseTrailerMapImpl>(
+      Http::TestResponseTrailerMapImpl{{"x-trailer", "value"}}));
+  ::testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+}
+
 TEST_F(CacheFilterTest, UnsuccessfulValidation) {
   request_headers_.setHost("UnsuccessfulValidation");
   const std::string body = "abc";
