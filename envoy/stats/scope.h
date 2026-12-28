@@ -426,9 +426,9 @@ public:
 
   /**
    * @return whether stats may be evicted from this scope while it is alive. If false, holding the
-   *         scope is enough to keep its stats alive. The default is conservative.
+   *         scope is enough to keep its stats alive.
    */
-  virtual bool evictable() const { return true; }
+  virtual bool evictable() const PURE;
 
   /**
    * Calls 'fn' for every counter in this scope. Implementations may hold a store
