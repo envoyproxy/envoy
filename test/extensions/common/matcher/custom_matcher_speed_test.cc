@@ -114,8 +114,8 @@ BENCHMARK(bmIpRangeMatcherV4)->Arg(16)->Arg(256)->ArgName("entries");
 static void bmIpRangeMatcherV6(benchmark::State& state) {
   const int64_t entries = state.range(0);
   IpRangeMatcher<TestData> matcher(
-      makeInput(absl::StrCat("2001:db8:", absl::Hex(entries / 2), "::1")), std::nullopt,
-      makeIpTrie(entries));
+      makeInput(absl::StrCat("2001:db8:", absl::Hex(entries / 2), ":1234:5678:9abc:def0:1234")),
+      std::nullopt, makeIpTrie(entries));
   runMatch(state, matcher, true);
 }
 BENCHMARK(bmIpRangeMatcherV6)->Arg(16)->Arg(256)->ArgName("entries");
