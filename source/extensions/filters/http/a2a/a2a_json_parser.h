@@ -93,9 +93,6 @@ public:
   // Check if this is a valid A2A request
   bool isValidA2aRequest() const { return extractor_ && extractor_->isValidJsonRpc(); }
 
-  // Check if parsing is complete (the root JSON object has closed)
-  bool isParsingComplete() const { return extractor_ && extractor_->isParsingComplete(); }
-
   // Get the method string
   std::string getMethod() const;
 

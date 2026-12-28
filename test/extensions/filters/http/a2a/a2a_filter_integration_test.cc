@@ -608,8 +608,8 @@ TEST_P(A2aFilterIntegrationTest, BodyAtLimitAccepted) {
   EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
-// With max_request_body_size set to 0, a body that grows past the stream's buffer limit before the
-// stream ends gets a 413 instead of being held back until a timeout.
+// With max_request_body_size set to 0, a body that grows past the stream's buffer limit while the
+// filter holds it gets a 413 instead of being held back until a timeout.
 TEST_P(A2aFilterIntegrationTest, NoBodySizeLimitBodyPastBufferLimitRejected) {
   config_helper_.setBufferLimits(1024, 1024);
   initializeFilter(a2aConfig("PASS_THROUGH", "      max_request_body_size: { value: 0 }\n"));
@@ -631,6 +631,8 @@ TEST_P(A2aFilterIntegrationTest, NoBodySizeLimitBodyPastBufferLimitRejected) {
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_FALSE(upstream_request_);
   EXPECT_EQ("413", response->headers().getStatusValue());
+  test_server_->waitForCounter("http.config_test.downstream_rq_too_large", testing::Eq(1));
+  EXPECT_EQ(0, test_server_->counter("http.config_test.a2a.body_too_large")->value());
 }
 
 } // namespace
