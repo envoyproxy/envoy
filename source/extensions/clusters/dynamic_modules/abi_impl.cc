@@ -1799,6 +1799,73 @@ void envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
       });
 }
 
+void envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+    envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr,
+    envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr, uint64_t token) {
+  using Envoy::Extensions::Clusters::DynamicModules::ClusterLbFilterStateScratchGuard;
+  using Envoy::Extensions::Clusters::DynamicModules::DynamicModuleLoadBalancer;
+  auto* lb_raw = static_cast<DynamicModuleLoadBalancer*>(lb_envoy_ptr);
+
+  // As in the completion above, the raw pointer is validated against the live registry before
+  // anything is read through it, since the module may call this on any thread.
+  Envoy::Extensions::Clusters::DynamicModules::DynamicModuleAsyncHostSelectionRegistrySharedPtr
+      selections;
+  const bool found = DynamicModuleLoadBalancer::withActiveInstance(
+      lb_raw, [&](const DynamicModuleLoadBalancer& lb) { selections = lb.asyncSelections(); });
+  if (!found) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "async host selection resume for context {} arrived after its load "
+                        "balancer was destroyed, dropped",
+                        context_envoy_ptr);
+    return;
+  }
+  std::shared_ptr<std::atomic<bool>> cancelled = selections->find(context_envoy_ptr);
+  if (cancelled == nullptr) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "async host selection resume for context {} has no selection in flight, "
+                        "dropped",
+                        context_envoy_ptr);
+    return;
+  }
+
+  // The resume is matched to the selection in flight for this context now, as a completion is. The
+  // hook runs on the post, so it never runs on a module thread or inside choose_host. The context
+  // is valid there only while that selection is in flight: the router's `cancelable` sets the flag
+  // on cancel and on destruction, both on this thread and before the context goes away. The
+  // registry must still map the context to that selection's flag, so a selection that started on
+  // the same context after this call is not resumed. The resume claims nothing, since the module
+  // completes on its own.
+  selections->postToLoadBalancerThread(
+      [lb_raw, context_envoy_ptr, token, selections, cancelled = std::move(cancelled)]() {
+        if (cancelled->load(std::memory_order_acquire) ||
+            !selections->inFlight(context_envoy_ptr, cancelled.get())) {
+          return;
+        }
+        // `lb_raw` owned `selections` when the module called, and each load balancer owns its own
+        // registry, so a live registry means `lb_raw` is alive. A destroyed one posted a no-host
+        // result for this selection.
+        if (!selections->loadBalancerLive()) {
+          return;
+        }
+        const auto hook = lb_raw->config()->on_cluster_lb_resume_host_selection_;
+        if (hook == nullptr) {
+          // Nothing will finish the selection, so fail it now instead of leaving the stream to its
+          // timeout. The flag was clear above and this thread runs every end of the selection, so
+          // claiming it here cannot race.
+          cancelled->store(true, std::memory_order_release);
+          getContext(context_envoy_ptr)
+              ->onAsyncHostSelection(nullptr, "async_host_selection_resume_unhandled");
+          return;
+        }
+        // The hook runs outside the instance lock, since the module may complete or resume from
+        // inside it. A load balancer seen live here cannot be destroyed during the call, since its
+        // destruction runs on this thread. Filter state views the module reads live only as long as
+        // the hook, as in chooseHost.
+        ClusterLbFilterStateScratchGuard filter_state_scratch_guard;
+        hook(lb_raw, lb_raw->inModuleLb(), context_envoy_ptr, token);
+      });
+}
+
 // =============================================================================
 // HTTP Callout Callback
 // =============================================================================

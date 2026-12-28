@@ -69,6 +69,8 @@ using OnClusterHttpCalloutDoneType = decltype(&envoy_dynamic_module_on_cluster_h
 using OnClusterLbOnHostMembershipUpdateType =
     decltype(&envoy_dynamic_module_on_cluster_lb_on_host_membership_update);
 using OnClusterWorkerTimerFiredType = decltype(&envoy_dynamic_module_on_cluster_worker_timer_fired);
+using OnClusterLbResumeHostSelectionType =
+    decltype(&envoy_dynamic_module_on_cluster_lb_resume_host_selection);
 
 /**
  * Configuration for a dynamic module cluster. This holds the loaded dynamic module, resolved
@@ -115,6 +117,7 @@ public:
   OnClusterHttpCalloutDoneType on_cluster_http_callout_done_ = nullptr;
   OnClusterLbOnHostMembershipUpdateType on_cluster_lb_on_host_membership_update_ = nullptr;
   OnClusterWorkerTimerFiredType on_cluster_worker_timer_fired_ = nullptr;
+  OnClusterLbResumeHostSelectionType on_cluster_lb_resume_host_selection_ = nullptr;
 
   // The in-module configuration pointer.
   envoy_dynamic_module_type_cluster_config_module_ptr in_module_config_ = nullptr;
@@ -527,7 +530,26 @@ public:
       });
     }
     dispatcher_ = nullptr;
+    load_balancer_live_.store(false, std::memory_order_release);
   }
+
+  /**
+   * True while `context` maps to the selection whose flag is `cancelled`, so a selection that
+   * started on the same context later is told apart.
+   */
+  bool inFlight(envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context,
+                const std::atomic<bool>* cancelled) const {
+    absl::MutexLock lock(&mutex_);
+    auto it = entries_.find(context);
+    return it != entries_.end() && it->second.get() == cancelled;
+  }
+
+  /**
+   * True until the load balancer that owns this registry is destroyed. Read on that load balancer's
+   * thread, where its destruction runs, true means the load balancer stays alive for the rest of
+   * the current callback. Lock free, so a post never waits behind a module thread's post.
+   */
+  bool loadBalancerLive() const { return load_balancer_live_.load(std::memory_order_acquire); }
 
   /** Number of in-flight selections. */
   size_t sizeForTest() const {
@@ -539,6 +561,7 @@ private:
   // Separate from `mutex_`, so the entry updates every chooseHost makes never wait behind a post.
   absl::Mutex dispatcher_mutex_;
   Event::Dispatcher* dispatcher_ ABSL_GUARDED_BY(dispatcher_mutex_);
+  std::atomic<bool> load_balancer_live_{true};
   mutable absl::Mutex mutex_;
   absl::flat_hash_map<envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
                       std::shared_ptr<std::atomic<bool>>>

@@ -196,7 +196,12 @@ pub trait AsyncHostSelectionHandle: Send {
 /// down, so a module cannot order a read of the context against that teardown. A module that
 /// needs request data to finish the selection, such as a header or the hash key, copies it from
 /// the `context` passed to [`ClusterLb::choose_host`] before it returns
-/// [`HostSelectionResult::AsyncPending`].
+/// [`HostSelectionResult::AsyncPending`], or hands the completion back with
+/// [`EnvoyAsyncHostSelectionComplete::resume`] and finishes the selection in
+/// [`ClusterLb::on_resume_host_selection`], where Envoy passes the live context.
+///
+/// Envoy implements this trait. A module's tests use the `mock` feature's
+/// `MockEnvoyAsyncHostSelectionComplete`.
 ///
 /// ```compile_fail,E0599
 /// use envoy_proxy_dynamic_modules_rust_sdk::EnvoyAsyncHostSelectionComplete;
@@ -226,6 +231,22 @@ pub trait EnvoyAsyncHostSelectionComplete: Send {
     host: Option<abi::envoy_dynamic_module_type_cluster_host_envoy_ptr>,
     details: &str,
   );
+
+  /// Hands the completion back to Envoy and asks it to call [`ClusterLb::on_resume_host_selection`]
+  /// with `token` and the request's context, so the module can read the request and set its filter
+  /// state or dynamic metadata before it picks the host. That call passes a new completion, which
+  /// the module completes or resumes again.
+  ///
+  /// The module may call this from any thread, inside [`ClusterLb::choose_host`] included. Envoy
+  /// matches the resume to the selection in flight for the request's context when it is called,
+  /// as it does a completion, and calls the hook later on the thread that called `choose_host`,
+  /// never inside this call. It skips the hook when that selection is cancelled or completed first,
+  /// when another selection starts on the same context first, or when the load balancer is
+  /// destroyed, which fails the selection with no host. Every attempt of a request shares its
+  /// context, and a later request can reuse it once the earlier one is gone, so a resume called
+  /// after its selection ended and another started on the same context runs for that other
+  /// selection, which [`ClusterLb::on_resume_host_selection`] says how to ignore.
+  fn resume(self: Box<Self>, token: u64);
 }
 
 /// The module-side load balancer instance.
@@ -283,6 +304,29 @@ pub trait ClusterLb: Send {
     _envoy_lb: &dyn EnvoyClusterLoadBalancer,
     _timer: &dyn EnvoyClusterWorkerTimer,
   ) {
+  }
+
+  /// Called on the worker thread after the module handed a selection's completion back with
+  /// [`EnvoyAsyncHostSelectionComplete::resume`], while the selection is still in flight.
+  ///
+  /// `token` is the value the module passed to `resume`. The `context` is the selection's request
+  /// context, valid only during this call, so the module reads what it needs and sets filter state
+  /// or dynamic metadata here. It finishes the selection with `completion`, here or later, or
+  /// resumes it again. The default fails the selection with no host and the details
+  /// `async_host_selection_resume_unhandled`.
+  ///
+  /// A resume called after its selection ended, once a retry or a later request started another
+  /// selection on the same context, arrives here for that other selection. A module that forgets a
+  /// token in [`AsyncHostSelectionHandle::cancel`] and drops `completion` without completing it for
+  /// a token it no longer tracks leaves that selection untouched.
+  fn on_resume_host_selection(
+    &mut self,
+    _envoy_lb: &dyn EnvoyClusterLoadBalancer,
+    _context: &mut dyn ClusterLbContext,
+    _token: u64,
+    completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
+  ) {
+    completion.complete(None, "async_host_selection_resume_unhandled");
   }
 }
 
@@ -2671,6 +2715,16 @@ impl EnvoyAsyncHostSelectionComplete for EnvoyAsyncHostSelectionCompleteImpl {
       );
     }
   }
+
+  fn resume(self: Box<Self>, token: u64) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+        self.raw_lb,
+        self.raw_context,
+        token,
+      );
+    }
+  }
 }
 
 /// A view over a request's load-balancing context, valid only while the source it was obtained
@@ -3067,9 +3121,9 @@ ffi_export! {
 ///
 /// If the module returns None from `new_load_balancer()`, this wrapper is not created and
 /// a null pointer is returned, signaling to Envoy to use the native factory load balancer.
-struct ClusterLbWrapper {
-  lb: Box<dyn ClusterLb>,
-  lb_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+pub(crate) struct ClusterLbWrapper {
+  pub(crate) lb: Box<dyn ClusterLb>,
+  pub(crate) lb_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr,
 }
 
 ffi_export! {
@@ -3222,6 +3276,46 @@ ffi_export! {
     let timer_ref = EnvoyClusterWorkerTimerRef { raw_ptr: timer_ptr };
     wrapper.lb.on_worker_timer_fired(&envoy_lb, &timer_ref);
   }
+}
+
+/// # Safety
+///
+/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+/// by the Envoy dynamic module ABI, which keeps `context_envoy_ptr` valid during this call.
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_cluster_lb_resume_host_selection")]
+pub unsafe extern "C" fn envoy_dynamic_module_on_cluster_lb_resume_host_selection(
+  lb_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+  lb_module_ptr: abi::envoy_dynamic_module_type_cluster_lb_module_ptr,
+  context_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+  token: u64,
+) {
+  let _ = catch_unwind(AssertUnwindSafe(|| {
+    let wrapper = &mut *(lb_module_ptr as *mut ClusterLbWrapper);
+    let envoy_lb = EnvoyClusterLoadBalancerImpl::new(lb_envoy_ptr);
+    let mut context = ClusterLbContextRef::new(context_envoy_ptr, lb_envoy_ptr);
+    let completion = Box::new(EnvoyAsyncHostSelectionCompleteImpl {
+      raw_lb: lb_envoy_ptr,
+      raw_context: context_envoy_ptr,
+    });
+    wrapper
+      .lb
+      .on_resume_host_selection(&envoy_lb, &mut context, token, completion);
+  }))
+  .map_err(|panic| {
+    crate::log_ffi_panic(
+      "envoy_dynamic_module_on_cluster_lb_resume_host_selection",
+      panic,
+    );
+    // Fail closed. The hook owned the selection's only completion, so fail the selection here
+    // rather than leave the stream to its timeout. Envoy drops this when the module completed
+    // before it panicked.
+    abi::envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      lb_envoy_ptr,
+      context_envoy_ptr,
+      std::ptr::null_mut(),
+      str_to_module_buffer("async_host_selection_resume_panicked"),
+    );
+  });
 }
 
 ffi_export! {

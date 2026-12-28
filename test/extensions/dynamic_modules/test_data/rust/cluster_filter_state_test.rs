@@ -8,11 +8,15 @@
 //! - The ``filter_state_writer`` cluster writes two filter state entries (bytes + typed) in
 //!   ``choose_host`` before selecting its upstream, so the access log can read them back on the
 //!   same request.
+//! - The ``filter_state_resume_writer`` cluster parks every selection and resumes it from a thread
+//!   it starts. Its resume hook reads the ``x-resume-value`` request header, writes it to filter
+//!   state and then completes, so the access log shows a value read and written at resume.
 //!
 //! The C++ test harness registers ``ObjectFactory``s under ``envoy.test.cluster_typed_object`` and
 //! ``envoy.test.cluster_written_typed_object`` so the typed read and write paths are exercised.
 
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 const BYTES_KEY: &[u8] = b"test.cluster_filter_state.bytes_key";
@@ -24,6 +28,8 @@ const WRITTEN_BYTES_KEY: &[u8] = b"test.cluster_filter_state.written_bytes_key";
 const WRITTEN_BYTES_VALUE: &[u8] = b"written_bytes_value";
 const WRITTEN_TYPED_KEY: &[u8] = b"envoy.test.cluster_written_typed_object";
 const WRITTEN_TYPED_VALUE: &[u8] = b"written_typed_value";
+const RESUMED_BYTES_KEY: &[u8] = b"test.cluster_filter_state.resumed_key";
+const RESUME_HEADER: &str = "x-resume-value";
 
 declare_all_init_functions!(
   my_program_init,
@@ -95,6 +101,11 @@ fn new_cluster_config_fn(
     })),
     "filter_state_writer" => Some(Box::new(FilterStateWriterClusterConfig {
       upstream_address,
+      resume: false,
+    })),
+    "filter_state_resume_writer" => Some(Box::new(FilterStateWriterClusterConfig {
+      upstream_address,
+      resume: true,
     })),
     _ => None,
   }
@@ -177,6 +188,7 @@ impl ClusterLb for FilterStateReaderLb {
 
 struct FilterStateWriterClusterConfig {
   upstream_address: String,
+  resume: bool,
 }
 
 impl ClusterConfig for FilterStateWriterClusterConfig {
@@ -184,6 +196,7 @@ impl ClusterConfig for FilterStateWriterClusterConfig {
     Box::new(FilterStateWriterCluster {
       upstream_address: self.upstream_address.clone(),
       hosts: Arc::new(Mutex::new(HostList(Vec::new()))),
+      resume: self.resume,
     })
   }
 }
@@ -191,6 +204,7 @@ impl ClusterConfig for FilterStateWriterClusterConfig {
 struct FilterStateWriterCluster {
   upstream_address: String,
   hosts: SharedHostList,
+  resume: bool,
 }
 
 impl Cluster for FilterStateWriterCluster {
@@ -207,6 +221,14 @@ impl Cluster for FilterStateWriterCluster {
     &self,
     _envoy_lb: &dyn EnvoyClusterLoadBalancer,
   ) -> Option<Box<dyn ClusterLb>> {
+    if self.resume {
+      return Some(Box::new(ResumeWriterLb {
+        hosts: self.hosts.clone(),
+        next_token: 0,
+        parked: Arc::new(Mutex::new(HashSet::new())),
+        resume_threads: Vec::new(),
+      }));
+    }
     Some(Box::new(FilterStateWriterLb {
       hosts: self.hosts.clone(),
     }))
@@ -236,5 +258,104 @@ impl ClusterLb for FilterStateWriterLb {
       return HostSelectionResult::NoHost;
     }
     HostSelectionResult::Selected(hosts.0[0])
+  }
+}
+
+/// Hands a completion to another thread, which hands it back to Envoy with a resume.
+struct ResumeTask {
+  completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
+  token: u64,
+}
+
+impl ResumeTask {
+  fn run(self) {
+    self.completion.resume(self.token);
+  }
+}
+
+struct ResumeWriterLb {
+  hosts: SharedHostList,
+  next_token: u64,
+  // The tokens of the selections still parked. The handle forgets its token on cancel, so a resume
+  // that arrives for a selection that ended is dropped.
+  parked: Arc<Mutex<HashSet<u64>>>,
+  resume_threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+// A resume thread runs module code until it has exited, so it must not outlive the module.
+impl Drop for ResumeWriterLb {
+  fn drop(&mut self) {
+    for thread in self.resume_threads.drain(..) {
+      let _ = thread.join();
+    }
+  }
+}
+
+impl ClusterLb for ResumeWriterLb {
+  // Reads nothing from the request here, so whatever the access log shows was read at resume.
+  fn choose_host(
+    &mut self,
+    _context: Option<&mut dyn ClusterLbContext>,
+    async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
+  ) -> HostSelectionResult {
+    // Join the threads that are done, so the list does not grow with each request.
+    let (done, running): (Vec<_>, Vec<_>) = self
+      .resume_threads
+      .drain(..)
+      .partition(|thread| thread.is_finished());
+    self.resume_threads = running;
+    for thread in done {
+      let _ = thread.join();
+    }
+    self.next_token += 1;
+    let token = self.next_token;
+    self.parked.lock().unwrap().insert(token);
+    let task = ResumeTask {
+      completion: async_completion,
+      token,
+    };
+    self
+      .resume_threads
+      .push(std::thread::spawn(move || task.run()));
+    HostSelectionResult::AsyncPending(Box::new(ResumeHandle {
+      parked: self.parked.clone(),
+      token,
+    }))
+  }
+
+  fn on_resume_host_selection(
+    &mut self,
+    _envoy_lb: &dyn EnvoyClusterLoadBalancer,
+    context: &mut dyn ClusterLbContext,
+    token: u64,
+    completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
+  ) {
+    // A resume for a selection that ended is dropped without completing, since its completion now
+    // belongs to whichever selection started on the same context.
+    if !self.parked.lock().unwrap().remove(&token) {
+      return;
+    }
+    // Copy the header out first, since setting filter state needs the context mutably.
+    let value = context
+      .get_downstream_header(RESUME_HEADER, 0)
+      .map(|(value, _)| value.as_slice().to_vec());
+    let host = self.hosts.lock().unwrap().0.first().copied();
+    match (value, host) {
+      (Some(value), Some(host)) if context.set_filter_state_bytes(RESUMED_BYTES_KEY, &value) => {
+        completion.complete(Some(host), "resumed");
+      },
+      _ => completion.complete(None, "resume_failed"),
+    }
+  }
+}
+
+struct ResumeHandle {
+  parked: Arc<Mutex<HashSet<u64>>>,
+  token: u64,
+}
+
+impl AsyncHostSelectionHandle for ResumeHandle {
+  fn cancel(&mut self) {
+    self.parked.lock().unwrap().remove(&self.token);
   }
 }

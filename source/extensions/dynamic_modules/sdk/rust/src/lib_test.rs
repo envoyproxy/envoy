@@ -9753,14 +9753,111 @@ pub extern "C" fn envoy_dynamic_module_callback_cluster_lb_get_member_update_hea
   host as abi::envoy_dynamic_module_type_cluster_host_envoy_ptr
 }
 
+/// The async completions and resumes the SDK sent, as (context, load balancer, host or token,
+/// details), so a test can assert what crossed the ABI. Tests run in parallel, so each looks for
+/// its own context.
+static ASYNC_SELECTION_CALLS: std::sync::Mutex<Vec<(usize, usize, u64, String)>> =
+  std::sync::Mutex::new(Vec::new());
+
+fn async_selection_calls_for(context: usize) -> Vec<(usize, u64, String)> {
+  ASYNC_SELECTION_CALLS
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|(c, ..)| *c == context)
+    .map(|(_, lb, value, details)| (*lb, *value, details.clone()))
+    .collect()
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
-  _lb_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr,
-  _context_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
-  _host: abi::envoy_dynamic_module_type_cluster_host_envoy_ptr,
-  _details: *const std::ffi::c_char,
-  _details_length: usize,
+  lb_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+  context_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+  host: abi::envoy_dynamic_module_type_cluster_host_envoy_ptr,
+  details: *const std::ffi::c_char,
+  details_length: usize,
 ) {
+  let details = if details.is_null() {
+    String::new()
+  } else {
+    let bytes = unsafe { std::slice::from_raw_parts(details as *const u8, details_length) };
+    String::from_utf8_lossy(bytes).into_owned()
+  };
+  ASYNC_SELECTION_CALLS.lock().unwrap().push((
+    context_envoy_ptr as usize,
+    lb_envoy_ptr as usize,
+    host as usize as u64,
+    format!("complete:{details}"),
+  ));
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+  lb_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+  context_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+  token: u64,
+) {
+  ASYNC_SELECTION_CALLS.lock().unwrap().push((
+    context_envoy_ptr as usize,
+    lb_envoy_ptr as usize,
+    token,
+    "resume".to_string(),
+  ));
+}
+
+// The resume trampoline builds the load balancer and context handles, whose vtables name these, so
+// the test binary links them. No test reaches them.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_cluster_worker_timer_new(
+  _lb_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+) -> abi::envoy_dynamic_module_type_cluster_worker_timer_module_ptr {
+  std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_cluster_worker_timer_enable(
+  _timer_ptr: abi::envoy_dynamic_module_type_cluster_worker_timer_module_ptr,
+  _delay_milliseconds: u64,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_cluster_worker_timer_disable(
+  _timer_ptr: abi::envoy_dynamic_module_type_cluster_worker_timer_module_ptr,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_cluster_worker_timer_enabled(
+  _timer_ptr: abi::envoy_dynamic_module_type_cluster_worker_timer_module_ptr,
+) -> bool {
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_cluster_worker_timer_delete(
+  _timer_ptr: abi::envoy_dynamic_module_type_cluster_worker_timer_module_ptr,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_number(
+  _context_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+  _ns: abi::envoy_dynamic_module_type_module_buffer,
+  _key: abi::envoy_dynamic_module_type_module_buffer,
+  _value: f64,
+) -> bool {
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string(
+  _context_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+  _ns: abi::envoy_dynamic_module_type_module_buffer,
+  _key: abi::envoy_dynamic_module_type_module_buffer,
+  _value: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  false
 }
 
 /// Records what the resolve-and-record wrappers did so a test can assert them. Resolution reports
@@ -11557,6 +11654,125 @@ fn test_async_host_selection_complete_empty_details() {
     .returning(|_, _| ());
 
   Box::new(mock_completion).complete(None, "");
+}
+
+/// Calls the SDK's resume trampoline for `lb` the way Envoy does, with the given context and token.
+fn run_resume_trampoline(lb: Box<dyn ClusterLb>, context: usize, token: u64) {
+  let lb_envoy_ptr = 0x5150 as abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr;
+  let wrapper = Box::into_raw(Box::new(cluster::ClusterLbWrapper { lb, lb_envoy_ptr }));
+  unsafe {
+    cluster::envoy_dynamic_module_on_cluster_lb_resume_host_selection(
+      lb_envoy_ptr,
+      wrapper as abi::envoy_dynamic_module_type_cluster_lb_module_ptr,
+      context as abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+      token,
+    );
+    drop(Box::from_raw(wrapper));
+  }
+}
+
+struct NoHostLb<F: FnMut(u64, Box<dyn EnvoyAsyncHostSelectionComplete>) + Send>(F);
+
+impl<F: FnMut(u64, Box<dyn EnvoyAsyncHostSelectionComplete>) + Send> ClusterLb for NoHostLb<F> {
+  fn choose_host(
+    &mut self,
+    _context: Option<&mut dyn ClusterLbContext>,
+    _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
+  ) -> HostSelectionResult {
+    HostSelectionResult::NoHost
+  }
+
+  fn on_resume_host_selection(
+    &mut self,
+    _envoy_lb: &dyn EnvoyClusterLoadBalancer,
+    _context: &mut dyn ClusterLbContext,
+    token: u64,
+    completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
+  ) {
+    (self.0)(token, completion)
+  }
+}
+
+// The trampoline hands the hook the token and a completion bound to the same context, which both
+// resumes and completes across the ABI.
+#[test]
+fn test_resume_trampoline_hands_the_hook_a_completion_for_its_context() {
+  let resume_context = 0xa11;
+  run_resume_trampoline(
+    Box::new(NoHostLb(
+      |token, completion: Box<dyn EnvoyAsyncHostSelectionComplete>| completion.resume(token + 1),
+    )),
+    resume_context,
+    41,
+  );
+  assert_eq!(
+    async_selection_calls_for(resume_context),
+    vec![(0x5150, 42, "resume".to_string())]
+  );
+
+  let complete_context = 0xa12;
+  run_resume_trampoline(
+    Box::new(NoHostLb(
+      |_, completion: Box<dyn EnvoyAsyncHostSelectionComplete>| {
+        completion.complete(Some(0x77 as *mut _), "picked")
+      },
+    )),
+    complete_context,
+    1,
+  );
+  assert_eq!(
+    async_selection_calls_for(complete_context),
+    vec![(0x5150, 0x77, "complete:picked".to_string())]
+  );
+}
+
+// A hook that panics owned the selection's only completion, so the trampoline fails the selection
+// rather than leave the stream to its timeout.
+#[test]
+fn test_resume_trampoline_fails_the_selection_when_the_hook_panics() {
+  let context = 0xa13;
+  run_resume_trampoline(
+    Box::new(NoHostLb(
+      |_, _completion: Box<dyn EnvoyAsyncHostSelectionComplete>| panic!("resume hook panicked"),
+    )),
+    context,
+    1,
+  );
+  assert_eq!(
+    async_selection_calls_for(context),
+    vec![(
+      0x5150,
+      0,
+      "complete:async_host_selection_resume_panicked".to_string()
+    )]
+  );
+}
+
+// A load balancer that asks for a resume without overriding the hook gets its selection failed,
+// so the stream does not wait for its timeout.
+#[test]
+fn test_cluster_lb_default_resume_hook_fails_the_selection() {
+  struct NoResumeLb;
+  impl ClusterLb for NoResumeLb {
+    fn choose_host(
+      &mut self,
+      _context: Option<&mut dyn ClusterLbContext>,
+      _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
+    ) -> HostSelectionResult {
+      HostSelectionResult::NoHost
+    }
+  }
+
+  let mut mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
+  mock_completion
+    .expect_complete()
+    .withf(|host, details| host.is_none() && details == "async_host_selection_resume_unhandled")
+    .times(1)
+    .returning(|_, _| ());
+  let envoy_lb = cluster::MockEnvoyClusterLoadBalancer::new();
+  let mut context = cluster::MockClusterLbContext::new();
+
+  NoResumeLb.on_resume_host_selection(&envoy_lb, &mut context, 7, Box::new(mock_completion));
 }
 
 #[test]

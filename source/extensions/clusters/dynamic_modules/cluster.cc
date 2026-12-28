@@ -166,6 +166,11 @@ absl::StatusOr<std::shared_ptr<DynamicModuleClusterConfig>> DynamicModuleCluster
   config->on_cluster_worker_timer_fired_ =
       on_worker_timer_fired.ok() ? on_worker_timer_fired.value() : nullptr;
 
+  auto on_lb_resume =
+      config->dynamic_module_->getFunctionPointer<OnClusterLbResumeHostSelectionType>(
+          "envoy_dynamic_module_on_cluster_lb_resume_host_selection");
+  config->on_cluster_lb_resume_host_selection_ = on_lb_resume.ok() ? on_lb_resume.value() : nullptr;
+
   // Call on_cluster_config_new to get the in-module configuration.
   envoy_dynamic_module_type_envoy_buffer name_buffer = {config->cluster_name_.data(),
                                                         config->cluster_name_.size()};

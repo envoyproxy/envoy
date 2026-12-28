@@ -12885,7 +12885,8 @@ pub type envoy_dynamic_module_type_cluster_host_envoy_ptr = *mut ::std::os::raw:
  called or the selection is canceled. Envoy tells a module of a cancellation only when it calls
  envoy_dynamic_module_on_cluster_lb_cancel_host_selection, so a module that completes from another
  thread copies what it needs from the context inside
- envoy_dynamic_module_on_cluster_lb_choose_host.*/
+ envoy_dynamic_module_on_cluster_lb_choose_host, or asks for
+ envoy_dynamic_module_on_cluster_lb_resume_host_selection and reads the context in that hook.*/
 pub type envoy_dynamic_module_type_cluster_lb_context_envoy_ptr = *mut ::std::os::raw::c_void;
 /** envoy_dynamic_module_type_cluster_scheduler_envoy_ptr is a raw pointer to the
  DynamicModuleClusterScheduler class in Envoy. This is used to schedule events to the main thread
@@ -13085,6 +13086,44 @@ unsafe extern "C" {
     pub fn envoy_dynamic_module_on_cluster_lb_cancel_host_selection(
         lb_module_ptr: envoy_dynamic_module_type_cluster_lb_module_ptr,
         async_handle_module_ptr: envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_cluster_lb_resume_host_selection is called on the load balancer's thread
+ after the module asked for it with
+ envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume, while the selection is
+ still in flight. ``context_envoy_ptr`` is valid during this call, so the module can read the
+ request and set its filter state or dynamic metadata here, then finish the selection with
+ envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete, at once or later, or ask
+ for another resume.
+
+ Envoy matches a resume to the selection in flight for ``context_envoy_ptr`` when the module asks
+ for it, as it does a completion. It skips this call when that selection is cancelled or completed
+ before the call runs, when another selection starts on the same context before then, and when the
+ load balancer is destroyed. Every attempt of a request shares its context, and a later request
+ can reuse it once the earlier one is gone, so a resume asked for after a selection ended and
+ another started on the same context runs for that other selection, with the module's token. A
+ module that releases a token in
+ envoy_dynamic_module_on_cluster_lb_cancel_host_selection and returns from this call without
+ completing for a token it no longer tracks never acts on such a call, and neither does a module
+ that holds one lock across the resume callback and its cancel hook and skips the resume once the
+ hook has run. A resume does not complete the selection, and the module must not keep
+ ``context_envoy_ptr`` or anything read through it past this call.
+
+ This is optional. When a module asks for a resume and does not implement this, Envoy fails the
+ selection with no host and the details ``async_host_selection_resume_unhandled``.
+
+ @param lb_envoy_ptr is the pointer to the Envoy-side load balancer.
+ @param lb_module_ptr is the pointer to the in-module load balancer.
+ @param context_envoy_ptr is the per-request load balancer context of the selection.
+ @param token is the value the module passed to
+ envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume.*/
+    pub fn envoy_dynamic_module_on_cluster_lb_resume_host_selection(
+        lb_envoy_ptr: envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+        lb_module_ptr: envoy_dynamic_module_type_cluster_lb_module_ptr,
+        context_envoy_ptr: envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+        token: u64,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -14747,6 +14786,33 @@ unsafe extern "C" {
         context_envoy_ptr: envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
         host: envoy_dynamic_module_type_cluster_host_envoy_ptr,
         details: envoy_dynamic_module_type_module_buffer,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume is called by the module to
+ ask Envoy to call envoy_dynamic_module_on_cluster_lb_resume_host_selection for an async host
+ selection that is still in flight, so the module can finish the selection with the request's
+ context in hand.
+
+ The module may call this from any thread, including from inside
+ envoy_dynamic_module_on_cluster_lb_choose_host. Envoy matches the resume to the selection in
+ flight for ``context_envoy_ptr`` now, runs the hook later on the thread that called
+ envoy_dynamic_module_on_cluster_lb_choose_host for it, never inside this call, and skips it when
+ that selection ends first, as envoy_dynamic_module_on_cluster_lb_resume_host_selection says. The
+ resume does not complete the selection, so the
+ module still calls envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete exactly
+ once for it, unless envoy_dynamic_module_on_cluster_lb_cancel_host_selection is called first.
+
+ @param lb_envoy_ptr is the pointer to the Envoy-side load balancer.
+ @param context_envoy_ptr is the per-request load balancer context that was passed to the
+ original envoy_dynamic_module_on_cluster_lb_choose_host call.
+ @param token is passed back to envoy_dynamic_module_on_cluster_lb_resume_host_selection, so the
+ module can find what it kept for this selection.*/
+    pub fn envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+        lb_envoy_ptr: envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+        context_envoy_ptr: envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
+        token: u64,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
