@@ -2358,7 +2358,7 @@ REGISTER_HTTP_FILTER_CONFIG_FACTORY(GenericSecretCallbacksConfigFactory,
 // RuntimeValues
 // -----------------------------------------------------------------------------
 
-// Reads every runtime type at config creation, which is where the runtime is reachable, and
+// Reads every runtime type at config creation on the main thread, and
 // echoes the cached values back as response headers so the integration test can confirm both the
 // configured-value and the fall-back-to-default paths.
 struct RuntimeValues {

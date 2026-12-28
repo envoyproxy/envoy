@@ -223,6 +223,7 @@ envoy_cc_library(
         "//envoy/stats:timespan_interface",
         "//source/common/common:linked_object",
         "//source/common/conn_pool:conn_pool_base_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:timespan_lib",
         "//source/common/upstream:upstream_lib",
     ],

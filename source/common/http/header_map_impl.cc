@@ -125,10 +125,7 @@ template <> HeaderMapImpl::StaticLookupTable<RequestHeaderMap>::StaticLookupTabl
   const auto handle =
       CustomInlineHeaderRegistry::getInlineHeader<RequestHeaderMap::header_map_type>(
           Headers::get().Host);
-  input.emplace_back(
-      Headers::get().HostLegacy.get(), [handle](HeaderMapImpl& h) -> StaticLookupResponse {
-        return {&h.inlineHeaders()[handle.value().it_->second], &handle.value().it_->first};
-      });
+  input.emplace_back(Headers::get().HostLegacy.get(), &*handle.value().it_);
   compile(std::move(input));
 }
 

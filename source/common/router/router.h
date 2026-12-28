@@ -603,6 +603,12 @@ private:
   envoy::config::core::v3::Metadata shadowDynamicMetadata() const;
   bool maybeRetryReset(Http::StreamResetReason reset_reason, UpstreamRequest& upstream_request,
                        TimeoutRetry is_timeout_retry);
+  // Returns false when router request body buffering is disabled and downstream has not yet sent
+  // end-of-stream, so retries fail closed instead of racing with mid-upload chunks.
+  bool canRetryWithBodyBufferingState() const {
+    return !callbacks_->streamInfo().shouldDisableRequestBodyBuffering() ||
+           downstream_end_stream_received_;
+  }
   uint32_t numRequestsAwaitingHeaders();
   // Returns true if the downstream response has started and no upstream request is left. This is
   // the state after an upstream HTTP filter local reply that is not retried completes the response
@@ -722,6 +728,9 @@ private:
   bool exclude_http_code_stats_ : 1 = false;
   bool downstream_response_started_ : 1 = false;
   bool downstream_end_stream_ : 1 = false;
+  // Set as soon as end_stream is observed from downstream (before forwarding to upstream), so
+  // synchronous resets or upstream filter local replies on the final frame can still retry.
+  bool downstream_end_stream_received_ : 1 = false;
   bool is_retry_ : 1 = false;
   bool include_attempt_count_in_request_ : 1 = false;
   bool include_timeout_retry_header_in_request_ : 1 = false;
@@ -731,6 +740,9 @@ private:
   // True if cross-cluster retry is enabled: refreshClusterOnRetry is set in the effective retry
   // policy and there is no hedge policy (hedging is incompatible with cross-cluster retry).
   bool cross_cluster_retry_ : 1 = false;
+  // True if decodeData() skipped router body buffering for non-empty request data because the
+  // stream opted out via StreamInfo::shouldDisableRequestBodyBuffering().
+  bool skipped_request_body_buffering_ : 1 = false;
   // Indicate that ORCA report is received to process it only once in either response headers or
   // trailers.
   bool orca_load_report_received_ : 1 = false;

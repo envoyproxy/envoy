@@ -100,6 +100,7 @@ envoy_extension_cc_dyn_module_test(
     srcs = ["filter_test.cc"],
     data = [
         "//test/extensions/dynamic_modules/test_data/c:http_disabled_hooks",
+        "//test/extensions/dynamic_modules/test_data/c:http_per_route_config_destroy_callback",
         "//test/extensions/dynamic_modules/test_data/c:no_op",
         "//test/extensions/dynamic_modules/test_data/c:no_op_no_optional_abi",
         "//test/extensions/dynamic_modules/test_data/go:http",
@@ -167,9 +168,11 @@ envoy_extension_cc_test(
     deps = [
         "//envoy/common:logger",
         "//envoy/registry",
+        "//source/common/memory:stats_lib",
         "//source/common/network:address_lib",
         "//source/common/router:string_accessor_lib",
         "//source/common/stats:allocator_lib",
+        "//source/common/stats:isolated_store_lib",
         "//source/common/stats:thread_local_store_lib",
         "//source/common/thread_local:thread_local_lib",
         "//source/extensions/dynamic_modules:abi_impl",

@@ -414,6 +414,23 @@ public:
   virtual Router::RouteConstSharedPtr routeSharedPtr(const Router::RouteCallback& cb) PURE;
 
   /**
+   * Evaluates the stream's snapped route configuration against the provided request headers without
+   * mutating cached route state, stream info, tracing, or timeouts.
+   *
+   * Callers should pass a full, sanitized, canonical RequestHeaderMap (typically cloned from the
+   * stream's requestHeaders() with proposed edits applied): Envoy route matching requires headers
+   * such as x-forwarded-proto (absent x-forwarded-proto causes VirtualHostImpl to return nullptr),
+   * SRDS scope-key headers, and sanitized internal headers. Headers are evaluated as-is without
+   * re-running HCM header validation or path/host normalization (matching clearRouteCache() +
+   * route()).
+   *
+   * @return RouteConstSharedPtr the matched route for the given headers, or nullptr if the route
+   * cache is blocked (after response headers are encoded), no route configuration is available, or
+   * no route matches.
+   */
+  virtual Router::RouteConstSharedPtr findRoute(const RequestHeaderMap&) const PURE;
+
+  /**
    * Clears the route cache for the current request. This must be called when a filter has modified
    * the headers in a way that would affect routing.
    */

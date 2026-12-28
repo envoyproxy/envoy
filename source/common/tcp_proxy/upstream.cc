@@ -664,8 +664,16 @@ void CombinedUpstream::doneReading() {
   }
 }
 
-void CombinedUpstream::onUpstreamReset(Http::StreamResetReason, absl::string_view,
-                                       UpstreamRequest&) {
+void CombinedUpstream::onUpstreamReset(Http::StreamResetReason reason, absl::string_view,
+                                       UpstreamRequest& upstream_request) {
+  // A connection timeout that took no host is a wait in the pool's queue that timed out. It does
+  // not show that a host failed, so it is a local close, as in the classic mode, which sets no
+  // connection failure flag and charges no host.
+  if (reason == Http::StreamResetReason::ConnectionTimeout &&
+      !upstream_request.upstreamHost().has_value()) {
+    upstream_callbacks_.onEvent(Network::ConnectionEvent::LocalClose);
+    return;
+  }
   upstream_callbacks_.onEvent(Network::ConnectionEvent::RemoteClose);
 }
 

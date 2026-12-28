@@ -11,7 +11,7 @@ class ScopedEVP_MD_CTX {
     ScopedEVP_MD_CTX() : ctx_(EVP_MD_CTX_new()) {}
     ~ScopedEVP_MD_CTX() { EVP_MD_CTX_free(ctx_); }
 
-    ScopedEVP_MD_CTX(ScopedEVP_MD_CTX &&other) {
+    ScopedEVP_MD_CTX(ScopedEVP_MD_CTX &&other) : ctx_(EVP_MD_CTX_new()) {
       EVP_MD_CTX_move(ctx_, other.ctx_);
     }
     ScopedEVP_MD_CTX &operator=(ScopedEVP_MD_CTX &&other) {

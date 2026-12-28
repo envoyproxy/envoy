@@ -51,7 +51,7 @@ envoy_dynamic_module_callback_health_checker_scheduler_new(
   if (session_envoy_ptr == nullptr) {
     return nullptr;
   }
-  return new DynamicModuleHealthCheckerScheduler(getSession(session_envoy_ptr)->controlBlock());
+  return new DynamicModuleHealthCheckerScheduler(getSession(session_envoy_ptr)->schedulerTarget());
 }
 
 void envoy_dynamic_module_callback_health_checker_scheduler_report(
@@ -60,7 +60,7 @@ void envoy_dynamic_module_callback_health_checker_scheduler_report(
   if (scheduler_module_ptr == nullptr) {
     return;
   }
-  static_cast<DynamicModuleHealthCheckerScheduler*>(scheduler_module_ptr)->report(health);
+  static_cast<DynamicModuleHealthCheckerScheduler*>(scheduler_module_ptr)->commit(health);
 }
 
 void envoy_dynamic_module_callback_health_checker_scheduler_delete(

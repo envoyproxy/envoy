@@ -28,7 +28,11 @@ static long custom_bio_ctrl(BIO* b, int cmd, long num, void* ptr) {
 }
 
 extern "C" BIO_METHOD* BIO_meth_new(int type, const char* name) {
-  ossl_BIO_METHOD* meth = ossl.ossl_BIO_meth_new(type, name);
+  // BoringSSL accepts a null name, OpenSSL does not.
+  ossl_BIO_METHOD* meth = ossl.ossl_BIO_meth_new(type, name ? name : "");
+  if (meth == nullptr) {
+    return nullptr;
+  }
 
   UserFuncs::add(meth);
 

@@ -98,14 +98,17 @@ envoy_extension_cc_test(
         "coverage": {"link": "linux_x64_large"},
         "tsan": {"link": "linux_x64_small"},
     },
+    shard_count = 4,
     deps = [
         "//source/common/formatter:formatter_extension_lib",
         "//source/extensions/filters/http/header_mutation:config",
         "//test/common/formatter:command_extension_lib",
         "//test/integration:http_integration_lib",
+        "//test/integration:http_protocol_integration_lib",
         "//test/mocks/server:instance_mocks",
         "//test/test_common:registry_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
     ],
 )

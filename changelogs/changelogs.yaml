@@ -42,6 +42,8 @@ sections:
     title: Deprecated
 
 areas:
+  a2a:
+    title: a2a
   access_log:
     title: access_log
   admin:
@@ -289,5 +291,7 @@ areas:
 
   zipkin:
     title: zipkin
+  zookeeper_proxy:
+    title: zookeeper_proxy
   zstd:
     title: zstd

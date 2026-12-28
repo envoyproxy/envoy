@@ -9,7 +9,7 @@
  * https://www.openssl.org/docs/man3.0/man3/SSL_use_cert_and_key.html
  */
 extern "C" int SSL_set_chain_and_key(SSL* ssl, CRYPTO_BUFFER* const* certs, size_t num_certs,
-                                     EVP_PKEY* privkey,
+                                     const EVP_PKEY* privkey,
                                      const SSL_PRIVATE_KEY_METHOD* privkey_method) {
   if (privkey_method) {
     bssl_compat_fatal("%s() : privkey_method parameter is not supported");
@@ -38,6 +38,7 @@ extern "C" int SSL_set_chain_and_key(SSL* ssl, CRYPTO_BUFFER* const* certs, size
     }
   }
 
-  return ossl.ossl_SSL_use_cert_and_key(
-      ssl, leaf.get(), privkey, reinterpret_cast<ossl_STACK_OF(ossl_X509)*>(chain.get()), 1);
+  return ossl.ossl_SSL_use_cert_and_key(ssl, leaf.get(), const_cast<EVP_PKEY*>(privkey),
+                                        reinterpret_cast<ossl_STACK_OF(ossl_X509)*>(chain.get()),
+                                        1);
 }

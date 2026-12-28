@@ -21,7 +21,7 @@ load(":envoy_select.bzl", "deprecate_repository")
 load(":sanitizers.bzl", "sanitizer_deps")
 
 _CHECK_REMOVED_FIPS_DEFINE = Label("//bazel:check_removed_fips_define")
-_CHECK_REMOVED_WASM_DEFINES = Label("//bazel:check_removed_wasm_defines")
+_CHECK_REMOVED_DEFINES = Label("//bazel:check_removed_defines")
 _COMMON_PCH = Label("//source/common/common:common_pch")
 _DISABLE_LIBRARY_AUTOLINK = Label("//bazel:disable_library_autolink")
 _LINUX = Label("//bazel:linux")
@@ -117,7 +117,7 @@ def envoy_cc_library(
         copts = envoy_copts() + envoy_pch_copts(_COMMON_PCH) + copts,
         data = [
             _CHECK_REMOVED_FIPS_DEFINE,
-            _CHECK_REMOVED_WASM_DEFINES,
+            _CHECK_REMOVED_DEFINES,
         ],
         linkopts = linkopts,
         visibility = visibility,
