@@ -2,9 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "source/common/config/well_known_names.h"
+#include "source/common/http/path_utility.h"
 #include "source/common/router/config_utility.h"
+#include "source/common/router/path_rewrite_utility.h"
 
 namespace Envoy {
 namespace Router {
@@ -95,6 +98,17 @@ WeightedClustersConfigEntry::WeightedClustersConfigEntry(
           std::unique_ptr<PerFilterConfigs>)),
       host_rewrite_(cluster.host_rewrite_literal()), cluster_name_(cluster.name()),
       cluster_header_name_(cluster.cluster_header()) {
+  if (cluster.has_prefix_rewrite()) {
+    path_rewrite_ = std::make_unique<PathRewrite>();
+    path_rewrite_->replacement_ = cluster.prefix_rewrite();
+  } else if (cluster.has_regex_rewrite()) {
+    path_rewrite_ = std::make_unique<PathRewrite>();
+    const auto& rewrite = cluster.regex_rewrite();
+    path_rewrite_->regex_ =
+        THROW_OR_RETURN_VALUE(Regex::Utility::parseRegex(rewrite.pattern(), context.regexEngine()),
+                              Regex::CompiledMatcherPtr);
+    path_rewrite_->replacement_ = rewrite.substitution();
+  }
   if (!cluster.request_headers_to_add().empty() || !cluster.request_headers_to_remove().empty()) {
     request_headers_parser_ =
         THROW_OR_RETURN_VALUE(HeaderParser::configure(cluster.request_headers_to_add(),
@@ -127,8 +141,9 @@ WeightedClusterSpecifierPlugin::WeightedClusterSpecifierPlugin(
     const WeightedClusterProto& weighted_clusters,
     const MetadataMatchCriteria* parent_metadata_match, absl::string_view route_name,
     Server::Configuration::ServerFactoryContext& context, Init::Manager& init_manager,
-    absl::Status& creation_status)
-    : loader_(context.runtime()), random_value_header_(weighted_clusters.header_name()),
+    FinalizeHeaders finalize_headers, absl::Status& creation_status)
+    : finalize_headers_(std::move(finalize_headers)), loader_(context.runtime()),
+      random_value_header_(weighted_clusters.header_name()),
       use_hash_policy_(weighted_clusters.random_value_specifier_case() ==
                                WeightedClusterProto::kUseHashPolicy
                            ? weighted_clusters.use_hash_policy().value()
@@ -202,6 +217,31 @@ public:
     return DynamicRouteEntry::metadataMatchCriteria();
   }
 
+  std::string currentUrlPathAfterRewrite(const Http::RequestHeaderMap& headers,
+                                         const Formatter::Context& context,
+                                         const StreamInfo::StreamInfo& stream_info) const override {
+    const auto& rewrite = config_->path_rewrite_;
+    if (!rewrite) {
+      return DynamicRouteEntry::currentUrlPathAfterRewrite(headers, context, stream_info);
+    }
+    const auto path = headers.getPathValue();
+    if (rewrite->regex_) {
+      return rewritePathByPrefixOrRegex(path, {}, {}, rewrite->regex_.get(), rewrite->replacement_,
+                                        std::numeric_limits<size_t>::max())
+          .value_or(std::string{});
+    }
+
+    // Regex and CONNECT routes replace the entire path, excluding the query string.
+    const auto& criterion = pathMatchCriterion();
+    const auto type = criterion.matchType();
+    const absl::string_view matched = type == PathMatchType::Regex || type == PathMatchType::None
+                                          ? Http::PathUtil::removeQueryAndFragment(path)
+                                          : absl::string_view(criterion.matcher());
+    return rewritePathByPrefixOrRegex(path, matched, rewrite->replacement_, nullptr, {},
+                                      std::numeric_limits<size_t>::max())
+        .value_or(std::string{});
+  }
+
   void finalizeRequestHeaders(Http::RequestHeaderMap& headers, const Formatter::Context& context,
                               const StreamInfo::StreamInfo& stream_info,
                               bool insert_envoy_original_path) const override {
@@ -209,8 +249,12 @@ public:
     if (!config_->host_rewrite_.empty()) {
       headers.setHost(config_->host_rewrite_);
     }
-    DynamicRouteEntry::finalizeRequestHeaders(headers, context, stream_info,
-                                              insert_envoy_original_path);
+    if (config_->path_rewrite_) {
+      plugin_->finalize_headers_(headers, context, stream_info, insert_envoy_original_path, *this);
+    } else {
+      DynamicRouteEntry::finalizeRequestHeaders(headers, context, stream_info,
+                                                insert_envoy_original_path);
+    }
   }
   Http::HeaderTransforms requestHeaderTransforms(const StreamInfo::StreamInfo& stream_info,
                                                  bool do_formatting) const override {

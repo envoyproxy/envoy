@@ -488,7 +488,7 @@ message Route {
 message WeightedCluster {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.route.WeightedCluster";
 
-  // [#next-free-field: 13]
+  // [#next-free-field: 15]
   message ClusterWeight {
     option (udpa.annotations.versioning).previous_message_type =
         "envoy.api.v2.route.WeightedCluster.ClusterWeight";
@@ -578,6 +578,28 @@ message WeightedCluster {
     // :ref:`FilterConfig<envoy_v3_api_msg_config.route.v3.FilterConfig>`
     // message to specify additional options.]
     map<string, google.protobuf.Any> typed_per_filter_config = 10;
+
+    // The initially selected cluster's path rewrite replaces any route-level path rewrite.
+    // If neither field is set, the route-level rewrite applies. Both preserve the query string.
+    //
+    // .. note::
+    //
+    //   If :ref:`refresh_cluster_on_retry <envoy_v3_api_field_config.route.v3.RetryPolicy.refresh_cluster_on_retry>`
+    //   selects a different cluster, the retry retains the path from the initial attempt.
+    oneof path_rewrite_specifier {
+      // Replaces the matched portion of the path using the same semantics as
+      // :ref:`RouteAction.prefix_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.prefix_rewrite>`.
+      // Cannot be used with a path matcher extension.
+      string prefix_rewrite = 13 [
+        (validate.rules).string = {min_len: 1 well_known_regex: HTTP_HEADER_VALUE strict: false}
+      ];
+
+      // Rewrites the path using the same semantics as
+      // :ref:`RouteAction.regex_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.regex_rewrite>`.
+      // If the pattern does not match, Envoy leaves the path unchanged and skips the
+      // route-level rewrite.
+      type.matcher.v3.RegexMatchAndSubstitute regex_rewrite = 14;
+    }
 
     oneof host_rewrite_specifier {
       // Indicates that during forwarding, the host header will be swapped with
@@ -1255,6 +1277,9 @@ message RouteAction {
     // assigned to each cluster. See
     // :ref:`traffic splitting <config_http_conn_man_route_table_traffic_splitting_split>`
     // for additional documentation.
+    //
+    // If the selected cluster specifies a path rewrite, Envoy applies only that rewrite.
+    // Otherwise, Envoy applies the route's path rewrite, if configured.
     WeightedCluster weighted_clusters = 3;
 
     // Name of the cluster specifier plugin to use to determine the cluster for requests on this route.

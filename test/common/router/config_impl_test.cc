@@ -8831,6 +8831,181 @@ virtual_hosts:
   EXPECT_THAT(creation_status_, Not(IsOk()));
 }
 
+TEST_F(RouteMatcherTest, WeightedClusterPrefixRewrite) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: test
+    domains:
+      - "*"
+    routes:
+      - match:
+          path_separated_prefix: /api
+        route:
+          prefix_rewrite: /fallback
+          weighted_clusters:
+            clusters:
+              - name: stable
+                weight: 90
+                prefix_rewrite: /v1
+              - name: canary
+                weight: 10
+                prefix_rewrite: /v2
+      - match:
+          safe_regex:
+            regex: '^/legacy/.*$'
+        route:
+          weighted_clusters:
+            clusters:
+              - name: stable
+                weight: 1
+                prefix_rewrite: /new
+)EOF";
+  factory_context_.cluster_manager_.initializeClusters({"stable", "canary"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok());
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  const auto check = [&](uint64_t random, const std::string& path, const std::string& expected) {
+    auto headers = genHeaders("example.com", path, "GET");
+    const RouteConstSharedPtr route = config.route(headers, random);
+    ASSERT_NE(nullptr, route);
+    const auto* entry = route->routeEntry();
+    const Formatter::Context context(&headers);
+    EXPECT_EQ(expected, entry->currentUrlPathAfterRewrite(headers, context, stream_info));
+    entry->finalizeRequestHeaders(headers, context, stream_info, true);
+    EXPECT_EQ(expected, headers.getPathValue());
+    EXPECT_EQ(path, headers.get_(Http::Headers::get().EnvoyOriginalPath));
+  };
+  check(0, "/api", "/v1");
+  check(0, "/api/", "/v1/");
+  check(89, "/api/users?q=1", "/v1/users?q=1");
+  check(90, "/api/users?q=1", "/v2/users?q=1");
+  check(0, "/legacy/users?q=1", "/new?q=1");
+}
+
+TEST_F(RouteMatcherTest, WeightedClusterEmptyPrefixRewrite) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: test
+    domains:
+      - "*"
+    routes:
+      - match:
+          prefix: /
+        route:
+          weighted_clusters:
+            clusters:
+              - name: stable
+                weight: 1
+                prefix_rewrite: ""
+)EOF";
+  EXPECT_THROW(parseRouteConfigurationFromYaml(yaml), EnvoyException);
+}
+
+TEST_F(RouteMatcherTest, WeightedClusterRegexRewrite) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: test
+    domains:
+      - "*"
+    routes:
+      - match:
+          prefix: "/"
+        route:
+          prefix_rewrite: "/fallback/"
+          weighted_clusters:
+            clusters:
+              - name: stable
+                weight: 1
+                regex_rewrite:
+                  pattern:
+                    regex: '^/api(/.*)?$'
+                  substitution: '/v1\1'
+              - name: canary
+                weight: 1
+                regex_rewrite:
+                  pattern:
+                    regex: '^/.*$'
+                  substitution: '/v2'
+              - name: other
+                weight: 1
+              - name: root
+                weight: 1
+                regex_rewrite:
+                  pattern:
+                    regex: '^/api(?:/(.*))?$'
+                  substitution: '/\1'
+)EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"stable", "canary", "other", "root"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok());
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  const auto check = [&](uint64_t random, const std::string& path, const std::string& expected,
+                         bool keep_original) {
+    auto headers = genHeaders("example.com", path, "GET");
+    const RouteConstSharedPtr route = config.route(headers, random);
+    ASSERT_NE(nullptr, route);
+    const auto* entry = route->routeEntry();
+    const Formatter::Context context(&headers);
+    EXPECT_EQ(expected, entry->currentUrlPathAfterRewrite(headers, context, stream_info));
+    entry->finalizeRequestHeaders(headers, context, stream_info, keep_original);
+    EXPECT_EQ(expected, headers.getPathValue());
+    if (keep_original) {
+      EXPECT_EQ(path, headers.get_(Http::Headers::get().EnvoyOriginalPath));
+    } else {
+      EXPECT_FALSE(headers.has(Http::Headers::get().EnvoyOriginalPath));
+    }
+  };
+  check(0, "/api", "/v1", true);
+  check(0, "/api/", "/v1/", true);
+  check(0, "/api/users?q=1", "/v1/users?q=1", false);
+  check(0, "/apix", "/apix", true);
+  check(1, "/api/users?q=1", "/v2?q=1", true);
+  check(2, "/api/users?q=1", "/fallback/api/users?q=1", true);
+  check(3, "/api", "/", true);
+  check(3, "/api/", "/", true);
+  check(3, "/api/users", "/users", true);
+
+  auto headers = genHeaders("example.com", "/api/users", "GET");
+  const RouteConstSharedPtr route = config.route(headers, 0);
+  ASSERT_NE(nullptr, route);
+  const auto* entry = route->routeEntry();
+  ASSERT_EQ("stable", entry->clusterName());
+  entry->finalizeRequestHeaders(headers, Formatter::Context(&headers), stream_info, true);
+  EXPECT_EQ("/v1/users", headers.getPathValue());
+  // Cross-cluster retries refresh the selection without finalizing request headers again.
+  entry->refreshRouteCluster(headers, stream_info);
+  EXPECT_EQ("canary", entry->clusterName());
+  EXPECT_EQ("/v1/users", headers.getPathValue());
+}
+
+TEST_F(RouteMatcherTest, WeightedClusterInvalidRegexRewrite) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: test
+    domains:
+      - "*"
+    routes:
+      - match:
+          prefix: "/"
+        route:
+          weighted_clusters:
+            clusters:
+              - name: stable
+                weight: 1
+                regex_rewrite:
+                  pattern:
+                    regex: '(+invalid regex)'
+                  substitution: '/v1'
+)EOF";
+  factory_context_.cluster_manager_.initializeClusters({"stable"}, {});
+  EXPECT_THROW_WITH_REGEX(TestConfigImpl(parseRouteConfigurationFromYaml(yaml), factory_context_,
+                                         true, creation_status_),
+                          EnvoyException, "no argument for repetition operator");
+}
+
 TEST_F(RouteMatcherTest, TestWeightedClusterHeaderManipulation) {
   const std::string yaml = R"EOF(
 virtual_hosts:
@@ -12237,6 +12412,32 @@ virtual_hosts:
       genRedirectHeaders("idle.lyft.com", "/regex", true, false);
   const auto& pattern_template_policy = config.route(headers, 0)->routeEntry()->pathMatcher();
   EXPECT_TRUE(pattern_template_policy == nullptr);
+}
+
+TEST_F(RouteConfigurationV2, RouteMatcherExtensionAndWeightedClusterPrefixRewrite) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: path_pattern
+    domains:
+      - "*"
+    routes:
+      - match:
+          path_match_policy:
+            name: envoy.path.match.uri_template.uri_template_matcher
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.path.match.uri_template.v3.UriTemplateMatchConfig
+              path_template: "/bar/{country}/{hang}"
+        route:
+          weighted_clusters:
+            clusters:
+              - name: stable
+                weight: 1
+                prefix_rewrite: /v1
+)EOF";
+  factory_context_.cluster_manager_.initializeClusters({"stable"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  EXPECT_EQ(creation_status_.message(), "Cannot use prefix_rewrite with matcher extension");
 }
 
 TEST_F(RouteConfigurationV2, RouteMatcherExtensionAndPrefixRewrite) {

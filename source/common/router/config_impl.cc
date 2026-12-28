@@ -768,7 +768,13 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
     ensureActionFields().cluster_specifier_plugin_ =
         std::make_shared<WeightedClusterSpecifierPlugin>(
             route.route().weighted_clusters(), metadata_match, route_name_, factory_context,
-            init_manager, creation_status);
+            init_manager,
+            [this](Http::RequestHeaderMap& headers, const Formatter::Context& context,
+                   const StreamInfo::StreamInfo& info, bool keep_original,
+                   const RouteEntry& entry) {
+              finalizeRequestHeadersWithPathRewrite(headers, context, info, keep_original, entry);
+            },
+            creation_status);
     RETURN_ONLY_IF_NOT_OK_REF(creation_status);
   } else if (route.route().has_inline_cluster_specifier_plugin()) {
     auto plugin_or_error = getClusterSpecifierPluginByTheProto(
@@ -884,7 +890,11 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
     return;
   }
 
-  if (has_prefix_rewrite && has_path_matcher) {
+  if (has_path_matcher &&
+      (has_prefix_rewrite ||
+       std::any_of(route.route().weighted_clusters().clusters().begin(),
+                   route.route().weighted_clusters().clusters().end(),
+                   [](const auto& cluster) { return cluster.has_prefix_rewrite(); }))) {
     creation_status =
         absl::InvalidArgumentError("Cannot use prefix_rewrite with matcher extension");
     return;
@@ -1137,21 +1147,6 @@ void RouteEntryImplBase::finalizePathHeaderForRedirect(Http::RequestHeaderMap& h
   }
 }
 
-void RouteEntryImplBase::finalizePathHeader(Http::RequestHeaderMap& headers,
-                                            const Formatter::Context& context,
-                                            const StreamInfo::StreamInfo& stream_info,
-                                            bool keep_old_path) const {
-  const std::string new_path = currentUrlPathAfterRewrite(headers, context, stream_info);
-
-  // Empty new_path means there is no rewrite or the rewrite fails. Then we do nothing.
-  if (!new_path.empty()) {
-    if (keep_old_path) {
-      headers.setEnvoyOriginalPath(headers.getPathValue());
-    }
-    headers.setPath(new_path);
-  }
-}
-
 void RouteEntryImplBase::finalizeHostHeader(Http::RequestHeaderMap& headers,
                                             const Formatter::Context& context,
                                             const StreamInfo::StreamInfo& stream_info,
@@ -1190,6 +1185,14 @@ void RouteEntryImplBase::finalizeRequestHeaders(Http::RequestHeaderMap& headers,
                                                 const Formatter::Context& context,
                                                 const StreamInfo::StreamInfo& stream_info,
                                                 bool keep_original_host_or_path) const {
+  finalizeRequestHeadersWithPathRewrite(headers, context, stream_info, keep_original_host_or_path,
+                                        *this);
+}
+
+void RouteEntryImplBase::finalizeRequestHeadersWithPathRewrite(
+    Http::RequestHeaderMap& headers, const Formatter::Context& context,
+    const StreamInfo::StreamInfo& stream_info, bool keep_original_host_or_path,
+    const RouteEntry& path_rewrite) const {
   // Apply header transformations configured via request_headers_to_add first.
   // This is important because host/path rewriting may depend on headers added here.
   for (const HeaderParser* header_parser : getRequestHeaderParsers(
@@ -1213,7 +1216,16 @@ void RouteEntryImplBase::finalizeRequestHeaders(Http::RequestHeaderMap& headers,
   finalizeHostHeader(headers, context, stream_info, keep_original_host_or_path);
 
   // Handle path rewrite.
-  finalizePathHeader(headers, context, stream_info, keep_original_host_or_path);
+  const std::string new_path =
+      path_rewrite.currentUrlPathAfterRewrite(headers, context, stream_info);
+
+  // Empty new_path means there is no rewrite or the rewrite fails. Then we do nothing.
+  if (!new_path.empty()) {
+    if (keep_original_host_or_path) {
+      headers.setEnvoyOriginalPath(headers.getPathValue());
+    }
+    headers.setPath(new_path);
+  }
 }
 
 void RouteEntryImplBase::finalizeResponseHeaders(Http::ResponseHeaderMap& headers,

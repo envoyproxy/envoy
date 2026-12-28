@@ -154,11 +154,14 @@ envoy_cc_library(
         ":delegating_route_lib",
         ":header_parser_lib",
         ":metadatamatchcriteria_lib",
+        ":path_rewrite_utility_lib",
         ":per_filter_config_lib",
         "//envoy/router:cluster_specifier_plugin_interface",
         "//envoy/server:factory_context_interface",
+        "//source/common/common:regex_lib",
         "//source/common/config:well_known_names",
         "//source/common/http:hash_policy_lib",
+        "//source/common/http:path_utility_lib",
     ],
 )
 

@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "envoy/router/cluster_specifier_plugin.h"
 
+#include "source/common/common/regex.h"
 #include "source/common/router/delegating_route_impl.h"
 #include "source/common/router/header_parser.h"
 #include "source/common/router/metadatamatchcriteria_impl.h"
@@ -50,6 +52,11 @@ private:
   HeaderParserPtr request_headers_parser_;
   HeaderParserPtr response_headers_parser_;
   std::unique_ptr<PerFilterConfigs> per_filter_configs_;
+  struct PathRewrite {
+    Regex::CompiledMatcherPtr regex_;
+    std::string replacement_;
+  };
+  std::unique_ptr<PathRewrite> path_rewrite_;
   const std::string host_rewrite_;
   const std::string cluster_name_;
   const Http::LowerCaseString cluster_header_name_;
@@ -63,11 +70,16 @@ class WeightedClusterSpecifierPlugin
       public Logger::Loggable<Logger::Id::router>,
       public std::enable_shared_from_this<WeightedClusterSpecifierPlugin> {
 public:
+  using FinalizeHeaders =
+      std::function<void(Http::RequestHeaderMap&, const Formatter::Context&,
+                         const StreamInfo::StreamInfo&, bool, const RouteEntry&)>;
+
   WeightedClusterSpecifierPlugin(const WeightedClusterProto& weighted_clusters,
                                  const MetadataMatchCriteria* parent_metadata_match,
                                  absl::string_view route_name,
                                  Server::Configuration::ServerFactoryContext& context,
-                                 Init::Manager& init_manager, absl::Status& creation_status);
+                                 Init::Manager& init_manager, FinalizeHeaders finalize_headers,
+                                 absl::Status& creation_status);
 
   RouteConstSharedPtr route(RouteEntryAndRouteConstSharedPtr parent,
                             const Http::RequestHeaderMap& headers, const StreamInfo::StreamInfo&,
@@ -78,6 +90,7 @@ public:
 private:
   friend class WeightedClusterEntry;
 
+  const FinalizeHeaders finalize_headers_;
   Runtime::Loader& loader_;
   const Http::LowerCaseString random_value_header_;
   const bool use_hash_policy_{};

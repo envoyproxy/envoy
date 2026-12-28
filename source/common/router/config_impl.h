@@ -993,8 +993,11 @@ protected:
   void finalizePathHeaderForRedirect(Http::RequestHeaderMap& headers,
                                      absl::string_view matched_path, bool keep_old_path) const;
 
-  void finalizePathHeader(Http::RequestHeaderMap& headers, const Formatter::Context& context,
-                          const StreamInfo::StreamInfo& stream_info, bool keep_old_host) const;
+  void finalizeRequestHeadersWithPathRewrite(Http::RequestHeaderMap& headers,
+                                             const Formatter::Context& context,
+                                             const StreamInfo::StreamInfo& stream_info,
+                                             bool keep_original_host_or_path,
+                                             const RouteEntry& path_rewrite) const;
   void finalizeHostHeader(Http::RequestHeaderMap& headers, const Formatter::Context& context,
                           const StreamInfo::StreamInfo& stream_info, bool keep_old_host) const;
 
