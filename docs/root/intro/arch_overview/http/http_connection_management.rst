@@ -73,26 +73,26 @@ A header block received as a ``HEADERS`` frame and ``N`` ``CONTINUATION`` frames
 total ``L`` bytes, adds ``(N + 15) / 16`` points, in integer arithmetic, when ``N > 4`` and
 ``N > L / 1024``.
 
-Some resets are not counted. A stream reset by the client is counted by the connection manager's
-premature reset check instead. That check also counts the resets above on the streams the
-connection manager created, so either one can close the connection first. The HTTP/2 library
-resets some invalid streams itself and they are not counted. With either ``nghttp2`` or ``oghttp2``,
-these include a stream whose ``DATA`` overruns its flow control window or does not match its
-``content-length``. With ``oghttp2``, they also include a stream whose header field exceeds
-``max_request_headers_kb``, or whose header list does so while the
+Some resets are not counted. A stream reset by the client can be counted by the connection manager's
+premature reset check instead. That check also counts the resets above on the streams the connection
+manager created, so either one can close the connection first. The HTTP/2 library resets some
+invalid streams itself and they are not counted. With either ``nghttp2`` or ``oghttp2``, these
+include a stream whose ``DATA`` overruns its flow control window or its ``content-length``, or ends
+the stream short of its ``content-length``. With ``oghttp2``, they also include a stream whose
+header field exceeds ``max_request_headers_kb``, or whose header list does so while the
 ``envoy.reloadable_features.http2_include_cookies_in_limits`` runtime value is on, as it is by
 default. With either library, a header block adds no weight when the library stops passing it to
 Envoy before the frame that ends it, as it does once it refuses or resets the stream itself or Envoy
-rejects one of the block's headers. In builds with the universal
-header validator, the connection manager answers the requests that validator rejects, the
-underscore check included, and they are not counted.
+rejects one of the block's headers. In builds with the universal header validator, the connection
+manager answers the requests that validator rejects, the underscore check included, and they are not
+counted.
 
 The score never decays: it sums every counted anomaly over the life of the connection.
 
 When the score first reaches ``(3 * glitch_threshold + 1) / 4``, in integer arithmetic, Envoy starts
 the connection manager's graceful drain of the connection. The drain submits a ``GOAWAY`` frame
-without an error, which is sent once Envoy has decoded the chunk of input it is processing, sends
-the final ``GOAWAY`` frame after the :ref:`drain_timeout
+without an error, which is sent once Envoy has decoded the input it read, sends the final ``GOAWAY``
+frame after the :ref:`drain_timeout
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.drain_timeout>`
 and closes the connection once its streams complete. On a reverse tunnel whose drain-aware
 connection manager sets ``enable_drain_with_goaway``, the first ``GOAWAY`` frame waits for its
