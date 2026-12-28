@@ -7823,7 +7823,7 @@ TEST_F(OAuth2Test, ForwardAuthorizationQueryParametersEdgeCases) {
   }
 
   // 2. Valueless parameter and no query string: static prompt preserved, login_hint omitted.
-  for (const std::string& path : {"/login?login_hint", "/login"}) {
+  for (const char* path : {"/login?login_hint", "/login"}) {
     init(config);
     Http::TestRequestHeaderMapImpl request_headers{
         {Http::Headers::get().Path.get(), path},
