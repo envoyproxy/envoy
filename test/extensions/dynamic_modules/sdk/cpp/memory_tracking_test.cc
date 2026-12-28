@@ -502,7 +502,21 @@ TEST_F(MemoryTrackingTest, SmallFreesReturnCreditToThePoolOncePerBatch) {
     }
     EXPECT_GT(returns, 0u);
     EXPECT_LE(returns * batch, before - reserved + batch) << returns << " returns";
+    // Each return hands back a batch and at most one block more, since the slot keeps a batch.
+    EXPECT_LE(before - reserved, returns * (batch + 128)) << returns << " returns";
   }
+}
+
+// A free of more than two batches keeps two batches in the slot and returns the rest to the pool.
+TEST_F(MemoryTrackingTest, LargeFreeKeepsAtMostTwoBatchesInItsSlot) {
+  const uint64_t limit_bytes = allocatedBytes() + (16 << 20);
+  ASSERT_TRUE(setMemoryLimit(limit_bytes));
+  const uint64_t batch = std::clamp<uint64_t>(limit_bytes / 8192, 1 << 10, CreditBatch);
+  const uint64_t before = reservedBytes();
+  void* memory = ::operator new(4 * batch);
+  sink = memory;
+  ::operator delete(memory);
+  EXPECT_LE(reservedBytes(), before + 2 * batch);
 }
 
 TEST_F(MemoryTrackingTest, CreditStaysBoundedWhenAnotherThreadFrees) {
