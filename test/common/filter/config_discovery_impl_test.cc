@@ -651,7 +651,7 @@ TEST(FilterConfigDiscoveryTest, RejectedSharedNetworkFilterChangeKeepsLastAccept
       if (reject && ++rejected_attempts % 2 == 0) {
         return reject();
       }
-      return [&, value = dynamic_cast<const Protobuf::StringValue&>(message).value()](
+      return [&, value = Protobuf::DynamicCastMessage<Protobuf::StringValue>(message).value()](
                  Network::FilterManager&) { active_value = value; };
     };
     test.setup(true, true);

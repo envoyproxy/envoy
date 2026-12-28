@@ -66,6 +66,34 @@
 
 namespace Envoy {
 namespace Router {
+
+const std::string& RouteConfigBuildContext::storeClusterName(absl::string_view cluster_name) {
+  if (cluster_name.empty()) {
+    return EMPTY_STRING;
+  }
+  if (const auto it = cluster_name_index_.find(cluster_name); it != cluster_name_index_.end()) {
+    return *it->second;
+  }
+  const std::string& stored = common_config_.addClusterNameToPool(cluster_name);
+  cluster_name_index_.emplace(stored, &stored);
+  return stored;
+}
+
+absl::StatusOr<RetryPolicyConstSharedPtr> RouteConfigBuildContext::getOrCreateRetryPolicy(
+    const envoy::config::route::v3::RetryPolicy& retry_policy,
+    ProtobufMessage::ValidationVisitor& validation_visitor,
+    Server::Configuration::CommonFactoryContext& factory_context) {
+  std::string key = MessageUtil::serializeDeterministically(retry_policy);
+  if (const auto it = retry_policy_cache_.find(key); it != retry_policy_cache_.end()) {
+    return it->second;
+  }
+  auto policy_or_error = RetryPolicyImpl::create(retry_policy, validation_visitor, factory_context);
+  RETURN_IF_NOT_OK_REF(policy_or_error.status());
+  RetryPolicyConstSharedPtr policy = std::move(policy_or_error.value());
+  retry_policy_cache_.emplace(std::move(key), policy);
+  return policy;
+}
+
 class RouteCreator {
 public:
   static absl::StatusOr<RouteEntryImplBaseConstSharedPtr>
@@ -73,34 +101,38 @@ public:
                          const CommonVirtualHostSharedPtr& vhost,
                          Server::Configuration::ServerFactoryContext& factory_context,
                          ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-                         bool validate_clusters) {
+                         bool validate_clusters, RouteConfigBuildContext& build_context) {
 
     absl::Status creation_status = absl::OkStatus();
     RouteEntryImplBaseConstSharedPtr route;
     switch (route_config.match().path_specifier_case()) {
     case envoy::config::route::v3::RouteMatch::PathSpecifierCase::kPrefix:
-      route = std::make_shared<PrefixRouteEntryImpl>(vhost, route_config, factory_context,
-                                                     validator, init_manager, creation_status);
+      route =
+          std::make_shared<PrefixRouteEntryImpl>(vhost, route_config, factory_context, validator,
+                                                 init_manager, build_context, creation_status);
       break;
     case envoy::config::route::v3::RouteMatch::PathSpecifierCase::kPath:
       route = std::make_shared<PathRouteEntryImpl>(vhost, route_config, factory_context, validator,
-                                                   init_manager, creation_status);
+                                                   init_manager, build_context, creation_status);
       break;
     case envoy::config::route::v3::RouteMatch::PathSpecifierCase::kSafeRegex:
       route = std::make_shared<RegexRouteEntryImpl>(vhost, route_config, factory_context, validator,
-                                                    init_manager, creation_status);
+                                                    init_manager, build_context, creation_status);
       break;
     case envoy::config::route::v3::RouteMatch::PathSpecifierCase::kConnectMatcher:
-      route = std::make_shared<ConnectRouteEntryImpl>(vhost, route_config, factory_context,
-                                                      validator, init_manager, creation_status);
+      route =
+          std::make_shared<ConnectRouteEntryImpl>(vhost, route_config, factory_context, validator,
+                                                  init_manager, build_context, creation_status);
       break;
     case envoy::config::route::v3::RouteMatch::PathSpecifierCase::kPathSeparatedPrefix:
       route = std::make_shared<PathSeparatedPrefixRouteEntryImpl>(
-          vhost, route_config, factory_context, validator, init_manager, creation_status);
+          vhost, route_config, factory_context, validator, init_manager, build_context,
+          creation_status);
       break;
     case envoy::config::route::v3::RouteMatch::PathSpecifierCase::kPathMatchPolicy:
       route = std::make_shared<UriTemplateMatcherRouteEntryImpl>(
-          vhost, route_config, factory_context, validator, init_manager, creation_status);
+          vhost, route_config, factory_context, validator, init_manager, build_context,
+          creation_status);
       break;
     case envoy::config::route::v3::RouteMatch::PathSpecifierCase::PATH_SPECIFIER_NOT_SET:
       break; // return the error below.
@@ -168,8 +200,9 @@ RouteBuilderImpl::build(const envoy::config::route::v3::Route& route, bool valid
   absl::StatusOr<RouteEntryImplBaseConstSharedPtr> route_or_error =
       absl::InvalidArgumentError("unreachable");
   TRY_ASSERT_MAIN_THREAD {
-    route_or_error = RouteCreator::createAndValidateRoute(
-        route, vhost_, factory_context_, validator_, init_manager_, validate_clusters);
+    route_or_error =
+        RouteCreator::createAndValidateRoute(route, vhost_, factory_context_, validator_,
+                                             init_manager_, validate_clusters, build_context_);
   }
   END_TRY
   CATCH(const EnvoyException& e, { route_or_error = absl::InvalidArgumentError(e.what()); });
@@ -547,8 +580,11 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
                                        const envoy::config::route::v3::Route& route,
                                        Server::Configuration::ServerFactoryContext& factory_context,
                                        ProtobufMessage::ValidationVisitor& validator,
-                                       Init::Manager& init_manager, absl::Status& creation_status)
-    : vhost_(vhost), cluster_name_(route.route().cluster()), route_name_(route.name()),
+                                       Init::Manager& init_manager,
+                                       RouteConfigBuildContext& build_context,
+                                       absl::Status& creation_status)
+    : vhost_(vhost), cluster_name_(build_context.storeClusterName(route.route().cluster())),
+      route_name_(route.name()),
       timeout_(PROTOBUF_GET_MS_OR_DEFAULT(route.route(), timeout, DEFAULT_ROUTE_TIMEOUT_MS)),
       idle_timeout_(PROTOBUF_GET_MS_OR_DEFAULT(route.route(), idle_timeout, 0)),
       request_body_buffer_limit_(getRequestBodyBufferLimit(vhost, route)),
@@ -655,8 +691,8 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
   SET_AND_RETURN_IF_NOT_OK(config_or_error.status(), creation_status);
   per_filter_configs_ = std::move(config_or_error.value());
 
-  auto policy_or_error =
-      buildRetryPolicy(vhost->retryPolicy(), route.route(), validator, factory_context);
+  auto policy_or_error = buildRetryPolicy(vhost->retryPolicy(), route.route(), validator,
+                                          factory_context, build_context);
   SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);
   retry_policy_ = policy_or_error.value() != nullptr ? std::move(policy_or_error.value())
                                                      : RetryPolicyImpl::DefaultRetryPolicy;
@@ -923,7 +959,7 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
   }
 
   if (!route.route_specifiers().empty()) {
-    RouteBuilderImpl route_builder(vhost, factory_context, validator, init_manager);
+    RouteBuilderImpl route_builder(vhost, factory_context, validator, init_manager, build_context);
     RouteSpecifierFactoryContextImpl specifier_context(factory_context, route_builder);
     auto route_specifiers_or_error =
         createRouteSpecifiers(route.route_specifiers(), specifier_context);
@@ -1362,11 +1398,12 @@ std::unique_ptr<HedgePolicyImpl> RouteEntryImplBase::buildHedgePolicy(
   return nullptr;
 }
 
-absl::StatusOr<RetryPolicyConstSharedPtr> RouteEntryImplBase::buildRetryPolicy(
-    const RetryPolicyConstSharedPtr& vhost_retry_policy,
-    const envoy::config::route::v3::RouteAction& route_config,
-    ProtobufMessage::ValidationVisitor& validation_visitor,
-    Server::Configuration::CommonFactoryContext& factory_context) const {
+absl::StatusOr<RetryPolicyConstSharedPtr>
+RouteEntryImplBase::buildRetryPolicy(const RetryPolicyConstSharedPtr& vhost_retry_policy,
+                                     const envoy::config::route::v3::RouteAction& route_config,
+                                     ProtobufMessage::ValidationVisitor& validation_visitor,
+                                     Server::Configuration::CommonFactoryContext& factory_context,
+                                     RouteConfigBuildContext& build_context) const {
   if (route_config.has_retry_policy() && route_config.has_retry_policy_typed_config()) {
     return absl::InvalidArgumentError(
         "Cannot set both retry_policy and retry_policy_typed_config in RouteAction.");
@@ -1377,8 +1414,8 @@ absl::StatusOr<RetryPolicyConstSharedPtr> RouteEntryImplBase::buildRetryPolicy(
                                                   validation_visitor, factory_context);
   }
   if (route_config.has_retry_policy()) {
-    return RetryPolicyImpl::create(route_config.retry_policy(), validation_visitor,
-                                   factory_context);
+    return build_context.getOrCreateRetryPolicy(route_config.retry_policy(), validation_visitor,
+                                                factory_context);
   }
 
   // If not, we fallback to the virtual host policy if there is one. Note the
@@ -1596,8 +1633,9 @@ UriTemplateMatcherRouteEntryImpl::UriTemplateMatcherRouteEntryImpl(
     const CommonVirtualHostSharedPtr& vhost, const envoy::config::route::v3::Route& route,
     Server::Configuration::ServerFactoryContext& factory_context,
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-    absl::Status& creation_status)
-    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
+    RouteConfigBuildContext& build_context, absl::Status& creation_status)
+    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, build_context,
+                         creation_status),
       uri_template_(pathMatcher()->uriTemplate()) {};
 
 void UriTemplateMatcherRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
@@ -1626,8 +1664,9 @@ PrefixRouteEntryImpl::PrefixRouteEntryImpl(
     const CommonVirtualHostSharedPtr& vhost, const envoy::config::route::v3::Route& route,
     Server::Configuration::ServerFactoryContext& factory_context,
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-    absl::Status& creation_status)
-    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
+    RouteConfigBuildContext& build_context, absl::Status& creation_status)
+    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, build_context,
+                         creation_status),
       prefix_(route.match().prefix()) {}
 
 void PrefixRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
@@ -1657,8 +1696,11 @@ PathRouteEntryImpl::PathRouteEntryImpl(const CommonVirtualHostSharedPtr& vhost,
                                        const envoy::config::route::v3::Route& route,
                                        Server::Configuration::ServerFactoryContext& factory_context,
                                        ProtobufMessage::ValidationVisitor& validator,
-                                       Init::Manager& init_manager, absl::Status& creation_status)
-    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
+                                       Init::Manager& init_manager,
+                                       RouteConfigBuildContext& build_context,
+                                       absl::Status& creation_status)
+    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, build_context,
+                         creation_status),
       path_(route.match().path()) {}
 
 void PathRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
@@ -1688,8 +1730,9 @@ RegexRouteEntryImpl::RegexRouteEntryImpl(
     const CommonVirtualHostSharedPtr& vhost, const envoy::config::route::v3::Route& route,
     Server::Configuration::ServerFactoryContext& factory_context,
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-    absl::Status& creation_status)
-    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
+    RouteConfigBuildContext& build_context, absl::Status& creation_status)
+    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, build_context,
+                         creation_status),
       path_matcher_(
           Matchers::PathMatcher::createSafeRegex(route.match().safe_regex(), factory_context)) {
   ASSERT(route.match().path_specifier_case() ==
@@ -1730,8 +1773,9 @@ ConnectRouteEntryImpl::ConnectRouteEntryImpl(
     const CommonVirtualHostSharedPtr& vhost, const envoy::config::route::v3::Route& route,
     Server::Configuration::ServerFactoryContext& factory_context,
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-    absl::Status& creation_status)
-    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status) {}
+    RouteConfigBuildContext& build_context, absl::Status& creation_status)
+    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, build_context,
+                         creation_status) {}
 
 void ConnectRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
                                               bool insert_envoy_original_path) const {
@@ -1763,8 +1807,9 @@ PathSeparatedPrefixRouteEntryImpl::PathSeparatedPrefixRouteEntryImpl(
     const CommonVirtualHostSharedPtr& vhost, const envoy::config::route::v3::Route& route,
     Server::Configuration::ServerFactoryContext& factory_context,
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-    absl::Status& creation_status)
-    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
+    RouteConfigBuildContext& build_context, absl::Status& creation_status)
+    : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, build_context,
+                         creation_status),
       path_separated_prefix_(route.match().path_separated_prefix()) {}
 
 void PathSeparatedPrefixRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
@@ -1799,7 +1844,7 @@ CommonVirtualHostImpl::CommonVirtualHostImpl(
     const CommonConfigSharedPtr& global_route_config,
     Server::Configuration::ServerFactoryContext& factory_context, Stats::ScopeSharedPtr scope,
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
-    absl::Status& creation_status)
+    RouteConfigBuildContext& build_context, absl::Status& creation_status)
     : name_(virtual_host.name()),
       stat_name_storage_(virtual_host.name(), factory_context.scope().symbolTable()),
       stats_scope_(std::move(scope)), global_route_config_(global_route_config),
@@ -1842,8 +1887,8 @@ CommonVirtualHostImpl::CommonVirtualHostImpl(
     SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);
     retry_policy_ = std::move(policy_or_error.value());
   } else if (virtual_host.has_retry_policy()) {
-    auto policy_or_error =
-        RetryPolicyImpl::create(virtual_host.retry_policy(), validator, factory_context);
+    auto policy_or_error = build_context.getOrCreateRetryPolicy(virtual_host.retry_policy(),
+                                                                validator, factory_context);
     SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);
     retry_policy_ = std::move(policy_or_error.value());
   }
@@ -1986,15 +2031,17 @@ const Envoy::Config::TypedMetadata& CommonVirtualHostImpl::typedMetadata() const
   return DefaultRouteMetadataPack::get().typed_metadata_;
 }
 
-absl::StatusOr<std::shared_ptr<CommonVirtualHostImpl>> CommonVirtualHostImpl::create(
-    const envoy::config::route::v3::VirtualHost& virtual_host,
-    const CommonConfigSharedPtr& global_route_config,
-    Server::Configuration::ServerFactoryContext& factory_context, Stats::ScopeSharedPtr scope,
-    ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager) {
+absl::StatusOr<std::shared_ptr<CommonVirtualHostImpl>>
+CommonVirtualHostImpl::create(const envoy::config::route::v3::VirtualHost& virtual_host,
+                              const CommonConfigSharedPtr& global_route_config,
+                              Server::Configuration::ServerFactoryContext& factory_context,
+                              Stats::ScopeSharedPtr scope,
+                              ProtobufMessage::ValidationVisitor& validator,
+                              Init::Manager& init_manager, RouteConfigBuildContext& build_context) {
   absl::Status creation_status = absl::OkStatus();
-  auto ret = std::shared_ptr<CommonVirtualHostImpl>(
-      new CommonVirtualHostImpl(virtual_host, global_route_config, factory_context,
-                                std::move(scope), validator, init_manager, creation_status));
+  auto ret = std::shared_ptr<CommonVirtualHostImpl>(new CommonVirtualHostImpl(
+      virtual_host, global_route_config, factory_context, std::move(scope), validator, init_manager,
+      build_context, creation_status));
   RETURN_IF_NOT_OK(creation_status);
   return ret;
 }
@@ -2005,11 +2052,12 @@ VirtualHostImpl::VirtualHostImpl(const envoy::config::route::v3::VirtualHost& vi
                                  Stats::ScopeSharedPtr scope,
                                  ProtobufMessage::ValidationVisitor& validator,
                                  Init::Manager& init_manager, bool validate_clusters,
+                                 RouteConfigBuildContext& build_context,
                                  absl::Status& creation_status) {
 
   auto host_or_error =
       CommonVirtualHostImpl::create(virtual_host, global_route_config, factory_context,
-                                    std::move(scope), validator, init_manager);
+                                    std::move(scope), validator, init_manager, build_context);
   SET_AND_RETURN_IF_NOT_OK(host_or_error.status(), creation_status);
   shared_virtual_host_ = std::move(host_or_error.value());
 
@@ -2028,7 +2076,7 @@ VirtualHostImpl::VirtualHostImpl(const envoy::config::route::v3::VirtualHost& vi
   ssl_redirect_route_ = std::make_shared<SslRedirectRoute>(shared_virtual_host_);
 
   if (virtual_host.has_matcher()) {
-    RouteActionContext context{shared_virtual_host_, factory_context, init_manager};
+    RouteActionContext context{shared_virtual_host_, factory_context, init_manager, build_context};
     RouteActionValidationVisitor validation_visitor;
     Matcher::MatchTreeFactory<Http::HttpMatchingData, RouteActionContext> factory(
         context, factory_context, validation_visitor);
@@ -2046,13 +2094,15 @@ VirtualHostImpl::VirtualHostImpl(const envoy::config::route::v3::VirtualHost& vi
     routes_.reserve(virtual_host.routes().size());
     for (const auto& route : virtual_host.routes()) {
       auto route_or_error = RouteCreator::createAndValidateRoute(
-          route, shared_virtual_host_, factory_context, validator, init_manager, validate_clusters);
+          route, shared_virtual_host_, factory_context, validator, init_manager, validate_clusters,
+          build_context);
       SET_AND_RETURN_IF_NOT_OK(route_or_error.status(), creation_status);
       routes_.emplace_back(route_or_error.value());
     }
   }
 
-  RouteBuilderImpl route_builder(shared_virtual_host_, factory_context, validator, init_manager);
+  RouteBuilderImpl route_builder(shared_virtual_host_, factory_context, validator, init_manager,
+                                 build_context);
   RouteSpecifierFactoryContextImpl specifier_context(factory_context, route_builder);
   auto route_specifiers_or_error =
       createRouteSpecifiers(virtual_host.route_specifiers(), specifier_context);
@@ -2234,10 +2284,12 @@ RouteMatcher::RouteMatcher(const envoy::config::route::v3::RouteConfiguration& r
       vhost_scope_(factory_context.scope().scopeFromStatName(Stats::StatName())),
       ignore_port_in_host_matching_(route_config.ignore_port_in_host_matching()),
       vhost_header_(route_config.vhost_header()) {
+  ASSERT(global_route_config != nullptr);
+  RouteConfigBuildContext build_context(*global_route_config);
   for (const auto& virtual_host_config : route_config.virtual_hosts()) {
     VirtualHostImplSharedPtr virtual_host = std::make_shared<VirtualHostImpl>(
         virtual_host_config, global_route_config, factory_context, vhost_scope_, validator,
-        init_manager, validate_clusters, creation_status);
+        init_manager, validate_clusters, build_context, creation_status);
     SET_AND_RETURN_IF_NOT_OK(creation_status, creation_status);
     for (const std::string& domain_name : virtual_host_config.domains()) {
       const Http::LowerCaseString lower_case_domain_name(domain_name);
@@ -2574,7 +2626,8 @@ RouteMatchActionFactory::createAction(const Protobuf::Message& config, RouteActi
                                                                                validation_visitor);
   auto route = THROW_OR_RETURN_VALUE(
       RouteCreator::createAndValidateRoute(route_config, context.vhost, context.factory_context,
-                                           validation_visitor, context.init_manager, false),
+                                           validation_visitor, context.init_manager, false,
+                                           context.build_context),
       RouteEntryImplBaseConstSharedPtr);
   return route;
 }
@@ -2592,7 +2645,8 @@ RouteListMatchActionFactory::createAction(const Protobuf::Message& config,
   for (const auto& route : route_config.routes()) {
     routes.emplace_back(THROW_OR_RETURN_VALUE(
         RouteCreator::createAndValidateRoute(route, context.vhost, context.factory_context,
-                                             validation_visitor, context.init_manager, false),
+                                             validation_visitor, context.init_manager, false,
+                                             context.build_context),
         RouteEntryImplBaseConstSharedPtr));
   }
   return std::make_shared<RouteListMatchAction>(std::move(routes));

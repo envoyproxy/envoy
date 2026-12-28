@@ -112,6 +112,10 @@ public:
   void updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md, uint8_t hash_buffer[EVP_MAX_MD_SIZE],
                                 unsigned hash_length) override;
 
+  // The module's answer can change over time, or depend on the server name and the filter state of
+  // the connection, and a resumed downstream session does not ask the module again.
+  bool supportsSessionResumption() const override { return false; }
+
   std::optional<uint32_t> daysUntilFirstCertExpires() const override;
   std::string getCaFileName() const override;
   std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const override;

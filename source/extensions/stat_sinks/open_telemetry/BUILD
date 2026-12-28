@@ -92,6 +92,7 @@ envoy_cc_extension(
         ":open_telemetry_lib",
         ":open_telemetry_proto_descriptors_lib",
         "//envoy/registry",
+        "//source/common/grpc:common_lib",
         "//source/server:configuration_lib",
     ],
 )

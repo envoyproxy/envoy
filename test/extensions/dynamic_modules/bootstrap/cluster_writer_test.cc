@@ -523,6 +523,70 @@ TEST_F(ClusterWriterTest, WriteThatThrowsAfterReplacingTheClusterKeepsIt) {
   runApplyPass();
 }
 
+// A non-Envoy exception from the cluster manager is a bug, which debug builds crash on. Release
+// builds fail the write, keep the exception's text from the module and apply the next write.
+TEST_F(ClusterWriterTest, WriteThatThrowsANonEnvoyExceptionIsABugAndFails) {
+  createInitializedWriter();
+  EXPECT_CALL(context_.cluster_manager_, hasCluster(absl::string_view("writer.a")))
+      .WillRepeatedly(Return(false));
+  const uint64_t standard_id = write("writer.a");
+  EXPECT_CALL(context_.cluster_manager_, addOrUpdateCluster(_, "v1", true))
+      .WillRepeatedly(Invoke([](const envoy::config::cluster::v3::Cluster&, absl::string_view,
+                                bool) -> absl::StatusOr<bool> {
+        throw std::runtime_error("cluster factory failure");
+      }));
+  EXPECT_ENVOY_BUG(runApplyPass(),
+                   "the manager of writer.a threw a non-Envoy exception: cluster factory failure");
+#ifdef NDEBUG
+  std::vector<Outcome> outcomes = deliveredOutcomes();
+  ASSERT_EQ(1, outcomes.size());
+  EXPECT_THAT(outcomes[0], IsOutcome(standard_id, Failed));
+  EXPECT_EQ("the cluster manager rejected cluster writer.a", outcomes[0].error_details);
+
+  const uint64_t unknown_id = write("writer.a", "v2");
+  EXPECT_CALL(context_.cluster_manager_, addOrUpdateCluster(_, "v2", true))
+      .WillRepeatedly(Invoke([](const envoy::config::cluster::v3::Cluster&, absl::string_view,
+                                bool) -> absl::StatusOr<bool> { throw 42; }));
+  EXPECT_ENVOY_BUG(runApplyPass(), "the manager of writer.a threw an unknown exception");
+  outcomes = deliveredOutcomes();
+  ASSERT_EQ(1, outcomes.size());
+  EXPECT_THAT(outcomes[0], IsOutcome(unknown_id, Failed));
+  EXPECT_EQ(2, counter("update_failed"));
+  EXPECT_EQ(0, gauge("clusters_owned"));
+
+  // The writer applies the next write.
+  const uint64_t next_id = write("writer.a", "v3");
+  EXPECT_CALL(context_.cluster_manager_, addOrUpdateCluster(_, "v3", true)).WillOnce(Return(false));
+  runApplyPass();
+  EXPECT_THAT(deliveredOutcomes(), testing::ElementsAre(IsOutcome(next_id, Active)));
+#else
+  (void)standard_id;
+#endif
+}
+
+TEST_F(ClusterWriterTest, WriteThatThrowsAnUnknownExceptionIsABug) {
+  createInitializedWriter();
+  EXPECT_CALL(context_.cluster_manager_, hasCluster(absl::string_view("writer.a")))
+      .WillRepeatedly(Return(false));
+  write("writer.a");
+  EXPECT_CALL(context_.cluster_manager_, addOrUpdateCluster(_, "v1", true))
+      .WillRepeatedly(Invoke([](const envoy::config::cluster::v3::Cluster&, absl::string_view,
+                                bool) -> absl::StatusOr<bool> { throw 42; }));
+  EXPECT_ENVOY_BUG(runApplyPass(), "the manager of writer.a threw an unknown exception");
+}
+
+// Running out of memory still crashes, as everywhere else in Envoy.
+TEST_F(ClusterWriterTest, WriteThatRunsOutOfMemoryCrashes) {
+  createInitializedWriter();
+  EXPECT_CALL(context_.cluster_manager_, hasCluster(absl::string_view("writer.a")))
+      .WillRepeatedly(Return(false));
+  write("writer.a");
+  EXPECT_CALL(context_.cluster_manager_, addOrUpdateCluster(_, "v1", true))
+      .WillRepeatedly(Invoke([](const envoy::config::cluster::v3::Cluster&, absl::string_view,
+                                bool) -> absl::StatusOr<bool> { throw std::bad_alloc(); }));
+  EXPECT_DEATH(runApplyPass(), "out of memory while applying a bootstrap writer's write");
+}
+
 TEST_F(ClusterWriterTest, WriteThatThrowsAfterActivatingTheClusterSupersedesTheWarmingWrite) {
   createInitializedWriter();
   const uint64_t first_update_id = write("writer.a");

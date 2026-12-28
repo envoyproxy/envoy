@@ -78,6 +78,8 @@ test_program(name = "no_http_filter_per_route_config_new")
 
 test_program(name = "no_http_filter_per_route_config_destroy")
 
+test_program(name = "http_per_route_config_destroy_callback")
+
 test_program(name = "no_http_config_destroy")
 
 test_program(name = "no_http_filter_new")
@@ -339,6 +341,8 @@ test_program(name = "matcher_string_input_missing_get")
 test_program(name = "matcher_lifecycle_counter")
 
 test_program(name = "cert_validator_no_op")
+
+test_program(name = "cert_validator_accept_once")
 
 test_program(name = "cert_validator_fail")
 

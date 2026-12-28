@@ -529,8 +529,10 @@ void InstanceImpl::ThreadLocalPool::onRequestCompleted() {
   ASSERT(!pending_requests_.empty());
 
   // The response we got might not be in order, so flush out what we can. (A new response may
-  // unlock several out of order responses).
-  while (!pending_requests_.empty() && !pending_requests_.front().request_handler_) {
+  // unlock several out of order responses). A request that waits for the DNS lookup of its
+  // redirection target is still outstanding.
+  while (!pending_requests_.empty() && !pending_requests_.front().request_handler_ &&
+         !pending_requests_.front().cache_load_handle_) {
     pending_requests_.pop_front();
   }
 }
@@ -566,13 +568,17 @@ InstanceImpl::PendingRequest::PendingRequest(InstanceImpl::ThreadLocalPool& pare
       pool_callbacks_(pool_callbacks), host_(host) {}
 
 InstanceImpl::PendingRequest::~PendingRequest() {
+  // A request that waits for the DNS lookup of its redirection target is still outstanding.
+  const bool outstanding = request_handler_ != nullptr || cache_load_handle_ != nullptr;
   cache_load_handle_.reset();
 
   if (request_handler_) {
     request_handler_->cancel();
     request_handler_ = nullptr;
-    // If we have to cancel the request on the client, then we'll treat this as failure for pool
-    // callback
+  }
+  if (outstanding) {
+    // If we have to cancel the request on the client or its DNS lookup, then we'll treat this as
+    // failure for pool callback
     pool_callbacks_.onFailure();
   }
 }
@@ -620,6 +626,8 @@ void InstanceImpl::PendingRequest::onRedirection(Common::Redis::RespValuePtr&& v
   }
   case Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Loading:
     ASSERT(cache_load_handle_ != nullptr);
+    // The client has already released the request that received the redirection.
+    request_handler_ = nullptr;
     return;
   case Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Overflow:
     ASSERT(cache_load_handle_ == nullptr);
@@ -681,8 +689,12 @@ void InstanceImpl::PendingRequest::doRedirection(Common::Redis::RespValuePtr&& v
 }
 
 void InstanceImpl::PendingRequest::cancel() {
-  request_handler_->cancel();
-  request_handler_ = nullptr;
+  if (request_handler_) {
+    request_handler_->cancel();
+    request_handler_ = nullptr;
+  }
+  // Cancels the DNS lookup of the redirection target, if there is one.
+  cache_load_handle_.reset();
   parent_.onRequestCompleted();
 }
 

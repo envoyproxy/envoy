@@ -155,7 +155,7 @@ message EnvironmentVariables {
 }
 
 // Base Configuration for Wasm Plugins e.g. filters and services.
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message PluginConfig {
   // A unique name for a filters/services in a VM for use in identifying the filter/service if
   // multiple filters/services are handled by the same ``vm_id`` and ``root_id`` and for
@@ -210,6 +210,26 @@ message PluginConfig {
   // Whether or not to allow plugin onRequestHeaders and onResponseHeaders callbacks to return
   // FilterHeadersStatus::StopIteration.
   google.protobuf.BoolValue allow_on_headers_stop_iteration = 9;
+
+  // Whether to emit a tracing span for each HTTP call and gRPC call (``proxy_http_call`` and
+  // ``proxy_grpc_call``) made by an HTTP filter while processing a request. gRPC streams
+  // (``proxy_grpc_stream``) are not traced. The span is a child of the active span of the request, and the
+  // trace context is propagated to the upstream of the call. Calls made outside of a request, for
+  // example from the root context, are never traced.
+  //
+  // Defaults to ``true``. If set to ``false``, the span is not exported, but the trace context is
+  // still propagated to the upstream.
+  //
+  // .. note::
+  //   The span is suppressed by marking it as not sampled. With tracers that store the sampling
+  //   decision for the whole trace rather than per span, such as the Datadog tracer, this also
+  //   changes the sampling decision of the rest of the trace. Do not set this field to ``false``
+  //   with such tracers if the request trace must still be exported.
+  //
+  // For traced gRPC calls, the trace context headers supplied by the plugin in the
+  // initial metadata are dropped when Envoy injects a header of the same name. Any other headers or
+  // initial metadata supplied by the plugin are preserved.
+  google.protobuf.BoolValue emit_client_span = 10;
 }
 
 // WasmService is configured as a built-in ``envoy.wasm_service`` :ref:`WasmService

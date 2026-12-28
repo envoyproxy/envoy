@@ -44,6 +44,7 @@ Extensions
   path/rewrite/path_rewriter
   quic/quic_extensions
   descriptors/descriptors
+  rate_limit_response_consumers/rate_limit_response_consumers
   rbac/rbac
   rbac/matchers
   request_id/request_id

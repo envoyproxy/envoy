@@ -652,9 +652,11 @@ case $CI_TARGET in
             "${BAZEL_BUILD_OPTIONS[@]}"
             --test_arg=--gtest_filter="$ENVOY_DEFLAKE_TEST"
             --runs_per_test="${ENVOY_DEFLAKE_RUNS}"
-            --test_arg=--
-            --test_arg="-l trace"
             --cache_test_results=no)
+        # The extra arguments are passed on to the child of a death test, which rejects them.
+        if [[ "${ENVOY_DEFLAKE_TRACE:-true}" != "false" ]]; then
+            _BAZEL_ARGS+=(--test_arg=-- --test_arg="-l trace")
+        fi
         if [[ -n "$ENVOY_DEFLAKE_JOBS" ]]; then
             _BAZEL_ARGS+=(--jobs="$ENVOY_DEFLAKE_JOBS")
         fi
@@ -703,6 +705,22 @@ case $CI_TARGET in
               --repository="envoy" \
               --output="${ENVOY_SRCDIR}/clang-tidy-fixes.yaml" \
               "${CLANG_TIDY_TARGETS[@]}"
+        ;;
+
+    bpf)
+        # Tests that load eBPF programs. They are tagged `manual`, as they need a container with the
+        # privileges: `ENVOY_DOCKER_BPF=1 ./ci/run_envoy_docker.sh ./ci/do_ci.sh bpf`
+        #
+        # Remote execution doesn't allow `CAP_BPF`, so the tests run here, and only the build is
+        # remote. Its options are those of the release tests, to share their cache.
+        bazel_with_collection test \
+            "${BAZEL_BUILD_OPTIONS[@]}" \
+            --stripopt=--strip-all \
+            -c opt \
+            --strategy=TestRunner=local \
+            --test_env=ENVOY_BPF_REQUIRED=1 \
+            --test_env=ENVOY_TEST_BPFFS=/bpffs \
+            //test/common/bpf:bpf_environment_test
         ;;
 
     clean|expunge)

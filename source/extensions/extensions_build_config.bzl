@@ -444,8 +444,15 @@ EXTENSIONS = {
     # Rate limit descriptors
     #
 
+    "envoy.rate_limit_descriptors.ai_routes":           "//source/extensions/rate_limit_descriptors/ai_routes:config",
     "envoy.rate_limit_descriptors.expr":                "//source/extensions/rate_limit_descriptors/expr:config",
-    "envoy.rate_limit_descriptors.jwt_claim":            "//source/extensions/rate_limit_descriptors/jwt_claim:config",
+    "envoy.rate_limit_descriptors.jwt_claim":           "//source/extensions/rate_limit_descriptors/jwt_claim:config",
+
+    #
+    # Rate limit response consumers
+    #
+
+    "envoy.rate_limit_response_consumers.ai_routes":    "//source/extensions/rate_limit_response_consumers/ai_routes:config",
 
     #
     # IO socket

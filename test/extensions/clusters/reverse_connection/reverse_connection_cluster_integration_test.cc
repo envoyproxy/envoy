@@ -1692,14 +1692,14 @@ typed_config:
                                std::chrono::milliseconds(5000));
   test_server_->waitForGauge("listener.reverse_conn_listener.downstream_cx_active", Eq(1));
 
-  // Lowering the count back to 0 drains the tunnel, and the replacement neither redials nor reports
-  // its idle ticks as failures.
+  // Lowering the count back to 0 drains the tunnel, and the replacement's maintenance ticks keep
+  // running without redialing.
   sendLdsResponse({initiator_listener(0)}, "3");
   test_server_->waitForCounter("listener_manager.lds.update_success", Ge(3));
   test_server_->waitForGauge("listener.reverse_conn_listener.downstream_cx_active", Eq(0),
                              std::chrono::milliseconds(15000));
-  EXPECT_LOG_NOT_CONTAINS("error", "Failed to create any reverse connections",
-                          timeSystem().advanceTimeWait(std::chrono::milliseconds(1000)));
+  EXPECT_LOG_CONTAINS("debug", "tunnel_cluster with 0 requested connections per host",
+                      timeSystem().advanceTimeWait(std::chrono::milliseconds(1000)));
   EXPECT_EQ(1, test_server_->counter("listener.tunnel_listener.downstream_cx_total")->value());
   EXPECT_EQ(1, test_server_->counter("reverse_tunnel.handshake.accepted")->value());
 

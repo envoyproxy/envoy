@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package envoy.extensions.rate_limit_response_consumers.ai_routes.v3;
+
+import "google/protobuf/wrappers.proto";
+
+import "xds/annotations/v3/status.proto";
+
+import "udpa/annotations/status.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.rate_limit_response_consumers.ai_routes.v3";
+option java_outer_classname = "AiRoutesProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/rate_limit_response_consumers/ai_routes/v3;ai_routesv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+option (xds.annotations.v3.file_status).work_in_progress = true;
+
+// [#protodoc-title: AI routes rate limit response consumer]
+// [#extension: envoy.rate_limit_response_consumers.ai_routes]
+
+// This response consumer maps per-descriptor rate limit statuses onto the candidate AI targets in
+// the ``envoy.ai.routes`` filter state.
+// Pair it with a filter that evaluates all candidate descriptors and reports every active limit as
+// a descriptor.
+//
+// When the overall rate limit result is not over limit, the consumer keeps the filter's default
+// decision without writing metadata.
+// When a non-candidate descriptor is over limit, the consumer returns a rejection decision.
+// A descriptor that has zero or duplicate ``target_key`` entries counts as a non-candidate.
+//
+// When candidate descriptors are over limit, the consumer merges those targets with any existing
+// :ref:`RouteQuotaStatus <envoy_v3_api_msg_data.ai.v3.RouteQuotaStatus>` in
+// ``metadata_namespace``.
+// If no candidate remains eligible across the merged set, the consumer returns a rejection
+// decision.
+// Otherwise, it writes the merged status to typed dynamic metadata and allows the request to
+// proceed to the :ref:`Route Selector AI filter
+// <envoy_v3_api_msg_extensions.http.ai_filters.route_selector.v3.RouteSelector>`.
+message AiRoutesConsumer {
+  // This field sets the descriptor key that identifies candidate targets. It must match the
+  // :ref:`target_key
+  // <envoy_v3_api_field_extensions.rate_limit_descriptors.ai_routes.v3.AiRoutesDescriptor.target_key>`
+  // value from the descriptor producer. The key defaults to ``ai_target`` when unset.
+  string target_key = 1;
+
+  // This field sets the metadata namespace where the consumer reads and writes
+  // :ref:`RouteQuotaStatus <envoy_v3_api_msg_data.ai.v3.RouteQuotaStatus>` in typed filter
+  // metadata. The consumer merges newly over-quota targets with any existing status in this
+  // namespace so stacked consumers preserve earlier exclusions. The namespace defaults to
+  // ``envoy.ai.route_quota`` when unset.
+  string metadata_namespace = 2;
+
+  // This field controls whether the consumer lowers the ``x-envoy-max-retries`` header to
+  // ``eligible_count - 1`` when it filters over-quota targets. If you set this field to false,
+  // retries can exceed the eligible list and cause the route selector to return ``503``. This
+  // field defaults to true.
+  google.protobuf.BoolValue update_max_retries = 3;
+}

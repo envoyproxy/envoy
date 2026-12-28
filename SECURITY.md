@@ -481,3 +481,4 @@ and security team to ensure they still qualify for inclusion on the list.
 | Netflix       | Yes      | 07/24       |
 | Slack         | Yes      | 07/24       |
 | Datadog       | Yes      | 07/26       |
+| OpenAI        | Yes      | 12/26       |

@@ -319,6 +319,15 @@ type HttpFilterHandle interface {
 	// need to keep it past the current callback.
 	GetFilterStateTyped(key string) (UnsafeEnvoyBuffer, bool)
 
+	// GetFilterStateFieldString reads a string field without serializing the stream filter state
+	// object. It returns false if the field is unavailable or not a string. Copy the value before
+	// modifying or replacing the object or retaining the value beyond this callback.
+	GetFilterStateFieldString(key, field string) (UnsafeEnvoyBuffer, bool)
+
+	// GetFilterStateFieldInt reads a signed integer field without serializing the stream filter
+	// state object. It returns false if the field is unavailable or not an integer.
+	GetFilterStateFieldInt(key, field string) (int64, bool)
+
 	// HasFilterState checks whether a filter state entry with the given key exists, regardless of
 	// its type. Unlike the getter methods, this does not read or serialize the stored object.
 	HasFilterState(key string) bool

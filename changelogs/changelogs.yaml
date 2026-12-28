@@ -289,5 +289,7 @@ areas:
 
   zipkin:
     title: zipkin
+  zookeeper_proxy:
+    title: zookeeper_proxy
   zstd:
     title: zstd

@@ -46,6 +46,7 @@ checks:
     - check-build-openssl-test-affected
     - check-coverage
     - check-runtime
+    - check-runtime-bpf
     - check-san
     required: true
   macos:
@@ -472,6 +473,21 @@ run:
     - source/server/cgroup_cpu_util.*
     - test/server/*cgroup*
     # this can be switched to always run once related ci lands.
+    push: paths
+  check-runtime-bpf:
+    paths:
+    - .github/config.yml
+    - .github/workflows/_check_runtime.yml
+    - .github/workflows/_run.yml
+    - .github/workflows/envoy-checks.yml
+    - ci/do_ci.sh
+    - ci/docker-compose.yml
+    - ci/run_envoy_docker.sh
+    - source/common/quic/active_quic_listener.*
+    - source/common/quic/*connection_id_generator*
+    - source/extensions/quic/connection_id_generator/**/*
+    - test/common/bpf/**/*
+    - test/extensions/quic/connection_id_generator/**/*
     push: paths
   check-san:
     paths:

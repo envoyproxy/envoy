@@ -26,8 +26,21 @@ load(
 
 WASM_RUNTIME_FLAG = str(Label("@proxy-wasm-cpp-host//bazel:engine"))
 
+# Off-by-default build settings that add extension deps, mapped to their enabled value, so that
+# those deps are attributed. Such deps must be gated on a build setting, not a `--define`.
+OPTIONAL_FEATURE_FLAGS = {
+    str(Label("//bazel:enable_sockmap")): "True",
+}
+
+def with_optional_features(configs):
+    """Enable every optional feature in each of the given configs."""
+    return {
+        name: OPTIONAL_FEATURE_FLAGS | values
+        for name, values in configs.items()
+    }
+
 _envoy_dependency_reachability_rule = dependency_reachability_rule(
-    flags = [WASM_RUNTIME_FLAG],
+    flags = [WASM_RUNTIME_FLAG] + OPTIONAL_FEATURE_FLAGS.keys(),
 )
 
 envoy_dependency_reachability = dependency_reachability_macro(

@@ -213,6 +213,19 @@ SystemTime getExpirationTime(const X509& cert);
 std::optional<std::string> getLastCryptoError();
 
 /**
+ * Adds a field to the digest of a TLS session context ID. With `prefix_type_and_length`, the type
+ * and the length of the field precede its bytes, so that no two different sequences of fields hash
+ * the same bytes.
+ * @param md the digest to update.
+ * @param prefix_type_and_length whether to hash the type and the length of the field.
+ * @param type the type of the field, unique among the fields that the same digest covers.
+ * @param data the bytes of the field.
+ * @param length the number of bytes of the field.
+ */
+void updateDigestForSessionIdField(bssl::ScopedEVP_MD_CTX& md, bool prefix_type_and_length,
+                                   uint8_t type, const void* data, size_t length);
+
+/**
  * Returns error string corresponding error code derived from OpenSSL.
  * @param err error code
  * @return string message corresponding error code.

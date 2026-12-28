@@ -758,6 +758,39 @@ TEST_F(FilterTest, RouteConfigOverrideForwarding) {
   EXPECT_FALSE(request_headers.has("authorization"));
 }
 
+TEST_F(FilterTest, RouteConfigWithoutForwardingKeepsFilterForwarding) {
+  const std::string config_yaml = R"EOF(
+  credentials:
+  - key: key1
+    client: user1
+  key_sources:
+  - header: "Authorization"
+  forwarding:
+    header: "x-client-id"
+    hide_credentials: true
+  )EOF";
+
+  // Per-route config without a forwarding section must not drop the filter-level forwarding.
+  const std::string route_config_yaml = R"EOF(
+  allowed_clients:
+  - user1
+  )EOF";
+
+  setup(config_yaml, route_config_yaml);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":authority", "host"},
+                                                 {":method", "GET"},
+                                                 {":path", "/path"},
+                                                 {"Authorization", "Bearer key1"},
+                                                 {"x-client-id", "admin"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, true));
+  EXPECT_EQ(stats_.counterFromString("stats.api_key_auth.allowed").value(), 1);
+  // Client-supplied identity header is overwritten with the authenticated client.
+  EXPECT_EQ(request_headers.get_("x-client-id"), "user1");
+  // API key is hidden.
+  EXPECT_FALSE(request_headers.has("authorization"));
+}
+
 TEST_F(FilterTest, HideCredentialsNoPathWithQueryKeySource) {
   const std::string config_yaml = R"EOF(
   credentials:

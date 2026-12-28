@@ -212,7 +212,7 @@ Ssl::ConnectionInfoConstSharedPtr MultiConnectionBaseImpl::ssl() const {
 
 Connection::State MultiConnectionBaseImpl::state() const {
   if (!connect_finished_) {
-    ASSERT(connections_[0]->state() == Connection::State::Open);
+    ASSERT(connections_[0]->state() == Connection::State::Open || connections_[0]->connecting());
   }
   return connections_[0]->state();
 }
@@ -344,6 +344,21 @@ std::optional<std::chrono::milliseconds> MultiConnectionBaseImpl::lastRoundTripT
 std::optional<uint64_t> MultiConnectionBaseImpl::congestionWindowInBytes() const {
   // Note, this value changes constantly even within the same connection.
   return connections_[0]->congestionWindowInBytes();
+}
+
+std::optional<uint64_t> MultiConnectionBaseImpl::writeBufferLength() const {
+  if (!connect_finished_) {
+    // As in ConnectionImpl, a closed connection reports nothing, since its deferred writes will
+    // never be sent.
+    if (connections_[0]->state() == Connection::State::Closed) {
+      return {};
+    }
+    // Writes are deferred, so report the deferred write buffer, as aboveHighWatermark() does.
+    return post_connect_state_.write_buffer_.has_value()
+               ? post_connect_state_.write_buffer_.value()->length()
+               : 0;
+  }
+  return connections_[0]->writeBufferLength();
 }
 
 void MultiConnectionBaseImpl::addConnectionCallbacks(ConnectionCallbacks& cb) {
