@@ -87,9 +87,8 @@ private:
  *
  * Uses host-attached atomic ring buffers for RTT sample storage. Envoy records an RTT sample
  * into the host for each attempt of an upstream HTTP request that gets final response headers.
- * Each worker's chooseHost() processes
- * these samples to update EWMA values. Load balancing uses Power of Two Choices
- * algorithm with latency-aware cost function.
+ * Each worker's chooseHost() processes these samples to update EWMA values. Load balancing uses
+ * Power of Two Choices algorithm with latency-aware cost function.
  *
  * Architecture:
  * - Upstream request results record RTT samples in host-attached ring buffers (lock-free)

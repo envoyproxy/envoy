@@ -68,7 +68,9 @@ Peak EWMA works in conjunction with Envoy's health management systems:
 
 * **Health Checking**: Only hosts that pass active health checks are considered for load balancing
 * **Outlier Detection**: Hosts ejected by outlier detection are automatically excluded from selection
-* **Error Handling**: HTTP error responses (4xx/5xx) do not directly affect Peak EWMA routing decisions
+* **Error Handling**: An HTTP error response (4xx/5xx) feeds its latency into the EWMA like any
+  other response, since Peak EWMA ignores its status. Outlier detection can eject a host for 5xx
+  responses but counts a 4xx as a success
 
 For comprehensive host health management, configure Peak EWMA alongside:
 

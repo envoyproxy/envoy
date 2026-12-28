@@ -40,6 +40,7 @@ TEST_F(HostDataTest, UpstreamRequestResultWithoutResponseRecordsNoSample) {
   host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::seconds(15)});
 
   EXPECT_EQ(host_data_.getNewSampleRange().second, 0);
+  EXPECT_EQ(host_data_.getEwmaRtt(), 10.0);
 }
 
 // A response whose latency is not positive, as when the clock did not advance between the request
