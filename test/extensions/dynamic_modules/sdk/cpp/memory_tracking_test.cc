@@ -477,8 +477,9 @@ TEST_F(MemoryTrackingTest, RecurringAllocationOfUpToTwoBatchesStaysInItsSlot) {
   }
 }
 
-// Each return of credit to the pool hands back more than a batch, so a thread that frees many small
-// allocations updates the shared reserved bytes about once per batch freed rather than on every free.
+// A free of at most a batch that trims a slot keeps a batch and hands more than a batch back to the
+// pool, so a thread that frees many small allocations updates the shared reserved bytes about once
+// per batch freed rather than on every free.
 TEST_F(MemoryTrackingTest, SmallFreesReturnCreditToThePoolOncePerBatch) {
   for (const uint64_t limit_bytes : {uint64_t{0}, allocatedBytes() + (16 << 20)}) {
     SCOPED_TRACE(limit_bytes);

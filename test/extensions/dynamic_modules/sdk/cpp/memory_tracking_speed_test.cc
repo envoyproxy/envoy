@@ -55,8 +55,9 @@ void bmTrackedNewDelete(benchmark::State& state) {
 }
 BENCHMARK(bmTrackedNewDelete)->Arg(64)->Arg(4096)->Arg(16384)->ThreadRange(1, 8);
 // A limit of 16 MiB makes a batch 2 KiB, so a slot keeps at most 4 KiB of credit after a free, and
-// an allocation whose usable size is above that, such as one of 16 KiB, takes its credit from the
-// shared pool and its free hands it back, which the default batch of 64 KiB does not.
+// an allocation whose usable size is above that takes its credit from the shared pool and its free
+// hands it back, which the default batch of 64 KiB does not. With glibc malloc, the usable sizes of
+// 4 KiB and 16 KiB are 4104 and 16392 bytes, so both of those cases do.
 BENCHMARK(bmTrackedNewDelete)
     ->Name("bmTrackedNewDeleteUnderLimit")
     ->Arg(64)

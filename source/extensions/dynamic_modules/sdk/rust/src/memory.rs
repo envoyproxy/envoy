@@ -1157,8 +1157,9 @@ mod tests {
         returns += i64::from(now != reserved);
         reserved = now;
       }
-      // Each return to the pool hands back more than a batch, so the frees update the shared
-      // reserved bytes about once per batch freed rather than on every free.
+      // A free of at most a batch that trims a slot keeps a batch and hands more than a batch back
+      // to the pool, so the frees update the shared reserved bytes about once per batch freed
+      // rather than on every free.
       assert!(
         returns * batch <= before - reserved + batch,
         "limit {limit_bytes:?}: {returns} returns of {} bytes",
