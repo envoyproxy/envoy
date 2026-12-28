@@ -352,11 +352,8 @@ An HTTP filter then fails closed as on any other exception, so a request headers
 refusal fails answers with a 500 reply. A refused allocation in a destructor, in a ``noexcept``
 function or on a thread that the module owns terminates the process, so such code does not allocate,
 or allocates only with a ``std::nothrow`` form and checks for null, which the standard containers do
-not do. An early header mutation that a refused allocation interrupts keeps the headers it already
-changed, and the request goes on without its remaining changes. Removing a header allocates nothing
-in the module, so a mutation that replaces headers that later filters trust removes them first and
-then allocates and sets their replacements. The library logs the first refusal under each limit, and
-counts an allocation that the new handler satisfies as no refusal.
+not do. The library logs the first refusal under each limit, and counts an allocation that the new
+handler satisfies as no refusal.
 
 Logging
 ---------------------------
