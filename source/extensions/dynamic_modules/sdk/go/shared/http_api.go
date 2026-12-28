@@ -180,7 +180,7 @@ type HttpFilterFactory interface {
 
 	// OnDestroy is called when the factory is being destroyed. This is a good place to clean up any
 	// resources. This usually happens when the configuration is updated and all existing streams
-	// using this factory are closed.
+	// using this factory are closed. It is called on the main thread.
 	OnDestroy()
 }
 

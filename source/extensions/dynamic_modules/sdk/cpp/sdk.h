@@ -1501,6 +1501,9 @@ public:
 
 class HttpFilterFactory {
 public:
+  /**
+   * Envoy destroys the factory on the main thread.
+   */
   virtual ~HttpFilterFactory();
 
   /**
