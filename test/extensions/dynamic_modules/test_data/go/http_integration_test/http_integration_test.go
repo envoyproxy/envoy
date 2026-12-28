@@ -33,6 +33,7 @@ func init() {
 		"send_response":                &SendResponseConfigFactory{},
 		"http_filter_scheduler":        &HttpFilterSchedulerConfigFactory{},
 		"inject_held_body":             &InjectHeldBodyConfigFactory{},
+		"inject_body_after_headers":    &InjectBodyAfterHeadersConfigFactory{},
 		"span_across_callbacks":        &SpanAcrossCallbacksConfigFactory{},
 		"fake_external_cache":          &FakeExternalCacheConfigFactory{},
 		"stats_callbacks":              &StatsCallbacksConfigFactory{},
@@ -831,6 +832,75 @@ func (p *InjectHeldBodyFilter) OnRequestBody(body shared.BodyBuffer,
 		p.handle.InjectRequestData(held, true)
 	})
 	return shared.BodyStatusStopNoBuffer
+}
+
+// -----------------------------------------------------------------------------
+// InjectBodyAfterHeaders
+// -----------------------------------------------------------------------------
+
+type InjectBodyAfterHeadersConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *InjectBodyAfterHeadersConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	c []byte) (shared.HttpFilterFactory, error) {
+	return &InjectBodyAfterHeadersFilterFactory{}, nil
+}
+
+type InjectBodyAfterHeadersFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+}
+
+func (f *InjectBodyAfterHeadersFilterFactory) Create(h shared.HttpFilterHandle) shared.HttpFilter {
+	return &InjectBodyAfterHeadersFilter{handle: h, droppedInHooks: true}
+}
+
+// The bodies the inject_body_after_headers filter gives a header-only request and response.
+var (
+	injectedRequestBody  = []byte("injected request body")
+	injectedResponseBody = []byte("injected response body")
+)
+
+// InjectBodyAfterHeadersFilter gives a header-only request and a header-only response a body.
+// Each headers hook returns HeadersStatusContinueAndDontEndStream and schedules a function, from
+// which the filter injects the body with the end of the stream. An injection from inside a headers
+// hook has to be dropped, so the filter injects from the functions only when Envoy dropped both.
+type InjectBodyAfterHeadersFilter struct {
+	shared.EmptyHttpFilter
+	handle         shared.HttpFilterHandle
+	droppedInHooks bool
+}
+
+func (p *InjectBodyAfterHeadersFilter) OnRequestHeaders(headers shared.HeaderMap,
+	endOfStream bool) shared.HeadersStatus {
+	if !endOfStream {
+		return shared.HeadersStatusContinue
+	}
+	if p.handle.InjectRequestData(injectedRequestBody, true) {
+		p.droppedInHooks = false
+	}
+	p.handle.GetScheduler().Schedule(func() {
+		if p.droppedInHooks {
+			p.handle.InjectRequestData(injectedRequestBody, true)
+		}
+	})
+	return shared.HeadersStatusContinueAndDontEndStream
+}
+
+func (p *InjectBodyAfterHeadersFilter) OnResponseHeaders(headers shared.HeaderMap,
+	endOfStream bool) shared.HeadersStatus {
+	if !endOfStream {
+		return shared.HeadersStatusContinue
+	}
+	if p.handle.InjectResponseData(injectedResponseBody, true) {
+		p.droppedInHooks = false
+	}
+	p.handle.GetScheduler().Schedule(func() {
+		if p.droppedInHooks {
+			p.handle.InjectResponseData(injectedResponseBody, true)
+		}
+	})
+	return shared.HeadersStatusContinueAndDontEndStream
 }
 
 // -----------------------------------------------------------------------------

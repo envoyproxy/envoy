@@ -384,22 +384,24 @@ type HttpFilterHandle interface {
 
 	// InjectRequestData sends the data to the filters after this one as request body, without
 	// Envoy's buffering. endOfStream is true for the data that ends the request. It passes on body
-	// data the request body hook held by returning BodyStatusStopNoBuffer. Trailers cannot follow
-	// injected data, so a plugin that injects the end of the request stops any body or trailers the
-	// request still carries.
+	// data the request body hook held by returning BodyStatusStopNoBuffer, or gives a body to a
+	// header-only request whose headers hook returned HeadersStatusContinueAndDontEndStream.
+	// Trailers cannot follow injected data, so a plugin that injects the end of the request stops
+	// any body or trailers the request still carries.
 	// NOTE: Call it on the worker thread from outside the filter chain, such as from a function
 	// passed to GetScheduler().Schedule or from an HTTP callout callback, never from a goroutine of
 	// its own. Envoy drops a call from inside a request or response headers, body, trailers or
 	// watermark hook of this plugin, a call before the request headers reached this plugin, a call
-	// after the end of the request passed this plugin, a call that ends the request before the body
-	// hook held its last chunk with BodyStatusStopNoBuffer, a call after this plugin sent a local
-	// reply or its own response, and a call from the local reply hook or from or after the stream
-	// complete hook. A plugin whose trailers hook held the trailers may inject data without the end
-	// ahead of them, then continue the request. Envoy does not slow injected request data down when
-	// the upstream backs up, so a plugin bounds the request data it holds and injects. While the
-	// runtime guard filter_manager_per_filter_buffer is off, a later filter that stopped the request
-	// headers and resumes first sends the request on without the data, so a plugin that injects runs
-	// after any filter that stops the request headers. It returns false when Envoy dropped the call.
+	// after the end of the request passed this plugin, a call that ends the request unless the
+	// headers hook returned HeadersStatusContinueAndDontEndStream or the body hook held its last
+	// chunk with BodyStatusStopNoBuffer, a call after this plugin sent a local reply or its own
+	// response, and a call from the local reply hook or from or after the stream complete hook. A
+	// plugin whose trailers hook held the trailers may inject data without the end ahead of them,
+	// then continue the request. Envoy does not slow injected request data down when the upstream
+	// backs up, so a plugin bounds the request data it holds and injects. While the runtime guard
+	// filter_manager_per_filter_buffer is off, a later filter that stopped the request headers and
+	// resumes first sends the request on without the data, so a plugin that injects runs after any
+	// filter that stops the request headers. It returns false when Envoy dropped the call.
 	InjectRequestData(data []byte, endOfStream bool) bool
 
 	// InjectResponseData is the same as InjectRequestData, but it sends response body data to the

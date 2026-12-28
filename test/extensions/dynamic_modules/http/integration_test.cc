@@ -1485,10 +1485,9 @@ TEST_P(DynamicModulesIntegrationTest, ContinueAfterAReplayedBodyStopsAgain) {
 // `ContinueAndDontEndStream`, and a scheduled event injects the body with the end of the stream, so
 // the upstream and the client see the headers without the end of the stream and then the body.
 // Without the injection the upstream never sees the end of the request, and the wait for it fails.
+// Every SDK's test module carries the filter, so this covers each SDK's `ContinueAndDontEndStream`
+// status and its request and response inject calls.
 TEST_P(DynamicModulesIntegrationTest, InjectBodyAfterContinueAndDontEndStream) {
-  if (GetParam() != "rust" && GetParam() != "rust_static") {
-    GTEST_SKIP() << "the inject_body_after_headers filter is only in the rust test module";
-  }
   initializeFilter("inject_body_after_headers");
   codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
 
