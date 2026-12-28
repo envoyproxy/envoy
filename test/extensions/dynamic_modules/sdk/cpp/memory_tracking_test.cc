@@ -502,7 +502,7 @@ TEST_F(MemoryTrackingTest, SmallFreesReturnCreditToThePoolOncePerBatch) {
     }
     EXPECT_GT(returns, 0u);
     EXPECT_LE(returns * batch, before - reserved + batch) << returns << " returns";
-    // Each return hands back a batch and at most one block more, since the slot keeps a batch.
+    // Each return hands back a batch and about one block, since the slot keeps a batch.
     EXPECT_LE(before - reserved, returns * (batch + 128)) << returns << " returns";
   }
 }
@@ -516,7 +516,7 @@ TEST_F(MemoryTrackingTest, LargeFreeKeepsAtMostTwoBatchesInItsSlot) {
   void* memory = ::operator new(4 * batch);
   sink = memory;
   ::operator delete(memory);
-  EXPECT_LE(reservedBytes(), before + 2 * batch);
+  EXPECT_EQ(before + 2 * batch, reservedBytes());
 }
 
 TEST_F(MemoryTrackingTest, CreditStaysBoundedWhenAnotherThreadFrees) {

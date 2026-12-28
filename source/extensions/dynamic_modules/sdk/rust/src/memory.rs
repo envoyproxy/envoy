@@ -1166,7 +1166,7 @@ mod tests {
         "limit {limit_bytes:?}: {returns} returns of {} bytes",
         before - reserved
       );
-      // Each return hands back a batch and at most one block more, since the slot keeps a batch.
+      // Each return hands back a batch and about one block, since the slot keeps a batch.
       assert!(
         before - reserved <= returns * (batch + 128),
         "limit {limit_bytes:?}: {returns} returns of {} bytes",
