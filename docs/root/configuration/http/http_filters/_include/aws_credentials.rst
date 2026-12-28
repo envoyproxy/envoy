@@ -8,9 +8,12 @@ secret access key (the session token is optional).
 1. :ref:`inline_credentials <envoy_v3_api_field_extensions.common.aws.v3.AwsCredentialProvider.inline_credential>` field.
    If this field is configured, no other credentials providers will be used.
 
-2. :ref:`credential_provider <envoy_v3_api_field_extensions.filters.http.aws_request_signing.v3.AwsRequestSigning.credential_provider>` field.
-   By using this field, the filter allows override of the default credential providers, environment variables, credential parameters and file locations.
-   If the :ref:`credential_provider <envoy_v3_api_field_extensions.filters.http.aws_request_signing.v3.AwsRequestSigning.credential_provider>` field is provided,
+2. ``credential_provider`` field, configured through
+   :ref:`AwsRequestSigning.credential_provider <envoy_v3_api_field_extensions.filters.http.aws_request_signing.v3.AwsRequestSigning.credential_provider>`
+   for the AWS request signing filter, or
+   :ref:`Config.credential_provider <envoy_v3_api_field_extensions.filters.http.aws_lambda.v3.Config.credential_provider>`
+   for the AWS Lambda filter. By using this field, the filter allows override of the default credential providers, environment variables, credential parameters and file locations.
+   If the ``credential_provider`` field is provided,
    it can be used either to modify the default credentials provider chain, or when :ref:`custom_credential_provider_chain <envoy_v3_api_field_extensions.common.aws.v3.AwsCredentialProvider.custom_credential_provider_chain>`
    is set to ``true``, to create a custom credentials provider chain containing only the specified credentials provider settings. Examples of using these fields
    are provided in :ref:`configuration examples <config_http_filters_aws_request_signing_examples>`.
@@ -23,7 +26,7 @@ secret access key (the session token is optional).
 
 5. From `AssumeRoleWithWebIdentity <https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html>`_ API call
    towards AWS Security Token Service using ``WebIdentityToken`` read from a file pointed by ``AWS_WEB_IDENTITY_TOKEN_FILE`` environment
-   variable and role arn read from ``AWS_ROLE_ARN`` environment variable. If a :ref:`credential_provider <envoy_v3_api_field_extensions.filters.http.aws_request_signing.v3.AwsRequestSigning.credential_provider>` is configured, the fields
+   variable and role arn read from ``AWS_ROLE_ARN`` environment variable. If a ``credential_provider`` is configured, the fields
    ``role_arn``, ``web_identity_token_data_source`` and ``role_session_name`` can be specified instead of environment variables.
    The credentials are extracted from the fields ``AccessKeyId``,
    ``SecretAccessKey``, and ``SessionToken`` are used, and credentials are cached for 1 hour or until they expire (according to the field
@@ -99,7 +102,7 @@ By default, credential providers will be searched for credentials in the followi
 
 7. :ref:`instance profile credential provider <envoy_v3_api_field_extensions.common.aws.v3.AwsCredentialProvider.instance_profile_credential_provider>`
 
-By using the :ref:`credential_provider <envoy_v3_api_field_extensions.filters.http.aws_request_signing.v3.AwsRequestSigning.credential_provider>` field you can enable only particular
+By using the ``credential_provider`` field you can enable only particular
 providers, or override the settings for any of the configurable providers.
 
 The :ref:`assume role credential provider <envoy_v3_api_field_extensions.common.aws.v3.AwsCredentialProvider.assume_role_credential_provider>` is a special case, having it's

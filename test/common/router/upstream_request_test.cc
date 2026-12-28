@@ -75,7 +75,8 @@ public:
   }
 
   void setupUpstreamAndGetBridge(MockGenericUpstream*& mock_upstream, UpstreamToDownstream*& bridge,
-                                 std::shared_ptr<UpstreamCodecFilter>* codec_filter = nullptr) {
+                                 std::shared_ptr<UpstreamCodecFilter>* codec_filter = nullptr,
+                                 std::optional<Http::Protocol> protocol = std::nullopt) {
     std::shared_ptr<Http::MockStreamDecoderFilter> filter(
         new NiceMock<Http::MockStreamDecoderFilter>());
 
@@ -105,7 +106,7 @@ public:
     mock_upstream = mock_upstream_unique.get();
 
     pool_callbacks->onPoolReady(std::move(mock_upstream_unique), host_, connection_info_provider_,
-                                stream_info_, std::nullopt);
+                                stream_info_, protocol);
 
     bridge = &pool_callbacks->upstreamToDownstream();
   }
@@ -145,6 +146,14 @@ public:
     EXPECT_CALL(*mock_upstream, encodeHeaders(_, end_stream)).WillOnce(Return(Http::okStatus()));
     pool_callbacks->onPoolReady(std::move(mock_upstream_unique), host_, connection_info_provider_,
                                 stream_info_, std::nullopt);
+  }
+
+  Upstream::MockHostLbPolicyData& addUpstreamRequestResultRecipientToHost() {
+    auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+        /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+    Upstream::MockHostLbPolicyData& result_data_ref = *result_data;
+    host_->addLbPolicyData(std::move(result_data));
+    return result_data_ref;
   }
 
   Router::MockGenericConnPool* conn_pool_{}; // Owned by the upstream request
@@ -776,6 +785,131 @@ TEST_F(UpstreamRequestTest, CompletedCodecStreamIsNotResetOnDestroy) {
 
   EXPECT_CALL(*mock_upstream_ptr, resetStream()).Times(0);
   upstream_request_.reset();
+}
+
+// A 101 is the host's final answer to an upgrade, so it is reported.
+TEST_F(UpstreamRequestTest, UpstreamRequestResultReportsSwitchingProtocols) {
+  Upstream::MockHostLbPolicyData& result_data = addUpstreamRequestResultRecipientToHost();
+  MockGenericUpstream* mock_upstream_ptr = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge);
+
+  EXPECT_CALL(result_data, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::optional<uint64_t>(101), result.response_code);
+      });
+  bridge->decodeHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(
+                            Http::TestResponseHeaderMapImpl({{":status", "101"}})),
+                        false);
+  upstream_request_.reset();
+}
+
+// A websocket upgrade holds its body until the host's 101, so an attempt that ends before then is
+// reported once its request headers were sent.
+TEST_F(UpstreamRequestTest, UpstreamRequestResultForUnansweredWebsocketUpgrade) {
+  downstream_request_header_map_.setConnection("upgrade");
+  downstream_request_header_map_.setUpgrade("websocket");
+  Upstream::MockHostLbPolicyData& result_data = addUpstreamRequestResultRecipientToHost();
+  MockGenericUpstream* mock_upstream_ptr = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge, /*codec_filter=*/nullptr,
+                            Http::Protocol::Http11);
+
+  EXPECT_CALL(result_data, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+      });
+  upstream_request_.reset();
+}
+
+// A generic upgrade holds its body until the host accepts the upgrade, so an attempt that ends
+// before then is reported once its request headers were sent.
+TEST_F(UpstreamRequestTest, UpstreamRequestResultForUnansweredGenericUpgrade) {
+  downstream_request_header_map_.setConnection("upgrade");
+  downstream_request_header_map_.setUpgrade("custom-protocol");
+  Upstream::MockHostLbPolicyData& result_data = addUpstreamRequestResultRecipientToHost();
+  MockGenericUpstream* mock_upstream_ptr = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge, /*codec_filter=*/nullptr,
+                            Http::Protocol::Http11);
+
+  EXPECT_CALL(result_data, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+      });
+  upstream_request_.reset();
+}
+
+// A response that the upstream synthesizes while the request headers are encoded, as the TCP
+// upstream does, is not the host's, so it is not reported, and neither is the attempt once its
+// whole request was sent.
+TEST_F(UpstreamRequestTest, UpstreamRequestResultNotReportedForSynthesizedResponse) {
+  Upstream::MockHostLbPolicyData& result_data = addUpstreamRequestResultRecipientToHost();
+  EXPECT_CALL(result_data, onUpstreamRequestResult(_)).Times(0);
+  expectFilterChain(nullptr, nullptr);
+  initialize();
+  GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+  EXPECT_CALL(*conn_pool_, newStream(_))
+      .WillOnce([&pool_callbacks](GenericConnectionPoolCallbacks* callbacks) {
+        pool_callbacks = callbacks;
+      });
+  upstream_request_->acceptHeadersFromRouter(false);
+  ASSERT_NE(pool_callbacks, nullptr);
+
+  auto mock_upstream = std::make_unique<NiceMock<MockGenericUpstream>>();
+  EXPECT_CALL(*mock_upstream, encodeHeaders(_, false))
+      .WillOnce([&pool_callbacks](const Http::RequestHeaderMap&, bool) {
+        pool_callbacks->upstreamToDownstream().decodeHeaders(
+            std::make_unique<Http::TestResponseHeaderMapImpl>(
+                Http::TestResponseHeaderMapImpl({{":status", "200"}})),
+            false);
+        return Http::okStatus();
+      });
+  pool_callbacks->onPoolReady(std::move(mock_upstream), host_, connection_info_provider_,
+                              stream_info_, std::nullopt);
+  Buffer::OwnedImpl request_body("request body");
+  upstream_request_->acceptDataFromRouter(request_body, true);
+  upstream_request_.reset();
+}
+
+// The codecs pass an informational status they do not handle, such as 105, as response headers.
+// It is not the host's answer, so an attempt that ends after it is reported without a status. Debug
+// builds assert in the filter manager that such headers never reach it, so this drives the codec
+// filter with mock callbacks.
+TEST(UpstreamCodecFilterResultTest, AttemptAfterUnhandledInformationalHeadersIsReported) {
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
+  ON_CALL(callbacks, upstreamCallbacks())
+      .WillByDefault(Return(OptRef<Http::UpstreamStreamFilterCallbacks>(upstream_callbacks)));
+  UpstreamToDownstream* bridge = nullptr;
+  ON_CALL(upstream_callbacks, setUpstreamToDownstream(_))
+      .WillByDefault([&bridge](UpstreamToDownstream& upstream_to_downstream) {
+        bridge = &upstream_to_downstream;
+      });
+  auto upstream_info = std::make_shared<StreamInfo::UpstreamInfoImpl>();
+  upstream_callbacks.upstream_stream_info_.setUpstreamInfo(upstream_info);
+  auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  auto result_data = std::make_unique<Upstream::MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  Upstream::MockHostLbPolicyData& result_data_ref = *result_data;
+  host->addLbPolicyData(std::move(result_data));
+  upstream_info->setUpstreamHost(host);
+
+  UpstreamCodecFilter filter;
+  filter.setDecoderFilterCallbacks(callbacks);
+  ASSERT_NE(nullptr, bridge);
+  filter.onHostSelected(host);
+  upstream_info->upstreamTiming().onFirstUpstreamTxByteSent(callbacks.dispatcher_.timeSource());
+  upstream_info->upstreamTiming().onLastUpstreamTxByteSent(callbacks.dispatcher_.timeSource());
+
+  bridge->decodeHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(
+                            Http::TestResponseHeaderMapImpl({{":status", "105"}})),
+                        false);
+  EXPECT_CALL(result_data_ref, onUpstreamRequestResult(_))
+      .WillOnce([](const Upstream::UpstreamRequestResult& result) {
+        EXPECT_EQ(std::nullopt, result.response_code);
+      });
+  filter.onDestroy();
 }
 
 // Upstream filter helper for testing request- and response-direction watermark propagation.

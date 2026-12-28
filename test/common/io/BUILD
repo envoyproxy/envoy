@@ -31,6 +31,7 @@ envoy_cc_test(
         "//conditions:default": [],
     }),
     deps = [
+        "//source/common/buffer:buffer_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/io:io_mocks",
         "//test/test_common:logging_lib",

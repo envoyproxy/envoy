@@ -964,7 +964,7 @@ public:
   // Starts /chunks on the admin port with writes to the client stalled.
   IntegrationStreamDecoderPtr startStalledRequest() {
     write_matcher_->setSourcePort(lookupPort("admin"));
-    write_matcher_->setWriteReturnsEgain();
+    write_matcher_->setWriteReturnsEagain();
     codec_client_ = makeHttpConnection(lookupPort("admin"));
     return codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
         {":method", "GET"}, {":path", "/chunks"}, {":scheme", "http"}, {":authority", "admin"}});

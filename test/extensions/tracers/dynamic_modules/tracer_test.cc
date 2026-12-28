@@ -381,7 +381,7 @@ public:
   NiceMock<StreamInfo::MockStreamInfo> stream_info_;
 };
 
-auto DriverWithSdkTestValues = testing::Values("rust");
+auto DriverWithSdkTestValues = testing::Values("rust", "go");
 
 INSTANTIATE_TEST_SUITE_P(
     Languages, DriverWithSdkTest, DriverWithSdkTestValues,

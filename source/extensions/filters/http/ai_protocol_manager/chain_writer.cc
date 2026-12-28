@@ -13,6 +13,9 @@ namespace HttpFilters {
 namespace AiProtocolManager {
 
 Coroutine::Task<absl::Status> ChainWriter::inject(Buffer::Instance& data) {
+  if (bridge_.detached()) {
+    co_return absl::CancelledError("filter chain bridge detached");
+  }
   if (data.length() == 0) {
     co_return absl::OkStatus();
   }

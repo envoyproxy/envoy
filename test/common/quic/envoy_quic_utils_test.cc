@@ -1,3 +1,5 @@
+#include <vector>
+
 #include "source/common/quic/envoy_quic_utils.h"
 #include "source/common/runtime/runtime_features.h"
 
@@ -342,6 +344,27 @@ TEST(EnvoyQuicUtilsTest, QuicResetErrorToEnvoyResetReason) {
             Http::StreamResetReason::ConnectError);
   EXPECT_EQ(quicRstErrorToEnvoyRemoteResetReason(quic::QUIC_STREAM_CANCELLED),
             Http::StreamResetReason::RemoteReset);
+}
+
+// The router can count a connection termination once per upstream connection, which relies on no
+// peer RESET_STREAM or STOP_SENDING code mapping to it while the connection stays open. This checks
+// every code up to 0x1000, the two WebTransport codes quiche decodes and the largest varint.
+TEST(EnvoyQuicUtilsTest, PeerResetStreamCodesNeverMapToConnectionTermination) {
+  std::vector<uint64_t> ietf_codes;
+  for (uint64_t code = 0; code <= 0x1000; ++code) {
+    ietf_codes.push_back(code);
+  }
+  ietf_codes.push_back(
+      static_cast<uint64_t>(quic::QuicWebTransportHttp3ErrorCode::WT_SESSION_GONE));
+  ietf_codes.push_back(
+      static_cast<uint64_t>(quic::QuicWebTransportHttp3ErrorCode::WT_BUFFERED_STREAM_REJECTED));
+  ietf_codes.push_back(quic::kMaxIetfVarInt);
+  for (const uint64_t code : ietf_codes) {
+    EXPECT_NE(quicRstErrorToEnvoyRemoteResetReason(
+                  quic::IetfResetStreamErrorCodeToRstStreamErrorCode(code)),
+              Http::StreamResetReason::ConnectionTermination)
+        << "IETF code " << code;
+  }
 }
 
 #if defined(__linux__)

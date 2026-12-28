@@ -66,7 +66,7 @@ impl ResourceMonitor for RuntimePressureMonitor {
 }
 
 /// Leaves every update pending and has a module thread report the pressure that its runtime key
-/// holds. The runtime is only reachable on the main thread, so the update reads it there.
+/// holds. A module thread cannot reach the runtime, so the update reads it on the main thread.
 struct PendingRuntimePressureMonitor {
   runtime_key: String,
   sender: Mutex<Option<Sender<f64>>>,

@@ -15,6 +15,22 @@ The filter provides complete control over the position and ordering of mutations
 
 When configured, the filter can also mutate query parameters parsed from the ``:path`` header. Query parameter mutations are applied after request header mutations and before the request is forwarded to the next filter in the chain. See :ref:`query_parameter_mutations <envoy_v3_api_field_extensions.filters.http.header_mutation.v3.Mutations.query_parameter_mutations>`.
 
+The filter can also remove cookies from the request ``cookie`` header by name, using :ref:`request_cookie_rules <envoy_v3_api_field_extensions.filters.http.header_mutation.v3.Mutations.request_cookie_rules>`. Cookies that match ``disallowed_cookies`` are removed, and when ``allowed_cookies`` is set, only the cookies that match it are kept. A cookie that matches both lists is removed. Cookie mutations are applied after request header mutations and before query parameter mutations. The other cookies are forwarded unchanged, apart from the separators between them.
+
+.. code-block:: yaml
+
+  mutations:
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - exact: session
+        - prefix: XSRF-
+      disallowed_cookies:
+        patterns:
+        - exact: XSRF-LEGACY
+
+Removed cookies are not seen by later filters or by the upstream. For example, keep any cookie used by a cookie :ref:`hash_policy <envoy_v3_api_field_config.route.v3.RouteAction.hash_policy>` or by the :ref:`stateful session filter <config_http_filters_stateful_session>`. The route is usually selected before this filter runs, using the original cookies, unless a later filter clears the route cache. To make sure that only known cookies reach the upstream, use ``allowed_cookies``: ``disallowed_cookies`` alone forwards every cookie that it does not match.
+
 Upstream Usage
 --------------
 

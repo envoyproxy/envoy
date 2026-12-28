@@ -1005,6 +1005,9 @@ TEST_P(ListenerMultiAddressesIntegrationTest,
 }
 
 TEST_P(ListenerMultiAddressesIntegrationTest, MultipleAddressesListenerInPlaceUpdate) {
+  // The checks below expect the old filter chains to drain for the whole drain time.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.release_idle_draining_filter_chains",
+                                    "false");
   on_server_init_function_ = [&]() {
     createLdsStream();
     sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "1");
@@ -1141,6 +1144,9 @@ TEST_P(ListenerMultiAddressesIntegrationTest, RemoveAddressAfterFilterChainUpdat
 #ifdef WIN32
   GTEST_SKIP() << "Envoy always uses ExactBalance at WIN32.";
 #endif
+  // The checks below expect the old filter chains to drain for the whole drain time.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.release_idle_draining_filter_chains",
+                                    "false");
   setDrainTime(std::chrono::seconds(30));
   initializeWithFixedPorts();
   listener_config_.mutable_filter_chains(0)->mutable_filters(0)->set_name("http_filter");
@@ -1360,6 +1366,9 @@ TEST_P(ListenerIntegrationTest, InPlaceUpdateWithNewSocketsOfPortZeroAddress) {
 // Remove the listener before the filter chain draining is done,
 // then expect the connection will be reset.
 TEST_P(ListenerIntegrationTest, RemoveListenerAfterInPlaceUpdate) {
+  // The checks below expect the old filter chains to drain for the whole drain time.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.release_idle_draining_filter_chains",
+                                    "false");
   on_server_init_function_ = [&]() {
     createLdsStream();
     sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "1");
@@ -1445,6 +1454,9 @@ TEST_P(ListenerIntegrationTest, RemoveListenerAfterInPlaceUpdate) {
 // Remove the listener before the filter chain draining is done,
 // then expect the connection will be reset.
 TEST_P(ListenerIntegrationTest, RemoveListenerAfterMultipleInPlaceUpdate) {
+  // The checks below expect the old filter chains to drain for the whole drain time.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.release_idle_draining_filter_chains",
+                                    "false");
   on_server_init_function_ = [&]() {
     createLdsStream();
     sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "1");
