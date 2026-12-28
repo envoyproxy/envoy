@@ -41,11 +41,11 @@ understand whether a stream originated on an HTTP/1.1, HTTP/2, or HTTP/3 connect
 HTTP/2 glitch score
 -------------------
 
-Envoy's HTTP/2 defenses are separate limits, so a client that keeps each kind of anomaly under its
-own limit is never closed for their sum. With :ref:`glitch_threshold
+Most of Envoy's HTTP/2 defenses each limit one kind of anomaly, so a client can stay under every one
+of them. With :ref:`glitch_threshold
 <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.glitch_threshold>` set, a downstream HTTP/2
-connection keeps one glitch score of the anomalies its client causes that reset one stream but leave
-the connection open. Each of these adds one point:
+connection keeps one glitch score of the anomalies its client causes that leave the connection open.
+Each of these stream resets adds one point:
 
 * a stream refused because it exceeds :ref:`max_concurrent_streams
   <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.max_concurrent_streams>` before the client
@@ -56,9 +56,11 @@ the connection open. Each of these adds one point:
 * a stream reset for an invalid HTTP message, when an invalid message resets only its stream, as
   :ref:`override_stream_error_on_invalid_http_message
   <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.override_stream_error_on_invalid_http_message>`
-  and the settings it overrides decide. Otherwise an invalid message closes the connection and is
-  not counted, though with ``oghttp2`` some, such as a request whose ``HEADERS`` frame ends the
-  stream short of its ``content-length``, reset only their stream;
+  and the connection manager's :ref:`stream_error_on_invalid_http_message
+  <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.stream_error_on_invalid_http_message>`
+  decide. Otherwise an invalid message closes the connection and is not counted, though with
+  ``oghttp2`` some, such as a request whose ``HEADERS`` frame ends the stream short of its
+  ``content-length``, reset only their stream;
 * a stream reset because its headers exceed :ref:`max_request_headers_kb
   <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.max_request_headers_kb>`
   or :ref:`max_headers_count <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.max_headers_count>`,
@@ -73,20 +75,24 @@ total ``L`` bytes, adds ``(N + 15) / 16`` points, in integer arithmetic, when ``
 
 Some resets are not counted. A stream reset by the client is counted by the connection manager's
 premature reset check instead. That check also counts the resets above on the streams the
-connection manager created, so either one can close the connection first. With ``oghttp2``, the
-HTTP/2 library resets some invalid streams itself and they are not counted, such as a stream whose
-header field or header list exceeds ``max_request_headers_kb`` or whose ``DATA`` overruns its flow
-control window or its ``content-length``. With either library, a header block adds no weight when the
-library stops passing it to Envoy before the frame that ends it, as it does once it refuses or
-resets the stream itself or Envoy rejects one of the block's headers. In builds with the universal
+connection manager created, so either one can close the connection first. The HTTP/2 library
+resets some invalid streams itself and they are not counted. With either ``nghttp2`` or ``oghttp2``,
+these include a stream whose ``DATA`` overruns its flow control window or does not match its
+``content-length``. With ``oghttp2``, they also include a stream whose header field exceeds
+``max_request_headers_kb``, or whose header list does so while the
+``envoy.reloadable_features.http2_include_cookies_in_limits`` runtime value is on, as it is by
+default. With either library, a header block adds no weight when the library stops passing it to
+Envoy before the frame that ends it, as it does once it refuses or resets the stream itself or Envoy
+rejects one of the block's headers. In builds with the universal
 header validator, the connection manager answers the requests that validator rejects, the
 underscore check included, and they are not counted.
 
 The score never decays: it sums every counted anomaly over the life of the connection.
 
 When the score first reaches ``(3 * glitch_threshold + 1) / 4``, in integer arithmetic, Envoy starts
-the connection manager's graceful drain of the connection. The drain sends a ``GOAWAY`` frame
-without an error at once, sends the final ``GOAWAY`` frame after the :ref:`drain_timeout
+the connection manager's graceful drain of the connection. The drain submits a ``GOAWAY`` frame
+without an error, which is sent once Envoy has decoded the chunk of input it is processing, sends
+the final ``GOAWAY`` frame after the :ref:`drain_timeout
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.drain_timeout>`
 and closes the connection once its streams complete. On a reverse tunnel whose drain-aware
 connection manager sets ``enable_drain_with_goaway``, the first ``GOAWAY`` frame waits for its
