@@ -22,13 +22,32 @@ getInvocationMode(const envoy::extensions::filters::http::aws_lambda::v3::Config
 
 } // namespace
 
+// If credential_provider is set, it is used to build the chain the same way as the AWS request
+// signing filter does, and credentials and credentials_profile are ignored.
 // In case credentials from config or credentials_profile are set in the configuration, instead of
 // using the default providers chain, it will use the credentials from config (if provided), then
 // credentials file provider with the configured profile. All other providers will be ignored.
-Extensions::Common::Aws::CredentialsProviderChainSharedPtr
+absl::StatusOr<Extensions::Common::Aws::CredentialsProviderChainSharedPtr>
 AwsLambdaFilterFactory::getCredentialsProvider(
     const envoy::extensions::filters::http::aws_lambda::v3::Config& proto_config,
     Server::Configuration::ServerFactoryContext& server_context, const std::string& region) const {
+  if (proto_config.has_credential_provider()) {
+    if (proto_config.has_credentials() || !proto_config.credentials_profile().empty()) {
+      ENVOY_LOG(warn, "aws_lambda_filter: credential_provider is set, credentials and "
+                      "credentials_profile will be ignored");
+    }
+    const auto& credential_provider = proto_config.credential_provider();
+    if (credential_provider.has_inline_credential()) {
+      const auto& inline_credential = credential_provider.inline_credential();
+      auto chain = std::make_shared<Extensions::Common::Aws::CredentialsProviderChain>();
+      chain->add(std::make_shared<Extensions::Common::Aws::InlineCredentialProvider>(
+          inline_credential.access_key_id(), inline_credential.secret_access_key(),
+          inline_credential.session_token()));
+      return chain;
+    }
+    return Extensions::Common::Aws::CommonCredentialsProviderChain::customCredentialsProviderChain(
+        server_context, region, credential_provider);
+  }
   if (proto_config.has_credentials()) {
     ENVOY_LOG(debug,
               "credentials are set from filter configuration, default credentials providers chain "
@@ -69,6 +88,9 @@ absl::StatusOr<Http::FilterFactoryCb> AwsLambdaFilterFactory::createFilterFactor
   const std::string region = arn->region();
 
   auto credentials_provider = getCredentialsProvider(proto_config, server_context, region);
+  if (!credentials_provider.ok()) {
+    return absl::InvalidArgumentError(credentials_provider.status().message());
+  }
 
   const auto include_matcher_config = Extensions::Common::Aws::AwsSigningHeaderMatcherVector(
       proto_config.match_included_headers().begin(), proto_config.match_included_headers().end());
@@ -77,8 +99,8 @@ absl::StatusOr<Http::FilterFactoryCb> AwsLambdaFilterFactory::createFilterFactor
       proto_config.match_excluded_headers().begin(), proto_config.match_excluded_headers().end());
 
   auto signer = std::make_unique<Extensions::Common::Aws::SigV4SignerImpl>(
-      service_name, region, std::move(credentials_provider), server_context, exclude_matcher_config,
-      include_matcher_config);
+      service_name, region, std::move(credentials_provider.value()), server_context,
+      exclude_matcher_config, include_matcher_config);
 
   auto filter_settings = std::make_shared<FilterSettingsImpl>(
       *arn, getInvocationMode(proto_config), proto_config.payload_passthrough(),
@@ -105,6 +127,9 @@ AwsLambdaFilterFactory::createRouteSpecificFilterConfigTyped(
   const std::string region = arn->region();
   auto credentials_provider =
       getCredentialsProvider(per_route_config.invoke_config(), server_context, region);
+  if (!credentials_provider.ok()) {
+    return absl::InvalidArgumentError(credentials_provider.status().message());
+  }
 
   const auto include_matcher_config = Extensions::Common::Aws::AwsSigningHeaderMatcherVector(
       per_route_config.invoke_config().match_included_headers().begin(),
@@ -115,8 +140,8 @@ AwsLambdaFilterFactory::createRouteSpecificFilterConfigTyped(
       per_route_config.invoke_config().match_excluded_headers().end());
 
   auto signer = std::make_unique<Extensions::Common::Aws::SigV4SignerImpl>(
-      service_name, region, std::move(credentials_provider), server_context, exclude_matcher_config,
-      include_matcher_config);
+      service_name, region, std::move(credentials_provider.value()), server_context,
+      exclude_matcher_config, include_matcher_config);
 
   auto filter_settings = std::make_shared<FilterSettingsImpl>(
       *arn, getInvocationMode(per_route_config.invoke_config()),

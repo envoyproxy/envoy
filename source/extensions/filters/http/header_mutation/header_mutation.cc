@@ -1,11 +1,20 @@
 #include "source/extensions/filters/http/header_mutation/header_mutation.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
+#include "source/common/common/matchers.h"
 #include "source/common/formatter/substitution_format_string.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/utility.h"
+
+#include "absl/strings/ascii.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -13,6 +22,37 @@ namespace HttpFilters {
 namespace HeaderMutation {
 
 using Http::Utility::PercentEncoding;
+
+namespace {
+
+bool matchesAny(absl::string_view name, const std::vector<Matchers::StringMatcherPtr>& matchers) {
+  return std::any_of(
+      matchers.begin(), matchers.end(),
+      [name](const Matchers::StringMatcherPtr& matcher) { return matcher->match(name); });
+}
+
+std::vector<Matchers::StringMatcherPtr>
+createCookieMatchers(const envoy::type::matcher::v3::ListStringMatcher& list,
+                     Server::Configuration::CommonFactoryContext& context) {
+  std::vector<Matchers::StringMatcherPtr> matchers;
+  matchers.reserve(list.patterns_size());
+  for (const auto& pattern : list.patterns()) {
+    matchers.push_back(std::make_unique<Matchers::StringMatcherImpl>(pattern, context));
+  }
+  return matchers;
+}
+
+// Returns the name of a cookie, or nullopt if the cookie has no '='. Whitespace around the name is
+// not part of it (RFC 6265, section 5.2), so that "name =value" cannot bypass a removal.
+std::optional<absl::string_view> cookieName(absl::string_view cookie) {
+  const size_t equals_index = cookie.find('=');
+  if (equals_index == absl::string_view::npos) {
+    return std::nullopt;
+  }
+  return absl::StripAsciiWhitespace(cookie.substr(0, equals_index));
+}
+
+} // namespace
 
 void QueryParameterMutationAppend::mutateQueryParameter(
     Http::Utility::QueryParamsMulti& params, const Formatter::Context& context,
@@ -106,12 +146,81 @@ Mutations::Mutations(const MutationsProto& config,
       return;
     }
   }
+
+  allowed_cookies_ =
+      createCookieMatchers(config.request_cookie_rules().allowed_cookies(), server_context);
+  disallowed_cookies_ =
+      createCookieMatchers(config.request_cookie_rules().disallowed_cookies(), server_context);
+}
+
+bool Mutations::shouldKeepCookie(absl::string_view cookie) const {
+  const std::optional<absl::string_view> name = cookieName(cookie);
+  if (!name.has_value()) {
+    // Parsers disagree on an entry without '=': some read it as a name with an empty value. Its
+    // whole text is therefore checked against the disallowed list, and it is never allowed.
+    return allowed_cookies_.empty() && !matchesAny(cookie, disallowed_cookies_);
+  }
+  // A cookie that matches both lists is removed.
+  if (matchesAny(*name, disallowed_cookies_)) {
+    return false;
+  }
+  return allowed_cookies_.empty() || matchesAny(*name, allowed_cookies_);
+}
+
+bool Mutations::removesAnyCookie(const Http::HeaderMap::GetResult& cookie_headers) const {
+  for (size_t i = 0; i < cookie_headers.size(); i++) {
+    for (absl::string_view cookie :
+         absl::StrSplit(cookie_headers[i]->value().getStringView(), ';')) {
+      cookie = absl::StripAsciiWhitespace(cookie);
+      if (!cookie.empty() && !shouldKeepCookie(cookie)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void Mutations::mutateRequestCookies(Http::RequestHeaderMap& headers) const {
+  if (allowed_cookies_.empty() && disallowed_cookies_.empty()) {
+    return;
+  }
+  const Http::HeaderMap::GetResult cookie_headers = headers.get(Http::Headers::get().Cookie);
+  // Rewrite the headers only if a cookie is removed.
+  if (!removesAnyCookie(cookie_headers)) {
+    return;
+  }
+
+  // Http::Utility::removeCookieValue() is not used because it always rewrites the header, merges
+  // multiple headers into one, unquotes values and drops entries that have no '='. Here one header
+  // is kept per original header, and only the separators and the whitespace around each cookie
+  // change. The rewritten headers are added after the other request headers.
+  std::vector<std::string> new_values;
+  new_values.reserve(cookie_headers.size());
+  for (size_t i = 0; i < cookie_headers.size(); i++) {
+    std::vector<absl::string_view> kept;
+    for (absl::string_view cookie :
+         absl::StrSplit(cookie_headers[i]->value().getStringView(), ';')) {
+      cookie = absl::StripAsciiWhitespace(cookie);
+      if (!cookie.empty() && shouldKeepCookie(cookie)) {
+        kept.push_back(cookie);
+      }
+    }
+    new_values.push_back(absl::StrJoin(kept, "; "));
+  }
+
+  headers.remove(Http::Headers::get().Cookie);
+  for (const std::string& value : new_values) {
+    if (!value.empty()) {
+      headers.addCopy(Http::Headers::get().Cookie, value);
+    }
+  }
 }
 
 void Mutations::mutateRequestHeaders(Http::RequestHeaderMap& headers,
                                      const Formatter::Context& context,
                                      const StreamInfo::StreamInfo& stream_info) const {
   request_mutations_->evaluateHeaders(headers, context, stream_info);
+  mutateRequestCookies(headers);
 
   if (query_query_parameter_mutations_.empty() || headers.Path() == nullptr) {
     return;

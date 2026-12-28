@@ -40,6 +40,8 @@ public:
   const nlohmann::json& json() const { return request_index_.json(); }
   nlohmann::json& json() { return request_index_.json(); }
 
+  // TODO(penguingao): Rename `request_index` to `request` once the lifecycle of JsonWithExtBuf
+  // and PayloadReader are bound together.
   // The whole index, external buffer references included; only serialization needs it.
   const JsonWithExtBuf& request_index() const { return request_index_; }
 

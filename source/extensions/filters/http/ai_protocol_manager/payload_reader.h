@@ -12,11 +12,19 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
 namespace AiProtocolManager {
+
+// Constructs a DataLossError tagged as an external-buffer I/O failure so callers can distinguish
+// external-buffer failures from arbitrary AiFilter errors that happen to use kDataLoss.
+absl::Status externalBufferError(absl::string_view message);
+
+// True if `status` was tagged by externalBufferError().
+bool isExternalBufferError(const absl::Status& status);
 
 // Reference-counted read handle over a payload stored inline in memory or in an ExternalBuffer,
 // serializing ExternalBuffer::read() calls across coroutines via a single-flight semaphore.

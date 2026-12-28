@@ -270,11 +270,11 @@ pub unsafe fn get_local_info_node_cluster_name() -> Option<String> {
 /// `default_value` is returned whenever the key does not exist, the stored value cannot be read as
 /// a boolean, or the runtime is not reachable from the calling thread.
 ///
-/// This may be called from any thread. Note that the runtime is reached through the server context,
-/// which is only installed on the main thread, so a call from a worker thread returns
-/// `default_value`. A module that needs a runtime value on the data path should read it while its
-/// configuration is created (for example in `on_http_filter_config_new`, which runs on the main
-/// thread) and cache the result in its own configuration.
+/// This may be called from any thread. Envoy's main and worker threads read the runtime of the
+/// server that loaded the module, so a call from a filter's event hook sees RTDS and
+/// `/runtime_modify` updates. A thread the module starts itself cannot reach the runtime and gets
+/// `default_value`. Each read costs about what Envoy's own per-request runtime reads cost, so read
+/// a value that need not follow RTDS once in the configuration and cache it.
 pub fn get_runtime_bool(key: &str, default_value: bool) -> bool {
   unsafe {
     abi::envoy_dynamic_module_callback_get_runtime_bool(str_to_module_buffer(key), default_value)

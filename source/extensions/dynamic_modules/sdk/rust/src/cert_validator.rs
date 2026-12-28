@@ -273,7 +273,8 @@ pub trait CertValidatorConfig: Send + Sync {
   ///
   /// Returns bytes that uniquely identify this validation configuration so that configuration
   /// changes invalidate existing TLS sessions. The returned slice must remain valid for the
-  /// lifetime of the config.
+  /// lifetime of the config. Envoy currently never resumes a downstream session with this
+  /// validator, so the digest has no effect on resumption.
   fn update_digest(&self) -> &[u8];
 }
 

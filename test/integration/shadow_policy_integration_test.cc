@@ -1206,7 +1206,7 @@ TEST_P(ShadowPolicyIntegrationTest, BackedUpConnectionBeforeShadowBegins) {
   initialize();
 
   write_matcher_->setDestinationPort(fake_upstreams_[1]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   // Send an initial request to `cluster_1` directly, which will fill the connection buffer.

@@ -317,9 +317,7 @@ Extract-Only Mode Security Considerations
    **Configuration:**
 
    The header name is configurable via ``verification_status_header`` in
-   ``ExtractOnlyWithoutValidation``. The header is set by default, but this behavior can be
-   disabled via the ``envoy.reloadable_features.jwt_authn_add_verification_status_header``
-   runtime flag.
+   ``ExtractOnlyWithoutValidation``.
 
    **Recommended alternative:** Use ``provider_name`` with ``remote_jwks``
    or ``local_jwks`` for full signature verification.

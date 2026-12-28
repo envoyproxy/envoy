@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/network/zookeeper_proxy/decoder.h"
@@ -43,6 +45,16 @@ public:
         enable_per_opcode_response_bytes_metrics, enable_per_opcode_decoder_error_metrics,
         enable_latency_threshold_metrics, default_latency_threshold,
         ZooKeeperFilterConfig::parseLatencyThresholdOverrides(latency_threshold_overrides).value(),
+        scope_);
+    filter_ = std::make_unique<ZooKeeperFilter>(config_, time_system_);
+    filter_->initializeReadFilterCallbacks(filter_callbacks_);
+  }
+
+  void initializeWithMaxPacketBytes(const uint32_t max_packet_bytes) {
+    config_ = std::make_shared<ZooKeeperFilterConfig>(
+        stat_prefix_, max_packet_bytes, true, true, true, true, std::chrono::milliseconds(100),
+        ZooKeeperFilterConfig::parseLatencyThresholdOverrides(LatencyThresholdOverrideList())
+            .value(),
         scope_);
     filter_ = std::make_unique<ZooKeeperFilter>(config_, time_system_);
     filter_->initializeReadFilterCallbacks(filter_callbacks_);
@@ -2132,6 +2144,261 @@ TEST_F(ZooKeeperFilterTest, MultipleResponsesWithMultipleOnWriteCalls4) {
   EXPECT_EQ(72UL, config_->stats().getdata_resp_bytes_.value());
   EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
   EXPECT_EQ(0UL, config_->stats().getdata_decoder_error_.value());
+}
+
+TEST_F(ZooKeeperFilterTest, SkipStringExceedsBuffer) {
+  initialize();
+
+  // Malformed AuthRequest whose declared frame length (36) fits in the buffer, but whose
+  // skipped credential length (0x7fffffff) jumps past the buffer and a trailing Ping packet.
+  Buffer::OwnedImpl data;
+  data.writeBEInt<uint32_t>(36);
+  data.writeBEInt<int32_t>(enumToSignedInt(XidCodes::AuthXid));
+  data.writeBEInt<int32_t>(enumToSignedInt(OpCodes::SetAuth));
+  data.writeBEInt<int32_t>(0);
+  addString(data, "digest");
+  data.writeBEInt<int32_t>(0x7fffffff);
+  data.add(std::string(10, 'x'));
+  data.add(encodePing());
+
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(data, false));
+  EXPECT_EQ(0UL, store_.counter("test.zookeeper.auth.digest_rq").value());
+  EXPECT_EQ(0UL, config_->stats().ping_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
+  EXPECT_EQ(0UL, config_->stats().auth_rq_bytes_.value());
+  EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
+  EXPECT_EQ(1UL, config_->stats().auth_decoder_error_.value());
+}
+
+TEST_F(ZooKeeperFilterTest, SkipConnectPasswordExceedsBuffer) {
+  // Malformed Connect request and ConnectResponse with out-of-bounds skipped password length.
+  initialize();
+
+  Buffer::OwnedImpl bad_connect;
+  bad_connect.writeBEInt<uint32_t>(28);
+  bad_connect.writeBEInt<uint32_t>(0);
+  bad_connect.writeBEInt<uint64_t>(100);
+  bad_connect.writeBEInt<uint32_t>(10);
+  bad_connect.writeBEInt<uint64_t>(200);
+  bad_connect.writeBEInt<int32_t>(0x7fffffff);
+
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(bad_connect, false));
+  EXPECT_EQ(0UL, config_->stats().connect_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().connect_readonly_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
+  EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
+
+  // Queue a valid Connect request so decodeOnWrite reaches parseConnectResponse.
+  Buffer::OwnedImpl valid_connect = encodeConnect();
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(valid_connect, false));
+  EXPECT_EQ(1UL, config_->stats().connect_rq_.value());
+
+  Buffer::OwnedImpl bad_connect_resp;
+  bad_connect_resp.writeBEInt<uint32_t>(20);
+  bad_connect_resp.writeBEInt<uint32_t>(0);
+  bad_connect_resp.writeBEInt<uint32_t>(10);
+  bad_connect_resp.writeBEInt<uint64_t>(200);
+  bad_connect_resp.writeBEInt<int32_t>(0x7fffffff);
+
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(bad_connect_resp, false));
+  EXPECT_EQ(0UL, config_->stats().connect_resp_.value());
+  EXPECT_EQ(0UL, config_->stats().response_bytes_.value());
+  EXPECT_EQ(2UL, config_->stats().decoder_error_.value());
+}
+
+TEST_F(ZooKeeperFilterTest, SkipStringExceedsMaxPacketBytes) {
+  // Skipped credential fits in the combined buffer (ensureMinLen passes) but exceeds
+  // max_packet_bytes (ensureMaxLen fails).
+  initializeWithMaxPacketBytes(64);
+
+  Buffer::OwnedImpl data;
+  data.writeBEInt<uint32_t>(40);
+  data.writeBEInt<int32_t>(enumToSignedInt(XidCodes::AuthXid));
+  data.writeBEInt<int32_t>(enumToSignedInt(OpCodes::SetAuth));
+  data.writeBEInt<int32_t>(0);
+  addString(data, "digest");
+  data.writeBEInt<int32_t>(50);
+  data.add(std::string(14, 'x'));
+  data.add(encodeCreateRequest("/baz", "abcd", 0, false, 1001, enumToSignedInt(OpCodes::Create)));
+  data.add(encodePing());
+
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(data, false));
+  EXPECT_EQ(0UL, store_.counter("test.zookeeper.auth.digest_rq").value());
+  EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
+  EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
+  EXPECT_EQ(1UL, config_->stats().auth_decoder_error_.value());
+}
+
+TEST_F(ZooKeeperFilterTest, NegativeStringLengthInPeekString) {
+  initialize();
+
+  // Valid Jute null string (-1) is preserved as empty string across peekString call sites.
+  Buffer::OwnedImpl null_path_data;
+  null_path_data.writeBEInt<int32_t>(13);
+  null_path_data.writeBEInt<int32_t>(1000);
+  null_path_data.writeBEInt<int32_t>(enumToSignedInt(OpCodes::GetData));
+  null_path_data.writeBEInt<int32_t>(-1);
+  null_path_data.add(std::string(1, 0b0));
+
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(null_path_data, false));
+  EXPECT_EQ(1UL, config_->stats().getdata_rq_.value());
+  EXPECT_EQ(17UL, config_->stats().request_bytes_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+  EXPECT_EQ(0UL, config_->stats().getdata_decoder_error_.value());
+
+  // Malformed negative lengths (< -1) must be rejected cleanly.
+  Buffer::OwnedImpl bad_data;
+  bad_data.writeBEInt<int32_t>(13);
+  bad_data.writeBEInt<int32_t>(1001);
+  bad_data.writeBEInt<int32_t>(enumToSignedInt(OpCodes::GetData));
+  bad_data.writeBEInt<int32_t>(-2);
+  bad_data.add(std::string(1, 0b0));
+
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(bad_data, false));
+  EXPECT_EQ(1UL, config_->stats().getdata_rq_.value());
+  EXPECT_EQ(17UL, config_->stats().request_bytes_.value());
+  EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
+  EXPECT_EQ(1UL, config_->stats().getdata_decoder_error_.value());
+}
+
+TEST_F(ZooKeeperFilterTest, BufferHelperBoundsAndOverflow) {
+  // 1. peekString: valid Jute null (-1), invalid negative (< -1), zero length, positive valid,
+  // ensureMinLen failure, ensureMaxLen failure.
+  {
+    Buffer::OwnedImpl null_and_neg_buf;
+    null_and_neg_buf.writeBEInt<int32_t>(-1);
+    null_and_neg_buf.writeBEInt<int32_t>(-2);
+    BufferHelper helper(64);
+    uint64_t offset = 0;
+    absl::StatusOr<std::string> null_str = helper.peekString(null_and_neg_buf, offset);
+    ASSERT_TRUE(null_str.ok());
+    EXPECT_EQ("", null_str.value());
+    EXPECT_FALSE(helper.peekString(null_and_neg_buf, offset).ok());
+  }
+  {
+    Buffer::OwnedImpl zero_and_valid;
+    zero_and_valid.writeBEInt<int32_t>(0);
+    zero_and_valid.writeBEInt<int32_t>(2);
+    zero_and_valid.add("ok");
+    BufferHelper helper(64);
+    uint64_t offset = 0;
+    absl::StatusOr<std::string> empty = helper.peekString(zero_and_valid, offset);
+    ASSERT_TRUE(empty.ok());
+    EXPECT_EQ("", empty.value());
+    absl::StatusOr<std::string> non_empty = helper.peekString(zero_and_valid, offset);
+    ASSERT_TRUE(non_empty.ok());
+    EXPECT_EQ("ok", non_empty.value());
+  }
+  {
+    Buffer::OwnedImpl short_str;
+    short_str.writeBEInt<int32_t>(10);
+    short_str.add("abc");
+    BufferHelper helper(64);
+    uint64_t offset = 0;
+    EXPECT_FALSE(helper.peekString(short_str, offset).ok());
+  }
+  {
+    Buffer::OwnedImpl over_max_str;
+    over_max_str.writeBEInt<int32_t>(61);
+    over_max_str.add(std::string(65, 'a'));
+    BufferHelper helper(64);
+    uint64_t offset = 0;
+    // 4-byte length prefix + 61-byte body = 65 > 64 (ensureMinLen passes, ensureMaxLen fails).
+    EXPECT_FALSE(helper.peekString(over_max_str, offset).ok());
+  }
+
+  // 2. skip: offset > buffer.length(), uint32_t max overflow, size > max_len_,
+  // current_ > max_len_ - size, zero-length skip, and exact-boundary valid skip.
+  Buffer::OwnedImpl small_buf;
+  small_buf.writeBEInt<int32_t>(0);
+  BufferHelper helper(64);
+  uint64_t past_end = 100;
+  EXPECT_FALSE(helper.skip(small_buf, 0, past_end).ok());
+
+  uint64_t zero_offset = 0;
+  EXPECT_FALSE(helper.skip(small_buf, std::numeric_limits<uint32_t>::max(), zero_offset).ok());
+  EXPECT_TRUE(helper.skip(small_buf, 0, zero_offset).ok());
+  EXPECT_EQ(0UL, zero_offset);
+
+  Buffer::OwnedImpl large_buf;
+  large_buf.add(std::string(80, 'a'));
+  BufferHelper helper2(64);
+  uint64_t offset2 = 0;
+  EXPECT_FALSE(helper2.skip(large_buf, 65, offset2).ok());
+  EXPECT_TRUE(helper2.peekInt32(large_buf, offset2).ok());
+  EXPECT_FALSE(helper2.skip(large_buf, 61, offset2).ok());
+  EXPECT_TRUE(helper2.skip(large_buf, 60, offset2).ok());
+  EXPECT_EQ(64UL, offset2);
+
+  // 3. Verify valid Jute -1 null ZooKeeper node buffer and Connect/ConnectResponse 0-length
+  // password with
+  // both readonly=false and readonly=true (maybeReadBool false and true branches) remain intact.
+  initialize();
+  Buffer::OwnedImpl null_znode =
+      encodeCreateRequestWithoutZnodeData("/null_ok", 0, false, enumToSignedInt(OpCodes::Create));
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(null_znode, false));
+  EXPECT_EQ(1UL, config_->stats().create_rq_.value());
+
+  Buffer::OwnedImpl conn_rw = encodeConnect(false);
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(conn_rw, false));
+  Buffer::OwnedImpl conn_rw_resp = encodeConnectResponse(false);
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(conn_rw_resp, false));
+
+  Buffer::OwnedImpl conn_ro = encodeConnect(true);
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(conn_ro, false));
+  Buffer::OwnedImpl conn_ro_resp = encodeConnectResponse(true);
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(conn_ro_resp, false));
+
+  EXPECT_EQ(1UL, config_->stats().connect_rq_.value());
+  EXPECT_EQ(1UL, config_->stats().connect_readonly_rq_.value());
+  EXPECT_EQ(2UL, config_->stats().connect_resp_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+}
+
+TEST_F(ZooKeeperFilterTest, PerFrameBudgetResetAcrossReadsPipelinedAndFragmentedPackets) {
+  initializeWithMaxPacketBytes(64);
+
+  // 1. Valid packet near max_packet_bytes (len = 57 <= 64, wire size = 61 bytes), followed by a
+  // separate onData Ping and onWrite Ping response sharing the same decoder BufferHelper.
+  Buffer::OwnedImpl near_max = encodePathWatch(std::string(44, 'a'), false, 1000);
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(near_max, false));
+  EXPECT_EQ(1UL, config_->stats().getdata_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+
+  Buffer::OwnedImpl ping = encodePing();
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(ping, false));
+  EXPECT_EQ(1UL, config_->stats().ping_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+
+  Buffer::OwnedImpl ping_resp = encodeResponseHeader(enumToSignedInt(XidCodes::PingXid), 2000, 0);
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(ping_resp, false));
+  EXPECT_EQ(1UL, config_->stats().ping_resp_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+
+  // 2. Seventeen pipelined valid Ping packets (17 * 4-byte length peeks > 64) in one onData call.
+  Buffer::OwnedImpl pipelined;
+  for (int i = 0; i < 17; ++i) {
+    pipelined.add(encodePing());
+  }
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(pipelined, false));
+  EXPECT_EQ(18UL, config_->stats().ping_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
+
+  // 3. Valid 53-byte GetData request fragmented across 19 onData calls (19 * 4-byte header peeks).
+  Buffer::OwnedImpl full_req = encodePathWatch(std::string(36, 'z'), true, 1001);
+  std::string raw = full_req.toString();
+  ASSERT_EQ(53UL, raw.size());
+
+  Buffer::OwnedImpl first_chunk;
+  first_chunk.add(raw.data(), 17);
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(first_chunk, false));
+  for (size_t pos = 17; pos < raw.size(); pos += 2) {
+    Buffer::OwnedImpl chunk;
+    chunk.add(raw.data() + pos, 2);
+    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(chunk, false));
+  }
+  EXPECT_EQ(2UL, config_->stats().getdata_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().decoder_error_.value());
 }
 
 } // namespace ZooKeeperProxy

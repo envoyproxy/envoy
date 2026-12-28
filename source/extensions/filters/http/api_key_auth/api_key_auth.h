@@ -108,7 +108,9 @@ public:
   template <class ProtoType>
   ApiKeyAuthConfig(const ProtoType& proto_config, absl::Status& creation_status)
       : key_sources_(proto_config.key_sources(), creation_status),
-        forwarding_(proto_config.forwarding()) {
+        forwarding_(proto_config.has_forwarding()
+                        ? std::optional<Forwarding>(proto_config.forwarding())
+                        : std::nullopt) {
     RETURN_ONLY_IF_NOT_OK_REF(creation_status);
 
     credentials_.reserve(proto_config.credentials().size());
