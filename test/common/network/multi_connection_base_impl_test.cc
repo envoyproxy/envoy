@@ -868,6 +868,44 @@ TEST_F(MultiConnectionBaseImplTest, AboveHighWatermark) {
   EXPECT_TRUE(impl_->aboveHighWatermark());
 }
 
+TEST_F(MultiConnectionBaseImplTest, WriteBufferLength) {
+  setupMultiConnectionImpl(2);
+
+  EXPECT_CALL(*createdConnections()[0], state()).WillRepeatedly(Return(Connection::State::Open));
+  EXPECT_EQ(impl_->writeBufferLength(), std::optional<uint64_t>(0));
+
+  // Writes before connect are deferred, and count until the winning connection takes them.
+  Buffer::OwnedImpl data("hello world");
+  impl_->write(data, false);
+  EXPECT_EQ(impl_->writeBufferLength(), std::optional<uint64_t>(11));
+
+  startConnect();
+
+  EXPECT_CALL(*failover_timer_, disableTimer());
+  EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
+  EXPECT_CALL(*createdConnections()[0], write(_, _));
+  connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
+
+  // Delegates to the connection once connected.
+  EXPECT_CALL(*createdConnections()[0], writeBufferLength())
+      .WillOnce(Return(std::optional<uint64_t>(3)));
+  EXPECT_EQ(impl_->writeBufferLength(), std::optional<uint64_t>(3));
+}
+
+// Before connect, a closed attempt reports nothing, as a closed ConnectionImpl does, even with
+// deferred writes still held.
+TEST_F(MultiConnectionBaseImplTest, WriteBufferLengthUnsetOnceClosedBeforeConnect) {
+  setupMultiConnectionImpl(2);
+
+  EXPECT_CALL(*createdConnections()[0], state()).WillRepeatedly(Return(Connection::State::Open));
+  Buffer::OwnedImpl data("hello world");
+  impl_->write(data, false);
+  EXPECT_EQ(impl_->writeBufferLength(), std::optional<uint64_t>(11));
+
+  EXPECT_CALL(*createdConnections()[0], state()).WillRepeatedly(Return(Connection::State::Closed));
+  EXPECT_FALSE(impl_->writeBufferLength().has_value());
+}
+
 TEST_F(MultiConnectionBaseImplTest, SetConnectionStats) {
   setupMultiConnectionImpl(3);
 

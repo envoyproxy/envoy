@@ -67,6 +67,8 @@ void bodyBufferToModule(const Buffer::Instance& buffer,
   }
 }
 
+// The pool keeps every label value it encodes until the pool is destroyed, and the scope copies the
+// names it keeps, so callers pass a pool that lives only for the one record.
 static Stats::StatNameTagVector buildTagsForModuleMetric(
     Stats::StatNameDynamicPool& stat_name_pool, const Stats::StatNameVec& label_names,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length) {
@@ -83,9 +85,9 @@ static Stats::StatNameTagVector buildTagsForModuleMetric(
 }
 
 // Returns the child of a labeled metric for one label value tuple. A tuple the calling thread has
-// resolved before comes from the config's cache, which skips interning the label values into the
-// stream's pool and building the tagged name that the stats store looks up. It stays out of line,
-// so the unlabeled path of each metric callback keeps its size.
+// resolved before comes from the config's cache, which skips interning the label values and
+// building the tagged name that the stats store looks up. It stays out of line, so the unlabeled
+// path of each metric callback keeps its size.
 template <class MetricType, class VecHandle>
 ABSL_ATTRIBUTE_NOINLINE MetricType&
 resolveLabeledMetric(DynamicModuleHttpFilter& filter, size_t id, const VecHandle& vec,
@@ -104,8 +106,9 @@ resolveLabeledMetric(DynamicModuleHttpFilter& filter, size_t id, const VecHandle
       return *cached;
     }
   }
-  auto tags = buildTagsForModuleMetric(filter.getStatNamePool(), vec.labelNames(), label_values,
-                                       label_values_length);
+  Stats::StatNameDynamicPool dynamic_pool(filter.symbolTable());
+  auto tags =
+      buildTagsForModuleMetric(dynamic_pool, vec.labelNames(), label_values, label_values_length);
   MetricType& metric = vec.resolve(config.metrics().scope(), tags);
   if (cache != nullptr && cache->insert(key, metric)) {
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
@@ -1102,6 +1105,13 @@ bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
   return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)->disableHooks(hooks);
 }
 
+bool envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer rejection_message) {
+  return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)
+      ->setRejectionMessage(moduleBufferToStringView(rejection_message));
+}
+
 envoy_dynamic_module_type_load_shed_point_envoy_ptr
 envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
@@ -1963,6 +1973,43 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
   const std::string& stored = filter->filter_state_scratch_.back();
   result->ptr = const_cast<char*>(stored.data());
   result->length = stored.size();
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_filter_state_field_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  *result = {nullptr, 0};
+  const auto* stream_info = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr)->streamInfo();
+  if (stream_info == nullptr) {
+    return false;
+  }
+  const auto value = ContextAccessor::getFilterStateField(
+      *stream_info, envoy_dynamic_module_type_filter_state_source_Stream, key, field);
+  const auto* string_value = absl::get_if<absl::string_view>(&value);
+  if (string_value == nullptr) {
+    return false;
+  }
+  *result = {string_value->data(), string_value->size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_http_get_filter_state_field_int(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result) {
+  const auto* stream_info = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr)->streamInfo();
+  if (stream_info == nullptr) {
+    return false;
+  }
+  const auto value = ContextAccessor::getFilterStateField(
+      *stream_info, envoy_dynamic_module_type_filter_state_source_Stream, key, field);
+  const auto* int_value = absl::get_if<int64_t>(&value);
+  if (int_value == nullptr) {
+    return false;
+  }
+  *result = *int_value;
   return true;
 }
 

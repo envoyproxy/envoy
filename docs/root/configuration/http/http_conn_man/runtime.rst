@@ -13,23 +13,25 @@ http_connection_manager.normalize_path
   This is evaluated at configuration load time and will apply to all requests for a given
   configuration.
 
+The following three runtime settings override the corresponding sampling percentages
+on the route or HTTP connection manager. See :ref:`arch_overview_tracing_sampling`.
+
 .. _config_http_conn_man_runtime_client_enabled:
 
 tracing.client_enabled
   % of requests that will be force traced if the
-  :ref:`config_http_conn_man_headers_x-client-trace-id` header is set. Defaults to 100.
+  :ref:`config_http_conn_man_headers_x-client-trace-id` header is set.
 
 .. _config_http_conn_man_runtime_global_enabled:
 
 tracing.global_enabled
   % of requests that will be traced after all other checks have been applied (force tracing,
-  sampling, etc.). Defaults to 100.
+  sampling, etc.).
 
 .. _config_http_conn_man_runtime_random_sampling:
 
 tracing.random_sampling
-  % of requests that will be randomly traced. See :ref:`here <arch_overview_tracing>` for more
-  information. Defaults to 100.
+  % of requests that will be randomly sampled for tracing.
 
 .. _config_http_conn_man_runtime_path_with_escaped_slashes_action:
 

@@ -36,8 +36,8 @@ using DefineMetricFn = decltype(&envoy_dynamic_module_callback_http_filter_confi
 using RecordFilterMetricFn = decltype(&envoy_dynamic_module_callback_http_filter_increment_counter);
 using ModuleBuffers = std::vector<envoy_dynamic_module_type_module_buffer>;
 
-// A stream ends after this many records, which bounds the per-stream pool the uncached path
-// interns label values into, and charges each record its share of the stream's teardown.
+// A stream ends after this many records, which charges each record its share of the stream's
+// setup and teardown.
 constexpr uint64_t RecordsPerStream = 64;
 
 // The benchmark main does not set up libevent, which a dispatcher needs.

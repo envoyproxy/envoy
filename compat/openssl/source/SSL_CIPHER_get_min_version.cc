@@ -20,7 +20,7 @@
 #include <ossl.h>
 
 /*
- * BoringSSL only returns: TLS1_3_VERSION, TLS1_2_VERSION, or SSL3_VERSION
+ * BoringSSL only returns: TLS1_3_VERSION, TLS1_2_VERSION, or TLS1_VERSION
  */
 extern "C" uint16_t SSL_CIPHER_get_min_version(const SSL_CIPHER* cipher) {
   // This logic was copied from BoringSSL's ssl_cipher.cc
@@ -35,5 +35,5 @@ extern "C" uint16_t SSL_CIPHER_get_min_version(const SSL_CIPHER* cipher) {
     return TLS1_2_VERSION;
   }
 
-  return SSL3_VERSION;
+  return TLS1_VERSION;
 }

@@ -87,6 +87,7 @@ public:
   uint64_t getConfigId();
   GolangFilterStats& stats() { return stats_; }
   const SecretReader& getSecretReader() const { return *secret_reader_; }
+  bool continueOnPanic() const { return continue_on_panic_; }
 
   absl::Status newGoPluginConfig();
   CAPIStatus defineMetric(uint32_t metric_type, absl::string_view name, uint32_t* metric_id);
@@ -100,6 +101,7 @@ private:
   const std::string so_path_;
   const Protobuf::Any plugin_config_;
   uint32_t concurrency_;
+  const bool continue_on_panic_;
 
   GolangFilterStats stats_;
 
@@ -390,6 +392,7 @@ private:
 
   void continueEncodeLocalReply(ProcessorState& state);
   void continueStatusInternal(ProcessorState& state, GolangStatus status);
+  CAPIStatus continueAfterPanic(ProcessorState& state);
   void continueData(ProcessorState& state);
 
   void sendLocalReplyInternal(ProcessorState& state, Http::Code response_code,
@@ -426,6 +429,10 @@ private:
 
   Event::Dispatcher* dispatcher_{nullptr};
   std::thread::id worker_thread_id_;
+
+  // Set once a plugin panic is continued (panic_policy CONTINUE), possibly from a Go thread. From
+  // then on the plugin is not called again for this stream, except to destroy it.
+  std::atomic<bool> bypass_go_{false};
 
   // mutex_ has three distinct roles:
   //

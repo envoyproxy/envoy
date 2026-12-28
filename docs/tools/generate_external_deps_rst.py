@@ -108,11 +108,6 @@ EXCLUDED_DEPS = (
     "antlr4-cpp-runtime",
     "buildtools",
     "com_github_chrusty_protoc_gen_jsonschema",
-    "fips_cmake_linux_aarch64",
-    "fips_cmake_linux_x86_64",
-    "fips_go_linux_amd64",
-    "fips_go_linux_arm64",
-    "fips_ninja",
     "rules_ruby")
 
 

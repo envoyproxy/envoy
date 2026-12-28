@@ -780,18 +780,39 @@ fn test_filter_state_callbacks_on_request_headers() {
 
   envoy_filter
     .expect_get_filter_state_typed()
-    .withf(|key| key == b"envoy.test.http_typed_object_for_rust")
+    .withf(|key| key == b"envoy.test.http_typed_object_for_sdk")
     .returning(|_| None)
     .once();
   envoy_filter
     .expect_set_filter_state_typed()
-    .withf(|key, _| key == b"envoy.test.http_typed_object_for_rust")
+    .withf(|key, _| key == b"envoy.test.http_typed_object_for_sdk")
     .return_const(true)
     .once();
   envoy_filter
     .expect_get_filter_state_typed()
-    .withf(|key| key == b"envoy.test.http_typed_object_for_rust")
+    .withf(|key| key == b"envoy.test.http_typed_object_for_sdk")
     .returning(|_| Some(EnvoyBuffer::new(b"typed_value")))
+    .once();
+  let typed_key = b"envoy.test.http_typed_object_for_sdk";
+  envoy_filter
+    .expect_get_filter_state_field_string()
+    .withf(move |key, field| key == typed_key && field == b"value")
+    .returning(|_, _| Some(EnvoyBuffer::new(b"typed_value")))
+    .once();
+  envoy_filter
+    .expect_get_filter_state_field_int()
+    .withf(move |key, field| key == typed_key && field == b"length")
+    .return_const(Some(b"typed_value".len() as i64))
+    .once();
+  envoy_filter
+    .expect_get_filter_state_field_int()
+    .withf(move |key, field| key == typed_key && field == b"value")
+    .return_const(None::<i64>)
+    .once();
+  envoy_filter
+    .expect_get_filter_state_field_string()
+    .withf(move |key, field| key == typed_key && field == b"missing")
+    .returning(|_, _| None)
     .once();
   envoy_filter
     .expect_set_filter_state_typed()
@@ -800,7 +821,7 @@ fn test_filter_state_callbacks_on_request_headers() {
     .once();
   envoy_filter
     .expect_has_filter_state()
-    .withf(|key| key == b"envoy.test.http_typed_object_for_rust")
+    .withf(|key| key == b"envoy.test.http_typed_object_for_sdk")
     .return_const(true)
     .once();
   envoy_filter

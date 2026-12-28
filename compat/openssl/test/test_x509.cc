@@ -75,3 +75,59 @@ TEST(X509Test, test_i2d_X509_PUBKEY) {
 
   OPENSSL_free(bytes);
 }
+
+TEST(X509Test, test_X509_dup_ref) {
+  EXPECT_EQ(nullptr, X509_dup_ref(nullptr));
+
+  bssl::UniquePtr<X509> cert{X509_new()};
+  ASSERT_TRUE(cert);
+  bssl::UniquePtr<X509> ref{X509_dup_ref(cert.get())};
+  ASSERT_EQ(cert.get(), ref.get());
+
+  // The reference keeps the object alive.
+  cert.reset();
+  EXPECT_NE(nullptr, X509_get_subject_name(ref.get()));
+}
+
+TEST(X509Test, test_X509_CRL_dup_ref) {
+  EXPECT_EQ(nullptr, X509_CRL_dup_ref(nullptr));
+
+  static const char crl_pem[] = R"(
+-----BEGIN X509 CRL-----
+MIGVMD0wCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwEVGVzdBcNMjYxMjE4MTgyNjM4
+WhgPMjEyNjExMjQxODI2MzhaMAoGCCqGSM49BAMCA0gAMEUCIEBKbIG0yae4QLWO
+cATOPq+wRTUP+9ESeJGhOiyoDbXcAiEAp4/yGHk9Y9rvhFpM+Fen45OrIHvzYkOy
+qSBPk4BsiMw=
+-----END X509 CRL-----
+)";
+  bssl::UniquePtr<BIO> bio{BIO_new_mem_buf(crl_pem, strlen(crl_pem))};
+  ASSERT_TRUE(bio);
+  bssl::UniquePtr<X509_CRL> crl{PEM_read_bio_X509_CRL(bio.get(), nullptr, nullptr, nullptr)};
+  ASSERT_TRUE(crl);
+  bssl::UniquePtr<X509_CRL> ref{X509_CRL_dup_ref(crl.get())};
+  ASSERT_EQ(crl.get(), ref.get());
+
+  crl.reset();
+  EXPECT_NE(nullptr, X509_CRL_get_issuer(ref.get()));
+}
+
+TEST(X509Test, test_X509_chain_up_ref) {
+  EXPECT_EQ(nullptr, X509_chain_up_ref(nullptr));
+
+  bssl::UniquePtr<STACK_OF(X509)> chain{sk_X509_new_null()};
+  ASSERT_TRUE(chain);
+  X509* cert = X509_new();
+  ASSERT_TRUE(cert);
+  ASSERT_TRUE(sk_X509_push(chain.get(), cert));
+
+  bssl::UniquePtr<STACK_OF(X509)> copy{X509_chain_up_ref(chain.get())};
+  ASSERT_TRUE(copy);
+  ASSERT_NE(chain.get(), copy.get());
+  ASSERT_EQ(1, sk_X509_num(copy.get()));
+  EXPECT_EQ(cert, sk_X509_value(copy.get(), 0));
+
+  // Freeing the original chain and its certificate leaves the copy usable.
+  sk_X509_pop_free(chain.release(), X509_free);
+  EXPECT_NE(nullptr, X509_get_subject_name(sk_X509_value(copy.get(), 0)));
+  sk_X509_pop_free(copy.release(), X509_free);
+}

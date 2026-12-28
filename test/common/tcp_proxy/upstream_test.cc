@@ -17,6 +17,7 @@
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/tcp/mocks.h"
+#include "test/mocks/upstream/host.h"
 #include "test/mocks/upstream/load_balancer_context.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/network_utility.h"
@@ -1033,6 +1034,44 @@ TEST_F(CombinedUpstreamTest, DownstreamDisconnect) {
   this->setup();
   EXPECT_CALL(this->callbacks_, onEvent(_)).Times(0);
   EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+}
+
+// A connect failure from the pool reaches the TCP proxy as a remote close, which sets the upstream
+// connection failure response flag while connecting.
+TEST_F(CombinedUpstreamTest, PoolConnectFailureRaisesRemoteClose) {
+  this->setup();
+  auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::RemoteClose));
+  this->mock_router_upstream_request_->onPoolFailure(
+      ConnectionPool::PoolFailureReason::LocalConnectionFailure, "connect failure", host);
+}
+
+// A connect timeout carries the host, so it reaches the TCP proxy as a remote close, although the
+// router resets it with the same reason as a pending timeout.
+TEST_F(CombinedUpstreamTest, PoolConnectTimeoutRaisesRemoteClose) {
+  this->setup();
+  auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::RemoteClose));
+  this->mock_router_upstream_request_->onPoolFailure(ConnectionPool::PoolFailureReason::Timeout,
+                                                     "connect timeout", host);
+}
+
+// A pool overflow reports no host, and it reaches the TCP proxy as a remote close.
+TEST_F(CombinedUpstreamTest, PoolOverflowWithoutHostRaisesRemoteClose) {
+  this->setup();
+  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::RemoteClose));
+  this->mock_router_upstream_request_->onPoolFailure(ConnectionPool::PoolFailureReason::Overflow,
+                                                     "", nullptr);
+}
+
+// A request whose wait in the pool's queue timed out took no host, so it reaches the TCP proxy as a
+// local close, as in the classic mode, and no host is charged for it.
+TEST_F(CombinedUpstreamTest, PoolPendingTimeoutRaisesLocalClose) {
+  this->setup();
+  auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  this->mock_router_upstream_request_->onPoolFailure(
+      ConnectionPool::PoolFailureReason::PendingTimeout, "pending request timeout", host);
 }
 
 TEST_F(CombinedUpstreamTest, OnSuccessCalledOnValidResponse) {

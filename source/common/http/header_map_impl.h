@@ -142,11 +142,14 @@ protected:
   };
 
   /**
-   * Base class for a static lookup table that converts a string key into an O(1) header.
+   * Base class for a static lookup table that converts a string key into an O(1) header. Each
+   * value points at the header's entry in the finalized CustomInlineHeaderRegistry, which holds
+   * both the key and the inline slot index. The registry is a std::map that is never destroyed and
+   * whose nodes never move, so the pointers stay valid, and a miss returns nullptr.
    */
   template <class Interface>
   struct StaticLookupTable
-      : public CompiledStringMap<std::function<StaticLookupResponse(HeaderMapImpl&)>> {
+      : public CompiledStringMap<const CustomInlineHeaderRegistry::RegistrationMap::value_type*> {
     StaticLookupTable();
 
     std::vector<KV> finalizedTable() {
@@ -156,9 +159,7 @@ protected:
       std::vector<KV> input;
       input.reserve(size_);
       for (const auto& header : headers) {
-        input.emplace_back(header.first.get(), [&header](HeaderMapImpl& h) -> StaticLookupResponse {
-          return {&h.inlineHeaders()[header.second], &header.first};
-        });
+        input.emplace_back(header.first.get(), &header);
       }
       return input;
     }
@@ -176,15 +177,15 @@ protected:
 
     static std::optional<StaticLookupResponse> lookup(HeaderMapImpl& header_map,
                                                       absl::string_view key) {
-      const auto& entry = ConstSingleton<StaticLookupTable>::get().find(key);
+      const auto* entry = ConstSingleton<StaticLookupTable>::get().find(key);
       if (entry != nullptr) {
-        return entry(header_map);
+        return StaticLookupResponse{&header_map.inlineHeaders()[entry->second], &entry->first};
       } else {
         return std::nullopt;
       }
     }
 
-    // This is the size of the number of callbacks; in the case of Requests,
+    // This is the number of registered inline headers; in the case of Requests,
     // this is one smaller than the number of entries in the lookup table,
     // because of legacy `host` mapping to the same thing as `:authority`.
     size_t size_;

@@ -77,6 +77,7 @@ TEST(SockmapSocketInterface, CreateBootstrapExtensionAppliesDefaults) {
   ASSERT_NE(sockmap_extension, nullptr);
 
   EXPECT_TRUE(sockmap_extension->registerUserSpaceSockets());
+  EXPECT_TRUE(interface.lastConfig().register_user_space_sockets);
   EXPECT_EQ(interface.lastConfig().sockhash_max_entries, 65536U);
   EXPECT_EQ(interface.lastConfig().bpf_program_path, "");
   EXPECT_EQ(interface.lastConfig().cgroup_path, "");
@@ -116,6 +117,7 @@ TEST(SockmapSocketInterface, CreateBootstrapExtensionParsesExplicitValues) {
   EXPECT_EQ(interface.lastConfig().accelerated_ports[1].start, 6000U);
   EXPECT_EQ(interface.lastConfig().accelerated_ports[1].end, 6010U);
   EXPECT_TRUE(sockmap_extension->registerUserSpaceSockets());
+  EXPECT_TRUE(interface.lastConfig().register_user_space_sockets);
 
   // With a datapath loaded and registration enabled, IPv4 stream sockets use the accelerated
   // handle. The returned extension stays alive, so the interface back pointer is valid here.
@@ -225,6 +227,8 @@ TEST(SockmapSocketInterface, CreateBootstrapExtensionDisablesRegistration) {
   auto* sockmap_extension = dynamic_cast<SockmapSocketInterfaceExtension*>(extension.get());
   ASSERT_NE(sockmap_extension, nullptr);
   EXPECT_FALSE(sockmap_extension->registerUserSpaceSockets());
+  // The loader then skips the sockhash layout check, since user space never writes the sockhash.
+  EXPECT_FALSE(interface.lastConfig().register_user_space_sockets);
 
   // Even with a datapath loaded, disabling registration keeps IPv4 stream sockets on the standard
   // handle.

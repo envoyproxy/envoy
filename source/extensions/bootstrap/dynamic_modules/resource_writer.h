@@ -6,6 +6,7 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -282,7 +283,10 @@ protected:
   /**
    * Passes a write of the resource to the manager of the writer. A removal of the resource from
    * inside the call is queued instead of cancelling the write.
-   * @param call makes the call of the manager, which can throw.
+   * @param call makes the call of the manager, which can throw. An EnvoyException fails the write.
+   * Running out of memory still crashes. Any other exception is a bug in a manager or a factory,
+   * so it fails the write too, which keeps one bad write of a module from taking down every
+   * worker, and debug builds crash on it.
    */
   template <class Call>
   absl::StatusOr<bool> applyWithManager(absl::string_view name, const Call& call) {
@@ -290,7 +294,20 @@ protected:
     absl::StatusOr<bool> update_or_error = absl::UnknownError("not applied");
     TRY_ASSERT_MAIN_THREAD { update_or_error = call(); }
     END_TRY
-    CATCH(const EnvoyException& e, { update_or_error = absl::InvalidArgumentError(e.what()); });
+    CATCH(const EnvoyException& e, { update_or_error = absl::InvalidArgumentError(e.what()); })
+    CATCH(const std::bad_alloc&,
+          { PANIC("out of memory while applying a bootstrap writer's write"); })
+    MULTI_CATCH(
+        const std::exception& e,
+        {
+          IS_ENVOY_BUG(
+              fmt::format("the manager of {} threw a non-Envoy exception: {}", name, e.what()));
+          update_or_error = absl::InternalError(e.what());
+        },
+        {
+          IS_ENVOY_BUG(fmt::format("the manager of {} threw an unknown exception", name));
+          update_or_error = absl::InternalError("unknown exception");
+        });
     applying_name_ = {};
     return update_or_error;
   }

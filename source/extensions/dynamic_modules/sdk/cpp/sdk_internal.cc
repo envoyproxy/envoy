@@ -353,6 +353,25 @@ std::unique_ptr<ChildSpan> SpanImpl::spawnChild(std::string_view operation) {
   return std::make_unique<ChildSpanImpl>(host_plugin_ptr_, child);
 }
 
+// What the SDK does to the stream the first time a hook of an HTTP filter throws, on top of
+// returning the hook's fail-closed status, as the Rust SDK does.
+enum class HttpHookFailure {
+  // Sends a 500 local reply, unless the filter sent its own local reply. For the request path,
+  // where nothing has been sent downstream yet.
+  LocalReply,
+  // Resets the stream. For the response path and the asynchronous hooks, where a response may
+  // already be on its way downstream.
+  ResetStream,
+  // Only logs, and leaves the filter running. For the notification hooks, which cannot change the
+  // outcome of the stream, so stopping the filter there would leave nothing to end the stream.
+  LogOnly,
+};
+
+// How many watermark hooks of the module's HTTP filters are on the stack of this thread. A hook of
+// one filter can run inside a watermark hook of another, as when that one continues the stream, so
+// the count covers every filter of the module rather than each filter's own.
+static thread_local uint32_t http_watermark_hook_depth = 0;
+
 // HttpFilterHandle implementation
 class HttpFilterHandleImpl : public HttpFilterHandle {
 public:
@@ -362,6 +381,51 @@ public:
         response_trailers_(host_plugin_ptr), received_request_body_(host_plugin_ptr),
         received_response_body_(host_plugin_ptr), buffered_request_body_(host_plugin_ptr),
         buffered_response_body_(host_plugin_ptr) {}
+
+  ~HttpFilterHandleImpl() override {
+    if (failure_scheduler_ != nullptr) {
+      envoy_dynamic_module_callback_http_filter_scheduler_delete(failure_scheduler_);
+    }
+  }
+
+  // Marks the filter failed after a hook threw and ends the stream once, unless the failure is
+  // LogOnly. A nested hook of the same filter can throw first and end the stream, so a later
+  // failure does nothing. Inside a watermark hook of a filter of the module, Envoy walks the
+  // stream's watermark callbacks, which ending the stream from there would free, so the stream ends
+  // from a scheduled event instead. The event comes from a scheduler of its own with the id 0,
+  // which the filter's scheduler never hands out.
+  void fail(HttpHookFailure failure) noexcept {
+    if (failure == HttpHookFailure::LogOnly || failed_) {
+      return;
+    }
+    failed_ = true;
+    if (http_watermark_hook_depth == 0) {
+      endStream(failure);
+      return;
+    }
+    if (failure_scheduler_ == nullptr) {
+      failure_scheduler_ =
+          envoy_dynamic_module_callback_http_filter_scheduler_new(host_plugin_ptr_);
+    }
+    if (failure_scheduler_ != nullptr) {
+      deferred_failure_ = failure;
+      envoy_dynamic_module_callback_http_filter_scheduler_commit(failure_scheduler_, 0);
+    }
+  }
+
+  // Resets the stream, or sends the 500 of a request hook. The filter is already failed, so the
+  // local reply hook that the 500 runs skips it. A filter that sent its own local reply keeps it,
+  // since Envoy answers a second local reply made after the response headers went out by resetting
+  // the stream, which would cut the first one off.
+  void endStream(HttpHookFailure failure) noexcept {
+    if (failure == HttpHookFailure::ResetStream) {
+      resetStream(HttpFilterStreamResetReason::LocalReset, "filter exception");
+    } else if (!local_reply_sent_) {
+      const HeaderView headers[] = {{"content-type", "text/plain"}};
+      sendLocalResponse(500, headers, "Internal Server Error: filter exception",
+                        "dynamic_module_filter_exception");
+    }
+  }
 
   std::optional<std::string_view> getMetadataString(std::string_view ns,
                                                     std::string_view key) override {
@@ -1092,6 +1156,15 @@ public:
   std::unique_ptr<HttpFilter> plugin_;
   bool stream_complete_ = false;
   bool local_reply_sent_ = false;
+  // Set once a hook of the filter threw. The filter may be inconsistent after that, so no later
+  // hook calls it, and each hook that returns a status returns its fail-closed one. Otherwise a
+  // later body hook that returns Continue would release the headers that the hook that threw had
+  // stopped.
+  bool failed_ = false;
+  // The failure that the event of failure_scheduler_ carries out, after a hook threw inside a
+  // watermark hook.
+  HttpHookFailure deferred_failure_ = HttpHookFailure::LogOnly;
+  void* failure_scheduler_ = nullptr;
 };
 
 // HttpFilterConfigHandle implementation
@@ -1338,6 +1411,46 @@ template <class T> void* wrapPointer(const T* ptr) {
   return reinterpret_cast<void*>(const_cast<T*>(ptr));
 }
 
+// Runs a hook of the filter behind HANDLE through the exception barrier. A hook that throws ends
+// the stream as FAILURE says, and a failed filter is never called again, so its hooks return
+// FAIL_CLOSED at once. A hook that returns after a nested hook of the same filter failed it
+// returns FAIL_CLOSED too, since the stream is ending. Every per-stream hook of the HTTP filter
+// runs through this or runHttpFilterHookVoid, apart from destroy, which always runs onDestroy.
+template <class Status, class Body>
+Status runHttpFilterHook(const char* function_name, HttpFilterHandleImpl& handle,
+                         HttpHookFailure failure, Status fail_closed, Body&& body) noexcept {
+  if (handle.failed_) {
+    return fail_closed;
+  }
+  bool returned = false;
+  const Status status = failClosed(function_name, fail_closed, [&]() -> Status {
+    const Status result = body();
+    returned = true;
+    return result;
+  });
+  if (!returned) {
+    handle.fail(failure);
+  }
+  return handle.failed_ ? fail_closed : status;
+}
+
+// The void returning counterpart of runHttpFilterHook.
+template <class Body>
+void runHttpFilterHookVoid(const char* function_name, HttpFilterHandleImpl& handle,
+                           HttpHookFailure failure, Body&& body) noexcept {
+  if (handle.failed_) {
+    return;
+  }
+  bool returned = false;
+  failClosedVoid(function_name, [&]() {
+    body();
+    returned = true;
+  });
+  if (!returned) {
+    handle.fail(failure);
+  }
+}
+
 struct HttpFilterFactoryWrapper {
   std::unique_ptr<HttpFilterConfigHandleImpl> config_handle_;
   std::unique_ptr<HttpFilterFactory> factory_;
@@ -1456,12 +1569,13 @@ envoy_dynamic_module_type_http_filter_module_ptr envoy_dynamic_module_on_http_fi
 void envoy_dynamic_module_on_http_filter_destroy(
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr) {
   failClosedVoid("envoy_dynamic_module_on_http_filter_destroy", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+    // Owned before the module runs, so that the handle is freed even if onDestroy throws.
+    std::unique_ptr<HttpFilterHandleImpl> plugin_handle(
+        unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr));
     if (plugin_handle == nullptr) {
       return;
     }
     plugin_handle->plugin_->onDestroy();
-    delete plugin_handle;
   });
 }
 
@@ -1469,17 +1583,16 @@ envoy_dynamic_module_type_on_http_filter_request_headers_status
 envoy_dynamic_module_on_http_filter_request_headers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, bool end_of_stream) {
-  return failClosed(
-      "envoy_dynamic_module_on_http_filter_request_headers",
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (plugin_handle == nullptr) {
+    return envoy_dynamic_module_type_on_http_filter_request_headers_status_Continue;
+  }
+  return runHttpFilterHook(
+      "envoy_dynamic_module_on_http_filter_request_headers", *plugin_handle,
+      HttpHookFailure::LocalReply,
       envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration, [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-
-        if (plugin_handle == nullptr) {
-          return envoy_dynamic_module_type_on_http_filter_request_headers_status_Continue;
-        }
         auto status = plugin_handle->plugin_->onRequestHeaders(plugin_handle->request_headers_,
                                                                end_of_stream);
-
         return static_cast<envoy_dynamic_module_type_on_http_filter_request_headers_status>(status);
       });
 }
@@ -1488,14 +1601,14 @@ envoy_dynamic_module_type_on_http_filter_request_body_status
 envoy_dynamic_module_on_http_filter_request_body(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, bool end_of_stream) {
-  return failClosed(
-      "envoy_dynamic_module_on_http_filter_request_body",
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (plugin_handle == nullptr) {
+    return envoy_dynamic_module_type_on_http_filter_request_body_status_Continue;
+  }
+  return runHttpFilterHook(
+      "envoy_dynamic_module_on_http_filter_request_body", *plugin_handle,
+      HttpHookFailure::LocalReply,
       envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer, [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-        if (plugin_handle == nullptr) {
-          return envoy_dynamic_module_type_on_http_filter_request_body_status_Continue;
-        }
-
         auto status = plugin_handle->plugin_->onRequestBody(plugin_handle->received_request_body_,
                                                             end_of_stream);
         return static_cast<envoy_dynamic_module_type_on_http_filter_request_body_status>(status);
@@ -1506,14 +1619,14 @@ envoy_dynamic_module_type_on_http_filter_request_trailers_status
 envoy_dynamic_module_on_http_filter_request_trailers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr) {
-  return failClosed(
-      "envoy_dynamic_module_on_http_filter_request_trailers",
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (plugin_handle == nullptr) {
+    return envoy_dynamic_module_type_on_http_filter_request_trailers_status_Continue;
+  }
+  return runHttpFilterHook(
+      "envoy_dynamic_module_on_http_filter_request_trailers", *plugin_handle,
+      HttpHookFailure::LocalReply,
       envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration, [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-        if (plugin_handle == nullptr) {
-          return envoy_dynamic_module_type_on_http_filter_request_trailers_status_Continue;
-        }
-
         auto status = plugin_handle->plugin_->onRequestTrailers(plugin_handle->request_trailers_);
         return static_cast<envoy_dynamic_module_type_on_http_filter_request_trailers_status>(
             status);
@@ -1524,14 +1637,14 @@ envoy_dynamic_module_type_on_http_filter_response_headers_status
 envoy_dynamic_module_on_http_filter_response_headers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, bool end_of_stream) {
-  return failClosed(
-      "envoy_dynamic_module_on_http_filter_response_headers",
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (plugin_handle == nullptr || plugin_handle->local_reply_sent_) {
+    return envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue;
+  }
+  return runHttpFilterHook(
+      "envoy_dynamic_module_on_http_filter_response_headers", *plugin_handle,
+      HttpHookFailure::ResetStream,
       envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration, [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-        if (plugin_handle == nullptr || plugin_handle->local_reply_sent_) {
-          return envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue;
-        }
-
         auto status = plugin_handle->plugin_->onResponseHeaders(plugin_handle->response_headers_,
                                                                 end_of_stream);
         return static_cast<envoy_dynamic_module_type_on_http_filter_response_headers_status>(
@@ -1543,14 +1656,14 @@ envoy_dynamic_module_type_on_http_filter_response_body_status
 envoy_dynamic_module_on_http_filter_response_body(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, bool end_of_stream) {
-  return failClosed(
-      "envoy_dynamic_module_on_http_filter_response_body",
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (plugin_handle == nullptr || plugin_handle->local_reply_sent_) {
+    return envoy_dynamic_module_type_on_http_filter_response_body_status_Continue;
+  }
+  return runHttpFilterHook(
+      "envoy_dynamic_module_on_http_filter_response_body", *plugin_handle,
+      HttpHookFailure::ResetStream,
       envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer, [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-        if (plugin_handle == nullptr || plugin_handle->local_reply_sent_) {
-          return envoy_dynamic_module_type_on_http_filter_response_body_status_Continue;
-        }
-
         auto status = plugin_handle->plugin_->onResponseBody(plugin_handle->received_response_body_,
                                                              end_of_stream);
         return static_cast<envoy_dynamic_module_type_on_http_filter_response_body_status>(status);
@@ -1561,14 +1674,14 @@ envoy_dynamic_module_type_on_http_filter_response_trailers_status
 envoy_dynamic_module_on_http_filter_response_trailers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr) {
-  return failClosed(
-      "envoy_dynamic_module_on_http_filter_response_trailers",
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (plugin_handle == nullptr || plugin_handle->local_reply_sent_) {
+    return envoy_dynamic_module_type_on_http_filter_response_trailers_status_Continue;
+  }
+  return runHttpFilterHook(
+      "envoy_dynamic_module_on_http_filter_response_trailers", *plugin_handle,
+      HttpHookFailure::ResetStream,
       envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration, [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-        if (plugin_handle == nullptr || plugin_handle->local_reply_sent_) {
-          return envoy_dynamic_module_type_on_http_filter_response_trailers_status_Continue;
-        }
-
         auto status = plugin_handle->plugin_->onResponseTrailers(plugin_handle->response_trailers_);
         return static_cast<envoy_dynamic_module_type_on_http_filter_response_trailers_status>(
             status);
@@ -1578,26 +1691,38 @@ envoy_dynamic_module_on_http_filter_response_trailers(
 void envoy_dynamic_module_on_http_filter_stream_complete(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr) {
-  failClosedVoid("envoy_dynamic_module_on_http_filter_stream_complete", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-    if (plugin_handle == nullptr) {
-      return;
-    }
-    plugin_handle->stream_complete_ = true;
-    plugin_handle->plugin_->onStreamComplete();
-  });
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (plugin_handle == nullptr) {
+    return;
+  }
+  plugin_handle->stream_complete_ = true;
+  runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_stream_complete", *plugin_handle,
+                        HttpHookFailure::LogOnly,
+                        [&]() { plugin_handle->plugin_->onStreamComplete(); });
 }
 
 void envoy_dynamic_module_on_http_filter_scheduled(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, uint64_t event_id) {
-  failClosedVoid("envoy_dynamic_module_on_http_filter_scheduled", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || !plugin_handle->scheduler_ || plugin_handle->stream_complete_) {
-      return;
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_) {
+    return;
+  }
+  if (event_id == 0) {
+    // The end of the stream that a hook which threw inside a watermark hook left for this event.
+    const HttpHookFailure failure =
+        std::exchange(plugin_handle->deferred_failure_, HttpHookFailure::LogOnly);
+    if (failure != HttpHookFailure::LogOnly) {
+      plugin_handle->endStream(failure);
     }
-    plugin_handle->scheduler_->onScheduled(event_id);
-  });
+    return;
+  }
+  if (!plugin_handle->scheduler_) {
+    return;
+  }
+  runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_scheduled", *plugin_handle,
+                        HttpHookFailure::ResetStream,
+                        [&]() { plugin_handle->scheduler_->onScheduled(event_id); });
 }
 
 void envoy_dynamic_module_on_http_filter_http_callout_done(
@@ -1606,148 +1731,152 @@ void envoy_dynamic_module_on_http_filter_http_callout_done(
     envoy_dynamic_module_type_http_callout_result result,
     envoy_dynamic_module_type_envoy_http_header* headers, size_t headers_size,
     envoy_dynamic_module_type_envoy_buffer* body_chunks, size_t body_chunks_size) {
-  failClosedVoid("envoy_dynamic_module_on_http_filter_http_callout_done", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || plugin_handle->stream_complete_) {
-      return;
-    }
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_) {
+    return;
+  }
+  runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_http_callout_done", *plugin_handle,
+                        HttpHookFailure::ResetStream, [&]() {
+                          auto* typed_headers = reinterpret_cast<HeaderView*>(headers);
+                          auto* typed_body_chunks = reinterpret_cast<BufferView*>(body_chunks);
 
-    auto* typed_headers = reinterpret_cast<HeaderView*>(headers);
-    auto* typed_body_chunks = reinterpret_cast<BufferView*>(body_chunks);
-
-    auto it = plugin_handle->callout_callbacks_.find(callout_id);
-    if (it != plugin_handle->callout_callbacks_.end()) {
-      auto callback = it->second;
-      plugin_handle->callout_callbacks_.erase(it);
-      callback->onHttpCalloutDone(static_cast<HttpCalloutResult>(result),
-                                  {typed_headers, headers_size},
-                                  {typed_body_chunks, body_chunks_size});
-    }
-  });
+                          auto it = plugin_handle->callout_callbacks_.find(callout_id);
+                          if (it != plugin_handle->callout_callbacks_.end()) {
+                            auto callback = it->second;
+                            plugin_handle->callout_callbacks_.erase(it);
+                            callback->onHttpCalloutDone(static_cast<HttpCalloutResult>(result),
+                                                        {typed_headers, headers_size},
+                                                        {typed_body_chunks, body_chunks_size});
+                          }
+                        });
 }
 
 void envoy_dynamic_module_on_http_filter_http_stream_headers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, uint64_t stream_id,
     envoy_dynamic_module_type_envoy_http_header* headers, size_t headers_size, bool end_stream) {
-  failClosedVoid("envoy_dynamic_module_on_http_filter_http_stream_headers", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || plugin_handle->stream_complete_) {
-      return;
-    }
-
-    auto it = plugin_handle->stream_callbacks_.find(stream_id);
-    if (it != plugin_handle->stream_callbacks_.end()) {
-      auto* typed_headers = reinterpret_cast<HeaderView*>(headers);
-      it->second->onHttpStreamHeaders(stream_id, {typed_headers, headers_size}, end_stream);
-    }
-  });
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_) {
+    return;
+  }
+  runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_http_stream_headers", *plugin_handle,
+                        HttpHookFailure::ResetStream, [&]() {
+                          auto it = plugin_handle->stream_callbacks_.find(stream_id);
+                          if (it != plugin_handle->stream_callbacks_.end()) {
+                            auto* typed_headers = reinterpret_cast<HeaderView*>(headers);
+                            it->second->onHttpStreamHeaders(
+                                stream_id, {typed_headers, headers_size}, end_stream);
+                          }
+                        });
 }
 
 void envoy_dynamic_module_on_http_filter_http_stream_data(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, uint64_t stream_id,
     const envoy_dynamic_module_type_envoy_buffer* chunks, size_t chunks_size, bool end_stream) {
-  failClosedVoid("envoy_dynamic_module_on_http_filter_http_stream_data", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || plugin_handle->stream_complete_) {
-      return;
-    }
-
-    auto it = plugin_handle->stream_callbacks_.find(stream_id);
-    if (it != plugin_handle->stream_callbacks_.end()) {
-      auto* typed_chunks = reinterpret_cast<BufferView*>(
-          const_cast<envoy_dynamic_module_type_envoy_buffer*>(chunks));
-      it->second->onHttpStreamData(stream_id, {typed_chunks, chunks_size}, end_stream);
-    }
-  });
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_) {
+    return;
+  }
+  runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_http_stream_data", *plugin_handle,
+                        HttpHookFailure::ResetStream, [&]() {
+                          auto it = plugin_handle->stream_callbacks_.find(stream_id);
+                          if (it != plugin_handle->stream_callbacks_.end()) {
+                            auto* typed_chunks = reinterpret_cast<BufferView*>(
+                                const_cast<envoy_dynamic_module_type_envoy_buffer*>(chunks));
+                            it->second->onHttpStreamData(stream_id, {typed_chunks, chunks_size},
+                                                         end_stream);
+                          }
+                        });
 }
 
 void envoy_dynamic_module_on_http_filter_http_stream_trailers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, uint64_t stream_id,
     envoy_dynamic_module_type_envoy_http_header* trailers, size_t trailers_size) {
-  failClosedVoid("envoy_dynamic_module_on_http_filter_http_stream_trailers", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || plugin_handle->stream_complete_) {
-      return;
-    }
-
-    auto it = plugin_handle->stream_callbacks_.find(stream_id);
-    if (it != plugin_handle->stream_callbacks_.end()) {
-      auto* typed_trailers = reinterpret_cast<HeaderView*>(trailers);
-      it->second->onHttpStreamTrailers(stream_id, {typed_trailers, trailers_size});
-    }
-  });
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_) {
+    return;
+  }
+  runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_http_stream_trailers", *plugin_handle,
+                        HttpHookFailure::ResetStream, [&]() {
+                          auto it = plugin_handle->stream_callbacks_.find(stream_id);
+                          if (it != plugin_handle->stream_callbacks_.end()) {
+                            auto* typed_trailers = reinterpret_cast<HeaderView*>(trailers);
+                            it->second->onHttpStreamTrailers(stream_id,
+                                                             {typed_trailers, trailers_size});
+                          }
+                        });
 }
 
 void envoy_dynamic_module_on_http_filter_http_stream_complete(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, uint64_t stream_id) {
-  failClosedVoid("envoy_dynamic_module_on_http_filter_http_stream_complete", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || plugin_handle->stream_complete_) {
-      return;
-    }
-
-    auto it = plugin_handle->stream_callbacks_.find(stream_id);
-    if (it != plugin_handle->stream_callbacks_.end()) {
-      auto* cb = it->second;
-      plugin_handle->stream_callbacks_.erase(it);
-      cb->onHttpStreamComplete(stream_id);
-    }
-  });
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_) {
+    return;
+  }
+  runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_http_stream_complete", *plugin_handle,
+                        HttpHookFailure::ResetStream, [&]() {
+                          auto it = plugin_handle->stream_callbacks_.find(stream_id);
+                          if (it != plugin_handle->stream_callbacks_.end()) {
+                            auto* cb = it->second;
+                            plugin_handle->stream_callbacks_.erase(it);
+                            cb->onHttpStreamComplete(stream_id);
+                          }
+                        });
 }
 
 void envoy_dynamic_module_on_http_filter_http_stream_reset(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, uint64_t stream_id,
     envoy_dynamic_module_type_http_stream_reset_reason reason) {
-  failClosedVoid("envoy_dynamic_module_on_http_filter_http_stream_reset", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || plugin_handle->stream_complete_) {
-      return;
-    }
-
-    auto it = plugin_handle->stream_callbacks_.find(stream_id);
-    if (it != plugin_handle->stream_callbacks_.end()) {
-      auto* cb = it->second;
-      plugin_handle->stream_callbacks_.erase(it);
-      cb->onHttpStreamReset(stream_id, static_cast<HttpStreamResetReason>(reason));
-    }
-  });
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_) {
+    return;
+  }
+  runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_http_stream_reset", *plugin_handle,
+                        HttpHookFailure::ResetStream, [&]() {
+                          auto it = plugin_handle->stream_callbacks_.find(stream_id);
+                          if (it != plugin_handle->stream_callbacks_.end()) {
+                            auto* cb = it->second;
+                            plugin_handle->stream_callbacks_.erase(it);
+                            cb->onHttpStreamReset(stream_id,
+                                                  static_cast<HttpStreamResetReason>(reason));
+                          }
+                        });
 }
 
 void envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr) {
-  failClosedVoid(
-      "envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark", [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-        if (!plugin_handle || plugin_handle->stream_complete_) {
-          return;
-        }
-
-        if (plugin_handle->downstream_watermark_callbacks_) {
-          plugin_handle->downstream_watermark_callbacks_->onAboveWriteBufferHighWatermark();
-        }
-      });
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_ ||
+      !plugin_handle->downstream_watermark_callbacks_) {
+    return;
+  }
+  ++http_watermark_hook_depth;
+  runHttpFilterHookVoid(
+      "envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark",
+      *plugin_handle, HttpHookFailure::LogOnly,
+      [&]() { plugin_handle->downstream_watermark_callbacks_->onAboveWriteBufferHighWatermark(); });
+  --http_watermark_hook_depth;
 }
 
 void envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr) {
-  failClosedVoid(
-      "envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark", [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-        if (!plugin_handle || plugin_handle->stream_complete_) {
-          return;
-        }
-
-        if (plugin_handle->downstream_watermark_callbacks_) {
-          plugin_handle->downstream_watermark_callbacks_->onBelowWriteBufferLowWatermark();
-        }
-      });
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (!plugin_handle || plugin_handle->stream_complete_ ||
+      !plugin_handle->downstream_watermark_callbacks_) {
+    return;
+  }
+  ++http_watermark_hook_depth;
+  runHttpFilterHookVoid(
+      "envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark",
+      *plugin_handle, HttpHookFailure::LogOnly,
+      [&]() { plugin_handle->downstream_watermark_callbacks_->onBelowWriteBufferLowWatermark(); });
+  --http_watermark_hook_depth;
 }
 
 envoy_dynamic_module_type_on_http_filter_local_reply_status
@@ -1755,19 +1884,37 @@ envoy_dynamic_module_on_http_filter_local_reply(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr, uint32_t response_code,
     envoy_dynamic_module_type_envoy_buffer details, bool reset_imminent) {
-  return failClosed(
-      "envoy_dynamic_module_on_http_filter_local_reply",
+  auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+  if (plugin_handle == nullptr) {
+    return envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue;
+  }
+  const bool failed_before = plugin_handle->failed_;
+  const bool own_reply = plugin_handle->local_reply_sent_;
+  auto module_status = envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue;
+  const auto status = runHttpFilterHook(
+      "envoy_dynamic_module_on_http_filter_local_reply", *plugin_handle, HttpHookFailure::LogOnly,
       envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue, [&]() {
-        auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
-        if (plugin_handle == nullptr) {
-          return envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue;
-        }
-        return static_cast<envoy_dynamic_module_type_on_http_filter_local_reply_status>(
+        module_status = static_cast<envoy_dynamic_module_type_on_http_filter_local_reply_status>(
             plugin_handle->plugin_->onLocalReply(
                 response_code,
                 std::string_view(details.ptr == nullptr ? "" : details.ptr, details.length),
                 reset_imminent));
+        return module_status;
       });
+  // A nested hook that failed the filter during this hook could not end the stream, since the
+  // dynamic modules filter drops a reset or a reply made from inside a local reply hook. The failed
+  // filter's response hooks would then hold a reply that another filter sent, so the stream is
+  // reset instead. The filter's own reply, sent before this hook, skips those hooks and goes out,
+  // unless the module asked for the reset. Inside a watermark hook the failure already waits for a
+  // scheduled event, which ends the stream outside Envoy's walk over the watermark callbacks.
+  if (!failed_before && plugin_handle->failed_ && http_watermark_hook_depth == 0) {
+    return own_reply &&
+                   module_status !=
+                       envoy_dynamic_module_type_on_http_filter_local_reply_status_ContinueAndResetStream
+               ? envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue
+               : envoy_dynamic_module_type_on_http_filter_local_reply_status_ContinueAndResetStream;
+  }
+  return status;
 }
 
 void envoy_dynamic_module_on_http_filter_config_http_callout_done(

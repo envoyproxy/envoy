@@ -1,11 +1,13 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
 
 #include "envoy/common/exception.h"
 #include "envoy/common/platform.h"
+#include "envoy/config/core/v3/grpc_service.pb.h"
 #include "envoy/grpc/status.h"
 #include "envoy/http/filter.h"
 #include "envoy/http/header_map.h"
@@ -158,6 +160,16 @@ public:
    */
   static std::optional<std::chrono::milliseconds>
   getGrpcTimeout(const Http::RequestHeaderMap& request_headers);
+
+  /**
+   * Extract the per-request gRPC timeout from a GrpcService configuration.
+   * @param grpc_service the GrpcService configuration.
+   * @return std::optional<std::chrono::milliseconds> the duration in milliseconds, or std::nullopt
+   *         when timeout is unset or explicitly zero (no timeout). Positive sub-millisecond
+   *         timeouts round up to 1ms.
+   */
+  static std::optional<std::chrono::milliseconds>
+  getGrpcTimeout(const envoy::config::core::v3::GrpcService& grpc_service);
 
   /**
    * Encode 'timeout' into 'grpc-timeout' format in the grpc-timeout header.

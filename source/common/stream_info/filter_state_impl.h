@@ -38,6 +38,8 @@ public:
       absl::string_view data_name, std::shared_ptr<Object> data,
       FilterState::LifeSpan life_span = FilterState::LifeSpan::FilterChain,
       StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) override;
+  void clearData(absl::string_view data_name,
+                 FilterState::LifeSpan life_span = FilterState::LifeSpan::FilterChain) override;
   bool hasDataWithName(absl::string_view) const override;
   const Object* getDataReadOnlyGeneric(absl::string_view data_name) const override;
   Object* getDataMutableGeneric(absl::string_view data_name) override;
@@ -50,6 +52,9 @@ public:
       FilterStateIndex index, std::shared_ptr<Object> data,
       FilterState::LifeSpan life_span = FilterState::LifeSpan::FilterChain,
       StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) override;
+  void
+  clearIndexedData(FilterStateIndex index,
+                   FilterState::LifeSpan life_span = FilterState::LifeSpan::FilterChain) override;
   const Object* getIndexedDataReadOnlyGeneric(FilterStateIndex index) const override;
   Object* getIndexedDataMutableGeneric(FilterStateIndex index) override;
   std::shared_ptr<Object> getIndexedDataSharedMutableGeneric(FilterStateIndex index) override;

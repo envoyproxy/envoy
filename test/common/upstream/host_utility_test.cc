@@ -13,6 +13,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using ::testing::_;
 using ::testing::Contains;
 using ::testing::Return;
 using ::testing::ReturnRef;
@@ -588,6 +589,46 @@ TEST_P(HostUtilityLoadStatsTest, LatchRequestStatsDoesNotMarkHostLoadUpdates) {
   EXPECT_EQ(1U, host->stats().rqSuccess().value());
   EXPECT_EQ(3U, host->stats().rqError().value());
   EXPECT_FALSE(host_load_updates.take());
+}
+
+// ORCA load reports and upstream request results each reach only the LB policy data entries that
+// opt into them.
+TEST(HostUtilityTest, LbPolicyDataReceivesOnlyWhatItOptsInto) {
+  NiceMock<MockHostDescription> host;
+  auto orca_only =
+      std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
+                                             /*receives_upstream_request_result=*/false);
+  auto result_only = std::make_unique<MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/false, /*receives_upstream_request_result=*/true);
+  auto both = std::make_unique<MockHostLbPolicyData>(/*receives_orca_load_report=*/true,
+                                                     /*receives_upstream_request_result=*/true);
+  MockHostLbPolicyData* orca_only_ptr = orca_only.get();
+  MockHostLbPolicyData* result_only_ptr = result_only.get();
+  MockHostLbPolicyData* both_ptr = both.get();
+  host.addLbPolicyData(std::move(orca_only));
+  host.addLbPolicyData(std::move(result_only));
+  host.addLbPolicyData(std::move(both));
+
+  std::vector<HostLbPolicyData*> orca_recipients;
+  HostUtility::forEachOrcaLoadReportRecipient(
+      host, [&orca_recipients](HostLbPolicyData& data) { orca_recipients.push_back(&data); });
+  EXPECT_EQ((std::vector<HostLbPolicyData*>{orca_only_ptr, both_ptr}), orca_recipients);
+
+  EXPECT_CALL(*orca_only_ptr, onUpstreamRequestResult(_)).Times(0);
+  for (MockHostLbPolicyData* data : {result_only_ptr, both_ptr}) {
+    EXPECT_CALL(*data, onUpstreamRequestResult(_))
+        .WillOnce([](const UpstreamRequestResult& result) {
+          EXPECT_EQ(std::optional<uint64_t>(204), result.response_code);
+          EXPECT_EQ(std::chrono::milliseconds(3), result.latency);
+        });
+  }
+  HostUtility::reportUpstreamRequestResult(host, {204, std::chrono::milliseconds(3)});
+  EXPECT_TRUE(HostUtility::receivesUpstreamRequestResult(host));
+
+  NiceMock<MockHostDescription> orca_only_host;
+  orca_only_host.addLbPolicyData(std::make_unique<MockHostLbPolicyData>(
+      /*receives_orca_load_report=*/true, /*receives_upstream_request_result=*/false));
+  EXPECT_FALSE(HostUtility::receivesUpstreamRequestResult(orca_only_host));
 }
 
 } // namespace

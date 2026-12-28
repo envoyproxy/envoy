@@ -6,6 +6,7 @@
 #include <string>
 #include <tuple>
 
+#include "envoy/event/dispatcher_thread_deletable.h"
 #include "envoy/init/manager.h"
 #include "envoy/secret/secret_provider.h"
 #include "envoy/server/factory_context.h"
@@ -166,6 +167,7 @@ private:
  */
 class DynamicModuleHttpFilterConfig
     : public std::enable_shared_from_this<DynamicModuleHttpFilterConfig>,
+      public Event::DispatcherThreadDeletable,
       public Logger::Loggable<Logger::Id::dynamic_modules> {
 public:
   /**
@@ -191,7 +193,7 @@ public:
       OptRef<Server::LoadShedPointProvider> load_shed_point_provider = std::nullopt,
       Server::LoadShedPoint* load_shed_point = nullptr);
 
-  ~DynamicModuleHttpFilterConfig();
+  ~DynamicModuleHttpFilterConfig() override;
 
   // The corresponding in-module configuration.
   envoy_dynamic_module_type_http_filter_config_module_ptr in_module_config_ = nullptr;
@@ -272,6 +274,16 @@ public:
   // ``hook_disabling_frozen_`` is set, and then read once by the factory.
   uint64_t disabled_hooks_ = 0;
 
+  // Set by the factory once ``envoy_dynamic_module_on_http_filter_config_new`` has returned a
+  // configuration, after which ``setRejectionMessage`` refuses to record a message. Uses the same
+  // release/acquire contract as ``stat_creation_frozen_`` above.
+  std::atomic<bool> rejection_message_frozen_{false};
+
+  // The rejection message that the module set during
+  // ``envoy_dynamic_module_on_http_filter_config_new``. The factory appends it to its error if the
+  // hook refuses the configuration. Written only before ``rejection_message_frozen_`` is set.
+  std::string rejection_message_;
+
   // The init manager to register dynamic secret subscriptions with, so that a listener does not
   // start serving before its secrets have been delivered. Only valid while the module's
   // ``config_new`` hook is running: the referenced init manager belongs to the filter chain factory
@@ -346,6 +358,19 @@ public:
    * configuration was created or when the set holds a bit this Envoy does not define.
    */
   bool disableHooks(uint64_t hooks);
+
+  /**
+   * Records the message that the factory appends to its error if the module refuses this
+   * configuration, replacing the one recorded before.
+   *
+   * This is only callable during ``envoy_dynamic_module_on_http_filter_config_new``, since the
+   * factory reads the message once that hook returns.
+   *
+   * @param message the module's message. It is copied. An empty message is the same as none.
+   * @return true if the message is recorded, false if it is not, when called after the
+   * configuration was created or off the main thread.
+   */
+  bool setRejectionMessage(absl::string_view message);
 
   /**
    * @param id the ID previously returned by ``subscribeGenericSecret``.
@@ -506,15 +531,14 @@ private:
 using DynamicModuleHttpFilterConfigScheduler =
     DynamicModuleScheduler<DynamicModuleHttpFilterConfig>;
 
-class DynamicModuleHttpPerRouteFilterConfig : public Router::RouteSpecificFilterConfig {
+class DynamicModuleHttpPerRouteFilterConfig : public Router::RouteSpecificFilterConfig,
+                                              public Event::DispatcherThreadDeletable {
 public:
   DynamicModuleHttpPerRouteFilterConfig(
       envoy_dynamic_module_type_http_filter_config_module_ptr config,
       OnHttpPerRouteConfigDestroyType destroy,
-      Extensions::DynamicModules::DynamicModulePtr dynamic_module,
-      Event::Dispatcher& main_dispatcher)
-      : config_(config), destroy_(destroy), dynamic_module_(std::move(dynamic_module)),
-        main_dispatcher_(main_dispatcher) {}
+      Extensions::DynamicModules::DynamicModulePtr dynamic_module)
+      : config_(config), destroy_(destroy), dynamic_module_(std::move(dynamic_module)) {}
   ~DynamicModuleHttpPerRouteFilterConfig() override;
 
   envoy_dynamic_module_type_http_filter_config_module_ptr config_;
@@ -522,7 +546,6 @@ public:
 private:
   OnHttpPerRouteConfigDestroyType destroy_;
   Extensions::DynamicModules::DynamicModulePtr dynamic_module_;
-  Event::Dispatcher& main_dispatcher_;
 };
 
 using DynamicModuleHttpFilterConfigSharedPtr = std::shared_ptr<DynamicModuleHttpFilterConfig>;
