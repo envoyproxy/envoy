@@ -195,7 +195,7 @@ void WebTransportSessionBridge::OnSessionClosed(webtransport::SessionErrorCode e
 void WebTransportSessionBridge::bridgeIncomingStream(webtransport::Stream* local_stream,
                                                      webtransport::Stream* peer_stream) {
   if (!local_stream || !peer_stream) {
-    ENVOY_LOG(warn, "WebTransport bridge: failed to create stream pair");
+    ENVOY_LOG(debug, "WebTransport bridge: failed to create stream pair");
     if (local_stream) {
       // Abort both directions so the peer neither waits for data nor keeps sending.
       local_stream->ResetWithUserCode(0);
@@ -282,7 +282,7 @@ void WebTransportSessionBridge::installBridge(Http::WebTransportSession& downstr
   WebTransportSessionBridge* us_bridge_ptr = us_bridge.get();
   // Transfer ownership to the sessions via setWebTransportVisitor (which wraps the concrete
   // WebTransportHttp3::SetVisitor; the interface decouples installBridge from the concrete type).
-  // Installed first, so streams opened while draining below already reach a bridge.
+  // Installed first, so a close that a drain write causes reaches the bridge and stops the drain.
   downstream_session.setWebTransportVisitor(std::move(ds_bridge));
   upstream_session.setWebTransportVisitor(std::move(us_bridge));
 

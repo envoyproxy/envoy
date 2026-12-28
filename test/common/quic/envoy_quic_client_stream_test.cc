@@ -1062,6 +1062,16 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseWithoutDownstreamDo
   EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false));
   receiveWebTransportResponse("200");
 
+  // Deliver a server-initiated unidirectional WebTransport stream (type 0x54 = varint {0x40, 0x54})
+  // for this session; the rejecting visitor must accept and close it via STOP_SENDING.
+  const quic::QuicStreamId uni_stream_id = 15;
+  ASSERT_LT(stream_id_, 64u);
+  const std::string wt_uni_header = {0x40, 0x54, static_cast<char>(stream_id_)};
+  quic_session_.OnStreamFrame(
+      quic::QuicStreamFrame(uni_stream_id, /*fin=*/false, 0, wt_uni_header));
+  EXPECT_TRUE(quic_session_.IsClosedStream(uni_stream_id));
+  EXPECT_EQ(nullptr, quic_stream_->web_transport()->AcceptIncomingUnidirectionalStream());
+
   // The connection is closed in TearDown() while the stream is still open, which resets it.
   EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
 }

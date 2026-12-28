@@ -232,6 +232,9 @@ void EnvoyQuicClientStream::OnInitialHeadersComplete(bool fin, size_t frame_len,
 
 #ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
   mayInitializeWebTransportState(optional_status.value_or(0));
+  if (read_side_closed()) {
+    return;
+  }
 #endif
 
 #ifndef ENVOY_ENABLE_UHV
