@@ -185,7 +185,7 @@ Error handling (C++ SDK)
 --------------------------
 The C++ SDK catches every exception that a callback throws at the ABI boundary and logs it, so an
 exception never unwinds into Envoy. It logs a ``std::bad_alloc`` only the first, second, fourth and
-each later power of two times, apart from a ``std::bad_array_new_length``. An HTTP filter fails
+each later power of two times, and logs every ``std::bad_array_new_length``. An HTTP filter fails
 closed much as the Rust SDK guard does.
 After a request-path, response-path or asynchronous callback throws, the SDK does not call the
 filter again and returns the stop status of each later callback that has one and that the
@@ -360,12 +360,12 @@ fails answers with a 500 reply unless the filter sent its own local reply. A ref
 or listener filter is created closes the connection. A network or listener filter hook that a
 refusal fails later returns its stop status for that event, so the connection stalls until a later
 hook continues or closes it, the peer closes it, or a timeout such as the listener filter timeout
-fires. The SDK logs the first, second, fourth and each later power of two ``std::bad_alloc`` that
-its hooks catch. A refused allocation in a destructor, in a ``noexcept`` function or on a thread
-that the module owns terminates the process, so such code does not allocate, or allocates only with
-a ``std::nothrow`` form and checks for null, which the standard containers do not do. The library
-logs the first refusal under each limit, and counts an allocation that the new handler satisfies as
-no refusal.
+fires, which a network filter does not have of its own. The SDK logs the first, second, fourth and
+each later power of two ``std::bad_alloc`` that its hooks catch. A refused allocation in a
+destructor, in a ``noexcept`` function or on a thread that the module owns terminates the process,
+so such code does not allocate, or allocates only with a ``std::nothrow`` form and checks for null,
+which the standard containers do not do. The library logs the first refusal under each limit, and
+counts an allocation that the new handler satisfies as no refusal.
 
 Logging
 ---------------------------
