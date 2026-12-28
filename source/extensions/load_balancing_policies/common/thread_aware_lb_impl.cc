@@ -165,8 +165,6 @@ absl::Status ThreadAwareLoadBalancerBase::initialize() {
         if (!defer_refresh_during_batch) {
           processDirtyPriorities();
           refresh();
-        } else {
-          needs_refresh_ = true;
         }
       });
   member_update_cb_ = priority_set_.addMemberUpdateCb(
@@ -175,8 +173,7 @@ absl::Status ThreadAwareLoadBalancerBase::initialize() {
         // update to the worker threads at the member update callback. We can safely refresh here
         // because our member update callback is registered before the cluster manager's, so we will
         // always refresh before the worker threads snapshot the new state.
-        if (defer_refresh_during_batch && needs_refresh_) {
-          needs_refresh_ = false;
+        if (defer_refresh_during_batch) {
           processDirtyPriorities();
           refresh();
         }

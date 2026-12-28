@@ -1481,6 +1481,13 @@ TEST(ThreadAwareLbBatchRefreshTest, NoOpBatchUpdateDoesNotRefreshFactory) {
   NoOpBatchUpdateCb noop_batch;
   priority_set.batchHostUpdate(noop_batch);
   EXPECT_EQ(0, lb.create_count_);
+
+  // Disabling the runtime guard restores the legacy behavior where an empty batch still triggers
+  // member_update_cb_ and refreshes the factory.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.skip_empty_batch_host_update_callbacks", "false"}});
+  priority_set.batchHostUpdate(noop_batch);
+  EXPECT_EQ(2, lb.create_count_);
 }
 
 // Regression test for https://github.com/envoyproxy/envoy/issues/44349.

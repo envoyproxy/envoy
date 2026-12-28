@@ -1106,7 +1106,9 @@ void PrioritySetImpl::batchHostUpdate(BatchUpdateCb& callback) {
   // We wrap the update call with a lambda that tracks all the hosts that have been added/removed.
   callback.batchUpdate(scope);
 
-  if (!scope.hasUpdates()) {
+  if (!scope.hasUpdates() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.skip_empty_batch_host_update_callbacks")) {
     return;
   }
 
