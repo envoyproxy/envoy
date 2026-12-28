@@ -291,7 +291,9 @@ public:
   OptRef<Init::Manager> init_manager_;
 
   // The provider of the load shed points that the module can check. It is empty for upstream
-  // filters and when the factory context of the filter bypasses the overload manager.
+  // filters and when the factory context of the filter bypasses the overload manager, but not for
+  // a filter that the per-route actions of an upstream composite filter create, since those are
+  // created as downstream filters.
   const OptRef<Server::LoadShedPointProvider> load_shed_point_provider_;
 
   // The load shed point at which the filters of this configuration shed their streams before they

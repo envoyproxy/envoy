@@ -2398,6 +2398,11 @@ TEST_P(DynamicModulesLoadShedPointIntegrationTest, UpstreamFilterGetsNoLoadShedP
 // without the filter is not shed. The two points are distinct so that each counter shows who
 // checked it.
 TEST_P(DynamicModulesLoadShedPointIntegrationTest, FilterShedsItsStreamsBeforeTheModuleRuns) {
+  // The connection manager would add x-envoy-local-overloaded to its own overload replies, so the
+  // check below tells the filter's 503 apart from those.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) { hcm.set_append_local_overload(true); });
   initializeOverloadedFilterLoadShedPoint();
 
   Http::TestRequestHeaderMapImpl no_module_request_headers{
@@ -2453,6 +2458,71 @@ TEST_P(DynamicModulesLoadShedPointIntegrationTest, CompositeFilterShedsAtTheResp
       "overload.test.dynamic_module_filter_load_shed_point.shed_load_count", testing::Eq(1));
   EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
                    ->value());
+}
+
+// The per-route actions of an upstream composite filter create the filter as a downstream one, so
+// it checks its load shed point, but it finds at its first hook that it runs in an upstream filter
+// chain and serves the stream, as no upstream filter sheds.
+TEST_P(DynamicModulesLoadShedPointIntegrationTest, UpstreamCompositePerRouteFilterNeverSheds) {
+  useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+  setUpLoadShedPoints(/*bypass_overload_manager=*/false);
+  config_helper_.prependFilter(R"EOF(
+name: composite
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite
+)EOF",
+                               /*downstream=*/false);
+  // The module checks a point that does not exist, so it never sheds the stream itself.
+  const std::string per_route_config = fmt::format(R"EOF(
+"@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.CompositePerRoute
+matcher:
+  matcher_tree:
+    input:
+      name: request-headers
+      typed_config:
+        "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+        header_name: match-header
+    exact_match_map:
+      map:
+        match:
+          action:
+            name: composite-action
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.ExecuteFilterAction
+              typed_config:
+                name: envoy.extensions.filters.http.dynamic_modules
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+                  dynamic_module_config:
+                    name: {}
+                  filter_name: load_shed_point
+                  filter_config:
+                    "@type": type.googleapis.com/google.protobuf.StringValue
+                    value: test.no_such_load_shed_point
+                  load_shed_point: test.dynamic_module_filter_load_shed_point
+)EOF",
+                                                   setUpIntegrationTestModule());
+  config_helper_.addConfigModifier(
+      [per_route_config](
+          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) {
+        auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+        TestUtility::loadFromYaml(per_route_config,
+                                  (*route->mutable_typed_per_filter_config())["composite"]);
+      });
+  initialize();
+  saturateLoadShedPoints();
+
+  Http::TestRequestHeaderMapImpl request_headers = default_request_headers_;
+  request_headers.addCopy("match-header", "match");
+  auto response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  // The module served the stream in the upstream filter chain.
+  EXPECT_EQ("absent", loadShedPointPresence());
+  EXPECT_THAT(waitForAccessLog(access_log_name_), testing::HasSubstr("- via_upstream"));
+  // The point counted the stream, since the filter checked it when the composite filter created it.
+  test_server_->waitForCounter(
+      "overload.test.dynamic_module_filter_load_shed_point.shed_load_count", testing::Eq(1));
 }
 
 // A local reply that an earlier filter sends reaches the shed filter on the response path first,
