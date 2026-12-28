@@ -348,8 +348,8 @@ which can refuse an allocation that fits.
 A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
 event hook that does not catch the exception fails as it does on any other exception, and the SDK
 logs the first, second, fourth and each later power of two ``std::bad_alloc`` that its hooks catch.
-Unlike the Rust SDK, the C++ SDK sends no reply when an HTTP hook fails, so a module that must
-answer catches the exception and answers. A refused allocation in a destructor, in a ``noexcept``
+An HTTP filter then fails closed as on any other exception, so a request headers hook that a
+refusal fails answers with a 500 reply. A refused allocation in a destructor, in a ``noexcept``
 function or on a thread that the module owns terminates the process, so such code does not allocate,
 or allocates only with a ``std::nothrow`` form and checks for null, which the standard containers do
 not do. An early header mutation that a refused allocation interrupts keeps the headers it already
