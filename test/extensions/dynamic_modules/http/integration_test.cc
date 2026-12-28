@@ -2412,7 +2412,9 @@ TEST_P(DynamicModulesLoadShedPointIntegrationTest, FilterShedsItsStreamsBeforeTh
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("503", response->headers().getStatusValue());
   EXPECT_EQ("envoy overloaded", response->body());
+  EXPECT_TRUE(response->headers().get(Http::Headers::get().EnvoyLocalOverloaded).empty());
   EXPECT_THAT(waitForAccessLog(access_log_name_, 1), testing::HasSubstr("OM overload"));
+  EXPECT_EQ(0, test_server_->counter("http.config_test.downstream_rq_overload_close")->value());
   test_server_->waitForCounter(
       "overload.test.dynamic_module_filter_load_shed_point.shed_load_count", testing::Eq(1));
   EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")

@@ -792,7 +792,8 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
 }
 
 // Tests of the load shed point that a configuration names. The http_disabled_hooks module counts
-// every call Envoy makes into its per-stream hooks, from the filter creation to its destruction.
+// every call Envoy makes into its filter creation, request, response, stream complete and destroy
+// hooks.
 class DynamicModuleHttpLoadShedPointTest : public DynamicModuleHttpDisabledHooksTest {
 public:
   DynamicModuleHttpFilterConfigSharedPtr newConfigWithLoadShedPoint() {
@@ -1045,6 +1046,42 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamInUpstreamChainReachesTheMo
   EXPECT_FALSE(decoder_callbacks_.stream_info_.hasResponseFlag(
       StreamInfo::CoreResponseFlag::OverloadManager));
   filter->onDestroy();
+}
+
+// The same holds when the first hook of the filter in an upstream filter chain is the request
+// trailers, the response body or the response trailers.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamInUpstreamChainReachesTheModuleAtLaterHooks) {
+  for (const absl::string_view first_hook :
+       {"request trailers", "response body", "response trailers"}) {
+    SCOPED_TRACE(first_hook);
+    auto config = newConfigWithLoadShedPoint();
+    const uint64_t before = stream_calls_();
+    auto filter = newShedFilter(config);
+
+    NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
+    ON_CALL(decoder_callbacks_, upstreamCallbacks())
+        .WillByDefault(
+            testing::Return(makeOptRef<UpstreamStreamFilterCallbacks>(upstream_callbacks)));
+    decoder_callbacks_.stream_info_.setResponseCodeDetails(
+        StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+    if (first_hook == "request trailers") {
+      TestRequestTrailerMapImpl request_trailers;
+      EXPECT_EQ(FilterTrailersStatus::Continue, filter->decodeTrailers(request_trailers));
+    } else if (first_hook == "response body") {
+      Buffer::OwnedImpl response_body("response");
+      EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(response_body, true));
+    } else {
+      TestResponseTrailerMapImpl response_trailers{{"checksum", "1"}};
+      EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
+    }
+    // The filter creation and the first hook.
+    EXPECT_EQ(before + 2, stream_calls_());
+    EXPECT_FALSE(decoder_callbacks_.stream_info_.hasResponseFlag(
+        StreamInfo::CoreResponseFlag::OverloadManager));
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  }
 }
 
 // A stream that the point accepts reaches the module as it does without a point.
