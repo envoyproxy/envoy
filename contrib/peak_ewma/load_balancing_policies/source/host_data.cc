@@ -17,14 +17,15 @@ PeakEwmaHostLbPolicyData::PeakEwmaHostLbPolicyData(size_t max_samples, TimeSourc
 
 void PeakEwmaHostLbPolicyData::onUpstreamRequestResult(
     const Upstream::UpstreamRequestResult& result) {
-  const double rtt_ms = std::chrono::duration<double, std::milli>(result.latency).count();
-  // Without a response status the latency says how long Envoy waited, which is short when the host
-  // resets right away, so such a sample only raises an EWMA the host already has.
+  // Without final response headers the latency says how long Envoy waited, not how fast the host
+  // answered. It is short when the host resets right away, and a timeout would price a host that
+  // recovers at the timeout, since an EWMA moves only when its host gets traffic.
   if (!result.response_code.has_value()) {
-    const double ewma_ms = getEwmaRtt();
-    if (ewma_ms <= 0.0 || rtt_ms < ewma_ms) {
-      return;
-    }
+    return;
+  }
+  const double rtt_ms = std::chrono::duration<double, std::milli>(result.latency).count();
+  if (rtt_ms <= 0.0) {
+    return;
   }
   const uint64_t timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     time_source_.monotonicTime().time_since_epoch())

@@ -26,16 +26,15 @@ slowdowns (and fails back when performance recovers).
 In scenarios where all upstream hosts have similar request latency, Peak EWMA behaves
 equivalently to equal-weighted least request load balancing (using P2C selection).
 
-Envoy records a round-trip time (RTT) sample for the attempts of upstream HTTP requests that the
+Envoy records a round-trip time (RTT) sample for each attempt of an upstream HTTP request that the
 router sends to a host, and that a TCP proxy tunnel sends when the
-``envoy.restart_features.upstream_http_filters_with_tcp_proxy`` runtime flag is on. The sample runs
-from when the whole request was sent, or from the request headers when the response arrives first,
-until the host's final response headers arrive. When no final response headers arrive, it runs from
-when the whole request was sent until the attempt ends, such as on a timeout, a reset or a client
-cancel, and counts only when it is at least the host's current EWMA, so a host that resets requests
-right away does not look fast. An attempt that ends before the whole request was sent records no
-sample. Retried attempts and cancelled hedges count too. Traffic that Envoy does not send as HTTP
-requests, such as plain TCP proxy connections, records no samples.
+``envoy.restart_features.upstream_http_filters_with_tcp_proxy`` runtime flag is on, once the host's
+final response headers arrive. The sample runs from when the whole request was sent, or from the
+request headers when the response arrives first, until those headers arrive. For a CONNECT or
+upgrade request whose body Envoy holds until the host answers, the request headers count as the
+whole request. Retried attempts count too. An attempt that ends without final response headers, such
+as on a timeout, a reset or a client cancel, records no sample, and neither does traffic that Envoy
+does not send as HTTP requests, such as plain TCP proxy connections.
 
 .. important::
 

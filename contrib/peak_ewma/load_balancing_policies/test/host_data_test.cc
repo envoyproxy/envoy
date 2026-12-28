@@ -20,8 +20,7 @@ TEST_F(HostDataTest, UpstreamRequestResultRecordsLatencyAsRttSample) {
   time_system_.setMonotonicTime(MonotonicTime(std::chrono::seconds(5)));
 
   host_data_.onUpstreamRequestResult({200, std::chrono::microseconds(1500)});
-  host_data_.updateEwma(1.5, 1);
-  host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::milliseconds(30)});
+  host_data_.onUpstreamRequestResult({503, std::chrono::milliseconds(30)});
 
   EXPECT_EQ(host_data_.getNewSampleRange().second, 2);
   EXPECT_EQ(host_data_.rtt_samples_[0].load(), 1.5);
@@ -29,24 +28,29 @@ TEST_F(HostDataTest, UpstreamRequestResultRecordsLatencyAsRttSample) {
   EXPECT_EQ(host_data_.rtt_samples_[1].load(), 30.0);
 }
 
-// An attempt without a response status says how long Envoy waited, not how fast the host answered,
-// so it only raises a host's EWMA. A host that resets fast does not look fast, and a host with no
-// EWMA yet keeps the penalty of a host with requests but no RTT.
-TEST_F(HostDataTest, UpstreamRequestResultWithoutStatusOnlyRaisesEwma) {
+// An attempt without final response headers says how long Envoy waited, not how fast the host
+// answered, so it records no sample. A host that resets right away does not look fast, and one
+// that times out is not priced at the timeout after it recovers.
+TEST_F(HostDataTest, UpstreamRequestResultWithoutResponseRecordsNoSample) {
   time_system_.setMonotonicTime(MonotonicTime(std::chrono::seconds(5)));
 
   host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::milliseconds(1)});
-  EXPECT_EQ(host_data_.getNewSampleRange().second, 0);
-
   host_data_.updateEwma(10.0, 1);
   host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::milliseconds(1)});
-  EXPECT_EQ(host_data_.getNewSampleRange().second, 0);
+  host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::seconds(15)});
 
-  host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::milliseconds(30)});
-  host_data_.onUpstreamRequestResult({503, std::chrono::milliseconds(1)});
-  EXPECT_EQ(host_data_.getNewSampleRange().second, 2);
-  EXPECT_EQ(host_data_.rtt_samples_[0].load(), 30.0);
-  EXPECT_EQ(host_data_.rtt_samples_[1].load(), 1.0);
+  EXPECT_EQ(host_data_.getNewSampleRange().second, 0);
+}
+
+// A response whose latency is not positive, such as one timed from a 1xx that arrived before the
+// whole request was sent, takes no slot of the ring.
+TEST_F(HostDataTest, UpstreamRequestResultWithNonPositiveLatencyRecordsNoSample) {
+  time_system_.setMonotonicTime(MonotonicTime(std::chrono::seconds(5)));
+
+  host_data_.onUpstreamRequestResult({200, std::chrono::nanoseconds(0)});
+  host_data_.onUpstreamRequestResult({200, std::chrono::milliseconds(-1)});
+
+  EXPECT_EQ(host_data_.getNewSampleRange().second, 0);
 }
 
 TEST_F(HostDataTest, InitialState) {

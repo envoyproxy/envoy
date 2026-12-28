@@ -17,14 +17,13 @@ namespace PeakEwma {
  * Host-attached atomic ring buffer for RTT samples.
  *
  * Stores RTT samples and EWMA state directly in Host objects using atomic variables
- * for thread-safe access. Envoy records samples for the attempts of upstream HTTP requests to the
- * host, and the load balancers fold the samples into the EWMA.
+ * for thread-safe access. Envoy records a sample for each attempt of an upstream HTTP request that
+ * gets final response headers from the host, and the load balancers fold the samples into the EWMA.
  */
 struct PeakEwmaHostLbPolicyData : public Upstream::HostLbPolicyData {
   bool receivesOrcaLoadReport() const override { return false; }
   bool receivesUpstreamRequestResult() const override { return true; }
-  // Records the attempt's latency as an RTT sample. An attempt without final response headers is
-  // recorded only when it raises the host's current EWMA.
+  // Records the latency of an attempt that got final response headers as an RTT sample.
   void onUpstreamRequestResult(const Upstream::UpstreamRequestResult& result) override;
 
   PeakEwmaHostLbPolicyData(size_t max_samples, TimeSource& time_source);
@@ -60,6 +59,7 @@ struct PeakEwmaHostLbPolicyData : public Upstream::HostLbPolicyData {
   double getEwmaRtt() const { return current_ewma_ms_.load(); }
 
 private:
+  // The cluster manager's time source, which outlives every host.
   TimeSource& time_source_;
 };
 
