@@ -5382,8 +5382,9 @@ void injectingStreamComplete(envoy_dynamic_module_type_http_filter_envoy_ptr fil
 
 } // namespace
 
-// A module that returns `ContinueAndDontEndStream`, or holds body data with `StopIterationNoBuffer`,
-// ends or feeds the stream by injecting data from outside the filter chain.
+// A module that returns `ContinueAndDontEndStream`, or holds body data with
+// `StopIterationNoBuffer`, ends or feeds the stream by injecting data from outside the filter
+// chain.
 class DynamicModuleHttpFilterInjectTest : public testing::Test {
 public:
   void SetUp() override {

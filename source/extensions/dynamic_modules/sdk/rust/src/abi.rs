@@ -1230,7 +1230,7 @@ pub enum envoy_dynamic_module_type_http_body_type {
  filter after processing the HTTP request headers. This corresponds to `FilterHeadersStatus` in
  envoy/http/filter.h.
 
- ContinueAndDontEndStream is only for headers that end the stream. The filters after this one
+ `ContinueAndDontEndStream` is only for headers that end the stream. The filters after this one
  see the headers without the end of the stream, and the module then ends the stream with a body
  through envoy_dynamic_module_callback_http_inject_request_data, whose documentation names the
  filter chains where a later filter can end the request first.*/
@@ -1267,7 +1267,7 @@ pub enum envoy_dynamic_module_type_on_http_filter_request_trailers_status {
  filter after processing the HTTP response headers. This corresponds to `FilterHeadersStatus` in
  envoy/http/filter.h.
 
- ContinueAndDontEndStream is only for headers that end the stream. The filters after this one
+ `ContinueAndDontEndStream` is only for headers that end the stream. The filters after this one
  see the headers without the end of the stream, and the module then ends the stream with a body
  through envoy_dynamic_module_callback_http_inject_response_data.*/
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -2821,8 +2821,8 @@ unsafe extern "C" {
  data to the filters after this one as request body, without the HTTP connection manager's
  buffering. This corresponds to `injectDecodedDataToFilterChain` in envoy/http/filter.h.
 
- A module uses it to end a request whose headers hook returned ContinueAndDontEndStream, or to
- pass on body data it held by returning StopIterationNoBuffer from the request body hook. The
+ A module uses it to end a request whose headers hook returned `ContinueAndDontEndStream`, or to
+ pass on body data it held by returning `StopIterationNoBuffer` from the request body hook. The
  last call for the request sets end_stream. Data cannot be followed by injected trailers, so a
  module that injects the end of the request stops any body or trailers the request still carries
  at its own hooks. A module whose request trailers hook returned StopIteration may inject data
@@ -2836,7 +2836,7 @@ unsafe extern "C" {
  a call before the request headers reached this filter, which would pass them on past an earlier
  filter that still stops them, a call after the end of the request passed this filter, a call
  that ends the request before this filter holds the end, which it does once a headers hook
- returned ContinueAndDontEndStream or a body hook held the last chunk with StopIterationNoBuffer,
+ returned `ContinueAndDontEndStream` or a body hook held the last chunk with `StopIterationNoBuffer`,
  a call after this filter sent a local reply or its own response, a call from the local reply
  hook, and a call from or after the stream complete hook.
 
@@ -2867,8 +2867,8 @@ unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_inject_response_data is the response counterpart of
  envoy_dynamic_module_callback_http_inject_request_data, and corresponds to
  `injectEncodedDataToFilterChain` in envoy/http/filter.h. It ends a response whose headers hook
- returned ContinueAndDontEndStream, or passes on body data the response body hook held with
- StopIterationNoBuffer. It is dropped in the same cases, with the response in place of the
+ returned `ContinueAndDontEndStream`, or passes on body data the response body hook held with
+ `StopIterationNoBuffer`. It is dropped in the same cases, with the response in place of the
  request. A module that sends its own response uses
  envoy_dynamic_module_callback_http_send_response_data instead. A module that injects a large
  response body stops on the downstream above write buffer high watermark hook and resumes from a

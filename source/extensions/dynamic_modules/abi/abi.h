@@ -2764,9 +2764,9 @@ bool envoy_dynamic_module_callback_http_received_buffered_response_body(
  * a call before the request headers reached this filter, which would pass them on past an earlier
  * filter that still stops them, a call after the end of the request passed this filter, a call
  * that ends the request before this filter holds the end, which it does once a headers hook
- * returned `ContinueAndDontEndStream` or a body hook held the last chunk with `StopIterationNoBuffer`,
- * a call after this filter sent a local reply or its own response, a call from the local reply
- * hook, and a call from or after the stream complete hook.
+ * returned `ContinueAndDontEndStream` or a body hook held the last chunk with
+ * `StopIterationNoBuffer`, a call after this filter sent a local reply or its own response, a call
+ * from the local reply hook, and a call from or after the stream complete hook.
  *
  * While the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is off, a
  * later filter that stopped the request headers and resumes before the injection sends the request

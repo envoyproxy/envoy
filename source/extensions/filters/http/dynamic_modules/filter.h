@@ -391,8 +391,8 @@ private:
   bool response_end_passed_ = false;
 
   // Set when a headers hook returns `ContinueAndDontEndStream` on the end of the stream, or a body
-  // hook holds the chunk that ends it with `StopIterationNoBuffer`. The filter then holds the end of
-  // its direction, and only then may an injection end the stream. An injected end before the
+  // hook holds the chunk that ends it with `StopIterationNoBuffer`. The filter then holds the end
+  // of its direction, and only then may an injection end the stream. An injected end before the
   // stream's own end reaches the filter would leave the client's later frames behind the end, which
   // the filter manager asserts against.
   bool request_end_held_ = false;
