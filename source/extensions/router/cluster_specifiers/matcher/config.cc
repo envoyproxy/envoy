@@ -1,5 +1,6 @@
 #include "source/extensions/router/cluster_specifiers/matcher/config.h"
 
+#include "envoy/common/exception.h"
 #include "envoy/extensions/router/cluster_specifiers/matcher/v3/matcher.pb.validate.h"
 
 #include "source/common/router/matcher_visitor.h"
@@ -23,8 +24,13 @@ MatcherClusterSpecifierPluginFactoryConfig::createClusterSpecifierPlugin(
   Envoy::Matcher::MatchTreeFactory<Http::HttpMatchingData, ClusterActionContext> factory(
       action_context, context, validation_visitor);
 
-  auto matcher = factory.create(typed_config.cluster_matcher())();
-  return std::make_shared<MatcherClusterSpecifierPlugin>(std::move(matcher));
+  auto matcher_cb = factory.create(typed_config.cluster_matcher());
+  if (!validation_visitor.errors().empty()) {
+    throw EnvoyException(fmt::format("requirement violation while creating cluster match tree: {}",
+                                     validation_visitor.errors()[0]));
+  }
+  return std::make_shared<MatcherClusterSpecifierPlugin>(matcher_cb(),
+                                                         std::move(action_context.clusters_));
 }
 
 REGISTER_FACTORY(MatcherClusterSpecifierPluginFactoryConfig,

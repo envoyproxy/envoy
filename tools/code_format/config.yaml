@@ -200,6 +200,7 @@ paths:
     - source/extensions/quic/connection_id_generator
     - source/extensions/router/cluster_specifiers/dynamic_modules/config.cc
     - source/extensions/router/cluster_specifiers/lua/lua_cluster_specifier.cc
+    - source/extensions/router/cluster_specifiers/matcher/config.cc
     - source/extensions/string_matcher/lua/match.cc
     - source/extensions/tracers
     - source/extensions/transport_sockets/internal_upstream
