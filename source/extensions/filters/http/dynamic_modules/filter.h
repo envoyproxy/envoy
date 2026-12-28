@@ -374,9 +374,10 @@ private:
   // disables sets it true.
   // continueDecoding() or continueEncoding() set it true before calling the filter manager, and the
   // encodeData() and encodeTrailers() early returns, which skip the module after a local reply or
-  // when it has no filter, set the encode flag true, since their Continue resumes the filter. The
-  // metadata and 1xx hooks leave both alone, since passing those frames on does not resume a
-  // direction the module stopped. Nothing else writes one.
+  // when it has no filter, set the encode flag true when they return Continue, since that Continue
+  // resumes the filter, and leave it alone when they answer a shed stream. The metadata and 1xx
+  // hooks leave both alone, since passing those frames on does not resume a direction the module
+  // stopped. Nothing else writes one.
   // Both start true, as the filter manager starts every filter iterating, so a continue before a
   // hook stops the direction is ignored instead of resuming headers that have not reached the
   // filter.
