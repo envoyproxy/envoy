@@ -56,8 +56,9 @@ private:
 class PeakEwmaThreadAwareLoadBalancer : public Upstream::ThreadAwareLoadBalancer {
 public:
   PeakEwmaThreadAwareLoadBalancer(Upstream::LoadBalancerFactorySharedPtr factory,
-                                  const Upstream::PrioritySet& priority_set, size_t max_samples)
-      : factory_(std::move(factory)), host_data_attacher_(priority_set, max_samples) {}
+                                  const Upstream::PrioritySet& priority_set, size_t max_samples,
+                                  TimeSource& time_source)
+      : factory_(std::move(factory)), host_data_attacher_(priority_set, max_samples, time_source) {}
 
   Upstream::LoadBalancerFactorySharedPtr factory() override { return factory_; }
   absl::Status initialize() override {
@@ -83,10 +84,7 @@ public:
 
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
   loadConfig(Server::Configuration::ServerFactoryContext&,
-             const Protobuf::Message& config) override {
-    const auto& typed_config = dynamic_cast<const PeakEwmaLbProto&>(config);
-    return Upstream::LoadBalancerConfigPtr{new TypedPeakEwmaLbConfig(typed_config)};
-  }
+             const Protobuf::Message& config) override;
 };
 
 DECLARE_FACTORY(Factory);

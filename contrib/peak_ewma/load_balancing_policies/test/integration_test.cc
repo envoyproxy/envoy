@@ -27,13 +27,6 @@ public:
   }
 
   void initializeConfig() {
-    // Add Peak EWMA HTTP filter to record RTT samples.
-    config_helper_.prependFilter(R"EOF(
-name: envoy.filters.http.peak_ewma
-typed_config:
-  "@type": type.googleapis.com/envoy.extensions.filters.http.peak_ewma.v3alpha.PeakEwmaConfig
-)EOF");
-
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       auto* cluster_0 = bootstrap.mutable_static_resources()->mutable_clusters()->Mutable(0);
       ASSERT(cluster_0->name() == "cluster_0");
@@ -172,7 +165,7 @@ typed_config:
     double slow_upstream_ratio = static_cast<double>(slow_upstream_requests) / total_requests;
 
     // Peak EWMA should strongly avoid slow servers (< 10% traffic vs 33% with round robin).
-    // The HTTP filter records RTT samples, enabling the load balancer to make cost-based
+    // The router records RTT samples, enabling the load balancer to make cost-based
     // decisions. This threshold validates the core performance characteristic and provides
     // regression protection.
     EXPECT_LT(slow_upstream_ratio, 0.10)
